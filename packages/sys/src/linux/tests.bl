@@ -1,6 +1,10 @@
-//! Every wrapper on the real kernel, with the `libc` crate as the oracle where the same call
-//! can be made both ways: the number table, the constants and the layouts against libc's, and
-//! each call's result against libc's own.
+//! Linux system call tests. Compare the tables with Linux UAPI facts and call the
+//! system C library directly for an independent path to the running kernel.
+
+mod headers;
+use super::header_nr;
+use crate::header_errno;
+use crate::posix::signal::host as signals;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::{ffi::CString, string::String, sync::Arc, time::Duration, vec::Vec};
@@ -84,266 +88,264 @@ fn libc_errno() -> Errno {
 }
 
 #[test]
-fn the_number_table_is_libcs() {
-    let libcs: &[(&str, libc::c_long)] = &[
-        ("READ", libc::SYS_read),
-        ("WRITE", libc::SYS_write),
-        ("CLOSE", libc::SYS_close),
-        ("PREAD64", libc::SYS_pread64),
-        ("PWRITE64", libc::SYS_pwrite64),
-        ("OPENAT", libc::SYS_openat),
-        ("OPENAT2", libc::SYS_openat2),
-        ("FSYNC", libc::SYS_fsync),
-        ("FDATASYNC", libc::SYS_fdatasync),
-        ("SYNC_FILE_RANGE", libc::SYS_sync_file_range),
-        ("FTRUNCATE", libc::SYS_ftruncate),
-        ("LSEEK", libc::SYS_lseek),
-        ("COPY_FILE_RANGE", libc::SYS_copy_file_range),
-        ("RENAMEAT2", libc::SYS_renameat2),
-        ("UNLINKAT", libc::SYS_unlinkat),
-        ("MKDIRAT", libc::SYS_mkdirat),
-        ("STATX", libc::SYS_statx),
-        ("GETDENTS64", libc::SYS_getdents64),
-        ("IOCTL", libc::SYS_ioctl),
-        ("MMAP", libc::SYS_mmap),
-        ("MREMAP", libc::SYS_mremap),
-        ("MUNMAP", libc::SYS_munmap),
-        ("MADVISE", libc::SYS_madvise),
-        ("MPROTECT", libc::SYS_mprotect),
-        ("FUTEX", libc::SYS_futex),
-        ("PPOLL", libc::SYS_ppoll),
-        ("PIDFD_OPEN", libc::SYS_pidfd_open),
-        ("WAITID", libc::SYS_waitid),
-        ("WAIT4", libc::SYS_wait4),
-        ("CLOCK_GETTIME", libc::SYS_clock_gettime),
-        ("CLOCK_NANOSLEEP", libc::SYS_clock_nanosleep),
-        ("CLONE3", libc::SYS_clone3),
-        ("EXIT", libc::SYS_exit),
-        ("EXIT_GROUP", libc::SYS_exit_group),
-        ("GETRANDOM", libc::SYS_getrandom),
-        ("IO_URING_SETUP", libc::SYS_io_uring_setup),
-        ("IO_URING_ENTER", libc::SYS_io_uring_enter),
-        ("IO_URING_REGISTER", libc::SYS_io_uring_register),
-        ("SOCKET", libc::SYS_socket),
-        ("CONNECT", libc::SYS_connect),
-        ("BIND", libc::SYS_bind),
-        ("LISTEN", libc::SYS_listen),
-        ("ACCEPT4", libc::SYS_accept4),
-        ("SENDMSG", libc::SYS_sendmsg),
-        ("RECVMSG", libc::SYS_recvmsg),
-        ("SHUTDOWN", libc::SYS_shutdown),
-        ("PIPE2", libc::SYS_pipe2),
-        ("EVENTFD2", libc::SYS_eventfd2),
-        ("PRCTL", libc::SYS_prctl),
-        ("SECCOMP", libc::SYS_seccomp),
-        ("RT_SIGACTION", libc::SYS_rt_sigaction),
-        ("RT_SIGPROCMASK", libc::SYS_rt_sigprocmask),
-        ("GETPID", libc::SYS_getpid),
-        ("KILL", libc::SYS_kill),
-        ("GETRUSAGE", libc::SYS_getrusage),
-        ("PERF_EVENT_OPEN", libc::SYS_perf_event_open),
-        ("SCHED_YIELD", libc::SYS_sched_yield),
-        ("INOTIFY_INIT1", libc::SYS_inotify_init1),
-        ("INOTIFY_ADD_WATCH", libc::SYS_inotify_add_watch),
-        ("INOTIFY_RM_WATCH", libc::SYS_inotify_rm_watch),
-        ("FANOTIFY_INIT", libc::SYS_fanotify_init),
-        ("FANOTIFY_MARK", libc::SYS_fanotify_mark),
-        ("LINKAT", libc::SYS_linkat),
-        ("SYMLINKAT", libc::SYS_symlinkat),
-        ("READLINKAT", libc::SYS_readlinkat),
-        ("FCHMOD", libc::SYS_fchmod),
-        ("FCHMODAT", libc::SYS_fchmodat),
-        ("UTIMENSAT", libc::SYS_utimensat),
-        ("FSTATFS", libc::SYS_fstatfs),
-        ("FLOCK", libc::SYS_flock),
-        ("EXECVEAT", libc::SYS_execveat),
-        ("SETSOCKOPT", libc::SYS_setsockopt),
-        ("LANDLOCK_CREATE_RULESET", libc::SYS_landlock_create_ruleset),
-        ("LANDLOCK_ADD_RULE", libc::SYS_landlock_add_rule),
-        ("LANDLOCK_RESTRICT_SELF", libc::SYS_landlock_restrict_self),
-        ("PRLIMIT64", libc::SYS_prlimit64),
-        ("IOPRIO_SET", libc::SYS_ioprio_set),
-        ("IOPRIO_GET", libc::SYS_ioprio_get),
-        ("RENAMEAT", libc::SYS_renameat),
-        ("NAME_TO_HANDLE_AT", libc::SYS_name_to_handle_at),
-        ("OPEN_BY_HANDLE_AT", libc::SYS_open_by_handle_at),
-        ("PIDFD_SEND_SIGNAL", libc::SYS_pidfd_send_signal),
-        ("GETTID", libc::SYS_gettid),
-        ("MEMBARRIER", libc::SYS_membarrier),
-        ("CLOSE_RANGE", libc::SYS_close_range),
-        ("MBIND", libc::SYS_mbind),
-        ("PROCESS_MADVISE", libc::SYS_process_madvise),
-        ("SOCKETPAIR", libc::SYS_socketpair),
-        ("GETSOCKNAME", libc::SYS_getsockname),
-        ("GETSOCKOPT", libc::SYS_getsockopt),
-        ("SENDMMSG", libc::SYS_sendmmsg),
-        ("RECVMMSG", libc::SYS_recvmmsg),
-        ("FCNTL", libc::SYS_fcntl),
-        ("DUP", libc::SYS_dup),
-        ("DUP3", libc::SYS_dup3),
-        ("PREADV", libc::SYS_preadv),
-        ("PWRITEV", libc::SYS_pwritev),
-        ("FALLOCATE", libc::SYS_fallocate),
-        ("MEMFD_CREATE", libc::SYS_memfd_create),
-        ("MINCORE", libc::SYS_mincore),
-        ("MSYNC", libc::SYS_msync),
-        ("UNAME", libc::SYS_uname),
-        ("GETUID", libc::SYS_getuid),
-        ("GETEUID", libc::SYS_geteuid),
-        ("GETPPID", libc::SYS_getppid),
-        ("GETPGID", libc::SYS_getpgid),
-        ("SETPGID", libc::SYS_setpgid),
-        ("SETSID", libc::SYS_setsid),
-        ("TGKILL", libc::SYS_tgkill),
-        ("SCHED_SETAFFINITY", libc::SYS_sched_setaffinity),
-        ("SCHED_GETAFFINITY", libc::SYS_sched_getaffinity),
-        ("SIGALTSTACK", libc::SYS_sigaltstack),
-        ("RT_SIGRETURN", libc::SYS_rt_sigreturn),
-        ("CLONE", libc::SYS_clone),
-        ("GETCWD", libc::SYS_getcwd),
-        ("CHDIR", libc::SYS_chdir),
-        ("UNSHARE", libc::SYS_unshare),
-        ("PROCESS_VM_READV", libc::SYS_process_vm_readv),
-        ("NEWFSTATAT", libc::SYS_newfstatat),
-        ("STATFS", libc::SYS_statfs),
-        ("MKNODAT", libc::SYS_mknodat),
-        ("FCHOWNAT", libc::SYS_fchownat),
-        ("SETXATTR", libc::SYS_setxattr),
-        ("REMOVEXATTR", libc::SYS_removexattr),
-        ("FGETXATTR", libc::SYS_fgetxattr),
-        ("FADVISE64", libc::SYS_fadvise64),
-        ("MOUNT", libc::SYS_mount),
-        ("UMOUNT2", libc::SYS_umount2),
-        ("GETPRIORITY", libc::SYS_getpriority),
-        ("SETPRIORITY", libc::SYS_setpriority),
-        ("SYSINFO", libc::SYS_sysinfo),
-        ("PWRITEV2", libc::SYS_pwritev2),
-        ("FUTEX_WAITV", libc::SYS_futex_waitv),
-        ("MEMFD_SECRET", libc::SYS_memfd_secret),
-        // libc 0.2.191 names `SYS_cachestat` for other architectures only, not x86-64 or
-        // aarch64: the kernel's number (both tables, 6.5), written here.
+fn the_number_table_matches_headers() {
+    let expected: &[(&str, core::ffi::c_long)] = &[
+        ("READ", header_nr::SYS_read),
+        ("WRITE", header_nr::SYS_write),
+        ("CLOSE", header_nr::SYS_close),
+        ("PREAD64", header_nr::SYS_pread64),
+        ("PWRITE64", header_nr::SYS_pwrite64),
+        ("OPENAT", header_nr::SYS_openat),
+        ("OPENAT2", header_nr::SYS_openat2),
+        ("FSYNC", header_nr::SYS_fsync),
+        ("FDATASYNC", header_nr::SYS_fdatasync),
+        ("SYNC_FILE_RANGE", header_nr::SYS_sync_file_range),
+        ("FTRUNCATE", header_nr::SYS_ftruncate),
+        ("LSEEK", header_nr::SYS_lseek),
+        ("COPY_FILE_RANGE", header_nr::SYS_copy_file_range),
+        ("RENAMEAT2", header_nr::SYS_renameat2),
+        ("UNLINKAT", header_nr::SYS_unlinkat),
+        ("MKDIRAT", header_nr::SYS_mkdirat),
+        ("STATX", header_nr::SYS_statx),
+        ("GETDENTS64", header_nr::SYS_getdents64),
+        ("IOCTL", header_nr::SYS_ioctl),
+        ("MMAP", header_nr::SYS_mmap),
+        ("MREMAP", header_nr::SYS_mremap),
+        ("MUNMAP", header_nr::SYS_munmap),
+        ("MADVISE", header_nr::SYS_madvise),
+        ("MPROTECT", header_nr::SYS_mprotect),
+        ("FUTEX", header_nr::SYS_futex),
+        ("PPOLL", header_nr::SYS_ppoll),
+        ("PIDFD_OPEN", header_nr::SYS_pidfd_open),
+        ("WAITID", header_nr::SYS_waitid),
+        ("WAIT4", header_nr::SYS_wait4),
+        ("CLOCK_GETTIME", header_nr::SYS_clock_gettime),
+        ("CLOCK_NANOSLEEP", header_nr::SYS_clock_nanosleep),
+        ("CLONE3", header_nr::SYS_clone3),
+        ("EXIT", header_nr::SYS_exit),
+        ("EXIT_GROUP", header_nr::SYS_exit_group),
+        ("GETRANDOM", header_nr::SYS_getrandom),
+        ("IO_URING_SETUP", header_nr::SYS_io_uring_setup),
+        ("IO_URING_ENTER", header_nr::SYS_io_uring_enter),
+        ("IO_URING_REGISTER", header_nr::SYS_io_uring_register),
+        ("SOCKET", header_nr::SYS_socket),
+        ("CONNECT", header_nr::SYS_connect),
+        ("BIND", header_nr::SYS_bind),
+        ("LISTEN", header_nr::SYS_listen),
+        ("ACCEPT4", header_nr::SYS_accept4),
+        ("SENDMSG", header_nr::SYS_sendmsg),
+        ("RECVMSG", header_nr::SYS_recvmsg),
+        ("SHUTDOWN", header_nr::SYS_shutdown),
+        ("PIPE2", header_nr::SYS_pipe2),
+        ("EVENTFD2", header_nr::SYS_eventfd2),
+        ("PRCTL", header_nr::SYS_prctl),
+        ("SECCOMP", header_nr::SYS_seccomp),
+        ("RT_SIGACTION", header_nr::SYS_rt_sigaction),
+        ("RT_SIGPROCMASK", header_nr::SYS_rt_sigprocmask),
+        ("GETPID", header_nr::SYS_getpid),
+        ("KILL", header_nr::SYS_kill),
+        ("GETRUSAGE", header_nr::SYS_getrusage),
+        ("PERF_EVENT_OPEN", header_nr::SYS_perf_event_open),
+        ("SCHED_YIELD", header_nr::SYS_sched_yield),
+        ("INOTIFY_INIT1", header_nr::SYS_inotify_init1),
+        ("INOTIFY_ADD_WATCH", header_nr::SYS_inotify_add_watch),
+        ("INOTIFY_RM_WATCH", header_nr::SYS_inotify_rm_watch),
+        ("FANOTIFY_INIT", header_nr::SYS_fanotify_init),
+        ("FANOTIFY_MARK", header_nr::SYS_fanotify_mark),
+        ("LINKAT", header_nr::SYS_linkat),
+        ("SYMLINKAT", header_nr::SYS_symlinkat),
+        ("READLINKAT", header_nr::SYS_readlinkat),
+        ("FCHMOD", header_nr::SYS_fchmod),
+        ("FCHMODAT", header_nr::SYS_fchmodat),
+        ("UTIMENSAT", header_nr::SYS_utimensat),
+        ("FSTATFS", header_nr::SYS_fstatfs),
+        ("FLOCK", header_nr::SYS_flock),
+        ("EXECVEAT", header_nr::SYS_execveat),
+        ("SETSOCKOPT", header_nr::SYS_setsockopt),
+        ("LANDLOCK_CREATE_RULESET", header_nr::SYS_landlock_create_ruleset),
+        ("LANDLOCK_ADD_RULE", header_nr::SYS_landlock_add_rule),
+        ("LANDLOCK_RESTRICT_SELF", header_nr::SYS_landlock_restrict_self),
+        ("PRLIMIT64", header_nr::SYS_prlimit64),
+        ("IOPRIO_SET", header_nr::SYS_ioprio_set),
+        ("IOPRIO_GET", header_nr::SYS_ioprio_get),
+        ("RENAMEAT", header_nr::SYS_renameat),
+        ("NAME_TO_HANDLE_AT", header_nr::SYS_name_to_handle_at),
+        ("OPEN_BY_HANDLE_AT", header_nr::SYS_open_by_handle_at),
+        ("PIDFD_SEND_SIGNAL", header_nr::SYS_pidfd_send_signal),
+        ("GETTID", header_nr::SYS_gettid),
+        ("MEMBARRIER", header_nr::SYS_membarrier),
+        ("CLOSE_RANGE", header_nr::SYS_close_range),
+        ("MBIND", header_nr::SYS_mbind),
+        ("PROCESS_MADVISE", header_nr::SYS_process_madvise),
+        ("SOCKETPAIR", header_nr::SYS_socketpair),
+        ("GETSOCKNAME", header_nr::SYS_getsockname),
+        ("GETSOCKOPT", header_nr::SYS_getsockopt),
+        ("SENDMMSG", header_nr::SYS_sendmmsg),
+        ("RECVMMSG", header_nr::SYS_recvmmsg),
+        ("FCNTL", header_nr::SYS_fcntl),
+        ("DUP", header_nr::SYS_dup),
+        ("DUP3", header_nr::SYS_dup3),
+        ("PREADV", header_nr::SYS_preadv),
+        ("PWRITEV", header_nr::SYS_pwritev),
+        ("FALLOCATE", header_nr::SYS_fallocate),
+        ("MEMFD_CREATE", header_nr::SYS_memfd_create),
+        ("MINCORE", header_nr::SYS_mincore),
+        ("MSYNC", header_nr::SYS_msync),
+        ("UNAME", header_nr::SYS_uname),
+        ("GETUID", header_nr::SYS_getuid),
+        ("GETEUID", header_nr::SYS_geteuid),
+        ("GETPPID", header_nr::SYS_getppid),
+        ("GETPGID", header_nr::SYS_getpgid),
+        ("SETPGID", header_nr::SYS_setpgid),
+        ("SETSID", header_nr::SYS_setsid),
+        ("TGKILL", header_nr::SYS_tgkill),
+        ("SCHED_SETAFFINITY", header_nr::SYS_sched_setaffinity),
+        ("SCHED_GETAFFINITY", header_nr::SYS_sched_getaffinity),
+        ("SIGALTSTACK", header_nr::SYS_sigaltstack),
+        ("RT_SIGRETURN", header_nr::SYS_rt_sigreturn),
+        ("CLONE", header_nr::SYS_clone),
+        ("GETCWD", header_nr::SYS_getcwd),
+        ("CHDIR", header_nr::SYS_chdir),
+        ("UNSHARE", header_nr::SYS_unshare),
+        ("PROCESS_VM_READV", header_nr::SYS_process_vm_readv),
+        ("NEWFSTATAT", header_nr::SYS_newfstatat),
+        ("STATFS", header_nr::SYS_statfs),
+        ("MKNODAT", header_nr::SYS_mknodat),
+        ("FCHOWNAT", header_nr::SYS_fchownat),
+        ("SETXATTR", header_nr::SYS_setxattr),
+        ("REMOVEXATTR", header_nr::SYS_removexattr),
+        ("FGETXATTR", header_nr::SYS_fgetxattr),
+        ("FADVISE64", header_nr::SYS_fadvise64),
+        ("MOUNT", header_nr::SYS_mount),
+        ("UMOUNT2", header_nr::SYS_umount2),
+        ("GETPRIORITY", header_nr::SYS_getpriority),
+        ("SETPRIORITY", header_nr::SYS_setpriority),
+        ("SYSINFO", header_nr::SYS_sysinfo),
+        ("PWRITEV2", header_nr::SYS_pwritev2),
+        ("FUTEX_WAITV", header_nr::SYS_futex_waitv),
+        ("MEMFD_SECRET", header_nr::SYS_memfd_secret),
         ("CACHESTAT", 451),
-        ("MSEAL", libc::SYS_mseal),
-        ("GETEGID", libc::SYS_getegid),
-        ("CAPSET", libc::SYS_capset),
-        ("OPEN_TREE", libc::SYS_open_tree),
-        ("MOVE_MOUNT", libc::SYS_move_mount),
-        ("MOUNT_SETATTR", libc::SYS_mount_setattr),
-        ("PIVOT_ROOT", libc::SYS_pivot_root),
-        ("GETSID", libc::SYS_getsid),
-        ("GETCPU", libc::SYS_getcpu),
+        ("MSEAL", header_nr::SYS_mseal),
+        ("GETEGID", header_nr::SYS_getegid),
+        ("CAPSET", header_nr::SYS_capset),
+        ("OPEN_TREE", header_nr::SYS_open_tree),
+        ("MOVE_MOUNT", header_nr::SYS_move_mount),
+        ("MOUNT_SETATTR", header_nr::SYS_mount_setattr),
+        ("PIVOT_ROOT", header_nr::SYS_pivot_root),
+        ("GETSID", header_nr::SYS_getsid),
+        ("GETCPU", header_nr::SYS_getcpu),
     ];
     // Every row of the table is checked, and in the table's order: a call added to one and
     // not the other fails here.
-    assert_eq!(nr::TABLE.len(), libcs.len(), "a call is in one table and not the other");
-    for (&(name, number), &(libc_name, libcs)) in nr::TABLE.iter().zip(libcs) {
-        assert_eq!(name, libc_name, "the tables are in different orders");
-        assert_eq!(ok(libc::c_long::try_from(number)), libcs, "SYS_{name}");
+    assert_eq!(nr::TABLE.len(), expected.len(), "a call is in one table and not the other");
+    for (&(name, number), &(header_name, expected)) in nr::TABLE.iter().zip(expected) {
+        assert_eq!(name, header_name, "the tables are in different orders");
+        assert_eq!(ok(core::ffi::c_long::try_from(number)), expected, "SYS_{name}");
     }
 }
 
 #[test]
-fn the_constants_are_libcs() {
-    let open: &[(OpenFlags, libc::c_int, &str)] = &[
-        (OpenFlags::READ, libc::O_RDONLY, "O_RDONLY"),
-        (OpenFlags::WRITE, libc::O_WRONLY, "O_WRONLY"),
-        (OpenFlags::READ_WRITE, libc::O_RDWR, "O_RDWR"),
-        (OpenFlags::CREATE, libc::O_CREAT, "O_CREAT"),
-        (OpenFlags::EXCLUSIVE, libc::O_EXCL, "O_EXCL"),
-        (OpenFlags::NO_CONTROLLING_TTY, libc::O_NOCTTY, "O_NOCTTY"),
-        (OpenFlags::TRUNCATE, libc::O_TRUNC, "O_TRUNC"),
-        (OpenFlags::APPEND, libc::O_APPEND, "O_APPEND"),
-        (OpenFlags::NONBLOCK, libc::O_NONBLOCK, "O_NONBLOCK"),
-        (OpenFlags::DATA_SYNC, libc::O_DSYNC, "O_DSYNC"),
-        (OpenFlags::DIRECT, libc::O_DIRECT, "O_DIRECT"),
-        (OpenFlags::DIRECTORY, libc::O_DIRECTORY, "O_DIRECTORY"),
-        (OpenFlags::NO_FOLLOW, libc::O_NOFOLLOW, "O_NOFOLLOW"),
-        (OpenFlags::NO_ACCESS_TIME, libc::O_NOATIME, "O_NOATIME"),
-        (OpenFlags::CLOSE_ON_EXEC, libc::O_CLOEXEC, "O_CLOEXEC"),
-        (OpenFlags::PATH, libc::O_PATH, "O_PATH"),
+fn the_constants_match_headers() {
+    let open: &[(OpenFlags, core::ffi::c_int, &str)] = &[
+        (OpenFlags::READ, headers::O_RDONLY, "O_RDONLY"),
+        (OpenFlags::WRITE, headers::O_WRONLY, "O_WRONLY"),
+        (OpenFlags::READ_WRITE, headers::O_RDWR, "O_RDWR"),
+        (OpenFlags::CREATE, headers::O_CREAT, "O_CREAT"),
+        (OpenFlags::EXCLUSIVE, headers::O_EXCL, "O_EXCL"),
+        (OpenFlags::NO_CONTROLLING_TTY, headers::O_NOCTTY, "O_NOCTTY"),
+        (OpenFlags::TRUNCATE, headers::O_TRUNC, "O_TRUNC"),
+        (OpenFlags::APPEND, headers::O_APPEND, "O_APPEND"),
+        (OpenFlags::NONBLOCK, headers::O_NONBLOCK, "O_NONBLOCK"),
+        (OpenFlags::DATA_SYNC, headers::O_DSYNC, "O_DSYNC"),
+        (OpenFlags::DIRECT, headers::O_DIRECT, "O_DIRECT"),
+        (OpenFlags::DIRECTORY, headers::O_DIRECTORY, "O_DIRECTORY"),
+        (OpenFlags::NO_FOLLOW, headers::O_NOFOLLOW, "O_NOFOLLOW"),
+        (OpenFlags::NO_ACCESS_TIME, headers::O_NOATIME, "O_NOATIME"),
+        (OpenFlags::CLOSE_ON_EXEC, headers::O_CLOEXEC, "O_CLOEXEC"),
+        (OpenFlags::PATH, headers::O_PATH, "O_PATH"),
     ];
-    for &(ours, libcs, name) in open {
-        assert_eq!(i32::from_ne_bytes(ours.bits().to_ne_bytes()), libcs, "{name}");
+    for &(ours, expected, name) in open {
+        assert_eq!(i32::from_ne_bytes(ours.bits().to_ne_bytes()), expected, "{name}");
     }
-    assert_eq!(CWD.raw(), libc::AT_FDCWD);
-    assert_eq!(Resolve::BENEATH.bits(), libc::RESOLVE_BENEATH);
-    assert_eq!(Resolve::NO_MAGICLINKS.bits(), libc::RESOLVE_NO_MAGICLINKS);
-    assert_eq!(Resolve::NO_SYMLINKS.bits(), libc::RESOLVE_NO_SYMLINKS);
-    assert_eq!(Resolve::NO_XDEV.bits(), libc::RESOLVE_NO_XDEV);
-    assert_eq!(Resolve::IN_ROOT.bits(), libc::RESOLVE_IN_ROOT);
-    assert_eq!(RenameFlags::NO_REPLACE.bits(), libc::RENAME_NOREPLACE);
-    assert_eq!(RenameFlags::EXCHANGE.bits(), libc::RENAME_EXCHANGE);
-    assert_eq!(i32::from_ne_bytes(AtFlags::NO_FOLLOW.bits().to_ne_bytes()), libc::AT_SYMLINK_NOFOLLOW);
-    assert_eq!(i32::from_ne_bytes(AtFlags::EMPTY_PATH.bits().to_ne_bytes()), libc::AT_EMPTY_PATH);
-    assert_eq!(StatxMask::BASIC.bits(), libc::STATX_BASIC_STATS);
-    assert_eq!(StatxMask::SIZE.bits(), libc::STATX_SIZE);
-    assert_eq!(StatxMask::INO.bits(), libc::STATX_INO);
-    assert_eq!(StatxMask::MTIME.bits(), libc::STATX_MTIME);
-    assert_eq!(StatxMask::CTIME.bits(), libc::STATX_CTIME);
-    assert_eq!(StatxMask::BTIME.bits(), libc::STATX_BTIME);
-    assert_eq!(SyncRange::WRITE.bits(), libc::SYNC_FILE_RANGE_WRITE);
-    assert_eq!(SyncRange::WAIT_BEFORE.bits(), libc::SYNC_FILE_RANGE_WAIT_BEFORE);
-    assert_eq!(SyncRange::WAIT_AFTER.bits(), libc::SYNC_FILE_RANGE_WAIT_AFTER);
-    assert_eq!(i32::from_ne_bytes(Prot::READ.bits().to_ne_bytes()), libc::PROT_READ);
-    assert_eq!(i32::from_ne_bytes(Prot::WRITE.bits().to_ne_bytes()), libc::PROT_WRITE);
-    assert_eq!(i32::from_ne_bytes(Prot::EXEC.bits().to_ne_bytes()), libc::PROT_EXEC);
-    assert_eq!(i32::from_ne_bytes(MapFlags::SHARED.bits().to_ne_bytes()), libc::MAP_SHARED);
-    assert_eq!(i32::from_ne_bytes(MapFlags::PRIVATE.bits().to_ne_bytes()), libc::MAP_PRIVATE);
-    assert_eq!(i32::from_ne_bytes(MapFlags::FIXED.bits().to_ne_bytes()), libc::MAP_FIXED);
-    assert_eq!(i32::from_ne_bytes(MapFlags::ANONYMOUS.bits().to_ne_bytes()), libc::MAP_ANONYMOUS);
-    assert_eq!(i32::from_ne_bytes(MapFlags::NO_RESERVE.bits().to_ne_bytes()), libc::MAP_NORESERVE);
-    assert_eq!(i32::from_ne_bytes(MapFlags::POPULATE.bits().to_ne_bytes()), libc::MAP_POPULATE);
-    assert_eq!(i32::from_ne_bytes(MapFlags::STACK.bits().to_ne_bytes()), libc::MAP_STACK);
-    assert_eq!(i32::from_ne_bytes(MapFlags::FIXED_NO_REPLACE.bits().to_ne_bytes()), libc::MAP_FIXED_NOREPLACE);
-    assert_eq!(PollEvents::IN.bits(), libc::POLLIN);
-    assert_eq!(PollEvents::OUT.bits(), libc::POLLOUT);
-    assert_eq!(PollEvents::ERR.bits(), libc::POLLERR);
-    assert_eq!(PollEvents::HUP.bits(), libc::POLLHUP);
-    assert_eq!(PollEvents::NVAL.bits(), libc::POLLNVAL);
-    assert_eq!(i32::from_ne_bytes(WaitOptions::NO_HANG.bits().to_ne_bytes()), libc::WNOHANG);
-    assert_eq!(i32::from_ne_bytes(WaitOptions::EXITED.bits().to_ne_bytes()), libc::WEXITED);
-    assert_eq!(i32::from_ne_bytes(WaitOptions::NO_WAIT.bits().to_ne_bytes()), libc::WNOWAIT);
-    assert_eq!(CloneFlags::PIDFD.bits(), u64::from(u32::from_ne_bytes(libc::CLONE_PIDFD.to_ne_bytes())));
-    // `libc::CLONE_CLEAR_SIGHAND` and `libc::CLONE_INTO_CGROUP` are typed as `c_int` in `libc`,
-    // truncating `0x1_0000_0000` and `0x2_0000_0000` to 0.
+    assert_eq!(CWD.raw(), headers::AT_FDCWD);
+    assert_eq!(Resolve::BENEATH.bits(), headers::RESOLVE_BENEATH);
+    assert_eq!(Resolve::NO_MAGICLINKS.bits(), headers::RESOLVE_NO_MAGICLINKS);
+    assert_eq!(Resolve::NO_SYMLINKS.bits(), headers::RESOLVE_NO_SYMLINKS);
+    assert_eq!(Resolve::NO_XDEV.bits(), headers::RESOLVE_NO_XDEV);
+    assert_eq!(Resolve::IN_ROOT.bits(), headers::RESOLVE_IN_ROOT);
+    assert_eq!(RenameFlags::NO_REPLACE.bits(), headers::RENAME_NOREPLACE);
+    assert_eq!(RenameFlags::EXCHANGE.bits(), headers::RENAME_EXCHANGE);
+    assert_eq!(i32::from_ne_bytes(AtFlags::NO_FOLLOW.bits().to_ne_bytes()), headers::AT_SYMLINK_NOFOLLOW);
+    assert_eq!(i32::from_ne_bytes(AtFlags::EMPTY_PATH.bits().to_ne_bytes()), headers::AT_EMPTY_PATH);
+    assert_eq!(StatxMask::BASIC.bits(), headers::STATX_BASIC_STATS);
+    assert_eq!(StatxMask::SIZE.bits(), headers::STATX_SIZE);
+    assert_eq!(StatxMask::INO.bits(), headers::STATX_INO);
+    assert_eq!(StatxMask::MTIME.bits(), headers::STATX_MTIME);
+    assert_eq!(StatxMask::CTIME.bits(), headers::STATX_CTIME);
+    assert_eq!(StatxMask::BTIME.bits(), headers::STATX_BTIME);
+    assert_eq!(SyncRange::WRITE.bits(), headers::SYNC_FILE_RANGE_WRITE);
+    assert_eq!(SyncRange::WAIT_BEFORE.bits(), headers::SYNC_FILE_RANGE_WAIT_BEFORE);
+    assert_eq!(SyncRange::WAIT_AFTER.bits(), headers::SYNC_FILE_RANGE_WAIT_AFTER);
+    assert_eq!(i32::from_ne_bytes(Prot::READ.bits().to_ne_bytes()), headers::PROT_READ);
+    assert_eq!(i32::from_ne_bytes(Prot::WRITE.bits().to_ne_bytes()), headers::PROT_WRITE);
+    assert_eq!(i32::from_ne_bytes(Prot::EXEC.bits().to_ne_bytes()), headers::PROT_EXEC);
+    assert_eq!(i32::from_ne_bytes(MapFlags::SHARED.bits().to_ne_bytes()), headers::MAP_SHARED);
+    assert_eq!(i32::from_ne_bytes(MapFlags::PRIVATE.bits().to_ne_bytes()), headers::MAP_PRIVATE);
+    assert_eq!(i32::from_ne_bytes(MapFlags::FIXED.bits().to_ne_bytes()), headers::MAP_FIXED);
+    assert_eq!(i32::from_ne_bytes(MapFlags::ANONYMOUS.bits().to_ne_bytes()), headers::MAP_ANONYMOUS);
+    assert_eq!(i32::from_ne_bytes(MapFlags::NO_RESERVE.bits().to_ne_bytes()), headers::MAP_NORESERVE);
+    assert_eq!(i32::from_ne_bytes(MapFlags::POPULATE.bits().to_ne_bytes()), headers::MAP_POPULATE);
+    assert_eq!(i32::from_ne_bytes(MapFlags::STACK.bits().to_ne_bytes()), headers::MAP_STACK);
+    assert_eq!(i32::from_ne_bytes(MapFlags::FIXED_NO_REPLACE.bits().to_ne_bytes()), headers::MAP_FIXED_NOREPLACE);
+    assert_eq!(PollEvents::IN.bits(), headers::POLLIN);
+    assert_eq!(PollEvents::OUT.bits(), headers::POLLOUT);
+    assert_eq!(PollEvents::ERR.bits(), headers::POLLERR);
+    assert_eq!(PollEvents::HUP.bits(), headers::POLLHUP);
+    assert_eq!(PollEvents::NVAL.bits(), headers::POLLNVAL);
+    assert_eq!(i32::from_ne_bytes(WaitOptions::NO_HANG.bits().to_ne_bytes()), headers::WNOHANG);
+    assert_eq!(i32::from_ne_bytes(WaitOptions::EXITED.bits().to_ne_bytes()), headers::WEXITED);
+    assert_eq!(i32::from_ne_bytes(WaitOptions::NO_WAIT.bits().to_ne_bytes()), headers::WNOWAIT);
+    assert_eq!(CloneFlags::PIDFD.bits(), u64::from(u32::from_ne_bytes(headers::CLONE_PIDFD.to_ne_bytes())));
+    // linux/sched.h defines the upper clone3 flags with 64-bit width.
     assert_eq!(CloneFlags::CLEAR_SIGHAND.bits(), 0x1_0000_0000u64);
     assert_eq!(CloneFlags::INTO_CGROUP.bits(), 0x2_0000_0000u64);
-    assert_eq!(i32::from_ne_bytes(SockFlags::NONBLOCK.bits().to_ne_bytes()), libc::SOCK_NONBLOCK);
-    assert_eq!(i32::from_ne_bytes(SockFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::SOCK_CLOEXEC);
-    assert_eq!(i32::from_ne_bytes(MsgFlags::DONT_WAIT.bits().to_ne_bytes()), libc::MSG_DONTWAIT);
-    assert_eq!(i32::from_ne_bytes(MsgFlags::NO_SIGNAL.bits().to_ne_bytes()), libc::MSG_NOSIGNAL);
-    assert_eq!(i32::from_ne_bytes(MsgFlags::PEEK.bits().to_ne_bytes()), libc::MSG_PEEK);
-    assert_eq!(i32::from_ne_bytes(MsgFlags::WAIT_ALL.bits().to_ne_bytes()), libc::MSG_WAITALL);
-    assert_eq!(i32::from_ne_bytes(PipeFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::O_CLOEXEC);
-    assert_eq!(i32::from_ne_bytes(EventFlags::NONBLOCK.bits().to_ne_bytes()), libc::EFD_NONBLOCK);
-    assert_eq!(i32::from_ne_bytes(EventFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::EFD_CLOEXEC);
-    assert_eq!(i32::from_ne_bytes(EventFlags::SEMAPHORE.bits().to_ne_bytes()), libc::EFD_SEMAPHORE);
-    assert_eq!(RandomFlags::NONBLOCK.bits(), libc::GRND_NONBLOCK);
-    assert_eq!(i32::from(ETIME.raw()), libc::ETIME);
+    assert_eq!(i32::from_ne_bytes(SockFlags::NONBLOCK.bits().to_ne_bytes()), headers::SOCK_NONBLOCK);
+    assert_eq!(i32::from_ne_bytes(SockFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), headers::SOCK_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::DONT_WAIT.bits().to_ne_bytes()), headers::MSG_DONTWAIT);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::NO_SIGNAL.bits().to_ne_bytes()), headers::MSG_NOSIGNAL);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::PEEK.bits().to_ne_bytes()), headers::MSG_PEEK);
+    assert_eq!(i32::from_ne_bytes(MsgFlags::WAIT_ALL.bits().to_ne_bytes()), headers::MSG_WAITALL);
+    assert_eq!(i32::from_ne_bytes(PipeFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), headers::O_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(EventFlags::NONBLOCK.bits().to_ne_bytes()), headers::EFD_NONBLOCK);
+    assert_eq!(i32::from_ne_bytes(EventFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), headers::EFD_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(EventFlags::SEMAPHORE.bits().to_ne_bytes()), headers::EFD_SEMAPHORE);
+    assert_eq!(RandomFlags::NONBLOCK.bits(), headers::GRND_NONBLOCK);
+    assert_eq!(i32::from(ETIME.raw()), header_errno::ETIME);
 }
 
 #[test]
 fn the_layouts_are_the_kernels() {
+    // linux/stat.h, openat2.h, time.h, poll.h, resource.h, sched.h, fs.h, io_uring.h,
+    // filter.h, un.h, in.h, in6.h, uio.h and asm/signal.h (kernel sigset_t).
     assert_eq!(size_of::<Statx>(), 256);
-    assert_eq!(size_of::<Statx>(), size_of::<libc::statx>());
-    assert_eq!(core::mem::offset_of!(Statx, ino), core::mem::offset_of!(libc::statx, stx_ino));
-    assert_eq!(core::mem::offset_of!(Statx, size), core::mem::offset_of!(libc::statx, stx_size));
-    assert_eq!(core::mem::offset_of!(Statx, mtime), core::mem::offset_of!(libc::statx, stx_mtime));
-    assert_eq!(core::mem::offset_of!(Statx, ctime), core::mem::offset_of!(libc::statx, stx_ctime));
-    assert_eq!(core::mem::offset_of!(Statx, mnt_id), core::mem::offset_of!(libc::statx, stx_mnt_id));
-    assert_eq!(size_of::<OpenHow>(), size_of::<libc::open_how>());
-    assert_eq!(size_of::<Timespec>(), size_of::<libc::timespec>());
-    assert_eq!(size_of::<PollFd>(), size_of::<libc::pollfd>());
-    assert_eq!(size_of::<Rusage>(), size_of::<libc::rusage>());
+    assert_eq!(core::mem::offset_of!(Statx, ino), 32);
+    assert_eq!(core::mem::offset_of!(Statx, size), 40);
+    assert_eq!(core::mem::offset_of!(Statx, mtime), 112);
+    assert_eq!(core::mem::offset_of!(Statx, ctime), 96);
+    assert_eq!(core::mem::offset_of!(Statx, mnt_id), 144);
+    assert_eq!(size_of::<OpenHow>(), 24);
+    assert_eq!(size_of::<Timespec>(), 16);
+    assert_eq!(size_of::<PollFd>(), 8);
+    assert_eq!(size_of::<Rusage>(), 144);
     assert_eq!(size_of::<CloneArgs>(), 88);
-    assert_eq!(size_of::<CloneRange>(), size_of::<libc::file_clone_range>());
+    assert_eq!(size_of::<CloneRange>(), 32);
     assert_eq!(size_of::<UringParams>(), 120);
-    assert_eq!(size_of::<SockFilter>(), size_of::<libc::sock_filter>());
-    assert_eq!(size_of::<UnixAddr>(), size_of::<libc::sockaddr_un>());
-    assert_eq!(size_of::<V4Addr>(), size_of::<libc::sockaddr_in>());
-    assert_eq!(core::mem::align_of::<V4Addr>(), core::mem::align_of::<libc::sockaddr_in>());
-    assert_eq!(size_of::<V6Addr>(), size_of::<libc::sockaddr_in6>());
-    assert_eq!(size_of::<IoSlice<'_>>(), size_of::<libc::iovec>());
+    assert_eq!(size_of::<SockFilter>(), 8);
+    assert_eq!(size_of::<UnixAddr>(), 110);
+    assert_eq!(size_of::<V4Addr>(), 16);
+    assert_eq!(core::mem::align_of::<V4Addr>(), 4);
+    assert_eq!(size_of::<V6Addr>(), 28);
+    assert_eq!(size_of::<IoSlice<'_>>(), 16);
     assert_eq!(size_of::<SigSet>(), 8);
 }
 
@@ -366,80 +368,80 @@ fn an_errno_round_trips() {
 }
 
 #[test]
-fn the_errno_table_is_libcs() {
-    let libcs: &[(Errno, libc::c_int)] = &[
-        (Errno::Perm, libc::EPERM),
-        (Errno::NoEnt, libc::ENOENT),
-        (Errno::Srch, libc::ESRCH),
-        (Errno::Intr, libc::EINTR),
-        (Errno::Io, libc::EIO),
-        (Errno::Nxio, libc::ENXIO),
-        (Errno::TooBig, libc::E2BIG),
-        (Errno::NoExec, libc::ENOEXEC),
-        (Errno::BadF, libc::EBADF),
-        (Errno::Child, libc::ECHILD),
-        (Errno::Again, libc::EAGAIN),
-        (Errno::NoMem, libc::ENOMEM),
-        (Errno::Acces, libc::EACCES),
-        (Errno::Fault, libc::EFAULT),
-        (Errno::Busy, libc::EBUSY),
-        (Errno::Exist, libc::EEXIST),
-        (Errno::XDev, libc::EXDEV),
-        (Errno::NoDev, libc::ENODEV),
-        (Errno::NotDir, libc::ENOTDIR),
-        (Errno::IsDir, libc::EISDIR),
-        (Errno::Inval, libc::EINVAL),
-        (Errno::NFile, libc::ENFILE),
-        (Errno::MFile, libc::EMFILE),
-        (Errno::NoTty, libc::ENOTTY),
-        (Errno::TxtBsy, libc::ETXTBSY),
-        (Errno::FBig, libc::EFBIG),
-        (Errno::NoSpc, libc::ENOSPC),
-        (Errno::SPipe, libc::ESPIPE),
-        (Errno::RoFs, libc::EROFS),
-        (Errno::MLink, libc::EMLINK),
-        (Errno::Pipe, libc::EPIPE),
-        (Errno::Range, libc::ERANGE),
-        (Errno::Deadlk, libc::EDEADLK),
-        (Errno::NameTooLong, libc::ENAMETOOLONG),
-        (Errno::NoLck, libc::ENOLCK),
-        (Errno::NoSys, libc::ENOSYS),
-        (Errno::NotEmpty, libc::ENOTEMPTY),
-        (Errno::Loop, libc::ELOOP),
-        (Errno::Overflow, libc::EOVERFLOW),
-        (Errno::NotSock, libc::ENOTSOCK),
-        (Errno::MsgSize, libc::EMSGSIZE),
-        (Errno::ProtoNoSupport, libc::EPROTONOSUPPORT),
-        (Errno::OpNotSupp, libc::EOPNOTSUPP),
-        (Errno::AfNoSupport, libc::EAFNOSUPPORT),
-        (Errno::AddrInUse, libc::EADDRINUSE),
-        (Errno::AddrNotAvail, libc::EADDRNOTAVAIL),
-        (Errno::NetDown, libc::ENETDOWN),
-        (Errno::NetUnreach, libc::ENETUNREACH),
-        (Errno::ConnAborted, libc::ECONNABORTED),
-        (Errno::ConnReset, libc::ECONNRESET),
-        (Errno::NoBufs, libc::ENOBUFS),
-        (Errno::IsConn, libc::EISCONN),
-        (Errno::NotConn, libc::ENOTCONN),
-        (Errno::TimedOut, libc::ETIMEDOUT),
-        (Errno::ConnRefused, libc::ECONNREFUSED),
-        (Errno::HostUnreach, libc::EHOSTUNREACH),
-        (Errno::Already, libc::EALREADY),
-        (Errno::InProgress, libc::EINPROGRESS),
-        (Errno::Stale, libc::ESTALE),
-        (Errno::DQuot, libc::EDQUOT),
-        (Errno::Canceled, libc::ECANCELED),
-        (Errno::NoData, libc::ENODATA),
-        (Errno::Proto, libc::EPROTO),
-        (Errno::NoProtoOpt, libc::ENOPROTOOPT),
-        (Errno::HostDown, libc::EHOSTDOWN),
-        (Errno::NoNet, libc::ENONET),
+fn the_errno_table_matches_headers() {
+    let expected: &[(Errno, core::ffi::c_int)] = &[
+        (Errno::Perm, header_errno::EPERM),
+        (Errno::NoEnt, header_errno::ENOENT),
+        (Errno::Srch, header_errno::ESRCH),
+        (Errno::Intr, header_errno::EINTR),
+        (Errno::Io, header_errno::EIO),
+        (Errno::Nxio, header_errno::ENXIO),
+        (Errno::TooBig, header_errno::E2BIG),
+        (Errno::NoExec, header_errno::ENOEXEC),
+        (Errno::BadF, header_errno::EBADF),
+        (Errno::Child, header_errno::ECHILD),
+        (Errno::Again, header_errno::EAGAIN),
+        (Errno::NoMem, header_errno::ENOMEM),
+        (Errno::Acces, header_errno::EACCES),
+        (Errno::Fault, header_errno::EFAULT),
+        (Errno::Busy, header_errno::EBUSY),
+        (Errno::Exist, header_errno::EEXIST),
+        (Errno::XDev, header_errno::EXDEV),
+        (Errno::NoDev, header_errno::ENODEV),
+        (Errno::NotDir, header_errno::ENOTDIR),
+        (Errno::IsDir, header_errno::EISDIR),
+        (Errno::Inval, header_errno::EINVAL),
+        (Errno::NFile, header_errno::ENFILE),
+        (Errno::MFile, header_errno::EMFILE),
+        (Errno::NoTty, header_errno::ENOTTY),
+        (Errno::TxtBsy, header_errno::ETXTBSY),
+        (Errno::FBig, header_errno::EFBIG),
+        (Errno::NoSpc, header_errno::ENOSPC),
+        (Errno::SPipe, header_errno::ESPIPE),
+        (Errno::RoFs, header_errno::EROFS),
+        (Errno::MLink, header_errno::EMLINK),
+        (Errno::Pipe, header_errno::EPIPE),
+        (Errno::Range, header_errno::ERANGE),
+        (Errno::Deadlk, header_errno::EDEADLK),
+        (Errno::NameTooLong, header_errno::ENAMETOOLONG),
+        (Errno::NoLck, header_errno::ENOLCK),
+        (Errno::NoSys, header_errno::ENOSYS),
+        (Errno::NotEmpty, header_errno::ENOTEMPTY),
+        (Errno::Loop, header_errno::ELOOP),
+        (Errno::Overflow, header_errno::EOVERFLOW),
+        (Errno::NotSock, header_errno::ENOTSOCK),
+        (Errno::MsgSize, header_errno::EMSGSIZE),
+        (Errno::ProtoNoSupport, header_errno::EPROTONOSUPPORT),
+        (Errno::OpNotSupp, header_errno::EOPNOTSUPP),
+        (Errno::AfNoSupport, header_errno::EAFNOSUPPORT),
+        (Errno::AddrInUse, header_errno::EADDRINUSE),
+        (Errno::AddrNotAvail, header_errno::EADDRNOTAVAIL),
+        (Errno::NetDown, header_errno::ENETDOWN),
+        (Errno::NetUnreach, header_errno::ENETUNREACH),
+        (Errno::ConnAborted, header_errno::ECONNABORTED),
+        (Errno::ConnReset, header_errno::ECONNRESET),
+        (Errno::NoBufs, header_errno::ENOBUFS),
+        (Errno::IsConn, header_errno::EISCONN),
+        (Errno::NotConn, header_errno::ENOTCONN),
+        (Errno::TimedOut, header_errno::ETIMEDOUT),
+        (Errno::ConnRefused, header_errno::ECONNREFUSED),
+        (Errno::HostUnreach, header_errno::EHOSTUNREACH),
+        (Errno::Already, header_errno::EALREADY),
+        (Errno::InProgress, header_errno::EINPROGRESS),
+        (Errno::Stale, header_errno::ESTALE),
+        (Errno::DQuot, header_errno::EDQUOT),
+        (Errno::Canceled, header_errno::ECANCELED),
+        (Errno::NoData, header_errno::ENODATA),
+        (Errno::Proto, header_errno::EPROTO),
+        (Errno::NoProtoOpt, header_errno::ENOPROTOOPT),
+        (Errno::HostDown, header_errno::EHOSTDOWN),
+        (Errno::NoNet, header_errno::ENONET),
         // On Linux `ENOTSUP == EOPNOTSUPP`, so `Errno::NotSup` holds the sentinel `65535`.
         (Errno::NotSup, 65535),
     ];
-    assert_eq!(libcs.len(), Errno::LISTED.len(), "an error is in one table and not the other");
-    for &(errno, libcs) in libcs {
-        assert_eq!(libc::c_int::from(errno.raw()), libcs, "{}", errno.name());
+    assert_eq!(expected.len(), Errno::LISTED.len(), "an error is in one table and not the other");
+    for &(errno, expected) in expected {
+        assert_eq!(core::ffi::c_int::from(errno.raw()), expected, "{}", errno.name());
     }
 }
 
@@ -457,7 +459,7 @@ fn a_file_is_written_read_renamed_and_removed() {
     // libc reads the same bytes through the same descriptor.
     let mut libcs = [0u8; 32];
     // SAFETY: a live buffer of the length passed.
-    let n = unsafe { libc::pread(file.fd().raw(), libcs.as_mut_ptr().cast(), libcs.len(), 0) };
+    let n = unsafe { headers::pread(file.fd().raw(), libcs.as_mut_ptr().cast(), libcs.len(), 0) };
     assert_eq!((n, &libcs[..13]), (13, &back[..13]));
     assert_eq!(fsync(file.fd()), Ok(()));
     assert_eq!(fdatasync(file.fd()), Ok(()));
@@ -467,8 +469,8 @@ fn a_file_is_written_read_renamed_and_removed() {
     let ours = ok(statx(file.fd(), Path::EMPTY, AtFlags::EMPTY_PATH, StatxMask::BASIC));
     // SAFETY: all-zero bytes is a valid `stat`, which `fstat` fills.
     let theirs = unsafe {
-        let mut stat: libc::stat = core::mem::zeroed();
-        assert_eq!(libc::fstat(file.fd().raw(), &mut stat), 0);
+        let mut stat: headers::Stat = core::mem::zeroed();
+        assert_eq!(headers::fstat(file.fd().raw(), &mut stat), 0);
         stat
     };
     assert_eq!(ours.size, 5);
@@ -488,7 +490,7 @@ fn a_file_is_written_read_renamed_and_removed() {
     // SAFETY: a live NUL-terminated path and the mode_t required by O_CREAT. Any successful
     // open returns an unowned descriptor, transferred immediately to OwnedFd.
     let result = unsafe {
-        let fd = libc::openat(scratch.fd().raw(), c"a".as_ptr(), libc::O_CREAT | libc::O_EXCL, 0o644u32);
+        let fd = headers::openat(scratch.fd().raw(), c"a".as_ptr(), headers::O_CREAT | headers::O_EXCL, 0o644u32);
         if fd < 0 { Err(libc_errno()) } else { Ok(OwnedFd::from_raw(fd)) }
     };
     assert_eq!(result.unwrap_err(), Errno::Exist);
@@ -570,7 +572,7 @@ fn a_files_data_is_found_and_copied_in_the_kernel() {
     assert_eq!(pwrite(from.fd(), &[7u8; 4096], AT), Ok(4096));
     // SAFETY: both calls take numbers and no memory.
     let (data, hole) = unsafe {
-        (libc::lseek(from.fd().raw(), 0, libc::SEEK_DATA), libc::lseek(from.fd().raw(), i64::from_ne_bytes(AT.to_ne_bytes()), libc::SEEK_HOLE))
+        (headers::lseek(from.fd().raw(), 0, headers::SEEK_DATA), headers::lseek(from.fd().raw(), i64::from_ne_bytes(AT.to_ne_bytes()), headers::SEEK_HOLE))
     };
     let first = ok(lseek(from.fd(), 0, Whence::Data));
     assert_eq!(i64::from_ne_bytes(first.to_ne_bytes()), data, "the first data is where libc finds it");
@@ -643,7 +645,7 @@ fn memory_is_mapped_protected_advised_and_unmapped() {
         assert_eq!(mprotect(at, page, Prot::READ | Prot::WRITE), Ok(()));
         // A length of 0 is refused, as libc's call is.
         assert_eq!(munmap(at, 0), Err(Errno::Inval));
-        assert_eq!(libc::munmap(at.as_ptr().cast(), 0), -1);
+        assert_eq!(headers::munmap(at.as_ptr().cast(), 0), -1);
         assert_eq!(libc_errno(), Errno::Inval);
         assert_eq!(munmap(at, len), Ok(()));
     }
@@ -656,15 +658,15 @@ fn monotonic() -> Duration {
 #[test]
 fn the_clock_is_libcs_and_does_not_go_back() {
     let before = monotonic();
-    let mut libcs = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut libcs = headers::Timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a timespec for the call to write.
-    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut libcs) }, 0);
+    assert_eq!(unsafe { headers::clock_gettime(headers::CLOCK_MONOTONIC, &mut libcs) }, 0);
     let libcs = Duration::new(ok(u64::try_from(libcs.tv_sec)), ok(u32::try_from(libcs.tv_nsec)));
     let after = monotonic();
     assert!(before <= libcs && libcs <= after, "{before:?} <= {libcs:?} <= {after:?}");
     let wall = ok(clock_gettime(ClockId::Realtime));
     // SAFETY: a null pointer asks only for the return value.
-    let libcs = unsafe { libc::time(core::ptr::null_mut()) };
+    let libcs = unsafe { headers::time(core::ptr::null_mut()) };
     assert!((wall.sec - i64::from(libcs)).abs() <= 2);
 }
 
@@ -731,9 +733,9 @@ fn a_poll_ends_at_its_time_and_is_ready_once_written() {
     assert_eq!(ppoll(&mut fds, Some(Timespec::from_duration(Duration::from_secs(60))), Some(SigSet::EMPTY)), Ok(1));
     assert!(fds[0].found().contains(PollEvents::IN));
     // libc's poll of the same descriptor agrees.
-    let mut libcs = libc::pollfd { fd: read_end.fd().raw(), events: libc::POLLIN, revents: 0 };
+    let mut libcs = headers::PollFd { fd: read_end.fd().raw(), events: headers::POLLIN, revents: 0 };
     // SAFETY: one live pollfd.
-    assert_eq!(unsafe { libc::poll(&mut libcs, 1, 0) }, 1);
+    assert_eq!(unsafe { headers::poll(&mut libcs, 1, 0) }, 1);
     assert_eq!(libcs.revents, fds[0].found().bits());
     let mut byte = [0u8; 1];
     assert_eq!(read(read_end.fd(), &mut byte), Ok(1));
@@ -760,7 +762,7 @@ fn a_child_by_clone3_is_waited_for_and_reaped() {
     let args = CloneArgs {
         flags: CloneFlags::PIDFD.bits(),
         pidfd: crate::usize_to_u64(core::ptr::from_mut(&mut pidfd).expose_provenance()),
-        exit_signal: u64::from(u32::from_ne_bytes(libc::SIGCHLD.to_ne_bytes())),
+        exit_signal: u64::from(u32::from_ne_bytes(headers::SIGCHLD.to_ne_bytes())),
         ..CloneArgs::default()
     };
     // SAFETY: the child calls only `exit_group`, which is async-signal-safe; `pidfd` is a
@@ -813,13 +815,15 @@ fn a_killed_child_is_reaped_with_its_signal() {
         Started::Parent { pid, .. } => pid,
     };
     assert_eq!(wait4_now(pid).map(|it| it.map(|_| ())), Ok(None), "a running child is not reaped");
-    assert_eq!(kill(pid, u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes())), Ok(()));
+    assert_eq!(kill(pid, u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes())), Ok(()));
     let pidfd = ok(pidfd_open(pid));
     let mut fds = [PollFd::new(pidfd.fd(), PollEvents::IN)];
     assert_eq!(ppoll(&mut fds, Some(Timespec::from_duration(Duration::from_secs(60))), None), Ok(1));
     let Some((status, _rusage)) = ok(wait4_now(pid)) else { panic!("a killed child that polled exited") };
-    assert!(libc::WIFSIGNALED(status));
-    assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+    // sys/wait.h: the low seven bits distinguish a signal from exit (0) and stop (127).
+    let signal = status & 0x7f;
+    assert!((1..127).contains(&signal));
+    assert_eq!(signal, headers::SIGKILL);
     assert_eq!(kill(pid, 0), Err(Errno::Srch));
 }
 
@@ -864,7 +868,7 @@ fn a_stream_is_sent_and_received_over_a_unix_socket() {
 
 #[test]
 fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
-    let usr1 = u32::from_ne_bytes(libc::SIGUSR1.to_ne_bytes());
+    let usr1 = u32::from_ne_bytes(headers::SIGUSR1.to_ne_bytes());
     let before = ok(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY.with(usr1)));
     let blocked = ok(rt_sigprocmask(MaskHow::Set, before));
     assert_eq!(blocked, before.with(usr1));
@@ -872,9 +876,9 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
     assert_eq!(ok(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY.with(usr1))), before);
     // SAFETY: a zeroed `sigset_t` is valid, and the call fills it.
     let libcs_has = unsafe {
-        let mut set: libc::sigset_t = core::mem::zeroed();
-        assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, core::ptr::null(), &mut set), 0);
-        libc::sigismember(&set, libc::SIGUSR1)
+        let mut set: signals::sigset_t = core::mem::zeroed();
+        assert_eq!(signals::pthread_sigmask(headers::SIG_SETMASK, core::ptr::null(), &mut set), 0);
+        signals::sigismember(&set, headers::SIGUSR1)
     };
     assert_eq!(libcs_has, 1);
     ok(rt_sigprocmask(MaskHow::Set, before));
@@ -887,11 +891,11 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
         // SAFETY: sigaction is async-signal-safe. Null requests a query into a writable
         // integer/pointer record, and the handler is inspected only on success.
         unsafe {
-            let mut old: libc::sigaction = core::mem::zeroed();
-            if libc::sigaction(libc::SIGUSR1, core::ptr::null(), &mut old) != 0 {
+            let mut old: signals::sigaction = core::mem::zeroed();
+            if signals::sigaction(headers::SIGUSR1, core::ptr::null(), &mut old) != 0 {
                 return 2;
             }
-            if old.sa_sigaction != libc::SIG_IGN {
+            if old.sa_sigaction != headers::SIG_IGN {
                 return 3;
             }
         }
@@ -901,7 +905,7 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
         0
     });
     assert_eq!(status, 0, "SIGUSR1 disposition check {status} failed");
-    assert_eq!(rt_sigaction(u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes()), Disposition::Ignore), Err(Errno::Inval));
+    assert_eq!(rt_sigaction(u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes()), Disposition::Ignore), Err(Errno::Inval));
 }
 
 #[test]
@@ -910,7 +914,7 @@ fn a_thread_is_named() {
         assert_eq!(prctl(Prctl::Name(c"blaze-sys-test")), Ok(()));
         let mut name = [0u8; 16];
         // SAFETY: PR_GET_NAME writes at most 16 bytes. Supply all four unsigned long slots.
-        let result = unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr().expose_provenance(), 0usize, 0usize, 0usize) };
+        let result = unsafe { headers::prctl(headers::PR_GET_NAME, name.as_mut_ptr().expose_provenance(), 0usize, 0usize, 0usize) };
         assert_eq!(result, 0);
         assert_eq!(&name[..15], b"blaze-sys-test\0");
         assert_eq!(super::thread_name().map(|ours| ours == name), Ok(true));
@@ -1002,9 +1006,9 @@ fn a_ring_is_set_up_and_entered() {
 fn the_meters_counters_are_this_threads() {
     let mine = ok(getrusage(Who::Thread));
     // SAFETY: Linux rusage contains only integer counters and integer time fields.
-    let mut oracle: libc::rusage = unsafe { core::mem::zeroed() };
+    let mut oracle: headers::Rusage = unsafe { core::mem::zeroed() };
     // SAFETY: getrusage writes a single rusage to the exclusive local.
-    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut oracle) }, 0);
+    assert_eq!(unsafe { headers::getrusage(headers::RUSAGE_THREAD, &raw mut oracle) }, 0);
     // `rest` is `ru_ixrss` on: `ru_minflt` is its fourth.
     assert!(oracle.ru_minflt >= mine.rest[3], "the oracle reads after: its minor faults are no fewer");
     let busy = ok(std::thread::spawn(|| {
@@ -1045,131 +1049,131 @@ fn a_raw_result_is_a_value_or_an_errno() {
     // A bad descriptor, by both routes.
     assert_eq!(fsync(Fd::new(-1)), Err(Errno::BadF));
     // SAFETY: the call takes a number.
-    assert_eq!(unsafe { libc::fsync(-1) }, -1);
+    assert_eq!(unsafe { headers::fsync(-1) }, -1);
     assert_eq!(libc_errno(), Errno::BadF);
 }
 
-/// The flags of the 2026-11-20 calls (inotify, fanotify, links, times, locks) are libc's.
+/// The flags of the 2026-11-20 calls (inotify, fanotify, links, times, locks) match the UAPI headers.
 #[test]
-fn the_notify_link_and_lock_constants_are_libcs() {
-    assert_eq!(i32::from_ne_bytes(AtFlags::FOLLOW.bits().to_ne_bytes()), libc::AT_SYMLINK_FOLLOW);
-    assert_eq!(i32::from_ne_bytes(InotifyFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::IN_CLOEXEC);
-    assert_eq!(i32::from_ne_bytes(InotifyFlags::NONBLOCK.bits().to_ne_bytes()), libc::IN_NONBLOCK);
+fn the_notify_link_and_lock_constants_match_headers() {
+    assert_eq!(i32::from_ne_bytes(AtFlags::FOLLOW.bits().to_ne_bytes()), headers::AT_SYMLINK_FOLLOW);
+    assert_eq!(i32::from_ne_bytes(InotifyFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()), headers::IN_CLOEXEC);
+    assert_eq!(i32::from_ne_bytes(InotifyFlags::NONBLOCK.bits().to_ne_bytes()), headers::IN_NONBLOCK);
+    // linux/inotify.h and linux/fanotify.h, in header bit order.
     let inotify: &[(InotifyMask, u32, &str)] = &[
-        (InotifyMask::ACCESS, libc::IN_ACCESS, "IN_ACCESS"),
-        (InotifyMask::MODIFY, libc::IN_MODIFY, "IN_MODIFY"),
-        (InotifyMask::ATTRIB, libc::IN_ATTRIB, "IN_ATTRIB"),
-        (InotifyMask::CLOSE_WRITE, libc::IN_CLOSE_WRITE, "IN_CLOSE_WRITE"),
-        (InotifyMask::CLOSE_NO_WRITE, libc::IN_CLOSE_NOWRITE, "IN_CLOSE_NOWRITE"),
-        (InotifyMask::OPEN, libc::IN_OPEN, "IN_OPEN"),
-        (InotifyMask::MOVED_FROM, libc::IN_MOVED_FROM, "IN_MOVED_FROM"),
-        (InotifyMask::MOVED_TO, libc::IN_MOVED_TO, "IN_MOVED_TO"),
-        (InotifyMask::CREATE, libc::IN_CREATE, "IN_CREATE"),
-        (InotifyMask::DELETE, libc::IN_DELETE, "IN_DELETE"),
-        (InotifyMask::DELETE_SELF, libc::IN_DELETE_SELF, "IN_DELETE_SELF"),
-        (InotifyMask::MOVE_SELF, libc::IN_MOVE_SELF, "IN_MOVE_SELF"),
-        (InotifyMask::UNMOUNT, libc::IN_UNMOUNT, "IN_UNMOUNT"),
-        (InotifyMask::OVERFLOW, libc::IN_Q_OVERFLOW, "IN_Q_OVERFLOW"),
-        (InotifyMask::IGNORED, libc::IN_IGNORED, "IN_IGNORED"),
-        (InotifyMask::ONLY_DIR, libc::IN_ONLYDIR, "IN_ONLYDIR"),
-        (InotifyMask::NO_FOLLOW, libc::IN_DONT_FOLLOW, "IN_DONT_FOLLOW"),
-        (InotifyMask::EXCLUDE_UNLINKED, libc::IN_EXCL_UNLINK, "IN_EXCL_UNLINK"),
-        (InotifyMask::MASK_CREATE, libc::IN_MASK_CREATE, "IN_MASK_CREATE"),
-        (InotifyMask::MASK_ADD, libc::IN_MASK_ADD, "IN_MASK_ADD"),
-        (InotifyMask::IS_DIR, libc::IN_ISDIR, "IN_ISDIR"),
-        (InotifyMask::ONE_SHOT, libc::IN_ONESHOT, "IN_ONESHOT"),
+        (InotifyMask::ACCESS, 0x00000001, "IN_ACCESS"),
+        (InotifyMask::MODIFY, 0x00000002, "IN_MODIFY"),
+        (InotifyMask::ATTRIB, 0x00000004, "IN_ATTRIB"),
+        (InotifyMask::CLOSE_WRITE, 0x00000008, "IN_CLOSE_WRITE"),
+        (InotifyMask::CLOSE_NO_WRITE, 0x00000010, "IN_CLOSE_NOWRITE"),
+        (InotifyMask::OPEN, 0x00000020, "IN_OPEN"),
+        (InotifyMask::MOVED_FROM, 0x00000040, "IN_MOVED_FROM"),
+        (InotifyMask::MOVED_TO, 0x00000080, "IN_MOVED_TO"),
+        (InotifyMask::CREATE, 0x00000100, "IN_CREATE"),
+        (InotifyMask::DELETE, 0x00000200, "IN_DELETE"),
+        (InotifyMask::DELETE_SELF, 0x00000400, "IN_DELETE_SELF"),
+        (InotifyMask::MOVE_SELF, 0x00000800, "IN_MOVE_SELF"),
+        (InotifyMask::UNMOUNT, 0x00002000, "IN_UNMOUNT"),
+        (InotifyMask::OVERFLOW, 0x00004000, "IN_Q_OVERFLOW"),
+        (InotifyMask::IGNORED, 0x00008000, "IN_IGNORED"),
+        (InotifyMask::ONLY_DIR, 0x01000000, "IN_ONLYDIR"),
+        (InotifyMask::NO_FOLLOW, 0x02000000, "IN_DONT_FOLLOW"),
+        (InotifyMask::EXCLUDE_UNLINKED, 0x04000000, "IN_EXCL_UNLINK"),
+        (InotifyMask::MASK_CREATE, 0x10000000, "IN_MASK_CREATE"),
+        (InotifyMask::MASK_ADD, 0x20000000, "IN_MASK_ADD"),
+        (InotifyMask::IS_DIR, 0x40000000, "IN_ISDIR"),
+        (InotifyMask::ONE_SHOT, 0x80000000, "IN_ONESHOT"),
     ];
-    for &(ours, libcs, name) in inotify {
-        assert_eq!(ours.bits(), libcs, "{name}");
+    for &(ours, expected, name) in inotify {
+        assert_eq!(ours.bits(), expected, "{name}");
     }
     let init: &[(FanInit, u32, &str)] = &[
-        (FanInit::CLOSE_ON_EXEC, libc::FAN_CLOEXEC, "FAN_CLOEXEC"),
-        (FanInit::NONBLOCK, libc::FAN_NONBLOCK, "FAN_NONBLOCK"),
-        (FanInit::CLASS_NOTIF, libc::FAN_CLASS_NOTIF, "FAN_CLASS_NOTIF"),
-        (FanInit::CLASS_CONTENT, libc::FAN_CLASS_CONTENT, "FAN_CLASS_CONTENT"),
-        (FanInit::CLASS_PRE_CONTENT, libc::FAN_CLASS_PRE_CONTENT, "FAN_CLASS_PRE_CONTENT"),
-        (FanInit::UNLIMITED_QUEUE, libc::FAN_UNLIMITED_QUEUE, "FAN_UNLIMITED_QUEUE"),
-        (FanInit::UNLIMITED_MARKS, libc::FAN_UNLIMITED_MARKS, "FAN_UNLIMITED_MARKS"),
-        (FanInit::REPORT_TID, libc::FAN_REPORT_TID, "FAN_REPORT_TID"),
-        (FanInit::REPORT_FID, libc::FAN_REPORT_FID, "FAN_REPORT_FID"),
-        (FanInit::REPORT_DIR_FID, libc::FAN_REPORT_DIR_FID, "FAN_REPORT_DIR_FID"),
-        (FanInit::REPORT_NAME, libc::FAN_REPORT_NAME, "FAN_REPORT_NAME"),
-        (FanInit::REPORT_TARGET_FID, libc::FAN_REPORT_TARGET_FID, "FAN_REPORT_TARGET_FID"),
+        (FanInit::CLOSE_ON_EXEC, 0x00000001, "FAN_CLOEXEC"),
+        (FanInit::NONBLOCK, 0x00000002, "FAN_NONBLOCK"),
+        (FanInit::CLASS_NOTIF, 0x00000000, "FAN_CLASS_NOTIF"),
+        (FanInit::CLASS_CONTENT, 0x00000004, "FAN_CLASS_CONTENT"),
+        (FanInit::CLASS_PRE_CONTENT, 0x00000008, "FAN_CLASS_PRE_CONTENT"),
+        (FanInit::UNLIMITED_QUEUE, 0x00000010, "FAN_UNLIMITED_QUEUE"),
+        (FanInit::UNLIMITED_MARKS, 0x00000020, "FAN_UNLIMITED_MARKS"),
+        (FanInit::REPORT_TID, 0x00000100, "FAN_REPORT_TID"),
+        (FanInit::REPORT_FID, 0x00000200, "FAN_REPORT_FID"),
+        (FanInit::REPORT_DIR_FID, 0x00000400, "FAN_REPORT_DIR_FID"),
+        (FanInit::REPORT_NAME, 0x00000800, "FAN_REPORT_NAME"),
+        (FanInit::REPORT_TARGET_FID, 0x00001000, "FAN_REPORT_TARGET_FID"),
     ];
-    for &(ours, libcs, name) in init {
-        assert_eq!(ours.bits(), libcs, "{name}");
+    for &(ours, expected, name) in init {
+        assert_eq!(ours.bits(), expected, "{name}");
     }
     let mark: &[(FanMark, u32, &str)] = &[
-        (FanMark::ADD, libc::FAN_MARK_ADD, "FAN_MARK_ADD"),
-        (FanMark::REMOVE, libc::FAN_MARK_REMOVE, "FAN_MARK_REMOVE"),
-        (FanMark::NO_FOLLOW, libc::FAN_MARK_DONT_FOLLOW, "FAN_MARK_DONT_FOLLOW"),
-        (FanMark::ONLY_DIR, libc::FAN_MARK_ONLYDIR, "FAN_MARK_ONLYDIR"),
-        (FanMark::MOUNT, libc::FAN_MARK_MOUNT, "FAN_MARK_MOUNT"),
-        (FanMark::IGNORED_MASK, libc::FAN_MARK_IGNORED_MASK, "FAN_MARK_IGNORED_MASK"),
-        (FanMark::IGNORED_SURVIVES_MODIFY, libc::FAN_MARK_IGNORED_SURV_MODIFY, "FAN_MARK_IGNORED_SURV_MODIFY"),
-        (FanMark::FLUSH, libc::FAN_MARK_FLUSH, "FAN_MARK_FLUSH"),
-        (FanMark::FILESYSTEM, libc::FAN_MARK_FILESYSTEM, "FAN_MARK_FILESYSTEM"),
+        (FanMark::ADD, 0x00000001, "FAN_MARK_ADD"),
+        (FanMark::REMOVE, 0x00000002, "FAN_MARK_REMOVE"),
+        (FanMark::NO_FOLLOW, 0x00000004, "FAN_MARK_DONT_FOLLOW"),
+        (FanMark::ONLY_DIR, 0x00000008, "FAN_MARK_ONLYDIR"),
+        (FanMark::MOUNT, 0x00000010, "FAN_MARK_MOUNT"),
+        (FanMark::IGNORED_MASK, 0x00000020, "FAN_MARK_IGNORED_MASK"),
+        (FanMark::IGNORED_SURVIVES_MODIFY, 0x00000040, "FAN_MARK_IGNORED_SURV_MODIFY"),
+        (FanMark::FLUSH, 0x00000080, "FAN_MARK_FLUSH"),
+        (FanMark::FILESYSTEM, 0x00000100, "FAN_MARK_FILESYSTEM"),
     ];
-    for &(ours, libcs, name) in mark {
-        assert_eq!(ours.bits(), libcs, "{name}");
+    for &(ours, expected, name) in mark {
+        assert_eq!(ours.bits(), expected, "{name}");
     }
     let mask: &[(FanMask, u64, &str)] = &[
-        (FanMask::ACCESS, libc::FAN_ACCESS, "FAN_ACCESS"),
-        (FanMask::MODIFY, libc::FAN_MODIFY, "FAN_MODIFY"),
-        (FanMask::ATTRIB, libc::FAN_ATTRIB, "FAN_ATTRIB"),
-        (FanMask::CLOSE_WRITE, libc::FAN_CLOSE_WRITE, "FAN_CLOSE_WRITE"),
-        (FanMask::CLOSE_NO_WRITE, libc::FAN_CLOSE_NOWRITE, "FAN_CLOSE_NOWRITE"),
-        (FanMask::OPEN, libc::FAN_OPEN, "FAN_OPEN"),
-        (FanMask::MOVED_FROM, libc::FAN_MOVED_FROM, "FAN_MOVED_FROM"),
-        (FanMask::MOVED_TO, libc::FAN_MOVED_TO, "FAN_MOVED_TO"),
-        (FanMask::CREATE, libc::FAN_CREATE, "FAN_CREATE"),
-        (FanMask::DELETE, libc::FAN_DELETE, "FAN_DELETE"),
-        (FanMask::DELETE_SELF, libc::FAN_DELETE_SELF, "FAN_DELETE_SELF"),
-        (FanMask::MOVE_SELF, libc::FAN_MOVE_SELF, "FAN_MOVE_SELF"),
-        (FanMask::OPEN_EXEC, libc::FAN_OPEN_EXEC, "FAN_OPEN_EXEC"),
-        (FanMask::OVERFLOW, libc::FAN_Q_OVERFLOW, "FAN_Q_OVERFLOW"),
-        (FanMask::FS_ERROR, libc::FAN_FS_ERROR, "FAN_FS_ERROR"),
-        (FanMask::ON_CHILD, libc::FAN_EVENT_ON_CHILD, "FAN_EVENT_ON_CHILD"),
-        (FanMask::RENAME, libc::FAN_RENAME, "FAN_RENAME"),
-        (FanMask::ON_DIR, libc::FAN_ONDIR, "FAN_ONDIR"),
+        (FanMask::ACCESS, 0x00000001, "FAN_ACCESS"),
+        (FanMask::MODIFY, 0x00000002, "FAN_MODIFY"),
+        (FanMask::ATTRIB, 0x00000004, "FAN_ATTRIB"),
+        (FanMask::CLOSE_WRITE, 0x00000008, "FAN_CLOSE_WRITE"),
+        (FanMask::CLOSE_NO_WRITE, 0x00000010, "FAN_CLOSE_NOWRITE"),
+        (FanMask::OPEN, 0x00000020, "FAN_OPEN"),
+        (FanMask::MOVED_FROM, 0x00000040, "FAN_MOVED_FROM"),
+        (FanMask::MOVED_TO, 0x00000080, "FAN_MOVED_TO"),
+        (FanMask::CREATE, 0x00000100, "FAN_CREATE"),
+        (FanMask::DELETE, 0x00000200, "FAN_DELETE"),
+        (FanMask::DELETE_SELF, 0x00000400, "FAN_DELETE_SELF"),
+        (FanMask::MOVE_SELF, 0x00000800, "FAN_MOVE_SELF"),
+        (FanMask::OPEN_EXEC, 0x00001000, "FAN_OPEN_EXEC"),
+        (FanMask::OVERFLOW, 0x00004000, "FAN_Q_OVERFLOW"),
+        (FanMask::FS_ERROR, 0x00008000, "FAN_FS_ERROR"),
+        (FanMask::ON_CHILD, 0x08000000, "FAN_EVENT_ON_CHILD"),
+        (FanMask::RENAME, 0x10000000, "FAN_RENAME"),
+        (FanMask::ON_DIR, 0x40000000, "FAN_ONDIR"),
     ];
-    for &(ours, libcs, name) in mask {
-        assert_eq!(ours.bits(), libcs, "{name}");
+    for &(ours, expected, name) in mask {
+        assert_eq!(ours.bits(), expected, "{name}");
     }
-    assert_eq!(FAN_METADATA_VERSION, libc::FANOTIFY_METADATA_VERSION);
-    assert_eq!(i32::from_ne_bytes(LockOp::SHARED.bits().to_ne_bytes()), libc::LOCK_SH);
-    assert_eq!(i32::from_ne_bytes(LockOp::EXCLUSIVE.bits().to_ne_bytes()), libc::LOCK_EX);
-    assert_eq!(i32::from_ne_bytes(LockOp::NONBLOCK.bits().to_ne_bytes()), libc::LOCK_NB);
-    assert_eq!(i32::from_ne_bytes(LockOp::UNLOCK.bits().to_ne_bytes()), libc::LOCK_UN);
+    assert_eq!(FAN_METADATA_VERSION, headers::FANOTIFY_METADATA_VERSION);
+    assert_eq!(i32::from_ne_bytes(LockOp::SHARED.bits().to_ne_bytes()), headers::LOCK_SH);
+    assert_eq!(i32::from_ne_bytes(LockOp::EXCLUSIVE.bits().to_ne_bytes()), headers::LOCK_EX);
+    assert_eq!(i32::from_ne_bytes(LockOp::NONBLOCK.bits().to_ne_bytes()), headers::LOCK_NB);
+    assert_eq!(i32::from_ne_bytes(LockOp::UNLOCK.bits().to_ne_bytes()), headers::LOCK_UN);
 }
 
-/// The structures of the 2026-11-20 calls are the kernel's: libc's where it has them, the
-/// uapi headers' sizes for Landlock, which libc lacks.
+/// The structures of the 2026-11-20 calls match Linux statfs.h, inotify.h, fanotify.h and landlock.h.
 #[test]
 fn the_notify_statfs_and_landlock_layouts_are_the_kernels() {
     use core::mem::offset_of;
     assert_eq!(size_of::<Statfs>(), 120);
-    assert_eq!(size_of::<Statfs>(), size_of::<libc::statfs>());
-    assert_eq!(offset_of!(Statfs, kind), offset_of!(libc::statfs, f_type));
-    assert_eq!(offset_of!(Statfs, block_size), offset_of!(libc::statfs, f_bsize));
-    assert_eq!(offset_of!(Statfs, blocks), offset_of!(libc::statfs, f_blocks));
-    assert_eq!(offset_of!(Statfs, blocks_available), offset_of!(libc::statfs, f_bavail));
-    assert_eq!(offset_of!(Statfs, files_free), offset_of!(libc::statfs, f_ffree));
-    assert_eq!(offset_of!(Statfs, fsid), offset_of!(libc::statfs, f_fsid));
-    assert_eq!(offset_of!(Statfs, name_max), offset_of!(libc::statfs, f_namelen));
-    assert_eq!(offset_of!(Statfs, fragment_size), offset_of!(libc::statfs, f_frsize));
-    assert_eq!(INOTIFY_EVENT_HEADER, size_of::<libc::inotify_event>());
-    assert_eq!(size_of::<FanEventMetadata>(), size_of::<libc::fanotify_event_metadata>());
-    assert_eq!(offset_of!(FanEventMetadata, mask), offset_of!(libc::fanotify_event_metadata, mask));
-    assert_eq!(offset_of!(FanEventMetadata, fd), offset_of!(libc::fanotify_event_metadata, fd));
-    assert_eq!(offset_of!(FanEventMetadata, pid), offset_of!(libc::fanotify_event_metadata, pid));
+    assert_eq!(size_of::<Statfs>(), 120);
+    assert_eq!(offset_of!(Statfs, kind), 0);
+    assert_eq!(offset_of!(Statfs, block_size), 8);
+    assert_eq!(offset_of!(Statfs, blocks), 16);
+    assert_eq!(offset_of!(Statfs, blocks_available), 32);
+    assert_eq!(offset_of!(Statfs, files_free), 48);
+    assert_eq!(offset_of!(Statfs, fsid), 56);
+    assert_eq!(offset_of!(Statfs, name_max), 64);
+    assert_eq!(offset_of!(Statfs, fragment_size), 72);
+    assert_eq!(INOTIFY_EVENT_HEADER, 16);
+    assert_eq!(size_of::<FanEventMetadata>(), 24);
+    assert_eq!(offset_of!(FanEventMetadata, mask), 8);
+    assert_eq!(offset_of!(FanEventMetadata, fd), 16);
+    assert_eq!(offset_of!(FanEventMetadata, pid), 20);
     // linux/landlock.h: three `__u64`s; a packed `__u64` and `__s32`; two `__u64`s.
     assert_eq!(size_of::<RulesetAttr>(), 24);
     assert_eq!(size_of::<PathBeneath>(), 12);
     assert_eq!(size_of::<NetPort>(), 16);
     assert_eq!(AccessFs::ALL_ABI1.bits(), (1 << 13) - 1);
-    assert_eq!(size_of::<Arg<'_>>(), size_of::<*const libc::c_char>());
-    assert_eq!(size_of::<Timespec>(), size_of::<libc::timespec>(), "utimensat's two times");
+    assert_eq!(size_of::<Arg<'_>>(), size_of::<*const core::ffi::c_char>());
+    assert_eq!(size_of::<Timespec>(), 16, "utimensat's two times");
 }
 
 /// A hard link, a symbolic link and its target, a mode, two times and a lock, each read back
@@ -1201,15 +1205,15 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
 
     assert_eq!(fchmod(file.fd(), 0o751), Ok(()));
     // SAFETY: all-zero bytes is a valid `stat`, which `fstat` fills.
-    let mut stat: libc::stat = unsafe { core::mem::zeroed() };
+    let mut stat: headers::Stat = unsafe { core::mem::zeroed() };
     // SAFETY: a live descriptor and a live `stat`.
-    assert_eq!(unsafe { libc::fstat(file.fd().raw(), &mut stat) }, 0);
+    assert_eq!(unsafe { headers::fstat(file.fd().raw(), &mut stat) }, 0);
     assert_eq!(stat.st_mode & 0o7777, 0o751);
 
     let then = Timespec { sec: 1_000_000_000, nsec: 5 };
     assert_eq!(utimensat(scratch.fd(), Path::new(c"a"), FileTime::Keep, FileTime::At(then), AtFlags::NONE), Ok(()));
     // SAFETY: the descriptor is still live and stat is writable for this call.
-    assert_eq!(unsafe { libc::fstat(file.fd().raw(), &mut stat) }, 0);
+    assert_eq!(unsafe { headers::fstat(file.fd().raw(), &mut stat) }, 0);
     assert_eq!((stat.st_mtime, stat.st_mtime_nsec), (1_000_000_000, 5));
     let late = Timespec { sec: 0, nsec: 1_000_000_000 };
     assert_eq!(
@@ -1219,23 +1223,23 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
     );
     assert_eq!(utimensat(file.fd(), Path::EMPTY, FileTime::Now, FileTime::Now, AtFlags::EMPTY_PATH), Ok(()));
     // SAFETY: the descriptor is still live and stat is writable for this call.
-    assert_eq!(unsafe { libc::fstat(file.fd().raw(), &mut stat) }, 0);
+    assert_eq!(unsafe { headers::fstat(file.fd().raw(), &mut stat) }, 0);
     assert!(stat.st_mtime > 1_000_000_000, "now is after 2001");
 
     let other = ok(openat(scratch.fd(), Path::new(c"a"), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0));
     assert_eq!(flock(file.fd(), LockOp::EXCLUSIVE | LockOp::NONBLOCK), Ok(()));
     assert_eq!(flock(other.fd(), LockOp::SHARED | LockOp::NONBLOCK), Err(Errno::Again), "held by another open");
     // SAFETY: a live descriptor and an operation.
-    assert_eq!(unsafe { libc::flock(other.fd().raw(), libc::LOCK_SH | libc::LOCK_NB) }, -1);
+    assert_eq!(unsafe { headers::flock(other.fd().raw(), headers::LOCK_SH | headers::LOCK_NB) }, -1);
     assert_eq!(libc_errno(), Errno::Again);
     assert_eq!(flock(file.fd(), LockOp::UNLOCK), Ok(()));
     assert_eq!(flock(other.fd(), LockOp::SHARED | LockOp::NONBLOCK), Ok(()));
 
     let ours = ok(fstatfs(file.fd()));
     // SAFETY: all-zero bytes is a valid `statfs`, which `fstatfs` fills.
-    let mut theirs: libc::statfs = unsafe { core::mem::zeroed() };
+    let mut theirs: headers::Statfs = unsafe { core::mem::zeroed() };
     // SAFETY: a live descriptor and a live `statfs`.
-    assert_eq!(unsafe { libc::fstatfs(file.fd().raw(), &mut theirs) }, 0);
+    assert_eq!(unsafe { headers::fstatfs(file.fd().raw(), &mut theirs) }, 0);
     assert_eq!(
         (ours.kind, ours.block_size, ours.name_max),
         (
@@ -1283,7 +1287,7 @@ fn an_inotify_watch_reports_a_created_child() {
 fn fanotify_answers_as_libc_and_its_walk_refuses_what_it_cannot_read() {
     let flags = FanInit::REPORT_FID | FanInit::CLOSE_ON_EXEC | FanInit::NONBLOCK;
     // SAFETY: the call takes numbers.
-    let libcs = unsafe { libc::fanotify_init(flags.bits(), u32::from_ne_bytes(libc::O_RDONLY.to_ne_bytes())) };
+    let libcs = unsafe { headers::fanotify_init(flags.bits(), u32::from_ne_bytes(headers::O_RDONLY.to_ne_bytes())) };
     let libcs = if libcs < 0 {
         Err(libc_errno())
     } else {
@@ -1331,41 +1335,41 @@ fn fanotify_answers_as_libc_and_its_walk_refuses_what_it_cannot_read() {
 /// before the call.
 #[test]
 fn socket_options_are_set_and_read_back() {
-    let get = |fd: Fd, level: libc::c_int, name: libc::c_int| {
+    let get = |fd: Fd, level: core::ffi::c_int, name: core::ffi::c_int| {
         let mut value = [0i32; 2];
-        let mut len = ok(libc::socklen_t::try_from(size_of_val(&value)));
+        let mut len = ok(u32::try_from(size_of_val(&value)));
         // SAFETY: a live buffer of the length passed.
-        let said = unsafe { libc::getsockopt(fd.raw(), level, name, value.as_mut_ptr().cast(), &mut len) };
+        let said = unsafe { headers::getsockopt(fd.raw(), level, name, value.as_mut_ptr().cast(), &mut len) };
         assert_eq!(said, 0);
         value
     };
     let tcp = ok(socket(Family::V4, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     let fd = tcp.fd();
     assert_eq!(setsockopt(fd, SockOpt::NoDelay(true)), Ok(()));
-    assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY)[0], 1);
+    assert_eq!(get(fd, headers::IPPROTO_TCP, headers::TCP_NODELAY)[0], 1);
     assert_eq!(setsockopt(fd, SockOpt::ReuseAddr(true)), Ok(()));
-    assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR)[0], 1);
+    assert_eq!(get(fd, headers::SOL_SOCKET, headers::SO_REUSEADDR)[0], 1);
     assert_eq!(setsockopt(fd, SockOpt::ReusePort(true)), Ok(()));
-    assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT)[0], 1);
+    assert_eq!(get(fd, headers::SOL_SOCKET, headers::SO_REUSEPORT)[0], 1);
     assert_eq!(setsockopt(fd, SockOpt::KeepAlive(true)), Ok(()));
-    assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE)[0], 1);
+    assert_eq!(get(fd, headers::SOL_SOCKET, headers::SO_KEEPALIVE)[0], 1);
     assert_eq!(setsockopt(fd, SockOpt::KeepIdle(30)), Ok(()));
-    assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)[0], 30);
+    assert_eq!(get(fd, headers::IPPROTO_TCP, headers::TCP_KEEPIDLE)[0], 30);
     assert_eq!(setsockopt(fd, SockOpt::KeepInterval(7)), Ok(()));
-    assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)[0], 7);
+    assert_eq!(get(fd, headers::IPPROTO_TCP, headers::TCP_KEEPINTVL)[0], 7);
     assert_eq!(setsockopt(fd, SockOpt::KeepCount(4)), Ok(()));
-    assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT)[0], 4);
+    assert_eq!(get(fd, headers::IPPROTO_TCP, headers::TCP_KEEPCNT)[0], 4);
     assert_eq!(setsockopt(fd, SockOpt::Linger(Some(3))), Ok(()));
-    assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_LINGER), [1, 3]);
+    assert_eq!(get(fd, headers::SOL_SOCKET, headers::SO_LINGER), [1, 3]);
     assert_eq!(setsockopt(fd, SockOpt::Linger(None)), Ok(()));
-    assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_LINGER)[0], 0);
+    assert_eq!(get(fd, headers::SOL_SOCKET, headers::SO_LINGER)[0], 0);
     assert_eq!(setsockopt(fd, SockOpt::RecvBuf(1 << 16)), Ok(()));
-    assert!(get(fd, libc::SOL_SOCKET, libc::SO_RCVBUF)[0] >= 1 << 16, "the kernel doubles it");
+    assert!(get(fd, headers::SOL_SOCKET, headers::SO_RCVBUF)[0] >= 1 << 16, "the kernel doubles it");
     assert_eq!(setsockopt(fd, SockOpt::SendBuf(u32::MAX)), Err(Errno::Inval), "no int holds it");
     assert_eq!(setsockopt(fd, SockOpt::KeepIdle(1 << 31)), Err(Errno::Inval));
     let v6 = ok(socket(Family::V6, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     assert_eq!(setsockopt(v6.fd(), SockOpt::V6Only(true)), Ok(()));
-    assert_eq!(get(v6.fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)[0], 1);
+    assert_eq!(get(v6.fd(), headers::IPPROTO_IPV6, headers::IPV6_V6ONLY)[0], 1);
     let unix = ok(socket(Family::Unix, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     assert_eq!(setsockopt(unix.fd(), SockOpt::PassCred(true)), Ok(()));
     assert_eq!(setsockopt(Fd::new(-1), SockOpt::NoDelay(true)), Err(Errno::BadF));
@@ -1381,7 +1385,7 @@ fn yield_group_signals_and_a_refused_exec() {
     assert_eq!(kill_group(1, 0), Err(Errno::Inval), "kill(-1) is every process");
     assert_eq!(kill_group(-5, 0), Err(Errno::Inval));
     // SAFETY: the call takes nothing.
-    let own = unsafe { libc::getpgrp() };
+    let own = unsafe { headers::getpgrp() };
     if own > 1 {
         assert_eq!(kill_group(own, 0), Ok(()), "signal 0 only checks");
     }
@@ -1404,7 +1408,7 @@ fn yield_group_signals_and_a_refused_exec() {
 fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
     // SAFETY: VERSION with a null attribute and zero size reads no memory. Fill all six
     // machine-word argument slots consumed by the libc syscall trampoline.
-    let libcs = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1usize, 0usize, 0usize, 0usize) };
+    let libcs = unsafe { headers::syscall(header_nr::SYS_landlock_create_ruleset, 0usize, 0usize, 1usize, 0usize, 0usize, 0usize) };
     let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(ok(u32::try_from(libcs))) };
     assert_eq!(landlock_abi(), libcs);
     let Ok(abi) = libcs else {
@@ -1603,10 +1607,10 @@ fn every_signal_form_answers_alike() {
             Started::Parent { pid, pidfd } => (pid, pidfd),
         };
         let present = form.send(pid, pidfd.fd(), 0);
-        assert_eq!(form.send(pid, pidfd.fd(), u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes())), Ok(()), "{form:?}: kill");
+        assert_eq!(form.send(pid, pidfd.fd(), u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes())), Ok(()), "{form:?}: kill");
         let reaped = waitid(Children::Pidfd(pidfd.fd()), WaitOptions::EXITED);
         assert_eq!(present, Ok(()), "{form:?}: is there");
-        assert_eq!(reaped, Ok(Some(Waited { pid, ended: Ended::Signaled(libc::SIGKILL) })), "{form:?}");
+        assert_eq!(reaped, Ok(Some(Waited { pid, ended: Ended::Signaled(headers::SIGKILL) })), "{form:?}");
     }
 }
 
@@ -1782,7 +1786,7 @@ fn in_fresh_child(body: impl FnOnce() -> i32) -> i32 {
         }
     };
     if ready != Ok(1) {
-        match pidfd_send_signal(pidfd.fd(), u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes())) {
+        match pidfd_send_signal(pidfd.fd(), u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes())) {
             Ok(()) | Err(Errno::Srch) => {}
             Err(errno) => panic!("child poll {ready:?}, kill failed: {errno}"),
         }

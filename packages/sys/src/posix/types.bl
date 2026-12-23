@@ -150,8 +150,7 @@ pub type mode_t = u32;
 #[cfg(target_os = "macos")]
 pub type mode_t = u16;
 
-/// The typedefs compared with the `libc` crate's, once: a typedef that differs fails to
-/// coerce. Deleted with the `libc` dev-dependency (D180).
+/// Check the signedness and width from the headers cited above on each LP64 ABI.
 #[cfg(test)]
 mod tests {
     use super::{
@@ -160,36 +159,52 @@ mod tests {
         suseconds_t, time_t, uid_t, uintptr_t,
     };
 
-    /// Each typedef is the same type as `libc`'s: a function from one to the other is the
-    /// identity, which type-checks only when they are equal.
     #[test]
-    fn every_typedef_is_libcs() {
+    fn typedefs_match_headers() {
         fn same<T>(value: T) -> T {
             value
         }
-        let _: libc::pid_t = same::<pid_t>(0);
-        let _: libc::uid_t = same::<uid_t>(0);
-        let _: libc::gid_t = same::<gid_t>(0);
-        let _: libc::id_t = same::<id_t>(0);
-        let _: libc::off_t = same::<off_t>(0);
-        let _: libc::time_t = same::<time_t>(0);
-        let _: libc::suseconds_t = same::<suseconds_t>(0);
-        let _: libc::size_t = same::<size_t>(0);
-        let _: libc::ssize_t = same::<ssize_t>(0);
-        let _: libc::uintptr_t = same::<uintptr_t>(0);
-        let _: libc::socklen_t = same::<socklen_t>(0);
-        let _: libc::sighandler_t = same::<sighandler_t>(0);
-        let _: libc::sa_family_t = same::<sa_family_t>(0);
-        let _: libc::nfds_t = same::<nfds_t>(0);
-        let _: libc::clockid_t = same::<clockid_t>(0);
-        let _: libc::dev_t = same::<dev_t>(0);
-        let _: libc::mode_t = same::<mode_t>(0);
-        let _: libc::c_int = same::<c_int>(0);
-        let _: libc::c_uint = same::<c_uint>(0);
-        let _: libc::c_long = same::<c_long>(0);
-        let _: libc::c_ulong = same::<c_ulong>(0);
-        let _: libc::c_short = same::<c_short>(0);
-        let _: libc::c_char = same::<c_char>(0);
-        let _: *const libc::c_void = same::<*const c_void>(core::ptr::null());
+        let _: i32 = same::<pid_t>(0);
+        let _: u32 = same::<uid_t>(0);
+        let _: u32 = same::<gid_t>(0);
+        let _: u32 = same::<id_t>(0);
+        let _: i64 = same::<off_t>(0);
+        let _: i64 = same::<time_t>(0);
+        #[cfg(target_os = "linux")]
+        let _: i64 = same::<suseconds_t>(0);
+        #[cfg(target_os = "macos")]
+        let _: i32 = same::<suseconds_t>(0);
+        let _: usize = same::<size_t>(0);
+        let _: isize = same::<ssize_t>(0);
+        let _: usize = same::<uintptr_t>(0);
+        let _: u32 = same::<socklen_t>(0);
+        let _: usize = same::<sighandler_t>(0);
+        #[cfg(target_os = "linux")]
+        let _: u16 = same::<sa_family_t>(0);
+        #[cfg(target_os = "macos")]
+        let _: u8 = same::<sa_family_t>(0);
+        #[cfg(target_os = "linux")]
+        let _: u64 = same::<nfds_t>(0);
+        #[cfg(target_os = "macos")]
+        let _: u32 = same::<nfds_t>(0);
+        #[cfg(target_os = "linux")]
+        let _: i32 = same::<clockid_t>(0);
+        #[cfg(target_os = "macos")]
+        let _: u32 = same::<clockid_t>(0);
+        #[cfg(target_os = "linux")]
+        let _: u64 = same::<dev_t>(0);
+        #[cfg(target_os = "macos")]
+        let _: i32 = same::<dev_t>(0);
+        #[cfg(target_os = "linux")]
+        let _: u32 = same::<mode_t>(0);
+        #[cfg(target_os = "macos")]
+        let _: u16 = same::<mode_t>(0);
+        let _: i32 = same::<c_int>(0);
+        let _: u32 = same::<c_uint>(0);
+        let _: i64 = same::<c_long>(0);
+        let _: u64 = same::<c_ulong>(0);
+        let _: i16 = same::<c_short>(0);
+        let _: core::ffi::c_char = same::<c_char>(0);
+        let _: *const core::ffi::c_void = same::<*const c_void>(core::ptr::null());
     }
 }

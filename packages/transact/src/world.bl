@@ -107,6 +107,12 @@ impl<'a,S:Copy,C:Claims<S>> Named<'a,S,C> {
 
     pub fn revision(self) -> usize { self.history.len() }
 
+    /// Revision zero is the initial state. Undo appends a revision, so a
+    /// reader can keep using the same number after another publication.
+    pub fn at(self, revision: usize) -> Option<S> {
+        if revision == self.revision() { Some(self.head) } else { self.history.get(revision) }
+    }
+
     /// Every subsequent opaque transaction may have observed the target.
     pub fn undo(mut self, index: usize) -> Result<(),LandError<()>> {
         let prior = self.history.get(index).ok_or(LandError::Missing(index))?;
