@@ -12,6 +12,7 @@ const backing = std.heap.page_allocator;
 pub const supported = @import("../codegen/executable.zig").Target.host == .aarch64_macos;
 
 pub const Runtime = struct {
+    skip: u64 = 0,
     clock: @import("cell_events.zig").Clock = .{},
     active: ?*Active = null,
     replay: bool = false,
@@ -20,6 +21,7 @@ pub const Runtime = struct {
     pub fn open(self: *Runtime, io: Io, options: commands.RunOptions) !?*Active {
         if (!supported or self.replay) return null;
         if (self.active == null) self.active = try Active.start(io, options);
+        if (self.active) |active| active.compiler.ask.skip = self.skip;
         if (self.active) |active| active.host.requester = self.requester;
         return self.active;
     }

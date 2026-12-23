@@ -9,14 +9,21 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
-pub const usage = "blaze eval " ++ repl.flag_usage ++ " EXPR  (- reads stdin)";
-const Options = struct { flags: repl.Flags, expr: S = "", options: commands.RunOptions };
+pub const usage = "blaze eval [--skip N] " ++ repl.flag_usage ++ " EXPR  (- reads stdin)";
+const Options = struct { flags: repl.Flags, expr: S = "", options: commands.RunOptions, skip: u64 = 0 };
 
 fn parse(a: A, args: []const S) !?Options {
     if (args.len == 0) return null;
     const expr = args[args.len - 1];
     if (std.mem.startsWith(u8, expr, "--")) return null;
-    var cell = try parseFlags(a, args[0 .. args.len - 1]) orelse return null;
+    const paging = common.eq(args[0], "--skip");
+    if (paging and args.len < 3) return null;
+    const start: usize = if (paging) 2 else 0;
+    var cell = try parseFlags(a, args[start .. args.len - 1]) orelse return null;
+    if (paging) {
+        if (cell.flags.session != null) return null;
+        cell.skip = std.fmt.parseInt(u64, args[1], 10) catch return null;
+    }
     if (cell.flags.session == null and cell.flags.seconds != null) return null;
     cell.expr = expr;
     return cell;
@@ -51,13 +58,15 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
         .eval_flags = args[0 .. args.len - 1],
         .json = flags.json,
     };
-    const result = (if (flags.session != null) session.evaluate(a, io, request) else engine.evaluate(a, io, request)) catch |failure| {
+    session.runtime.skip = cell.skip;
+    var result = (if (flags.session != null) session.evaluate(a, io, request) else engine.evaluate(a, io, request)) catch |failure| {
         if (flags.session != null) try session.forget(a);
         var message = Io.Writer.Allocating.init(a);
         try engine.refuse(&message.writer, failure);
         return repl.emit(.{ .status = 2, .diagnostics_text = message.written() }, flags.json, stdout, stderr);
     };
     try session.accept(result);
+    if (flags.session == null) result.eval_skip = cell.skip;
     return repl.emit(result, flags.json, stdout, stderr);
 }
 
@@ -67,6 +76,7 @@ test "eval accepts grants and session flags followed by one expression" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    try t.expectEqual(@as(u64, 10), (try parse(a, &.{ "--skip", "10", "numbers()" })).?.skip);
     const named = (try parse(a, &.{ "--grant", "net", "--session", "agent", "let a = 1" })).?;
     try t.expectEqualStrings("agent", named.flags.session.?);
     try t.expect(named.options.net);

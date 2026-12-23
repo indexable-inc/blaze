@@ -73,6 +73,7 @@ pub const Session = struct {
     /// A private directory for this session. The caller removes it after host exit.
     dir: S,
     cli: bool = false,
+    ask: Ask = .{},
     /// Optional repair budget and owned results for the next proposal only.
     rows: ?*@import("rows.zig").Rows = null,
     serial: u64 = 0,
@@ -147,7 +148,7 @@ pub const Session = struct {
     /// Ready metadata lives until abandoned or superseded by a commit. Faults
     /// last until the next proposal. No allocation is needed after execution.
     pub fn add(s: *Session, input: S) !Proposal {
-        return s.propose(input, null, .{});
+        return s.propose(input, null, s.ask);
     }
 
     /// Only the generated borrow follows __blaze_begin. A probe returns 3
