@@ -1,3 +1,4 @@
+#![blaze::limit(block)]
 //! Addresses as types (packages/runtime/std.md, "Names are typed, and authority is
 //! stored"): a [`Scheme`], an [`Origin`] (a scheme, a host and a port: what the runtime's
 //! `requests::Http::only` narrows to) and a [`Url`], each checked as it is made. A `Url` of any
@@ -22,7 +23,7 @@ use crate::host::HostPort;
 /// Match blaze-http's head budget. Path, query and fragment share this byte limit.
 pub(crate) const URL_MOST: usize = 64 << 10;
 
-#[blaze::pure]
+#[blaze::limit(io, suspend, positions, state)]
 fn bounded_input(raw: &str) -> Result<(), UrlError> {
     if raw.len() > URL_MOST {
         return Err(UrlError { url: String::new(), why: UrlWhy::TooLong });
@@ -66,6 +67,7 @@ pub enum UrlWhy {
 
 impl UrlWhy {
     /// What is wrong, as a message says it after the URL; it never quotes the URL.
+    #[blaze::may(block)]
     pub const fn says(self) -> &'static str {
         match self {
             UrlWhy::TooLong => "exceeds 64 KiB",
@@ -82,12 +84,14 @@ impl UrlWhy {
 }
 
 impl fmt::Debug for UrlError {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UrlError").field("why", &self.why).finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for UrlError {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "URL {}", self.why.says())
     }
@@ -96,6 +100,7 @@ impl fmt::Display for UrlError {
 impl core::error::Error for UrlError {}
 
 /// Whether `raw` is a scheme as written, in either case.
+#[blaze::may(block)]
 fn is_scheme(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let Some(first) = bytes.first() else { return false };
@@ -105,8 +110,7 @@ fn is_scheme(raw: &str) -> bool {
 
 impl Scheme {
     /// `raw`, checked and put in lower case.
-    #[blaze::pure(trusted = "lowercasing only mutates a freshly allocated Arc<str>")]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "lowercasing only mutates a freshly allocated Arc<str>")]
     pub fn new(raw: &str) -> Result<Scheme, UrlError> {
         bounded_input(raw)?;
         if !is_scheme(raw) {
@@ -116,6 +120,7 @@ impl Scheme {
         Ok(Self::from_valid(raw))
     }
 
+    #[blaze::may(block)]
     fn from_valid(raw: &str) -> Scheme {
         // alloc: lowercase the unique copy in place.
         let mut name = Arc::<str>::from(raw);
@@ -124,32 +129,26 @@ impl Scheme {
     }
 
     /// `http`.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(io, suspend, positions, state)]
     pub fn http() -> Scheme {
         // alloc: once per name, its text.
         Scheme(Arc::from("http"))
     }
 
     /// `https`.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(io, suspend, positions, state)]
     pub fn https() -> Scheme {
         // alloc: once per name, its text.
         Scheme(Arc::from("https"))
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
     /// The default port for an HTTP, WebSocket or FTP URL.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn default_port(&self) -> Option<u16> {
         match self.as_str() {
             "http" | "ws" => Some(80),
@@ -161,12 +160,14 @@ impl Scheme {
 }
 
 impl fmt::Display for Scheme {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 impl fmt::Debug for Scheme {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Scheme({:?})", self.as_str())
     }
@@ -180,29 +181,24 @@ pub struct Origin {
 }
 
 impl Origin {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn new(scheme: Scheme, at: HostPort) -> Origin {
         Origin { scheme, at }
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn scheme(&self) -> &Scheme {
         &self.scheme
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn at(&self) -> &HostPort {
         &self.at
     }
 }
 
 impl fmt::Display for Origin {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}://{}", self.scheme, self.at)
     }
@@ -231,7 +227,8 @@ impl Url {
     /// `raw`, checked: `https://api.stripe.com/v1/charges?limit=3`, `mailto:a@b.example`.
     /// Parsing does not grant permission to open a scheme. Callers must choose which
     /// schemes they allow, especially for `javascript:` and `data:`.
-    #[blaze::nonblocking(trusted = "in-memory URL string parsing and Arc<str>/String allocation never block")]
+    #[blaze::limit(block, trusted = "in-memory URL string parsing and Arc<str>/String allocation never block")]
+    #[blaze::may(block)]
     pub fn parse(raw: &str) -> Result<Url, UrlError> {
         bounded_input(raw)?;
         // alloc: an error's message.
@@ -313,33 +310,25 @@ impl Url {
         Ok(Url { raw: Arc::from(raw), scheme, origin, target })
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn as_str(&self) -> &str {
         &self.raw
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn scheme(&self) -> &Scheme {
         &self.scheme
     }
 
     /// Whom it is asked of, when it has an authority.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn origin(&self) -> Option<&Origin> {
         self.origin.as_ref()
     }
 
     /// Its path and query, `/` when it has none. Dot segments and percent escapes
     /// retain their original spelling. This is not a normalized path for access checks.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn target(&self) -> &str {
         match &self.target {
             Target::Root => "/",
@@ -353,6 +342,7 @@ impl Url {
     /// at the root. Preserve repeated slashes, escaped separators and the entire query.
     /// Opaque targets pass through. The result is a target within the same origin,
     /// never a URL reference to resolve against another base.
+    #[blaze::may(block)]
     pub fn normalized_target(&self) -> Cow<'_, str> {
         let target = self.target();
         let (path, query) = target.split_once('?').map_or((target, None), |(p, q)| (p, Some(q)));
@@ -397,8 +387,9 @@ enum Dot {
     Parent,
 }
 
-#[blaze::pure]
+#[blaze::limit(io, suspend, positions, state)]
 fn dot_segment(segment: &str) -> Option<Dot> {
+    #[blaze::may(block)]
     fn after_dot(text: &str) -> Option<&str> {
         text.strip_prefix('.').or_else(|| text.strip_prefix("%2e")).or_else(|| text.strip_prefix("%2E"))
     }
@@ -411,12 +402,14 @@ fn dot_segment(segment: &str) -> Option<Dot> {
 }
 
 impl fmt::Display for Url {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 impl fmt::Debug for Url {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Url({:?})", self.as_str())
     }
@@ -425,7 +418,6 @@ impl fmt::Debug for Url {
 impl TryFrom<&str> for Url {
     type Error = UrlError;
 
-    #[blaze::nonblocking]
     fn try_from(raw: &str) -> Result<Url, UrlError> {
         Url::parse(raw)
     }

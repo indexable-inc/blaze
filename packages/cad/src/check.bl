@@ -51,7 +51,7 @@
 //! check key. Directional checks use the build or pull direction in the part's local frame.
 //! Editing a detail node changes no key (the tapes are `Detail::Shape`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     AtLeastInside, Bound, CadPlant, Choices, CompileOpts, Detail, Digest, DistanceStopOpts, Ex, Gap, Graph, InspectError, Lanes,

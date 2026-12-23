@@ -16,7 +16,7 @@
 //!
 //! Every type holds its text in the allocator `A` it was read into or built in; each implements
 //! [`blaze_data::ToValue`] (into any allocator) and [`blaze_data::FromValue`] (crate::wire has the shapes).
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

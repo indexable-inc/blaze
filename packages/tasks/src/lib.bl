@@ -11,7 +11,6 @@
 //! drops its losing operation. To retain progress on a partial frame, give
 //! the read its own task and select on a borrow of its handle.
 #![forbid(unsafe_code)]
-#![cfg_attr(blaze, feature(lang_items))]
 
 #[path = "future.rs"]
 mod future;

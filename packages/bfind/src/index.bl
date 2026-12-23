@@ -1,6 +1,6 @@
 //! Persistent, incremental, hardware-floor trigram + directory index (`BFX1`) for `bfind`.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit allocators (`SharedAlloc`).
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, explicit allocators (`SharedAlloc`).
 //!
 //! # Architecture
 //! - **Single-pass verified zero-copy view (`IndexView`)**: validates magic, format version,

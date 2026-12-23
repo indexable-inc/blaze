@@ -20,7 +20,7 @@
 //! bits with the first code and count of each length `L` past [`FAST_BITS`] (at most ten
 //! comparisons).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// The most symbols of a block's alphabet: RUNA, RUNB, 255 move-to-front indices past 0, and the
 /// end of the block.

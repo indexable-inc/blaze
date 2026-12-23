@@ -328,7 +328,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
             } else plan.skip = plan.body.len;
             const value = if (answer_path) |path| try query.liveExpression(a, path) else try query.expression(a);
             plan.start = if (answer_path != null) value.len else query_prefix.len + before.len + value.len;
-            if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
+            if (req.result == .rows) plan.start -= query.chain.len + query.suffix().len;
             break :blk value;
         } else plan.body;
         expr = try std.mem.concat(a, u8, &.{ before, generated });

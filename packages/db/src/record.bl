@@ -9,7 +9,7 @@
 //!   +0.0`, UTF-8 text, and raw blobs), enabling direct B+Tree range scans for `ORDER BY` and
 //!   `<` / `<=` / `>` / `>=` / `BETWEEN` predicates.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;

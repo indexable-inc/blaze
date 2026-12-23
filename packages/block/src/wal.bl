@@ -1,4 +1,4 @@
-//! Block-aligned ring Write-Ahead Log (WAL) over [`BlockIo`], `#![no_std]` and `#![blaze::sans_io]`.
+//! Block-aligned ring Write-Ahead Log (WAL) over [`BlockIo`], `#![no_std]` and `#![blaze::limit(io)]`.
 //!
 //! # Layout (`LBA base_lba .. base_lba + wal_blocks`, default `LBA 2..4098` = 16 MiB)
 //!
@@ -25,7 +25,7 @@
 //! [`RingWal::compact_to_slab`] drains verified records directly into [`super::slab::AppendSlab`]
 //! with zero re-hashing, returning the advanced [`WalWatermark`] for the next superblock flip.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 
@@ -80,9 +80,7 @@ impl WalConfig {
 
     /// Total ring capacity in bytes (`wal_blocks * 4096`), checked.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn ring_bytes(self) -> Option<u64> {
         self.wal_blocks.0.checked_mul(BlockSize::PAGE.bytes())
     }
@@ -121,9 +119,7 @@ impl WalWatermark {
 
     /// Physical LBA of the committed WAL tail (`head_offset + valid_bytes`) inside `config`.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn tail_lba(self, config: WalConfig) -> Lba {
         const _: () = assert!(PAGE_BYTES == 1 << 12);
         let Some(ring_bytes) = config.ring_bytes() else {
@@ -137,9 +133,7 @@ impl WalWatermark {
 
     /// Encode watermark into 24 little-endian bytes.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn to_le_bytes(self) -> [u8; Self::WIRE_LEN] {
         let [a0, a1, a2, a3, a4, a5, a6, a7] = self.head_seq.to_le_bytes();
         let [b0, b1, b2, b3, b4, b5, b6, b7] = self.head_offset.to_le_bytes();
@@ -153,9 +147,7 @@ impl WalWatermark {
 
     /// Decode watermark from 24 little-endian bytes.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn from_le_bytes(bytes: &[u8; Self::WIRE_LEN]) -> Self {
         let &[
             a0, a1, a2, a3, a4, a5, a6, a7,
@@ -351,18 +343,14 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
 
     /// Current WAL geometry.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn config(&self) -> WalConfig {
         self.config
     }
 
     /// Watermark representing the current active WAL state (ready to embed in superblock payload).
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn watermark(&self) -> WalWatermark {
         WalWatermark {
             head_seq: self.head_seq,
@@ -373,36 +361,28 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
 
     /// Number of live uncompacted records currently in the WAL.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn pending_records(&self) -> u64 {
         self.next_seq.saturating_sub(self.head_seq)
     }
 
     /// Number of bytes currently occupied in the ring.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn used_bytes(&self) -> u64 {
         self.write_offset.saturating_sub(self.head_offset)
     }
 
     /// Remaining free bytes in the ring before compaction is required.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn free_bytes(&self) -> u64 {
         self.ring_bytes.saturating_sub(self.used_bytes())
     }
 
     /// Next sequence number to be assigned by [`RingWal::append`].
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn next_seq(&self) -> u64 {
         self.next_seq
     }

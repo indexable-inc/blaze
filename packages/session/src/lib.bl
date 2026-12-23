@@ -1,6 +1,5 @@
 //! What a session says, as data. It never writes for a reader: that is `blaze-view`.
 //! packages/session/session-layers.md
-#![feature(intrinsics, rustc_attrs, specialization, type_info, blaze_comptime, sized_hierarchy, allocator_api)]
 extern crate alloc;
 mod describe;
 mod owned;

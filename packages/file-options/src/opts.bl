@@ -1,6 +1,6 @@
 //! Filesystem-aware optimization capabilities and typed sans-IO planners (`blaze_file_options::opts`).
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero heap allocations,
 //! zero stored allocators, zero `core::fmt`, and zero `as` casts:
 //!
 //! 1. **Rule-74 verify-once mount capabilities ([`FsKind`], [`FsCapFlags`], [`FsCaps`])**:
@@ -32,7 +32,7 @@
 //!    - [`FsCaps::plan_direct_io`] -> [`DioRange`] (verified direct-I/O offset/length/buffer
 //!      alignment planner).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 // ============================================================================

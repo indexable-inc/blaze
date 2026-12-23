@@ -3,7 +3,7 @@
 //!
 //! Zero `core::fmt`, zero `as` casts, zero ambient state.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_text::{Put, Writes};
 use parser::SyntaxKind;

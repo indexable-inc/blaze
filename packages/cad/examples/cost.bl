@@ -7,7 +7,6 @@
 //! piece cache: only the cover's pieces should be recomputed, and moving the cover none.
 
 #![forbid(unsafe_code)]
-#![feature(default_field_values)]
 
 #[path = "shared/hull_model.bl"]
 mod hull_model;

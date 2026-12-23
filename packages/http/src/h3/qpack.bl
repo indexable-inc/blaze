@@ -2,7 +2,7 @@
 //! dynamic table of capacity 0, so a field section that references one is refused, never
 //! guessed at. Strings are read with or without Huffman, and written without.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::{fmt, str};

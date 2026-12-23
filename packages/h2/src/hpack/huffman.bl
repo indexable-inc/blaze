@@ -26,7 +26,7 @@
 //! each length's code range from the shortest up: the common bytes have 5 to 8 bit codes, so a
 //! symbol costs one to four compares, with no table walk per bit.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure};

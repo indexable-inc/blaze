@@ -65,10 +65,7 @@ impl FileMode {
     pub const EXECUTABLE: FileMode = FileMode(0o755);
 
     /// `bits` as a mode, or [`ModeError`] naming them when any is above `0o7777`. Free.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(bits: u32) -> Result<FileMode, ModeError> {
         if bits & !0o7777 != 0 {
             return Err(ModeError { given: bits });
@@ -77,10 +74,7 @@ impl FileMode {
     }
 
     /// The bits, `0o7777` at most.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn bits(self) -> u32 {
         self.0
     }

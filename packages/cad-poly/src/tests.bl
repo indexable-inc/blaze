@@ -25,7 +25,7 @@ fn approx(a: f64, b: f64, tol: f64) -> bool {
     abs(a - b) <= tol
 }
 
-fn checked<T>(r: Result<T, PolyError>, msg: &str) -> T {
+fn checked<T>(move r: Result<T, PolyError>, msg: &str) -> T {
     match r {
         Ok(value) => value,
         Err(_) => panic!("{msg}: PolyError"),
@@ -33,14 +33,14 @@ fn checked<T>(r: Result<T, PolyError>, msg: &str) -> T {
 }
 
 fn owned<'a, T: DropWith<Alloc<'a>> + 'a>(
-    alloc: Alloc<'a>,
-    result: Result<T, PolyError>,
+    move alloc: Alloc<'a>,
+    move result: Result<T, PolyError>,
     label: &'static str,
 ) -> LinearGuard<T, impl FnOnce(T) + 'a> {
     LinearGuard::new(checked(result, label), move |value| value.drop_with(alloc))
 }
 
-fn cube_fixture<'a>(alloc: Alloc<'a>, label: &'static str) -> LinearGuard<PolyMesh, impl FnOnce(PolyMesh) + 'a> {
+fn cube_fixture<'a>(move alloc: Alloc<'a>, label: &'static str) -> LinearGuard<PolyMesh, impl FnOnce(PolyMesh) + 'a> {
     let side = Length::m(2.0);
     owned(alloc, box_poly(side, side, side, alloc), label)
 }

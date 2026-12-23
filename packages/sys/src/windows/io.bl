@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Overlapped IO, completion ports, device controls and pipes: `Win32::System::IO`,
 //! `Win32::System::Ioctl` and `Win32::System::Pipes`, declared from the Win32 API reference
 //! (ioapiset.h, minwinbase.h, winioctl.h, winbase.h) as windows-sys 0.61.2 has them.
@@ -36,6 +37,7 @@ pub struct OVERLAPPED {
 }
 
 impl Default for OVERLAPPED {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         OVERLAPPED { Internal: 0, InternalHigh: 0, Anonymous: OVERLAPPED_0::default(), hEvent: Handle::NULL }
     }
@@ -51,6 +53,7 @@ pub union OVERLAPPED_0 {
 }
 
 impl Default for OVERLAPPED_0 {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         // Initialize both offset words even when a pointer occupies only four bytes.
         OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0::default() }
@@ -78,6 +81,7 @@ pub struct OVERLAPPED_ENTRY {
 }
 
 impl Default for OVERLAPPED_ENTRY {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         OVERLAPPED_ENTRY {
             lpCompletionKey: 0,
@@ -191,6 +195,7 @@ pub struct IoRingApi {
 
 impl IoRingApi {
     /// Detect API presence. Creation can still fail for a requested version or queue size.
+    #[blaze::may(panic, alloc)]
     pub fn probe() -> Option<Self> {
         let name = (*b"kernelbase.dll\0").map(u16::from);
         // SAFETY: the name is terminated and KernelBase remains loaded for process lifetime.
@@ -291,6 +296,7 @@ pub struct DUPLICATE_EXTENTS_DATA {
 }
 
 impl Default for DUPLICATE_EXTENTS_DATA {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         DUPLICATE_EXTENTS_DATA { FileHandle: Handle::NULL, SourceFileOffset: 0, TargetFileOffset: 0, ByteCount: 0 }
     }
@@ -555,8 +561,6 @@ const _: () = {
 // ---- Typed wrappers --------------------------------------------------------------------------
 
 /// `CreateIoCompletionPort(INVALID, NULL, 0, threads)`: a new port, which the caller closes.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn create_completion_port(threads: u32) -> Result<Handle, WinError> {
     // SAFETY: an invalid file and a null port are the documented form for "make a port"; the
     // call reads no memory.
@@ -566,8 +570,6 @@ pub fn create_completion_port(threads: u32) -> Result<Handle, WinError> {
 
 /// `CreateIoCompletionPort(file, port, key, 0)`: binds `file` (opened overlapped) to `port`,
 /// so its completions arrive there carrying `key`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn associate_completion_port(file: Handle, port: Handle, key: usize) -> Result<(), WinError> {
     // A null port requests creation, which would lose ownership of the returned handle.
     if port.is_null() || port.is_invalid() || file.is_null() || file.is_invalid() {
@@ -580,8 +582,6 @@ pub fn associate_completion_port(file: Handle, port: Handle, key: usize) -> Resu
 }
 
 /// A completed operation cannot report more bytes or entries than it was offered.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub(super) fn checked_count(done: u32, requested: u32) -> Result<usize, WinError> {
     if done > requested {
         return Err(WinError(super::foundation::ERROR_INVALID_DATA));
@@ -592,8 +592,6 @@ pub(super) fn checked_count(done: u32, requested: u32) -> Result<usize, WinError
 /// `GetQueuedCompletionStatusEx`, not alertable: fills the front of `entries` and returns how
 /// many it filled; a timeout is `Err(WinError(258))` (`WAIT_TIMEOUT`), as the call reports it.
 /// An empty slice is invalid. More than `u32::MAX` entries are offered as `u32::MAX`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_completions(port: Handle, entries: &mut [OVERLAPPED_ENTRY], timeout_ms: u32) -> Result<usize, WinError> {
     if entries.is_empty() {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
@@ -609,16 +607,12 @@ pub fn get_completions(port: Handle, entries: &mut [OVERLAPPED_ENTRY], timeout_m
 
 /// `PostQueuedCompletionStatus`: queues a completion of `bytes`, `key` and `overlapped` on
 /// `port`. Treat the received pointer as opaque until independently validated.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn post_completion(port: Handle, bytes: u32, key: usize, overlapped: *const OVERLAPPED) -> Result<(), WinError> {
     // SAFETY: the pointer is carried, not read, by the kernel (ioapiset.h); the rest are numbers.
     unsafe { PostQueuedCompletionStatus(port, bytes, key, overlapped) }.ok()
 }
 
 /// `CreatePipe`: creates a non-inheritable anonymous byte pipe and returns `(read, write)` handles.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn create_pipe(buffer_size: u32) -> Result<(Handle, Handle), WinError> {
     let mut read = Handle::NULL;
     let mut write = Handle::NULL;
@@ -632,8 +626,6 @@ pub fn create_pipe(buffer_size: u32) -> Result<(Handle, Handle), WinError> {
 
 /// Creates an anonymous byte pipe (`CreatePipe`) with explicit per-end child inheritability
 /// controlled via `SetHandleInformation(HANDLE_FLAG_INHERIT)`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn create_pipe_pair(
     buffer_size: u32,
     read_inheritable: bool,
@@ -657,8 +649,6 @@ pub fn create_pipe_pair(
 /// `PeekNamedPipe`: returns the number of unread bytes currently buffered in `pipe` without
 /// consuming them or blocking. Returns `Err(WinError(ERROR_BROKEN_PIPE))` once the write end is
 /// closed and all buffered bytes have been drained.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn peek_pipe_available(pipe: Handle) -> Result<u32, WinError> {
     let mut avail = 0u32;
     // SAFETY: `avail` is a live `u32` output; null pointers for the other outputs are documented
@@ -681,6 +671,7 @@ mod tests {
     use super::{Handle, WinError, associate_completion_port, get_completions};
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn association_rejects_port_creation_sentinels() {
         assert_eq!(
             associate_completion_port(Handle::INVALID, Handle::NULL, 0),
@@ -689,6 +680,7 @@ mod tests {
     }
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn empty_completion_batch_is_rejected_before_waiting() {
         assert_eq!(
             get_completions(Handle::NULL, &mut [], 0),

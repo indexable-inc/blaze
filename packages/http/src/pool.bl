@@ -3,7 +3,7 @@
 //! `Pool`, hyper-util's defaults: 64 and 90 seconds), the one idle longest going first when it
 //! is full. It knows connections by id only; the [`crate::Client`] closes what it hands back.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::time::Duration;

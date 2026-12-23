@@ -7,7 +7,7 @@
 //! Only this module can construct [`VerifiedSafeTree`], so downstream codegen cannot run on
 //! unverified input.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use parser::SyntaxKind;
 

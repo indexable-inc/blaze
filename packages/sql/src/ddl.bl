@@ -10,7 +10,7 @@
 //! - One primary-key column carries `primary key` itself; two or more are a table constraint
 //!   `primary key ("a", "b")`, in the schema's column order, on both engines.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 
@@ -19,8 +19,7 @@ use crate::schema::{Column, Table};
 
 /// Writes `create table` for `table` as `backend`'s text, without a trailing `;`.
 /// Rejects empty names, NULs and names Postgres would truncate before writing any text.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub fn create_table(table: &Table<'_>, backend: Backend, out: &mut impl fmt::Write) -> fmt::Result {
     if !valid_name(table.name, backend)
         || table.columns.iter().any(|column| !valid_name(column.name, backend))

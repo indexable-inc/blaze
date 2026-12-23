@@ -1,7 +1,7 @@
 //! QUIC's variable-length integers (RFC 9000, 16), which HTTP/3 frames, stream headers,
 //! settings and capsules are written in.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use blaze_quic::VarInt;

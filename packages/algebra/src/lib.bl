@@ -1,4 +1,4 @@
-//! `blaze-algebra` (`blaze_algebra`): zero-dependency, `#![no_std]`, `#![blaze::sans_io]`
+//! `blaze-algebra` (`blaze_algebra`): zero-dependency, `#![no_std]`, `#![blaze::limit(io)]`
 //! symbolic algebra, memoized DAG symbolic differentiation, bounded e-graph equality saturation,
 //! symbolic equation solving, and `const fn` compile-time expression graphs.
 //!
@@ -18,9 +18,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(register_tool, custom_inner_attributes, core_float_math)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 
 pub mod comptime;

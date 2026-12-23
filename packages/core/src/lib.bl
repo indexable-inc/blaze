@@ -35,12 +35,8 @@
 //! [`IoFault`] is the typed failure `Done::Failed` is to carry in place of [`IoError`]'s text.
 
 #![deny(unsafe_code)]
-#![feature(allocator_api, allocator_ext)]
-// `#![blaze::sans_io]` marks a sans-IO core for `blaze::sans_io_core`; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
+// `#![blaze::limit(io)]` marks a sans-IO core for `blaze::sans_io_core`; inert under rustc.
 // The system's random source (`std::random`): [`Effect::Random`] on every target.
-#![feature(random)]
 
 pub mod atomic;
 pub mod boot;
@@ -1620,8 +1616,8 @@ impl EffectKind {
 
 /// Chunks needed to hold `len`, including a final partial chunk. Zero width yields zero for empty
 /// input and saturates for nonempty input, which no finite number of chunks can hold.
-#[blaze::pure]
 #[inline]
+#[blaze::limit(block, io, suspend, positions, state)]
 pub const fn chunks_for(len: usize, chunk: usize) -> usize {
     if len == 0 {
         0
@@ -1633,8 +1629,8 @@ pub const fn chunks_for(len: usize, chunk: usize) -> usize {
 }
 
 /// Widen a native byte count or address into a driver word.
-#[blaze::pure]
 #[inline]
+#[blaze::limit(block, io, suspend, positions, state)]
 const fn wide_len(n: usize) -> u64 {
     blaze_own::blaze_int::Cast::<usize, u64>::widen(n)
 }

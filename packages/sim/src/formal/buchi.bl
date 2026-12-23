@@ -1,6 +1,6 @@
 //! Generalized & standard Büchi liveness automata with iterative nested-DFS lasso detection.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` liveness model checker:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` liveness model checker:
 //!
 //! - Represents both standard Büchi automata (`acceptance_sets == 1`) and transition/state
 //!   Generalized Büchi Automata (TGBA/GBA, `acceptance_sets` in `1..=64`) with automatic
@@ -17,7 +17,7 @@
 //! - Zero stored allocators (`CompactVec` + `Alloc` + `DropWith`), zero `core::fmt`,
 //!   zero `as` casts.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 
@@ -36,28 +36,22 @@ impl PropMask {
     pub const EMPTY: PropMask = PropMask(0);
 
     /// Wraps a raw 64-bit proposition mask.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn from_bits(bits: u64) -> PropMask {
         PropMask(bits)
     }
 
     /// Underlying 64-bit mask.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn bits(self) -> u64 {
         self.0
     }
 
     /// Singleton mask for proposition index `bit` (`0..64`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub fn bit(bit: u8) -> Result<PropMask, BuchiError> {
         if bit >= MAX_PROPS {
             return Err(BuchiError::PropBitOutOfRange { bit });
@@ -66,19 +60,15 @@ impl PropMask {
     }
 
     /// Union `self | other`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn union(self, other: PropMask) -> PropMask {
         PropMask(self.0 | other.0)
     }
 
     /// Whether all bits in `other` are set in `self`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn contains(self, other: PropMask) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -99,19 +89,15 @@ impl PropGuard {
     pub const TRUE: PropGuard = PropGuard { required: PropMask::EMPTY, forbidden: PropMask::EMPTY };
 
     /// Constructs a guard requiring `required` and forbidding `forbidden`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn new(required: PropMask, forbidden: PropMask) -> PropGuard {
         PropGuard { required, forbidden }
     }
 
     /// Evaluates this guard against `props`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn matches(self, props: PropMask) -> bool {
         (props.0 & self.required.0) == self.required.0 && (props.0 & self.forbidden.0) == 0
     }
@@ -166,9 +152,7 @@ pub struct BuchiAutomaton {
 impl BuchiAutomaton {
     /// Creates an empty Büchi automaton with `acceptance_sets` generalized acceptance conditions
     /// (`1` for standard Büchi, `2..=64` for Generalized Büchi, `0` for all-accepting).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn new(acceptance_sets: u8) -> Result<BuchiAutomaton, BuchiError> {
         if acceptance_sets > MAX_ACCEPTANCE_SETS {
             return Err(BuchiError::TooManyAcceptanceSets {
@@ -317,29 +301,23 @@ impl BuchiAutomaton {
     }
 
     /// Number of states in this automaton.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn state_count(&self) -> u16 {
         self.state_count
     }
 
     /// Number of generalized acceptance sets (`1` for standard Büchi).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn acceptance_sets(&self) -> u8 {
         self.acceptance_sets
     }
 
     /// Computes the next degeneralization counter given current `counter` and effective acceptance
     /// bitmask `eff_acc`. Product states with `counter == self.acceptance_sets` are accepting.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     fn advance_counter(&self, counter: u8, eff_acc: u64) -> u8 {
         let k = self.acceptance_sets;
         if k == 0 {
@@ -400,20 +378,16 @@ pub struct BuchiConfig {
 
 impl BuchiConfig {
     /// Sensible bounded defaults (`65_536` product states, `262_144` product edges).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn new() -> BuchiConfig {
         BuchiConfig { max_product_states: 65_536, max_transitions: 262_144 }
     }
 }
 
 impl Default for BuchiConfig {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     fn default() -> BuchiConfig {
         BuchiConfig::new()
     }

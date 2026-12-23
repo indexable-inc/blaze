@@ -13,7 +13,6 @@
 //! flat values.
 //!
 //! ```
-//! #![feature(allocator_api)]
 //! use std::{alloc::Global, num::NonZeroUsize};
 //!
 //! /// A job, flat: its input is named by a key, not pointed at.
@@ -27,7 +26,6 @@
 //! `const` assertion in `blaze_runtime::sync::chan::bounded`; built by blaze, at the bound):
 //!
 //! ```compile_fail
-//! #![feature(allocator_api)]
 //! use std::{alloc::Global, num::NonZeroUsize};
 //!
 //! /// A job whose name is borrowed: an address of the sender's memory.
@@ -60,10 +58,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(allocator_ext, custom_inner_attributes, marker_trait_attr, register_tool, rustc_attrs)]
-#![register_tool(blaze)]
-#![allow(internal_features, reason = "the ownership walk is compile-time only")]
 #![expect(unsafe_code, reason = "Flat is an unsafe property trait with a derived impl")]
 
 use core::alloc::Allocator;

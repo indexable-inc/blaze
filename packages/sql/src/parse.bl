@@ -12,7 +12,7 @@
 //! [`MAX_DEPTH`] deep. Both bounds are set so that parsing, printing, comparing and dropping
 //! a tree fit a small stack (see [`MAX_DEPTH`]).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// The query grammar's statements and forms ([`crate::query`]), as more methods of [`Parser`].
 mod script;
@@ -338,9 +338,7 @@ impl fmt::Display for SyntaxError<'_> {
 }
 
 /// Parses `text` as exactly one statement of the subset.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn parse<'s, A: Allocator + Copy>(
     text: &'s str,
     alloc: A,

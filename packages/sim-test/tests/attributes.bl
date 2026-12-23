@@ -1,7 +1,5 @@
 //! Exercise the test attribute from a program outside the driver.
 
-#![feature(macro_attr)]
-
 use core::time::Duration;
 use blaze_runtime::Cx;
 use blaze_clock::{Clock, SleepError};
