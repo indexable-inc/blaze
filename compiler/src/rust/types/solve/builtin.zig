@@ -65,7 +65,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
-        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t, null) orelse return if (k == .infer) maybe else null, goal),
         .blaze_enum => return check(try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .blaze_unit_enum => {
             const enumeration = try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null;
