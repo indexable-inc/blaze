@@ -321,7 +321,7 @@ pub const SelfKey = union(enum) {
                     else => {},
                 }
             } else null },
-            inline .pattern, .via => |x| of(types, x.ty),
+            .pattern => |x| of(types, x.ty),
             .infer => .any,
             else => .any,
         };

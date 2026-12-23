@@ -112,7 +112,7 @@ fn Fixpoint(comptime Q: type) type {
                 },
                 .ptr => |p| try s.visit(p.ty, if (p.mutability == .mut) .exact else w, depth),
                 inline .slice, .array => |x| try s.visit(x.elem, w, depth),
-                inline .pattern, .via => |x| try s.visit(x.ty, w, depth),
+                .pattern => |x| try s.visit(x.ty, w, depth),
                 .tuple => |x| try s.list(x.elems, w, depth),
                 .adt => |x| {
                     const known = s.cache.variance.get(x.def.raw());

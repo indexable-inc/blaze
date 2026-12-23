@@ -50,7 +50,6 @@ pub const footprint = @import("footprint.zig");
 const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
-const witness = @import("../types/witness.zig");
 pub const Archive = @import("natives.zig").Archive;
 pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
@@ -631,8 +630,6 @@ pub const Queue = struct {
 
     pub fn typeId(self: *Queue, original: T) !u128 {
         const t = try fold.eraseFree(self.ts, original);
-        // Two types that differ only in their impls would pass a downcast.
-        if (try witness.represent(self.ts, t) != t) return error.GapWitnessObject;
         // The digest includes names and the order of impls, which nothing records.
         if (self.q.reads) |r| r.touch(.faulty);
         const id = try types.digest.of(self.scratch, self.a, self.ts, self.q, &self.type_names, t);
@@ -991,7 +988,7 @@ pub const Queue = struct {
 
     /// As `represent`, without a record.
     pub fn unrecorded(self: *Queue, t: T, args: T) anyerror!T {
-        return self.settled(try witness.represent(self.ts, try self.normalized(t, args)));
+        return self.settled(try self.normalized(t, args));
     }
 
     fn frame(context: *anyopaque, t: T) anyerror!layouts.Frame {
@@ -1051,16 +1048,14 @@ pub const Queue = struct {
     }
 
     fn form(self: *Queue, closed: T) anyerror!T {
-        return self.settled(try witness.represent(self.ts, try self.concrete(closed, T.no_args)));
+        return self.settled(try self.concrete(closed, T.no_args));
     }
 
-    /// Follows the parts `witness.represent` follows.
     fn settled(self: *Queue, t: T) anyerror!T {
         const Walk = struct {
             queue: *Queue,
             pub fn visit(w: @This(), x: T) anyerror!T {
                 return switch (w.queue.ts.get(x)) {
-                    .fn_def => w.queue.function(x),
                     .sig => |sig| {
                         var s = sig;
                         s.tys = try w.visit(sig.tys);
@@ -1073,13 +1068,6 @@ pub const Queue = struct {
             }
         };
         return Walk.visit(.{ .queue = self }, t);
-    }
-
-    /// A witness selects impls, so an item keeps it. An intrinsic works on the representation.
-    fn function(self: *Queue, key: T) anyerror!T {
-        if (!self.ts.flags(key).has_via or try self.dispatch.rule(self, .{ .constant = .{ .ty = key, .value = .zero_sized } }) == null) return key;
-        const item = self.ts.get(key).fn_def;
-        return self.ts.make(.{ .fn_def = .{ .def = item.def, .args = try witness.represent(self.ts, item.args) } });
     }
 
     /// The type that code uses for `term`, its layout recorded.

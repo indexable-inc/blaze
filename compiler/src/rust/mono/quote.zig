@@ -339,7 +339,7 @@ const Encoder = struct {
         const adjustments = p.info.adjusts[p.info.adjust_at[i]..p.info.adjust_at[i + 1]];
         var n: usize = 0;
         for (adjustments) |a| switch (a.kind) {
-            .borrow, .borrow_raw, .witness, .unsafe_fn, .mut_to_const_ptr, .never_to_any => {},
+            .borrow, .borrow_raw, .unsafe_fn, .mut_to_const_ptr, .never_to_any => {},
             .deref => |via| n += @intFromBool(via != null),
             .unsize, .reify_fn, .closure_fn, .convert => return p.refuse(@tagName(a.kind)),
         };

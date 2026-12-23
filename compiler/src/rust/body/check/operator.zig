@@ -5,7 +5,6 @@ const ty = @import("../../types/ty.zig");
 const h = @import("../hir.zig");
 const L = @import("../../types/query.zig").LangItem;
 const calls = @import("calls.zig");
-const scope = @import("scope.zig");
 const ops = @import("ops.zig");
 const T = ty.Term;
 const E = h.Expr;
@@ -37,14 +36,6 @@ const pairs = std.enums.directEnumArrayDefault(h.Op, ?Pair, null, 0, .{
 const Operand = struct {
     at: E,
     ty: T,
-    /// The operand's own type, when a `with` scope gave it a witness.
-    own: ?T = null,
-
-    fn wrap(x: *Operand, c: anytype, t: T) !void {
-        if (t == try c.table.resolve(x.ty)) return;
-        x.own = x.ty;
-        x.ty = t;
-    }
 };
 const Borrow = enum { value, shared, mutable };
 pub const Operator = struct {
@@ -102,8 +93,7 @@ pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: 
 /// The right side that the only impl for `left` takes, to which the operand then coerces:
 /// `string + &other` passes a `&str`.
 pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
-    // A `with` in scope can supply another impl.
-    if (c.scopes.now != null or open(c, left)) return null;
+    if (open(c, left)) return null;
     // Without the trait no impl says what it takes.
     return accepted(c, traitOf(c.q, of(op, assign).trait) orelse return null, left);
 }
@@ -203,7 +193,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
                     }
                 },
                 // `map[id]` with a `&&K` passes the `&K` that the only impl takes.
-                .no => if (c.scopes.now == null and c.ts.tag(idx) == .ref) if (try accepted(c, tr, current)) |to| if (c.ts.tag(to) == .ref) {
+                .no => if (c.ts.tag(idx) == .ref) if (try accepted(c, tr, current)) |to| if (c.ts.tag(to) == .ref) {
                     idx = try ops.coerce(c, x.index, idx, to);
                     break;
                 },
@@ -239,13 +229,9 @@ pub const Use = struct {
         for (operands) |entry| {
             const mode = entry[1];
             const input = entry[0] orelse continue;
-            if (mode == .value) {
-                if (input.own) |own| try scope.receive(c, input.at, own, input.ty);
-                continue;
-            }
+            if (mode == .value) continue;
             const m = mutability(mode);
-            try c.adjust(input.at, .{ .borrow = .{ .mutability = m, .two_phase = mode == .mutable and !u.op.project } }, try ops.reference(c.ts, input.own orelse input.ty, m));
-            if (input.own) |own| try scope.receive(c, input.at, try ops.reference(c.ts, own, m), try ops.reference(c.ts, input.ty, m));
+            try c.adjust(input.at, .{ .borrow = .{ .mutability = m, .two_phase = mode == .mutable and !u.op.project } }, try ops.reference(c.ts, input.ty, m));
         }
     }
 };
@@ -280,15 +266,7 @@ fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerro
     const d = traitOf(c.q, op.trait) orelse return error.MissingOperatorTrait;
     const name = op.method orelse @tagName(op.trait);
     const item = try method(c.q, d, name);
-    const own = try c.ts.list(if (right) |r| &.{ ty.Arg.of(.ty, left.ty), ty.Arg.of(.ty, r.ty) } else &.{ty.Arg.of(.ty, left.ty)});
-    const args = try scope.arguments(c, e, d, d, item, own);
-    var lhs = left;
-    var rhs = right;
-    if (args != own) {
-        const all = c.ts.items(args);
-        try lhs.wrap(c, all[0].term());
-        if (rhs) |*r| try r.wrap(c, all[1].term());
-    }
+    const args = try c.ts.list(if (right) |r| &.{ ty.Arg.of(.ty, left.ty), ty.Arg.of(.ty, r.ty) } else &.{ty.Arg.of(.ty, left.ty)});
     if ((try c.q.generics(item)).count() != c.ts.items(args).len) return error.OperatorGenerics;
     try @import("associated.zig").traitBound(c, e, d, args);
     try calls.bounds(c, e, d, args);
@@ -296,10 +274,10 @@ fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerro
     const sig = try calls.deferProjections(c, e, try calls.signature(c, item, args));
     const terms = c.ts.items(c.ts.field(sig, .sig, .tys));
     if (terms.len != c.ts.items(args).len + 1) return error.OperatorArity;
-    try argument(c, lhs, terms[0].term(), op.lhs);
-    if (rhs) |r| try argument(c, r, terms[1].term(), op.rhs);
-    const use: Use = .{ .at = e, .op = op, .lhs = lhs, .rhs = rhs };
-    if (open(c, lhs.ty) or (rhs != null and open(c, rhs.?.ty))) try c.operators.append(c.a, use) else try use.borrow(c);
+    try argument(c, left, terms[0].term(), op.lhs);
+    if (right) |r| try argument(c, r, terms[1].term(), op.rhs);
+    const use: Use = .{ .at = e, .op = op, .lhs = left, .rhs = right };
+    if (open(c, left.ty) or (right != null and open(c, right.?.ty))) try c.operators.append(c.a, use) else try use.borrow(c);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = item, .args = args } };
     const out = terms[terms.len - 1].term();
     if (!op.project) return out;
@@ -423,14 +401,12 @@ pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
                     change.adjustment.target = try ops.reference(c.ts, c.ts.field(change.adjustment.target, .ref, .ty), .mut);
                     borrower = null;
                 },
-                .witness => if (borrower != null) return error.GapMutableWitnessPlace,
                 else => {},
             }
         }
         if (open_step) |i| try stepMutable(c, s, at, c.expr_ty[@backingInt(e)], i);
         // Its operand types are still open, so its borrows are not recorded yet.
         if (borrower) |b| for (c.operators.items) |*u| if (u.at == b) {
-            if (u.lhs.own != null) return error.GapMutableWitnessPlace;
             u.op.lhs = .mutable;
         };
         borrower = null;

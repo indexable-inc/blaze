@@ -408,7 +408,6 @@ comptime {
     _ = @import("rust/tests/body/passes/naked.zig");
     _ = @import("rust/tests/body/passes/patterns.zig");
     _ = @import("rust/tests/body/pattern.zig");
-    _ = @import("rust/tests/body/scope.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
     _ = @import("rust/tests/comptime.zig");
@@ -471,7 +470,6 @@ comptime {
     _ = @import("rust/tests/types/solve_root.zig");
     _ = @import("rust/tests/unions.zig");
     _ = @import("rust/tests/unwinding.zig");
-    _ = @import("rust/tests/witness.zig");
     _ = @import("rust/tests/world.zig");
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/digest.zig");

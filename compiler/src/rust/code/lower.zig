@@ -278,7 +278,7 @@ fn exclusiveInputs(ts: ty.Types, body: *const graph.Body, plan: *const @import("
             inline .binary, .checked, .unchecked => |op| if (op.op == .offset) return 0,
             .cast => |cast| switch (cast.kind) {
                 .int_to_int, .int_to_float, .float_to_int, .float_to_float => {},
-                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .witness, .member => return 0,
+                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .member => return 0,
             },
             else => return 0,
         },
@@ -432,7 +432,7 @@ pub const Context = struct {
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
-        if (r == .cast and (r.cast.kind == .transmute or r.cast.kind == .witness)) return values.transmute(c, dest, r.cast.value);
+        if (r == .cast and r.cast.kind == .transmute) return values.transmute(c, dest, r.cast.value);
         if (records_api.nominal(c.ts, dest.t)) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {

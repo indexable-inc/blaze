@@ -1019,7 +1019,7 @@ const One = struct {
             .dynamic, .coroutine => return true,
             inline .ref, .ptr => |x| return o.holds(x.ty, seen),
             inline .array, .slice => |x| return o.holds(x.elem, seen),
-            inline .pattern, .via => |x| return o.holds(x.ty, seen),
+            .pattern => |x| return o.holds(x.ty, seen),
             .tuple => |x| for (ts.items(x.elems)) |e| {
                 if (try o.holds(e.term(), seen)) return true;
             },

@@ -58,7 +58,7 @@ pub fn Cache(comptime Q: type) type {
         tails: IdMap(ty.Ty, ?Metadata) = .empty,
         substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
-        /// Evaluates the constants, aliases and witnesses left in a field's type.
+        /// Evaluates the constants and aliases left in a field's type.
         normalizer: ?Normalizer = null,
 
         const Self = @This();
@@ -157,7 +157,6 @@ pub fn Cache(comptime Q: type) type {
                 .alias => return error.GapUnnormalizedAlias,
                 .arbitrary_int => |v| return @import("widths.zig").integer(v.value.bits, v.value.signed),
                 .pattern => return self.pattern(t),
-                .via => |v| return (try self.get(v.ty)).*,
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
@@ -302,7 +301,7 @@ pub fn Cache(comptime Q: type) type {
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
             const f = self.types.flags(t);
-            if (!f.has_unevaluated and !f.has_alias and !f.has_via) return t;
+            if (!f.has_unevaluated and !f.has_alias) return t;
             const n = self.normalizer orelse return t;
             return n.run(n.context, t);
         }
@@ -349,7 +348,7 @@ pub fn Cache(comptime Q: type) type {
                 },
                 .ptr, .ref, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => return .none,
                 .arbitrary_int => return .none,
-                inline .pattern, .via => |p| return self.metadata(p.ty),
+                .pattern => |p| return self.metadata(p.ty),
                 .alias, .param, .placeholder, .infer => {
                     if (self.normalizer) |n| if (n.sized) |sized| if (try sized(n.context, t)) return .none;
                     return error.GapUnknownMetadata;

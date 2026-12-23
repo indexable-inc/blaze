@@ -1,4 +1,4 @@
-//! Parser coverage for Blaze call arguments, pipes, delegation and Rust syntax compatibility.
+//! Parser coverage for Blaze call arguments, delegation and Rust syntax compatibility.
 
 use super::has_run;
 use crate::{Edition, Extensions, LexedStr, StrStep, TopEntryPoint};
@@ -107,22 +107,6 @@ fn trait_delegation_by_clause_and_contextual_by_ident() {
 }
 
 #[test]
-fn pipe_operator_parses_left_associative_and_composes_with_try() {
-    let src = r#"
-        fn demo(x: i32) -> i32 {
-            let a = x |> double |> add(3);
-            let b = x + 1 |> double == 10;
-            let c = try { x? } |> double;
-            if b { a + c } else { c }
-        }
-    "#;
-    let (tree, errors) = parse_tree(src);
-    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
-    assert_eq!(tree.iter().filter(|it| *it == "PIPE_GT \"|>\"").count(), 4);
-    assert_eq!(tree.iter().filter(|it| *it == "TRY_BLOCK_MODIFIER").count(), 1);
-}
-
-#[test]
 fn postfix_match_keeps_the_receiver_and_chains_suffixes() {
     let (tree, errors) = parse_tree(r#"
         fn f() {
@@ -145,12 +129,11 @@ fn postfix_match_keeps_the_receiver_and_chains_suffixes() {
 }
 
 #[test]
-fn long_pipes_and_postfix_matches_parse_iteratively() {
-    for suffix in [" |> f", ".match { _ => x }", " |> match { _ => x }"] {
-        let src = format!("fn f() {{ x{}; }}", suffix.repeat(2_048));
-        let errors = super::parse_errors_only(TopEntryPoint::SourceFile, &src);
-        assert!(errors.is_empty(), "{suffix}: {:?}", errors.first());
-    }
+fn long_postfix_matches_parse_iteratively() {
+    let suffix = ".match { _ => x }";
+    let src = format!("fn f() {{ x{}; }}", suffix.repeat(2_048));
+    let errors = super::parse_errors_only(TopEntryPoint::SourceFile, &src);
+    assert!(errors.is_empty(), "{suffix}: {:?}", errors.first());
 }
 
 #[test]
@@ -161,51 +144,15 @@ fn postfix_match_missing_arms_recovers_at_semicolon() {
 }
 
 #[test]
-fn joint_pipe_chains_calls_placeholders_and_match_arms() {
-    let (tree, errors) = parse_tree("fn f() { x|>f(a, _)|>match { _ => 1 }.bar() |> g; }");
-    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
-    assert!(has_run(&tree, &["BIN_EXPR", "METHOD_CALL_EXPR", "MATCH_EXPR", "BIN_EXPR"]));
-    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_KW \"match\""]));
-    assert_eq!(tree.iter().filter(|it| *it == "UNDERSCORE_EXPR").count(), 1);
-
-    for value in ["y", "{ value }", "{ value }.method()", "{ value } + 1", "{}"] {
-        let text = format!("fn f() {{ x|>match {value} {{ _ => f }}; }}");
-        let (tree, errors) = parse_tree(&text);
-        assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
-        assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_EXPR", "MATCH_KW \"match\""]));
-    }
-
-    for text in ["fn f() { x | > f; }", "fn f() { x |/**/> f; }"] {
-        let (tree, errors) = parse_tree(text);
-        assert!(!errors.is_empty(), "{tree:#?}");
-        assert!(!tree.iter().any(|it| it.starts_with("PIPE_GT")), "{tree:#?}");
-    }
-}
-
-#[test]
 fn match_suffixes_leave_the_condition_body_intact() {
     let (tree, errors) = parse_tree(r#"
         fn f() {
             if x.match { true => true, false => false } {}
-            if x |> match { Some(v) if p(v) => true, _ => false } {}
-            if x|>match {} {}
-            if x|>match { #![inner] } { work(); }
-            if x|>match {} { _ => f } {}
         }
     "#);
     assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
-    assert_eq!(tree.iter().filter(|it| *it == "IF_EXPR").count(), 5);
-    assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM_LIST").count(), 5);
-    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_KW \"match\""]));
-    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_EXPR", "MATCH_KW \"match\""]));
-
-    let (tree, errors) = parse_tree("fn f() { match x|>match {} { _ => 1 } }");
-    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
-    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_KW \"match\""]));
-
-    let (tree, errors) = parse_tree("fn f() { if x|>match {} {} { work(); } }");
-    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
-    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_EXPR", "MATCH_KW \"match\""]));
+    assert_eq!(tree.iter().filter(|it| *it == "IF_EXPR").count(), 1);
+    assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM_LIST").count(), 1);
 }
 
 #[test]
