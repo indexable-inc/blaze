@@ -700,6 +700,42 @@ test "rust.reuse an edit of a method that hides its type leaves the callers of i
     });
 }
 
+// The rig has a miniature core. Supply its slice coercion here and use the
+// second fixture file as raw data, without declaring a module for it.
+const parseWidth =
+    \\#![feature(rustc_attrs,lang_items)]
+    \\#[rustc_builtin_macro] macro_rules! include_bytes {()=>{}}
+    \\use core::PointeeSized;
+    \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {}
+    \\#[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized>:Sized {}
+    \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
+    \\const fn width(pair: &[u8]) -> usize {
+    \\    let mut i = 0usize;
+    \\    let mut n = 0usize;
+    \\    while i < 2 {
+    \\        n = n * 10 + (pair[i] - b'0') as usize;
+    \\        i = i + 1;
+    \\    }
+    \\    n
+    \\}
+    \\const WIDTH: usize = width(include_bytes!("part.rs"));
+;
+
+test "rust.reuse a constant parses included digits through a slice for an array bound" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const lib = parseWidth ++ "pub const ROW: [i32; WIDTH] = [0; 23];";
+    try compareSteps(0, &.{.{ .lib = lib, .part = "23", .edited = null, .faults = false }});
+}
+
+test "rust.reuse an equal length edit of included data changes the computed bound" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const lib = parseWidth ++ "pub const ROW: [i32; WIDTH] = [0; 14];";
+    try compareSteps(0, &.{
+        .{ .lib = lib, .part = "14", .edited = null, .faults = false },
+        .{ .lib = lib, .part = "15", .edited = null, .faults = true },
+    });
+}
+
 test "rust.reuse permanent: a fault is told while a file that is not plain source changed too" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;

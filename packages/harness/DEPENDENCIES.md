@@ -48,9 +48,8 @@ its replacement preserves the listed behavior.
 [harness-browser](harness-browser/README.md), which runs Chromium for DevTools,
 search, Gmail, hidden pages, live chat cards and browser panes. The renderer
 receives offscreen surfaces over Mach. There is no external-browser fallback.
-The macOS arm64 framework is a finished download. **cc** (2 open) builds its
-[C++ loader](vendor/cef-dll-sys/build.rs) from the downloaded distribution.
-A local binding alone replaces neither requirement.
+The macOS arm64 framework is a finished download. The [loader](vendor/cef-dll-sys/src/loader.rs)
+resolves its C API when the browser opens the framework.
 
 Choice 2 awaits the other worker's Apple bindings. Left unchanged in the
 [app](harness-native/Cargo.toml), [renderer](harness-native-render/Cargo.toml),
