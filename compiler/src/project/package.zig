@@ -227,5 +227,5 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
 /// Published sources that were fetched before. Nothing here reaches the network.
 pub fn registry(a: A, io: std.Io) !graph.Cache {
     const home = try files.corpus(a);
-    return .{ .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+    return .{ .until = null, .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
 }

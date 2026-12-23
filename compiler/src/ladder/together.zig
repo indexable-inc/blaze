@@ -109,7 +109,7 @@ fn unite(gpa: A, a: A, io: Io, index: S, src: S, roots: []Root, target: S, jobs:
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     for (lanes) |*l| {
         l.* = .{ .keep = .init(gpa), .scratch = .init(gpa), .registry = undefined };
-        l.registry = .{ .a = l.keep.allocator(), .io = io, .src_dir = src, .index_dir = index, .together = &all };
+        l.registry = .{ .until = graph.corpus_date, .a = l.keep.allocator(), .io = io, .src_dir = src, .index_dir = index, .together = &all };
     }
     defer for (lanes) |*l| {
         l.scratch.deinit();
@@ -198,7 +198,7 @@ test "rust.session features that all roots ask of a package reach what they turn
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "src/{s}-1.0.0/src/lib.rs", .{c[0]}), .data = "" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "src/{s}-1.0.0/Cargo.toml", .{c[0]}), .data = try std.fmt.allocPrint(a, "[package]\nname = \"{s}\"\nversion = \"1.0.0\"\n{s}\n", .{ c[0], c[1] }) });
         const features = if (i == 2) "\"more\":[\"low?/deep\"]" else if (i == 3) "\"deep\":[]" else "";
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "index/{s}", .{c[0]}), .data = try std.fmt.allocPrint(a, "{{\"name\":\"{s}\",\"vers\":\"1.0.0\",\"deps\":[{s}],\"features\":{{{s}}},\"yanked\":false}}\n", .{ c[0], c[2], features }) });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "index/{s}", .{c[0]}), .data = try std.fmt.allocPrint(a, "{{\"name\":\"{s}\",\"vers\":\"1.0.0\",\"deps\":[{s}],\"features\":{{{s}}},\"yanked\":false,\"pubtime\":\"2025-01-01T00:00:00Z\"}}\n", .{ c[0], c[2], features }) });
         if (i < 2) try tsv.writer.print("{s}\t1\t1\t1.0.0\n", .{c[0]});
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = tsv.written() });
@@ -210,7 +210,7 @@ test "rust.session features that all roots ask of a package reach what they turn
     const all = try load(a, t.io, file);
     try t.expectEqual(2, all.features.count());
     try t.expectEqualStrings("deep", all.features.get("low-1.0.0").?[0]);
-    var cache: graph.Cache = .{ .a = a, .io = t.io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }), .together = &all.features };
+    var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }), .together = &all.features };
     const units = try graph.plan(a, &cache, try path.join(a, &.{ home, "src", "one-1.0.0" }), .{ .use_lock = false });
     try t.expectEqual(1, units[0].features.len);
     try t.expectEqualStrings("low", units[0].package.name);
