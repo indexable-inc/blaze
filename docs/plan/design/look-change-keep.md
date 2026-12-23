@@ -96,6 +96,9 @@ None has to be written. A written one still works.
 
 ## 5. Shorter forms
 
+- In `blaze-2027`, a string literal where `T` or `&T` is expected calls the type's one inherent
+  `#[blaze::literal] const fn` in its own crate. It takes `&'static str` and returns `Self` or `&'static Self`.
+  The call is constant and a borrowed result lives forever. An untyped literal stays `&str`, as does a variable holding one.
 - **`e is pat`** is `bool`, and binds as `let pat = e` in a condition does: `if x is Some(n) && n > 3`. It binds like `==`.
   Outside a condition its names are gone after it.
 - **`a ?? b`** gives what is in the `Some` or `Ok` of `a`, or else computes `b`. Lower than `||`, higher than `..`, right to left.

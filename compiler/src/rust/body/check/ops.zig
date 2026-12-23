@@ -391,7 +391,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             .byte => .prim(.u8),
             .int => |x| if (x.width) |w| try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } }) else if (x.suffix) |p| .prim(p) else try c.fresh(.int),
             .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
-            .str => try reference(c.ts, .prim(.str), .not),
+            .str => |text| try @import("literal.zig").convert(c, e, text, expected) orelse try reference(c.ts, .prim(.str), .not),
             .byte_str => |s| blk: {
                 const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
                 break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);

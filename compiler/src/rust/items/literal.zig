@@ -1,0 +1,77 @@
+//! The attribute belongs to the defining crate. The caller's edition controls use.
+const Def = @import("../ids.zig").Def;
+const Error = @import("../types/query.zig").Error;
+const ty = @import("../types/ty.zig");
+
+fn marked(q: anytype, d: Def) bool {
+    const c = q.db.crates[d.crate];
+    if (comptime @hasField(@TypeOf(c.*), "metadata")) {
+        q.read(d, .shell);
+        return c.metadata.items[d.index].literal;
+    }
+    // Item fixtures have no names pass.
+    const eq = @import("std").mem.eql;
+    for (q.attrs(d)) |p| {
+        const src = q.src(d, p);
+        const t = &src.tree;
+        if (t.tag(p.node) != .attr) continue;
+        const path = t.as(.path, t.as(.attr, p.node).path);
+        const seg = t.list(path.segments);
+        if (seg.len == 2 and eq(u8, q.text(src.tokens.text.at(@backingInt(t.token(seg[0])))), "blaze") and
+            eq(u8, q.text(src.tokens.text.at(@backingInt(t.token(seg[1])))), "literal")) return true;
+    }
+    return false;
+}
+
+fn find(q: anytype, adt_def: Def) Error!?Def {
+    var found: ?Def = null;
+    for (q.inherentImpls(.{ .def = adt_def })) |impl| {
+        if (impl.crate != adt_def.crate) continue;
+        for (q.children(impl)) |item| {
+            if (q.kind(item) != .assoc_fn or !marked(q, item)) continue;
+            if (found != null) return q.fail(item, "duplicate #[blaze::literal] for type");
+            found = item;
+        }
+    }
+    return found;
+}
+
+pub fn lookup(q: anytype, adt_def: Def) Error!?Def {
+    const d = try find(q, adt_def) orelse return null;
+    _ = try validate(q, d);
+    return d;
+}
+
+fn shared(ts: ty.Types, t: ty.Ty, inner: ty.Ty) bool {
+    const k = ts.get(t);
+    return k == .ref and k.ref.region == .re_static and k.ref.mutability == .not and k.ref.ty == inner;
+}
+
+pub fn check(q: anytype, d: Def) Error!void {
+    if (!marked(q, d)) return;
+    const adt_def = try validate(q, d);
+    _ = try find(q, adt_def);
+}
+
+fn validate(q: anytype, d: Def) Error!Def {
+    const inherent = "#[blaze::literal] requires an inherent const fn";
+    const signature = "#[blaze::literal] requires (&'static str) -> Self or &'static Self";
+    const local = "#[blaze::literal] requires a local type";
+    const parent = q.parent(d) orelse return q.fail(d, inherent);
+    if (q.kind(d) != .assoc_fn or q.kind(parent) != .impl or q.node(parent).item_impl.trait != .none or q.name(parent) != .empty)
+        return q.fail(d, inherent);
+    const f = q.node(d).item_fn;
+    const flags = f.flags;
+    if ((!flags.is_const and !q.node(parent).item_impl.flags.is_const) or flags.is_unsafe or flags.is_async or flags.is_gen or flags.is_extern or
+        flags.is_default or flags.is_safe or flags.is_final or f.body == .none)
+        return q.fail(d, inherent);
+    const self = try q.typeOf(parent);
+    const k = q.types.get(self);
+    if (k != .adt or k.adt.def.crate != d.crate) return q.fail(d, local);
+    const s = try q.signature(d);
+    const args = q.types.items(q.types.field(s.sig, .sig, .tys));
+    if (s.has_self or s.implicit != 0 or s.regions != 0 or flags.variadic or f.generics != .none or
+        args.len != 2 or !shared(q.types, args[0].term(), ty.Ty.prim(.str)) or
+        (args[1].term() != self and !shared(q.types, args[1].term(), self))) return q.fail(d, signature);
+    return k.adt.def;
+}

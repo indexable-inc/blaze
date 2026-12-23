@@ -98,6 +98,7 @@ pub const Attrs = struct {
     export_name: ?ids.Symbol = null,
     /// The first `#[link_section]`: where the linker puts a static or a function.
     link_section: ?ids.Symbol = null,
+    literal: bool = false,
     deferred: bool = false,
     no_std: bool = false,
     no_core: bool = false,
@@ -346,6 +347,15 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
+        if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "literal")) {
+            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or start != end)
+                return c.fault(at, .invalid_attribute, "expected #[blaze::literal]");
+            if (place.node == .none or t.tag(place.node) != .item_fn)
+                return c.fault(at, .invalid_attribute, "#[blaze::literal] requires an inherent const fn");
+            if (out.literal) return c.fault(at, .duplicate, "#[blaze::literal]");
+            out.literal = true;
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
         const effect = if (path.global == .no and segments.len == 2 and word == known("blaze")) @import("../effect.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
         // Sources written for the older compiler still opt in; the widths are always on.
         const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and word == known("blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
@@ -769,6 +779,9 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
     try symbols.init(a);
     defer symbols.deinit();
     for ([_]struct { Str, []const Str }{
+        .{ "#[blaze::literal(x)] const fn f(){}", &.{"expected #[blaze::literal]"} },
+        .{ "#[blaze::literal] #[blaze::literal] const fn f(){}", &.{"#[blaze::literal]"} },
+        .{ "#[blaze::literal] struct S;", &.{"#[blaze::literal] requires an inherent const fn"} },
         .{ "#![register_tool(prove, check)] #[prove::spec(x > 1)] fn f(){} #[check::off] struct S;", &.{} },
         .{ "#![register_tool(prove)] #[check::off] fn f(){}", &.{"off"} },
         .{ "#[macro_escape] mod m { macro_rules! make { () => { fn made(){} } } } make!();", &.{} },

@@ -20,6 +20,7 @@ required-features = ["git"]
 
 [dependencies]
 blaze-core.workspace = true
+blaze-paths.workspace = true
 blaze-machine.workspace = true
 blaze-mem.workspace = true
 # D169's meter: every effect counted by kind where it is stamped, its time where `Io::call`
@@ -197,8 +198,6 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }
 # `blaze_core::testing::os()`: a test's root of real-OS authority (`bstd::test::native`).
 blaze-core = { workspace = true, features = ["testing"] }
-# Tests: canonical `.blaze` home root (`blaze_paths::ROOT`).
-blaze-paths.workspace = true
 
 [lints]
 workspace = true
