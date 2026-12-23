@@ -16,7 +16,8 @@ pub fn read(a: A, path: S, text: S) !?Piece {
         error.SourceTooLarge => return null,
         error.OutOfMemory => return err,
     };
-    const parsed = try @import("../rust/syntax/parse.zig").parseFull(a, &tokens);
+    // The two sides and their base can be from before and after `type` took the place of `struct` and `enum`.
+    const parsed = try @import("../rust/syntax/parse.zig").parseOlder(a, &tokens);
     const tree = &parsed.tree;
     if (tree.faults().len != 0 or tree.tag(.none) != .root) return null;
     var r: Reader = .{ .a = a, .text = text, .tokens = &tokens, .tree = tree };
@@ -26,9 +27,28 @@ pub fn read(a: A, path: S, text: S) !?Piece {
     }
     var root: Piece = .{ .text = text, .kind = "file" };
     const items = tree.list(tree.as(.root, .none).items);
-    try r.fill(&root, 0, items, tokens.tags.len - 1, false, false);
+    try r.fill(&root, 0, items, tokens.tags.len - 1, false, null);
     return root;
 }
+
+/// What stands between two members of a list.
+const Between = enum {
+    comma,
+    pipe,
+
+    fn tag(b: Between) @import("../rust/syntax/tokens.zig").Tag {
+        return switch (b) {
+            .comma => .comma,
+            .pipe => .pipe,
+        };
+    }
+    fn text(b: Between) S {
+        return switch (b) {
+            .comma => ",",
+            .pipe => "|",
+        };
+    }
+};
 
 const Reader = struct {
     a: A,
@@ -98,7 +118,7 @@ const Reader = struct {
         return r.start(i);
     }
 
-    fn fill(r: Reader, p: *Piece, offset: usize, list: []const t.Index, stop: usize, ordered: bool, comma: bool) A.Error!void {
+    fn fill(r: Reader, p: *Piece, offset: usize, list: []const t.Index, stop: usize, ordered: bool, between: ?Between) A.Error!void {
         const children = try r.a.alloc(Piece, list.len);
         var lo = r.boundary(if (list.len == 0) stop else r.first(list[0]));
         p.begin = lo - offset;
@@ -106,11 +126,14 @@ const Reader = struct {
         for (list, 0..) |n, i| {
             const next = if (i + 1 < list.len) r.first(list[i + 1]) else stop;
             const hi = r.boundary(next);
-            const end = next - @as(usize, @intFromBool(comma and r.tokens.tags[next - 1] == .comma));
+            const separated = if (between) |b| r.tokens.tags[next - 1] == b.tag() else false;
+            const end = next - @intFromBool(separated);
             children[i] = try r.child(n, lo, hi, end);
-            // A trailing comment hides an existing comma from a byte suffix
+            // A trailing comment hides an existing separator from a byte suffix
             // check. Only the final child can need one on a later append.
-            if (comma and next == stop and end == next) children[i].terminator = ",";
+            if (between) |b| if (next == stop and !separated) {
+                children[i].terminator = b.text();
+            };
             if (r.tokens.tags[next] == .eof and std.mem.find(u8, r.text[r.start(next - 1)..hi], "//") != null) children[i].terminator = "\n";
             lo = hi;
         }
@@ -139,7 +162,7 @@ const Reader = struct {
             if (r.tree.tag(data) == .data_record) {
                 const open = r.token(data);
                 const close = r.closing(open, end);
-                if (close < end) try r.fill(&p, lo, r.tree.list(r.tree.as(.data_record, data).fields), close, r.layout(r.first(n), at), true);
+                if (close < end) try r.fill(&p, lo, r.tree.list(r.tree.as(.data_record, data).fields), close, r.layout(r.first(n), at), .comma);
             }
         } else if (tag == .item_enum) {
             const variants = r.tree.list(r.tree.as(.item_enum, n).variants);
@@ -148,7 +171,9 @@ const Reader = struct {
                 ordered = true;
                 break;
             };
-            try r.fill(&p, lo, variants, end - 1, ordered, true);
+            // `enum E { A, B }`, or `type E { A | B }`.
+            const older = r.tokens.tags[@backingInt(r.tree.as(.item_enum, n).name) - 1] == .kw_enum;
+            try r.fill(&p, lo, variants, end - 1, ordered, if (older) .comma else .pipe);
         } else if (tag == .item_impl or tag == .item_trait or tag == .item_foreign_mod or (tag == .item_mod and r.tree.as(.item_mod, n).inline_ == .inline_)) {
             const members = if (tag == .item_trait) r.tree.as(.item_trait, n).items else if (tag == .item_mod) r.tree.as(.item_mod, n).items else if (tag == .item_impl) r.tree.as(.item_impl, n).items else r.tree.as(.item_foreign_mod, n).items;
             const open = r.opening(at, end - 1);
@@ -160,14 +185,14 @@ const Reader = struct {
                 while (limit < open and r.tokens.tags[limit] != .kw_where) limit += 1;
                 p.key = std.mem.trimEnd(u8, r.text[r.start(r.token(target))..r.start(limit)], " \t\r\n");
             } else if (tag == .item_foreign_mod) p.key = p.signature;
-            try r.fill(&p, lo, r.tree.list(members), end - 1, false, false);
+            try r.fill(&p, lo, r.tree.list(members), end - 1, false, null);
         } else if (tag == .item_use or tag == .use_tree) {
             const use = if (tag == .item_use) r.tree.as(.item_use, n).tree else n;
             const use_end = if (tag == .item_use) end - 1 else end;
             const u = r.tree.as(.use_tree, use);
             const limit = if (u.kind == .nested) r.opening(r.token(use), use_end - 1) else use_end;
             p.key = std.mem.trimEnd(u8, r.text[r.start(r.token(use))..r.start(limit)], " \t\r\n");
-            if (u.kind == .nested) try r.fill(&p, lo, r.tree.list(u.children), use_end - 1, false, true);
+            if (u.kind == .nested) try r.fill(&p, lo, r.tree.list(u.children), use_end - 1, false, .comma);
         } else if (tag == .item_fn) {
             const body = r.tree.as(.item_fn, n).body;
             const limit = if (body == .none) end - 1 else r.token(body);
@@ -210,11 +235,16 @@ const Reader = struct {
         }
         return i;
     }
+    /// The end of the group that `open` starts, a brace or the parenthesis of `type S(x: T)`.
     fn closing(r: Reader, open: usize, limit: usize) usize {
+        std.debug.assert(r.tokens.tags[open] == .l_brace or r.tokens.tags[open] == .l_paren);
         var depth: usize = 0;
         for (open..limit) |i| {
-            if (r.tokens.tags[i] == .l_brace) depth += 1;
-            if (r.tokens.tags[i] == .r_brace) depth -= 1;
+            switch (r.tokens.tags[i]) {
+                .l_brace, .l_paren, .l_bracket => depth += 1,
+                .r_brace, .r_paren, .r_bracket => depth -= 1,
+                else => {},
+            }
             if (depth == 0) return i;
         }
         return limit;
@@ -248,7 +278,7 @@ const Reader = struct {
                 const word_text = r.word(pat);
                 if (r.tokens.tags[pat] != .int_lit or r.tokens.tags[pat + 1] != .fat_arrow or word_text.len == 0 or (word_text.len > 1 and word_text[0] == '0') or std.mem.findNone(u8, word_text, "0123456789") != null) ordered = true;
             }
-            try r.fill(&group, begin, arms, close, ordered, true);
+            try r.fill(&group, begin, arms, close, ordered, .comma);
             try groups.append(r.a, group);
             p.end = finish - lo;
             i = close;
@@ -310,6 +340,14 @@ test "merge Rust and Blaze fields, variants, methods and arms according to order
         try check(path, m ++ "}}", m ++ "1=>1,}}", m ++ "2=>2,}}", m ++ "1=>1,2=>2,}}");
         try check(path, m ++ "}}", m ++ "_=>1,}}", m ++ "2=>2,}}", null);
     }
+    const base = "type S(x:u8,)";
+    try check("m.bl", base, "type S(x:u8,y:u8,)", "type S(x:u8,z:u8,)", "type S(x:u8,y:u8,z:u8,)");
+    try check("m.bl", "type S(x:(u8,[u8;2]))", "type S(x:(u8,[u8;2]),y:u8)", "type S(x:(u8,[u8;2]),z:u8)", "type S(x:(u8,[u8;2]),y:u8,z:u8)");
+    try check("m.bl", "type E{A(u8)}", "type E{A(u8)|B}", "type E{A(u8)|C}", null);
+    try check("m.bl", "type E{A=0}", "type E{A=0|B=1}", "type E{A=0|C=2}", "type E{A=0|B=1|C=2}");
+    try check("m.bl", "type E{A(x:u8)|B}", "type E{A(x:u8,y:u8)|B}", "type E{A(x:u8)|B(u8)}", "type E{A(x:u8,y:u8)|B(u8)}");
+    // One side has moved to `type`, the other still has an older declaration beside its new function.
+    try check("m.bl", "struct S{x:u8}\nfn f(){}\n", "type S(x:u8)\nfn f(){}\n", "struct S{x:u8}\nfn f(){}\nfn g(){}\n", "type S(x:u8)\nfn f(){}\nfn g(){}\n");
 }
 
 test "Rust and Blaze keep a conflict local and decline invalid syntax" {

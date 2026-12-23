@@ -106,7 +106,7 @@ fn rename_only_bound_words() {
     assert!(print(input, &[binding,binding], |_| Ok(b"x"), |_| Ok(())).is_err());
 }
 
-type Dir = entry::fs::Dir<entry::fs::ReadWrite>;
+type Dir = blaze_file_system::Dir<blaze_file_system::ReadWrite>;
 type Error = git_view_store::Error;
 
 /// Only materialize into a caller-owned view. Starting from empty means

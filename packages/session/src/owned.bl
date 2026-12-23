@@ -19,13 +19,13 @@ impl<A: core::alloc::Allocator> Describe for blaze_own::String<A> {
 
 impl<K: Describe, V: Describe, A: core::alloc::Allocator> Describe for blaze_own::BTreeMap<K, V, A> {
     fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
+        entries(ask, crate::describe::label::<Self>(), self.len(), self.iter())
     }
 }
 
 impl<K: Describe, V: Describe, S, A: core::alloc::Allocator> Describe for blaze_hash::Map<K, V, S, A> {
     fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
+        entries(ask, crate::describe::label::<Self>(), self.len(), self.iter())
     }
 }
 
@@ -47,12 +47,12 @@ impl Describe for blaze_own::cap::String {
 
 impl<K: Describe, V: Describe> Describe for blaze_own::cap::BTreeMap<K, V> {
     fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
+        entries(ask, crate::describe::label::<Self>(), self.len(), self.iter())
     }
 }
 
 impl<K: Describe, V: Describe, S> Describe for blaze_hash::cap::Map<K, V, S> {
     fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
+        entries(ask, crate::describe::label::<Self>(), self.len(), self.iter())
     }
 }

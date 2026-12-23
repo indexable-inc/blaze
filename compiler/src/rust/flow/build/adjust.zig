@@ -150,13 +150,12 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
             },
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,
-            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .witness => |_, k| {
+            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr => |_, k| {
                 const cast_kind: g.CastKind = switch (k) {
                     .reify_fn => .reify_fn,
                     .unsafe_fn => .unsafe_fn,
                     .closure_fn => .closure_fn,
                     .unsize => .unsize,
-                    .witness => .witness,
                     .mut_to_const_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };

@@ -78,6 +78,7 @@ pub const Session = struct {
     /// A private directory for this session. The caller removes it after host exit.
     dir: S,
     cli: bool = false,
+    ask: Ask = .{},
     /// Optional repair budget and owned results for the next proposal only.
     rows: ?*@import("rows.zig").Rows = null,
     serial: u64 = 0,
@@ -158,13 +159,13 @@ pub const Session = struct {
     /// Ready metadata lives until abandoned or superseded by a commit. Faults
     /// last until the next proposal. No allocation is needed after execution.
     pub fn add(s: *Session, input: S) !Proposal {
-        return s.propose(input, null, .{}, false);
+        return s.propose(input, null, s.ask, false);
     }
 
     /// Inspect the cell body before starting its fork. Ordinary cells and
     /// value probes pay nothing for the capability graph.
     pub fn prepareRecording(s: *Session, input: S) !Proposal {
-        return s.propose(input, null, .{}, true);
+        return s.propose(input, null, s.ask, true);
     }
 
     /// Only the generated borrow follows __blaze_begin. A probe returns 3
@@ -342,7 +343,7 @@ test "live faults map the generated result binding or identify a compiler line" 
 
 const common =
     \\use blaze_session::report::Report as __BlazeReport;
-    \\use blaze_session::{Ask, Describe, Step};
+    \\use blaze_session::*;
     \\fn __blaze_show<T: Describe>(report: *mut __BlazeReport, value: &T) {
     \\    let out = unsafe(ptr) { &mut *report };
     \\    out.show(value, __blaze_ask());

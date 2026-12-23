@@ -25,7 +25,7 @@ pub const Shapes = struct {
             .ptr => |v| return s.walk(v.ty, depth + 1),
             .slice => |v| return s.walk(v.elem, depth + 1),
             .array => |v| return s.walk(v.elem, depth + 1),
-            inline .pattern, .via => |v| return s.walk(v.ty, depth + 1),
+            .pattern => |v| return s.walk(v.ty, depth + 1),
             .tuple => |v| v.elems,
             .adt => |v| v.args,
             .alias => |v| if (v.kind == .opaque_) return true else v.args,

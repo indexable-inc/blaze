@@ -26,6 +26,27 @@ pub type Summary(
     pub skipped: usize,
 )
 
+pub type Preview<'a>(
+    pub path: &'a str,
+    pub replacements: usize,
+    pub diff: String,
+)
+
+impl<D> Edit<D> {
+    /// Only changed files, without staging any writes.
+    pub fn preview(self, move mut emit: impl FnMut(Preview<'_>) -> bool) -> Result<(), Error> {
+        let changes = self.changes.as_ref().map_err(|e| Error::new(e.kind(), e.to_string()))?;
+        for change in changes {
+            if change.before == change.after { continue; }
+            let mut bytes = Vec::new();
+            change.preview(&mut bytes)?;
+            let diff = String::from_utf8(move bytes).map_err(|_| Error::from(ErrorKind::InvalidData))?;
+            if !emit(Preview { path: &change.path, replacements: change.replacements, diff }) { break; }
+        }
+        Ok(())
+    }
+}
+
 pub fn edit(path: &str) -> Edit<RealDisk> {
     Edit::new(RealDisk(), path)
 }

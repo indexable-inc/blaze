@@ -100,10 +100,9 @@ pub(crate) fn rewrite_match(
                 && (text.contains('\n') || text.len() + 2 > cond_shape.width);
             (format!("match {text}"), shape, break_brace)
         }
-        MatchKind::Postfix { op, keyword } | MatchKind::Pipe { op, keyword } => {
+        MatchKind::Postfix { op, keyword } => {
             let mut text = cond.rewrite_result(context, cond_shape)?;
-            let postfix = matches!(match_kind, MatchKind::Postfix { .. });
-            if postfix && crate::chains::should_add_parens(cond, context) {
+            if crate::chains::should_add_parens(cond, context) {
                 text = format!("({text})");
             }
             let next = match context.config.indent_style() {
@@ -118,10 +117,8 @@ pub(crate) fn rewrite_match(
                     context, context.snippet(op), "match", after, next, true,
                 )?;
                 commented.as_str()
-            } else if postfix {
-                ".match"
             } else {
-                "|> match"
+                ".match"
             };
             let used = crate::utils::last_line_used_width(
                 &text, shape.used_width(), context.config.tab_spaces(),
@@ -131,9 +128,7 @@ pub(crate) fn rewrite_match(
             } else {
                 (context.config.max_width(), 2)
             };
-            let overhead = first_line_width(suffix)
-                .saturating_add(usize::from(!postfix))
-                .saturating_add(braces);
+            let overhead = first_line_width(suffix).saturating_add(braces);
             let split = used.saturating_add(overhead) > limit
                 || (text.contains('\n') && !last_line_extendable(&text));
             let has_before = contains_comment(context.snippet(before));
@@ -147,9 +142,6 @@ pub(crate) fn rewrite_match(
                 text.push_str(&next.indent.to_string_with_newline(context.config));
                 text.push_str(suffix);
             } else {
-                if !postfix {
-                    text.push(' ');
-                }
                 text.push_str(suffix);
             }
             let shape = if split || suffix.contains('\n') || (has_before && text.contains('\n')) {
@@ -163,7 +155,7 @@ pub(crate) fn rewrite_match(
     // The gap after the header belongs neither to the scrutinee nor to the first arm.
     let header_end = match match_kind {
         MatchKind::Prefix => cond.span.hi(),
-        MatchKind::Postfix { keyword, .. } | MatchKind::Pipe { keyword, .. } => keyword.hi(),
+        MatchKind::Postfix { keyword, .. } => keyword.hi(),
     };
     let hi = arms.first().map_or(span.hi(), |arm| arm.span().lo());
     let brace = context.snippet_provider

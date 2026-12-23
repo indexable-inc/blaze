@@ -22,21 +22,12 @@ Per instance, `Locks` holds three sets:
 
 Each set is sorted and capped at 32 entries. A summary past the cap, or one reaching a body
 that does not lower, is `wide`: unknown, never taken as clean. The lock lints report only what
-they can show (a cycle with both chains, a guard across a named call); a wide summary is
-refused only at a function that asked (`#[blaze::lock_checked]` on it or `#![..]` on a module
-around it, or a role attribute), and is silent elsewhere: most code reaches a body that does
-not lower. An edge from a class to itself (two locks of one coarse class, or a re-take) is not
+they can show (a cycle with both chains, a guard across a named call).
+An edge from a class to itself (two locks of one coarse class, or a re-take) is not
 added: it would make every such class a cycle.
 
 ## Checks
 
-- **`blaze::loop_turn_effects`**: `#[blaze::bounded_turn]` refuses `Block`, `Io`, `Sync`,
-  `Lock`, `Unchecked` and `ForeignUnknown` through every callee. The allow-list of uncontended,
-  loop-owned locks is a trusted annotation: `#[blaze::bounded_turn(trusted = "why")]` on the
-  accessor that takes such a lock. It is per function because a lock's class is not a name a list can hold across
-  crates.
-- **`blaze::sync_on_answer_path`**: `#[blaze::answers_request]` refuses `Sync`, `Unchecked`
-  and `ForeignUnknown`.
 - **`blaze::lock_order`**: the crate's graph of `order` edges, over the summaries of its
   non-generic functions (callees' edges included, so an order fixed in a dependency counts). A
   cycle is one finding at the function whose own body adds an edge of it, printing both

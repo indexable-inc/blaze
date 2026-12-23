@@ -143,7 +143,7 @@ impl Edition {
     /// from intrinsic compile-time effects.
     ///
     /// * `using (...)` carries only runtime capabilities (`alloc`, `fs`, `net`, `clock`,
-    ///   `out`, `env`, `rand`, `cx` and trait witnesses). These handles pass in registers
+    ///   `out`, `env`, `rand` and `cx`). These handles pass in registers
     ///   and can be rebound with `with`. There is no ambient I/O or other global capability.
     /// * `/ { ... }` carries only intrinsic effects (`panic`, `block`, `diverge`, `state`,
     ///   `suspend`, `device`, `convergent`). The `FnHeader` bits cost 0 bytes at runtime
@@ -165,7 +165,7 @@ impl Edition {
     /// `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
     /// They drop inferred enum variants (`.Variant`), Elvis (`?:`) and string
     /// interpolation (`f"..."`). They retain macro-free `blaze_format_text::format` and
-    /// `println`, the `|>` pipe and postfix `.match`.
+    /// `println` and postfix `.match`.
     ///
     /// `blaze_own::cap::Vec`, `blaze_own::cap::Box` and `blaze_own::cap::Soa` form the single container family
     /// replacing `ABox`, `CapVec`, `blaze_own::Vec<T, A>` and `LinearGuard`.
