@@ -56,9 +56,9 @@ prove allocator identity. `blaze-own` removed unused containers and several unbr
 The native compiler refuses user macros in `blaze-2027`, including tests and REPL cells.
 That covers `macro_rules!`, `macro` items, proc-macro targets, `#[macro_use]` and
 `#[macro_export]`. A call, derive or attribute can use compiler macros and macros
-defined by `core`, `alloc` or `std`. The [bstd list](../../../compiler/src/rust/names/crate.zig)
-also permits `main`, `test`, `path`, `var`, `__bstd_test_assert_eq`, `__bstd_test_assert_ne`
-and the reexports `id`, `newtype` and `format_in`. Renaming a macro keeps its defining crate.
+defined by the toolchain's `core`, `alloc` or `std`. The same ban applies to
+[bstd macros](without-macros.md#order) as to any other dependency.
+Renaming or reexporting a macro keeps its defining crate.
 The name token keeps its writer's edition through expansion. Rust dependencies can
 still use macros internally. The native compiler keeps macros in `blaze-2026.11`
 while workspace tests depend on `blaze_sim::broke!` and `blaze_sim::plants!`.
