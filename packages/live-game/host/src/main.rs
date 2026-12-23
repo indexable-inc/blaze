@@ -2,8 +2,7 @@ mod reload;
 mod terminal;
 
 use reload::Game;
-use state::{HEIGHT, Input, WIDTH, World};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use state::{HEIGHT, WIDTH, World, input};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 use terminal::Terminal;
@@ -25,43 +24,35 @@ fn main() -> Result<(), Error> {
         }
     }
     let mut game = Game::open()?;
-    let mut world = World::new(seed);
     if let Some(count) = frames {
-        let mut keys = script.bytes();
-        for _ in 0..count {
-            let mut key = keys.next();
-            // A test can edit rules at an exact frame boundary without a timer.
-            while key == Some(b'|') {
-                eprintln!("ready {} {}", world.tick, game.status());
-                if io::stdin().read_line(&mut String::new())? == 0 {
-                    return Err("expected a line to resume the script".into());
-                }
-                key = keys.next();
-            }
-            if !game.frame(&mut world, input(key.unwrap_or(b'.'))) {
-                return Err(game.status().into());
-            }
-        }
-        let mut hash = DefaultHasher::new();
-        world.hash(&mut hash);
-        writeln!(io::stdout(), "{:016x}", hash.finish())?;
+        let hash = replay(&mut game, count, seed, &script)?;
+        writeln!(io::stdout(), "{hash:016x}")?;
     } else {
         if !script.is_empty() {
             return Err("--script requires --frames".into());
         }
-        play(&mut game, &mut world)?;
+        play(&mut game, &mut World::new(seed))?;
     }
     Ok(())
 }
 
-fn input(key: u8) -> Input {
-    Input {
-        steer: match key {
-            b'a' => -1,
-            b'd' => 1,
-            _ => 0,
-        },
-    }
+fn replay(game: &mut Game, frames: u64, seed: u64, script: &str) -> Result<u64, Error> {
+    state::replay(frames, seed, script, |world, key| {
+        match key {
+            Some(key) => {
+                if !game.frame(world, key) {
+                    return Err(game.status().into());
+                }
+            }
+            None => {
+                eprintln!("ready {} {}", world.tick, game.status());
+                if io::stdin().read_line(&mut String::new())? == 0 {
+                    return Err("expected a line to resume the script".into());
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn play(game: &mut Game, world: &mut World) -> io::Result<()> {
