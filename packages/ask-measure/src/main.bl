@@ -3,12 +3,12 @@ use std::io::Read;
 use std::time::Instant;
 use blaze_rows::records::records;
 
-struct File<'a> {
+type File<'a>(
     mode: &'a str,
     bytes: u64,
     path: &'a str,
     object: &'a str,
-}
+)
 
 fn sample<T: Eq + std::fmt::Debug>(n: u32, move ask: impl Fn() -> T) {
     let start = Instant::now();
@@ -58,9 +58,9 @@ fn tree(input: &str) {
     sample(16, || records(rows).where(.path == "AGENTS.md" || .path == "packages/AGENTS.md" || (.path.starts_with("packages/rows/") && .path.ends_with("/AGENTS.md"))).run().unwrap().iter().map(|r| r.path).collect::<Vec<_>>());
 }
 
-struct Edit<'a> { kind: &'a str, path: &'a str }
+type Edit<'a>(kind: &'a str, path: &'a str)
 
-struct Touch<'a> { revision: &'a str, path: &'a str }
+type Touch<'a>(revision: &'a str, path: &'a str)
 
 fn revisions(input: &str) {
     let mut revision = "";
