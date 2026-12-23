@@ -44,6 +44,14 @@ Unmatched bodies and zero counts leave the compiler's estimates intact. Use `--p
 to ignore project samples or `--profile FILE` to require an exact program match, including
 zero counts as cold. Generating a map also ignores project samples.
 
+### Inspect an inline decision
+
+For a relocatable direct call, `ir/opt.zig` exposes `why_inlined(call)`. Pass an
+`InlineCall` with the original SSA site, caller and callee, reference count, size limit,
+remaining budget, raw clone size and space left in the caller. The speed pass uses this
+same query. Inspect `reason`, `cost`, `folded`, `checks`, `direct` and both sample counts
+before rewriting changes instruction numbers. The cost is an estimate in SSA operations.
+
 The runner prints each skipped test by name. The randomized edit suites default to 160 edits
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.

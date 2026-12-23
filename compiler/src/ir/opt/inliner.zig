@@ -668,6 +668,8 @@ pub const Call = struct {
 pub const Decision = struct {
     reason: enum { accept, cold, rare, cost, budget, capacity, indirect, forbidden } = .accept,
     cost: usize,
+    raw: usize,
+    room: usize,
     limit: usize,
     folded: usize = 0,
     checks: usize = 0,
@@ -737,6 +739,8 @@ pub fn why_inlined(c: Call) Decision {
     const f = c.callee;
     var d = Decision{
         .cost = c.raw,
+        .raw = c.raw,
+        .room = c.room,
         .limit = c.limit,
         .uses = c.uses,
         .available = c.available,
