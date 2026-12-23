@@ -40,10 +40,29 @@ The caller sees functions with types. Only the author of a transform sees `code`
 A build is then two things: transforms of code, and ordinary pure functions whose answers are kept, such as the pages of
 a site. Both are kept under the digest of the code and the inputs.
 
+## Compile through a session
+
+A program gets a byte stream to a `blaze session` process. The process owns source access, the native store and
+the sandbox. The caller supplies the stream and the file writer. Linking, measuring functions before relocation
+and comparing the resulting records need no I/O.
+
+```
+let p = session.compile("example.start", "aarch64-unknown-linux-gnu")?;
+```
+
+The path names a public library `fn()`. Use an idle stream. `Compile` returns `Compiled` or `Problem` rows
+with checked edits, then `Ended`, on cell zero. Compare the linked bytes by digest and function rows by name
+and digest. `touches` describes possible effects. Only the session's explicit grants apply to `p.run(mut session)`.
+Read its output through `next_event`. `p.write(mut session, mut sink)` passes the bytes to a caller's file sink.
+A session keeps up to 256 MiB of distinct images until it closes.
+
+The missing primitive is a portable checked function reference, for example `code(example::start)`, carrying
+the definition and its concrete type arguments. A process address cannot identify that function on another target.
+
 ## What is missing, in order
 
 1. **`code(f)`**: the checked form as a value, with its check on the way back. `autodiff` moves to it first and `PureIr` goes.
-2. **`compile(f, for)`** that a program can call. `blaze build` becomes one call of it.
+2. **`compile(f, for)`** with a function value in place of the public path accepted by the session today.
 3. **The function store between machines**: fetch by digest, with a signature of who made it. No machine compiles what
    another one has.
 4. **`store`**: data and images named by their content, with roots, and collection of what no root reaches.
