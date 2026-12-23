@@ -8,7 +8,7 @@ const Str = []const u8;
 const A = std.mem.Allocator;
 const Near = @import("../../store/near.zig").Near;
 const Hole = struct { start: usize, end: usize, generated: usize = 0 };
-const Call = struct { bytes: Str, holes: []Hole };
+const Call = struct { bytes: Str, holes: []Hole, template: Str };
 
 fn escapeEnd(raw: Str, i: usize) !usize {
     if (std.mem.startsWith(u8, raw[i..], "\\u{"))
@@ -91,6 +91,7 @@ fn split(a: A, raw: Str) !Call {
         try bytes.appendSlice(a, raw[first..i]);
     }
     try bytes.append(a, '"');
+    const end_template = bytes.items.len;
     for (holes.items) |*hole| {
         // Even an assignment is one positional argument, never a named format argument.
         try bytes.appendSlice(a, ",(");
@@ -99,7 +100,7 @@ fn split(a: A, raw: Str) !Call {
         try bytes.append(a, ')');
     }
     try bytes.append(a, ')');
-    return .{ .bytes = bytes.items, .holes = holes.items };
+    return .{ .bytes = bytes.items, .holes = holes.items, .template = bytes.items["format!(".len..end_template] };
 }
 
 fn provider(c: *Crate) !?ids.Def {
@@ -146,10 +147,20 @@ pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
         error.BadLiteral, error.BadEscape => c.fault(p, .syntax, "write a string with valid escapes"),
     };
     const d = try provider(c) orelse return c.fault(p, .unresolved_macro, "format");
+    const invocation = try parseCall(c, p, token, call) orelse return;
+    const tree = c.ast(invocation.buffer);
+    const mac = tree.as(.expr_macro, invocation.node);
+    if (!try valid(c, invocation, mac.args)) return;
+    try @import("collect.zig").expandBody(c, owner, d, invocation, mac.path, mac.args, .called_expr);
+}
+
+fn parseCall(c: *Crate, p: Place, token: u32, call: Call) !?Place {
+    const v = c.view(p.buffer);
     const literal = v.origin(token);
     var out = tt.lex(c.work, c.symbols, call.bytes, literal.edition) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return c.fault(p, .syntax, "write a complete expression inside each pair of braces");
+        try c.fault(p, .syntax, "write a complete expression inside each pair of braces");
+        return null;
     };
     const spot = try c.find(p, null);
     const base = if (spot) |s| s.offset else 0;
@@ -183,10 +194,7 @@ pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
         try c.texts.put(c.a, invocation.buffer, text);
     }
     const tree = c.ast(invocation.buffer);
-    if (tree.faults().len != 0) return;
-    const mac = tree.as(.expr_macro, invocation.node);
-    if (!try valid(c, invocation, mac.args)) return;
-    try @import("collect.zig").expandBody(c, owner, d, invocation, mac.path, mac.args, .called_expr);
+    return if (tree.faults().len == 0) invocation else null;
 }
 
 test "rust.names text holes preserve expressions and leave escapes for format_args" {
