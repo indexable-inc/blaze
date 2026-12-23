@@ -177,9 +177,29 @@ pub struct Exchange {
 
 /// A hosted run's calls in order: what `--record` writes and `replay` answers from. Its file
 /// is strict and versioned ([`Record::write`], [`Record::read`]).
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Record {
     pub calls: Vec<Called>,
+}
+
+/// The sizes include wire encoding. Names and byte contents stay private
+/// until the caller explicitly inspects a row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Contents {
+    pub at: usize,
+    pub entry: &'static str,
+    pub question_bytes: usize,
+    pub answer_bytes: usize,
+}
+
+impl core::fmt::Debug for Record {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Record")
+            .field("calls", &self.calls.len())
+            .field("first", &self.contents().next())
+            .field("contains", &"local calls and answers, including data read")
+            .finish_non_exhaustive()
+    }
 }
 
 /// A record's bytes are not one of this version's.
@@ -205,6 +225,18 @@ impl From<blaze_cbor::Error> for RecordError {
 }
 
 impl Record {
+    /// List captured payloads without decoding or printing them.
+    pub fn contents(&self) -> impl Iterator<Item = Contents> + '_ {
+        self.calls.iter().enumerate().map(|(at, row)| {
+            let question_bytes = match &row.call {
+                Call::Write { bytes, .. } | Call::Effect { bytes, .. } => bytes.len(),
+                Call::Grant { kind, name } => kind.len().saturating_add(name.len()),
+                Call::Clock { .. } | Call::Arg { .. } | Call::Exit { .. } => 0,
+            };
+            Contents { at, entry: row.call.entry(), question_bytes, answer_bytes: row.back.len() }
+        })
+    }
+
     /// Inspect one question and its exact answer bytes without a provider.
     pub fn at(&self, n: usize) -> Option<&Called> {
         self.calls.get(n)

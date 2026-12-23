@@ -344,6 +344,9 @@ fn inspect_recorded_bytes_and_observed_time_without_a_world() {
     assert_eq!(record.observed_time(), None);
     record.calls.push(clock(wire::clock::MONOTONIC, 10));
     assert_eq!(record.observed_time(), Some(Duration::from_nanos(7)));
+    let row = record.contents().nth(2).unwrap();
+    assert_eq!((row.entry, row.question_bytes, row.answer_bytes), ("effect", 4, 5));
+    assert!(!format!("{record:?}").contains("255"));
     let exchange = record.exchanges().next().unwrap().unwrap();
     assert_eq!(exchange.at, 2);
     assert_eq!(crate::layers::scope(&exchange.question).to_string(), "a");
