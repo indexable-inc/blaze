@@ -261,6 +261,9 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     const built = &apart;
     const teardown = @import("teardown.zig");
     var plan = try @import("linear.zig").plan(a, ts, built, proven);
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try teardown.resolve(a, ts, q, &apart, &plan)) |f| return .{ .fault = f };
+    }
     if (try teardown.Ends.init(a, built)) |found| {
         var ends = found;
         _ = try @import("check/init.zig").examine(a, ts, built, plan, &ends);

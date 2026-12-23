@@ -306,7 +306,7 @@ pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predic
         // The body that says the errors of `Result<T, _>` is checked under these bounds.
         const sig = try q.outline(d);
         _ = try header.visit(sig.sig);
-        if (sig.is_async) _ = try header.visit(try @import("signature.zig").outlined(q, d));
+        if (sig.suspends()) _ = try header.visit(try @import("signature.zig").outlined(q, d));
     }
     if (header.origins.items.len == 0) return bare;
     return .{ .all = header.all.items, .origins = header.origins.items };
@@ -407,6 +407,29 @@ fn futureBounds(s: *Set, q: anytype, d: Def, sub: Term, owner: Def) Error!void {
     } });
 }
 
+/// The associated type of the iterator trait: what `next` gives.
+pub fn walkItem(q: anytype, d: Def) Error!Def {
+    const tr = q.lang(.iterator) orelse return q.fail(d, "missing iterator trait");
+    for ((try q.trait(tr)).items) |item| if (q.kind(item) == .assoc_type) return item;
+    return q.fail(d, "missing iterator item");
+}
+
+/// `Iterator<Item = T>` for the walk that a call of `fn f(..) yields T` gives.
+fn walkBounds(s: *Set, q: anytype, d: Def, sub: Term, owner: Def) Error!void {
+    const each = try @import("signature.zig").declared(q, owner);
+    const result = @import("../types/fold.zig").shift(q.types, each, 1) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return q.gap(d, "yielded type binder"),
+    };
+    try s.positive(q, sub, q.lang(.iterator) orelse return q.fail(d, "missing iterator trait"));
+    try s.add(q, .{ .is_projection = .{
+        .regions = 0,
+        .def = try walkItem(q, d),
+        .args = try q.types.list(&.{.of(.ty, sub)}),
+        .term = .of(.ty, result),
+    } });
+}
+
 pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
     var s: Set = .{};
     if (q.kind(d) == .assoc_type) {
@@ -450,7 +473,12 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
             }
             try s.bounds(q, d, ctx, sub, x.bounds);
         },
-        .item_fn => |f| if (f.flags.is_async) try futureBounds(&s, q, d, sub, owner) else return q.gap(d, "opaque function"),
+        .item_fn => |f| if (f.flags.is_async)
+            try futureBounds(&s, q, d, sub, owner)
+        else if (f.flags.is_gen)
+            try walkBounds(&s, q, d, sub, owner)
+        else
+            return q.gap(d, "opaque function"),
         else => return q.fail(d, "opaque without explicit bounds"),
     }
     const mapping = try q.types.list(regions);

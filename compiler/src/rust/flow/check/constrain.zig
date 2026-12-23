@@ -1753,7 +1753,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.demand(v.def, v.args, depth);
                     const sig = try s.q.signature(v.def);
                     if (use == .proven) try s.formed(try s.land(try fold.subst(s.ts, s.ts.get(sig.sig).sig.tys, v.args), .unknown), depth);
-                    hides_all = sig.is_async;
+                    hides_all = sig.suspends();
                     const hides_parts = use == .called and try s.partial(v.def, sig.sig);
                     const needs = if (s.paid != null) try outlives.formed(s.ts, s.q, v.def, true) else &.{};
                     if (needs.len == 0) {

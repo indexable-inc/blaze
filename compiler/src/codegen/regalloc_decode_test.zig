@@ -343,7 +343,10 @@ fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrTyp
     const v = if (vector) |lanes| blk: {
         const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
-        const out = try b.vector(lanes, try in.p(0), second, to);
+        const out = if (lanes.immediate()) turned: {
+            try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
+            break :turned to;
+        } else try b.vector(lanes, try in.p(0), second, to);
         break :blk if (lanes.resultType() == .void) in.params[0] else out;
     } else try apply(&in, op) orelse return null;
     used.* = in.used;
@@ -357,7 +360,7 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
-    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128);
+    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null;
 }
 
 /// Both sides of every bound of an immediate field, and the shapes that have a shorter form.

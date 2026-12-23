@@ -14,6 +14,8 @@ pub const Pass = enum {
     slots,
     halves,
     loads,
+    /// A load goes back past writes that cannot change its bytes.
+    disjoint,
     facts,
     threading,
     sinking,
@@ -21,10 +23,14 @@ pub const Pass = enum {
     private_layout,
     periodic,
     unroll,
+    /// One branch asks about the checks of four turns.
+    joined_checks,
     scalar_evolution,
     divisions,
     gather,
     hoisting,
+    /// `vector_rules`: what is known of vectors, above all of masks.
+    masks,
     // A module.
     reach,
     settled,
@@ -45,6 +51,8 @@ pub const Pass = enum {
     byte_order,
     renames,
     register_wishes,
+    /// `vector_homes`: a choice by a mask as one instruction.
+    picks,
 };
 
 pub const Set = std.EnumSet(Pass);

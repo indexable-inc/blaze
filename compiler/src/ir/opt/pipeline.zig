@@ -245,9 +245,13 @@ const Passes = struct {
         const unrolled = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator());
         try p.done("autovec", unrolled);
         p.begin();
+        const joined = runs(.joined_checks) and try @import("checked.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("checked", joined);
+        if (joined) try p.scalar();
+        p.begin();
         const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("scev", evolved);
-        return laid or repeated or unrolled or evolved;
+        return laid or repeated or unrolled or joined or evolved;
     }
 
     fn divisions(p: *Passes) !bool {

@@ -1011,18 +1011,14 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
             // Collect unique term IDs for this branch.
             branch_terms.clear();
-            {
-                // Only here, so that one binding can end the maps of this loop.
-                let scratch = alloc;
-                for_each_token(branch.terms, |tok, _, _, _| with alloc = scratch {
-                    if let Some(&tid) = self.index.terms.get(tok) {
-                        let previous = last_branch.insert(tid, branch_idx);
-                        if previous != Some(branch_idx) {
-                            branch_terms.push(cx, (tid, previous.is_none()));
-                        }
+            for_each_token(branch.terms, |tok, _, _, _| with alloc = alloc {
+                if let Some(&tid) = self.index.terms.get(tok) {
+                    let previous = last_branch.insert(tid, branch_idx);
+                    if previous != Some(branch_idx) {
+                        branch_terms.push(cx, (tid, previous.is_none()));
                     }
-                });
-            }
+                }
+            });
             if branch_terms.is_empty() {
                 continue;
             }

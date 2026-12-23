@@ -775,3 +775,32 @@ test "rust.contracts a condition on two values is proved from their order" {
         .{ head ++ "#[blaze::nopanic] fn caller(s: &[u8], i: usize) -> u8 { let n = cut(s, i); if n > 0 { s[n - 1] } else { 0 } } #[blaze::ensures(|out| *out <= s.len())] fn cut(mut s: &[u8], i: usize) -> usize { let n = s.len(); s = &[]; n }", outside },
     });
 }
+
+test "rust.ext_safe named lengths use the slice proof" {
+    const pair = "#[lang=\"panic\"] fn failed(_: &'static str) -> ! { loop {} } fn pair(xs: [u8; n], ys: [u8; n]) -> usize { n } ";
+    try each(.blaze2027, &.{
+        .{ pair ++ "fn f(xs: [u8], ys: [u8]) -> usize { if xs.len() == ys.len() { pair(xs, ys) } else { 0 } }", null },
+        .{ pair ++ "fn f(xs: [u8], ys: [u8]) -> usize { pair(xs, ys) }", "length_mismatch" },
+        .{ pair ++ "fn f(xs: [u8; 4], ys: [u8; 4]) -> usize { pair(xs, ys) }", null },
+        .{ pair ++ "fn f(xs: [u8; n], ys: [u8; n], i: 0..xs.len()) -> u8 / {} { ys[i] }", null },
+        .{ pair ++ "fn f(xs: [u8; 4], ys: [u8; 3]) -> usize { pair(xs, ys) }", "length_mismatch" },
+        .{ pair ++ "fn same(xs: [u8; n]) -> [u8; n] { xs } fn f(xs: [u8]) -> usize { pair(xs, same(xs)) }", null },
+        .{ "fn wrong(xs: [u8; n], ys: [u8]) -> [u8; n] { ys }", "length_mismatch" },
+        .{ "fn f(xs: [u8; n]) {}", "length name" },
+        .{ "fn f(xs: [u8; n], n: usize) {}", "length clashes" },
+        .{ "const SIZE: usize = 3; fn f(xs: [u8; SIZE]) {}", null },
+    });
+}
+
+test "rust.ext_safe a collection result proves its count" {
+    const library =
+        \\type Batch<T>(item: T, count: usize)
+        \\#[lang="blaze_counted"] fn fill(move item: u8, count: usize) -> Batch<u8> { Batch(item: item, count: count) }
+        \\#[lang="blaze_preserves_count"] fn project(move xs: Batch<u8>) -> Batch<u8> { xs }
+    ;
+    try each(.blaze2027, &.{
+        .{ library ++ "fn f(xs: [u8; n]) -> Batch<u8; n> { fill(0, n) }", null },
+        .{ library ++ "fn f(xs: [u8; n]) -> Batch<u8; n> { project(fill(0, n)) }", null },
+        .{ library ++ "fn f(xs: [u8; n]) -> Batch<u8; n> { fill(0, 4) }", "length_mismatch" },
+    });
+}

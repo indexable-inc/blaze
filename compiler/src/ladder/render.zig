@@ -486,7 +486,9 @@ pub const Render = struct {
         if (x.flags.names_hazard) return error.UnprintableConstruct;
         try r.attrs(n, x.attrs);
         try r.vis(x.vis);
-        try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
+        var said = x.flags;
+        said.is_gen = said.is_gen and !said.yields;
+        try r.flags(said, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
         try r.optWord(x.abi, " ");
         if (x.flags.pure) try r.w("pure ");
         try r.w("fn ");
@@ -497,7 +499,7 @@ pub const Render = struct {
         const visible = x.params.len - hidden;
         try r.list(.{ .start = x.params.start, .len = visible }, ", ");
         try r.w(")");
-        try r.opt(" -> ", x.ret);
+        try r.opt(if (x.flags.yields) " yields " else " -> ", x.ret);
         if (!r.gone(x.ret) and r.count(x.from) != 0) {
             try r.w(" from ");
             try r.list(x.from, ", ");
@@ -833,6 +835,7 @@ pub const Render = struct {
             .angle_args => |x| {
                 try r.w("<");
                 try r.list(x.args, ", ");
+                try r.opt("; ", x.length);
                 try r.w(">");
             },
             .paren_args => |x| {
@@ -1222,7 +1225,9 @@ test "reduce.modes print full and lazy bodies with the same operators and parame
     try roundTrip(.blaze2027, .both, &.{
         "trait R { fn get(self); fn set(mut self); fn take(move self); fn edit(move mut self); fn typed(self: T); }",
         "fn choose<T>(#[a] mut a: T, b: T, move c: T, move mut d: T) -> &T from a, b.c where T: Tr using mut cap: &mut Log / {io} {}",
+        "fn squares(xs: [f32; n], ys: [f32; n]) -> Vec<f32; n> {}",
         "extern \"C\" fn read(&mut self, mut x: T); extern { fn take(self, mut x: T); }",
+        "fn live(a: List<T>) yields &T from a where T: X { yield a; }",
         "fn call() { f(move a + b, mut c[i], move || x); data.where(mut a, .size > 10k, move b); }",
         "fn head() { let x = move a; match mut x { _ => y, }; for i in move b {} while let Some(n) = mut v {} if let Some(z) = move c {} }",
         "fn op() { if x is Some(n) && n > 3 {} (a ?? b) ?? c || d ?? e; (x is (A | B)) == y; x? ?; (y?)?; f\"{n}\" }",
