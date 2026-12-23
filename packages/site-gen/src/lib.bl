@@ -141,7 +141,7 @@ impl<'a> DropWith<Alloc<'a>> for GeneratedFile {
     }
 }
 
-/// Optional external inputs read by the thin `blaze_entry::fs` edge driver and passed into the pure core.
+/// Optional external inputs read by the thin `blaze_file_system` edge driver and passed into the pure core.
 #[derive(Clone, Copy, Default)]
 pub struct BuildInputs<'a> {
     pub yc_svg: &'a str,

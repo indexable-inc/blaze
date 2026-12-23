@@ -5,9 +5,9 @@
 use blaze_name::DeviceName;
 use blaze_gpu_device::Gpu;
 use blaze_runtime::{test::expect_ok, cx::Cx, hosted::Refused, io::{Io, Offers}};
+use blaze_audio::{AudioIn, AudioOut, Pcm};
+use blaze_device::{Camera, Notify};
 use crate::{
-    audio::{AudioIn, AudioOut, Pcm},
-    device::{Camera, Notify},
     entry::{Status, launch_in},
     grant::{LaunchAlloc, Manifest, Param},
     spec::{GrantArgError, GrantName, Granted, RunSpec, Scope, delivery, grant_arg},
@@ -51,7 +51,7 @@ fn launch<R: blaze_runtime::rt::Outcome>(
 
 /// What a sound call met: 1 the narrowing refused it, 2 it passed the narrowing and the
 /// simulated host has no such device (it has none), 3 anything else.
-fn met<T>(result: Result<T, crate::audio::AudioError>) -> Status {
+fn met<T>(result: Result<T, blaze_audio::AudioError>) -> Status {
     match result {
         Err(error) if error.kind == Refused::NotAllowed => Status(1),
         Err(error) if error.kind == Refused::NotFound => Status(2),

@@ -23,7 +23,7 @@ pub struct SimHost {
     /// The machine's trust anchors.
     pub roots: Vec<Anchor>,
     pub locale: Locale,
-    /// What a name resolves to: the simulation's name service ([`blaze_entry::resolver`]).
+    /// What a name resolves to: the simulation's name service ([`blaze_net::resolver`]).
     pub names: Vec<(String, IpAddr)>,
 }
 

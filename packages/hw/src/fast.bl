@@ -1,4 +1,4 @@
-//! Hardware-floor networking ladder (`blaze_entry::net::fast`):
+//! Hardware-floor networking ladder (`blaze_net::fast`):
 //!
 //! ```text
 //! BareMetalMlx5Dv  (ConnectX mlx5_dv + BlueFlame MMIO <= 256B + 1-sided RDMA)
@@ -99,7 +99,7 @@ pub const DEFAULT_TOEPLITZ_RSS_KEY: [u8; 40] = [
     0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
 ];
 
-/// Typed errors returned by `blaze_entry::net::fast` planners, ring state machines, and solvers.
+/// Typed errors returned by `blaze_net::fast` planners, ring state machines, and solvers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(test, feature = "testing"), derive(Debug))]
 pub enum FastNetError {

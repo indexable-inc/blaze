@@ -14,6 +14,7 @@ const glue = @import("../glue.zig");
 const intrinsics = @import("../intrinsics.zig");
 const dispatch = @import("../dispatch.zig");
 const mono = @import("mod.zig");
+pub const allocator = mono.allocator;
 const editions = @import("../../body/written.zig");
 const flow = @import("../../flow/effects.zig");
 const settle = @import("graph.zig").settle;
@@ -42,10 +43,11 @@ pub fn bit(e: symbols.Effect) Row {
 pub const Node = enum(u32) { _ };
 pub const Called = struct { term: T, env: T };
 /// What a function does by itself, and what it calls and ends.
-pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node };
+pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node, target: Def = Def.none };
 /// What the body of one function does. `bits` are what `Rows` has no word for: loops, shared state and suspension.
 pub const Own = struct {
     rows: Rows = .{},
+    target: Def = Def.none,
     bits: row.Row = 0,
     /// What a caller does not hear of, because the source vouches for it.
     trusted: row.Row = 0,
@@ -416,6 +418,7 @@ pub const Effects = struct {
             var own: Own = .{};
             const name = if (i < limit) e.names.items[i] else null;
             if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {
+                own.target = f.target;
                 own.rows = .{ .yes = f.yes, .perhaps = f.perhaps };
                 for (f.calls) |n| try e.edges.append(e.a, @backingInt(n));
             } else if (i >= limit) {
@@ -446,7 +449,7 @@ pub const Effects = struct {
                 };
                 if (name) |x| {
                     const calls: []const Node = @ptrCast(e.edges.items[e.starts.items[i]..]);
-                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.rows.yes, .perhaps = own.rows.perhaps, .calls = calls });
+                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.rows.yes, .perhaps = own.rows.perhaps, .calls = calls, .target = own.target });
                 }
             }
             try e.owns.append(e.a, own);
@@ -678,6 +681,9 @@ const One = struct {
             .fn_, .assoc_fn => {},
             else => return o.lose(),
         }
+        if (q.parent(f.def)) |parent| {
+            if (q.kind(parent) != .trait) o.own.target = f.def;
+        }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
         // Even a driver that switches stacks without a syscall can wait.
         if (q.langOf(f.def) == .wait_future) {
@@ -740,6 +746,7 @@ const One = struct {
                     }
                     return o.language(parent, f);
                 };
+                o.own.target = from.def;
                 if (from.def != f.def) return o.edge(from.def, from.args);
             },
             else => {},
@@ -913,7 +920,7 @@ const One = struct {
             switch (x.kind) {
                 .reify_fn, .closure_fn => try o.callableEdge(from),
                 .unsize => try o.object(from, to),
-                .transmute => if (!flow.hides(all_types, from) and flow.hides(all_types, to)) o.unknown(),
+                .transmute => if (flow.conjures(all_types, from, to)) o.unknown(),
                 else => {},
             }
         }
