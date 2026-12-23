@@ -418,7 +418,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (insts.len > 8192) continue;
         var stable = true;
         var added: usize = 0;
-        var available: usize = @min(budget, call_graph.growth_limit);
+        var available: usize = call_graph.growth_limit;
         if (work) |w| available = @min(available, w.remaining[id]);
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
@@ -453,6 +453,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 .uses = order.uses[target],
                 .limit = if (eligible.get(target)) max_insts else max_graph_insts,
                 .available = available,
+                .program = budget,
                 .raw = raw,
                 .room = 8192 - insts.len - added,
             });
@@ -461,16 +462,15 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 continue;
             }
             available -= @max(1, decision.cost);
+            budget -= decision.growth;
             added += raw;
             try selected.append(scratch, @intCast(i));
         }
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
         if (selected.items.len == 0) continue;
-        const spent = initial - available;
-        budget -= spent;
         if (work) |w| {
-            w.remaining[id] -= @intCast(spent);
+            w.remaining[id] -= @intCast(initial - available);
             w.program_remaining = budget;
         }
         // Only defer callers that cannot themselves be read by a later
@@ -754,14 +754,25 @@ pub const Call = struct {
     callee: *const ssa.Function,
     uses: u32,
     limit: usize,
+    /// What this caller may still take in.
     available: usize,
+    /// What the whole program may still grow by.
+    program: usize,
     room: usize,
     raw: usize,
+
+    /// What the program grows by when `cost` instructions take the place of this call. The arguments, the branch and the
+    /// return go away, and the only call to a body takes the body with it.
+    fn growth(c: Call, cost: usize) usize {
+        if (c.uses == 1) return 0;
+        return cost -| (c.caller.callArgsOf(c.site).len + 2);
+    }
 };
 
 pub const Decision = struct {
     refused: ?call_graph.Refusal = null,
     cost: usize,
+    growth: usize = 0,
     raw: usize,
     room: usize,
     limit: usize,
@@ -842,6 +853,7 @@ pub fn why_inlined(c: Call) Decision {
         .callee_samples = f.profile_count,
     };
     estimate(c, &d);
+    d.growth = c.growth(d.cost);
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
     if (d.direct != 0 or d.checks != 0 or d.folded != 0) d.limit +|= c.limit / 2;
@@ -851,7 +863,7 @@ pub fn why_inlined(c: Call) Decision {
         d.refused = .never;
     } else if (d.indirect > d.direct) {
         d.refused = .indirect;
-    } else if (c.raw > c.room or @max(1, d.cost) > c.available) {
+    } else if (c.raw > c.room or @max(1, d.cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
@@ -1506,7 +1518,8 @@ test "inliner charges only the reachable arm of a known length check" {
     try c.ret(try c.add(x, y));
     _ = try m.addFunction(a, try c.finish());
     var work = try call_graph.Work.init(a, 2);
-    work.program_remaining = 1;
+    // No room to grow, but a call that shrinks the program goes in all the same.
+    work.program_remaining = 0;
     try std.testing.expectEqual(1, try inlineActive(a, &m, 155, null, false, null, &work));
     try std.testing.expectEqual(0, work.program_remaining.?);
     try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call));
@@ -1536,7 +1549,7 @@ test "inliner resolves a known callback but keeps an unknown callback behind the
     try b.ret(try b.add(x, y));
     const id = try m.addFunction(a, try b.finish());
     const site = std.mem.findScalarLast(ssa.Op, m.functions.items[id].insts.items(.op), .call).?;
-    const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .room = 64, .raw = 4 });
+    const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .program = 64, .room = 64, .raw = 4 });
     try std.testing.expectEqual(1, why.direct);
     try std.testing.expect(why.refused == null);
     try std.testing.expectEqual(1, try inlineSmallFunctions(a, &m, 32));
