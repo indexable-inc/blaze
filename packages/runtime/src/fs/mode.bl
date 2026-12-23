@@ -17,7 +17,8 @@ use blaze_core::{Done, Effect};
 use blaze_text::{Put, Show, Writes as _};
 
 use super::{Dir, Durable, FsError, FsOp, Look, ReadWrite, Rights, Unsynced, barrier_wait, call, flush_wait, started, unexpected};
-use crate::{cx::Cx, path::Path};
+use blaze_path::Path;
+use crate::cx::Cx;
 
 /// Permission bits (`0o777`), with the set-user-id, set-group-id and sticky bits (`0o7000`):
 /// what a `chmod` sets, and nothing else.

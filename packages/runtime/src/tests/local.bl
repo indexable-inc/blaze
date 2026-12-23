@@ -15,8 +15,9 @@ use std::{collections::VecDeque, num::NonZero, time::Duration};
 use blaze_sim::{Config, Tape};
 
 use super::{CONTROL_SEEDS, root};
+use blaze_stop::Stopped;
 use crate::{
-    Cx, Stopped,
+    Cx,
     io::Io,
     net::local::{End, LocalKind, Pair, pair},
 };

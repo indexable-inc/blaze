@@ -30,4 +30,4 @@
 # -----------------------------------------------------------------------------
 /packages/mem/ @andrewgazelka
 /packages/secret/ @andrewgazelka
-/Cargo.lock @andrewgazelka
+/blaze.lock @andrewgazelka

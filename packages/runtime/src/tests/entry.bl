@@ -70,7 +70,7 @@ fn every_entry_shape_and_outcome_runs() {
             None => Status::FAILED,
         }
     }
-    fn cx_only(cx: &Cx) -> Result<(), crate::Stopped> {
+    fn cx_only(cx: &Cx) -> Result<(), blaze_stop::Stopped> {
         cx.check()
     }
     fn exit_only() -> Exit {
@@ -124,7 +124,7 @@ fn a_write_under_a_stopped_context_writes_nothing() {
     let cx = expect_ok(io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME));
     let out = expect_ok(crate::out::Out::need(&io));
     let refused: OutError = out.line(&cx, "late").expect_err("the deadline passed");
-    assert!(matches!(refused.why, OutWhy::Stopped(crate::Stopped::Deadline { .. })), "{refused}");
+    assert!(matches!(refused.why, OutWhy::Stopped(blaze_stop::Stopped::Deadline { .. })), "{refused}");
     assert_eq!(written(&io), "");
 }
 
@@ -190,7 +190,7 @@ fn the_writer_takes_write_macros_and_keeps_the_first_error() {
     let mut late = out.with(&stopped);
     assert!(writeln!(late, "late {}", 1).is_err());
     let why = late.finish().expect_err("the deadline passed");
-    assert!(matches!(why.why, OutWhy::Stopped(crate::Stopped::Deadline { .. })), "{why}");
+    assert!(matches!(why.why, OutWhy::Stopped(blaze_stop::Stopped::Deadline { .. })), "{why}");
     assert_eq!(written(&io), "a1 b2\n", "nothing of the late write is there");
 }
 

@@ -206,10 +206,10 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try other.send("tools/call", .{ .name = "blaze", .arguments = .{ .code = "{ let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }" } });
     try other.leave();
 
-    // Long enough to compile the cell on a busy machine.
-    var short = try Client.open(a, io, env, program, &.{ "--limit", "15" }, dir);
+    // Long enough to compile the cell on a busy machine: beside the full suite on a runner one takes half a minute.
+    var short = try Client.open(a, io, env, program, &.{ "--limit", "90" }, dir);
     try short.hello();
-    try short.wants(endless, true, &.{ "begun\n", "stopped after 15 s", "--limit SECONDS" });
+    try short.wants(endless, true, &.{ "begun\n", "stopped after 90 s", "--limit SECONDS" });
     try short.wants("1 + 1", false, &.{"2\n"});
     try short.leave();
 

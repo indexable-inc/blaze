@@ -28,11 +28,11 @@ use blaze_sim::{Broken, Config, Tape, check, controls};
 use super::{
     Aligned, AlignedMut, Block, BlockKind, BlockPlant, BlockSize, Blocks, Device, Durable, Lba, OverFile, OverSim,
 };
+use blaze_path::Path;
 use blaze_runtime::{
     cx::Cx,
     fs::{Dir, ReadWrite},
     io::Io,
-    path::Path,
 };
 
 /// What the suite's oracle saw broken.
@@ -525,7 +525,7 @@ blaze_sim::kind_test! {
     /// oracle allows (on a real disk with the power kept, every write).
     process fn a_real_file_device_conforms() {
         let dir = blaze_core::temp::TempDir::for_test("bstd-block-");
-        let io = Io::native(blaze_runtime::io::NativeWorld {
+        let io = Io::native_in(blaze_core::testing::os(), blaze_runtime::io::NativeWorld {
             root: &dir,
             threads: 2,
             env: blaze_runtime::env::Vars::given(Vec::new()),

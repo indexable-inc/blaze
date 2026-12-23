@@ -64,6 +64,9 @@ mod plant;
 mod roots;
 pub mod seatbelt;
 
+/// Source of the system paths and SBPL renderer in the confinement fingerprint.
+pub const SEATBELT_SOURCE: &[&[u8]] = &[include_bytes!("seatbelt.bl")];
+
 #[cfg(test)]
 mod tests;
 

@@ -17,8 +17,9 @@ use std::{alloc::Global, num::{NonZeroU32, NonZeroUsize}, time::Duration};
 use blaze_sim::{Config, Tape};
 
 use super::{root, world};
+use blaze_stop::Stopped;
 use crate::{
-    Cx, Plant, Stopped,
+    Cx, Plant,
     clock::Clock,
     mem::TASK_FRAME,
     sync::{SendError, chan},

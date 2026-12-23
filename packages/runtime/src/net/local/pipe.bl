@@ -3,11 +3,11 @@ use core::{fmt, num::NonZero};
 
 use blaze_core::lock::Lock;
 
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Stopped,
     cx::Cx,
     mem::Bytes,
-    unfinished::Unfinished,
 };
 
 /// What a call on an [`End`] was.

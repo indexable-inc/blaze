@@ -3,13 +3,13 @@
 //! call met (`Status(n)`, n chosen per case), so nothing is kept aside.
 
 use blaze_name::DeviceName;
+use blaze_gpu_device::Gpu;
 use crate::{
     test::expect_ok,
     audio::{AudioIn, AudioOut, Pcm},
     cx::Cx,
     device::{Camera, Notify},
     entry::{Status, launch_in},
-    gpu::Gpu,
     grant::{LaunchAlloc, Manifest, Param},
     hosted::Refused,
     io::{Io, Offers},

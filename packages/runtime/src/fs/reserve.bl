@@ -11,7 +11,9 @@ use blaze_core::{
 use blaze_own::Share as _;
 
 use super::{Dir, DirName, Durable, EntryKind, FsError, FsKind, FsOp, Meta, ReadWrite, Reserving, stat};
-use crate::{Stopped, cx::Cx, io::Io, path::Path};
+use blaze_stop::Stopped;
+use blaze_path::Path;
+use crate::{cx::Cx, io::Io};
 
 /// Bounded teardown window for settling an in-flight reservation effect or removing an abandoned
 /// scratch file even after the caller's `Cx` has stopped or panicked.
@@ -53,7 +55,7 @@ enum SubmitStop {
 /// settled stop (safe to remove the scratch file) from an unsettled stop (must not race cleanup
 /// against an in-flight effect).
 fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result<Done, SubmitStop> {
-    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && io.plant() == super::Plant::SyncSkipped {
+    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && io.control::<super::Plant>() == super::Plant::SyncSkipped {
         return Ok(Done::Synced);
     }
     let began = io.now();
@@ -333,11 +335,11 @@ mod tests {
     use blaze_core::sim::Faults;
     use blaze_sim::{Broke, Config, Tape};
 
-    use crate::Plant;
+    use crate::fs::Plant;
     use crate::fs::{Dir, FsKind, ReadWrite};
     use crate::io::{Io, Limits, SimWorld};
     use crate::mem::{Bytes, TASK_FRAME};
-    use crate::path::Path;
+    use blaze_path::Path;
     use crate::test::BUDGET;
 
     /// `Dir::reserve` writes in place, truncates to the written prefix, and cleans up scratch

@@ -1,0 +1,121 @@
+//! Work stealing, parking and batch completion for worker pools.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
+#![feature(
+    allocator_ext,
+    atomic_internals,
+    auto_traits,
+    coerce_unsized,
+    const_cmp,
+    const_trait_impl,
+    contracts,
+    core_intrinsics,
+    custom_inner_attributes,
+    default_field_values,
+    fn_static,
+    freeze,
+    generic_atomic,
+    intrinsics,
+    macro_attr,
+    marker_trait_attr,
+    negative_impls,
+    portable_simd,
+    register_tool,
+    rustc_attrs,
+    specialization,
+    thread_local,
+    type_info,
+    unsize
+)]
+#![allow(
+    internal_features,
+    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
+              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
+              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
+              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
+              reflection's compile-time-only functions and so is compile-time-only itself"
+)]
+#![allow(
+    incomplete_features,
+    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
+              builders read"
+)]
+#![register_tool(blaze)]
+
+extern crate alloc;
+
+pub mod claim;
+pub mod deque;
+pub mod idle;
+#[expect(unsafe_code, reason = "a batch ring is written by the tasks that end into it, each unsafe operation states its invariant")]
+pub mod ring;
+pub mod seat;
+
+/// Spacing for independently updated worker state.
+pub const LINE: usize = 128;
+const _: () = assert!(align_of::<CachePadded<u8>>() == LINE, "CachePadded alignment must match LINE");
+
+/// Isolates `T` onto its own 128-byte cache-line pair across Apple Silicon (128B L1 lines),
+/// EPYC Zen 4/5, and Graviton 5 (adjacent-line spatial prefetchers), eliminating cross-core
+/// false sharing at 128 cores with a single portable type.
+#[repr(align(128))]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct CachePadded<T>(
+    /// The isolated value, accessible without copying it.
+    pub T,
+);
+
+impl<T> CachePadded<T> {
+    #[inline]
+    /// Isolates the value on its own cache-line pair.
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    #[inline]
+    /// Returns the value without the padding.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> core::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T> AsRef<T> for CachePadded<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> AsMut<T> for CachePadded<T> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+#[test]
+fn cache_padded_is_128_byte_aligned_everywhere() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    assert_eq!(align_of::<CachePadded<AtomicU64>>(), 128);
+    let c = CachePadded::new(AtomicU64::new(42));
+    assert_eq!(c.load(Ordering::Relaxed), 42);
+    assert_eq!(c.into_inner().into_inner(), 42);
+}
