@@ -30,12 +30,28 @@ jobs:
           const only = 'pkg:only', maintainer = 'pkg:maintainer';
           const api = (path, ...args) => execFileSync('gh',
             ['api', 'repos/' + GITHUB_REPOSITORY + '/' + path, ...args],
-            {encoding: 'utf8', maxBuffer: 16 << 20});
+            {encoding: 'utf8', stdio: 'pipe', maxBuffer: 16 << 20});
           const pages = (path, filter) => api(path + '?per_page=100', '--paginate', '--jq', filter + '|@json')
             .trim().split('\n').flatMap(line => JSON.parse(line));
           const snapshot = () => JSON.parse(api(pull, '--jq',
             '{state,changed_files,author:.user.id,base:.base.sha,ref:.base.ref,head:.head.sha}'));
           const id = n => Number.isSafeInteger(n) && n > 0;
+
+          function listed(path, base, author) {
+            if (!/^[0-9a-f]{40}$/.test(base)) throw Error('Missing base commit');
+            let text;
+            try {
+              text = api('contents/' + path + '?ref=' + base, '-H', 'Accept: application/vnd.github.raw+json');
+            } catch (err) {
+              if (err.status === 1 && /\(HTTP 404\)\s*$/.test(err.stderr)) return false;
+              throw err;
+            }
+            const ids = text.split(/\r?\n/);
+            if (ids.at(-1) === '') ids.pop();
+            return ids.length <= 32 && new Set(ids).size === ids.length &&
+              ids.every(line => /^[1-9][0-9]*$/.test(line) && id(Number(line))) &&
+              ids.includes(String(author));
+          }
 
           function classify(pr) {
             if (pr.state !== 'open' || pr.ref !== 'main') return [];
@@ -51,16 +67,14 @@ jobs:
               paths.add(filename);
               if (old != null) paths.add(old);
             }
-            const path = files[0].filename;
-            const match = /^pkgs\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\/package\.json$/.exec(path);
-            if (paths.size !== 1 || !match || match[1].length > 64) return [];
-            if (!['modified', 'removed'].includes(files[0].status) || !id(pr.author)) return [only];
-            if (!/^[0-9a-f]{40}$/.test(pr.base)) throw Error('Missing base commit');
-            const pkg = JSON.parse(api('contents/' + path + '?ref=' + pr.base,
-              '-H', 'Accept: application/vnd.github.raw+json'));
-            const ids = pkg.maintainers;
-            return Array.isArray(ids) && ids.every(id) && ids.includes(pr.author)
-              ? [only, maintainer] : [only];
+            const match = /^pkgs\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\//.exec(files[0].filename);
+            if (!match || match[1].length > 64) return [];
+            const entry = match[0] + 'package.bl', owners = match[0] + 'maintainers';
+            for (const path of paths) if (path !== entry && path !== owners) return [];
+            // An ownership change on either side of a rename always needs separate review.
+            if (paths.has(owners) || !['modified', 'removed'].includes(files[0].status) ||
+                !id(pr.author) || !listed(owners, pr.base, pr.author)) return [only];
+            return [only, maintainer];
           }
 
           // Recheck the live head and base after pagination. On any error, drop both labels.

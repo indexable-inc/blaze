@@ -2,7 +2,7 @@ name: blazepkgs
 
 on:
   pull_request:
-    paths: &inputs ['pkgs/**', 'compiler/catalog.zig', '.github/workflows/blazepkgs.yml']
+    paths: &inputs ['pkgs/**', 'compiler/catalog.zig', 'compiler/src/rust/package/gh_fetch.zig', '.github/workflows/blazepkgs.yml']
   push:
     branches: [main]
     paths: *inputs
@@ -21,13 +21,13 @@ jobs:
 
       - uses: ./.github/actions/zig
       - run: zig test compiler/catalog.zig
-      - run: zig run compiler/catalog.zig
+      - run: zig run compiler/catalog.zig -- --tsv > "$RUNNER_TEMP/catalog.tsv"
       - name: Check changed packages against public GitHub commits
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           python3 -I - <<'PY'
-          import json, os, re, subprocess, tomllib
+          import os, re, subprocess, tomllib
           from http.client import HTTPSConnection, HTTPException
           from pathlib import Path
 
@@ -57,12 +57,9 @@ jobs:
               finally:
                   conn.close()
 
-          def verify(pkg):
-              require(isinstance(pkg, dict), "expected a package object")
-              repo, commit, path, name = (pkg.get(k) for k in ("repo", "commit", "path", "bin"))
-              require(safe_path(repo) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo),
-                      "invalid repo")
-              require(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit), "invalid commit")
+          def verify(repo, commit, path, name):
+              require(safe_path(repo) and repo.count("/") == 1, "invalid repo")
+              require(re.fullmatch("[0-9a-f]{40}", commit), "invalid commit")
               require(path == "" or safe_path(path), "invalid package path")
               require(isinstance(name, str) and re.fullmatch("[A-Za-z0-9_-]+", name), "invalid bin")
               root = f"{repo}/{commit}/" + (path + "/" if path else "")
@@ -87,14 +84,15 @@ jobs:
               base = subprocess.check_output(["git", "hash-object", "-t", "tree", "/dev/null"]).decode().strip()
           changes = subprocess.check_output([
               "git", "diff", "--no-renames", "--name-only", "--diff-filter=AMT", "-z",
-              base, "HEAD", "--", ":(glob)pkgs/*/package.json",
+              base, "HEAD", "--", ":(glob)pkgs/*/package.bl",
           ])
+          table = Path(os.environ["RUNNER_TEMP"], "catalog.tsv").read_text(encoding="utf-8")
+          index = {slug: fields for slug, *fields in (line.split("\t") for line in table.splitlines())}
           for raw in changes.split(b"\0"):
               if not raw:
                   continue
               file = Path(raw.decode("utf-8"))
               require(safe_path(str(file)) and not file.is_symlink() and file.is_file(), "invalid package file")
               print(f"Checking {file}", flush=True)
-              require(file.stat().st_size <= 65536, "oversized package record")
-              verify(json.loads(file.read_text(encoding="utf-8")))
+              verify(*index[file.parent.name])
           PY

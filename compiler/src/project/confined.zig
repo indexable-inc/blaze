@@ -24,6 +24,9 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
 pub const May = struct {
     /// Null for a file alone: what lies beside it, perhaps a whole home directory, is not its own.
     package: ?S,
+    /// Null inherits stdin. A supplied snapshot, even empty, ends with EOF.
+    input: ?S = null,
+    output: ?Io.File = null,
     /// Others' packages are only read, so that the next run finds them as they were fetched.
     keep: bool = false,
     read: []const S = &.{},
@@ -56,7 +59,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .package = null, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
         .macos => apple(a, io, whole, home, real, args, &env),
@@ -228,6 +231,76 @@ const internet =
     \\    (literal "/private/var/run/resolv.conf") (subpath "/private/etc/ssl"))
 ;
 
+// As in worker/transport, use a local stream so a reader that exits early cannot
+// kill the compiler with SIGPIPE. Neither end survives exec except as stdin.
+const Input = struct {
+    const c = std.c;
+    parent: c_int = -1,
+    child: c_int = -1,
+
+    fn open(bytes: ?S) !Input {
+        if (bytes == null) return .{};
+        var pair: [2]c_int = undefined;
+        const flags = if (builtin.os.tag == .macos) 0 else c.SOCK.CLOEXEC;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM | flags, 0, &pair) != 0) return error.ConfinedPipe;
+        var pipe: Input = .{ .parent = pair[0], .child = pair[1] };
+        errdefer pipe.close();
+        for (pair) |fd| {
+            if (fd <= 2) return error.ClosedStandardStream;
+            if (builtin.os.tag == .macos and c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.ConfinedPipe;
+        }
+        return pipe;
+    }
+
+    fn close(pipe: *Input) void {
+        if (pipe.child >= 0) _ = c.close(pipe.child);
+        if (pipe.parent >= 0) _ = c.close(pipe.parent);
+        pipe.* = .{};
+    }
+
+    fn deliver(pipe: *Input, bytes: ?S) !void {
+        var rest = bytes orelse return;
+        defer pipe.close();
+        // Only the reader in the guest may keep this side alive.
+        _ = c.close(pipe.child);
+        pipe.child = -1;
+        while (rest.len != 0) {
+            const n = c.send(pipe.parent, rest.ptr, rest.len, c.MSG.NOSIGNAL);
+            if (n < 0 and c.errno(n) == .INTR) continue;
+            if (n <= 0) return error.ConfinedInputFailed;
+            rest = rest[@intCast(n)..];
+        }
+    }
+};
+
+test "rust.check confined input distinguishes inheritance, EOF and a reader that left" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var inherited = try Input.open(null);
+    defer inherited.close();
+    try t.expectEqual(-1, inherited.child);
+    var gone = try Input.open("x");
+    defer gone.close();
+    try t.expectError(error.ConfinedInputFailed, gone.deliver("x"));
+    for ([_]S{ "", "row\x00data" }) |data| {
+        var pipe = try Input.open(data);
+        defer pipe.close();
+        const reader = std.c.dup(pipe.child);
+        try t.expect(reader >= 0);
+        defer _ = std.c.close(reader);
+        try pipe.deliver(data);
+        var buf: [16]u8 = undefined;
+        var len: usize = 0;
+        while (len < buf.len) {
+            const n = std.c.read(reader, buf[len..].ptr, buf.len - len);
+            try t.expect(n >= 0);
+            if (n == 0) break;
+            len += @intCast(n);
+        }
+        try t.expectEqualStrings(data, buf[0..len]);
+    }
+}
+
 fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
     var policy = Io.Writer.Allocating.init(a);
     var words: std.ArrayList(S) = .empty;
@@ -251,8 +324,21 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     };
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
-    var child = try std.process.spawn(io, .{ .argv = words.items, .stdout = if (may.quiet) .ignore else .inherit, .stderr = if (may.quiet) .ignore else .inherit, .cwd = if (home) |p| .{ .path = p } else .inherit, .environ_map = env });
+    var pipe = try Input.open(may.input);
+    defer pipe.close();
+    var child = try std.process.spawn(io, .{
+        .stdout = if (may.output) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
+        .stderr = if (may.quiet) .ignore else .inherit,
+        .stdin = if (may.input != null) .{ .file = .{
+            .handle = pipe.child,
+            .flags = .{ .nonblocking = false },
+        } } else .inherit,
+        .argv = words.items,
+        .cwd = if (home) |p| .{ .path = p } else .inherit,
+        .environ_map = env,
+    });
     defer child.kill(io);
+    try pipe.deliver(may.input);
     return switch (try child.wait(io)) {
         .exited => |code| code,
         .signal => |sig| ended(@intCast(@backingInt(sig))),
@@ -386,6 +472,8 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
     // The child allocates nothing.
     const environ = try env.createPosixBlock(a, .{});
 
+    var pipe = try Input.open(may.input);
+    defer pipe.close();
     var report: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
@@ -396,7 +484,7 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
             if (linux.errno(nowhere) != .SUCCESS) linux.exit_group(127);
             for ([_]linux.fd_t{ 1, 2 }) |fd| if (linux.errno(linux.dup2(@intCast(nowhere), fd)) != .SUCCESS) linux.exit_group(127);
         }
-        become(report[1], at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+        become(report[1], pipe.child, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
     }
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
@@ -411,6 +499,8 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
             else => return error.ConfinedPipe,
         }
     };
+    // Always reap the child, even when it closed stdin early.
+    const delivery = pipe.deliver(may.input);
     var status: u32 = 0;
     while (true) switch (linux.errno(linux.waitpid(pid, @ptrCast(&status), 0))) {
         .SUCCESS => break,
@@ -423,12 +513,13 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
         try Io.File.stderr().writeStreamingAll(io, text);
         return error.ConfinementFailed;
     }
+    try delivery;
     if (linux.W.IFEXITED(status)) return linux.W.EXITSTATUS(status);
     return ended(status & 0x7f);
 }
 
 /// Only system calls: no other thread of the compiler lives here, and one may have held a lock.
-fn become(report: linux.fd_t, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
+fn become(report: linux.fd_t, input: c_int, output: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
     const Report = struct {
         to: linux.fd_t,
         fn check(r: @This(), step: Step, result: usize) usize {
@@ -440,6 +531,8 @@ fn become(report: linux.fd_t, home: ?[*:0]const u8, grants: []const Grant, scope
         }
     };
     const r: Report = .{ .to = report };
+    if (output >= 0 and output != 1) _ = r.check(.start, linux.dup3(output, 1, 0));
+    if (input >= 0) _ = r.check(.start, linux.dup3(input, 0, 0));
     if (home) |p| _ = r.check(.path, linux.chdir(p));
     switch (rules.landlock(grants, scoped)) {
         .done => {},

@@ -362,7 +362,7 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
     code.items[miss] = enc.b(@intCast(code.items.len - miss));
 }
 
-pub const Scalar = enum { ordinary, dead, cnt, ctz, abs };
+pub const Scalar = enum { ordinary, dead, cnt, ctz, clz, abs };
 
 pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar) !void {
     const rn = try emitLoadFromLoc(a, code, func, .native, src, SCR0);
@@ -370,6 +370,7 @@ pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const
     try code.append(a, switch (kind) {
         .cnt => enc.cnt(rd, rn),
         .ctz => enc.ctz(rd, rn),
+        .clz => enc.clz(rd, rn),
         .abs => enc.abs(rd, rn),
         .ordinary, .dead => unreachable,
     });
