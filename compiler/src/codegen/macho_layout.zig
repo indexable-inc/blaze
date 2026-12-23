@@ -115,7 +115,14 @@ pub const UnwindSections = struct {
     index: u64,
     index_size: u64,
     frames: u64,
+    /// 0 when the index says all of every frame. The section is then not there.
     frames_size: u64,
+    /// The function that landing pads ask has its address in the words that the loader fills.
+    personality: bool,
+
+    pub fn headers(s: UnwindSections) u32 {
+        return 1 + @as(u32, @intFromBool(s.frames_size != 0));
+    }
 };
 /// A writable segment, from the end of __TEXT.
 pub const Segment = struct {
@@ -184,10 +191,10 @@ pub const Imports = struct {
     pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, UnsupportedSegment, UnsupportedLibrary, OutOfMemory };
 
     /// `globals` is their size with the `threads` template at their end.
-    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, fixups: bool, globals: u64, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section, libraries: []const []const u8, kind: Kind) Error!Imports {
+    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, fixups: bool, globals: u64, threads: ?ThreadSections, unwind: ?UnwindSections, sections: []const ssa.Section, libraries: []const []const u8, kind: Kind) Error!Imports {
         var self: Imports = .{ .ordinals = &.{}, .paths = .empty, .segments = &.{}, .commands = 0, .pool_size = 1 };
         errdefer self.deinit(a);
-        self.segments = try Segment.all(a, sections, Image.linksSize(symbols.len, threads), globals, if (threads) |t| t.template else 0);
+        self.segments = try Segment.all(a, sections, Image.linksSize(symbols.len, threads, unwind), globals, if (threads) |t| t.template else 0);
         self.ordinals = try a.alloc(u8, symbols.len);
         for (libraries) |path| _ = try self.load(a, path);
         for (symbols, self.ordinals) |symbol, *ordinal| {
@@ -204,7 +211,7 @@ pub const Imports = struct {
             if (!import.found()) return error.UnsupportedLibrary;
             ordinal.* = try self.load(a, path);
         }
-        var headers: u64 = @as(u64, if (unwinds) 3 else 1) + 1 + @intFromBool(fixups) + @intFromBool(globals != 0) + if (threads) |t| t.count() else 0;
+        var headers: u64 = @as(u64, if (unwind) |u| u.headers() else 0) + 2 + @intFromBool(fixups) + @intFromBool(globals != 0) + if (threads) |t| t.count() else 0;
         for (sections) |s| headers += @intFromBool(s.len != 0);
         var commands: u64 = uuid_cmd_size +
             seg_cmd_size * (2 + self.segments.len) + // and __TEXT and __LINKEDIT
@@ -438,12 +445,17 @@ pub const Image = struct {
     signature: Signature,
 
     pub fn globalsAddress(self: Image) u64 {
-        return PAGEZERO_SIZE + self.text_size + linksSize(self.symbols, self.threads);
+        return PAGEZERO_SIZE + self.text_size + linksSize(self.symbols, self.threads, self.unwind);
     }
     /// The pages of addresses that the loader fills, before the globals.
-    pub fn linksSize(symbols: usize, threads: ?ThreadSections) u64 {
+    pub fn linksSize(symbols: usize, threads: ?ThreadSections, unwind: ?UnwindSections) u64 {
+        const personality = unwind != null and unwind.?.personality;
+        return alignUp64(personalityAt(symbols, threads) + @as(u64, if (personality) 8 else 0), PAGE_SIZE);
+    }
+    /// Behind the imports and what the thread-locals need.
+    pub fn personalityAt(symbols: usize, threads: ?ThreadSections) u64 {
         const descriptors: u64 = if (threads) |t| t.descriptors else 0;
-        return alignUp64(symbols * 8 + descriptors * ThreadSections.descriptor_size, PAGE_SIZE);
+        return symbols * 8 + descriptors * ThreadSections.descriptor_size;
     }
 
     /// Returns the reserved UUID offset. The digest depends on the emission strategy.
@@ -454,7 +466,7 @@ pub const Image = struct {
         const bss_size = self.bss_size;
         // Pointers in __data need the loader's fixups even when nothing is imported.
         const has_got = self.symbols != 0 or self.fixups_size != 0;
-        const got_file_size = linksSize(self.symbols, self.threads);
+        const got_file_size = linksSize(self.symbols, self.threads, self.unwind);
         const initialized = self.globals_len != 0;
         const data_file_size = got_file_size + alignUp64(self.globals_len, PAGE_SIZE);
         const fixups_off = text_seg_size + data_file_size;
@@ -501,7 +513,7 @@ pub const Image = struct {
 
         // 3. LC_SEGMENT_64 __TEXT (+ section __text)
         w.u32Le(LC_SEGMENT_64);
-        const text_sections = @as(u32, if (self.unwind != null) 3 else 1) + named(self.sections, "__TEXT");
+        const text_sections = 1 + (if (self.unwind) |u| u.headers() else 0) + named(self.sections, "__TEXT");
         w.u32Le(seg_cmd_size + sect_size * text_sections);
         w.fixedName("__TEXT");
         w.u64Le(PAGEZERO_SIZE); // vmaddr
@@ -542,7 +554,7 @@ pub const Image = struct {
         }.write;
         for (self.sections) |s| if (!s.global and s.len != 0) named_section(w, s, PAGEZERO_SIZE + code_off + code_len, code_off + code_len);
 
-        if (self.unwind) |u| for ([_][]const u8{ "__unwind_info", "__eh_frame" }, [_]u64{ u.index, u.frames }, [_]u64{ u.index_size, u.frames_size }) |name, offset, size| {
+        if (self.unwind) |u| for ([_][]const u8{ "__unwind_info", "__eh_frame" }, [_]u64{ u.index, u.frames }, [_]u64{ u.index_size, u.frames_size }) |name, offset, size| if (size != 0) {
             w.fixedName(name);
             w.fixedName("__TEXT");
             w.u64Le(PAGEZERO_SIZE + offset);
@@ -781,9 +793,9 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     for ([_][]const Row{ &.{.{ "__TEXT", 0 }}, &.{.{ ".own", 8 }}, &.{ .{ "__DATA", 0 }, .{ ".own", PAGE_SIZE } }, &.{ .{ ".own", 0 }, .{ ".two", 16 } }, &.{ .{ ".own", 0 }, .{ ".two", PAGE_SIZE }, .{ ".own", 2 * PAGE_SIZE } }, &.{.{ ".own", 3 * PAGE_SIZE }} }) |rows| {
         var list: [3]ssa.Section = undefined;
         for (rows, list[0..rows.len]) |row, *s| s.* = .{ .segment = row[0], .name = "end", .global = true, .at = row[1], .len = 8, .alignment = 8 };
-        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, false, list[0..rows.len], &.{}, .program));
+        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, null, list[0..rows.len], &.{}, .program));
     }
-    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, false, &.{}, &.{}, .program));
+    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, null, &.{}, &.{}, .program));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {

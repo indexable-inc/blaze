@@ -173,9 +173,16 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     if (plan != null) syms[syms.len - 1] = threads.bootstrap;
     for (compiled.extern_syms.items, 0..) |symbol, k| syms[k] = symbol;
     const pointers = compiled.data_pointers;
-    const unwinds = compiled.unwind.len != 0;
-    const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, has_got, compiled.globals.len, thread_sections, unwinds, compiled.sections, compiled.libraries, switch (kind) {
+    // Its offsets wait for the end of the load commands.
+    var unwind: ?wire.UnwindSections = if (compiled.unwind.entries.len != 0) .{
+        .index = 0,
+        .index_size = macho_unwind.size(&compiled.unwind),
+        .frames = 0,
+        .frames_size = compiled.unwind.len,
+        .personality = compiled.unwind.personality != null,
+    } else null;
+    const has_got = syms.len != 0 or pointers.len != 0 or compiled.unwind.personality != null;
+    var imports = try wire.Imports.init(allocator, syms, has_got, compiled.globals.len, thread_sections, unwind, compiled.sections, compiled.libraries, switch (kind) {
         .program => .program,
         .library => .{ .library = identifier },
     });
@@ -186,18 +193,16 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
     const code_off = imports.codeOffset();
     const code_end = code_off + payload.len + if (plan) |p| p.codeSize() else 0;
-    const unwind: ?wire.UnwindSections = if (unwinds) .{
-        .index = wire.alignUp64(code_end, 4),
-        .index_size = macho_unwind.size(&compiled.unwind),
-        .frames = code_off + compiled.unwind.frames,
-        .frames_size = compiled.unwind.len,
-    } else null;
+    if (unwind) |*u| {
+        u.index = wire.alignUp64(code_end, 4);
+        u.frames = code_off + compiled.unwind.frames;
+    }
     const text_seg_size: u64 = wire.alignUp64(if (unwind) |u| u.index + u.index_size else code_end, wire.PAGE_SIZE);
     if (text_seg_size > std.math.maxInt(u32)) return error.ImageTooLarge;
 
     // Chained binds have 24-bit ordinals and DYLD_CHAINED_IMPORT has 23-bit name offsets.
     if (syms.len > 1 << 24) return error.ImageTooLarge;
-    const got_file_size = wire.Image.linksSize(syms.len, thread_sections);
+    const got_file_size = wire.Image.linksSize(syms.len, thread_sections, unwind);
     var raw_bss: u64 = wire.PAGE_SIZE;
     if (@hasField(CompiledModule, "bss_size")) raw_bss = @max(raw_bss, @as(u64, compiled.bss_size));
     if (@hasField(CompiledModule, "globals_size")) raw_bss = @max(raw_bss, @as(u64, compiled.globals_size));
@@ -362,19 +367,27 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
         for (rest, 2..) |word, k| std.mem.writeInt(u32, img[file_off + k * 4 ..][0..4], word, .little);
     }
-    if (unwind) |u| macho_unwind.write(&compiled.unwind, img[@intCast(u.index)..][0..@intCast(u.index_size)], @intCast(code_off), @intCast(code_off + code_len));
+    const personality_at = wire.Image.personalityAt(syms.len, thread_sections);
+    if (unwind) |u| macho_unwind.write(&compiled.unwind, img[@intCast(u.index)..][0..@intCast(u.index_size)], .{
+        .code = @intCast(code_off),
+        .end = @intCast(code_off + code_len),
+        .personality = std.math.cast(u32, text_seg_size + personality_at) orelse return error.ImageTooLarge,
+    });
     if (plan) |p| try p.writeCode(img[@intCast(code_off + payload.len)..], wire.PAGEZERO_SIZE + code_off + payload.len, globals_vmaddr);
 
     if (has_got) {
-        // Every word that the loader fills, in order: imports, then what the thread-locals need, then pointers in the globals.
+        // Every word that the loader fills, in order: imports, then what the thread-locals need, then the function that
+        // landing pads ask, then pointers in the globals.
         const Slot = threads.Slot;
         const descriptors = if (plan) |p| p.slotCount() else 0;
-        const links = try allocator.alloc(Slot, syms.len + descriptors + pointers.len);
+        const own = syms.len + descriptors + @intFromBool(compiled.unwind.personality != null);
+        const links = try allocator.alloc(Slot, own + pointers.len);
         defer allocator.free(links);
         for (links[0..syms.len], 0..) |*slot, k| slot.* = .{ .at = k * 8, .value = Slot.bind(k) };
         if (plan) |p| p.writeDescriptors(img[@intCast(text_seg_size)..][0..@intCast(got_file_size)], links[syms.len..][0..descriptors], syms.len, code_off + payload.len, text_seg_size);
         var far = syms.len;
-        for (links[syms.len + descriptors ..], pointers) |*slot, p| slot.* = .{ .at = got_file_size + p.at, .value = switch (p.target) {
+        if (compiled.unwind.personality) |offset| links[own - 1] = .{ .at = @intCast(personality_at), .value = code_off + offset };
+        for (links[own..], pointers) |*slot, p| slot.* = .{ .at = got_file_size + p.at, .value = switch (p.target) {
             .image => |offset| code_off + offset,
             .global => |offset| globals_vmaddr - wire.PAGEZERO_SIZE + offset,
             .external => |to| blk: {
@@ -527,7 +540,7 @@ pub const DeltaLayout = struct {
 
 pub fn writeDeltaBase(allocator: Allocator, io: std.Io, path: []const u8, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8) !DeltaLayout {
     // A patch keeps every table of the base, and the frame of a changed function would no longer be in them.
-    if (compiled.unwind.len != 0) return error.NoUnwindTables;
+    if (compiled.unwind.entries.len != 0) return error.NoUnwindTables;
     var layout: DeltaLayout = undefined;
     const bytes = try emitImage(allocator, compiled, .{ .program = entry_fn }, identifier, &layout);
     defer allocator.free(bytes);

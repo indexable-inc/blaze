@@ -104,11 +104,18 @@ fn lookup(image: []const u8, lsda: usize, ip: u64) !Answer {
 
 /// The hint for `at`, found by halves as the system does.
 fn indexed(info: []const u8, at: u32) ?u32 {
-    const w = struct {
-        fn f(b: []const u8, o: usize) u32 {
-            return std.mem.readInt(u32, b[o..][0..4], .little);
-        }
-    }.f;
+    const row = rowOf(info, at) orelse return null;
+    return if (row.word == 0) null else row.word & 0xff_ffff;
+}
+
+fn w(b: []const u8, o: usize) u32 {
+    return std.mem.readInt(u32, b[o..][0..4], .little);
+}
+
+const Row = struct { start: u32, word: u32, lsda: ?u32, personality: ?u32 };
+
+/// What the system reads in the index about `at`: the row, and its call sites if the word says that it has some.
+fn rowOf(info: []const u8, at: u32) ?Row {
     const index = w(info, 20);
     const n = w(info, 24);
     var page: usize = 0;
@@ -122,8 +129,17 @@ fn indexed(info: []const u8, at: u32) ?u32 {
         const mid = (low + high) / 2;
         if (w(info, second + 8 + mid * 8) <= at) low = mid else high = mid;
     }
-    const code = w(info, second + 8 + low * 8 + 4);
-    return if (code == 0) null else code & 0xff_ffff;
+    const start = w(info, second + 8 + low * 8);
+    const word = w(info, second + 8 + low * 8 + 4);
+    var row: Row = .{ .start = start, .word = word, .lsda = null, .personality = null };
+    if (word & 0x4000_0000 == 0) return row;
+    var from = w(info, index + page * 12 + 8);
+    while (from < w(info, index + (page + 1) * 12 + 8)) : (from += 8) if (w(info, from) == start) {
+        row.lsda = w(info, from + 4);
+    };
+    const which = word >> 28 & 3;
+    if (which != 0 and which <= w(info, 16)) row.personality = w(info, w(info, 12) + (which - 1) * 4);
+    return row;
 }
 
 test "rust.code unwind tables lead every address of a call to its frame and its pad" {
@@ -162,7 +178,7 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
     @memset(image[0..at], 0);
     @memcpy(image[at..], bytes.items);
     const info = try a.alloc(u8, @intCast(macho.size(&made)));
-    macho.write(&made, info, code, code + at);
+    macho.write(&made, info, .{ .code = code, .end = code + at });
 
     for (functions) |f| {
         for ([_]u32{ f.start, f.end -| 1 }) |ip| {
@@ -235,6 +251,68 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
     }) |bad| {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         try t.expectError(error.InvalidLanding, tables.write(a, &out, 16, .arm, 0, &.{bad}));
+    }
+}
+
+test "rust.code unwind tables of macOS say a usual frame in one word" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const code = 0x4000;
+    const cell = 0x90_0000;
+    // The pairs of saved registers of each function in turn. The last frame is one that the word cannot say.
+    const kinds = [_][]const u8{ &.{}, &.{ 19, 20 }, &.{ 19, 20 }, &.{ 19, 20, 21, 22 }, &.{ 21, 22, 27, 28 }, &.{21} };
+    const words = [_]u32{ 0x0400_0000, 0x0400_0001, 0x0400_0001, 0x0400_0003, 0x0400_0012, 0 };
+    for ([_]usize{ kinds.len, kinds.len - 1 }) |used| {
+        const functions = try a.alloc(tables.Function, 4000);
+        for (functions, 0..) |*f, i| {
+            const start: u32 = @intCast(i * 32);
+            f.* = .{ .start = start, .end = start + 32, .frame = null };
+            if (i % 11 == 10) continue;
+            const own = try a.create(tables.Frame);
+            own.* = .{ .base = 29, .size = 16 };
+            own.save(29, 0);
+            own.save(30, 8);
+            for (kinds[i % used], 0..) |r, k| own.keep(@intCast(r), @intCast(24 + k * 8));
+            f.frame = own;
+            if (i % 3 == 0) f.landings = &.{.{ .returns = 3, .pad = 5, .catches = false }};
+        }
+        const at: u32 = @intCast(functions.len * 32);
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        const made = try tables.write(a, &bytes, at, .arm_macos, 64, functions);
+        // Only a frame without a word needs the long tables.
+        try t.expectEqual(used == kinds.len, made.len != 0);
+        try t.expectEqual(0, bytes.items.len % 4);
+        try t.expectEqual(64, made.personality);
+        const image = try a.alloc(u8, at + bytes.items.len);
+        @memset(image[0..at], 0);
+        @memcpy(image[at..], bytes.items);
+        const info = try a.alloc(u8, @intCast(macho.size(&made)));
+        macho.write(&made, info, .{ .code = code, .end = code + at, .personality = cell });
+        for (functions, 0..) |f, i| for ([_]u32{ f.start, f.end - 1 }) |ip| {
+            const row = rowOf(info, code + ip).?;
+            if (f.frame == null) {
+                try t.expectEqual(0, row.word);
+                continue;
+            }
+            const word = words[i % used];
+            if (word == 0) {
+                try t.expectEqual(0x0300_0000, row.word & 0xff00_0000);
+                const got = try frame(image, .arm_macos, made.frames + (row.word & 0xff_ffff), f.start, f.end);
+                try t.expectEqual(f.landings.len != 0, got.lsda != null);
+                try t.expectEqual(32, got.saved[21].?);
+                continue;
+            }
+            try t.expectEqual(word, row.word & 0x0fff_ffff);
+            try t.expectEqual(f.landings.len != 0, row.lsda != null);
+            const lsda = row.lsda orelse continue;
+            // The call sites count from the start that the row says.
+            try t.expectEqual(code + f.start, row.start);
+            try t.expectEqual(cell, row.personality.?);
+            try t.expectEqual(Answer{ .cleanup = 20 }, try lookup(image, lsda - code, 11));
+            try t.expectEqual(Answer.pass, try lookup(image, lsda - code, 12));
+        };
+        try t.expectEqual(null, rowOf(info, code + at));
     }
 }
 

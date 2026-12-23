@@ -1,6 +1,7 @@
 //! What the system's unwinder reads to take a panic through compiled frames: `.eh_frame`, one entry a frame,
 //! and for each function with landing pads the call sites that `rust_eh_personality` looks up (the LSDA).
 //! Every address in both is relative, so they go into the image behind the literals and no loader changes them.
+//! macOS can say in one word how a frame looks, and then `.eh_frame` has no entry for it.
 const std = @import("std");
 const common = @import("common.zig");
 const Landing = common.Landing;
@@ -49,16 +50,44 @@ pub const Machine = struct {
     ret: u8,
     /// Call frame instructions that hold in every frame.
     initial: []const u8,
+    /// The word that says all of a frame, where the system has one and it can.
+    short: ?*const fn (*const Frame) ?u32 = null,
 
     pub const arm: Machine = .{ .unit = 4, .ret = 30, .initial = &.{} };
+    pub const arm_macos: Machine = .{ .unit = 4, .ret = 30, .initial = &.{}, .short = shortArm };
     /// The call itself puts the return address under the end of the caller's stack.
     pub const x86_64: Machine = .{ .unit = 1, .ret = 16, .initial = &.{ cfa.offset | 16, 1 } };
 };
 
+/// Apple's `compact_unwind_encoding.h`: the frame record is on top, and the pairs from x19 on lie below it in order.
+fn shortArm(f: *const Frame) ?u32 {
+    const frame_pointer = 29;
+    const mode_frame: u32 = 0x0400_0000;
+    if (f.base != frame_pointer or f.size != 16 or f.len < 2 or f.len % 2 != 0) return null;
+    const saved = f.saved[0..f.len];
+    if (!std.meta.eql(saved[0..2].*, .{ .{ .reg = 29, .below = 16 }, .{ .reg = 30, .below = 8 } })) return null;
+    var word = mode_frame;
+    var i: usize = 2;
+    while (i < saved.len) : (i += 2) {
+        const x = saved[i];
+        const y = saved[i + 1];
+        if (x.reg < 19 or x.reg > 27 or x.reg % 2 == 0 or y.reg != x.reg + 1) return null;
+        if (x.below != 8 + 8 * i or y.below != x.below + 8) return null;
+        const pair = @as(u32, 1) << @intCast((x.reg - 19) / 2);
+        // The word has a bit for each pair, so it says nothing about their order but the usual one.
+        if (word & 0xff >= pair) return null;
+        word |= pair;
+    }
+    return word;
+}
+
 pub const Tables = struct {
     /// In bytes from the start of the image. The end is that of the image.
     frames: u32 = 0,
+    /// None if every frame has a word of its own.
     len: u32 = 0,
+    /// The function that the unwinder asks about the frames with a word and landing pads.
+    personality: ?u32 = null,
     /// The frames in order of their functions, for the index that each image format keeps.
     entries: []const Entry = &.{},
     /// Some call has a landing pad. A loader that tells no unwinder about the tables must refuse the image.
@@ -66,8 +95,12 @@ pub const Tables = struct {
 
     pub const Entry = struct {
         function: u32,
-        /// In `.eh_frame`, or none for a function without a frame.
+        /// In `.eh_frame`, or none for a function without a frame and for one with a word.
         at: ?u32,
+        /// See `Machine.short`. 0: no frame, or one in `.eh_frame`.
+        word: u32 = 0,
+        /// Where the call sites of a frame with a word are, in the image.
+        sites: ?u32 = null,
     };
 };
 
@@ -132,19 +165,34 @@ pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32,
     var scratch: Bytes = .empty;
     defer scratch.deinit(a);
     var out: Tables = .{ .entries = entries };
-    for (functions, sites) |f, *at| if (f.landings.len != 0) {
-        if (f.frame == null) return error.InvalidLanding;
-        out.pads = true;
-        at.* = o.at();
-        try callSites(o, &scratch, machine.unit, f);
-    };
+    var long = machine.short == null;
+    for (functions, entries, sites) |f, *entry, *at| {
+        entry.* = .{ .function = f.start, .at = null };
+        if (f.landings.len != 0) {
+            if (f.frame == null) return error.InvalidLanding;
+            out.pads = true;
+            at.* = o.at();
+            try callSites(o, &scratch, machine.unit, f);
+        }
+        const frame = f.frame orelse continue;
+        entry.word = if (machine.short) |short| short(frame) orelse 0 else 0;
+        if (entry.word == 0) {
+            long = true;
+        } else if (f.landings.len != 0) {
+            entry.sites = std.math.cast(u32, at.*) orelse return error.AdrOutOfRange;
+            out.personality = personality;
+        }
+    }
+    // The image is one of words.
+    try o.pad(4);
+    if (!long) return out;
     try o.pad(8);
     const start = o.at();
     const plain = try shared(o, machine, null);
     const landing = if (out.pads) try shared(o, machine, personality) else plain;
     for (functions, entries, sites) |f, *entry, lsda| {
-        entry.* = .{ .function = f.start, .at = null };
         const frame = f.frame orelse continue;
+        if (entry.word != 0) continue;
         entry.at = std.math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
         const record = try o.open();
         const cie = if (f.landings.len != 0) landing else plain;

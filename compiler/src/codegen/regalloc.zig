@@ -814,12 +814,20 @@ pub fn For(comptime Config: type) type {
             return result;
         }
 
+        /// x19 with x20, x21 with x22, and so on: the store takes two anyway.
+        fn wholePairs(used: u32) u32 {
+            const first = (used | used >> 1) & 0xaaaa_aaaa;
+            return first | first << 1;
+        }
+
         fn finish(mode: CodegenMode, callee_pool: []const u5, used_callee_mask: u32, has_calls: bool, outgoing_bytes: u32, local_bytes: u32, spill_count: u32, locs: []Loc, use_count: []u32, single_user: []u32, iv_end: []u32) CodegenError!Allocation {
             const guarded = Config.guardedFrame(mode);
             var saved_callee: [12]u5 = undefined;
             var saved_callee_len: usize = 0;
+            const record_on_top = Config.LINK_REGISTER and !mode.isSfi();
+            const saves = if (record_on_top) wholePairs(used_callee_mask) else used_callee_mask;
             for (callee_pool) |r| {
-                if ((used_callee_mask & (@as(u32, 1) << r)) != 0) {
+                if ((saves & (@as(u32, 1) << r)) != 0) {
                     saved_callee[saved_callee_len] = r;
                     saved_callee_len += 1;
                 }
@@ -829,12 +837,15 @@ pub fn For(comptime Config: type) type {
             // Outgoing stack arguments, optional frame record, then saved callee registers.
             // [locals_base .. locals_base + local_bytes): stack_alloc objects
             // [spills_base .. spills_base + spill_count * 8): spill slots
+            // With `record_on_top` the frame record comes last and the saved registers before it. macOS then finds them
+            // by one word for each function, and the locals are near SP.
             const save_bytes: u32 = @intCast(saved_callee_len * 8);
             const callee_save_bytes = if (mode.isSfi()) save_bytes else alignUp(save_bytes, 16);
             const lr_save_bytes: u32 = if (!Config.LINK_REGISTER) 0 else if (mode.isSfi()) (if (has_calls) 8 else 0) else if (has_calls) 16 else 0;
-            const locals_base: u32 = outgoing_bytes + lr_save_bytes + callee_save_bytes;
+            const save_area: u32 = lr_save_bytes + callee_save_bytes;
+            const locals_base: u32 = outgoing_bytes + if (record_on_top) 0 else save_area;
             const spills_base: u32 = alignUp(locals_base + local_bytes, 8);
-            const raw_frame_size: u32 = alignUp(spills_base + spill_count * 8, 16);
+            const raw_frame_size: u32 = alignUp(spills_base + spill_count * 8, 16) + if (record_on_top) save_area else 0;
             // In `sc_sfi_guard4g`, `sub sp, sp, #frame` must be a single instruction (`<= 4080`, or 4096-multiple).
             const frame_size = if (guarded and raw_frame_size > 4080) alignUp(raw_frame_size, 4096) else raw_frame_size;
             // Native SP adjustments encode two 12-bit chunks. SFI fuel and IXTV1 still bound frames to 16 bits.

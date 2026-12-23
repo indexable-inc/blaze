@@ -8,7 +8,6 @@ const CodegenError = types.CodegenError;
 const FP = types.FP;
 const LR = types.LR;
 const SP = types.SP;
-const XZR = types.XZR;
 const BranchPatch = types.BranchPatch;
 const Move = types.Move;
 const regalloc = @import("regalloc.zig");
@@ -28,9 +27,6 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    // Large argument areas exceed the signed pair-transfer displacement.
-    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
-    const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;
     if (mode.isSfi()) {
@@ -50,22 +46,16 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
             try code.append(allocator, enc.str64Imm(saved_callee[ci], SP, off_words));
         }
     } else {
-        if (frame_size != split) try emitSubSp(allocator, code, frame_size - split);
+        const home: Home = .of(allocation);
+        if (home.top != 0) try emitSubSp(allocator, code, home.top);
         if (has_calls) {
-            try code.append(allocator, enc.stp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
-            try code.append(allocator, enc.addImm(FP, SP, @intCast(outgoing_bytes), false));
+            try code.append(allocator, enc.stp64(FP, LR, SP, home.record()));
+            try code.append(allocator, enc.addImm(FP, SP, @intCast(home.top - 16), false));
         }
-
-        var p_idx: usize = 0;
-        while (p_idx < saved_callee_len) : (p_idx += 2) {
-            const r1 = saved_callee[p_idx];
-            const r2 = if (p_idx + 1 < saved_callee_len) saved_callee[p_idx + 1] else XZR;
-            const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (p_idx / 2) * 16) / 8);
-            try code.append(allocator, enc.stp64(r1, r2, SP, off_words));
-        }
+        for (0..saved_callee_len / 2) |k| try code.append(allocator, enc.stp64(saved_callee[2 * k + 1], saved_callee[2 * k], SP, home.pair(k)));
+        if (home.rest != 0) try emitSubSp(allocator, code, home.rest);
     }
 
-    if (split != 0) try emitSubSp(allocator, code, split);
     var entry_moves: std.ArrayListUnmanaged(Move) = .empty;
     const Cursor = @import("calls.zig").Cursor;
     var slots: [ssa.MAX_PARAMS]Cursor.Slot = undefined;
@@ -127,13 +117,39 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     };
 }
 
-/// Where `prologue` leaves what the caller needs back, from the frame pointer up.
+/// What a native frame keeps for the caller: at its upper end the frame record, and below it the pairs of saved
+/// registers, the first register of a pair above the second. That is the order that macOS knows.
+const Home = struct {
+    /// How far the first step moves SP. A pair of registers is stored at most 504 bytes from it.
+    top: u32,
+    /// How far the second one does, in a larger frame.
+    rest: u32,
+    /// Bytes of the frame record.
+    link: u32,
+
+    fn of(allocation: *const regalloc.Allocation) Home {
+        std.debug.assert(allocation.saved_callee_len % 2 == 0);
+        const size = allocation.frame_size;
+        const area: u32 = @intCast(allocation.lr_save_bytes + allocation.saved_callee_len * 8);
+        const top = if (size <= 512) size else area;
+        return .{ .top = top, .rest = size - top, .link = allocation.lr_save_bytes };
+    }
+
+    fn record(h: Home) i7 {
+        return @intCast((h.top - 16) / 8);
+    }
+    fn pair(h: Home, k: usize) i7 {
+        return @intCast((h.top - h.link - 16 * (k + 1)) / 8);
+    }
+};
+
+/// Where `prologue` leaves what the caller needs back.
 pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tables.Frame {
     if (mode.isSfi() or !allocation.has_calls) return null;
-    var f: tables.Frame = .{ .base = FP, .size = allocation.frame_size - allocation.outgoing_bytes };
+    var f: tables.Frame = .{ .base = FP, .size = 16 };
     f.save(FP, 0);
     f.save(LR, 8);
-    for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| f.save(r, @intCast(allocation.lr_save_bytes + i * 8));
+    for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| f.keep(r, @intCast(24 + i * 8));
     return f;
 }
 
@@ -141,9 +157,6 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    // Large argument areas exceed the signed pair-transfer displacement.
-    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
-    const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;
     if (mode.isSfi()) {
@@ -159,17 +172,11 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
         }
         try code.append(allocator, enc.RET);
     } else {
-        // Emit epilogue: restore callee-saved regs, restore FP/LR, deallocate frame, ret.
-        if (split != 0) try emitAddSp(allocator, code, split);
-        var rp_idx: usize = 0;
-        while (rp_idx < saved_callee_len) : (rp_idx += 2) {
-            const r1 = saved_callee[rp_idx];
-            const r2 = if (rp_idx + 1 < saved_callee_len) saved_callee[rp_idx + 1] else XZR;
-            const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (rp_idx / 2) * 16) / 8);
-            try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
-        }
-        if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
-        if (frame_size != split) try emitAddSp(allocator, code, frame_size - split);
+        const home: Home = .of(allocation);
+        if (home.rest != 0) try emitAddSp(allocator, code, home.rest);
+        for (0..saved_callee_len / 2) |k| try code.append(allocator, enc.ldp64(saved_callee[2 * k + 1], saved_callee[2 * k], SP, home.pair(k)));
+        if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, home.record()));
+        if (home.top != 0) try emitAddSp(allocator, code, home.top);
         try code.append(allocator, enc.RET);
     }
 }

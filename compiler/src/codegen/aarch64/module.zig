@@ -441,7 +441,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     if (module.personality) |id| if (functions.len != 0) {
         if (id >= out.fn_byte_offsets.items.len) return error.InvalidFunctionReference;
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
-        var unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
+        var unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), if (mode == .linux) .arm else .arm_macos, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
             error.InvalidLanding => error.WrongAllocation,
             else => |e| e,
         };
@@ -563,6 +563,9 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
         try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
         try t.expectEqualDeep(expected.unwind, actual.unwind);
-        for (actual.unwind.entries, 0..) |entry, i| try t.expectEqual(i != 16, entry.at != null);
+        for (actual.unwind.entries, 0..) |entry, i| {
+            try t.expectEqual(null, entry.at);
+            try t.expectEqual(i != 16, entry.word != 0);
+        }
     }
 }
