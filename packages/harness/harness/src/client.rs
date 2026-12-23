@@ -372,7 +372,7 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
             }
         }
     });
-    let _abort = AbortOnDrop(pump);
+    let _pump = pump.abort_on_drop();
     let mut size = (cols, rows);
     let mut resize = blaze_tasks::time::interval(Duration::from_millis(50));
     let mut input = Turn::default();
@@ -592,12 +592,5 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
             }
             _ => {}
         }
-    }
-}
-
-struct AbortOnDrop(blaze_tasks::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }

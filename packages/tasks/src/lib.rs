@@ -1,4 +1,15 @@
 //! Hosted tasks for applications that own detached futures and Unix streams.
+//!
+//! Enter with [runtime::Runtime::block_on]. Workers and [task::spawn_blocking]
+//! inherit that runtime. Dropping a [task::JoinHandle] detaches its task. Use
+//! [task::JoinHandle::abort_on_drop] for a pump that must stop with its owner.
+//! Cancellation takes effect between polls. A running blocking closure needs
+//! its own stop condition and can outlive the runtime.
+//!
+//! This adapter uses std threads, allocation and the monotonic host clock.
+//! Drive protocol state directly with injected readers and writers in simulations.
+//! [Turn::select] drops its losing operation. Pin an incomplete frame read
+//! outside the loop and select on a borrow so header bytes survive other events.
 #![forbid(unsafe_code)]
 
 #[cfg(test)]

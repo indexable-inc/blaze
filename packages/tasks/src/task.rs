@@ -72,6 +72,11 @@ pub struct JoinHandle<T> {
 }
 
 impl<T> JoinHandle<T> {
+    /// Tie this job's lifetime to its owner, including cancellation of that owner.
+    pub fn abort_on_drop(self) -> Scoped<T> {
+        Scoped(self)
+    }
+
     /// A blocking closure already running must return on its own.
     pub fn abort(&self) {
         self.join.aborted.store(true, Ordering::Release);
@@ -84,6 +89,23 @@ impl<T> JoinHandle<T> {
         let join = Join::new();
         join.finish(Err(JoinError::Start(error)));
         Self { join, task: None }
+    }
+}
+
+#[must_use = "dropping this handle cancels the job"]
+pub struct Scoped<T>(JoinHandle<T>);
+
+impl<T> Future for Scoped<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for Scoped<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -205,6 +227,22 @@ pub fn spawn_blocking<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'stati
 mod tests {
     use super::*;
     use crate::runtime::Runtime;
+
+    #[test]
+    fn cancelling_owner_also_stops_its_child() {
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (sender, mut done) = crate::sync::mpsc::channel::<()>(1);
+            let child = spawn(async move {
+                std::future::pending::<()>().await;
+                drop(sender);
+            }).abort_on_drop();
+            let owner = spawn(child);
+            owner.abort();
+            assert!(owner.await.unwrap_err().is_cancelled());
+            assert_eq!(crate::time::timeout(std::time::Duration::from_secs(2), done.recv()).await, Ok(None));
+        });
+    }
 
     #[test]
     fn abort_drops_before_join() {

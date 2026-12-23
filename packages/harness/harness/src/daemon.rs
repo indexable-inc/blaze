@@ -1612,13 +1612,30 @@ async fn ui_listen(
     out
 }
 
+/// Count the connection even while taking its snapshot. Release the count
+/// on a snapshot error, a normal hangup or cancellation during replay.
+struct Attachment<'a>(&'a AtomicUsize);
+
+impl<'a> Attachment<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn attach(
     s: Arc<Session>, mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
-    s.attached.fetch_add(1, Ordering::Relaxed);
+    let _attachment = Attachment::new(&s.attached);
     let (snap, mut rx) = s.snapshot_and_subscribe()?;
     let exited = *s.exit.lock();
-    let mut out = {
+    let out = {
         let s = s.clone();
         blaze_tasks::spawn(async move {
             frame_io::write(&mut w, T_DATA, &snap, a).await?;
@@ -1662,13 +1679,10 @@ async fn attach(
         }
         Ok::<_, Error>(())
     };
-    let res = match Turn::default().select(input, &mut out).await {
+    match Turn::default().select(input, out.abort_on_drop()).await {
         First(r) => r,
         Second(r) => r.map_err(Error::from).and_then(|x| x),
-    };
-    out.abort();
-    s.attached.fetch_sub(1, Ordering::Relaxed);
-    res
+    }
 }
 
 /// A chat session's attach: its history, then its events live; as T_EVENT frames exactly as its log holds them
@@ -1680,11 +1694,11 @@ async fn attach_chat(
     s: Arc<Session>, c: Arc<chat::Chat>, events: bool, mut r: blaze_tasks::net::unix::OwnedReadHalf,
     mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
-    s.attached.fetch_add(1, Ordering::Relaxed);
+    let _attachment = Attachment::new(&s.attached);
     let (history, mut rx) = c.history_and_subscribe(&s.tx);
     let exited = *s.exit.lock();
     let sid = s.id;
-    let mut out = blaze_tasks::spawn(async move {
+    let out = blaze_tasks::spawn(async move {
         send_history(&mut w, &history, events, a).await?;
         if let Some(code) = exited {
             send(&mut w, &Down::Exit { code }, a).await?;
@@ -1717,13 +1731,10 @@ async fn attach_chat(
         }
         Ok::<_, Error>(())
     };
-    let res = match Turn::default().select(input, &mut out).await {
+    match Turn::default().select(input, out.abort_on_drop()).await {
         First(r) => r,
         Second(r) => r.map_err(Error::from).and_then(|x| x),
-    };
-    out.abort();
-    s.attached.fetch_sub(1, Ordering::Relaxed);
-    res
+    }
 }
 
 /// Whole T_EVENT frames to a chat attach: as they are (`events`), or as their text in one T_DATA frame (the events
