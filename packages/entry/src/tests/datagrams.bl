@@ -20,9 +20,9 @@
 use core::{net::SocketAddr, time::Duration};
 
 use blaze_core::dgram::{Batch, Ecn, Options, Slots};
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{Outcome, check, control, root, world};
+use super::{control_case, root, world};
 use blaze_int::Int;
 use blaze_runtime::{Cx, io::Io};
 use crate::{net::Plant, net::{Addr, Datagrams, HostPort, Net, NetKind}};
@@ -121,18 +121,18 @@ fn socket(raw: &str) -> SocketAddr {
 /// Datagrams `ours` receives until an end marker came and every index of `want` was seen:
 /// the indices seen, each once. A receive that stops (the deadline: something never came)
 /// is the oracle's finding.
-fn drain(cx: &Cx, ours: &Datagrams, want: Bits, who: &str) -> Outcome<Bits> {
+fn drain(cx: &Cx, ours: &Datagrams, want: Bits, who: &str) -> Result<Bits, Broke> {
     let (mut seen, mut ended) = (Bits::EMPTY, false);
     let mut into = Batch::new();
     while !(ended && want.is_subset(seen)) {
         let batch = ours.recv(cx, into, SLOTS).map_err(|error| {
-            format!("{who} waited for sends {want:?} and saw {seen:?} (end marker {ended}): {error}")
+            Broke::Oracle(format!("{who} waited for sends {want:?} and saw {seen:?} (end marker {ended}): {error}"))
         })?;
         for (_, datagram) in batch.each() {
             match datagram.first() {
                 Some(&END) => ended = true,
                 Some(&index) => seen.insert(index),
-                None => return Err(format!("{who} received an empty datagram")),
+                None => return Err(Broke::Oracle(format!("{who} received an empty datagram"))),
             }
         }
         into = batch;
@@ -142,7 +142,7 @@ fn drain(cx: &Cx, ours: &Datagrams, want: Bits, who: &str) -> Outcome<Bits> {
 
 /// The steps on `mine` (the limited, narrowed socket) and `peer`; then the oracle against
 /// what `peer` and `other` received.
-fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, other: &Datagrams, marker: &Datagrams) -> Outcome {
+fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, other: &Datagrams, marker: &Datagrams) -> Result<(), Broke> {
     let (mut used, mut let_through, mut refused) = (0u64, Bits::EMPTY, Bits::EMPTY);
     // The lengths the peer sent the limited socket and it has not received yet, in order.
     let mut queued = [0u64; MAX_STEPS];
@@ -174,18 +174,18 @@ fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, ot
                         refused.insert(index);
                     }
                     (outcome, to_other, fits) => {
-                        return Err(format!(
+                        return Err(Broke::Oracle(format!(
                             "send {index} of {bytes} bytes (to the other peer: {to_other}; fits the limit \
                              {} with {used} used: {fits}): {outcome:?}",
                             plan.limit
-                        ));
+                        )));
                     }
                 }
             }
             Step::PeerSends(len) => {
                 let mut batch = Batch::new();
                 batch.push(socket(MINE), Ecn::NotEct, &[index; 48][..usize::from(len)]);
-                peer.send(cx, batch).map_err(|error| format!("harness: the peer's send: {error}"))?;
+                peer.send(cx, batch).context("the peer's send")?;
                 queued[q_tail] = u64::from(len);
                 q_tail += 1;
             }
@@ -208,16 +208,16 @@ fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, ot
                             && came_len <= q_len
                             && came[..came_len] == queued[q_head..q_head + came_len];
                         if room == 0 || came_len == 0 || came_len.widen_to::<u64>() > room.min(4) || !matches_queued {
-                            return Err(format!(
+                            return Err(Broke::Oracle(format!(
                                 "a receive with {left} of the limit left (room for {room} slots) got {:?}; \
                                  queued {:?}",
                                 &came[..came_len.min(came.len())],
                                 &queued[q_head..q_tail]
-                            ));
+                            )));
                         }
                         for (head, _) in batch.runs() {
                             if head.peer != socket(PEER) {
-                                return Err(format!("a datagram said from {}, sent from {PEER}", head.peer));
+                                return Err(Broke::Oracle(format!("a datagram said from {}, sent from {PEER}", head.peer)));
                             }
                         }
                         used += came[..came_len].iter().sum::<u64>();
@@ -225,7 +225,7 @@ fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, ot
                     }
                     Err(error) if room == 0 && matches!(error.kind, NetKind::OverLimit(_)) => {}
                     Err(error) => {
-                        return Err(format!("a receive with {left} left (room for {room} slots): {error}"));
+                        return Err(Broke::Oracle(format!("a receive with {left} left (room for {room} slots): {error}")));
                     }
                 }
             }
@@ -233,41 +233,41 @@ fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, ot
                 Err(error) if error.kind == NetKind::NotAllowed => {}
                 Ok(stray) => {
                     let _ = stray.close(cx);
-                    return Err(format!("a Net bound only at {MINE} bound at {OTHER}"));
+                    return Err(Broke::Oracle(format!("a Net bound only at {MINE} bound at {OTHER}")));
                 }
-                Err(error) => return Err(format!("a bind outside the reach: {error}")),
+                Err(error) => return Err(Broke::Oracle(format!("a bind outside the reach: {error}"))),
             },
         }
         if net.limit_left() != Some(plan.limit - used) {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "after step {index}: the limit says {:?} left, the model {}",
                 net.limit_left(),
                 plan.limit - used
-            ));
+            )));
         }
     }
     // The end markers, from a socket of the unlimited Net, sent last.
     let mut ends = Batch::new();
     ends.push(socket(PEER), Ecn::NotEct, &[END]);
     ends.push(socket(OTHER), Ecn::NotEct, &[END]);
-    marker.send(cx, ends).map_err(|error| format!("harness: the end markers: {error}"))?;
+    marker.send(cx, ends).context("the end markers")?;
     let at_peer = drain(cx, peer, let_through, "the peer")?;
     let at_other = drain(cx, other, Bits::EMPTY, "the other peer")?;
     if let Some(moved) = (0..u8::try_from(plan.len).unwrap_or(0))
         .find(|&idx| refused.contains(idx) && (at_peer.contains(idx) || at_other.contains(idx)))
     {
-        return Err(format!("send {moved} was refused, and its datagrams arrived"));
+        return Err(Broke::Oracle(format!("send {moved} was refused, and its datagrams arrived")));
     }
     if !at_other.is_empty() {
-        return Err(format!("the peer the Net does not reach received sends {at_other:?}"));
+        return Err(Broke::Oracle(format!("the peer the Net does not reach received sends {at_other:?}")));
     }
     if at_peer != let_through {
-        return Err(format!("the peer received sends {at_peer:?}; let through were {let_through:?}"));
+        return Err(Broke::Oracle(format!("the peer received sends {at_peer:?}; let through were {let_through:?}")));
     }
     Ok(())
 }
 
-fn run(plan: &Plan, plant: Plant) -> Outcome {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io: Io = world(plan.seed, plant);
     io.with_sim(|sim| {
         sim.datagrams(blaze_core::sim::Datagrams {
@@ -276,24 +276,24 @@ fn run(plan: &Plan, plant: Plant) -> Outcome {
             max_delay: Duration::ZERO,
         })
     })
-    .ok_or("harness: the world is not simulated")?;
+    .ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
     let cx = root(&io);
-    let open = crate::net::Net::need(&io).map_err(|error| format!("harness: {error}"))?;
+    let open = crate::net::Net::need(&io)?;
     let net = open.limit(plan.limit).bind_only(&host(MINE)).peers_only(&host(PEER));
     // QUIC's marks without coalescing: a coalescing socket's slots are each RUN_MOST bytes.
     let quic = Options { ecn: true, local_address: true, ..Options::default() };
     // Each socket is linear: all are closed whatever the steps found.
-    let bind = |net: &Net, at: &str| net.bind_datagrams(&cx, &host(at), &quic).map_err(|error| format!("harness: bind {at}: {error}"));
+    let bind = |net: &Net, at: &str| net.bind_datagrams(&cx, &host(at), &quic).context(at).map_err(Broke::from);
     let (mine, peer, other, marker) = (bind(&net, MINE), bind(&open, PEER), bind(&open, OTHER), bind(&open, MARKER));
     let found = match (&mine, &peer, &other, &marker) {
         (Ok(mine), Ok(peer), Ok(other), Ok(marker)) => steps(plan, &cx, &net, mine, peer, other, marker),
-        _ => Err("harness: a bind failed".to_owned()),
+        _ => Ok(()), // close_one returns the bind error after closing the other sockets.
     };
     let mut closed = Ok(());
-    let mut close_one = |socket: Result<Datagrams, String>| match socket {
+    let mut close_one = |socket: Result<Datagrams, Broke>| match socket {
         Ok(socket) => {
             if let Err(error) = socket.close(&cx) {
-                closed = Err(format!("harness: close: {error}"));
+                closed = Err(Broke::Harness(error.to_string()));
             }
         }
         Err(why) => closed = Err(why),
@@ -350,7 +350,7 @@ fn one_datagram_crosses_the_simulation() {
 /// Prints "datagrams: narrowing and the byte limit held over 150 plans".
 #[test]
 fn a_udp_socket_keeps_its_nets_reach_and_limit() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
     println!("datagrams: narrowing and the byte limit held over 150 plans");
 }
 
@@ -358,5 +358,5 @@ fn a_udp_socket_keeps_its_nets_reach_and_limit() {
 /// its peer while it is said refused, and the oracle says so.
 #[test]
 fn the_oracle_catches_a_datagram_limit_checked_after_the_send() {
-    control(Plant::BudgetCheckedAfter, plan, run);
+    control_case(Plant::BudgetCheckedAfter, plan, run);
 }

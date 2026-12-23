@@ -193,6 +193,55 @@ fn open(path: [:0]const u8) ?Cell {
     return entry;
 }
 
+// ITIMER_VIRTUAL is separate from the CPU and wall limits. Keep PCs private
+// to the child and send only displacements, after all cell threads have left.
+const Sampler = struct {
+    const enabled = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
+    var pcs: [wire.max_samples]usize = undefined;
+    var count: usize = 0;
+    var bytes: [wire.max_samples * 4]u8 = undefined;
+    var used_bytes: usize = 0;
+
+    fn tick(_: c.SIG, _: *const c.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
+        const state = std.debug.cpu_context.fromPosixSignalContext(ctx) orelse return;
+        if (@atomicLoad(usize, &count, .monotonic) >= pcs.len) return;
+        const i = @atomicRmw(usize, &count, .Add, 1, .monotonic);
+        if (i < pcs.len) @atomicStore(usize, &pcs[i], state.pc, .release);
+    }
+
+    fn timer(us: i32) bool {
+        const t: os.CellTimer = .{
+            .interval = .{ .sec = 0, .usec = @intCast(us) },
+            .value = .{ .sec = 0, .usec = @intCast(us) },
+        };
+        return os.setitimer(1, &t, null) == 0;
+    }
+
+    fn begin() void {
+        if (!enabled) return;
+        used_bytes = 0;
+        count = 0;
+        std.posix.sigaction(.VTALRM, &.{
+            .handler = .{ .sigaction = tick },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.SIGINFO | std.posix.SA.RESTART,
+        }, null);
+        _ = timer(10000);
+    }
+
+    fn finish(entry: Cell) bool {
+        if (!enabled) return true;
+        if (!timer(0)) return false;
+        for (pcs[0..@min(count, pcs.len)]) |*ptr| {
+            const pc = @atomicLoad(usize, ptr, .acquire);
+            const delta = std.math.cast(i32, @as(i128, pc) - @intFromPtr(entry)) orelse continue;
+            std.mem.writeInt(i32, bytes[used_bytes..][0..4], delta, .little);
+            used_bytes += 4;
+        }
+        return true;
+    }
+};
+
 fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, report: *Report) Status {
     limits.begin(cap.cpu_ms, cap.wall_ms, cap.memory) catch |err| return if (err == error.CellLimit) .memory else .system;
     if (added.len > slots.len - used) return .slots;
@@ -212,11 +261,13 @@ fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, repor
     const pid = c.getpid();
     in_cell = true;
     const entry = open(path) orelse return .module;
+    Sampler.begin();
     const rc = entry(&slots, report);
     shared.code = rc;
     if (c.getpid() != pid) c._exit(1);
     // A surviving thread may own a stdio lock.
     limits.single() catch return .threads;
+    if (!Sampler.finish(entry)) return .system;
     if (os.fflush(null) != 0) return .system;
     limits.end() catch |err| return if (err == error.CellThreads) .threads else if (err == error.CellLimit) .memory else .system;
     in_cell = false;
@@ -270,7 +321,9 @@ fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_
     }
     ancestors[generation % history] = control;
     generation += 1;
-    try reply(shared.captured(.ok));
+    var result = shared.captured(.ok);
+    result.samples = Sampler.bytes[0..Sampler.used_bytes];
+    try reply(result);
 }
 
 fn decision() !wire.Op {

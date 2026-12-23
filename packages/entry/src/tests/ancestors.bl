@@ -7,11 +7,11 @@
 //! Plant: [`Plant::AncestorsUnbounded`], the granted top not asked of the driver.
 
 use blaze_core::{AboveRefused, FileName, sim::SimAbove};
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{check, control, path, root};
-use crate::{fs::Plant, fs::{AncestorKind, Fs}};
+use super::{control_case, path, root};
 use blaze_runtime::io::{Io, Limits, SimWorld};
+use crate::{fs::Plant, fs::{AncestorKind, Fs}};
 
 const MANIFEST: &[u8] = b"[workspace]\n";
 
@@ -56,37 +56,33 @@ fn simulated(manifests: &[bool], top: u8, seed: u64, plant: Plant) -> Io {
     Io::planted(blaze_core::testing::os(), world, plant)
 }
 
-fn need_fs(io: &Io) -> Result<Fs, String> {
-    crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))
-}
-
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = simulated(&plan.manifests, plan.top, plan.seed, plant);
-    let fs = need_fs(&io)?;
+    let fs = Fs::need(&io)?;
     let cx = root(&io);
     let granted = plan.manifests.len().min(usize::from(plan.top));
-    let ancestors = fs.ancestors_in(&cx, cx.frame()).map_err(|e| format!("ancestors: {e}"))?;
+    let ancestors = fs.ancestors_in(&cx, cx.frame()).harness()?;
     if ancestors.len() != granted {
-        return Err(format!("{} folders above were given, {granted} granted", ancestors.len()));
+        return Err(Broke::Oracle(format!("{} folders above were given, {granted} granted", ancestors.len())));
     }
     for (at, ancestor) in ancestors.iter().enumerate() {
         if usize::from(ancestor.up()) != at + 1 || ancestor.toward() != toward(at + 1) {
-            return Err(format!("the {at}th folder above is {ancestor:?} toward {:?}", ancestor.toward()));
+            return Err(Broke::Oracle(format!("the {at}th folder above is {ancestor:?} toward {:?}", ancestor.toward())));
         }
-        let stat = ancestor.stat(&cx, &path("Cargo.toml")).map_err(|e| format!("stat: {e}"))?;
+        let stat = ancestor.stat(&cx, &path("Cargo.toml")).harness()?;
         if stat.is_some() != plan.manifests[at] {
-            return Err(format!("{ancestor:?}: a Cargo.toml is {stat:?}, and the world put one: {}", plan.manifests[at]));
+            return Err(Broke::Oracle(format!("{ancestor:?}: a Cargo.toml is {stat:?}, and the world put one: {}", plan.manifests[at])));
         }
         let mut into = cx.bytes();
-        ancestor.read_all(&cx, &path("src/lib.rs"), &mut into).map_err(|e| format!("read: {e}"))?;
+        ancestor.read_all(&cx, &path("src/lib.rs"), &mut into).harness()?;
         if into.as_slice() != [u8::try_from(at).expect("small ancestor index")] {
-            return Err(format!("{ancestor:?}: src/lib.rs read {:?}", into.as_slice()));
+            return Err(Broke::Oracle(format!("{ancestor:?}: src/lib.rs read {:?}", into.as_slice())));
         }
         // A name back down toward the start is refused: that file has a shorter name.
         let down = path(&format!("{}/x", toward(at + 1)));
         match ancestor.stat(&cx, &down) {
             Err(error) if matches!(error.kind, AncestorKind::Refused(AboveRefused::IntoStart { .. })) => {}
-            got => return Err(format!("{ancestor:?}: a stat of {down} walking into the start gave {got:?}")),
+            got => return Err(Broke::Oracle(format!("{ancestor:?}: a stat of {down} walking into the start gave {got:?}"))),
         }
     }
     let step = fs.ancestor(&cx, plan.step);
@@ -98,7 +94,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     match (step, want) {
         (Ok(ancestor), None) if ancestor.up() == plan.step => Ok(()),
         (Err(error), Some(want)) if error.kind == AncestorKind::Refused(want.clone()) => Ok(()),
-        (got, want) => Err(format!("a step {} up of {granted} granted gave {got:?}, not {want:?}", plan.step)),
+        (got, want) => Err(Broke::Oracle(format!("a step {} up of {granted} granted gave {got:?}, not {want:?}", plan.step))),
     }
 }
 
@@ -106,19 +102,19 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// the top and a name back into the start are typed refusals.
 #[test]
 fn ancestors_are_the_granted_folders_and_only_read() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_an_unbounded_top() {
-    control(Plant::AncestorsUnbounded, plan, run);
+    control_case(Plant::AncestorsUnbounded, plan, run);
 }
 
 /// The walk a build tool makes: up from the start to the nearest `Cargo.toml`, two above.
 #[test]
 fn a_walk_up_finds_the_manifest_two_folders_above() {
     let io = simulated(&[false, true, true], u8::MAX, 1, Plant::None);
-    let fs = need_fs(&io).expect("the file tree");
+    let fs = Fs::need(&io).expect("the file tree");
     let cx = root(&io);
     let ancestors = fs.ancestors_in(&cx, cx.frame()).expect("the folders above");
     let found = ancestors
@@ -138,7 +134,7 @@ fn a_walk_up_finds_the_manifest_two_folders_above() {
 #[test]
 fn a_step_past_the_top_and_one_back_down_are_refused() {
     let io = simulated(&[false, true], 1, 1, Plant::None);
-    let fs = need_fs(&io).expect("the file tree");
+    let fs = Fs::need(&io).expect("the file tree");
     let cx = root(&io);
     let error = fs.ancestor(&cx, 2).expect_err("past the top");
     assert_eq!(error.kind, AncestorKind::Refused(AboveRefused::PastTop { up: 2, depth: 1 }));

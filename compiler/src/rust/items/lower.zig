@@ -255,7 +255,13 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             defer q.a.free(fields);
             for (tr.list(x.elems), fields, 0..) |child, *field, i| {
                 const name = q.source(d).tokens.text.at(@backingInt(tr.token(child)));
-                field.* = .{ .name = q.text(name), .value = try lower(q, d, c, tr.as(.field, child).ty), .index = i };
+                const member = tr.as(.field, child);
+                const value = try lower(q, d, c, member.ty);
+                if (member.default != .none) {
+                    if (!c.input and q.kind(d) != .type_alias) return q.fail(d, "record defaults require a parameter or type alias");
+                    try q.expectConst(d, member.default, value);
+                }
+                field.* = .{ .name = q.text(name), .value = value, .index = i };
             }
             return recordType(q, d, fields, "");
         },
@@ -308,7 +314,13 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_typeof => return q.fail(d, "E0516"),
         .ty_unsafe_binder => return q.gap(d, "unsafe type binder"),
         .ty_pattern => |x| {
-            const base = try lower(q, d, c, x.ty);
+            // The inequality belongs to the binding. Its value travels as a count.
+            if (tr.measure(n) != null) {
+                const first = q.source(d).tokens.text.at(@backingInt(tr.token(n)));
+                if (!std.mem.eql(u8, q.text(first), "0")) return q.fail(d, "start a measured count range at 0");
+                return .usize;
+            }
+            const base: ty.Ty = if (x.ty == .none) .usize else try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
                 // A parameter gets its pointer from the instance: layout checks it there.
                 switch (q.types.tag(base)) {

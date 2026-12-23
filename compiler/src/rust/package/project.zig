@@ -81,6 +81,11 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
 const Candidate = union(enum) { member: Member, outside: file.Use };
 const Visible = std.StringArrayHashMapUnmanaged(Candidate);
 
+pub fn reserved(name: S) bool {
+    for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(name, taken)) return true;
+    return false;
+}
+
 /// First segments available to every member, including its own library.
 fn visiblePackages(a: A, project: Project, why: *S) !Visible {
     var out: Visible = .empty;
@@ -93,10 +98,10 @@ fn visiblePackages(a: A, project: Project, why: *S) !Visible {
         }
         try out.put(a, key, .{ .outside = use });
     }
-    next: for (project.members) |member| if (member.lib != null) {
+    for (project.members) |member| if (member.lib != null) {
         // Rust's own crates and those from outside keep their names. The whole name still works.
         const key = try units.normalized(a, member.short);
-        for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(key, taken)) continue :next;
+        if (reserved(key)) continue;
         const slot = try out.getOrPut(a, key);
         if (!slot.found_existing) slot.value_ptr.* = .{ .member = member };
     };
@@ -474,7 +479,8 @@ test "rust.package project reaches two of three members and prints a cycle" {
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
     try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
-    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at /"));
+    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at "));
+    try t.expect(std.mem.find(u8, cache.clash, "/app/main.bl:1\n") != null);
     try t.expect(std.mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
 }
 

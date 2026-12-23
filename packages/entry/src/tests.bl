@@ -123,9 +123,7 @@ mod par_upgrades;
 mod paths;
 mod placement;
 mod reach;
-#[cfg(feature = "requests")]
 mod requests;
-#[cfg(feature = "requests")]
 mod requests_servers;
 mod scopes;
 mod simtest;
@@ -142,8 +140,17 @@ mod world;
 mod writers;
 
 use blaze_path::Path;
-use blaze_runtime::{Cx, Io, Plant, test::{CONTROL_SEEDS, Outcome, check, control, root, world}};
+use blaze_runtime::{Cx, Io, Plant, test::{CONTROL_SEEDS, control_case, root, world}};
+use blaze_sim::Broke;
 use crate::fs::{Content, Dir, FsError, ReadWrite};
+
+blaze_sim::trace_failures!();
+
+impl From<FsError> for Broke {
+    fn from(error: FsError) -> Self {
+        Self::Harness(error.to_string())
+    }
+}
 
 /// `bytes` published at `at` beneath `dir`, synced: a test's file, there through a crash.
 fn write_synced(cx: &Cx, dir: &Dir<ReadWrite>, at: &Path, bytes: &[u8]) -> Result<(), FsError> {

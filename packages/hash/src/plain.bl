@@ -409,7 +409,7 @@ mod tests {
             unmanaged.free(alloc);
         });
 
-        #[cfg(all(feature = "shared", not(blaze_check)))]
+        #[cfg(not(blaze_check))]
         {
             let shared: crate::SharedMap<K, u32, Global, crate::shared::TestLock> =
                 crate::SharedMap::new_in("test.slice_roundtrip", Global);

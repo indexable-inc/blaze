@@ -9,9 +9,9 @@
 //!
 //! Plant: [`Plant::OffersIgnored`], accessors that hand out what the host does not offer.
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control};
+use super::control_case;
 use blaze_runtime::{
     Plant,
     io::{Io, Limits, Missing, Offers, SimWorld},
@@ -79,7 +79,6 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         "serial" => (crate::device::Serial::of(io).is_some(), need(crate::device::Serial::need(io))),
         "clipboard" => (crate::device::Clipboard::of(io).is_some(), need(crate::device::Clipboard::need(io))),
         "notify" => (crate::device::Notify::of(io).is_some(), need(crate::device::Notify::need(io))),
-        #[cfg(feature = "requests")]
         "http" => (crate::requests::Http::of(io).is_some(), need(crate::requests::Http::need(io))),
         "streams" => (crate::streams::Streams::of(io).is_some(), need(crate::streams::Streams::need(io))),
         "out" => (crate::out::Out::of(io).is_some(), need(crate::out::Out::need(io))),
@@ -88,21 +87,21 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
     })
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let offers = Offers::from_bits(plan.offered);
     if offers.bits() != plan.offered {
-        return Err(format!("Offers::from_bits({:#x}) reads back as {:#x}", plan.offered, offers.bits()));
+        return Err(Broke::Oracle(format!("Offers::from_bits({:#x}) reads back as {:#x}", plan.offered, offers.bits())));
     }
     let mut world = SimWorld::new(plan.seed, Limits::USUAL);
     world.offers = offers;
     let io = Io::planted(blaze_core::testing::os(), world, plant);
     if io.offers() != offers {
-        return Err(format!("the world offers {:?}, not the {offers:?} it was made with", io.offers()));
+        return Err(Broke::Oracle(format!("the world offers {:?}, not the {offers:?} it was made with", io.offers())));
     }
     for &name in Offers::NAMES {
-        let own = offers.offers(name).ok_or_else(|| format!("harness: Offers has no flag {name}"))?;
+        let own = offers.offers(name).ok_or_else(|| Broke::Harness(format!("Offers has no flag {name}")))?;
         let outer = match through(name) {
-            Some(outer) => offers.offers(outer).ok_or_else(|| format!("harness: Offers has no flag {outer}"))?,
+            Some(outer) => offers.offers(outer).ok_or_else(|| Broke::Harness(format!("Offers has no flag {outer}")))?,
             None => true,
         };
         let offered = own && outer;
@@ -111,24 +110,20 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             (Some(outer), false) => outer,
             _ => name,
         };
-        // `Http` is behind the `requests` feature: without it the flag has no accessor.
-        if cfg!(not(feature = "requests")) && name == "http" {
-            continue;
-        }
         let Some((handed, needed)) = asked(&io, name) else {
-            return Err(format!("Offers has the flag {name}, and this test knows no accessor for it"));
+            return Err(Broke::Harness(format!("Offers has the flag {name}, and this test knows no accessor for it")));
         };
         if handed != offered {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "the {name} handle is {} though the host {} it",
                 if handed { "Some" } else { "None" },
                 if offered { "offers" } else { "withholds" }
-            ));
+            )));
         }
         match (offered, needed) {
             (true, Ok(())) => {}
             (false, Err(Missing { capability })) if capability == missing => {}
-            (_, needed) => return Err(format!("requiring {name} gave {needed:?} with it offered {offered}")),
+            (_, needed) => return Err(Broke::Oracle(format!("requiring {name} gave {needed:?} with it offered {offered}"))),
         }
     }
     Ok(())
@@ -139,12 +134,12 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// otherwise a `Missing` naming it, for every flag of `Offers`.
 #[test]
 fn a_withheld_capability_is_missing_and_named() {
-    blaze_sim::check(Config::cases(100), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(100), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_accessors_that_ignore_the_offers() {
-    control(Plant::OffersIgnored, plan, run);
+    control_case(Plant::OffersIgnored, plan, run);
 }
 
 #[test]

@@ -83,7 +83,6 @@ pub(crate) struct CompEntry {
     pub(crate) mark_sparse: fn(&mut blaze_ecs::World<'static>, Alloc<'static>) -> Result<EcsCompId, EcsError>,
     pub(crate) mark_toggleable: fn(&mut blaze_ecs::World<'static>, Alloc<'static>) -> Result<EcsCompId, EcsError>,
     pub(crate) get_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity) -> *mut u8,
-    #[cfg(feature = "json")]
     pub(crate) patch_json: crate::reflect::PatchJson,
     pub(crate) ensure_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
     pub(crate) get_inherited_ptr: fn(&blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
@@ -677,7 +676,6 @@ impl WorldCore {
             mark_sparse: comp_mark_sparse::<T>,
             mark_toggleable: comp_mark_toggleable::<T>,
             get_mut_ptr: comp_get_mut_ptr::<T>,
-            #[cfg(feature = "json")]
             patch_json: crate::reflect::patch_json::<T>,
             ensure_mut_ptr: comp_ensure_mut_ptr::<T>,
             get_inherited_ptr: comp_get_inherited_ptr::<T>,

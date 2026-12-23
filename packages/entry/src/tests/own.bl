@@ -3,7 +3,7 @@
 //! property test against a reference model are the front end's
 //! (`crates/hir-ty-mir/src/tests/consteval/reach.rs`), which evaluate the same text.
 
-use crate::keys::AnySecret;
+use blaze_secret::AnySecret;
 use blaze_runtime::{own::{Acyclic, NoCapability, Released, Shared, none}, sync::{LocalLock, LocalShared}};
 
 struct List {
@@ -19,6 +19,17 @@ struct Counted {
 
 // Decided as the crate compiles: each is the walk's answer for one instance.
 const _: () = assert!(none::<List, AnySecret>());
+
+#[derive(Clone, Copy)]
+struct Credential;
+impl blaze_secret::Sensitive for Credential {}
+
+const _: () = {
+    use blaze_runtime::own::{Verdict, reaches};
+    assert!(matches!(reaches::<Option<&Credential>, AnySecret>(), Verdict::Refused(_)));
+    assert!(matches!(reaches::<Result<u64, Credential>, AnySecret>(), Verdict::Refused(_)));
+    assert!(matches!(reaches::<blaze_runtime::Secret<16>, AnySecret>(), Verdict::Refused(_)));
+};
 
 fn acyclic<T: ?Sized + Acyclic>() {}
 fn no_capability<T: ?Sized + NoCapability>() {}
