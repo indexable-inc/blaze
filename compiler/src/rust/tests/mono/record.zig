@@ -404,3 +404,40 @@ test "rust.mono programs that make one record at the same time agree" {
     for (threads) |thread| thread.join();
     for (lanes) |x| try x.result;
 }
+
+test "rust.mono unsigned range next lowers from a cached library instance" {
+    const library = shared ++
+        \\impl Duplicable for u32 {}
+        \\impl<T:?Sized> Receiver for &mut T {}
+        \\#[lang="Option"] pub enum Option<T>{#[lang="None"] None,#[lang="Some"] Some(T)}
+        \\#[lang="Range"] pub struct Range<T>{pub start:T,pub end:T}
+        \\#[lang="iterator"] pub trait Iterator{type Item; #[lang="next"] fn next(&mut self)->Option<Self::Item>;}
+        \\impl Iterator for Range<u32>{
+        \\    type Item=u32;
+        \\    fn next(&mut self)->Option<u32>{
+        \\        let n=self.start;
+        \\        if n<self.end {self.start=n+1;Option::Some(n)} else {Option::None}
+        \\    }
+        \\}
+        \\pub fn first()->i32 {
+        \\    let mut r=Range{start:7u32,end:10u32};
+        \\    match r.next(){Option::Some(n)=>n as i32, Option::None=>0}
+        \\}
+    ;
+    var l: Library = undefined;
+    try l.init(library, 1);
+    defer l.deinit();
+    const source = "fn f()->i32{first()}";
+    try l.expect(source, 7);
+    try t.expect(try l.made() != 0);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var product: mono.Product = .{};
+    try l.program(arena.allocator(), source, &product);
+    for (product.module.functions.items) |*f| {
+        if (f.ret_type != .pair64 or f.param_count != 1) continue;
+        try t.expectEqual(@as(usize, 1), f.blocks.items.len);
+        return;
+    }
+    return error.MissingIterator;
+}
