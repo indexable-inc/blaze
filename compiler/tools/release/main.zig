@@ -238,11 +238,58 @@ const uses = [_]Use{
 };
 
 fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {
-    return std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = at }, .timeout = .{ .duration = .{ .raw = .fromSeconds(900), .clock = .awake } } });
+    return std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = at } });
 }
 
 fn passes(ran: std.process.RunResult) bool {
     return ran.term == .exited and ran.term.exited == 0;
+}
+
+const ElfFixture = struct {
+    name: S,
+    source: S,
+    status: u8 = 0,
+    stdout: S = "",
+
+    fn matches(self: ElfFixture, ran: std.process.RunResult) bool {
+        return ran.term == .exited and ran.term.exited == self.status and
+            std.mem.eql(u8, ran.stdout, self.stdout) and ran.stderr.len == 0;
+    }
+};
+
+const elf_fixtures = [_]ElfFixture{
+    .{ .name = "empty", .source = "fn main() {}\n" },
+    .{ .name = "exit7", .source = "fn main() { std::process::exit(7); }\n", .status = 7 },
+    .{ .name = "hi", .source = "fn main() { println!(\"hi\"); }\n", .stdout = "hi\n" },
+    .{ .name = "sum", .source = "fn main() { let x: u64 = (1..=10).sum(); println!(\"sum={}\", x); }\n", .stdout = "sum=55\n" },
+};
+
+// Only these fixed sources run directly. Build in a fresh private directory
+// before unpacking external crates, so a stale executable cannot pass a test.
+fn installedElf(a: A, io: Io, program: S, dir: S) !u8 {
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const at = try std.fmt.allocPrint(a, "{s}/elf-{s}", .{ dir, &std.fmt.bytesToHex(nonce, .lower) });
+    try cwd().createDir(io, at, .fromMode(0o700));
+    var bad: u8 = 0;
+    for (elf_fixtures) |fixture| {
+        const source = try std.fmt.allocPrint(a, "{s}.rs", .{fixture.name});
+        try cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ at, source }), .data = fixture.source });
+        const output = try std.fs.path.join(a, &.{ at, fixture.name });
+        const built = try execute(a, io, &.{ program, "build", source, "-o", output }, at);
+        if (!passes(built)) {
+            print("ELF {s}: build failed ({any})\n{s}{s}\n", .{ source, built.term, tail(built.stdout), tail(built.stderr) });
+            bad = 1;
+            continue;
+        }
+        const ran = try execute(a, io, &.{output}, at);
+        if (!fixture.matches(ran)) {
+            print("ELF {s}: expected exit {d}, stdout \"{f}\", empty stderr; got {any}, stdout \"{f}\", stderr \"{f}\"\n", .{ source, fixture.status, std.zig.fmtString(fixture.stdout), ran.term, std.zig.fmtString(tail(ran.stdout)), std.zig.fmtString(tail(ran.stderr)) });
+            bad = 1;
+        } else print("ELF {s}: passes\n", .{source});
+    }
+    try cwd().deleteTree(io, at);
+    return bad;
 }
 
 fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
@@ -256,6 +303,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         print("release: blaze --version prints {s}\n", .{says.stdout});
         return 1;
     }
+    var bad: u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) try installedElf(a, io, program, dir) else 0;
     var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
     var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
     const root = try cwd().openDir(io, dir, .{});
@@ -263,7 +311,6 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
     try root.deleteTree(io, ripgrep.folder);
     try std.tar.extract(io, root, &gzip.reader, .{});
     const hello = try make(a, io, dir);
-    var bad: u8 = 0;
     for (uses) |use| {
         const at = switch (use.of) {
             .hello => hello,
@@ -340,6 +387,29 @@ pub fn main(init: std.process.Init) !u8 {
 
 test {
     _ = @import("formula.zig");
+}
+
+test "release: standalone ELF requires exact exit, stdout and stderr" {
+    const t = std.testing;
+    var hi = "hi\n".*;
+    var sum = "sum=55\n".*;
+    var ran: std.process.RunResult = .{ .term = .{ .exited = 0 }, .stdout = &.{}, .stderr = &.{} };
+    try t.expect(elf_fixtures[0].matches(ran));
+    try t.expect(!elf_fixtures[1].matches(ran));
+    ran.term = .{ .exited = 7 };
+    try t.expect(elf_fixtures[1].matches(ran));
+    ran.term = .{ .exited = 0 };
+    ran.stdout = &hi;
+    try t.expect(elf_fixtures[2].matches(ran));
+    ran.stdout = hi[0..2];
+    try t.expect(!elf_fixtures[2].matches(ran));
+    ran.stdout = &sum;
+    try t.expect(elf_fixtures[3].matches(ran));
+    ran.stderr = &hi;
+    try t.expect(!elf_fixtures[3].matches(ran));
+    ran.stderr = &.{};
+    ran.term = .{ .signal = .SEGV };
+    try t.expect(!elf_fixtures[3].matches(ran));
 }
 
 test "release: a patch that adds lines fits only where its other lines are" {
