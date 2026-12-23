@@ -514,6 +514,7 @@ pub(crate) struct ReadsBuilder<'a> {
 }
 
 impl Drop for ReadsBuilder<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc {
             self.text.clear_and_free();
@@ -580,6 +581,7 @@ pub struct ReadList<'a> {
 }
 
 impl Drop for ReadList<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc {
             self.text.clear_and_free();

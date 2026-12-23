@@ -163,6 +163,7 @@ impl RecordBytes<'_> {
 }
 
 impl Drop for RecordBytes<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc { self.bytes.clear_and_free() }
     }
@@ -174,10 +175,9 @@ pub struct RecordIn<'a>(Alloc<'a>);
 impl<'a> WriterIn for RecordIn<'a> {
     type Buffer = RecordBytes<'a>;
 
-    fn buffer(self, capacity: usize) -> Self::Buffer {
-        with alloc = self.0 {
-            RecordBytes { bytes: Vec::with_capacity(capacity), alloc: self.0 }
-        }
+    fn buffer(self, capacity: usize) -> RecordBytes<'a> {
+        let bytes = with alloc = self.0 { Vec::with_capacity(capacity) };
+        RecordBytes { bytes, alloc: self.0 }
     }
 }
 

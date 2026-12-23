@@ -249,6 +249,7 @@ pub struct Request<'r> {
 }
 
 impl Drop for Request<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc {
             self.headers.clear_and_free();
@@ -428,7 +429,7 @@ impl<'k, 't> Cursor<'k, 't> {
                     return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
                 }
             }
-            depth += 1;
+            depth = depth.checked_add(1).ok_or_else(|| self.error(Some(arg), star, GrammarFault::Type))?;
         }
         let (name, tok) = match self.take() {
             Some(tok @ Tok { kind: TokKind::Ident(text), .. }) => (text, tok),
