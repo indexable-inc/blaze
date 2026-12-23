@@ -62,8 +62,8 @@ pub const Limits = struct {
     cpu: u64,
     /// Bytes of one written file.
     file: u64 = 64 << 20,
-    /// Seconds of the clock without the time that tools take, and with it. They only end a run that waits for ever: on
-    /// a loaded machine, probes that need one second of the processor took more than five.
+    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run that
+    /// waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
     /// Resident bytes. The worker waits until the Mac has as many.
@@ -73,6 +73,8 @@ pub const Limits = struct {
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
     /// from C++ waits for its tools for half an hour.
     pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
+    /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
+    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600 };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
     pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
     /// Has room for one large source file.
@@ -87,9 +89,9 @@ pub const Limits = struct {
     pub fn met(l: Limits, a: A, term: std.process.Child.Term) !?S {
         return switch (term) {
             .exited => |code| switch (code) {
-                73 => try std.fmt.allocPrint(a, "the limit of {d} s of the clock ({d} s with its tools)", .{ l.wall, l.all }),
+                73 => try std.fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{ l.wall, l.all }),
                 74 => try std.fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
-                75 => "this Mac had no room for more processes or memory",
+                75 => "this machine had no room for more processes or memory",
                 76 => "the limit of 16 processes",
                 78 => try std.fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
                 79 => try std.fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
@@ -163,17 +165,17 @@ pub const Runner = struct {
         self.asked = &.{};
         self.missing = &.{};
         var args: std.ArrayList(S) = .empty;
-        const limits = self.limits orelse if (self.program != null) Limits.program else Limits.library;
+        const limits = self.limits orelse if (self.program) |p| (if (p.tools != null) Limits.builder else Limits.program) else Limits.library;
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidHostPath;
             const real = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
             if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
-            if (i == 0 and builtin.os.tag == .macos) try args.append(a, try limits.text(a));
+            if (i == 0 and builtin.os.tag != .windows) try args.append(a, try limits.text(a));
         }
         if (self.program) |program| {
-            if (builtin.os.tag != .macos) return error.UnsupportedHostProgram;
+            if (builtin.os.tag == .windows) return error.UnsupportedHostProgram;
             try args.append(a, "+exec");
             if (program.library) |path| {
                 self.diagnostic = path;
@@ -198,7 +200,7 @@ pub const Runner = struct {
         }
         for (env) |v| {
             if (v.name.len == 0 or v.name[0] == '/' or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
-            if (self.program != null and std.mem.startsWith(u8, v.name, "DYLD_")) return error.InvalidScriptVariable;
+            if (self.program != null and (std.mem.startsWith(u8, v.name, "DYLD_") or std.mem.startsWith(u8, v.name, "LD_"))) return error.InvalidScriptVariable;
             try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
         }
         var clean = std.process.Environ.Map.init(a);
@@ -244,6 +246,7 @@ pub const Runner = struct {
         switch (term) {
             .exited => |code| switch (code) {
                 0 => {},
+                67 => return error.HostConfinementUnavailable,
                 71 => return error.HostSupervisorFailed,
                 73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
@@ -316,7 +319,9 @@ pub const server = @import("server.zig");
 test {
     _ = server;
 }
-test {}
+test {
+    if (builtin.os.tag == .linux) _ = @import("linux_worker.zig");
+}
 
 pub const Cache = @import("cache.zig").Cache;
 pub const Final = @import("cache.zig").Final;

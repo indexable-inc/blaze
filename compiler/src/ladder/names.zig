@@ -315,7 +315,7 @@ const Lane = struct {
         // The score of the corpus takes its newest versions, and macro programs exist for those: a
         // run of one of its crates asks the same question, and not its own lockfile's.
         const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
-        const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .target = l.target };
+        const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .host = graph.machine, .target = l.target };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         var other: ?graph.Options = null;
         try l.attempt(pkg, r, defaults, .{ .first = &other });
@@ -872,7 +872,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const library = try a.create(Library);
-        library.* = try .open(a, backing, io, dir, .{ .target = target }, home, lease.pool);
+        library.* = try .open(a, backing, io, dir, .to(target), home, lease.pool);
         base_library = library;
         defer {
             if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
@@ -1124,7 +1124,7 @@ test "rust.session a crate whose script needs a system library asks its root for
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ base, "src" }), .index_dir = try path.join(a, &.{ base, "index" }) };
     const root = try path.join(a, &.{ base, "src", "app-1.0.0" });
-    const defaults: graph.Options = .{ .use_lock = false };
+    const defaults: graph.Options = .{ .use_lock = false, .host = graph.machine, .target = graph.machine };
     const units = try graph.plan(a, &cache, root, defaults);
     try t.expectEqual(2, units.len);
     for ([_]bool{ true, false }, [_][]const S{ &.{ "static", "show" }, &.{"show"} }) |script, want| {

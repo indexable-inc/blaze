@@ -233,20 +233,20 @@ test "rust.mono the key of the library's names holds every input" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "lib.rs" }), .data = "fn old() {}" });
     }
     const one = try tmp.dir.realPathFileAlloc(t.io, "one", a);
-    try t.expectError(error.MissingLibrarySource, plan(a, t.io, try std.fs.path.join(a, &.{ one, "absent" }), .{}));
-    try t.expectError(error.MissingLibrarySource, Place.of(a, t.io, "/", try std.fs.path.join(a, &.{ one, "absent" }), .{}, ""));
+    try t.expectError(error.MissingLibrarySource, plan(a, t.io, try std.fs.path.join(a, &.{ one, "absent" }), .own));
+    try t.expectError(error.MissingLibrarySource, Place.of(a, t.io, "/", try std.fs.path.join(a, &.{ one, "absent" }), .own, ""));
     var seen: std.array_hash_map.Auto(heap_image.Key, void) = .empty;
     const key = struct {
         fn key(mem: A, dir: S, o: graph.Options, scripts: S) !heap_image.Key {
             return (try Place.of(mem, std.testing.io, "/", dir, o, scripts)).key;
         }
     }.key;
-    try seen.put(a, try key(a, one, .{}, ""), {});
-    try t.expect(seen.contains(try key(a, one, .{}, "")));
-    try seen.putNoClobber(a, try key(a, one, .{}, "other"), {});
-    try seen.putNoClobber(a, try key(a, try tmp.dir.realPathFileAlloc(t.io, "two", a), .{}, ""), {});
+    try seen.put(a, try key(a, one, .own, ""), {});
+    try t.expect(seen.contains(try key(a, one, .own, "")));
+    try seen.putNoClobber(a, try key(a, one, .own, "other"), {});
+    try seen.putNoClobber(a, try key(a, try tmp.dir.realPathFileAlloc(t.io, "two", a), .own, ""), {});
     inline for (@typeInfo(graph.Options).@"struct".field_names) |field| {
-        var o: graph.Options = .{};
+        var o: graph.Options = .own;
         const value = &@field(o, field);
         value.* = switch (@TypeOf(value.*)) {
             S => "other",
@@ -261,9 +261,9 @@ test "rust.mono the key of the library's names holds every input" {
     const time = (try tmp.dir.statFile(t.io, "one/lib.rs", .{})).mtime;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "one/lib.rs", .data = "fn new() {}" });
     try tmp.dir.setTimestamps(t.io, "one/lib.rs", .{ .modify_timestamp = .{ .new = time } });
-    try seen.putNoClobber(a, try key(a, one, .{}, ""), {});
+    try seen.putNoClobber(a, try key(a, one, .own, ""), {});
     try tmp.dir.writeFile(t.io, .{ .sub_path = "one/more.rs", .data = "" });
-    try seen.putNoClobber(a, try key(a, one, .{}, ""), {});
+    try seen.putNoClobber(a, try key(a, one, .own, ""), {});
     // An unpacked one is another when its digest is, or when it is unpacked again.
     for ("aba") |c| {
         const digest: [64]u8 = @splat(c);
@@ -271,7 +271,7 @@ test "rust.mono the key of the library's names holds every input" {
         try tmp.dir.deleteTree(t.io, &digest);
         try tmp.dir.createDirPath(t.io, dir);
         const path = try tmp.dir.realPathFileAlloc(t.io, dir, a);
-        try seen.putNoClobber(a, try key(a, path, .{}, ""), {});
-        try t.expect(seen.contains(try key(a, path, .{}, "")));
+        try seen.putNoClobber(a, try key(a, path, .own, ""), {});
+        try t.expect(seen.contains(try key(a, path, .own, "")));
     }
 }

@@ -11,6 +11,8 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
     var outer = false;
     var only: ?bool = null;
     var plain = false;
+    var sorted = true;
+    var code: u8 = 0;
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |x| switch (x) {
         'a' => all = true,
@@ -18,15 +20,34 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
         'u' => only = false,
         'U' => only = true,
         'j' => plain = true,
+        'p' => sorted = false,
+        // `nm -B --help`: libtool looks for what no nm of macOS says.
+        '-' => {
+            t.say("illegal option -- -", .{});
+            return 1;
+        },
+        // Libtool looks for GNU here, which the nm of macOS says too.
+        'V' => {
+            try t.out.add(t.a, "nm of blaze, compatible with GNU nm\n");
+            return 0;
+        },
+        // The form that it has anyway.
+        'B' => {},
         else => return t.unsupported("the option -{c}", .{x}),
     };
     const names = l.left();
     if (names.len == 0) return error.Usage;
     for (names) |file| {
         const text = try t.read(file) orelse return 1;
+        // A configure script reads from these words that the options are known.
+        if (text.len == 0) {
+            t.say("error: {s}: The file was not recognized as a valid object file", .{file});
+            code = 1;
+            continue;
+        }
         if (names.len > 1) try t.out.print(t.a, "\n{s}:\n", .{file});
         const symbols = try read(t, file, text, all, outer);
-        std.mem.sort(Symbol, symbols, {}, struct {
+        if (sorted) std.mem.sort(Symbol, symbols, {}, struct {
             fn less(_: void, x: Symbol, y: Symbol) bool {
                 return std.mem.lessThan(u8, x.name, y.name);
             }
@@ -40,6 +61,13 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
             } else try t.out.print(t.a, "{s: >16} {c} {s}\n", .{ "", s.kind, s.name });
         }
     }
+    return code;
+}
+
+/// Configure scripts look for a linker and ask whose it is. None links with it: that goes through `cc`.
+pub fn linker(t: *tool.Tool) tool.Error!u8 {
+    if (t.args.len != 1 or !tool.eql(t.args[0], "-v")) return t.unsupported("ld apart from -v", .{});
+    try tool.put(2, "ld: the linker of cc\n");
     return 0;
 }
 

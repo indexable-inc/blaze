@@ -147,7 +147,7 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
 /// The system that crates are scored for when nothing else is said.
-pub const here = (@import("../rust/package/mod.zig").Options{}).target;
+pub const here = @import("../rust/package/mod.zig").machine;
 
 pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, together: ?[]const u8 = null, from: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 

@@ -30,11 +30,24 @@ pub const library: Input = .{
 };
 
 pub const zig_version = "0.17.1";
-/// As ziglang.org published it, and as .github/actions/zig has it.
-pub const zig_macos: Input = .{
-    .name = "zig-aarch64-macos-" ++ zig_version,
-    .sha256 = "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d",
-    .form = .xz,
-    .says = "Zig, whose C compiler build scripts use",
+/// As ziglang.org published them, and as .github/actions/zig has them.
+pub const zigs = [_]Zig{
+    .of("aarch64-macos", "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"),
+    .of("aarch64-linux", "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"),
+    .of("x86_64-linux", "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"),
 };
-pub const zig_macos_source = "https://ziglang.org/download/" ++ zig_version ++ "/zig-aarch64-macos-" ++ zig_version ++ ".tar.xz";
+pub const Zig = struct {
+    system: S,
+    input: Input,
+    /// Where it was published.
+    source: S,
+
+    fn of(comptime system: S, comptime sha256: *const [64]u8) Zig {
+        const name = "zig-" ++ system ++ "-" ++ zig_version;
+        return .{
+            .system = system,
+            .input = .{ .name = name, .sha256 = sha256, .form = .xz, .says = "Zig, whose C compiler build scripts use" },
+            .source = "https://ziglang.org/download/" ++ zig_version ++ "/" ++ name ++ ".tar.xz",
+        };
+    }
+};

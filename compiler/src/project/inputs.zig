@@ -12,7 +12,9 @@ const S = []const u8;
 const path = std.fs.path;
 
 /// Null where blaze does not run build scripts yet.
-pub const zig: ?pins.Input = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) pins.zig_macos else null;
+pub const zig: ?pins.Input = for (pins.zigs) |one| {
+    if (std.mem.eql(u8, one.system, @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag))) break one.input;
+} else null;
 
 /// Makes `to`, unless it is there. A command that stops half way leaves nothing at `to`.
 pub fn need(a: A, io: Io, comptime input: pins.Input, to: S, w: *Io.Writer) !void {

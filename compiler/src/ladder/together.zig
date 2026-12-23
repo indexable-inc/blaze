@@ -120,7 +120,7 @@ fn unite(gpa: A, a: A, io: Io, index: S, src: S, roots: []Root, target: S, jobs:
     var turn: usize = 1;
     while (todo.items.len != 0) : (turn += 1) {
         for (lanes) |*l| l.more = .empty;
-        const wave: Wave = .{ .lanes = lanes, .roots = roots, .todo = todo.items, .options = .{ .use_lock = false, .target = target } };
+        const wave: Wave = .{ .lanes = lanes, .roots = roots, .todo = todo.items, .options = .{ .use_lock = false, .host = graph.machine, .target = target } };
         lease.pool.parallelForSteal(todo.items.len, &wave, Wave.one);
         var changed: Set = .empty;
         for (lanes) |*l| {
@@ -211,7 +211,7 @@ test "rust.session features that all roots ask of a package reach what they turn
     try t.expectEqual(2, all.features.count());
     try t.expectEqualStrings("deep", all.features.get("low-1.0.0").?[0]);
     var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }), .together = &all.features };
-    const units = try graph.plan(a, &cache, try path.join(a, &.{ home, "src", "one-1.0.0" }), .{ .use_lock = false });
+    const units = try graph.plan(a, &cache, try path.join(a, &.{ home, "src", "one-1.0.0" }), .{ .use_lock = false, .host = graph.machine, .target = graph.machine });
     try t.expectEqual(1, units[0].features.len);
     try t.expectEqualStrings("low", units[0].package.name);
 }

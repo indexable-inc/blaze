@@ -116,7 +116,7 @@ fn walk(a: tool.A, before: S, pattern: S, found: *std.ArrayList(S)) error{OutOfM
         if (name[0] == '.' and part[0] != '.') continue;
         if (!match(part, name)) continue;
         const path = try std.mem.concat(a, u8, &.{ head, name });
-        if (rest.len == 0) try found.append(a, path) else if (tool.stat(a, path)) |s| if (tool.isDir(s)) try walk(a, path, rest, found);
+        if (rest.len == 0) try found.append(a, path) else if (tool.stat(a, path)) |s| if (s.kind == .dir) try walk(a, path, rest, found);
     }
 }
 

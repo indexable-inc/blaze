@@ -46,14 +46,25 @@ const Row = extern struct {
         /// A source of which only `Crate.lines` see more than its tokens. Each byte counts, but `splice.zig` can edit it.
         lines,
 
+        /// One that the tests of a build start.
+        started,
+
         /// Whether the check goes on from what an earlier one read when only such files changed.
         pub fn editable(k: Kind) bool {
             return switch (k) {
                 .tokens, .lines => true,
-                .missing, .file, .program => false,
+                .missing, .file, .program, .started => false,
             };
         }
     };
+};
+
+/// What a build wrote.
+pub const Programs = struct {
+    /// What was asked for.
+    made: []const S = &.{},
+    /// The package's own programs, which its tests start.
+    started: []const S = &.{},
 };
 
 pub const Settled = struct {
@@ -65,7 +76,7 @@ pub const Settled = struct {
     /// changed: only `Held` does.
     known: std.StringHashMapUnmanaged(Row) = .empty,
     /// What `holds` found that a build wrote.
-    programs: []const S = &.{},
+    built: Programs = .{},
 
     /// `base` is the key of the library's names, and `by` the compiler. Files and what the library's own scripts left are
     /// not part of the key, but in the record. `build` says what was built, and is empty for a check.
@@ -76,7 +87,7 @@ pub const Settled = struct {
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 4", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 5", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
@@ -140,9 +151,14 @@ pub const Settled = struct {
             if (!row.row.kind.editable()) return .no;
         };
         if (!again) {
-            var programs: std.ArrayList(S) = .empty;
-            for (rows) |row| if (row.row.kind == .program) try programs.append(a, row.file);
-            s.programs = programs.items;
+            var made: std.ArrayList(S) = .empty;
+            var started: std.ArrayList(S) = .empty;
+            for (rows) |row| switch (row.row.kind) {
+                .program => try made.append(a, row.file),
+                .started => try started.append(a, row.file),
+                .missing, .file, .tokens, .lines => {},
+            };
+            s.built = .{ .made = made.items, .started = started.items };
             return .yes;
         }
         var edited: std.StringHashMapUnmanaged(void) = .empty;
@@ -198,12 +214,12 @@ pub const Settled = struct {
 
     /// Only for a check that found and skipped nothing. With `built`, the programs of a build, the tokens of a file stand
     /// for nothing: a program has the lines of its panics.
-    pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate, built: ?[]const S) !void {
+    pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate, built: ?Programs) !void {
         if (w.unsure) return;
         const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(Source).empty;
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
-        try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count() + if (built) |b| b.len else 0, .uses = library.len }));
+        try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count() + if (built) |b| b.made.len + b.started.len else 0, .uses = library.len }));
         try out.appendSlice(a, library);
         for (w.files.keys(), w.files.values()) |file, is| {
             try out.appendSlice(a, file);
@@ -224,12 +240,12 @@ pub const Settled = struct {
             }
             try out.appendSlice(a, std.mem.asBytes(&row));
         }
-        if (built) |b| for (b) |file| {
+        if (built) |b| inline for (.{ .{ b.made, Row.Kind.program }, .{ b.started, Row.Kind.started } }) |kind| for (kind[0]) |file| {
             try out.appendSlice(a, file);
             try out.append(a, 0);
             var row = std.mem.zeroes(Row);
             row.is = .of(try Io.Dir.cwd().statFile(s.io, file, .{}));
-            row.kind = .program;
+            row.kind = kind[1];
             try out.appendSlice(a, std.mem.asBytes(&row));
         };
         out.items[0..32].* = sum(out.items[32..]);
@@ -357,11 +373,11 @@ test "rust.check a build is settled until a byte of its sources or its program c
         var opened = try ready.open(a, null, t.io, o, &witness);
         opened.release();
         const record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "one");
-        try record.keep(a, .{}, &witness, &.{}, &.{program});
+        try record.keep(a, .{}, &witness, &.{}, .{ .made = &.{program}, .started = &.{program} });
         if (case.file) |file| if (case.data) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = data }) else try tmp.dir.deleteFile(t.io, file);
         var now: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, case.build);
         try t.expectEqual(case.settled, try now.holds(a, root, ready.sources, .{}) == .yes);
-        try t.expectEqual(@as(usize, @intFromBool(case.settled)), now.programs.len);
-        if (case.settled) try t.expectEqualStrings(program, now.programs[0]);
+        try t.expectEqual(@as(usize, @intFromBool(case.settled)), now.built.made.len);
+        if (case.settled) for ([_][]const S{ now.built.made, now.built.started }) |one| try t.expectEqualStrings(program, one[0]);
     }
 }

@@ -49,7 +49,7 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
     const lease = try work.acquirePool(io, o.jobs);
     defer lease.release();
     const start = now();
-    var lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
+    var lib = try library.Library.load(a, std.heap.smp_allocator, io, .own, lease.pool);
     defer commands.keep(&lib, w);
     const judge: Judge = .{
         .io = io,
@@ -179,7 +179,7 @@ const Judge = struct {
         const app = try join(a, &.{ top, "app" });
         try fresh(a, io, root.dir, app);
         var cache = try project.registry(a, io, graph.corpus_date);
-        const missing = graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true }) catch |err| {
+        const missing = graph.missingSources(a, &cache, app, .{ .host = graph.machine, .target = graph.machine, .testing = true }) catch |err| {
             if (err != error.MissingIndex) return err;
             return fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no index of {s}", .{cache.last_missing orelse return err}) });
         };

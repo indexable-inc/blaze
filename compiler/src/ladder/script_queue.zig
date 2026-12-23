@@ -385,14 +385,14 @@ test "rust.session a script runs once for each thing that it is told, and for ea
     var cache = host.Cache{ .arena = a, .runner = .{ .io = t.io, .worker = "" } };
     var said = Io.Writer.Allocating.init(a);
     var q = Queue{ .a = a, .io = t.io, .w = &said.writer, .store = undefined, .roots = 3 };
-    try q.add(a, &cache, "one", .{}, &units, &.{ false, true }, false);
-    try q.add(a, &cache, "same", .{}, &units, &.{ false, true }, false);
+    try q.add(a, &cache, "one", .own, &units, &.{ false, true }, false);
+    try q.add(a, &cache, "same", .own, &units, &.{ false, true }, false);
     try t.expectEqual(2, q.items.count());
     units[0].features = &.{"std"};
-    try q.add(a, &cache, "other metadata", .{}, &units, &.{ false, true }, false);
+    try q.add(a, &cache, "other metadata", .own, &units, &.{ false, true }, false);
     try t.expectEqual(4, q.items.count());
     units[1].run_env = &.{.{ .name = "TARGET", .value = "there" }};
-    try q.add(a, &cache, "other system", .{}, &units, &.{ false, true }, false);
+    try q.add(a, &cache, "other system", .own, &units, &.{ false, true }, false);
     try t.expectEqual(5, q.items.count());
     try t.expectEqualStrings("", said.written());
 }

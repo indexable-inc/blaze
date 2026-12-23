@@ -27,6 +27,7 @@ pub const all = [_]Program{
     .{ .name = "head", .run = text.head },
     .{ .name = "hostname", .run = text.hostname },
     .{ .name = "install", .run = files.install },
+    .{ .name = "ld", .run = @import("nm.zig").linker },
     .{ .name = "ln", .run = files.ln },
     .{ .name = "ls", .run = files.ls },
     .{ .name = "m4", .run = @import("m4.zig").run },

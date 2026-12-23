@@ -192,11 +192,16 @@ pub const Broker = struct {
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
-        for (request.args) |arg| if (native_tool.unknown(arg)) {
-            try b.write(a, name, ".err", try std.fmt.allocPrint(a, "error: unknown clang option: \"{s}\"\n", .{arg}));
+        const call: native_tool.Call = .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) };
+        if (native_tool.unknown(call, request.program, request.args)) |no| {
+            try b.write(a, name, ".err", try std.fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
             return "1";
-        };
-        const command = try native_tool.argv(a, .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
+        }
+        if (try native_tool.told(a, request.args)) |words| {
+            try b.write(a, name, ".out", words);
+            return "0";
+        }
+        const command = try native_tool.argv(a, call, request, why);
         why.* = request.program;
         // The output would be refused in the end, after all that is still to compile. The first command comes after the
         // links of cxx-build. Each time the number doubles, one look more costs little.
@@ -215,7 +220,10 @@ pub const Broker = struct {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source.
-            for ([_]S{ "Operation not permitted", "PermissionDenied" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
+            // Linux refuses a file with the error that a file's own mode also gives, so there a script that takes the right to
+            // read from its own source is refused by name too, and does not see the compiler's error.
+            const refusals: []const S = if (@import("builtin").os.tag == .linux) &.{ "Operation not permitted", "PermissionDenied", "Permission denied", "AccessDenied" } else &.{ "Operation not permitted", "PermissionDenied" };
+            for (refusals) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
             for ([_]S{ "File too large", "Too many open files", "ProcessFdQuotaExceeded", "Resource temporarily unavailable", "SystemResources", "No space left", "NoSpaceLeft", "OutOfMemory" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.HostToolKilled;
             // cc-rs asks every compiler `-?` to know a clang-cl by its help, so this refusal is no reason of the script.
             const asks = for (request.args) |arg| {
@@ -474,8 +482,8 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "outside", error.NativeOutputOutsideOutDir, "t.o" },
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
-        .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -l" },
-        .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
+        .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -S" },
+        .{ "secret", error.ToolOutsideGrants, if (@import("builtin").os.tag == .linux) "Permission denied" else "Operation not permitted" },
         .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {
         try testing.expectError(case[1], f.script(case[0]));
@@ -534,11 +542,30 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
     small.cpu = 1;
     f.runner.limits = small;
     try testing.expectError(error.HostTimeExceeded, f.child("burn"));
+    // Only the seconds that nothing works in count for this one.
+    small = host.Limits.program;
+    small.wall = 1;
+    f.runner.limits = small;
+    _ = try f.child("work");
+    try testing.expectError(error.HostTimeExceeded, f.child("sleep"));
     f.runner.limits = null;
 
     // As proc macros run.
     f.runner.program.?.tools = null;
     try testing.expectEqualStrings("become 1\n", (try f.child("become"))[1].stdout);
+}
+
+test "rust.host only a script with tools reads the random devices" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init("hostile");
+    defer f.arena.deinit();
+    const refused = " 1\nwrite 1\nboth 1\n";
+    const read = " 0\nwrite 1\nboth 1\n";
+    const others = "/dev/zero" ++ refused ++ "/dev/ptmx" ++ refused;
+    try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ read ++ "/dev/random" ++ read ++ others, (try f.script("devices"))[1].stdout);
+    f.runner.program.?.tools = null;
+    try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ refused ++ "/dev/random" ++ refused ++ others, (try f.script("devices"))[1].stdout);
 }
 
 test "rust.host neither a script nor its tool reaches past its grants" {

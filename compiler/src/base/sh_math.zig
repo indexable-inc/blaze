@@ -23,7 +23,7 @@ const Math = struct {
     const levels = [_][]const S{ &.{"||"}, &.{"&&"}, &.{"|"}, &.{"^"}, &.{"&"}, &.{ "==", "!=" }, &.{ "<=", ">=", "<", ">" }, &.{ "<<", ">>" }, &.{ "+", "-" }, &.{ "*", "/", "%" } };
 
     fn bad(m: *Math) Stop {
-        m.sh.why = std.fmt.allocPrint(m.sh.a, "the arithmetic `{s}`", .{m.text}) catch return error.OutOfMemory;
+        m.sh.why = std.fmt.allocPrint(std.heap.c_allocator, "the arithmetic `{s}`", .{m.text}) catch return error.OutOfMemory;
         return error.Unsupported;
     }
 

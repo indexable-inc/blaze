@@ -285,23 +285,22 @@ const Condition = struct {
             'n' => return w.len != 0,
             'z' => return w.len == 0,
             't' => return c.isatty(std.fmt.parseInt(c_int, w, 10) catch return error.Usage) == 1,
-            'h', 'L' => return if (tool.lstat(a, w)) |s| tool.isLink(s) else false,
+            'h', 'L' => return if (tool.lstat(a, w)) |s| s.kind == .link else false,
             'r' => return w.len != 0 and c.access(tool.z(a, w), 4) == 0,
             'w' => return w.len != 0 and c.access(tool.z(a, w), 2) == 0,
             'x' => return w.len != 0 and c.access(tool.z(a, w), 1) == 0,
             else => {},
         }
         const s = tool.stat(a, w) orelse return false;
-        const kind = s.mode & c.S.IFMT;
         return switch (op) {
             'e' => true,
-            'f' => kind == c.S.IFREG,
-            'd' => kind == c.S.IFDIR,
+            'f' => s.kind == .file,
+            'd' => s.kind == .dir,
             's' => s.size > 0,
-            'p' => kind == c.S.IFIFO,
-            'b' => kind == c.S.IFBLK,
-            'c' => kind == c.S.IFCHR,
-            'S' => kind == c.S.IFSOCK,
+            'p' => s.kind == .fifo,
+            'b' => s.kind == .block,
+            'c' => s.kind == .char,
+            'S' => s.kind == .socket,
             'u' => s.mode & 0o4000 != 0,
             'g' => s.mode & 0o2000 != 0,
             'k' => s.mode & 0o1000 != 0,
@@ -325,13 +324,11 @@ const Condition = struct {
         if (eql(kind, "nt") or eql(kind, "ot") or eql(kind, "ef")) {
             const x = tool.stat(p.t.a, l);
             const y = tool.stat(p.t.a, r);
-            if (kind[0] == 'e') return x != null and y != null and x.?.ino == y.?.ino and x.?.dev == y.?.dev;
+            if (kind[0] == 'e') return x != null and y != null and x.?.same(y.?);
             const newer, const older = if (kind[0] == 'n') .{ x, y } else .{ y, x };
             if (newer == null) return false;
             if (older == null) return true;
-            const m = newer.?.mtime();
-            const n = older.?.mtime();
-            return m.sec > n.sec or m.sec == n.sec and m.nsec > n.nsec;
+            return newer.?.mtime > older.?.mtime;
         }
         const x = try p.number(l);
         const y = try p.number(r);
@@ -950,7 +947,7 @@ pub fn grep(t: *Tool) Error!u8 {
                 i += 1;
                 continue;
             };
-            if (!tool.isDir(s)) {
+            if (s.kind != .dir) {
                 i += 1;
                 continue;
             }
@@ -1070,9 +1067,7 @@ pub fn diff(t: *Tool) Error!u8 {
         try t.out.print(t.a, "Files {s} and {s} differ\n", .{ names[0], names[1] });
         return 1;
     }
-    var out: c.Stat = undefined;
-    const nowhere = tool.stat(t.a, "/dev/null");
-    if (c.fstat(1, &out) == 0 and nowhere != null and out.ino == nowhere.?.ino and out.dev == nowhere.?.dev) return 1;
+    if (tool.fstat(1)) |out| if (tool.stat(t.a, "/dev/null")) |nowhere| if (out.same(nowhere)) return 1;
     return t.unsupported("the differences of two files", .{});
 }
 
