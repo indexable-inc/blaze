@@ -112,7 +112,7 @@ pub const Graphs = struct {
     fn graph(w: *Graphs, d: Def, children: *std.ArrayList(g.Body)) !flows.Result {
         const kept = switch ((try stored.checked(w.q, d)).*) {
             .body => |*b| b,
-            .fault => return error.IllTyped,
+            .faults => return error.IllTyped,
             .refused => |r| return r.err,
         };
         const checked = try kept.take(w.a, w.q.db, .judge);

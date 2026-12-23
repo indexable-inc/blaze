@@ -263,7 +263,7 @@ pub const Bodies = struct {
         const q = b.q;
         const kept = switch ((try stored.checked(q, d)).*) {
             .body => |*x| x,
-            .fault => |f| return b.lost(d, @tagName(f.code)),
+            .faults => |fs| return b.lost(d, @tagName(fs[0].code)),
             .refused => |r| return b.lost(d, @errorName(r.err)),
         };
         const x = try kept.take(scratch, q.db, .judge);

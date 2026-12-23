@@ -75,7 +75,7 @@ pub const Report = struct {
 
 /// `nodes` are counted when the graph is not kept.
 pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
-pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
+pub const Outcome = union(enum) { ok, typed: []const bodies.stored.Checked.Fault, flow: flows.Fault };
 
 /// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
 pub const Depth = enum {
@@ -108,7 +108,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     };
     const kept = switch (found.*) {
         .body => |*b| b,
-        .fault => |f| return .{ .typed = f },
+        .faults => |fs| return .{ .typed = fs },
         .refused => |r| {
             try r.recall(q, prior);
             return r.err;
@@ -234,6 +234,8 @@ const Lane = struct {
     cache: flows.Cache = .{},
     depth: Depth,
     faults: std.ArrayList(Fault) = .empty,
+    /// Bodies whose own faults are in `faults`. Who asks for such a body leaves its first reason at the item too.
+    refused: std.ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
     checked: usize = 0,
     typed_ns: u64 = 0,
     flow_ns: u64 = 0,
@@ -279,15 +281,18 @@ const Lane = struct {
         }
         switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
             .ok => l.checked += 1,
-            .typed => |f| try l.faults.append(l.keep, .{
-                .cause = .{ .typed = f.code },
-                .state = f.code.state(),
-                .codes = try typedCodes(l.keep, f.code),
-                .reason = @tagName(f.code),
-                .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
-                .left = f.left,
-                .right = f.right,
-            }),
+            .typed => |fs| {
+                try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
+                for (fs) |f| try l.faults.append(l.keep, .{
+                    .cause = .{ .typed = f.code },
+                    .state = f.code.state(),
+                    .codes = try typedCodes(l.keep, f.code),
+                    .reason = @tagName(f.code),
+                    .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                    .left = f.left,
+                    .right = f.right,
+                });
+            },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
                 .state = f.code.state(),
@@ -593,6 +598,9 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     }
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
+    for (lanes) |*l| for (l.refused.items) |r| {
+        try told.put(a, try std.fmt.allocPrint(a, "{d} {d} {d} {s}", .{ r.crate, r.place.buffer, r.place.node, r.reason }), {});
+    };
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
     var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
     var cuts: std.ArrayList(Fault) = .empty;

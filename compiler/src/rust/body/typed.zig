@@ -274,6 +274,14 @@ pub const Code = enum(u16) {
     opaque_parameters = 3,
     other = 1,
 
+    /// Whether a fault with this code can have no type to show.
+    pub fn typeless(code: Code) bool {
+        return switch (code) {
+            .argument_count, .closure_argument_count, .variadic_argument_count, .call_arity, .wrong_generic_count, .write_the_type, .not_a_witness, .invalid_place, .invalid_changed_place, .return_outside_function, .named_destructor => true,
+            else => false,
+        };
+    }
+
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,

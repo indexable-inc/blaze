@@ -1091,7 +1091,8 @@ pub const Queue = struct {
         const found = bodies.checked(q, d) catch |err| return self.refused(.bodies, if (err == error.Cycle) error.BodyNeedsItself else err);
         switch (found.*) {
             .body => |*b| return b,
-            .fault => |f| {
+            .faults => |fs| {
+                const f = fs[0];
                 self.out.fault = if (f.left.len == 0) @tagName(f.code) else try std.mem.concat(self.a, u8, &.{ @tagName(f.code), " ", f.left });
                 if (f.member) self.out.member = q.db.crates[d.crate].symbols.get(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
