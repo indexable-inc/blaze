@@ -1,7 +1,7 @@
 //! Which sources decide what a store entry holds. Each entry is named after a digest of these files and not of the
 //! program, so an edit elsewhere keeps it, and two programs with the same sources share it.
-//! Usage: sources SRC OUT.zig      writes the digests, which the compiler imports as "sources"
-//!        sources SRC --list NAME  the files behind one digest
+//! Usage: sources SRC OUT.zig VERSION  writes the digests, and the release's version, which the compiler imports as "sources"
+//!        sources SRC --list NAME      the files behind one digest
 //! The files are all that the entry's writer can name: its imports, theirs, and so on. A digest is over tokens, so
 //! comments, layout and tests do not count. What a file outside hands in at run time is an input of the entry's key.
 const std = @import("std");
@@ -176,8 +176,11 @@ pub fn main(init: std.process.Init) !u8 {
         };
         return error.UnknownEntry;
     }
+    if (args.len != 4) return error.Usage;
+    _ = try std.SemanticVersion.parse(args[3]);
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
+    try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
     var bad = false;
     for (entries) |e| {
         const d = try digest(&tree, e) orelse {

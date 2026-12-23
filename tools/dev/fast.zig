@@ -131,7 +131,7 @@ fn digests(d: *Dev) !S {
         try d.run(.{ .argv = &.{ try slot.real(d), "build-exe", "-Osafe", "sources.zig", "--cache-dir", ".zig-cache", try d.fmt("-femit-bin={s}", .{new}) } });
         try std.Io.Dir.cwd().rename(new, .cwd(), tool, d.io);
     }
-    try d.run(.{ .argv = &.{ tool, "src", dir ++ "/sources.zig" } });
+    try d.run(.{ .argv = &.{ tool, "src", dir ++ "/sources.zig", "0.0.0-dev" } });
     return "-Msources=" ++ dir ++ "/sources.zig";
 }
 

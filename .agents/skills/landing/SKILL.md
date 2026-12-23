@@ -42,13 +42,5 @@ Then `dev land "Title" body.md` rebases, runs the compiler gate, pushes and merg
 
 ## Publish
 
-Before tagging stable, follow [Before a stable release](../../../docs/release.md#before-a-stable-release).
-
-Dispatch `.github/workflows/release.yaml` from the verified branch with the desired `tag`.
-Set `promote_stable=true` to update both channels or explicitly set `promote_stable=false` for canary only.
-Use `v0.YYYYMMDD.N` for canaries. Never push a canary tag directly. `.github/scripts/release-meta.sh` promotes tag pushes to stable.
-Check both channel pointers against `.github/scripts/release-publish.sh` after publication.
-
-Trace packaged binaries through `.github/scripts/release-build.sh`, which stamps `crates/blaze-cli/RELEASE`.
-For a new development cycle update that file to the next development version.
-`crates/blaze-tool-rt/src/lib.rs` reads it when `BLAZE_RELEASE` is unset.
+Follow [release.md](../../../docs/release.md): `release.yaml` publishes a version, `channel.yml` moves a channel to it.
+Never upload by hand, and never call a version working before `install.yml` passed for it.
