@@ -867,6 +867,18 @@ test "rust.items a binder that binds nothing in a lifetime bound changes nothing
     }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
 }
 
+// Every row was run through the pinned rustc, which says E0309 where this says E0276.
+test "rust.items a method may ask what its written signature needs, and a binder makes a false clause idle" {
+    const pre = " struct Hsx<T,S>(T,S); trait Nox{} trait Itx{type O;} fn need<'n,X:'n>(){} trait Gtx{type I<'a> where Self:'a;} trait Sqx<T>{type I<'a> where Self:'a; fn k<'c>(&'c self)->Self::I<'c>; fn m<'b>(i:Self::I<'b>);} ";
+    inline for (.{
+        .{ "trait Sqy<'p,T>{type I<'a> where Self:'a; fn k<'c>(&'c self)->Self::I<'c>; fn m<'b>(i:Self::I<'b>) where 'p:'b;} impl<'p,T,S> Sqy<'p,T> for Hsx<T,S>{type I<'a>=&'a T where Self:'a; fn k<'c>(&'c self)->Self::I<'c>{loop{}} fn m<'b>(i:Self::I<'b>) where 'p:'b,S:'b{loop{}}}", null },
+        .{ "trait Sqy<'p,T>{type I<'a> where Self:'a; fn k<'c>(&'c self)->Self::I<'c>; fn m<'b>(i:Self::I<'b>) where 'p:'b;} impl<'p,T,S> Sqy<'p,T> for Hsx<T,S>{type I<'a>=&'a T where Self:'a; fn k<'c>(&'c self)->Self::I<'c>{loop{}} fn m<'b>(i:Self::I<'b>) where 'p:'b,S:'p{loop{}}}", "E0276" },
+        .{ "impl Nox for Hsx<u8,u8> where for<'a> [()]:Nox{}", null },
+        .{ "impl Nox for Hsx<u8,u8> where [()]:Nox{}", "E0277" },
+        .{ "fn f() where for<'a> u8:Itx<O=u8>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
 // Every row was run through the pinned rustc.
 test "rust.items an impl repeats the lifetime clauses of an associated type" {
     const pre = " struct Cu<'t>(&'t u8); struct Db<'d>(&'d u8); struct Ow<T>(T); trait Pl<'t>{} impl<'t> Pl<'t> for Cu<'t>{} impl<'t> Pl<'t> for u8{} trait Mk{} impl Mk for u8{} trait Ls{type X;} impl Ls for u8{type X=u8;} trait Gn{type C<'t> where Self:'t;} trait Gm{type C<'t>:Mk where Self:'t;} trait Gp{type C<'t>:Pl<'t> where Self:'t;} trait Gz{type C<'t>:Ls<X=u8> where Self:'t;} trait Go{type C<'t>:'t where Self:'t;} trait Gd<'d>{type C<'t>:Mk where 'd:'t;} trait Gt{type C<T>:Mk where T:Mk;} trait Gs{type C<'t> where Self:'t; fn g<'t>(&'t self)->Self::C<'t>;} trait Gy{type C<'t>:?Sized where Self:'t;} ";

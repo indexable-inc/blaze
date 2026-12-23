@@ -263,14 +263,15 @@ pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]cons
     return kept.toOwnedSlice(ts.allocator());
 }
 
-/// The bounds that the trait of a projection puts on its own parameters: whoever names the item owes them.
-pub fn behind(ts: ty.Types, q: anytype, alias: @FieldType(ty.Kind, "alias")) ![]const Bound {
+/// The bounds that a projection's trait, and with `.item` also the item itself, put on their parameters: whoever names
+/// the item owes them. rustc infers a type's own bounds from those of the trait alone.
+pub fn behind(ts: ty.Types, q: anytype, alias: @FieldType(ty.Kind, "alias"), of: enum { trait, item }) ![]const Bound {
     if (alias.kind != .projection) return &.{};
     const tr = q.parent(alias.def) orelse return error.MissingProjectionParent;
     const args = try query.front(q, ts, tr, alias.args);
     var list: std.ArrayList(Bound) = .empty;
-    for (try q.predicates(tr)) |p| if (is(ts, p)) {
-        const said = try instance(ts, p, args);
+    for ([_]Def{ tr, alias.def }, [_]ty.List{ args, alias.args }, 0..) |d, with, i| if (i == 0 or of == .item) for (try q.predicates(d)) |p| if (is(ts, p)) {
+        const said = try instance(ts, p, with);
         if (!said.binder) try list.append(ts.allocator(), .{ .subject = said.subject, .bound = said.bound });
     };
     return list.items;
@@ -320,7 +321,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
                     };
                 },
                 .alias => |x| {
-                    for (try behind(w.ts, w.q, x)) |b| try w.need(b.subject, b.bound);
+                    for (try behind(w.ts, w.q, x, .item)) |b| try w.need(b.subject, b.bound);
                     return t;
                 },
                 .dynamic => |x| {
@@ -456,7 +457,7 @@ pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
                     }
                 },
                 // What a projection, a fn pointer or an object names has to be well formed as well.
-                .alias => |x| for (try behind(w.ts, w.q, x)) |b| try w.need(b.subject, b.bound),
+                .alias => |x| for (try behind(w.ts, w.q, x, .trait)) |b| try w.need(b.subject, b.bound),
                 else => {},
             }
             return fold.mapChildren(w.ts, t, w);

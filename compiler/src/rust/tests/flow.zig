@@ -1385,6 +1385,14 @@ test "rust.flow a signature proves what the arguments of its projections need" {
         .{ "fn f<'a,T,R:As<&'a T>>(x:R) {need::<'a,T>()}" ++ n, 1 },
         .{ "fn f<'a,'b,T,R:As<&'a T>>(x:R::O,y:&'b u8) {need::<'b,T>()}" ++ n, 1 },
     });
+    // What the item itself asks for.
+    const own = " struct Hsx<T,S>(T,S); trait Nox{} trait Itx{type O;} fn need<'n,X:'n>(){} trait Gtx{type I<'a> where Self:'a;} trait Sqx<T>{type I<'a> where Self:'a; fn k<'c>(&'c self)->Self::I<'c>; fn m<'b>(i:Self::I<'b>);} ";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'b,T:Gtx>(i:T::I<'b>){need::<'b,T>()}" ++ own, 0 },
+        .{ "fn f<'b,T:Gtx>(i:&'b u8){need::<'b,T>()}" ++ own, 1 },
+        .{ "fn g<'b,T:Gtx>(i:&'b u8){f::<T>(i);} fn f<'b,T:Gtx>(i:&'b u8)->T::I<'b>{loop{}}" ++ own, 0 },
+        .{ "fn g<'b,T:Gtx+'b>(i:&'b u8){f::<T>(i);} fn f<'b,T:Gtx>(i:&'b u8)->T::I<'b>{loop{}}" ++ own, 0 },
+    });
     const q = " trait Q<'a,'h>:S{type H; fn f(h:&'h mut Self::H)->Self;}";
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "impl<'a,'h> Q<'a,'h> for &'h u8{type H=&'a u8; fn f(h:&'h mut Self::H)->Self{*h}}" ++ q, 0 },

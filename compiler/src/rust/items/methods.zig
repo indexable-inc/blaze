@@ -190,10 +190,12 @@ fn Compare(comptime Q: type) type {
             var relation: subtype.Relation(Q) = .{ .table = &table, .q = q, .cache = &cache };
             defer relation.deinit();
             // What the caller names is well formed, so its parts live as long as that needs.
-            var formed: [2]ty.Term = undefined;
+            // `Self::Item<'b>` needs `Self: 'b` as it is written, whatever it stands for.
+            var formed: [4]ty.Term = undefined;
             const named: []const ty.Term = if (signatures) |two| blk: {
-                formed[0] = try c.projections.visit(q.types.field(two[0], .sig, .tys));
-                formed[1] = try c.projections.visit(try types.fold.subst(q.types, q.types.field(two[1], .sig, .tys), subst));
+                formed[0] = q.types.field(two[0], .sig, .tys);
+                formed[1] = try types.fold.subst(q.types, q.types.field(two[1], .sig, .tys), subst);
+                for (0..2) |i| formed[2 + i] = try c.projections.visit(formed[i]);
                 break :blk &formed;
             } else &.{};
             const granted = try wellFormed(q, c.projections.owner, &table, solver.env, named);
