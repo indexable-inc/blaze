@@ -1267,7 +1267,7 @@ mod tests {
 
             let exp_add: [u8; 16] = core::array::from_fn(|i| a[i].wrapping_add(b[i]));
             let exp_sub: [u8; 16] = core::array::from_fn(|i| a[i].wrapping_sub(b[i]));
-            let exp_sat_add: [u8; 16] = core::array::from_fn(|i| a[i].saturating_add(b[i]));
+            let exp_sat_add = super::portable::saturating_add(a, b);
             let exp_sat_sub: [u8; 16] = core::array::from_fn(|i| a[i].saturating_sub(b[i]));
             let exp_min: [u8; 16] = core::array::from_fn(|i| a[i].min(b[i]));
             let exp_max: [u8; 16] = core::array::from_fn(|i| a[i].max(b[i]));
@@ -1275,16 +1275,8 @@ mod tests {
             let exp_and: [u8; 16] = core::array::from_fn(|i| a[i] & b[i]);
             let exp_or: [u8; 16] = core::array::from_fn(|i| a[i] | b[i]);
             let exp_xor: [u8; 16] = core::array::from_fn(|i| a[i] ^ b[i]);
-            let exp_tbl: [u8; 16] = core::array::from_fn(|i| {
-                let k = usize::from(b[i]);
-                if k < 16 { a[k] } else { 0 }
-            });
-            let mut exp_movemask = 0u16;
-            for (i, &byte) in a.iter().enumerate() {
-                if (byte & 0x80) != 0 {
-                    exp_movemask |= 1u16 << i;
-                }
-            }
+            let exp_tbl = super::portable::shuffle(a, b);
+            let exp_movemask = super::portable::mask_bits(a);
             let exp_hadd = a.iter().copied().fold(0u8, u8::wrapping_add);
             let exp_hmin = a.iter().copied().min().unwrap_or(0);
             let exp_hmax = a.iter().copied().max().unwrap_or(0);
