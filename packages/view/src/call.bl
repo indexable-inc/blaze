@@ -34,13 +34,3 @@ impl<T> Render for &Call<T> {
         println!("<{}>", core::any::type_name::<T>());
     }
 }
-
-#[macro_export]
-macro_rules! show_call {
-    ($value:expr) => {{
-        use $crate::view::{Render, Status};
-        let answer = $crate::view::Call($value);
-        (&&answer).render_call();
-        (&&answer).call_status()
-    }};
-}

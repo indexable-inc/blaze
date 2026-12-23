@@ -312,7 +312,16 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
     }
     try w.print("let answer = target::{s}(", .{name});
     for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("p{d},", .{i});
-    try w.writeAll("); let code = show_call!(answer);\n");
+    try w.writeAll(
+        \\);
+        \\let code = {
+        \\    use crate::view::{Call, Render, Status};
+        \\    let answer = Call(answer);
+        \\    (&&answer).render_call();
+        \\    (&&answer).call_status()
+        \\};
+        \\
+    );
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
