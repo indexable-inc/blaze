@@ -60,7 +60,7 @@ pub fn alias(q: anytype, d: Def) query.Error!void {
 }
 
 /// Every parameter that a type names, wherever.
-const Mentions = struct {
+pub const Mentions = struct {
     ts: ty.Types,
     used: []bool,
     seen: @import("../map.zig").Map(ty.Term, void) = .empty,

@@ -149,7 +149,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -349,7 +349,8 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
     for (out, faults) |*to, f| to.* = .{
         .origin = f.origin,
         .code = f.code,
-        .left = try text(q, ts, f.a),
+        .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a),
+        .implied_by = f.implied_by,
         .right = try text(q, ts, f.b),
         .name = f.name,
         .member = f.member,

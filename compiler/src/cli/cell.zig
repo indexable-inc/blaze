@@ -242,6 +242,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         rounds += 1;
         remaining -= 1;
     }
+    var project_log: S = "";
     var answer = Io.Writer.Allocating.init(a);
     if (plan.did.items.len != 0 and !cell.json and record.say()) {
         for (plan.did.items, 0..) |did, i| {
@@ -272,9 +273,12 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
         project_status = result.status;
+        // An incomplete row carries the error name. The log has the remedy.
+        if (project_status == 2) project_log = log.written();
         run.input = result.input;
     }
     var result = try driver.run(a, io, cell, run, expr, project_status, earlier);
+    if (project_log.len != 0) result.diagnostics_text = try std.mem.concat(a, u8, &.{ project_log, result.diagnostics_text });
     if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
     result.snapshot = snapshot;
     result.did = plan.did.items;

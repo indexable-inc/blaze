@@ -43,7 +43,7 @@ fn overlay(a: A, c: *const Crate, edits: []const check.Edit) !Sources {
         const old = slot.*;
         const first = i;
         while (i < sorted.len and std.mem.eql(u8, file, sorted[i].file)) : (i += 1) {}
-        slot.* = try apply(a, old, sorted[first..i]);
+        slot.* = try applySorted(a, old, sorted[first..i]);
     }
     return sources;
 }
@@ -51,6 +51,10 @@ fn overlay(a: A, c: *const Crate, edits: []const check.Edit) !Sources {
 pub fn apply(a: A, old: S, edits: []const check.Edit) !S {
     const sorted = try a.dupe(check.Edit, edits);
     std.mem.sortUnstable(check.Edit, sorted, {}, before);
+    return applySorted(a, old, sorted);
+}
+
+fn applySorted(a: A, old: S, sorted: []const check.Edit) !S {
     var out: std.ArrayList(u8) = .empty;
     var at: usize = 0;
     for (sorted, 0..) |e, i| {

@@ -79,7 +79,10 @@ const Client = struct {
     /// Fails unless the cell ends as `failed` says and its answer has each of `parts`.
     fn wants(c: *Client, code: S, failed: bool, parts: []const S) !void {
         const got = try c.cell(code);
-        if (std.mem.find(u8, got.text, "the source of the standard library is not on this machine") != null) return error.NoLibrary;
+        // A library that no release holds yet can be neither found nor fetched.
+        for ([_]S{ "the source of the standard library is not on this machine", "\nnot fetched: https://blaze-releases.ix.dev/native/library-" }) |absent| {
+            if (std.mem.find(u8, got.text, absent) != null) return error.NoLibrary;
+        }
         if (got.failed != failed) {
             print("mcp: isError is {}:\n{s}\n", .{ got.failed, got.text });
             return error.WrongEnd;

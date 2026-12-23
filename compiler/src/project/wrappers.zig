@@ -28,7 +28,7 @@ fn proposal(a: A, f: check.Fault, bytes: S, in_cell: bool) ![]const check.Fix {
     const tree = at.crate.ast(at.place.buffer);
     const wrapper = if (f.wrapper == .file_only or f.wrapper == .receiver or (!in_cell and f.wrapper == .cell_option)) Wrapper.propagate else f.wrapper;
     if (f.cause.typed != .mismatched_types) return receiver(a, wrapper, tree, at.place.node, view, spot.file, bytes);
-    return edit(a, wrapper, tree, at.place.node, view, spot.file, bytes);
+    return edit(a, wrapper, tree, at.place.node, view, spot.file, bytes, in_cell);
 }
 
 fn receiver(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, view: tt.View, file: S, bytes: S) ![]const check.Fix {
@@ -36,7 +36,7 @@ fn receiver(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index
     if (tag == .expr_unary) {
         const x = tree.as(.expr_unary, node);
         if (x.op != .deref) return &.{};
-        return edit(a, wrapper, tree, x.value, view, file, bytes);
+        return edit(a, wrapper, tree, x.value, view, file, bytes, true);
     }
     // Re-parsing the receiver would consume the rest of the method chain.
     const name = if (tag == .expr_method) tree.as(.expr_method, node).name else if (tag == .expr_field and tree.as(.expr_field, node).part != .second) tree.as(.expr_field, node).name else return &.{};
@@ -68,7 +68,7 @@ fn isTail(tree: *const syntax.Tree, node: syntax.Index) bool {
     return false;
 }
 
-fn edit(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, view: tt.View, file: S, bytes: S) ![]const check.Fix {
+fn edit(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, view: tt.View, file: S, bytes: S, in_cell: bool) ![]const check.Fix {
     const expr = if (tree.tag(node) == .block) tail(tree, node) orelse return &.{} else node;
     if ((wrapper == .ok or wrapper == .some) and !isTail(tree, expr)) return &.{};
     const starts = view.tokens.starts orelse return &.{};
@@ -89,10 +89,10 @@ fn edit(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, vi
         .some => try std.fmt.allocPrint(a, "Some({s})", .{value}),
         .propagate, .cell_option => try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ if (simple) "" else "(", value, if (simple) "" else ")", if (wrapper == .cell_option) option_suffix else "?" }),
     };
-    return single(a, wrapper, .{ .file = file, .start = start, .end = end, .text = replacement }, value);
+    return single(a, wrapper, .{ .file = file, .start = start, .end = end, .text = replacement }, if (in_cell) value else null);
 }
 
-fn single(a: A, wrapper: Wrapper, change: check.Edit, value: S) ![]const check.Fix {
+fn single(a: A, wrapper: Wrapper, change: check.Edit, value: ?S) ![]const check.Fix {
     const edits = try a.alloc(check.Edit, 1);
     edits[0] = change;
     const fixes = try a.alloc(check.Fix, 1);
@@ -101,7 +101,7 @@ fn single(a: A, wrapper: Wrapper, change: check.Edit, value: S) ![]const check.F
             .none, .file_only, .receiver => return &.{},
             .ok => "Ok(..)",
             .some => "Some(..)",
-            .propagate, .cell_option => try std.fmt.allocPrint(a, "added `{s}` after {s}", .{ if (wrapper == .cell_option) option_suffix else "?", value }),
+            .propagate, .cell_option => if (value) |expr| try std.fmt.allocPrint(a, "added `{s}` after {s}", .{ if (wrapper == .cell_option) option_suffix else "?", expr }) else "propagate with ?",
         },
         // Propagation can return early.
         .producer = if (wrapper == .ok or wrapper == .some) .wrap else .question,
@@ -126,14 +126,14 @@ test "rust E0308 wraps the last expression and offers early return as a choice" 
     const last = tail(tree, parsed.node).?;
     const stmts = tree.list(tree.as(.block, parsed.node).stmts);
     const read = tree.as(.stmt_let, stmts[0]).init;
-    const ok = (try edit(a, .ok, tree, last, view, "a.rs", bytes))[0];
+    const ok = (try edit(a, .ok, tree, last, view, "a.rs", bytes, false))[0];
     try t.expect(ok.kind == .sure);
     try t.expectEqualStrings("n + 1", bytes[ok.edits[0].start..ok.edits[0].end]);
     try t.expectEqualStrings("Ok(n + 1)", ok.edits[0].text);
-    const some = (try edit(a, .some, tree, parsed.node, view, "a.rs", bytes))[0];
+    const some = (try edit(a, .some, tree, parsed.node, view, "a.rs", bytes, false))[0];
     try t.expectEqualStrings("Some(n + 1)", some.edits[0].text);
-    try t.expectEqual(0, (try edit(a, .some, tree, read, view, "a.rs", bytes)).len);
-    const propagate = (try edit(a, .propagate, tree, read, view, "a.rs", bytes))[0];
+    try t.expectEqual(0, (try edit(a, .some, tree, read, view, "a.rs", bytes, false)).len);
+    const propagate = (try edit(a, .propagate, tree, read, view, "a.rs", bytes, false))[0];
     try t.expect(propagate.kind == .choice);
     try t.expectEqualStrings("read(x)?", propagate.edits[0].text);
 }

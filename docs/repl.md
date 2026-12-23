@@ -105,21 +105,6 @@ Search prints `path:number: text`. Use `.count()` for a total. Edits preview a d
 directory with `--grant fs=rw:PATH`. Each cell reads afresh. Walks skip `.git`
 but include ignored files.
 
-## Search and change files
-
-```rust
-walk("src").where(.name.ends_with(".rs")).lines().where(.text.contains("TODO")).take(5)
-read("Cargo.toml")
-edit("Cargo.toml").replace("0.1.0", "0.2.0")
-walk("src").where(.name.ends_with(".rs")).edit().replace_all("TODO", "DONE")
-```
-
-Search prints `path:number: text`. Use `.count()` for a total. Edits preview a diff.
-`replace` requires exactly one match. Append `.write()` to apply the plan, or use
-`write(path, text)` to write a whole file immediately. Grant the containing
-directory with `--grant fs=rw:PATH`. Each cell reads afresh. Walks skip `.git`
-but include ignored files.
-
 ## Ask about this project
 
 ```sh
