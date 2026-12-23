@@ -771,6 +771,26 @@ const Builder = struct {
         if (e.unwrap()) |v| return s.into(v, d);
         try s.assign(d, .{ .use = unit }, o);
     }
+    fn letStatement(s: *Builder, l: @FieldType(hir.Stmt, "let"), at: O) anyerror!void {
+        if (l.else_.unwrap()) |other|
+            return pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at, l.short_head);
+        // No value has the type, which still has to be well formed. It need not have a size, and a local's must.
+        if (l.init == .none and !s.simple(l.pat) and s.annotations.patterns.contains(l.pat)) {
+            const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.pat_ty[@backingInt(l.pat)], .mutability = .not } });
+            try s.ascribe(l.pat, try s.project(.of(try s.local(ptr, false, .empty, at)), .deref), at);
+        }
+        if (s.h.pats[@backingInt(l.pat)] == .wild) {
+            if (l.init.unwrap()) |init| try s.ignore(l.pat, init, at);
+            return;
+        }
+        var base = s.active.items.len;
+        const value = if (l.init.unwrap()) |init| try adjust.initializer(s, l.pat, init, &base) else null;
+        const before = s.active.items.len;
+        if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
+        try s.bind(l.pat, value, at);
+        try s.tied(l.pat, at);
+        try s.endBelow(before, base, at);
+    }
     /// `let _ = e`. What the value borrows must still be there.
     fn ignore(s: *Builder, p: hir.Pat, e: E, at: O) anyerror!void {
         // A named place is mentioned without a read or a move.
@@ -1112,26 +1132,7 @@ const Builder = struct {
                             begin = s.active.items.len;
                             continue;
                         }
-                        if (l.else_.unwrap()) |other| {
-                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at, l.short_head);
-                        } else {
-                            // No value has the type, which still has to be well formed. It need not have a size, and a local's must.
-                            if (l.init == .none and !s.simple(l.pat) and s.annotations.patterns.contains(l.pat)) {
-                                const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.pat_ty[@backingInt(l.pat)], .mutability = .not } });
-                                try s.ascribe(l.pat, try s.project(.of(try s.local(ptr, false, .empty, at)), .deref), at);
-                            }
-                            if (s.h.pats[@backingInt(l.pat)] == .wild) {
-                                if (l.init.unwrap()) |init| try s.ignore(l.pat, init, at);
-                                continue;
-                            }
-                            var base = s.active.items.len;
-                            const value = if (l.init.unwrap()) |init| try adjust.initializer(s, l.pat, init, &base) else null;
-                            const before = s.active.items.len;
-                            if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
-                            try s.bind(l.pat, value, at);
-                            try s.tied(l.pat, at);
-                            try s.endBelow(before, base, at);
-                        }
+                        try s.letStatement(l, at);
                     },
                 };
                 const tail = s.active.items.len;
