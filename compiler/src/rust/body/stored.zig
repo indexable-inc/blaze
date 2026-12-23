@@ -38,6 +38,15 @@ const checking = @import("check/mod.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 
+/// The error argument after inference, including an inferred union.
+pub fn failure(q: *Worker, ts: ty.Types, output: ty.Ty) ?ty.Ty {
+    if (ts.tag(output) != .adt) return null;
+    const adt = ts.get(output).adt;
+    if (adt.def != (error_set.result(q) orelse return null)) return null;
+    const args = ts.items(adt.args);
+    return if (args.len == 2) args[1].term() else null;
+}
+
 pub const Checked = union(enum) {
     body: Kept,
     /// The program is wrong here, or uses something the checker has no support for. Never empty, the first found first.

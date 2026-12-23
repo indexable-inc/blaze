@@ -337,8 +337,21 @@ pub const Bodies = struct {
             .global_asm => ty.Ty.never,
             else => try q.typeOf(d),
         };
+        if (b.request) |r| {
+            if (r.wants(.failure)) {
+                if (stored.failure(q, b.ts, output)) |failure| {
+                    try b.rows.append(b.a, .{ .detail = .{ .owner = @fromBackingInt(owner), .place = .{}, .value = .{ .failure = .{ .name = try b.typeText(failure) } } } });
+                }
+                for (x.h.exprs, x.h.expr_origins, x.t.expr_ty) |node, at, t| {
+                    if (node != .call and node != .method) continue;
+                    if (stored.failure(q, b.ts, t)) |failure| try b.detail(owner, at, .{ .failure = .{ .name = try b.typeText(failure) } });
+                }
+            }
+            if (r.kind == .failure) return;
+        }
+        const follow = if (b.request) |r| r.wants(.target) or r.wants(.effect) else true;
         // The compiler runs a constant, not the program.
-        const env: ?ty.Term = if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) try b.effects.given(d) else null;
+        const env: ?ty.Term = if (follow and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn)) try b.effects.given(d) else null;
         var children: std.ArrayList(g.Body) = .empty;
         switch (try flows.family(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates.inReuseKey()[d.crate].options.edition, true, &children, .whole)) {
             .fault => |f| return b.lost(d, @tagName(f.code)),
@@ -602,7 +615,7 @@ pub const Bodies = struct {
                             .unknown => null,
                             .node => |i| i,
                         };
-                        try b.rows.append(b.a, .{ .call = .{ .owner = @fromBackingInt(owner), .token = b.position(owner, at.place.buffer, end), .node = node, .why = .{ .text = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) } } });
+                        try b.rows.append(b.a, .{ .call = .{ .owner = @fromBackingInt(owner), .token = b.position(owner, at.place.buffer, end), .site = b.site(owner, at), .node = node, .why = .{ .text = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) } } });
                     }
                 },
                 .assert => |x| if (env != null and !try (Certain{ .q = b.q, .ts = b.ts, .body = body }).holds(n, x)) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
@@ -644,14 +657,28 @@ pub const Bodies = struct {
         var told: @import("../map.zig").Map(struct { owner: u32, node: u32 }, void) = .empty;
         for (b.calls.items) |call| {
             if (b.request) |r| {
-                if (r.wants(.target)) {
+                var cause: []const table.Key = &.{};
+                if (r.wants(.target) or r.wants(.effect)) {
                     if (call.site) |place| if (call.node) |n| {
                         const d = b.effects.owns.items[n].target;
                         if (d != Def.none and !d.isMade()) {
                             const name = try b.o.names.get(id.itemOf(b.o.c, d));
                             try b.publish(call.owner, place, .{ .target = .{ .definition = name } });
+                            const last = b.result.items.len - 1;
+                            if (r.wants(.effect)) cause = try b.a.dupe(table.Key, &.{b.result.items[last].key()});
+                            if (!r.wants(.target)) b.result.items.len = last;
                         }
                     };
+                }
+                if (r.wants(.effect)) {
+                    const found: effects.Rows = if (call.node) |n| rows[n] else .{ .perhaps = effects.all };
+                    for (std.enums.values(symbols.Effect)) |e| {
+                        if ((found.yes | found.perhaps) & effects.bit(e) == 0) continue;
+                        try b.publish(call.owner, call.site orelse .{}, .{ .effect = e });
+                        const row = &b.result.items[b.result.items.len - 1];
+                        row.because = cause;
+                        if (found.yes & effects.bit(e) == 0) row.known = .open;
+                    }
                 }
                 continue;
             }
