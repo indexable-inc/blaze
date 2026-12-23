@@ -104,7 +104,8 @@ A package declares more in its Cargo.toml, by names in the workspace's directory
 
 The script then finds them where they lie, such as `../../docs`. All of them are in the key of its run, so an edit in
 `docs` runs it again. A directory comes with all below it, hidden files too, so name the smallest one. Refused with a reason:
-the whole workspace, `..`, an absolute path, a hidden name such as `.git` or `.env`, a symlink, and what is not there. The
+the whole workspace, `..`, an absolute path, a hidden name such as `.git` or `.env`, a symlink, and what is not there. A package
+that you copied into the workspace, such as `vendor/x`, can declare too if it is a member: read its Cargo.toml first. The
 declaration of a package that is not of the caller's workspace has no effect: its script would need the word of the caller, and
 there is no way to give it yet.
 

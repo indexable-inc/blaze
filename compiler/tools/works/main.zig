@@ -30,6 +30,21 @@ const workspace = [_][2]S{
     },
 };
 
+/// Makes a script and marks it executable, as many tests do. It may change its file, and still starts nothing.
+const script =
+    \\use std::os::unix::fs::PermissionsExt;
+    \\fn script() -> (bool, bool) {
+    \\    let path = std::env::temp_dir().join("script");
+    \\    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    \\    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    \\    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+    \\    (mode == 0o755, std::process::Command::new(&path).status().is_ok())
+    \\}
+    \\fn main() { println!("script {:?}", script()); }
+    \\#[test] fn marks_a_script() { assert_eq!(script(), (true, false)); }
+    \\
+;
+
 const Ask = struct {
     words: []const S,
     /// What its answer holds.
@@ -47,6 +62,8 @@ const asks = [_]Ask{
     .{ .words = &.{ "eval", "ls(\".\")" }, .says = "project.bl", .skipped = if (builtin.os.tag == .macos) "shows no rows until codex/cellrows lands" else null },
     .{ .words = &.{ "eval", "--grant", "fs=rw:.", "edit(\"src/main.rs\").replace(\"40 + 1\", \"40 + 2\").write()" }, .leaves = edited },
     .{ .words = &.{"run"}, .says = "answer 42\n", .leaves = edited },
+    .{ .words = &.{ "run", "script.rs" }, .says = "script (true, false)\n", .leaves = edited },
+    .{ .words = &.{ "test", "script.rs" }, .leaves = edited },
 };
 
 /// One package of each kind: Rust, both editions of Blaze, macros. A `package.bl` has no source to check.
@@ -75,6 +92,7 @@ pub fn main(init: std.process.Init) !u8 {
     try root.createDirPath(io, "src");
     try root.writeFile(io, .{ .sub_path = "project.bl", .data = manifest });
     try root.writeFile(io, .{ .sub_path = "src/main.rs", .data = source });
+    try root.writeFile(io, .{ .sub_path = "script.rs", .data = script });
 
     var failed: usize = 0;
     var skipped: usize = 0;
