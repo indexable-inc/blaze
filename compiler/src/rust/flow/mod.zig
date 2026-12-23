@@ -33,7 +33,11 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
-    if (out == .fault) return namedMove(ts, h, t, out.fault);
+    if (out == .fault) {
+        var f = out.fault;
+        if (edition == .blaze2027 and part == .whole) try recordCopy(a, ts, q, cache, h.owner, &f);
+        return namedMove(ts, h, t, f);
+    }
     if (part == .instance) return out;
     if (try @import("endless.zig").find(a, ts, q, cache, h.owner, t)) |d| {
         // A place is one of this crate.
@@ -350,6 +354,20 @@ const Reveal = struct {
         return result;
     }
 };
+
+fn recordCopy(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, f: *Fault) !void {
+    if (comptime @TypeOf(q) == @TypeOf(null)) return;
+    if (f.code != .moved and f.code != .borrowed_move and f.code != .borrowed_content) return;
+    const origin = if (f.code == .moved) f.taken orelse return else f.origin;
+    const value = f.taken_type orelse f.of orelse return;
+    const mark = q.mark();
+    defer q.forget(mark);
+    const size = @import("check/layouts.zig").copySize(a, ts, q, cache, owner, value) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return;
+    };
+    f.copy = .{ .origin = origin, .size = size orelse return };
+}
 
 /// A move can be reported at the enclosing call. Use the declaration of the place, not the span of the call.
 fn namedMove(ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, fault: Fault) Result {

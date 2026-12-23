@@ -51,6 +51,7 @@ pub const Edit = struct {
 };
 
 pub const Fix = struct {
+    producer: enum { imports, question, wrap, borrow, clone, other } = .other,
     name: S,
     kind: enum { sure, choice },
     edits: []const Edit,
@@ -62,6 +63,7 @@ pub const Fix = struct {
 };
 
 pub const Fault = struct {
+    copy: ?@import("flow/fault.zig").Copy = null,
     wrapper: bodies.stored.Wrapper = .none,
     fixes: []const Fix = &.{},
     cause: Cause,
@@ -305,6 +307,7 @@ const Lane = struct {
             },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
+                .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
                 .through = if (f.through == .empty) "" else l.q.text(f.through),

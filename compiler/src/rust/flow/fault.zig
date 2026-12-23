@@ -1,6 +1,10 @@
 const State = @import("../state.zig").State;
 const Origin = @import("../body/hir.zig").Origin;
+pub const Copy = struct { origin: Origin, size: u64 };
 pub const Fault = struct {
+    taken: ?Origin = null,
+    taken_type: ?@import("../types/ty.zig").Ty = null,
+    copy: ?Copy = null,
     code: Code,
     origin: Origin,
     /// What was refused because its value moves and is not copied.
