@@ -267,6 +267,41 @@ test "rust.mono every program on a shared layer reports the borrows that are wro
     }
 }
 
+test "rust.mono a recorded move fault points at the second use" {
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    for ([_]usize{ 1 << 30, 0 }) |room| {
+        var l: Library = undefined;
+        try l.init(shared, 4);
+        defer l.deinit();
+        try l.addMiddle(
+            \\#![feature(no_core,specialization)] #![no_core] use entry::*;
+            \\struct Packet(i32);
+            \\fn take(p:Packet)->i32 { p.0 }
+            \\pub fn middle()->i32 {
+            \\    let p=Packet(3);
+            \\    take(p);
+            \\    take(p)
+            \\}
+        , &budget, room);
+        const crates = [_]*const names.Crate{ l.front.crates.items[0], l.beside.items[0] };
+        for (0..2) |_| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            var product: mono.Product = .{};
+            var coverage: mono.Coverage = undefined;
+            try l.measured(arena.allocator(), "fn f()->i32{middle()}", &product, &coverage);
+            try t.expectEqual(1, coverage.failures.items.len);
+            const failure = coverage.failures.items[0];
+            try t.expectEqualStrings("moved", failure.reason);
+            try t.expectEqual(l.beside.items[0].options.id, failure.def.owner());
+            const location: mono.Coverage.Location = .{ .def = failure.def, .site = failure.flow_site };
+            try t.expectEqual(7, (try location.find(&crates)).?.line());
+            const fallback: mono.Coverage.Location = .{ .def = failure.def, .site = null };
+            try t.expectEqual(4, (try fallback.find(&crates)).?.line());
+        }
+    }
+}
+
 // In the scorer's process a small crate can come after two thousand others that share its numbers.
 test "rust.mono the last crate that has a number can use a function that the compiler makes" {
     var l: Library = undefined;
