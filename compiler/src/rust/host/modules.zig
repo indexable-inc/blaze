@@ -247,7 +247,7 @@ test "rust.host a build script reads what its package declares of the workspace,
     for ([_]S{ "ws/docs", "ws/crates/a", "ws/apart", "ws/.git", "away", "ws/own" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     for ([_][2]S{
         .{ "ws/docs/note.txt", "1" },
-        .{ "ws/Cargo.lock", "" },
+        .{ "ws/NOTICE", "" },
         .{ "ws/.env", "TOKEN=1" },
         .{ "away/secret", "" },
         .{ "ws/crates/a/build.rs", "fn main() {}" },
@@ -276,7 +276,7 @@ test "rust.host a build script reads what its package declares of the workspace,
     for (&keys, [_]S{ "1", "2" }) |*key, text| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "ws/docs/note.txt", .data = text });
         var scripts: usize = 0;
-        for (try Reads.of(a, tmp.dir, root, "['docs', 'Cargo.lock']", &why)) |unit| {
+        for (try Reads.of(a, tmp.dir, root, "['docs', 'NOTICE']", &why)) |unit| {
             if (unit.target.kind != .build) continue;
             scripts += 1;
             const reads = try siblings(a, t.io, unit);
@@ -285,7 +285,7 @@ test "rust.host a build script reads what its package declares of the workspace,
                 continue;
             }
             try t.expectEqual(2, reads.len);
-            for (reads, [_]S{ "docs", "Cargo.lock" }) |path, name| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, name }), path);
+            for (reads, [_]S{ "docs", "NOTICE" }) |path, name| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, name }), path);
             var planner: Planner = .{ .a = a, .io = t.io };
             key.* = try planner.next(unit, &.{}, null);
         }
