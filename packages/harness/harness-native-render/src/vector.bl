@@ -67,6 +67,7 @@ impl<'a, T> Scratch<'a, T> {
 }
 
 impl<T> Drop for Scratch<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         self.take().drop_with(self.alloc);
     }

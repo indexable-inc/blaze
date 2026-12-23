@@ -18,7 +18,7 @@ use blaze_gpu_emit::{
     emit_spirv, emit_wgsl, validate_spirv, verify_module, verify_safe_gpu_air,
 };
 use blaze_own::cap::String;
-use blaze_own::{Alloc, DropWith, FixedVec, LinearGuard};
+use blaze_own::{Alloc, DropWith, FixedVec, LinearGuard, replace_linear};
 
 use crate::layout::CuteLayout;
 use crate::schedule::BoundKernel;
@@ -690,17 +690,13 @@ pub fn compile_bound_kernel_verified(
         |compiled: CompiledGpuKernel| compiled.drop_with(alloc),
     );
     if want_msl {
-        output.msl = Some(
-            emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts)
-                .map_err(LowerGpuError::Emit)?,
-        );
+        let msl = emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts).map_err(LowerGpuError::Emit)?;
+        replace_linear(&mut output.msl, Some(msl)).drop_with(alloc);
     }
 
     if want_wgsl {
-        output.wgsl = Some(
-            emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
-                .map_err(LowerGpuError::Emit)?,
-        );
+        let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts).map_err(LowerGpuError::Emit)?;
+        replace_linear(&mut output.wgsl, Some(wgsl)).drop_with(alloc);
     }
 
     if want_spirv {
@@ -712,18 +708,17 @@ pub fn compile_bound_kernel_verified(
     }
 
     if want_ptx {
-        output.ptx = Some(
-            emit_ptx(
-                &module,
-                safe.verified(),
-                safe.func_idx(),
-                PtxEmitOpts::new()
-                    .with_entry_name(entry_name)
-                    .with_target(PtxTarget::Sm90a)
-                    .with_workgroup_size(x, y, z),
-            )
-            .map_err(LowerGpuError::Emit)?,
-        );
+        let ptx = emit_ptx(
+            &module,
+            safe.verified(),
+            safe.func_idx(),
+            PtxEmitOpts::new()
+                .with_entry_name(entry_name)
+                .with_target(PtxTarget::Sm90a)
+                .with_workgroup_size(x, y, z),
+        )
+        .map_err(LowerGpuError::Emit)?;
+        replace_linear(&mut output.ptx, Some(ptx)).drop_with(alloc);
     }
 
     Ok(LinearGuard::dismiss(output))

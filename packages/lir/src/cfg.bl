@@ -120,6 +120,7 @@ pub struct LoopAnalysis<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for LoopAnalysis<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.storage);
         with alloc = owner.handle() { self.flags.clear_and_free() }
@@ -185,6 +186,7 @@ pub struct CfgAnalysis<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for CfgAnalysis<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.storage);
         with alloc = owner.handle() {
@@ -328,6 +330,7 @@ pub(crate) struct AllPreds<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for AllPreds<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.storage.handle() {
             self.offsets.clear_and_free();
