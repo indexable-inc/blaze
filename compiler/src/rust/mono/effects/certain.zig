@@ -38,6 +38,8 @@ pub const Certain = struct {
     pub fn taken(c: Certain, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
         if (x.names == .variants) return null;
         const value = try c.settled(n, c.statements(n).len, x.value, 0) orelse return null;
+        // A target has the bits of its number and not the sign, so `-1` would match none.
+        if (value < 0) return null;
         for (c.body.targets[x.targets.start..][0..x.targets.len]) |t| if (t.value == value) return t.block;
         return x.otherwise;
     }

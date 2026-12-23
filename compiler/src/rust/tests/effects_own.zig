@@ -104,6 +104,8 @@ test "rust.ext_effects a panic that constants rule out is none" {
         .{ bounds ++ "fn f()->i32 / {} { if LARGE as u128 <= SMALL as u128 { 3 } else { booms() } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
         // The cast loses bits, so the numbers before it say nothing.
         .{ bounds ++ "fn f()->i32 / {} { if LARGE as u8 as u128 > SMALL as u128 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
+        // What is below zero is a target by its bits.
+        .{ bounds ++ "fn f()->i32 / {} { match LEAST { -128 => booms(), _ => 3 } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
         // The last value before the look counts, and not the first.
         .{ "fn f()->i32 / {} { let mut x=1u32; let p=&mut x; *p=9; if x > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
         .{ "fn f(n:u32)->i32 / {} { if n > 3 { booms() } else { 3 } } " ++ entry ++ "{ f(2) }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
