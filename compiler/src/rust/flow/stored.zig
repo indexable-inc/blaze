@@ -310,7 +310,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
             b.leave(q.db, if (in_const and two) .graph_in_const else .graph);
             if (!two) b.leave(q.db, .graph_in_const);
         },
-        .fault, .refused => {},
+        .faults, .refused => {},
     };
     return .{ .kind = .graph, .body = out, .final = final };
 }
@@ -319,7 +319,7 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     // Its faults are reported by whoever asks for it, and they ask first.
     const body = switch ((try bodies.checked(q, d)).*) {
         .body => |*b| try b.open(a, if (in_const and bodies.twice(q, d)) .graph_in_const else .graph),
-        .fault, .refused => return error.GapFaultedBody,
+        .faults, .refused => return error.GapFaultedBody,
     };
     const checks = in_const or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
     const output = try types.fold.erase(ts, try declared(ts, q, d));

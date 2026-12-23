@@ -23,17 +23,20 @@ fn named(c: anytype, e: E) ?ids.Symbol {
 }
 
 fn refuse(c: anytype, e: E, code: typed.Code, value: T, name: ids.Symbol) anyerror {
-    c.failure = .{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = try c.table.resolve(value), .name = name };
-    return error.Reported;
+    return c.add(.{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = try c.table.resolve(value), .name = name });
 }
 
 pub fn checkKeeps(c: anytype) !void {
     for (c.keeps.items) |e| {
         const value = c.expr_ty[@backingInt(e)];
         if (named(c, e)) |name| {
-            if (!try @import("closure.zig").copied(c, value)) return refuse(c, e, .unmarked_keep, value, name);
+            if (!try @import("closure.zig").copied(c, value)) switch (refuse(c, e, .unmarked_keep, value, name)) {
+                error.Reported => {},
+                else => |err| return err,
+            };
         }
     }
+    if (c.failures.items.len != 0) return error.Reported;
 }
 
 fn lend(c: anytype, e: E, value: T, m: ty.Mutability, again: bool) !T {
@@ -48,6 +51,7 @@ fn lend(c: anytype, e: E, value: T, m: ty.Mutability, again: bool) !T {
 /// Borrow inside use_temp, before the temporary could take the value.
 pub fn iteration(c: anytype, e: E, change: bool) anyerror!T {
     const v = try c.expr(e, null);
+    if (v == T.err) return v;
     const k = c.ts.get(v);
     const m: ty.Mutability = if (change) .mut else if (k == .ref) k.ref.mutability else .not;
     return lend(c, e, v, m, k == .ref and k.ref.mutability == m);
@@ -88,6 +92,7 @@ pub fn apply(c: anytype, call: E, e: E, param: T, hint: T) anyerror!bool {
         try c.hinted(e, hint)
     else
         try ops.borrowedValue(c, e, target);
+    if (v == T.err) return true;
     const k = c.ts.get(v);
     var actual: ?T = null;
     if (mark == .changed) {

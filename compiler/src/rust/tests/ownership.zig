@@ -486,7 +486,7 @@ fn refused(case: Refusal) !void {
     var db = try session.queries(1);
     const report = try rust.check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
     errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
-    var found = false;
+    var words = std.mem.splitScalar(u8, case[1], ' ');
     for (report.faults) |fault| {
         if (fault.cause == .cut) continue;
         try std.testing.expect(fault.codes.len != 0);
@@ -496,10 +496,23 @@ fn refused(case: Refusal) !void {
         var i: usize = at.token orelse return error.MissingToken;
         // The diagnostic can start on the borrow or on the place itself.
         if (tokens.tags[i] == .amp or tokens.tags[i] == .kw_mut or tokens.tags[i] == .kw_move) i += 1;
-        try std.testing.expectEqualStrings(case[1], at.crate.text(tokens.text.at(i)));
-        found = true;
+        try std.testing.expectEqualStrings(words.next() orelse return error.OneFaultMore, at.crate.text(tokens.text.at(i)));
     }
-    try std.testing.expect(found);
+    try std.testing.expectEqual(null, words.next());
+}
+
+test "rust.ownership each unmarked argument of a body is told" {
+    var rows: programs.Rows = .{};
+    const two = "fn reset(mut x: X, mut y: X) { x = X(1); } fn keep(move x: X, move y: X) -> i32 { x.0 } fn f(){ let mut x = X(1); let mut y = X(2); ";
+    for ([_]Refusal{
+        .{ @backingInt(rust.typed.Code.unmarked_change), "x y", two ++ "reset(x, y); }" },
+        .{ @backingInt(rust.typed.Code.unmarked_keep), "x y", two ++ "keep(x, y); }" },
+        // Nothing is known of an argument that is wrong already.
+        .{ 609, "x", two ++ "reset(x.nope, mut y); }" },
+        .{ 609, "x", two ++ "keep(mut x.nope, move y); }" },
+        .{ 308, "true", two ++ "let z: X = true; reset(mut z, mut y); }" },
+    }) |case| rows.check(refused(case));
+    try rows.end();
 }
 
 test "rust.ownership each refusal identifies the offending place" {

@@ -73,7 +73,7 @@ const Bodies = struct {
         var cost: rust.check.Cost = .{};
         return switch (try rust.check.body(b.a, ts, &b.q, &b.cache, d, if (b.flow) .flow else .types, &cost)) {
             .ok => null,
-            .typed => |f| @tagName(f.code),
+            .typed => |fs| @tagName(fs[0].code),
             .flow => |f| @tagName(f.code),
         };
     }
