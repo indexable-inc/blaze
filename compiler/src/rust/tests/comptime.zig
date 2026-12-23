@@ -623,3 +623,16 @@ test "rust.ext_comptime a type description waits for the type argument of the al
     ;
     try @import("programs.zig").expectProgramIn(.blaze, "#![feature(adt_const_params,generic_const_exprs)]" ++ header ++ descriptions, user, 37);
 }
+
+test "rust.contracts native clauses see parameters and a borrowed result" {
+    const solve = @import("solve.zig");
+    try std.testing.expectEqual(null, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\#[blaze::ensures(|out| *out && x)]
+        \\fn f(x: bool) -> bool { x }
+    ));
+    try std.testing.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\fn f(x: u8) -> u8 { x }
+    ));
+}

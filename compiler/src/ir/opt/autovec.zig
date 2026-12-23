@@ -138,15 +138,51 @@ const Builder = ssa.SsaBuilder;
 const Allocator = std.mem.Allocator;
 const Values = [96]u32;
 
+const Operation = @import("../../base/laws.zig").Operation;
 const Combine = enum {
     sum,
+    product,
+    bit_and,
+    bit_or,
+    bit_xor,
     min,
     max,
     ordered,
 
+    fn operation(kind: Combine) ?Operation {
+        return switch (kind) {
+            .sum => .wrapping_add,
+            .product => .wrapping_mul,
+            .bit_and => .bit_and,
+            .bit_or => .bit_or,
+            .bit_xor => .bit_xor,
+            .min => .minimum,
+            .max => .maximum,
+            .ordered => null,
+        };
+    }
+
+    fn horizontal(kind: Combine, b: *Builder, sums: [2]u32) !u32 {
+        const op: ssa.VectorOp = switch (kind) {
+            .sum => .vadd_u64x2,
+            .product => .vmul_u64x2,
+            .bit_and => .vand128,
+            .bit_or => .vor128,
+            .bit_xor => .vxor128,
+            .ordered, .min, .max => unreachable,
+        };
+        const joined = try b.vector(op, sums[0], sums[1], sums[0]);
+        if (kind == .sum) return b.vector(.vsum_u64x2, joined, none, none);
+        return kind.merge(b, try b.load64(joined, 0), try b.load64(joined, 8));
+    }
+
     fn merge(kind: Combine, b: *Builder, a: u32, c: u32) !u32 {
         return switch (kind) {
             .sum => b.add(a, c),
+            .product => b.mul(a, c),
+            .bit_and => b.bitAnd(a, c),
+            .bit_or => b.bitOr(a, c),
+            .bit_xor => b.bitXor(a, c),
             .min => b.select(.u64, try b.cmp(.cmp_ult, a, c), a, c),
             .max => b.select(.u64, try b.cmp(.cmp_ult, a, c), c, a),
             .ordered => unreachable,
@@ -184,7 +220,17 @@ fn uses(x: ssa.Inst, id: u32) usize {
 fn combine(f: *const F, k: Kernel, refs: usize) Combine {
     const op = f.insts.get(k.update);
     if (op.ty != .u64) return .ordered;
-    if (op.op == .add and refs == 1 and uses(op, k.acc) == 1) return .sum;
+    // An intermediate result escaping the recurrence makes order observable.
+    for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
+        if (uses(f.insts.get(id), k.update) != 0) return .ordered;
+    }
+    if (refs == 1 and uses(op, k.acc) == 1) {
+        if (op.op == .add) return .sum;
+        if (op.op == .mul) return .product;
+        if (op.op == .bit_and) return .bit_and;
+        if (op.op == .bit_or) return .bit_or;
+        if (op.op == .bit_xor) return .bit_xor;
+    }
     if (op.op != .select or refs != 2 or (op.rhs != k.acc and op.aux != k.acc)) return .ordered;
     const cmp = f.insts.get(op.lhs);
     if (cmp.op != .cmp_ult and cmp.op != .cmp_ule) return .ordered;
@@ -273,7 +319,12 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
         // The condition itself is true on entry but is not cloned.
         if (uses(x, br.lhs) != 0) return null;
     }
-    if (k.acc != none) k.kind = combine(f, k, refs) else if (!store) return null;
+    if (k.acc != none) {
+        const kind = combine(f, k, refs);
+        if (kind.operation()) |op| {
+            if (op.unordered().permitsRewrite()) k.kind = kind;
+        }
+    } else if (!store) return null;
     return k;
 }
 
@@ -354,7 +405,7 @@ const Packet = struct {
     }
 
     fn match(f: *const F, k: Kernel) ?Packet {
-        if (k.acc != none and k.kind != .sum) return null;
+        if (k.acc != none and (k.kind == .ordered or k.kind == .min or k.kind == .max)) return null;
         var p = Packet{ .first = k.body.inst_start, .end = k.body.inst_end };
         var target = none;
         var reads: [max_kernel]u32 = undefined;
@@ -391,6 +442,7 @@ const Packet = struct {
             }
         }
         if (target != none) {
+            if (k.acc != none) return null;
             // Same-base accesses use exactly the same element. Every other
             // load must be proven independent from the store.
             for (reads[0..count]) |base| {
@@ -505,7 +557,8 @@ const Packet = struct {
             p.step = try b.vector(.vsplat64, try b.constU64(stride), none, try b.stackAlloc(16, 16));
         }
         if (k.acc != none) {
-            for (&p.sums) |*s| s.* = try b.vector(.vsplat64, zero, none, try b.stackAlloc(16, 16));
+            const identity = if (k.kind == .product) try b.constU64(1) else if (k.kind == .bit_and) try b.constU64(std.math.maxInt(u64)) else zero;
+            for (&p.sums) |*s| s.* = try b.vector(.vsplat64, identity, none, try b.stackAlloc(16, 16));
         }
     }
 
@@ -678,7 +731,8 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
     var acc: [4]u32 = @splat(zero);
     if (k.acc != none) {
         acc[0] = ids[k.init];
-        if (k.kind == .min or k.kind == .max) acc = @splat(ids[k.init]);
+        if (k.kind == .min or k.kind == .max or k.kind == .bit_and) acc = @splat(ids[k.init]);
+        if (k.kind == .product) @memset(acc[1..], steps[1]);
     }
     for ([_]bool{ true, false }) |wide| {
         if (!wide and complete) break;
@@ -717,9 +771,7 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
         b.switchToBlock(done);
         try b.sealBlock(done);
         if (wide and packet != null and k.acc != none) {
-            const sums = packet.?.sums;
-            const joined = try b.vector(.vadd_u64x2, sums[0], sums[1], sums[0]);
-            acc[0] = try b.add(acc[0], try b.vector(.vsum_u64x2, joined, none, none));
+            acc[0] = try k.kind.merge(&b, acc[0], try k.kind.horizontal(&b, packet.?.sums));
         }
         if (lanes == 4) acc[0] = try k.kind.merge(&b, try k.kind.merge(&b, acc[0], acc[1]), try k.kind.merge(&b, acc[2], acc[3]));
         prev = done;
@@ -1029,7 +1081,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                     words[(vals[x.lhs] + x.aux) / 4] = @truncate(vals[x.rhs]);
                     continue;
                 },
-                .load64 => mem[(vals[x.lhs] + x.rhs) / 8],
+                .load64 => if (f.insts.items(.op)[x.lhs] == .stack_alloc) vec[x.lhs][x.rhs / 8] else mem[(vals[x.lhs] + x.rhs) / 8],
                 .store64 => {
                     if (f.insts.items(.op)[x.lhs] == .stack_alloc) {
                         vec[x.lhs][x.aux / 8] = vals[x.rhs];

@@ -100,9 +100,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Proven unreachable | `blaze::unreachable!()` | pending | — |
 | Overflow lint | `blaze::implicit_overflow`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
 | Cast lint | `blaze::lossy_as` | pending | — |
-| Theorems | `#[blaze::theorem]` | pending | — |
-| Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |
-| Contract testing | `#[blaze::contract_test]` | pending | — |
+| [Function conditions](/compiler/design/contracts.md) | `#[blaze::requires(x > 0)]`, `#[blaze::ensures(\|out\| *out > 0)]` | pending verification | [rust.contracts](tests/solve.zig) |
 | Compile-time iteration | `inline for f in fields_of::<T>()`, `inline for v in variants_of::<E>()`; fields of a struct, a tuple or a variant, and variants | syntax, types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
 | Finite field bounds | `where for<F: Field<T>> F::Type: Debug`, also written `where each T: Debug`, in Blaze editions. A caller proves the trait for every field in declaration order or supplies the same bound for generic `T`. In an inline field loop the bound applies to `x.[f]`. | syntax, names, items, types, body, flow | [rust.ext_comptime each field implements Debug](tests/comptime.zig) |
 | Computed fields | `x.[f]` | types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
@@ -113,7 +111,6 @@ applicable stages work and link the exact Zig test name to its file.
 | Reflected types | `const { ROW }` in a type | partial, unverified. [Status](/compiler/design/type-of.md) | [rust.ext_comptime line descriptions](tests/comptime.zig) |
 | Multiple target versions | `#[blaze::multiversion]` | pending | — |
 | Portable SIMD | `#![blaze::simd]`, `native_lanes!()` | pending | — |
-| Differentiation | `#[blaze::differentiable]` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
 

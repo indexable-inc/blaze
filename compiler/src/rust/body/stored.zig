@@ -48,7 +48,7 @@ pub const Checked = union(enum) {
     pub const Body = struct { h: hir.Body, t: typed.Typed };
     /// Everyone who opens a stored body. Whoever is new here has to say in `owing` which bodies it reads, and an open by
     /// a reader that a body does not expect fails whether its bytes are still there or not.
-    pub const Reader = enum { judge, graph, graph_in_const, closures, suspended, instances, file };
+    pub const Reader = enum { judge, contracts, graph, graph_in_const, closures, suspended, instances, file };
     pub const Readers = struct {
         bits: Bits,
 
@@ -76,6 +76,7 @@ pub const Checked = union(enum) {
         from: ?*portable.Record = null,
         /// Of `hir.Body`.
         unrolled: u32,
+        has_contracts: bool = false,
         /// Whether the type of a part names a projection, which only the arguments decide.
         projects: bool,
         opaque_defs: []const typed.Opaque,
@@ -116,10 +117,10 @@ pub const Checked = union(enum) {
 
         /// What the bytes in a file or an image hold.
         pub const squeezed = [_]type{ Front, Body };
-        pub const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
+        pub const Front = struct { has_contracts: bool, unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
         /// What is known without opening it.
         pub fn outside(k: *const Kept) Front {
-            return .{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides };
+            return .{ .has_contracts = k.has_contracts, .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides };
         }
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
             const body = try k.open(scratch, .file);
@@ -134,7 +135,7 @@ pub const Checked = union(enum) {
         pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
             const found = r.find(item, .checked) orelse return null;
             const front = try r.one(a, Front, found.front);
-            const out: Kept = .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
+            const out: Kept = .{ .bytes = found.rest, .from = r, .has_contracts = front.has_contracts, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
             if (squeeze.marked) {
                 // Opened once, so that later nobody finds that it cannot be read.
                 var arena = std.heap.ArenaAllocator.init(r.ts.allocator());
@@ -261,14 +262,14 @@ pub fn dismiss(db: *CrateDatabase) void {
 }
 
 /// A check of the body of one definition in the room of a worker.
-const Stay = struct {
+pub const Stay = struct {
     room: *Room,
     ts: ty.Types,
     /// An outer check may have lent the worker its own interner.
     crate: ids.Crate,
     lender: ty.Types,
 
-    fn begin(q: *Worker, d: Def) A.Error!Stay {
+    pub fn begin(q: *Worker, d: Def) A.Error!Stay {
         const room = try Room.enter(q);
         defer {
             q.current = d.owner();
@@ -276,7 +277,7 @@ const Stay = struct {
         }
         return .{ .room = room, .ts = .{ .global = q.db.types.global, .local = &room.local }, .crate = q.current, .lender = q.types };
     }
-    fn end(s: Stay, q: *Worker) void {
+    pub fn end(s: Stay, q: *Worker) void {
         q.current = s.crate;
         q.types = s.lender;
         s.room.depth -= 1;
@@ -512,6 +513,7 @@ pub fn twice(q: *Worker, d: Def) bool {
 fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
         .judge = judged,
+        .contracts = b.h.contracts.len != 0,
         .graph = true,
         // The first graph takes this back where one serves both: whether it does is not asked for each body.
         .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
@@ -648,7 +650,7 @@ fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Che
     } else false;
     var w: squeeze.Writer = .{ .by = {}, .a = scratch };
     try w.one(Checked.Body, &kept);
-    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
+    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .has_contracts = kept.h.contracts.len != 0, .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
 
 /// The constants inside `d` that have a type from their use, in the order of the source.

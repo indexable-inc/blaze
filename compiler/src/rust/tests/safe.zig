@@ -627,3 +627,14 @@ test "rust.safety a function that became unsafe in 2024 is called as before by o
     try each(.rust2021, &older);
     try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
 }
+
+test "rust.contracts only a proved return bound removes caller arithmetic checks" {
+    const caller =
+        \\fn caller(n: u8) -> u8 { small(n) + 1 }
+        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    ;
+    try each(.blaze, &.{
+        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n % 10 }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n }", "arithmetic_may_overflow" },
+    });
+}

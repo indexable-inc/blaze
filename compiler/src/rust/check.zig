@@ -51,6 +51,7 @@ pub const Edit = struct {
 };
 
 pub const Fix = struct {
+    regression: bool = false,
     leaves: u32 = 0,
     adds: u32 = 0,
     producer: enum { imports, question, wrap, borrow, clone, other } = .other,
@@ -136,7 +137,7 @@ pub const Report = struct {
 };
 
 /// `nodes` are counted when the graph is not kept.
-pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
+pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false, findings: []const @import("body/contracts.zig").Finding = &.{} };
 pub const Outcome = union(enum) { ok, typed: []const bodies.stored.Checked.Fault, flow: flows.Fault };
 
 /// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
@@ -177,6 +178,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         },
     };
     cost.typed = true;
+    if (kept.has_contracts) cost.findings = (try @import("flow/contracts.zig").ask(q, d)).findings;
     if (depth == .types) return .ok;
     const flowed = now();
     const flow_meter = Meter.start(.thread);
@@ -375,6 +377,47 @@ const Lane = struct {
         return &.{};
     }
 
+    fn regression(l: *Lane, d: Def, call: S, index: u32, law: bool) ![]const Fix {
+        if (call.len == 0 or l.q.kind(d) != .fn_ or l.q.kind(l.q.parent(d) orelse return &.{}) != .module) return &.{};
+        const c = l.q.db.crates.forReport(d.crate);
+        const place = c.column(d, .place);
+        const view = c.view(place.buffer);
+        if (view.tokens.origin != .file) return &.{};
+        const f = l.q.node(d).item_fn;
+        if (f.flags.is_unsafe or f.flags.is_async or f.flags.is_gen or f.flags.variadic) return &.{};
+        const end = view.mate(@backingInt(c.ast(place.buffer).token(f.body)));
+        const last = try c.find(place, end) orelse return &.{};
+        if (last.expanded) return &.{};
+        const pos = last.offset + last.len;
+        const text = try std.fmt.allocPrint(l.keep, "\n\n#[test]\nfn {s}_contract_{d}() {{\n    {s}{s}{s};\n}}", .{ l.q.text(l.q.name(d)), index, if (law) "assert!(" else "let _ = ", call, if (law) ")" else "" });
+        const edits = try l.keep.alloc(Edit, 1);
+        edits[0] = .{ .file = last.file, .start = pos, .end = pos, .text = text };
+        const fixes = try l.keep.alloc(Fix, 1);
+        fixes[0] = .{ .name = "keep the failing call as a test", .kind = .choice, .edits = edits, .regression = true };
+        return fixes;
+    }
+
+    fn laws(l: *Lane, d: Def) !void {
+        if (l.q.kind(d) != .impl) return;
+        const c = l.q.db.crates.forReport(d.crate);
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
+        const scratch = l.scratch.allocator();
+        for (try @import("flow/contracts.zig").obligations(scratch, scratch, l.ts, &l.q, d)) |obligation| {
+            const f = obligation.finding;
+            if (f.evidence()) |e| if (e != .broken) continue;
+            const code: typed_tree.Code = if (f.call.len == 0) .unproved else .counterexample;
+            try l.faults.append(l.keep, .{
+                .cause = .{ .typed = code },
+                .state = code.state(),
+                .reason = if (f.call.len == 0)
+                    try std.fmt.allocPrint(l.keep, "could not evaluate trait law {s}", .{l.q.text(l.q.name(obligation.declaration))})
+                else
+                    try std.fmt.allocPrint(l.keep, "trait law fails for {s}", .{f.call}),
+                .at = .{ .crate = c, .place = c.column(d, .place) },
+            });
+        }
+    }
+
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates.forReport(d.crate);
         l.q.current = d.owner();
@@ -385,7 +428,26 @@ const Lane = struct {
             l.flow_ns += cost.flow_ns;
         }
         switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
-            .ok => l.checked += 1,
+            .ok => {
+                const before = l.faults.items.len;
+                for (cost.findings) |finding| {
+                    if (finding.proved) continue;
+                    if (finding.law) {
+                        // A trait declares the predicate. Each impl supplies its domain.
+                        if (l.q.parent(d)) |parent| if (l.q.kind(parent) == .trait) continue;
+                        if (finding.evidence()) |e| if (e != .broken) continue;
+                    }
+                    const code: typed_tree.Code = if (finding.call.len == 0) .unproved else .counterexample;
+                    try l.faults.append(l.keep, .{
+                        .cause = .{ .typed = code },
+                        .fixes = try l.regression(d, finding.call, finding.index, finding.law),
+                        .state = code.state(),
+                        .reason = if (finding.call.len == 0) try std.fmt.allocPrint(l.keep, "not proved, {d} inputs tried", .{finding.tried}) else try std.fmt.allocPrint(l.keep, "{s} fails for {s}", .{ if (finding.law) "law" else "postcondition", finding.call }),
+                        .at = .{ .crate = c, .place = finding.origin.place, .token = @backingInt(finding.origin.token) },
+                    });
+                }
+                if (l.faults.items.len == before) l.checked += 1;
+            },
             .typed => |fs| {
                 try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
                 for (fs) |f| try l.faults.append(l.keep, .{
@@ -507,7 +569,11 @@ const Shared = struct {
         if (record) |r| r.open();
         switch (ask) {
             .answer => l.q.answer(d) catch |err| l.guard(d, err),
-            .rule => inline for (rules) |pass| pass(&l.q, d) catch |err| l.guard(d, err),
+            .rule => {
+                inline for (rules) |pass| pass(&l.q, d) catch |err| l.guard(d, err);
+                if (l.q.faults.items.len == before and l.faults.items.len == faults)
+                    l.laws(d) catch |err| l.guard(d, err);
+            },
             .body => l.body(d) catch |err| l.guard(d, err),
         }
         const from = if (record) |r| r.close() else reads.Ref.none;
