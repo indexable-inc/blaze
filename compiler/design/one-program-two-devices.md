@@ -118,3 +118,48 @@ profile key, each cost term, winner and observed time if sampled. For example,
 Sample completed calls without duplicating work. As in
 [auto-perf](/packages/lir/auto-perf.md), merge samples into the next profile,
 keyed by body, compiler, driver, device and contract. Freeze it for replay.
+
+## Trial on the M5 Max
+
+**No stable size cutoff.** The faster median switched 6, 6 and 5 times
+respectively. Even the largest input split the vote. At 256 MiB scale took
+36.6–396.9 ms on CPU and 47.4–94.4 ms on GPU. These overlapping observations
+cannot establish a precise crossing or a reliable winner.
+
+This measures three [Map operations](/packages/gpu-emit/src/gpu.bl) through
+macOS Core Image, **not Blaze-generated code**. One CIColorKernel source per
+operation ran via a software context and a Metal device context. For each
+RGBAf pixel (0.25, 0.5, 0.75, 1), return vec4(E, 1) with E equal to
+`s.rgb * 0.5`, `s.rgb * s.rgb` or `exp(s.rgb)`. The control returns s.rgb.
+First and last pixels matched within 0.005 on every render. This checks gross
+errors only. No device trace or bitwise conformance test.
+
+🔅 Median µs, CPU/GPU, 18 CPU and 40 GPU cores available, framework chooses
+occupancy. Five serial pairs per square input, CPU first then reverse the
+order each pair. Load averages 108/144/160 at start and 112/143/159 at end.
+Time from applying the kernel through synchronous host bitmap completion,
+including binding overhead, staging and wait. Input construction and allocation
+excluded, intermediate caching disabled. Control estimates the whole handoff
+plus a trivial map. It cannot isolate dispatch. Keep the first sample at each
+new size, including any page faults.
+
+| Input | Scale | Square | Exp | Control |
+|---:|---:|---:|---:|---:|
+| 1 KiB | 611/709 | 1033/885 | 1453/1691 | 816/678 |
+| 4 KiB | 677/650 | 1261/452 | 1036/970 | 987/841 |
+| 16 KiB | 1049/1770 | 524/544 | 3002/9744 | 804/560 |
+| 64 KiB | 1110/1187 | 1136/855 | 2344/2712 | 498/422 |
+| 256 KiB | 1562/1126 | 1106/1229 | 1779/2492 | 1087/491 |
+| 1 MiB | 13623/1250 | 1429/1296 | 2021/11030 | 549/576 |
+| 4 MiB | 1866/2500 | 3319/2870 | 7784/2214 | 1742/1197 |
+| 16 MiB | 26726/6024 | 7676/5290 | 3522/21495 | 6007/3427 |
+| 64 MiB | 46228/13421 | 11338/22175 | 30654/21838 | 22128/24636 |
+| 256 MiB | 42906/66092 | 82648/79937 | 70825/40404 | 37669/46015 |
+
+🧊 On the same cores, median source construction via `kernelWithString`
+over five fresh entry names cost 497.9, 485.4 and 475.5 ms respectively.
+Additional first 1 KiB renders cost 20.0/14.9, 17.6/14.7 and 15.6/14.5 ms
+(CPU/GPU, alternating first device). Contexts already existed. Driver caches
+were uncontrolled and lazy compilation is inseparable from first use.
+Do not bake these framework costs into Blaze. Measure its emitted variants
+and resident chains before enabling automatic placement.
