@@ -13,7 +13,7 @@ fn site(bytes: &'static [u8]) -> Spec {
     m.set("build", Item::Program { path: "bin/site", bytes }).unwrap();
     m.set("network", Item::Setting { domain: "net.ipv4", key: "ip_forward", value: "1" }).unwrap();
     m.set("alias", Item::Link { path: "bin/http", target: "site" }).unwrap();
-    move m
+    m
 }
 
 #[test]

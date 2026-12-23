@@ -55,7 +55,7 @@ impl core::fmt::Write for Text {
 impl Text {
     fn new() -> Self { Self { bytes: [0; 4096], len: 0 } }
 
-    fn render<E>(mut self, args: core::fmt::Arguments<'_>) -> Result<&str, OutputError<E>> {
+    fn render<E>(mut self, move args: core::fmt::Arguments<'_>) -> Result<&str, OutputError<E>> {
         self.len = 0;
         self.write_fmt(args).map_err(|_| OutputError::TooLong)?;
         let bytes = self.bytes.get(..self.len).ok_or(OutputError::TooLong)?;
@@ -176,7 +176,7 @@ pub fn image<'a, const N: usize, B: core::alloc::Allocator + Clone>(
     machine: &Machine<'a, N>, move alloc: B,
 ) -> Result<blaze_own::Vec<u8, B>, ImageError<'a>> {
     machine.validate().map_err(ImageError::Invalid)?;
-    let mut host = Archive { writer: blaze_tar::Writer::new(), bytes: blaze_own::Vec::new_in(move alloc) };
+    let host = Archive { writer: blaze_tar::Writer::new(), bytes: blaze_own::Vec::new_in(move alloc) };
     let mut backend = Backend { os: Os::Linux, host };
     for d in machine.entries() {
         backend.files(d.item, true).map_err(ImageError::Output)?;

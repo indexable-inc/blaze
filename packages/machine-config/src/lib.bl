@@ -23,7 +23,7 @@ pub enum Key<'a> {
 
 impl<'a> Item<'a> {
     pub fn key(self) -> Key<'a> {
-        match *self {
+        match self {
             Item::User { name, .. } => Key::User(name),
             Item::Program { path, .. } | Item::File { path, .. }
             | Item::Link { path, .. } => Key::Path(path),
