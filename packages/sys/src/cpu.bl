@@ -35,7 +35,29 @@ impl crate::flags::Domain for CpuFeaturesDomain {
 /// other one is never set.
 pub type CpuFeatures = crate::flags::Flags<u64, CpuFeaturesDomain>;
 
+/// A whole byte loop. Keep the result independent of the block size, including
+/// a final short block. The caller supplies the machine facts once at entry.
+pub trait ByteKernel: Sized {
+    type Output;
+    fn run<const N: usize>(self) -> Self::Output;
+}
+
 impl CpuFeatures {
+    /// Choose a constant block size before entering the loop. These flags are
+    /// ordinary data that callers can construct, so they only choose a size.
+    /// They never authorize instructions outside the compilation target.
+    pub fn run_bytes<K: ByteKernel>(self, kernel: K) -> K::Output {
+        if self.contains(Self::AVX512F.with(Self::AVX512BW)) {
+            kernel.run::<64>()
+        } else if self.contains(Self::AVX2) {
+            kernel.run::<32>()
+        } else if self.contains(Self::NEON) || cfg!(target_arch = "x86_64") {
+            kernel.run::<16>()
+        } else {
+            kernel.run::<1>()
+        }
+    }
+
     /// x86-64 `SSSE3`.
     pub const SSSE3: Self = Self::from_bits(1 << 0);
     /// x86-64 `SSE4.1`.
@@ -454,29 +476,27 @@ mod x86 {
 mod tests {
     use super::{CpuFeatures, Cpuid, HWCAP, HWCAP2, OSXSAVE};
 
-    /// Each HWCAP bit is the kernel's (libc's constants on the target that has them) and maps
+    #[test]
+    fn byte_width_requires_byte_instructions() {
+        struct Width;
+        impl super::ByteKernel for Width {
+            type Output = usize;
+            fn run<const N: usize>(self) -> usize { N }
+        }
+        let base = if cfg!(target_arch = "x86_64") { 16 } else { 1 };
+        assert_eq!(CpuFeatures::NONE.run_bytes(Width), base);
+        assert_eq!(CpuFeatures::NEON.run_bytes(Width), 16);
+        let partial = CpuFeatures::AVX2.with(CpuFeatures::AVX512F);
+        assert_eq!(partial.run_bytes(Width), 32);
+        assert_eq!(partial.with(CpuFeatures::AVX512BW).run_bytes(Width), 64);
+    }
+
+    /// Each HWCAP bit is the kernel's (arm64 asm/hwcap.h) and maps
     /// to its one feature; no other bit sets anything.
     #[test]
     #[blaze::may(panic, alloc)]
     fn hwcap_bits_map_one_feature_each() {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let libcs: [(u64, u32); 10] = [
-                (libc::HWCAP_ASIMD, 1),
-                (libc::HWCAP_AES, 3),
-                (libc::HWCAP_PMULL, 4),
-                (libc::HWCAP_SHA1, 5),
-                (libc::HWCAP_SHA2, 6),
-                (libc::HWCAP_CRC32, 7),
-                (libc::HWCAP_ATOMICS, 8),
-                (libc::HWCAP_SHA3, 17),
-                (libc::HWCAP_SHA512, 21),
-                (libc::HWCAP_SVE, 22),
-            ];
-            for (libcs, bit) in libcs {
-                assert_eq!(libcs, 1 << bit);
-            }
-        }
+        assert_eq!(HWCAP.map(|(bit, _)| bit), [1, 3, 4, 5, 6, 7, 8, 17, 21, 22]);
         let mut seen = CpuFeatures::NONE;
         for (bit, feature) in HWCAP {
             assert_eq!(CpuFeatures::from_hwcap(1 << bit, 0), feature, "HWCAP bit {bit}");

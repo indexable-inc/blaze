@@ -242,7 +242,7 @@ mod uninit_tests {
     /// is the C `iovec` the libc crate has.
     #[test]
     fn a_receive_fills_uninitialized_room() {
-        assert_eq!(size_of::<IoSliceMut<'_>>(), size_of::<libc::iovec>());
+        assert_eq!(size_of::<IoSliceMut<'_>>(), 16 /* sys/uio.h, LP64 */);
         let [a, b] = ok(super::super::sock::socketpair(1, 1, 0)); // AF_UNIX, SOCK_STREAM
         assert_eq!(super::sendmsg(a.fd(), &[], MsgFlags::from_bits(super::MSG_ZEROCOPY)), Err(crate::Errno::Inval));
         assert_eq!(crate::linux::write(a.fd(), b"blaze"), Ok(5));

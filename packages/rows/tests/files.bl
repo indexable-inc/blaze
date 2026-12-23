@@ -10,11 +10,11 @@ fn check(ok: bool) {
 }
 
 #[derive(Default)]
-struct Table {
+type Table(
     lists: Cell<usize>,
     stats: Cell<usize>,
     broken: bool,
-}
+)
 
 impl Disk for &Table {
     type Handle = ();
@@ -276,7 +276,7 @@ fn io_neither_moves_nor_allows_other_tests_to_cross() {
     check(calls.get() == 4 && disk.lists.get() == 2 && disk.stats.get() == 8);
 }
 
-struct Generated(u64);
+type Generated(u64)
 
 impl Disk for Generated {
     type Handle = ();

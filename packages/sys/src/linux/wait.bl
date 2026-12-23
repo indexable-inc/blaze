@@ -355,13 +355,13 @@ mod shared_futex {
     use super::{FUTEX_WAIT_SHARED, FUTEX_WAKE_SHARED, futex_wait_shared, futex_wake_shared};
     use crate::{Errno, Timespec};
 
-    /// The shared operations are libc's `FUTEX_WAIT` and `FUTEX_WAKE`; a wait on a word that
+    /// The shared operations are linux/futex.h's `FUTEX_WAIT` and `FUTEX_WAKE`; a wait on a word that
     /// changed is `EAGAIN`, one that holds ends at its time, and a wake with no waiter wakes 0.
     #[test]
     #[blaze::may(panic, alloc)]
     fn a_shared_futex_waits_and_wakes() {
-        assert_eq!(FUTEX_WAIT_SHARED, ok(usize::try_from(libc::FUTEX_WAIT)));
-        assert_eq!(FUTEX_WAKE_SHARED, ok(usize::try_from(libc::FUTEX_WAKE)));
+        assert_eq!(FUTEX_WAIT_SHARED, 0);
+        assert_eq!(FUTEX_WAKE_SHARED, 1);
         let word = AtomicU32::new(5);
         assert_eq!(futex_wait_shared(&word, 4, None), Err(Errno::Again));
         let left = Timespec::from_duration(std::time::Duration::from_millis(2));
@@ -369,13 +369,13 @@ mod shared_futex {
         assert_eq!(futex_wake_shared(&word, u32::from_ne_bytes(i32::MAX.to_ne_bytes())), Ok(0));
     }
 
-    /// The shared bitset wait is libc's `FUTEX_WAIT_BITSET` without the private flag, and a
+    /// The shared bitset wait is linux/futex.h's `FUTEX_WAIT_BITSET` without the private flag, and a
     /// time already past ends it.
     #[test]
     #[blaze::may(panic, alloc)]
     fn a_shared_bitset_wait_ends_at_its_absolute_time() {
         use super::{ClockId, FUTEX_ANY, FUTEX_WAIT_BITSET_SHARED, clock_gettime, futex_wait_bitset_shared};
-        assert_eq!(FUTEX_WAIT_BITSET_SHARED, ok(usize::try_from(libc::FUTEX_WAIT_BITSET)));
+        assert_eq!(FUTEX_WAIT_BITSET_SHARED, 9);
         let word = AtomicU32::new(5);
         assert_eq!(futex_wait_bitset_shared(&word, 4, None, FUTEX_ANY), Err(Errno::Again));
         let past = ok(clock_gettime(ClockId::Monotonic));
@@ -385,30 +385,36 @@ mod shared_futex {
 
 #[cfg(test)]
 mod clock_ids {
+    // time.h and pthread.h, LP64 glibc.
+    unsafe extern "C" {
+        fn clock_getcpuclockid(pid: i32, clock: *mut i32) -> i32;
+        fn pthread_self() -> u64;
+        fn pthread_getcpuclockid(thread: u64, clock: *mut i32) -> i32;
+    }
     use super::ClockId;
 
     /// Each clock's number is libc's, and a process's CPU clock is the one
     /// `clock_getcpuclockid` hands back.
     #[test]
     #[blaze::may(panic, alloc)]
-    fn clock_numbers_are_libcs() {
+    fn clock_numbers_match_linux_time_h() {
         for (ours, theirs) in [
-            (ClockId::Realtime, libc::CLOCK_REALTIME),
-            (ClockId::Monotonic, libc::CLOCK_MONOTONIC),
-            (ClockId::ProcessCpu, libc::CLOCK_PROCESS_CPUTIME_ID),
-            (ClockId::ThreadCpu, libc::CLOCK_THREAD_CPUTIME_ID),
-            (ClockId::MonotonicRaw, libc::CLOCK_MONOTONIC_RAW),
-            (ClockId::MonotonicCoarse, libc::CLOCK_MONOTONIC_COARSE),
-            (ClockId::Boottime, libc::CLOCK_BOOTTIME),
+            (ClockId::Realtime, 0),
+            (ClockId::Monotonic, 1),
+            (ClockId::ProcessCpu, 2),
+            (ClockId::ThreadCpu, 3),
+            (ClockId::MonotonicRaw, 4),
+            (ClockId::MonotonicCoarse, 6),
+            (ClockId::Boottime, 7),
         ] {
             assert_eq!(ours.syscall_arg(), usize::from_ne_bytes(i64::from(theirs).to_ne_bytes()), "{ours:?}");
             assert_eq!(ours.raw(), theirs, "{ours:?}");
             assert_eq!(ours.id(), theirs, "{ours:?}");
         }
         let pid = crate::linux::getpid();
-        let mut theirs: libc::clockid_t = 0;
+        let mut theirs: i32 = 0;
         // SAFETY: `theirs` is a live clockid_t libc writes.
-        assert_eq!(unsafe { libc::clock_getcpuclockid(pid, &mut theirs) }, 0);
+        assert_eq!(unsafe { clock_getcpuclockid(pid, &mut theirs) }, 0);
         assert_eq!(ClockId::ProcessCpuOf(pid).syscall_arg(), usize::from_ne_bytes(i64::from(theirs).to_ne_bytes()));
         assert_eq!(ClockId::ProcessCpuOf(pid).raw(), theirs);
         assert!(super::clock_gettime(ClockId::ProcessCpuOf(pid)).is_ok());
@@ -420,9 +426,9 @@ mod clock_ids {
     #[blaze::may(panic, alloc)]
     fn a_threads_cpu_clock_by_tid_is_glibcs() {
         let tid = crate::linux::sample::gettid();
-        let mut theirs: libc::clockid_t = 0;
+        let mut theirs: i32 = 0;
         // SAFETY: the calling thread's own handle, and a live clockid_t libc writes.
-        assert_eq!(unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut theirs) }, 0);
+        assert_eq!(unsafe { pthread_getcpuclockid(pthread_self(), &mut theirs) }, 0);
         assert_eq!(ClockId::ThreadCpuOf(tid).id(), theirs);
         assert!(super::clock_gettime(ClockId::ThreadCpuOf(tid)).is_ok());
     }

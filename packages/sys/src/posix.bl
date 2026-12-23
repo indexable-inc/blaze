@@ -14,8 +14,8 @@
 //!
 //! Each item says what it replaces (`/// replaces libc::sigaction`), so a port greps
 //! `replaces libc::<name>`. A `#[repr(C)]` type carries a const assertion of its size,
-//! alignment and the offsets the tree reads; `tests` in each area compares them, and every
-//! constant, with the `libc` crate's own, once, and goes with that dev-dependency.
+//! alignment and the offsets the tree reads. Tests compare with target header
+//! values and call the platform library directly for behavior.
 
 pub mod io;
 pub mod net;
@@ -74,9 +74,8 @@ fn c_error_numbers_preserve_both_bytes_and_reject_overflow() {
 
 #[cfg(test)]
 #[track_caller]
-fn same_shape<A, B>() {
-    assert_eq!(core::mem::size_of::<A>(), core::mem::size_of::<B>());
-    assert_eq!(core::mem::align_of::<A>(), core::mem::align_of::<B>());
+fn layout<T>(bytes: usize, alignment: usize) {
+    assert_eq!((size_of::<T>(), align_of::<T>()), (bytes, alignment), "{}", core::any::type_name::<T>());
 }
 
 #[cfg(test)]

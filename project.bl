@@ -9,7 +9,6 @@ uses: (
     harfrust: "0.14.0",
     icu_properties: "2.3.0",
     icu_segmenter: "2.3.0",
-    libc: "0.2.191",
     "libsqlite3-sys": (version: "0.39.1", features: ["bundled"]),
     objc2: "0.6.5",
     "objc2-app-kit": "0.3.2",

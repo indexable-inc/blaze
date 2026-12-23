@@ -13,10 +13,10 @@ pub trait Storage {
 }
 
 /// A dedicated, trusted local directory. Keep its path stable while in use.
-pub struct Disk {
+pub type Disk(
     root: PathBuf,
     sync: bool,
-}
+)
 
 impl Disk {
     pub fn new(move root: PathBuf, sync: bool) -> Self {

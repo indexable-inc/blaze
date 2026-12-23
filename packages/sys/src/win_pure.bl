@@ -10,7 +10,7 @@
 use core::mem::size_of;
 
 use crate::fs_watch::{WatchEvent, WatchEventKind, WatchToken};
-use crate::{CoreTicks, Errno, Timespec, u32_to_usize, u128_from_u64, usize_to_u64};
+use crate::{CoreTicks, Errno, Timespec, u16_to_u32, u16_to_usize, u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
 
 /// 4 KiB page size used for WHPX guest-physical address and host RAM alignment.
 pub const WHPX_PAGE_SIZE: u64 = 4096;
@@ -249,10 +249,8 @@ pub fn parse_windows_notify_buffer(
     const HEADER_BYTES: usize = 12; // NextEntryOffset (u32) + Action (u32) + FileNameLength (u32)
     let mut offset: usize = 0;
     let mut written: usize = 0;
-    let max_records = buf.len() / HEADER_BYTES;
-    let mut steps: usize = 0;
-
-    while steps < max_records && written < out.len() {
+    // Each next offset is at least name_end, so each event consumes a full header.
+    for dst in out.iter_mut() {
         let Some(end) = offset.checked_add(HEADER_BYTES) else {
             break;
         };
@@ -275,10 +273,9 @@ pub fn parse_windows_notify_buffer(
         }
 
         let (kind, needs_rearm) = map_windows_file_action(action);
-        if let Some(dst) = out.get_mut(written) {
-            *dst = WatchEvent { token, kind, needs_rearm };
-            written = written.wrapping_add(1);
-        }
+        let Some(next) = written.checked_add(1) else { break };
+        *dst = WatchEvent { token, kind, needs_rearm };
+        written = next;
 
         if next_entry_offset == 0 {
             break;
@@ -291,7 +288,6 @@ pub fn parse_windows_notify_buffer(
             break;
         }
         offset = next_off;
-        steps = steps.wrapping_add(1);
     }
 
     written
@@ -382,28 +378,29 @@ pub fn utf16_to_utf8(src: &[u16], dst: &mut [u8]) -> Result<usize, Utf16DecodeEr
                 return Err(Utf16DecodeError::InvalidSurrogate);
             }
             rest = after_low;
-            let hi_part = u32::from(unit.wrapping_sub(0xD800)) << 10;
-            let lo_part = u32::from(low.wrapping_sub(0xDC00));
-            0x0001_0000u32.wrapping_add(hi_part | lo_part)
+            // Each surrogate contributes ten payload bits. The largest pair is U+10FFFF.
+            let high = u16_to_u32(unit & 0x03ff).checked_mul(1024).ok_or(Utf16DecodeError::InvalidSurrogate)?;
+            let payload = high | u16_to_u32(low & 0x03ff);
+            payload.checked_add(0x10000).ok_or(Utf16DecodeError::InvalidSurrogate)?
         } else if (0xDC00..=0xDFFF).contains(&unit) {
             return Err(Utf16DecodeError::InvalidSurrogate);
         } else {
-            u32::from(unit)
+            u16_to_u32(unit)
         };
 
         if cp <= 0x7F {
             push_utf8_byte(dst, &mut pos, low_u8_u32(cp))?;
         } else if cp <= 0x7FF {
-            push_utf8_byte(dst, &mut pos, 0xC0 | low_u8_u32(cp >> 6))?;
+            push_utf8_byte(dst, &mut pos, 0xC0 | low_u8_u32(cp.unbounded_shr(6)))?;
             push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32(cp & 0x3F))?;
         } else if cp <= 0xFFFF {
-            push_utf8_byte(dst, &mut pos, 0xE0 | low_u8_u32(cp >> 12))?;
-            push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32((cp >> 6) & 0x3F))?;
+            push_utf8_byte(dst, &mut pos, 0xE0 | low_u8_u32(cp.unbounded_shr(12)))?;
+            push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32(cp.unbounded_shr(6) & 0x3F))?;
             push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32(cp & 0x3F))?;
         } else {
-            push_utf8_byte(dst, &mut pos, 0xF0 | low_u8_u32(cp >> 18))?;
-            push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32((cp >> 12) & 0x3F))?;
-            push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32((cp >> 6) & 0x3F))?;
+            push_utf8_byte(dst, &mut pos, 0xF0 | low_u8_u32(cp.unbounded_shr(18)))?;
+            push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32(cp.unbounded_shr(12) & 0x3F))?;
+            push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32(cp.unbounded_shr(6) & 0x3F))?;
             push_utf8_byte(dst, &mut pos, 0x80 | low_u8_u32(cp & 0x3F))?;
         }
     }
@@ -545,7 +542,7 @@ pub fn parse_pe_header_bounds(prefix: &[u8]) -> Option<(usize, u32, u32)> {
     }
     let coff_off = pe_off.checked_add(4)?;
     let num_sections = pe_le_u16_at(prefix, coff_off.checked_add(2)?)?;
-    let size_of_opt = usize::from(pe_le_u16_at(prefix, coff_off.checked_add(16)?)?);
+    let size_of_opt = u16_to_usize(pe_le_u16_at(prefix, coff_off.checked_add(16)?)?);
     if size_of_opt < PE_OPT_HEADER_COMMON_PREFIX {
         return None;
     }
@@ -565,7 +562,7 @@ pub fn parse_pe_header_bounds(prefix: &[u8]) -> Option<(usize, u32, u32)> {
     {
         return None;
     }
-    let sec_bytes = usize::from(num_sections).checked_mul(PE_SECTION_HEADER_SIZE)?;
+    let sec_bytes = u16_to_usize(num_sections).checked_mul(PE_SECTION_HEADER_SIZE)?;
     let min_headers = opt_off.checked_add(size_of_opt)?.checked_add(sec_bytes)?;
     if u32_to_usize(size_of_headers) < min_headers {
         return None;
@@ -585,7 +582,7 @@ pub fn parse_pe_header_info(headers: &[u8]) -> Option<PeHeaderInfo> {
     let machine = pe_le_u16_at(headers, coff_off)?;
     let num_sections = pe_le_u16_at(headers, coff_off.checked_add(2)?)?;
     let time_date_stamp = pe_le_u32_at(headers, coff_off.checked_add(4)?)?;
-    let size_of_opt = usize::from(pe_le_u16_at(headers, coff_off.checked_add(16)?)?);
+    let size_of_opt = u16_to_usize(pe_le_u16_at(headers, coff_off.checked_add(16)?)?);
     let characteristics = pe_le_u16_at(headers, coff_off.checked_add(18)?)?;
 
     let opt_off = coff_off.checked_add(PE_COFF_HEADER_SIZE)?;
@@ -624,10 +621,10 @@ pub fn parse_pe_header_info(headers: &[u8]) -> Option<PeHeaderInfo> {
 
     // Fold every 40-byte IMAGE_SECTION_HEADER deterministically into an 8-byte summary.
     let sections_offset = opt_end;
-    let mut fold: u64 = u64::from(magic)
+    let mut fold: u64 = u32_to_u64(u16_to_u32(magic))
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ u64::from(size_of_headers).rotate_left(17);
-    for idx in 0..usize::from(num_sections) {
+        ^ u32_to_u64(size_of_headers).rotate_left(17);
+    for idx in 0..u16_to_usize(num_sections) {
         let sec = sections_offset.checked_add(idx.checked_mul(PE_SECTION_HEADER_SIZE)?)?;
         for word_idx in 0..5usize {
             let word = pe_le_u64_at(headers, sec.checked_add(word_idx.checked_mul(8)?)?)?;
@@ -679,7 +676,7 @@ impl PeHeaderInfo {
         if end <= self.size_of_headers {
             return true;
         }
-        for idx in 0..usize::from(self.num_sections) {
+        for idx in 0..u16_to_usize(self.num_sections) {
             let Some(sec_mul) = idx.checked_mul(PE_SECTION_HEADER_SIZE) else {
                 return false;
             };
@@ -721,7 +718,7 @@ impl PeHeaderInfo {
         if end <= self.size_of_headers {
             return Some(u32_to_usize(rva));
         }
-        for idx in 0..usize::from(self.num_sections) {
+        for idx in 0..u16_to_usize(self.num_sections) {
             let sec = self.sections_offset.checked_add(idx.checked_mul(PE_SECTION_HEADER_SIZE)?)?;
             let vaddr = pe_le_u32_at(headers, sec.checked_add(12)?)?;
             let rsize = pe_le_u32_at(headers, sec.checked_add(16)?)?;
@@ -793,7 +790,7 @@ pub fn parse_pe_build_id(image: &[u8]) -> Option<PeBuildId> {
     let debug_end = u32_to_usize(debug_end_rva);
     let debug_dir = image.get(debug_start..debug_end)?;
 
-    let count = (debug_dir.len() / PE_DEBUG_DIRECTORY_SIZE).min(PE_MAX_DEBUG_ENTRIES);
+    let count = debug_dir.len().checked_div(PE_DEBUG_DIRECTORY_SIZE)?.min(PE_MAX_DEBUG_ENTRIES);
     for idx in 0..count {
         let entry = parse_pe_debug_entry(debug_dir, idx)?;
         if entry.kind != IMAGE_DEBUG_TYPE_CODEVIEW {
@@ -833,7 +830,7 @@ pub fn parse_pe_file_build_id(file: &[u8]) -> Option<PeBuildId> {
     let debug_end = debug_file_off.checked_add(u32_to_usize(info.debug_size))?;
     let debug_dir = file.get(debug_file_off..debug_end)?;
 
-    let count = (debug_dir.len() / PE_DEBUG_DIRECTORY_SIZE).min(PE_MAX_DEBUG_ENTRIES);
+    let count = debug_dir.len().checked_div(PE_DEBUG_DIRECTORY_SIZE)?.min(PE_MAX_DEBUG_ENTRIES);
     for idx in 0..count {
         let entry = parse_pe_debug_entry(debug_dir, idx)?;
         if entry.kind != IMAGE_DEBUG_TYPE_CODEVIEW {
@@ -1221,6 +1218,10 @@ mod tests {
             panic!("Unicode encodes");
         };
         assert_eq!(core::str::from_utf8(&out[..n2]), Ok("é中🦀"));
+
+        let mut endpoints = [0u8; 8];
+        assert!(utf16_to_utf8(&[0xD800, 0xDC00, 0xDBFF, 0xDFFF], &mut endpoints) == Ok(8));
+        assert_eq!(endpoints, [0xF0, 0x90, 0x80, 0x80, 0xF4, 0x8F, 0xBF, 0xBF]);
 
         // Exact-fit buffer succeeds; 1 byte short fails with BufferTooSmall.
         let mut exact = [0u8; 9];

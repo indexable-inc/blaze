@@ -70,10 +70,10 @@ fn user_delimiters() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Row {
+type Row(
     after: crate::State,
     spans: [(usize, usize, &'static str); 32],
-}
+)
 
 fn row(lang: &crate::Language, source: &str, incoming: crate::State) -> Row {
     let mut spans = [(0, 0, ""); 32];

@@ -1,0 +1,238 @@
+//! One handle per pinned signature table, one race per called function.
+//! Route verified store completions by job. A cancelled job may reply
+//! late. Its cancellation includes the transfer but keeps partial bytes.
+
+sealed type Import(
+    table: crate::Digest,
+    ready: bool,
+)
+
+#[derive(Clone, Copy)]
+pub type Function(
+    pub source: crate::Digest,
+    /// Computed locally from definition, compiler, machine and options.
+    pub input: crate::Digest,
+)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Permission {
+    Attested(crate::trust::Verified) |
+    Explicit(input: crate::Digest, output: crate::Digest)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Action {
+    FetchSignatures(crate::Digest) |
+    FetchSource(crate::Digest) |
+    FetchNative(output: crate::Digest, delay_ms: u32) |
+    Build(source: crate::Digest, input: crate::Digest) |
+    /// Cancel the other job, including any timer and in-flight transfer.
+    Ready(output: crate::Digest, assumption: Option<Permission>) |
+    Failed |
+    Reproduced |
+    Alarm(expected: crate::Digest, actual: crate::Digest) |
+    Wait
+}
+
+impl Import {
+    pub fn new(table: crate::Digest) -> (Self, Action) {
+        (Self { table, ready: false }, Action::FetchSignatures(table))
+    }
+
+    pub fn signatures_ready(mut self, digest: crate::Digest) -> bool {
+        if digest != self.table { return false; }
+        self.ready = true;
+        true
+    }
+
+    /// Reading and inlining always ask for a single definition.
+    pub fn read(self, function: Function) -> Action {
+        if !self.ready { return Action::Wait; }
+        Action::FetchSource(function.source)
+    }
+
+    /// Supply None for a missing machine, release or verified statement.
+    pub fn call(self, function: Function, permission: Option<Permission>) -> Option<(Race, Action)> {
+        if !self.ready { return None; }
+        let mut race = Race {
+            function,
+            remote: None,
+            local: Local::Delayed,
+            audit: Audit::None,
+            done: false,
+        };
+        if let Some(proof) = permission {
+            let (input, output) = match proof {
+                Permission::Attested(v) => (v.input, v.output),
+                Permission::Explicit { input, output } => (input, output),
+            };
+            if function.input == input {
+                race.remote = Some((output, proof));
+                return Some((race, Action::FetchNative { output, delay_ms: 25 }));
+            }
+        }
+        let action = race.start();
+        Some((race, action))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub type Event {
+    DelayElapsed |
+    NativeReady(crate::Digest) |
+    NativeFailed |
+    Built(crate::Digest) |
+    BuildFailed |
+    Idle |
+    AuditBuilt(crate::Digest) |
+    AuditFailed
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+type Local { Delayed | Running | Failed }
+
+#[derive(Clone, Copy)]
+type Audit { None | Pending(crate::Digest) | Running(crate::Digest) }
+
+sealed type Race(
+    function: Function,
+    remote: Option<(crate::Digest, Permission)>,
+    local: Local,
+    audit: Audit,
+    done: bool,
+)
+
+impl Race {
+    fn build(self) -> Action {
+        Action::Build { source: self.function.source, input: self.function.input }
+    }
+
+    fn start(mut self) -> Action {
+        match self.local {
+            Local::Delayed => {
+                self.local = Local::Running;
+                self.build()
+            }
+            Local::Running => Action::Wait,
+            Local::Failed => {
+                if self.remote.is_some() { return Action::Wait; }
+                self.done = true;
+                Action::Failed
+            }
+        }
+    }
+
+    pub fn step(mut self, move event: Event) -> Action {
+        if self.done { return self.audit_step(event); }
+        match event {
+            Event::DelayElapsed => self.start(),
+            Event::NativeReady(output) => {
+                let Some((expected, proof)) = self.remote.take() else { return Action::Wait };
+                if output != expected { return self.start(); }
+                self.done = true;
+                self.audit = Audit::Pending(output);
+                Action::Ready { output, assumption: Some(proof) }
+            }
+            Event::NativeFailed => {
+                self.remote = None;
+                self.start()
+            }
+            Event::Built(output) => {
+                if self.local != Local::Running { return Action::Wait; }
+                self.done = true;
+                Action::Ready { output, assumption: None }
+            }
+            Event::BuildFailed => {
+                if self.local != Local::Running { return Action::Wait; }
+                self.local = Local::Failed;
+                self.start()
+            }
+            Event::Idle | Event::AuditBuilt(_) | Event::AuditFailed => Action::Wait,
+        }
+    }
+
+    fn audit_step(mut self, move event: Event) -> Action {
+        match event {
+            Event::Idle => {
+                let Audit::Pending(expected) = self.audit else { return Action::Wait };
+                self.audit = Audit::Running(expected);
+                self.build()
+            }
+            Event::AuditBuilt(actual) => {
+                let Audit::Running(expected) = self.audit else { return Action::Wait };
+                let expected = expected.clone();
+                self.audit = Audit::None;
+                if actual == expected { Action::Reproduced } else { Action::Alarm { expected, actual } }
+            }
+            Event::AuditFailed => {
+                if let Audit::Running(expected) = self.audit {
+                    self.audit = Audit::Pending(expected);
+                }
+                Action::Wait
+            }
+            Event::DelayElapsed | Event::NativeReady(_) | Event::NativeFailed |
+            Event::Built(_) | Event::BuildFailed => Action::Wait,
+        }
+    }
+}
+
+#[test]
+fn force_each_winner_and_deliver_the_cancelled_reply() {
+    let (mut package, first) = Import::new([1; 32]);
+    // Simulate compiling a constant sum to a one-byte result.
+    let source = [0u8, 2, 5];
+    let function = Function { source: blaze_blake3::hash(&source), input: [3; 32] };
+    let build = Action::Build { source: function.source, input: function.input };
+    assert_eq!(first, Action::FetchSignatures([1; 32]));
+    assert!(!package.signatures_ready([0; 32]));
+    assert!(package.call(function, None).is_none());
+    assert!(package.signatures_ready([1; 32]));
+    assert_eq!(package.read(function), Action::FetchSource(function.source));
+    let output = blaze_blake3::hash(&[0, 7]);
+    let proof = Permission::Attested(crate::trust::Verified {
+        input: function.input, output, signer: [8; 32],
+    });
+    for remote_first in [false, true] {
+        let (mut race, request) = package.call(function, Some(proof)).unwrap();
+        assert_eq!(request, Action::FetchNative { output, delay_ms: 25 });
+        assert_eq!(race.step(Event::DelayElapsed), build);
+        let local = Event::Built(blaze_blake3::hash(&[0, source[1] + source[2]]));
+        let remote = Event::NativeReady(output);
+        if remote_first {
+            assert_eq!(race.step(remote), Action::Ready { output, assumption: Some(proof) });
+            assert_eq!(race.step(local), Action::Wait);
+            assert_eq!(race.step(Event::Idle), build);
+            assert_eq!(race.step(Event::AuditBuilt(output)), Action::Reproduced);
+        } else {
+            assert_eq!(race.step(local), Action::Ready { output, assumption: None });
+            assert_eq!(race.step(remote), Action::Wait);
+            assert_eq!(race.step(Event::Idle), Action::Wait);
+        }
+    }
+}
+
+#[test]
+fn missing_wrong_or_lost_native_uses_source_and_a_lying_builder_raises_alarm() {
+    let (mut package, _) = Import::new([1; 32]);
+    assert!(package.signatures_ready([1; 32]));
+    let function = Function { source: [2; 32], input: [3; 32] };
+    let build = Action::Build { source: function.source, input: function.input };
+    let output = [4; 32];
+    let actual = [5; 32];
+    let wrong = Permission::Explicit { input: [6; 32], output };
+    assert_eq!(package.call(function, None).unwrap().1, build);
+    assert_eq!(package.call(function, Some(wrong)).unwrap().1, build);
+    let proof = Permission::Explicit { input: function.input, output };
+    for loss in [Event::NativeFailed, Event::NativeReady(actual)] {
+        let (mut race, _) = package.call(function, Some(proof)).unwrap();
+        assert_eq!(race.step(loss), build);
+        assert_eq!(race.step(Event::NativeReady(output)), Action::Wait);
+        assert_eq!(race.step(Event::Built(actual)), Action::Ready { output: actual, assumption: None });
+    }
+    let (mut race, _) = package.call(function, Some(proof)).unwrap();
+    assert_eq!(race.step(Event::NativeReady(output)), Action::Ready { output, assumption: Some(proof) });
+    assert_eq!(race.step(Event::Idle), build);
+    assert_eq!(race.step(Event::AuditFailed), Action::Wait);
+    assert_eq!(race.step(Event::Idle), build);
+    assert_eq!(race.step(Event::AuditBuilt(actual)), Action::Alarm { expected: output, actual });
+}

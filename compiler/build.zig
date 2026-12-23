@@ -160,7 +160,7 @@ fn buildBlaze(b: *std.Build) void {
     lists.has_side_effects = true;
     structure.dependOn(&lists.step);
     // main runs the tests after the merge, so a change waits only for this.
-    const quick = b.step("quick", "What a pull request must pass: format, layers and type checks for every system, no compiler test");
+    const quick = b.step("quick", "Format, layers, cross-system type checks and a short cache simulation");
     quick.dependOn(check);
     quick.dependOn(&b.addRunArtifact(converter_tests).step);
     quick.dependOn(dev_tests);
@@ -209,6 +209,21 @@ fn buildBlaze(b: *std.Build) void {
         check.dependOn(&suite_check.step);
         // Without a filter test_runner.zig leaves the hardware tests out.
         const correctness = comptime std.mem.eql(u8, step, "test");
+        if (correctness) {
+            const simulation = "rust.world cache simulation";
+            const smoke = b.addTest(.{
+                .name = "cache-smoke",
+                .root_module = tests,
+                .filters = &.{simulation},
+                .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+            });
+            smoke.stack_size = stack_bytes;
+            const smoke_run = b.addRunArtifact(smoke);
+            smoke_run.addArg("--one=" ++ simulation);
+            smoke_run.setEnvironmentVariable("BLAZE_EDIT_FUEL", "8");
+            smoke_run.setEnvironmentVariable("BLAZE_SEED", "5087");
+            quick.dependOn(&smoke_run.step);
+        }
         const selected: []const []const u8 = if (filters.len != 0 or correctness) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,

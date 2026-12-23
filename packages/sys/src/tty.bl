@@ -18,6 +18,30 @@ use crate::{Errno, Fd, Unbuilt, WindowSize};
 #[cfg(unix)]
 use crate::posix::io::OwnedFd;
 
+/// `TIOCSWINSZ` (sys/ttycom.h): `_IOW('t', 103, struct winsize)`.
+#[cfg(target_os = "macos")]
+const TIOCSWINSZ: core::ffi::c_ulong = 0x8008_7467;
+
+/// `TIOCGETA` (sys/ttycom.h): `_IOR('t', 19, struct termios)`.
+#[cfg(target_os = "macos")]
+const TIOCGETA: core::ffi::c_ulong = 0x4048_7413;
+
+/// `TIOCSETA` (sys/ttycom.h): `_IOW('t', 20, struct termios)` (`TCSANOW`).
+#[cfg(target_os = "macos")]
+const TIOCSETA: core::ffi::c_ulong = 0x8048_7414;
+
+/// `TIOCPTYUNLK` (sys/ttycom.h): `_IO('t', 82)`.
+#[cfg(target_os = "macos")]
+const TIOCPTYUNLK: core::ffi::c_ulong = 0x2000_7452;
+
+/// `TIOCPTYGNAME` (sys/ttycom.h): `_IOC(IOC_OUT, 't', 83, 128)`.
+#[cfg(target_os = "macos")]
+const TIOCPTYGNAME: core::ffi::c_ulong = 0x4080_7453;
+
+/// `TIOCPTYGRANT` (sys/ttycom.h): `_IO('t', 84)`.
+#[cfg(target_os = "macos")]
+const TIOCPTYGRANT: core::ffi::c_ulong = 0x2000_7454;
+
 /// Why a PTY or terminal control operation failed (Rule 3, Rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TtyError {
@@ -370,8 +394,6 @@ pub fn get_winsize(fd: Fd) -> Result<WindowSize, TtyError> {
 pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
     #[cfg(target_os = "macos")]
     {
-        /// `TIOCSWINSZ` (sys/ttycom.h): `_IOW('t', 103, struct winsize)`.
-        const TIOCSWINSZ: core::ffi::c_ulong = 0x8008_7467;
         let mut ws = crate::types::Winsize {
             rows: size.rows,
             cols: size.cols,
@@ -414,8 +436,6 @@ pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
 pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
     #[cfg(target_os = "macos")]
     {
-        /// `TIOCGETA` (sys/ttycom.h): `_IOR('t', 19, struct termios)`.
-        const TIOCGETA: core::ffi::c_ulong = 0x4048_7413;
         let mut t = Termios::ZEROED;
         // SAFETY: `TIOCGETA` writes one 72-byte Darwin `struct termios` into `t`.
         let said = unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), TIOCGETA, core::ptr::addr_of_mut!(t).cast()) };
@@ -469,8 +489,6 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
 pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
     #[cfg(target_os = "macos")]
     {
-        /// `TIOCSETA` (sys/ttycom.h): `_IOW('t', 20, struct termios)` (`TCSANOW`).
-        const TIOCSETA: core::ffi::c_ulong = 0x8048_7414;
         let mut copy = *termios;
         // SAFETY: `TIOCSETA` reads one 72-byte Darwin `struct termios` and retains no pointer.
         let said = unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), TIOCSETA, core::ptr::addr_of_mut!(copy).cast()) };
@@ -518,12 +536,6 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
     #[cfg(target_os = "macos")]
     {
         use crate::posix::io::{CWD, OpenFlags, openat, set_nonblocking};
-        /// `TIOCPTYUNLK` (sys/ttycom.h): `_IO('t', 82)`.
-        const TIOCPTYUNLK: core::ffi::c_ulong = 0x2000_7452;
-        /// `TIOCPTYGNAME` (sys/ttycom.h): `_IOC(IOC_OUT, 't', 83, 128)`.
-        const TIOCPTYGNAME: core::ffi::c_ulong = 0x4080_7453;
-        /// `TIOCPTYGRANT` (sys/ttycom.h): `_IO('t', 84)`.
-        const TIOCPTYGRANT: core::ffi::c_ulong = 0x2000_7454;
 
         let open_flags = OpenFlags::READ_WRITE
             .with(OpenFlags::NO_CONTROLLING_TTY)
@@ -617,6 +629,7 @@ mod tests {
     use super::Termios;
 
     #[test]
+<<<<<<< HEAD
     #[blaze::may(panic, alloc)]
     fn darwin_termios_layout_and_ioctls_match_libc() {
         assert_eq!(core::mem::size_of::<Termios>(), core::mem::size_of::<libc::termios>());
@@ -626,6 +639,30 @@ mod tests {
         assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK));
         assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME));
         assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT));
+||||||| d8e1c1bbdb
+    fn darwin_termios_layout_and_ioctls_match_libc() {
+        assert_eq!(core::mem::size_of::<Termios>(), core::mem::size_of::<libc::termios>());
+        assert_eq!(0x8008_7467u64, u64::from(libc::TIOCSWINSZ));
+        assert_eq!(0x4048_7413u64, u64::from(libc::TIOCGETA));
+        assert_eq!(0x8048_7414u64, u64::from(libc::TIOCSETA));
+        assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK));
+        assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME));
+        assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT));
+=======
+    fn darwin_termios_layout_and_ioctls_match_headers() {
+        // sys/termios.h and sys/ioccom.h. The request encodes direction,
+        // payload size, group and ordinal in that order.
+        assert_eq!(core::mem::size_of::<Termios>(), 72);
+        let request = |direction: u64, bytes: u64, number: u64| {
+            (direction << 29) | (bytes << 16) | (u64::from(b't') << 8) | number
+        };
+        assert_eq!(super::TIOCSWINSZ, request(4, 8, 103));
+        assert_eq!(super::TIOCGETA, request(2, 72, 19));
+        assert_eq!(super::TIOCSETA, request(4, 72, 20));
+        assert_eq!(super::TIOCPTYUNLK, request(1, 0, 82));
+        assert_eq!(super::TIOCPTYGNAME, request(2, 128, 83));
+        assert_eq!(super::TIOCPTYGRANT, request(1, 0, 84));
+>>>>>>> origin/main
     }
 
     /// Real OS PTY allocation (`/dev/ptmx`) requires device access outside the default Seatbelt

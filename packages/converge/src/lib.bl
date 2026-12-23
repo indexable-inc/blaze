@@ -13,11 +13,11 @@ pub trait Merge: Sized + PartialEq {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Law {
-    Order,
-    Grouping,
-    Repetition,
-    Allocation(own::AllocFailure),
+pub type Law {
+    Order |
+    Grouping |
+    Repetition |
+    Allocation(own::AllocFailure)
 }
 
 impl From<own::AllocFailure> for Law {
@@ -35,9 +35,9 @@ pub fn laws<T: Merge>(a: &T, b: &T, c: &T) -> Result<(), Law> {
 
 /// A lower bound in the join order is preserved by every subsequent join.
 /// Arbitrary predicates still require contact, even when local checks pass.
-pub enum Claim<T> {
-    Includes(T),
-    Check(fn(&T) -> bool),
+pub type Claim<T> {
+    Includes(T) |
+    Check(fn(&T) -> bool)
 }
 
 impl<T: Merge> Claim<T> {
@@ -60,10 +60,10 @@ fn first_unsupported<T>(claims: &[Claim<T>]) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OfflineError {
-    NeedsContact(usize),
-    BrokenClaim(usize),
-    Allocation(own::AllocFailure),
+pub type OfflineError {
+    NeedsContact(usize) |
+    BrokenClaim(usize) |
+    Allocation(own::AllocFailure)
 }
 
 /// The function can only submit a join, never a replacement or mail.
@@ -89,18 +89,18 @@ pub fn offline<T: Merge, I>(
 /// Lamport time, then writer id. Advance past every observed tick before
 /// writing. Never reuse a pair, even after restart. No wall clock is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Stamp {
+pub type Stamp(
     pub tick: u64,
     pub replica: u64,
-}
+)
 
 /// The transaction history retains the losing write. Keep a Log when
 /// replicas also need to exchange that history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Latest<T> {
+pub type Latest<T>(
     pub stamp: Stamp,
     pub value: T,
-}
+)
 
 impl<T: Clone + Ord> Merge for Latest<T> {
     fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {
@@ -109,7 +109,7 @@ impl<T: Clone + Ord> Merge for Latest<T> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Map<'a,K,V>(persistent::Tree<'a,K,V>);
+pub type Map<'a,K,V>(persistent::Tree<'a,K,V>)
 
 impl<'a,K: Copy + Ord,V: Copy + PartialEq> PartialEq for Map<'a,K,V> {
     fn eq(self, other: Self) -> bool { self.0.iter().eq(other.0.iter()) }
@@ -142,7 +142,7 @@ impl<'a,K: Copy + Ord,V: Copy + Merge> Merge for Map<'a,K,V> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Present;
+pub type Present()
 
 impl Merge for Present {
     fn joined(self, _other: Self) -> Result<Self, own::AllocFailure> { Ok(self) }
@@ -151,7 +151,7 @@ impl Merge for Present {
 pub type Grow<'a,T> = Map<'a,T, Present>;
 
 impl<'a,T: Copy + Ord> Map<'a,T, Present> {
-    pub fn insert(mut self, value: T) -> Result<(), own::AllocFailure> { self.put(value, Present) }
+    pub fn insert(mut self, value: T) -> Result<(), own::AllocFailure> { self.put(value, Present()) }
 
     pub fn contains(self, value: T) -> bool { self.get(value).is_some() }
 }
@@ -166,7 +166,7 @@ impl<'a,T: Copy + Ord> Map<'a,Latest<T>, Present> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Component(u64);
+pub type Component(u64)
 
 impl Merge for Component {
     fn joined(self, other: Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0.max(other.0))) }
@@ -177,7 +177,7 @@ impl Merge for Component {
 pub type Counter<'a> = Map<'a,u64, Component>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CountError { Overflow, Allocation(own::AllocFailure) }
+pub type CountError { Overflow | Allocation(own::AllocFailure) }
 
 impl<'a> Map<'a,u64, Component> {
     pub fn add(mut self, replica: u64, amount: u64) -> Result<(), CountError> {
@@ -192,7 +192,7 @@ impl<'a> Map<'a,u64, Component> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Removed(bool);
+pub type Removed(bool)
 
 impl Merge for Removed {
     fn joined(self, other: Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0 | other.0)) }
@@ -227,11 +227,11 @@ impl<'a,T: Copy + Ord> Map<'a,(T, Stamp), Removed> {
 pub type Text<'a> = Map<'a,(Option<Stamp>, Stamp, char), Removed>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaceError {
-    MissingAnchor,
-    ReusedStamp,
-    EarlierThanAnchor,
-    Allocation(own::AllocFailure),
+pub type PlaceError {
+    MissingAnchor |
+    ReusedStamp |
+    EarlierThanAnchor |
+    Allocation(own::AllocFailure)
 }
 
 impl<'a> Map<'a,(Option<Stamp>, Stamp, char), Removed> {
@@ -281,7 +281,7 @@ mod tests {
     const OTHER: crate::Stamp = crate::Stamp { tick: 2, replica: 2 };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Flags(u8);
+    type Flags(u8)
 
     impl crate::Merge for Flags {
         fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {

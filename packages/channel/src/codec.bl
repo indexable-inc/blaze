@@ -201,8 +201,8 @@ mod tests {
 }
 
 // Separate modes keep the blanket impls disjoint even if a reference implements Codec.
-pub enum Owned {}
-pub enum Borrowed {}
+pub type Owned {}
+pub type Borrowed {}
 
 pub trait Encode<Mode> {
     type Row: Codec;
@@ -274,10 +274,10 @@ impl<T: Codec> Codec for Vec<T> {
 }
 
 /// Struct declarations precede the types that use them.
-pub struct RowType {
+pub type RowType(
     pub ty: String,
     pub declarations: Vec<String>,
-}
+)
 
 /// Parse only the codec grammar. Never splice arbitrary frame text into a cell.
 pub fn row_type(shape: &str) -> Option<RowType> {
@@ -287,10 +287,10 @@ pub fn row_type(shape: &str) -> Option<RowType> {
     Some(RowType { ty, declarations: parser.records.into_iter().map(|(_, decl)| decl).collect() })
 }
 
-struct Shape<'a> {
+type Shape<'a>(
     rest: &'a str,
     records: Vec<(&'a str, String)>,
-}
+)
 
 impl<'a> Shape<'a> {
     fn eat(mut self, token: char) -> bool {
