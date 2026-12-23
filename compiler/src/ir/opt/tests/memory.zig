@@ -842,26 +842,29 @@ test "private record groups loop reads and preserves an observed address" {
 test "sparse private rows become columns on the stack and heap" {
     const a = std.testing.allocator;
     const funcs = [_]ssa.Function{ .{ .name = "get", .heap = .allocate }, .{ .name = "put", .heap = .release }, .{ .name = "observe" } };
-    const Case = enum { sparse, escape, dense, overlap, observer, wrong_size, derived_free };
+    const Case = enum { sparse, escape, dense, overlap, observer, wrong_size, derived_free, narrow, wide };
     for ([_]bool{ false, true }) |heap| {
-        for ([_]Case{ .sparse, .escape, .dense, .overlap, .observer, .wrong_size, .derived_free }) |case| {
-            if (!heap and (case == .wrong_size or case == .derived_free)) continue;
+        for ([_]Case{ .sparse, .escape, .dense, .overlap, .observer, .wrong_size, .derived_free, .narrow, .wide }) |case| {
+            const large = case == .narrow or case == .wide;
+            if (!heap and (case == .wrong_size or case == .derived_free or large)) continue;
+            const transpose = case == .sparse or large;
             var b = try ssa.SsaBuilder.init(a, "table", &.{.u64}, .u64);
             defer b.deinit();
             b.switchToBlock(try b.createBlock());
             const body = try b.createBlock();
             const exit = try b.createBlock();
             const input = try b.param(0);
-            const size = try b.constU64(512);
+            const size = try b.constU64(if (large) 4096 else 512);
             const alignment = try b.constU64(8);
             const slot = if (heap) try b.call(0, .u64, &.{ size, alignment }) else try b.stackAlloc(512, 8);
-            try b.store64(slot, input, 88);
+            const value = if (large) try b.bitAnd(input, try b.constU64(255)) else input;
+            try b.store64(slot, if (case == .wide) try b.constU64(256) else value, 88);
             try b.writeVar(0, 0, try b.constU64(0));
             try b.jump(body);
             b.switchToBlock(body);
             const index = try b.readVar(0, body);
             const row = try b.add(slot, try b.mul(index, try b.constU64(32)));
-            try b.store64(row, input, 24);
+            try b.store64(row, value, 24);
             if (case == .overlap) try b.store64(row, input, 20);
             var sum = try b.load64(row, 24);
             if (case == .dense) {
@@ -884,7 +887,8 @@ test "sparse private rows become columns on the stack and heap" {
             if (heap) {
                 const first_call = std.mem.findScalar(Op, f.insts.items(.op), .call).?;
                 const report = try opt.explainHeapLayout(a, &f, &funcs, @intCast(first_call));
-                try std.testing.expectEqual(case == .sparse, report.columns);
+                try std.testing.expectEqual(transpose, report.columns);
+                if (large) try std.testing.expectEqual(@as(u32, if (case == .narrow) 1 else 8), report.cell_bytes);
                 if (case == .sparse) try std.testing.expectEqual(1, report.reads.alone[3]);
                 if (case == .dense) try std.testing.expectEqual(1, report.reads.together[0][3]);
                 if (case == .observer) {
@@ -894,8 +898,16 @@ test "sparse private rows become columns on the stack and heap" {
                     try std.testing.expect(pin.remedy().len > 0);
                 }
             }
-            try std.testing.expectEqual(case == .sparse, if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a));
-            if (case != .sparse) continue;
+            try std.testing.expectEqual(transpose, if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a));
+            if (!transpose) continue;
+            if (case == .narrow) {
+                const ops = f.insts.items(.op);
+                const store = std.mem.findScalar(Op, ops, .store8).?;
+                try std.testing.expectEqual(2, f.insts.get(store).aux);
+                try std.testing.expect(std.mem.findScalar(Op, ops, .load8) != null);
+                try std.testing.expect(std.mem.findScalar(Op, ops, .store64) == null);
+                continue;
+            }
             const ops = f.insts.items(.op);
             const load = f.insts.get(std.mem.findScalar(Op, ops, .load64).?);
             const base = f.insts.get(load.lhs);

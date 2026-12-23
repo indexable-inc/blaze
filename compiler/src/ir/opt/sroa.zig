@@ -68,7 +68,7 @@ fn smallConst(f: *Function, id: Id) bool {
     return f.insts.items(.op)[id] == .const_u64 and f.constValueAt(id) <= 255;
 }
 
-fn byteFacts(a: Allocator, f: *Function) !Bits {
+pub fn byteFacts(a: Allocator, f: *Function) !Bits {
     const bytes = try Bits.init(a, f.insts.len);
     for (f.insts.items(.op), 0..) |op, i| {
         const inst = f.insts.get(i);

@@ -80,6 +80,7 @@ pub const Report = struct {
     pin: ?Pin = null,
     reads: Reads = .{},
     columns: bool = false,
+    cell_bytes: u32 = 0,
 };
 
 const Storage = struct {
@@ -221,7 +222,31 @@ const Storage = struct {
         return changed;
     }
 
-    fn apply(s: *const Storage, f: *F, a: A, scratch: A) !void {
+    // One common width keeps every indexed address shared. Narrow only
+    // when the existing byte proof covers every writer and a sequential
+    // scan can use a zero-extending load with no unpack instructions.
+    fn cellBytes(s: *const Storage, f: *F, scratch: A, reads: *const Reads) !u32 {
+        if (s.buffer == null or s.width == 1 or s.size < 4096) return s.width;
+        for (reads.sequential) |count| {
+            if (count != 0) break;
+        } else return s.width;
+        var bytes = try @import("sroa.zig").byteFacts(scratch, f);
+        defer bytes.deinit(scratch);
+        var written = false;
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op.accessWidth() == 0) continue;
+            const x = f.insts.get(i);
+            if (!s.address(f, x.lhs)) continue;
+            if (op.isStore()) {
+                if (f.insts.items(.ty)[x.rhs] != .u64 or !bytes.get(x.rhs)) return s.width;
+                written = true;
+            } else if (x.ty != .u64) return s.width;
+        }
+        return if (written) 1 else s.width;
+    }
+
+    fn apply(s: *const Storage, f: *F, a: A, scratch: A, cell_bytes: u32) !void {
+        std.debug.assert(cell_bytes == s.width or cell_bytes == 1);
         var plan: @import("rewrite.zig") = .{ .a = scratch, .base = f.insts.len };
         defer plan.deinit();
         const rows = s.size / s.stride;
@@ -231,13 +256,15 @@ const Storage = struct {
                 if (rows == 1) continue;
                 // Divide the original byte displacement, preserving wrap in
                 // the index multiply. Its low stride bits are known zero.
-                _ = try plan.binary(.add, s.slot, try plan.immediate(.lsr, delta, @ctz(s.stride / s.width)));
+                _ = try plan.binary(.add, s.slot, try plan.immediate(.lsr, delta, @ctz(s.stride / cell_bytes)));
             } else {
                 if (x.op.accessWidth() == 0 or !s.address(f, x.lhs)) continue;
                 const off = offset(&x);
                 const field = (off.* % s.stride) / s.width;
-                const at = (s.rank[field] * rows + off.* / s.stride) * s.width;
-                if (at == off.*) continue;
+                const at = (s.rank[field] * rows + off.* / s.stride) * cell_bytes;
+                if (cell_bytes != s.width) {
+                    x.op = if (x.op.isStore()) .store8 else .load8;
+                } else if (at == off.*) continue;
                 off.* = at;
                 _ = try plan.emit(x);
             }
@@ -274,6 +301,7 @@ fn inspect(s: *Storage, f: *F, scratch: A, funcs: []const F, report: *Report) !b
     defer scratch.free(tree);
     const change = s.order(f, tree, &report.reads);
     report.columns = change and s.size != s.stride;
+    report.cell_bytes = if (report.columns) try s.cellBytes(f, scratch, &report.reads) else s.width;
     return change;
 }
 
@@ -312,7 +340,7 @@ fn choose(a: A, f: *F, scratch: A, program: ?[]const F) !bool {
         budget -= 1;
         var report: Report = .{};
         if (!try inspect(&s, f, scratch, program orelse &.{}, &report)) continue;
-        try s.apply(f, a, scratch);
+        try s.apply(f, a, scratch, report.cell_bytes);
         return true;
     }
     return false;
