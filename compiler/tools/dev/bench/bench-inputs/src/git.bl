@@ -6,7 +6,7 @@ fn make(scale: u64) -> Vec<u8> {
     for word in [2, count as u32] { out.extend(word.to_be_bytes()); }
     for at in 0..count {
         let (package, module) = (at / 1_250, at / 25 % 50);
-        let kind = ["bl", "zig", "md", "json", "toml"][rng.below(5) as usize];
+        let kind = match rng.below(5) { 0 => "bl", 1 => "zig", 2 => "md", 3 => "json", _ => "toml" };
         let path = format!("packages/part-{package:05}/src/module_{module:02}/file_{:02}_{:x}.{kind}", at % 25, rng.below(1 << 24));
         let changed = 1_760_000_000 + rng.below(1 << 22) as u32;
         let mode = if rng.below(50) == 0 { 0o100755 } else { 0o100644 };
