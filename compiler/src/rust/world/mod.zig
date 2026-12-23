@@ -363,3 +363,45 @@ fn reference(to: *Writer, o: *const outline.Outline, i: u32) !void {
     if (i == outline.none) return to.writeAll("null");
     try string(to, o.definitions[i].id);
 }
+
+pub const OpenClaim = struct {
+    unit: usize,
+    owner: u32,
+    claim: *Claim,
+    dependents: usize,
+
+    fn before(_: void, x: OpenClaim, y: OpenClaim) bool {
+        return x.dependents > y.dependents;
+    }
+};
+
+/// All selected packages of one check share definition IDs. A use in the
+/// signature and another in the body belong to the same dependent.
+pub fn openClaims(a: A, units: []const Asked) ![]const OpenClaim {
+    var counts: std.AutoHashMapUnmanaged(Def, usize) = .empty;
+    defer counts.deinit(a);
+    for (units) |unit| {
+        const w = try unit.made;
+        var it = w.uses.all.keyIterator();
+        while (it.next()) |use| {
+            if (use.hidden != 0 and w.uses.all.contains(.{ .owner = use.owner, .hidden = 0, .target = use.target })) continue;
+            const count = try counts.getOrPut(a, use.target);
+            if (!count.found_existing) count.value_ptr.* = 0;
+            count.value_ptr.* += 1;
+        }
+    }
+    var rows: std.ArrayList(OpenClaim) = .empty;
+    for (units, 0..) |unit, i| {
+        const w = try unit.made;
+        for (w.claims, w.outline.definitions, 0..) |group, item, owner| {
+            if (group.items.len == 0) continue;
+            const dependents = counts.get(item.def) orelse 0;
+            for (group.items) |*claim| {
+                if (claim.state != .open) continue;
+                try rows.append(a, .{ .unit = i, .owner = @intCast(owner), .claim = claim, .dependents = dependents });
+            }
+        }
+    }
+    std.mem.sort(OpenClaim, rows.items, {}, OpenClaim.before);
+    return rows.items;
+}

@@ -58,3 +58,26 @@ For a set of package worlds, rank open rows by distinct other definitions
 using their owner. Count a user once across signature and body. Preserve
 input order for ties. This measures direct dependence, not execution frequency.
 Report unread definitions with the inventory so missing coverage is visible.
+
+## Read it today
+
+`blaze world DIR` writes a `claims` array on each definition and
+`unsafe_count` on each crate header. For a workspace, filter the arrays
+to `state == "open"` and sort by ascending `rank` across the selected
+members. The typed query is `world.openClaims(allocator, asked)` on the
+worlds of one check. The ranks use the shared definition IDs before printing
+local names like `crate::f`. Each program and test configuration has its
+own definitions. Unselected dependencies do not contribute users.
+
+A written row's `clause` is its zero-based index. `assumes` names indices,
+`at` identifies the source token, and `call` reproduces a failure. Samples
+start at index zero in the deterministic generator. A `sound` row names
+the unsafe site. A `touches_only` row names the allowed effects.
+
+The first automatic proof is a total scalar term in typed source. All
+parameters are primitive and the whole expression translates to bounded
+operations with no calls, loops or drops. This proves all five questions
+together. Guards can run code, so a function with clauses is still open
+for these questions. Next, let individual analyses answer independently
+and attach their premises. Trait implementation obligations still need
+a row per specialization. Report counts cover the sites read successfully.
