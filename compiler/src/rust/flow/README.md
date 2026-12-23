@@ -57,7 +57,8 @@ one that it is not promised to. The bounds that type checking owes
 not is `GapOutlives`.
 
 An edge marked `guess` is stricter than the language, so a failure through it
-is `GapRegionConstraint` and not an error. Lifetimes written inside a body,
+proves no error: it is `unproved_lifetime`, at the place that made the edge.
+Every proof that does not hold gives a place. Lifetimes written inside a body,
 other than on a plain reference binding, are `GapRegionAnnotation`. A hidden
 type that borrows is `GapOpaqueMemberConstraint`.
 

@@ -118,6 +118,8 @@ pub const Code = enum(u16) {
     index_may_be_outside = 60004,
     arithmetic_always_overflows = 60017,
     head_temporary = 60018,
+    /// No proof that a lifetime is long enough. The body may be right.
+    unproved_lifetime = 60022,
     // Obligations of the language's own marks. Not rustc codes.
     linear_drop = 9001,
     linear_overwrite = 9002,
@@ -129,8 +131,8 @@ pub const Code = enum(u16) {
     code_once = 9007,
     code_effect = 9008,
 
-    /// Flow reports what it does not support as an error, never as a fault.
-    pub fn state(_: Code) State {
-        return .wrong;
+    /// Flow reports what it does not support as an error, and as a fault only where it knows the place.
+    pub fn state(c: Code) State {
+        return if (c == .unproved_lifetime) .gap else .wrong;
     }
 };
