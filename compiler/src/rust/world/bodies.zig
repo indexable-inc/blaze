@@ -10,7 +10,7 @@ const flows = @import("../flow/mod.zig");
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
 const stored = @import("../body/stored.zig");
-const hasBody = @import("../check.zig").hasBody;
+pub const hasBody = @import("../check.zig").hasBody;
 const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
 const reuse = @import("../reuse.zig");
@@ -150,6 +150,7 @@ pub const Bodies = struct {
             const d = try Def.init(c.options.id, @intCast(i));
             _ = scratch.reset(.retain_capacity);
             if (request) |r| {
+                if (r.kind != null and r.machine()) break;
                 if (!hasBody(c, d, kind)) continue;
                 if (r.definition) |name| if (!std.mem.eql(u8, name, o.definitions[o.index(d)].id)) continue;
                 try b.ask(.body, scratch.allocator(), &cache, d);

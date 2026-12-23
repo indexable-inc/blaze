@@ -182,6 +182,7 @@ const Records = struct {
     /// By unit. None after the reason was written.
     units: []const usize = &.{},
     asked: []rust_world.Asked = &.{},
+    exact: []const reuse.Key = &.{},
 
     fn choose(x: *Records, a: A, p: *const project.Package, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
@@ -224,20 +225,72 @@ const Records = struct {
         if (x.o.graphs) return null;
         x.asked = try a.alloc(rust_world.Asked, x.units.len);
         for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again, .request = x.o.facts };
-        return .{ .of = x, .run = each };
+        const machine = if (x.o.facts) |r| r.machine() else false;
+        return .{ .of = x, .run = each, .exact = if (machine) &x.exact else null };
     }
 
     fn each(of: *anyopaque, db: *session.Database, keeping: ?reuse.Keeping) A.Error!void {
         const x: *Records = @ptrCast(@alignCast(of));
-        for (x.asked) |*one| {
+        for (x.asked, x.units) |*one, unit| {
             const start = now();
             try one.run(db, keeping);
+            if (one.request) |r| if (r.machine()) {
+                if (one.made) |*result| {
+                    const input = if (x.exact.len == 0) null else x.exact[unit];
+                    machineFacts(one.a, db, result, r, keeping, input) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try result.outline.unread.append(one.a, .{ .id = r.definition orelse "crate", .why = try std.fmt.allocPrint(one.a, "optimizer: {t}", .{err}) });
+                    };
+                } else |_| {}
+            };
             if (timing()) if (one.made) |result| {
                 std.debug.print("world us {d} made {any}\n", .{ (now() - start) / 1000, result.made });
             } else |_| {};
         }
     }
 };
+
+/// Machine rows share the checked-body store. A changed dependency, compiler,
+/// target or optimization goal invalidates the whole optimizer observation.
+fn machineFacts(a: A, db: *session.Database, answer: *rust_world.World, request: rust_world.fact.Request, keeping: ?reuse.Keeping, input: ?reuse.Key) !void {
+    if (answer.outline.unread.items.len != 0) return;
+    const cpu = checked.triple();
+    const goal = "speed";
+    const sources = @import("sources");
+    var hash = std.crypto.hash.Blake3.init(.{});
+    for ([_]S{ "machine facts 1", &sources.code, &sources.native, cpu, goal, request.definition orelse "" }) |part| hash.update(part);
+    if (input) |key| hash.update(&key);
+    var bytes: [16]u8 = undefined;
+    hash.final(&bytes);
+    const name = std.mem.readInt(u128, &bytes, .little);
+    const cache = if (input != null) keeping else null;
+    if (cache) |k| if (try rust_world.Decision.read(a, k, name)) |rows| {
+        answer.table = try rust_world.machine.join(a, answer.table, rows, request, cpu, goal);
+        return;
+    };
+    const o = answer.outline;
+    var args: []const ?u128 = &.{};
+    var product: mono.Product = .{ .target = checked.convention(), .arguments = &args };
+    if (!o.c.options.program and o.c.harness == Def.none) {
+        var roots: std.ArrayList(Def) = .empty;
+        for (o.definitions) |d| {
+            if (d.kind != .@"fn" or !rust_world.hasBody(o.c, d.def, o.c.column(d.def, .kind))) continue;
+            if (request.definition) |wanted| if (!std.mem.eql(u8, d.id, wanted)) continue;
+            try roots.append(a, d.def);
+        }
+        if (roots.items.len == 0) return;
+        product.inspect_roots = roots.items;
+    }
+    try mono.fromDatabase(a, db, o.c, null, &product, null);
+    if (product.owners.len == 0) return;
+    var sink: rust_world.machine.Sink = .{ .a = a, .o = o, .owners = product.owners, .arguments = args };
+    const selected = try sink.select(request.definition);
+    try native.inspect(a, general, &product.module, selected, &sink);
+    const decisions = sink.decisions.items;
+    answer.table = try rust_world.machine.join(a, answer.table, decisions, request, cpu, goal);
+    if (cache) |k| try rust_world.Decision.write(a, k, name, decisions);
+}
+
 const Opened = struct {
     dir: S,
     name: S,

@@ -60,6 +60,10 @@ pub const Request = struct {
     definition: ?S = null,
     kind: ?Kind = null,
 
+    pub fn machine(r: Request) bool {
+        return r.wants(.inlined) or r.wants(.vector_width);
+    }
+
     pub fn wants(r: Request, k: Kind) bool {
         return r.kind == null or r.kind == k;
     }

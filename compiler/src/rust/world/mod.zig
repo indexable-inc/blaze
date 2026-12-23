@@ -16,6 +16,9 @@ const Writer = std.Io.Writer;
 const A = std.mem.Allocator;
 const S = []const u8;
 
+pub const machine = @import("machine.zig");
+pub const Decision = @import("keep.zig").Decision;
+pub const hasBody = bodies.hasBody;
 pub const fact = @import("fact.zig");
 
 pub const version = 1;
