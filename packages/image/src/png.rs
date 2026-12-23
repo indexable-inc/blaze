@@ -196,11 +196,25 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Re
     })?;
     let raw = Cast::<u64, usize>::truncate(asked);
     let after_ihdr = chunks.at;
-    let mut idats = idat_count(bytes, after_ihdr, color)?;
+    let idats = idat_count(bytes, after_ihdr, color)?;
 
     // The one allocation: the rows with their filter bytes. The stream is inflated straight
     // into it, and one that would write past it is refused there.
     let mut buf: Vec<u8, A> = zeroed(raw, alloc, "the image's rows")?;
+    inflate_rows(bytes, after_ihdr, idats, &mut buf)?;
+    let bpp = int::idx(color.channels() * depth.bytes());
+    unfilter(&mut buf, height, stride, bpp)?;
+    // Drop each row's filter byte, in place: row r moves from r * (stride + 1) + 1 to r * stride.
+    for r in 0..int::idx(height) {
+        let from = r * (stride + 1) + 1;
+        buf.copy_within(from..from + stride, r * stride);
+    }
+    buf.truncate(int::idx(height) * stride);
+    Image::new(width, height, color, depth, buf)
+}
+
+fn inflate_rows(bytes: &[u8], after_ihdr: usize, mut idats: usize, buf: &mut [u8]) -> Result<(), ImageError> {
+    let asked = Cast::<usize, u64>::widen(buf.len());
     let limits = blaze_deflate::Limits { most_out: asked, most_ratio: blaze_deflate::MAX_RATIO, most_header: 0 };
     let mut inflate = ZlibInto::new(limits);
     let mut chunks = Chunks { bytes, at: after_ihdr };
@@ -211,7 +225,7 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Re
             continue;
         }
         idats -= 1;
-        if inflate.feed(chunk.data, &mut buf).map_err(ImageError::Inflate)?.done {
+        if inflate.feed(chunk.data, buf).map_err(ImageError::Inflate)?.done {
             break;
         }
     }
@@ -219,15 +233,7 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Re
     if inflate.written() != asked {
         return Err(ImageError::DataSize { expected: asked, got: inflate.written() });
     }
-    let bpp = int::idx(color.channels() * depth.bytes());
-    unfilter(&mut buf, height, stride, bpp)?;
-    // Drop each row's filter byte, in place: row r moves from r * (stride + 1) + 1 to r * stride.
-    for r in 0..int::idx(height) {
-        let from = r * (stride + 1) + 1;
-        buf.copy_within(from..from + stride, r * stride);
-    }
-    buf.truncate(int::idx(height) * stride);
-    Image::new(width, height, color, depth, buf)
+    Ok(())
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
