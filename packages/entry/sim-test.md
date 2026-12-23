@@ -109,7 +109,7 @@ let clock = session.wrap("clock", layers::still(42));
 let first = session.run(|| clock.wall_ns());
 let rows = first.did.events();
 let changed = session.wrap("clock", layers::still(99));
-let again = session.replay(first.did, || changed.wall_ns());
+let again = session.replay(move first.did, || changed.wall_ns());
 ```
 
 The replay returns 42. Outside playback the replacement returns 99.

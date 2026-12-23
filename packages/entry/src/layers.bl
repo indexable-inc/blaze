@@ -709,9 +709,14 @@ impl Memory {
 }
 
 /// Wall time is independent of the driver's deadlines.
-#[blaze::intercept(Boundary)]
 pub trait WallClock {
     fn wall_ns(&self) -> u64;
+}
+
+impl<T: WallClock> WallClock for Boundary<T> {
+    fn wall_ns(&self) -> u64 {
+        self.intercept("entry::layers::WallClock::wall_ns", (), |clock, ()| clock.wall_ns())
+    }
 }
 
 impl WallClock for blaze_clock::Clock {
