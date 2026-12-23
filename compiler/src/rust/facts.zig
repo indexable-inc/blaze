@@ -112,7 +112,7 @@ pub const Facts = struct {
         var lane: [1]std.heap.ArenaAllocator = .{.init(backing)};
         defer lane[0].deinit();
         var shared: Shared = .{ .f = f, .digests = digests, .homes = homes, .lanes = &lane };
-        for (edited) |d| try shared.read(&lane[0], f.position(d).?);
+        for ([_][]const Def{ edited, nested }) |list| for (list) |d| try shared.read(&lane[0], f.position(d).?);
         try f.inherit(digests, homes, nested);
         var out: std.ArrayList(u32) = .empty;
         for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| for (list, old[from..][0..list.len]) |d, was| {
@@ -737,8 +737,12 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "let f = |y: L| y;", "", true },
         .{ "{ 6 }", "{ || 6 }", true },
         .{ "{ 6 }", "{ missing }", true },
-        .{ "{ 6 }", "{ use inner::S; 6 }", false },
-        .{ "five() }", "five(); }", false },
+        .{ "{ 6 }", "{ use inner::S; 6 }", true },
+        .{ "{ 6 }", "{ const K: u8 = 6; static H: [u8; 2] = [K; 2]; fn own(x: u8) -> u8 { x } own(K) }", true },
+        .{ "fn five() {} five()", "fn seven() {} seven()", true },
+        .{ "{ 6 }", "{ struct Own; 6 }", false },
+        .{ "{ 6 }", "{ impl T for u16 { const N: usize = 1; } 6 }", false },
+        .{ "five() }", "five(); }", true },
         .{ "a: u8, b: u8)", "a: u8, b: u16)", false },
         .{ "{ 6 }", "{ 6 ) }", false },
         .{ "{ 6 }", "{ 6 + ; }", false },
@@ -766,7 +770,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         const c = .{ new.db.crates[0], put.db.crates[0] };
         try t.expectEqual(c[0].faults().len, c[1].faults().len);
         // Where definitions came or went, the places differ: `project/program_image.zig` tests how they are filled.
-        if (new.names.len != old.names.len) continue;
+        if (new.names.len != old.names.len or std.mem.indexOfScalar(Def, put.db.definitions[0..old.names.len], .none) != null) continue;
         // Behind them is only room for more.
         put.names = put.names[0..new.names.len];
         put.digests = put.digests[0..new.digests.len];

@@ -32,8 +32,28 @@ const Head = extern struct {
 const Row = extern struct {
     is: Identity,
     tokens: [32]u8,
-    /// 0 where nothing was, 1 for a file, 2 when `tokens` stands for it, 3 for a program that a build wrote.
-    kind: u64,
+    kind: Kind,
+
+    pub const Kind = enum(u64) {
+        /// Nothing was there.
+        missing,
+        /// Each byte counts.
+        file,
+        /// `tokens` stands for it.
+        tokens,
+        /// A program that a build wrote.
+        program,
+        /// A source of which only `Crate.lines` see more than its tokens. Each byte counts, but `splice.zig` can edit it.
+        lines,
+
+        /// Whether the check goes on from what an earlier one read when only such files changed.
+        pub fn editable(k: Kind) bool {
+            return switch (k) {
+                .tokens, .lines => true,
+                .missing, .file, .program => false,
+            };
+        }
+    };
 };
 
 pub const Settled = struct {
@@ -83,7 +103,7 @@ pub const Settled = struct {
     pub const Compared = struct {
         /// Every file that the check read or looked for.
         files: std.StringHashMapUnmanaged(Row),
-        /// Those of `files` that have other tokens now. Never empty.
+        /// Those of `files` that say something else now. Never empty.
         edited: std.StringHashMapUnmanaged(void),
     };
     pub const Held = union(enum) { no, edited: Compared, yes };
@@ -107,7 +127,7 @@ pub const Settled = struct {
             const end = std.mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
             if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
             row.* = .{ .file = bytes[at..end], .at = end + 1, .row = std.mem.bytesToValue(Row, bytes[end + 1 ..][0..@sizeOf(Row)]) };
-            x.* = .{ .file = row.file, .is = if (row.row.kind == 0) null else row.row.is };
+            x.* = .{ .file = row.file, .is = if (row.row.kind == .missing) null else row.row.is };
             at = end + 1 + @sizeOf(Row);
         }
         if (at != bytes.len) return error.CorruptCheckRecord;
@@ -117,11 +137,11 @@ pub const Settled = struct {
         var again = false;
         for (rows, looks) |row, x| if (x.changed) {
             again = true;
-            if (row.row.kind != 2) return .no;
+            if (!row.row.kind.editable()) return .no;
         };
         if (!again) {
             var programs: std.ArrayList(S) = .empty;
-            for (rows) |row| if (row.row.kind == 3) try programs.append(a, row.file);
+            for (rows) |row| if (row.row.kind == .program) try programs.append(a, row.file);
             s.programs = programs.items;
             return .yes;
         }
@@ -129,6 +149,10 @@ pub const Settled = struct {
         for (rows, looks) |*row, x| if (x.changed) {
             var witness: files.Witness = .{ .a = a, .io = s.io };
             const reader: files.Reader = .{ .io = s.io, .roots = roots, .witness = &witness };
+            if (row.row.kind == .lines) {
+                try edited.put(a, row.file, {});
+                continue;
+            }
             // Whoever checks it reads it again and says why it cannot be read.
             const text_ = reader.bytes(a, row.file) catch |err| return if (err == error.OutOfMemory) err else .no;
             const tokens = try tokensOf(a, text_) orelse return .no;
@@ -145,15 +169,17 @@ pub const Settled = struct {
         return .yes;
     }
 
-    /// The files that only their tokens stand for in all of `crates`, by name. Not for a check with
-    /// `Macros.sawAll`. Null where the crate is from an image and nobody read the file.
-    fn plain(a: A, crates: []const *const Crate) !std.StringHashMapUnmanaged(?S) {
-        var out: std.StringHashMapUnmanaged(?S) = .empty;
+    /// `bytes` are null where the crate is from an image and nobody read the file.
+    const Source = struct { bytes: ?S, lines: bool = false };
+    /// The files that their tokens stand for in all of `crates`, but for `lines`, by name. Not for a check with
+    /// `Macros.sawAll`.
+    fn plain(a: A, crates: []const *const Crate) !std.StringHashMapUnmanaged(Source) {
+        var out: std.StringHashMapUnmanaged(Source) = .empty;
         for (crates) |c| {
             var texts = c.texts.iterator();
             while (texts.next()) |entry| {
                 const x = entry.value_ptr;
-                if (c.sources()[@backingInt(entry.key_ptr.*)].from == .file) if (x.bytes) |bytes| try out.put(a, x.file, bytes) else if (!x.fixed) try out.put(a, x.file, null);
+                if (c.sources()[@backingInt(entry.key_ptr.*)].from == .file) if (x.bytes != null or !x.fixed) try out.put(a, x.file, .{ .bytes = x.bytes });
             }
         }
         for (crates) |c| {
@@ -161,6 +187,10 @@ pub const Settled = struct {
             var texts = c.texts.valueIterator();
             while (texts.next()) |x| if (x.placed) |placed| if (placed.load(.monotonic)) {
                 _ = out.remove(x.file);
+            };
+            var lines = c.lines.keyIterator();
+            while (lines.next()) |file| if (out.getPtr(c.texts.getPtr(file.*).?.file)) |x| {
+                x.lines = true;
             };
         }
         return out;
@@ -170,7 +200,7 @@ pub const Settled = struct {
     /// for nothing: a program has the lines of its panics.
     pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate, built: ?[]const S) !void {
         if (w.unsure) return;
-        const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(?S).empty;
+        const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(Source).empty;
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
         try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count() + if (built) |b| b.len else 0, .uses = library.len }));
@@ -181,14 +211,16 @@ pub const Settled = struct {
             var row = std.mem.zeroes(Row);
             if (is) |x| {
                 row.is = x;
-                row.kind = 1;
-                if (shapes.get(file)) |bytes| {
+                row.kind = .file;
+                if (shapes.get(file)) |source| if (source.lines) {
+                    row.kind = .lines;
+                } else {
                     const old = s.known.get(file);
-                    if (if (old != null and old.?.kind == 2 and std.meta.eql(old.?.is, x)) old.?.tokens else if (bytes) |b| try tokensOf(a, b) else null) |tokens| {
-                        row.kind = 2;
+                    if (if (old != null and old.?.kind == .tokens and std.meta.eql(old.?.is, x)) old.?.tokens else if (source.bytes) |b| try tokensOf(a, b) else null) |tokens| {
+                        row.kind = .tokens;
                         row.tokens = tokens;
                     }
-                }
+                };
             }
             try out.appendSlice(a, std.mem.asBytes(&row));
         }
@@ -197,7 +229,7 @@ pub const Settled = struct {
             try out.append(a, 0);
             var row = std.mem.zeroes(Row);
             row.is = .of(try Io.Dir.cwd().statFile(s.io, file, .{}));
-            row.kind = 3;
+            row.kind = .program;
             try out.appendSlice(a, std.mem.asBytes(&row));
         };
         out.items[0..32].* = sum(out.items[32..]);
