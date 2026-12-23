@@ -61,7 +61,7 @@ pub const Library = struct {
 };
 
 fn listed(names: S, name: S) bool {
-    var it = std.mem.tokenizeScalar(u8, names, ' ');
+    var it = std.mem.tokenizeAny(u8, names, " \n");
     while (it.next()) |one| if (std.mem.eql(u8, one, name)) return true;
     return false;
 }
