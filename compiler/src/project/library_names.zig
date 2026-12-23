@@ -99,7 +99,8 @@ pub const Place = struct {
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.
-    pub fn of(a: A, io: Io, home: S, dir: S, o: graph.Options, scripts: S) !Place {
+    pub fn of(a: A, io: Io, home: S, dir: S, given: graph.Options, scripts: S) !Place {
+        const o = given.library();
         try present(io, dir);
         var h = std.crypto.hash.Blake3.init(.{});
         h.update("library names 2");

@@ -128,6 +128,8 @@ test "rust.mono an image of the library gives later sessions the same programs" 
     const run = struct {
         fn run(mem: A, root: S, lib: S, program: S) !Run {
             const place: Place = try .of(mem, t.io, root, lib, .{}, "");
+            // The features of a package are none of the library's.
+            try t.expectEqual(place.key, (try Place.of(mem, t.io, root, lib, .{ .features = &.{"x"}, .all_features = true, .default_features = false }, "")).key);
             const Maker = struct {
                 a: A,
                 lib: S,
