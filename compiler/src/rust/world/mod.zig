@@ -130,7 +130,7 @@ pub const World = struct {
                     else => {},
                 };
                 switch (w.uses.meaning(file, token)) {
-                    .nothing => {},
+                    .nothing, .off => {},
                     .unknown => if (token < macro and @import("../syntax/tokens.zig").isIdentLike(tag)) try w.unresolved(x, token, .macro, &n, &lost, to),
                     .several => try w.unresolved(x, token, .several, &n, &lost, to),
                     .typed => try w.unresolved(x, token, .typed, &n, &lost, to),

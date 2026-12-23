@@ -138,3 +138,41 @@ test "rust.world what is unsafe in a head, with a body or without one" {
     // The method of the impl too, and nothing for `calm`, `free`, `P` and `run`.
     try std.testing.expectEqual(6, std.mem.count(u8, seen.items, "\n"));
 }
+
+test "rust.world an impl whose type a macro gives has a name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "trait T { fn n() -> i32; } macro_rules! all { ($($t:ty)*) => { $(impl T for $t { fn n() -> i32 { 1 } })* } } all! { i32 [u8; 2] } fn run() -> i32 { <i32 as T>::n() }");
+    try std.testing.expectEqualStrings("fn", (try r.item("crate::<impl T for i32>::n")).get("kind").?.string);
+    const made = try r.item("crate::<impl T for [u8; 2]>");
+    try std.testing.expectEqualStrings("crate::all!", made.get("made_by").?.string);
+    try std.testing.expect(made.get("span").? == .null);
+}
+
+test "rust.world code that cfg turned off has no refs and is named as unread" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "#[cfg(nothing)] mod off { fn g(x: u8) { x.count(); all!(x); } } fn run() -> i32 { 1 }");
+    try std.testing.expectEqual(0, (try r.item("crate")).get("refs").?.array.items.len);
+    var named = false;
+    for (r.lines[r.lines.len - 1].object.get("unread").?.array.items) |x|
+        named = named or std.mem.eql(u8, x.object.get("why").?.string, "cfg off") and std.mem.startsWith(u8, r.cut(x.object.get("span").?), "#[cfg(nothing)] mod off");
+    try std.testing.expect(named);
+}
+
+test "rust.world what only a build with checks does is not counted in callees" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\fn add(a: i32, b: i32) -> i32 { a + b }
+        \\fn run() -> i32 { add(1, 2) }
+        \\fn split(a: i32, b: i32) -> i32 { a / b }
+        \\fn over() -> i32 { split(1, 2) }
+    );
+    try std.testing.expectEqualStrings("panics @+: overflow of add, where checked\n", try r.facts(a, "crate::add"));
+    try std.testing.expectEqualStrings("", try r.facts(a, "crate::run"));
+    try std.testing.expectEqualStrings("panics @split: call, crate::split\n", try r.facts(a, "crate::over"));
+}
