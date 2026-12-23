@@ -109,7 +109,7 @@ const Id = ssa.ValueId;
 pub const Edge = struct {
     before: Id,
     after: Id,
-    reason: enum { value, overlap, possible_alias, fault, call, control, floating_environment, observable },
+    reason: enum { value, overlap, possible_alias, fault, call, capability, row, control, floating_environment, observable },
 };
 
 pub const Answer = union(enum) {
@@ -123,7 +123,16 @@ pub const Answer = union(enum) {
 /// Query the implicit graph without building a quadratic table. The caller
 /// owns an ordered path. Zero is reserved for instructions without a line.
 pub fn whyOrdered(a: std.mem.Allocator, module: *const ssa.Module, function: ssa.FnId, lines: []const u32, left: u32, right: u32) !Answer {
-    const f = &module.functions.items[function];
+    return explain(a, module, &module.functions.items[function], lines, left, right, .{});
+}
+
+/// Source observations can veto motion. Empty rows never certify a call.
+pub const Observations = struct {
+    rows: []const u9 = &.{},
+    capabilities: []const u16 = &.{},
+};
+
+pub fn explain(a: std.mem.Allocator, module: *const ssa.Module, f: *const ssa.Function, lines: []const u32, left: u32, right: u32, observations: Observations) !Answer {
     std.debug.assert(f.insts.len == lines.len);
     if (left == 0 or right == 0 or left == right) return .missing_line;
     var first: usize = lines.len;
@@ -146,7 +155,7 @@ pub fn whyOrdered(a: std.mem.Allocator, module: *const ssa.Module, function: ssa
     }
     const facts = try infer(a, module);
     defer a.free(facts);
-    const graph = Graph{ .f = f, .facts = facts, .lines = lines[first .. last + 1], .base = @intCast(first) };
+    const graph = Graph{ .f = f, .facts = facts, .lines = lines[first .. last + 1], .base = @intCast(first), .observations = observations };
     const parents = try a.alloc(?Edge, graph.lines.len);
     defer a.free(parents);
     if (try graph.path(a, parents, left, right)) |p| return .{ .ordered = p };
@@ -157,6 +166,7 @@ pub fn whyOrdered(a: std.mem.Allocator, module: *const ssa.Module, function: ssa
 const Graph = struct {
     f: *const ssa.Function,
     facts: []const Attrs,
+    observations: Observations,
     lines: []const u32,
     base: Id,
 
@@ -230,7 +240,12 @@ const Graph = struct {
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => null,
             .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => null,
             .branch, .ret, .unwind, .trap => .control,
-            .call => if (Attrs.movable(g.facts, g.f, i)) null else .call,
+            .call => blk: {
+                const obs = g.observations;
+                if (inst.aux < obs.capabilities.len and obs.capabilities[inst.aux] != 0) break :blk .capability;
+                if (inst.aux < obs.rows.len and obs.rows[inst.aux] != 0) break :blk .row;
+                break :blk if (Attrs.movable(g.facts, g.f, i)) null else .call;
+            },
             .call_indirect => .call,
             .udiv, .sdiv, .urem, .memchr, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
             .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => .observable,

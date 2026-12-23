@@ -74,7 +74,66 @@ pub const Root = struct {
     },
 };
 
+const ordering = @import("../../ir/opt/effects.zig");
+
+/// Ask about one source instance in the root crate. Instruction numbers
+/// in the answer index lines, before any loop or layout rewrites.
+pub const OrderQuery = struct {
+    function: ssa.FnId,
+    file: S,
+    left: u32,
+    right: u32,
+    lines: []const u32 = &.{},
+    answer: ordering.Answer = .missing_line,
+
+    fn line(query: OrderQuery, root: *const names.Crate, origin: hir.Origin) !u32 {
+        const spot = try root.find(origin.place, @backingInt(origin.token)) orelse return 0;
+        return if (std.mem.eql(u8, query.file, spot.file)) spot.line() else 0;
+    }
+
+    fn ask(query: *OrderQuery, queue: *Queue) !void {
+        query.answer = .missing_line;
+        query.lines = &.{};
+        const root = queue.root orelse return;
+        const id = query.function;
+        if (id >= queue.jobs.items.len or queue.out.cell != null) return;
+        const job = queue.jobs.items[id];
+        if (!queue.sourced(job.key)) return;
+        const how = queue.howOf(job);
+        if (how.foreign != null and queue.ids.get(job.key).?.signature.get(queue.ts).flags.variadic) return;
+        const body = queue.workOf(id).body orelse return;
+        if (body.owner.crate != @backingInt(root.options.id)) return;
+        const a = queue.a;
+        const statements = try a.alloc(u32, body.statements.len);
+        defer a.free(statements);
+        const terms = try a.alloc(u32, body.blocks.len);
+        defer a.free(terms);
+        // Stored graphs retain terminator origins but omit statement locations.
+        @memset(statements, 0);
+        if (body.statement_origins.len == statements.len) {
+            for (statements, body.statement_origins) |*dest, origin| dest.* = try query.line(root, origin);
+        }
+        for (terms, body.blocks) |*dest, block| dest.* = try query.line(root, block.origin);
+        // Trace a separate lowering so that store packing and generated
+        // code are identical with and without the diagnostic.
+        var map: ssa.SsaBuilder.Lines = .{};
+        defer map.deinit(a);
+        var f = try code.lowerLocated(a, queue.ts, body, queue.options(id), .{
+            .statements = statements,
+            .terminators = terms,
+            .out = &map,
+        });
+        defer f.deinit(a);
+        query.lines = try map.dense.toOwnedSlice(a);
+        query.answer = try ordering.explain(a, &queue.out.module, &f, query.lines, query.left, query.right, .{
+            .rows = queue.out.effects,
+            .capabilities = queue.out.capabilities,
+        });
+    }
+};
+
 pub const Product = struct {
+    order: ?*OrderQuery = null,
     cell: ?*@import("cell.zig").Cell = null,
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
@@ -2094,6 +2153,7 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         timer.lap("mono emit");
+        if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
