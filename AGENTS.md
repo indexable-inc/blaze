@@ -117,7 +117,7 @@ What counts as evidence:
 
 - `compiler/`: native compiler, Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
 - `crates/blaze-std` exports bstd from `crates/blaze-*`. Releases ship only `compiler/`. Before deleting Rust compiler crates, [move their remaining readers](docs/plan/design/one-compiler.md).
-- std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline) for the native compiler, `library/` for the older one. Its public API stays Rust's. What is inside is ours to change.
+- std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline). The checkout holds only the patch. Its public API stays Rust's. What is inside is ours to change.
 - `catalog/NAME/package.bl`: a pinned tool. [Blazepkgs](.agents/skills/blazepkgs/SKILL.md).
 
 ## Reply

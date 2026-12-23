@@ -315,6 +315,31 @@ impl<T: SoaRow> Soa<T> {
         SoaBitCol { words, len: self.len() }
     }
 
+    /// Fold the selected field in row order where the packed flag is true.
+    /// Borrows values directly, skipping empty words without gathering rows.
+    pub fn fold_where<'a, V: 'static, A>(
+        &'a self,
+        flag: SoaBitField<T>,
+        field: SoaField<T, V>,
+        mut acc: A,
+        mut fold: impl FnMut(A, &'a V) -> A,
+    ) -> A {
+        let values = self.col_slice(field);
+        for (block, &word) in values.chunks(SOA_BIT_BLOCK).zip(self.bit_col(flag).words()) {
+            if word == u64::MAX {
+                acc = block.iter().fold(acc, &mut fold);
+                continue;
+            }
+            let mut bits = word;
+            // Zero yields index 64. A shorter final block also excludes stale tail bits.
+            while let Some(value) = block.get(idx(bits.trailing_zeros())) {
+                acc = fold(acc, value);
+                bits &= bits - 1;
+            }
+        }
+        acc
+    }
+
     pub fn bit_col_mut(&mut self, field: SoaBitField<T>) -> SoaBitColMut<'_> {
         let len = self.len();
         // SAFETY: the witness proves packed storage, initialized for all

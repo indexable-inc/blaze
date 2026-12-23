@@ -309,6 +309,7 @@ pub fn check(queue: anytype) !void {
     const pure = try a.alloc(bool, n);
     @memset(pure, false);
     for (sink.pure.items) |target| pure[target] = true;
+    if (queue.out.loads != null) try @import("../module.zig").closed(queue, starts, sink.edges.items, names);
     var defs: Definitions = .init(queue);
     const calls: Split = try split(queue, &defs, starts, sink.edges.items, local, trusted, names) orelse
         .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };

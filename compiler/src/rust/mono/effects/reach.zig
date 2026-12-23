@@ -2,8 +2,8 @@
 //! flow graphs that code generation reads, with the caller's own type parameters where it has some, and settled once.
 //! A callee that nobody can name gives "unknown", never "does not".
 //!
-//! Not counted: cleanup after a panic, the text that a panic prints, overflow checks (they are facts of the item that has
-//! the operation), and what a constant does while the compiler evaluates it.
+//! Not counted: cleanup after a panic, the text that a panic prints, overflow checks of Rust's editions (they are
+//! facts of the item that has the operation), and what a constant does while the compiler evaluates it.
 const std = @import("std");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
@@ -14,6 +14,7 @@ const glue = @import("../glue.zig");
 const intrinsics = @import("../intrinsics.zig");
 const dispatch = @import("../dispatch.zig");
 const mono = @import("mod.zig");
+const editions = @import("../../body/written.zig");
 const flow = @import("flow.zig");
 const settle = @import("graph.zig").settle;
 const row = @import("../../effect.zig");
@@ -880,8 +881,12 @@ const One = struct {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
                     o.own.rows.yes |= bit(.panics);
                 },
+                // Only some builds have them in Rust's editions.
+                .overflow, .overflow_neg => if (!body.owner.isMade() and editions.stops(o.e.q, body.owner) and !try certain.holds(n, x)) {
+                    o.own.rows.yes |= bit(.panics);
+                },
                 // Only some builds have them.
-                .overflow, .overflow_neg, .misaligned, .null_pointer, .invalid_enum => {},
+                .misaligned, .null_pointer, .invalid_enum => {},
             },
             .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .yield, .false_edge, .false_unwind => {},
         };
@@ -926,7 +931,7 @@ const One = struct {
                 if (ts.tag(words) != .tuple) return o.callableEdge(words);
                 for (ts.items(ts.get(words).tuple.elems)) |word| try o.callableEdge(word.term());
             },
-            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .raw_equal, .va_arg => {},
+            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .module_type, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .raw_equal, .va_arg => {},
             // The code of a program has a cast or a copy in place of each, and `flow.zig` counts those.
             .vector, .vendor, .box_write, .mask, .type_id, .metadata, .copy, .three_way => if (o.e.question == .contract) {
                 o.own.bits |= row.bit(.state);

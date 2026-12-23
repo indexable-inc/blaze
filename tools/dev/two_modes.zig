@@ -15,8 +15,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (args.len != 2) return error.Usage;
     const one = try d.real(args[0]);
     const two = try d.real(args[1]);
-    const front = try d.read(try d.path(&.{ d.compiler, "src", "rust", "front.zig" }));
-    const library = r.between(front, "\".blaze\", \"library\", \"", "\"") orelse return error.NoLibraryNamedInFrontZig;
+    const library = try d.libraryDigest();
     const tmp = try d.scratch();
     defer d.discard(tmp);
     for ([_][2]S{ .{ one, two }, .{ two, one } }) |order| {
