@@ -53,6 +53,15 @@ pub const Shell = struct {
         var sh: Shell = .{ .a = a, .pid = c.getpid() };
         for (env.keys(), env.values()) |k, v| if (k.len != 0 and ast.isName(k[0])) try sh.vars.put(a, k, .{ .value = v, .exported = true });
         for ([_][2]S{ .{ "IFS", " \t\n" }, .{ "PS4", "+ " }, .{ "OPTIND", "1" } }) |v| try sh.vars.put(a, v[0], .{ .value = v[1] });
+        // A name for this directory is kept, though it goes through a link.
+        const named = sh.get("PWD") orelse "";
+        const now = tool.stat(a, ".");
+        const stays = named.len != 0 and named[0] == '/' and if (tool.stat(a, named)) |s| now != null and s.dev == now.?.dev and s.ino == now.?.ino else false;
+        if (!stays) {
+            const slot = try sh.vars.getOrPut(a, "PWD");
+            if (!slot.found_existing) slot.value_ptr.* = .{ .value = null };
+            slot.value_ptr.value = try directory(a);
+        }
         return sh;
     }
 
@@ -1087,7 +1096,7 @@ fn option(sh: *Shell, x: u8, on: bool) bool {
 
 const builtins = [_]struct { S, *const fn (*Shell, []const S) Stop!u8 }{
     .{ ":", nothing },        .{ "declare", declare_ }, .{ "source", dot }, .{ ".", dot },         .{ "break", leaveLoop }, .{ "continue", nextTurn }, .{ "cd", cd },
-    .{ "command", command_ }, .{ "echo", echo },        .{ "eval", eval },  .{ "exit", exit },     .{ "export", export_ },  .{ "getopts", getopts },   .{ "hash", nothing },
+    .{ "command", command_ }, .{ "echo", echo },        .{ "eval", eval },  .{ "exit", exit },     .{ "export", export_ },  .{ "getopts", getopts },   .{ "hash", hash },
     .{ "kill", kill },        .{ "local", local },      .{ "read", read },  .{ "readonly", fix },  .{ "return", return_ },  .{ "set", set_ },          .{ "shift", shift },
     .{ "times", nothing },    .{ "trap", trap },        .{ "type", type_ }, .{ "ulimit", ulimit }, .{ "umask", umask },     .{ "unalias", nothing },   .{ "unset", unset },
     .{ "wait", wait_ },       .{ "alias", aliases },    .{ "pwd", pwd },
@@ -1183,9 +1192,23 @@ fn cd(sh: *Shell, args: []const S) Stop!u8 {
 }
 
 fn here(sh: *Shell) Stop!S {
+    return try directory(sh.a) orelse sh.get("PWD") orelse "";
+}
+
+fn directory(a: tool.A) error{OutOfMemory}!?S {
     var buffer: [4096]u8 = undefined;
-    const p = c.getcwd(&buffer, buffer.len) orelse return sh.get("PWD") orelse "";
-    return sh.a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p))));
+    const p = c.getcwd(&buffer, buffer.len) orelse return null;
+    return try a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p))));
+}
+
+/// Programs are looked up anew each time, so only the question whether there is one is left of it.
+fn hash(sh: *Shell, args: []const S) Stop!u8 {
+    var code: u8 = 0;
+    for (args) |name| if (!eql(name, "-r") and where(sh, name) == null) {
+        sh.say("hash: {s}: not found", .{name});
+        code = 1;
+    };
+    return code;
 }
 
 fn pwd(sh: *Shell, _: []const S) Stop!u8 {
