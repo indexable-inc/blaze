@@ -108,7 +108,10 @@ jobs:
         if: startsWith(matrix.system, 'linux')
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
-      - run: zig build test --summary all
+      # Each Linux integration test builds std with two compiler threads on a four-core runner.
+      - run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
+          zig build test --summary all
 
   ci:
     if: always()

@@ -1432,19 +1432,19 @@ fn checkReuse(history: enum { edits, data, global }) !void {
     const host = Target.host orelse return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const fixture = arena.allocator();
     const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
     if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
-    const source = named orelse try session.pinned(a);
+    const source = named orelse try session.pinned(fixture);
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n" });
-    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", fixture);
     const lease = try pool.acquirePool(t.io, try threads());
     defer lease.release();
-    var lib = try Library.open(a, general, t.io, source, .to(host.triple()), null, lease.pool);
-    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+    var lib = try Library.open(fixture, general, t.io, source, .to(host.triple()), null, lease.pool);
+    _ = try lib.index(fixture, general, @intCast(lease.pool.threadCount()));
     // Large functions of the library are not walked to the end.
     defer @import("../rust/flow/drops/audit.zig").allow(.states);
     const text = @embedFile("passed.rs");
@@ -1491,6 +1491,9 @@ fn checkReuse(history: enum { edits, data, global }) !void {
         .global => &.{},
     };
     for (steps, 0..) |step, number| {
+        var invocation = std.heap.ArenaAllocator.init(t.allocator);
+        defer invocation.deinit();
+        const a = invocation.allocator();
         const at = std.mem.find(u8, text, step[0]) orelse return error.NoSuchText;
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ text[0..at], step[1], text[at + step[0].len ..] }) });
         var out = Io.Writer.Allocating.init(a);
@@ -1540,6 +1543,9 @@ fn checkReuse(history: enum { edits, data, global }) !void {
         .{ "use std::alloc::*; use std::sync::atomic::*;\nstruct G;\nstatic N: AtomicUsize = AtomicUsize::new(0);\nunsafe impl GlobalAlloc for G { unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Ordering::SeqCst); unsafe { System.alloc(l) } } unsafe fn dealloc(&self, p: *mut u8, l: Layout) { unsafe { System.dealloc(p, l) } } }\n#[global_allocator] static A: G = G;\n#[test] fn a() { assert!(N.load(Ordering::SeqCst) < 100_000); }\n#[test] fn b() {}\n", "a" },
         .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { assert!(unsafe { sysconf(4) } != 0); }\n#[test] fn b() {}\n", "a" },
     }) |case| {
+        var invocation = std.heap.ArenaAllocator.init(t.allocator);
+        defer invocation.deinit();
+        const a = invocation.allocator();
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = case[0] });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}{s}", .{ case[0], out.written() });
