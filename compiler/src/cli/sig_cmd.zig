@@ -64,7 +64,14 @@ fn execute(a: A, io: std.Io, o: Options, out: *W, err: *W) !u8 {
 const output = @import("sig_print.zig");
 const Record = output.Record;
 
+const Rows = @import("repl_rows.zig").Rows;
+
+pub fn collect(a: A, io: std.Io, path: S, err: *W, rows: *Rows) !u8 {
+    return commands.inspect(a, io, ".", null, err, Request{ .o = .{ .path = path }, .out = err, .rows = rows });
+}
+
 const Request = struct {
+    rows: ?*Rows = null,
     o: Options,
     out: *W,
 
@@ -74,7 +81,9 @@ const Request = struct {
         const records = try a.alloc(Record, found.len);
         for (found, records) |d, *rec| {
             rec.* = try output.describe(a, dir, q, d);
+            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = rec.rust });
         }
+        if (r.rows != null) return 0;
         std.mem.sort(Record, records, {}, Record.before);
         if (r.o.json) {
             try r.out.writeAll(try std.json.Stringify.valueAlloc(a, .{ .items = records }, .{}));

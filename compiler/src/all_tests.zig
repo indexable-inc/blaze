@@ -30,6 +30,12 @@ comptime {
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/older.zig");
+    _ = @import("cli/repl_cmd.zig");
+    _ = @import("cli/repl_input.zig");
+    _ = @import("cli/repl_project.zig");
+    _ = @import("cli/repl_rows.zig");
+    _ = @import("cli/repl_session.zig");
+    _ = @import("cli/repl_store.zig");
     _ = @import("cli/self_cmd.zig");
     _ = @import("cli/sig_cmd.zig");
     _ = @import("cli/sig_facts.zig");

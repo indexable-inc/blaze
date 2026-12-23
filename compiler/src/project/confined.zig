@@ -26,6 +26,7 @@ pub const May = struct {
     package: ?S,
     /// Null inherits stdin. A supplied snapshot, even empty, ends with EOF.
     input: ?S = null,
+    output: ?Io.File = null,
     /// Others' packages are only read, so that the next run finds them as they were fetched.
     keep: bool = false,
     read: []const S = &.{},
@@ -60,7 +61,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
         to.* = try cwd.realPathFileAlloc(io, p, a);
         try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
     };
-    const whole: May = .{ .package = null, .input = may.input, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
+    const whole: May = .{ .package = null, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
         .macos => apple(a, io, whole, home, real, args, &env),
@@ -318,6 +319,7 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     var pipe = try Input.open(may.input);
     defer pipe.close();
     var child = try std.process.spawn(io, .{
+        .stdout = if (may.output) |file| .{ .file = file } else .inherit,
         .stdin = if (may.input != null) .{ .file = .{
             .handle = pipe.child,
             .flags = .{ .nonblocking = false },
@@ -467,7 +469,7 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
     const forked = linux.fork();
-    if (forked == 0) become(report[1], pipe.child, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+    if (forked == 0) become(report[1], pipe.child, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
     const pid: linux.pid_t = @intCast(forked);
@@ -501,7 +503,7 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
 }
 
 /// Only system calls: no other thread of the compiler lives here, and one may have held a lock.
-fn become(report: linux.fd_t, input: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
+fn become(report: linux.fd_t, input: c_int, output: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
     const Report = struct {
         to: linux.fd_t,
         fn check(r: @This(), step: Step, result: usize) usize {
@@ -513,6 +515,7 @@ fn become(report: linux.fd_t, input: c_int, home: ?[*:0]const u8, grants: []cons
         }
     };
     const r: Report = .{ .to = report };
+    if (output >= 0 and output != 1) _ = r.check(.start, linux.dup3(output, 1, 0));
     if (input >= 0) _ = r.check(.start, linux.dup3(input, 0, 0));
     if (home) |p| _ = r.check(.path, linux.chdir(p));
     switch (rules.landlock(grants, scoped)) {

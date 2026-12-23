@@ -617,6 +617,8 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
+    input: ?S = null,
+    output: ?Io.File = null,
     /// Use the same read-only defaults as a fetched package for generated code.
     restricted: bool = false,
     build: BuildOptions,
@@ -686,6 +688,8 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     return confined.run(a, io, .{
         .package = if (made.alone) null else made.dir,
         .keep = others,
+        .input = given.input,
+        .output = given.output,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
         .net = given.net or !others,
@@ -740,7 +744,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         const folder: ?S = if (p != null) try confined.scratch(a, io, &env) else null;
         defer if (folder) |f| Io.Dir.cwd().deleteTree(io, f) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ f, err });
         if (p) |*x| try passed.tell(a, io, x, folder.?);
-        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder }, file, args);
+        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null }, file, args);
         if (p) |*x| passed.learn(a, io, file, x, folder.?) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
         if (p == null and said != 0) try passed.forget(a, io, file);
         if (said != 0) if (asked.build.rows) |result| try result.add(.{

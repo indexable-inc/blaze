@@ -8,22 +8,29 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
+const project = @import("repl_project.zig");
+const session = @import("repl_session.zig");
 const File = struct { path: S, text: S };
 const file_count = 3 + sources.rows.len;
 const Files = [file_count]File;
 const prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n";
 const suffix = "\n}) }\n";
-fn manifest(comptime name: S) S {
-    return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+fn manifest(comptime name: S, comptime edition: S) S {
+    return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition ++ "\"\n";
 }
 
 fn generate(a: A, expr: S) !Files {
+    return package(a, expr, false);
+}
+
+fn package(a: A, expr: S, query: bool) !Files {
+    const head = if (query) "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { let mut __blaze_answer_storage = [0u8; " ++ std.fmt.comptimePrint("{d}", .{project.capacity}) ++ "]; Show::show({\n" else prefix;
     var files: Files = undefined;
-    files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
-    files[1] = .{ .path = "src/main.rs", .text = try std.mem.concat(a, u8, &.{ prefix, expr, suffix }) };
-    files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows") };
+    files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell", "blaze-2027") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
+    files[1] = .{ .path = "src/main.rs", .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
+    files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows", "2024") };
     for (sources.rows, files[3..]) |row, *file| {
-        file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = row.text };
+        file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = if (query and common.eq(row.name, "lib.rs")) try std.mem.concat(a, u8, &.{ row.text, "\npub mod project;\n" }) else row.text };
     }
     return files;
 }
@@ -38,8 +45,9 @@ fn key(files: *const Files, version: S) [32]u8 {
     return @import("../store/bundle.zig").keyedDomainHash("blaze eval", &parts);
 }
 
-fn prepare(a: A, io: Io, expr: S) !S {
-    const files = try generate(a, expr);
+fn prepare(a: A, io: Io, expr: S, query: bool) !S {
+    const files = try package(a, expr, query);
+    if (files[1].text.len > 64 << 20) return error.SessionTooLarge;
     const dir = try std.fs.path.join(a, &.{ try commands.userHome(), ".blaze/eval", &std.fmt.bytesToHex(key(&files, sources.version), .lower) });
     for (files) |file| {
         const path = try std.fs.path.join(a, &.{ dir, file.path });
@@ -96,36 +104,97 @@ fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
-pub const Result = struct { status: u8, diagnostics_text: S };
+pub const Result = struct { status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+pub const Cell = struct {
+    text: S,
+    options: commands.RunOptions,
+    snapshot: ?S = null,
+    interactive: bool = false,
+    stream_stdout: bool = false,
+};
 
-pub fn evaluate(a: A, io: Io, expr: S, options: commands.RunOptions) !Result {
-    var run = options;
-    run.build.dir = try prepare(a, io, expr);
+// Unlink before starting the guest. Neither another session nor a later run
+// can read or change this output by path.
+fn capture(a: A, io: Io, dir: S) !Io.File {
+    var id: [16]u8 = undefined;
+    io.random(&id);
+    const path = try std.fs.path.join(a, &.{ dir, &std.fmt.bytesToHex(id, .lower) });
+    const file = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+    errdefer file.close(io);
+    try Io.Dir.cwd().deleteFile(io, path);
+    return file;
+}
+
+fn readOutput(a: A, io: Io, file: Io.File) !S {
+    const len = try file.length(io);
+    if (len > 64 << 20) return error.CellOutputTooLarge;
+    const data = try a.alloc(u8, @intCast(len));
+    if (try file.readPositionalAll(io, data, 0) != len) return error.ShortCellOutput;
+    return data;
+}
+
+pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
+    var run = cell.options;
+    run.restricted = true;
+    if (cell.interactive) run.input = "";
+    const text = std.mem.trim(u8, cell.text, " \r\n\t");
+    if (text.len > limit) return error.CellTooLarge;
+    const decl = if (cell.snapshot != null) try session.declaration(a, text) else null;
+    const request = if (decl == null) try project.parse(a, text) else null;
+    const body = if (request) |req| try req.expression(a) else decl orelse cell.text;
+    const before = try session.restore(a, cell.snapshot orelse "");
+    const expr = try std.mem.concat(a, u8, &.{ before, body });
+    run.build.dir = try prepare(a, io, expr, request != null);
     var out = Io.Writer.Allocating.init(a);
     var rendered = Io.Writer.Allocating.init(a);
-    const result = commands.run(io, run, &.{}, &out.writer);
+    var project_status: u8 = 0;
+    if (request) |req| {
+        try @import("../project/confined.zig").supported();
+        // Check the query before authorizing a build or test.
+        const checked = try commands.check(io, run.build.dir, .kept, &out.writer);
+        if (checked != 0) {
+            try diagnostics(&rendered.writer, out.written(), expr);
+            return .{ .status = checked, .diagnostics_text = rendered.written() };
+        }
+        var log = Io.Writer.Allocating.init(a);
+        const answer = req.run(a, io, &log.writer) catch |err| {
+            try rendered.writer.writeAll(log.written());
+            try rendered.writer.print("project: {t}\n", .{err});
+            return .{ .status = 2, .diagnostics_text = rendered.written() };
+        };
+        project_status = answer.status;
+        run.input = answer.input;
+    }
+    run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
+    defer if (run.output) |file| file.close(io);
+    const result = if (decl != null) commands.check(io, run.build.dir, .kept, &out.writer) else commands.run(io, run, &.{}, &out.writer);
     try diagnostics(&rendered.writer, out.written(), expr);
     const status = result catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
         break :blk @as(u8, 2);
     };
-    return .{ .status = status, .diagnostics_text = rendered.written() };
+    return .{
+        .status = if (status != 0) status else project_status,
+        .diagnostics_text = rendered.written(),
+        .output = if (run.output) |file| try readOutput(a, io, file) else "",
+        .snapshot = if (status == 0 and decl != null) try session.append(a, cell.snapshot.?, decl.?) else null,
+    };
 }
 
 const t = std.testing;
 
-test "eval generates a 2024 package and the complete path dependency" {
+test "eval generates a blaze-2027 package and the complete path dependency" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const files = try generate(arena.allocator(), "1 +\n2 // end");
     try t.expectEqualStrings("Cargo.toml", files[0].path);
-    try t.expect(std.mem.indexOf(u8, files[0].text, "edition = \"2024\"\n[dependencies]\nblaze-rows = { path = \"blaze-rows\" }") != null);
+    try t.expect(std.mem.indexOf(u8, files[0].text, "edition = \"blaze-2027\"\n[dependencies]\nblaze-rows = { path = \"blaze-rows\" }") != null);
     try t.expectEqualStrings("src/main.rs", files[1].path);
     try t.expectEqualStrings("use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n1 +\n2 // end\n}) }\n", files[1].text);
     try t.expectEqualStrings("blaze-rows/Cargo.toml", files[2].path);
     try t.expect(std.mem.indexOf(u8, files[2].text, "name = \"blaze-rows\"") != null);
-    for ([_]S{ "blaze-rows/src/lib.rs", "blaze-rows/src/code.rs", "blaze-rows/src/query.rs", "blaze-rows/src/files.rs" }, files[3..], sources.rows) |path, file, row| {
+    for ([_]S{ "blaze-rows/src/lib.rs", "blaze-rows/src/code.rs", "blaze-rows/src/query.rs", "blaze-rows/src/files.rs", "blaze-rows/src/project.rs" }, files[3..], sources.rows) |path, file, row| {
         try t.expectEqualStrings(path, file.path);
         try t.expectEqualStrings(row.text, file.text);
     }
@@ -152,4 +221,46 @@ test "eval positions start at the expression and preserve dependency diagnostics
     defer out.deinit();
     try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y");
     try t.expectEqualStrings(" --> cell:1:4\n  |\n1 | 1 + x\n  |     ^\n --> cell:2:2\n --> cell:2:3\n --> blaze-rows/src/lib.rs:7:3\n", out.written());
+}
+
+test "repl checks declarations before publishing and executes only the new cell" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cell: Cell = .{ .options = .{ .build = .{} }, .interactive = true, .snapshot = "", .text = "fn twice(x: i32) -> i32 { x + x }" };
+    const item = try evaluate(a, t.io, cell);
+    errdefer std.debug.print("{s}", .{item.diagnostics_text});
+    try t.expectEqual(0, item.status);
+    cell.snapshot = item.snapshot.?;
+    cell.text = "let n = 21";
+    const binding = try evaluate(a, t.io, cell);
+    try t.expectEqual(0, binding.status);
+    cell.snapshot = binding.snapshot.?;
+    cell.text = "fn bad() -> bool { 1u8 }";
+    const rejected = try evaluate(a, t.io, cell);
+    try t.expect(rejected.status != 0 and rejected.snapshot == null);
+    cell.text = "twice(n)";
+    const result = try evaluate(a, t.io, cell);
+    errdefer std.debug.print("{s}", .{result.diagnostics_text});
+    try t.expectEqual(0, result.status);
+    try t.expectEqualStrings("42\n", result.output);
+    try t.expect(result.snapshot == null);
+}
+
+test "repl passes a bounded answer through confined stdin to a quoted query" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rows: @import("repl_rows.zig").Rows = .{ .a = a };
+    for ([_]S{ "E0308", "E0507" }) |code| try rows.add(.{ .crate = "demo", .file = "lib.rs", .line = 4, .code = code, .message = "example" });
+    const req = (try project.parse(a, "project.check().where(.code == \"E0507\")")).?;
+    const dir = try prepare(a, t.io, try req.expression(a), true);
+    const file = try capture(a, t.io, dir);
+    defer file.close(t.io);
+    var log = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{log.written()});
+    try t.expectEqual(0, try commands.run(t.io, .{ .restricted = true, .build = .{ .dir = dir }, .input = try project.encode(req, rows), .output = file }, &.{}, &log.writer));
+    try t.expectEqualStrings("[demo lib.rs:4 E0507 example]\n", try readOutput(a, t.io, file));
 }

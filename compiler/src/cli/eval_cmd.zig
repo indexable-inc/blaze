@@ -1,5 +1,6 @@
 //! One ordinary package per cell. Grants affect execution only.
 const std = @import("std");
+const repl = @import("repl_cmd.zig");
 const engine = @import("cell.zig");
 const commands = @import("../project/commands.zig");
 const common = @import("../fast/command.zig");
@@ -8,29 +9,44 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
-pub const usage = "blaze eval [--grant net | fs=ro:PATH | fs=rw:PATH] EXPR  (- reads stdin)";
-const Options = struct { expr: S, options: commands.RunOptions };
+pub const usage = "blaze eval [--session NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] EXPR  (- reads stdin)";
+const Options = struct { session: ?S = null, expr: S, options: commands.RunOptions };
 
 fn parse(a: A, args: []const S) !?Options {
     if (args.len % 2 == 0) return null;
     const expr = args[args.len - 1];
     if (std.mem.startsWith(u8, expr, "--")) return null;
     const flags = args[0 .. args.len - 1];
+    var session: ?S = null;
+    var grants: std.ArrayList(S) = .empty;
     var i: usize = 0;
     while (i < flags.len) : (i += 2) {
-        if (!common.eq(flags[i], "--grant")) return null;
+        if (common.eq(flags[i], "--session") and session == null) {
+            session = flags[i + 1];
+        } else if (common.eq(flags[i], "--grant")) {
+            try grants.appendSlice(a, flags[i..][0..2]);
+        } else return null;
     }
-    var options = try commands.RunOptions.parse(a, flags) orelse return null;
+    var options = try commands.RunOptions.parse(a, grants.items) orelse return null;
     options.restricted = true;
-    return .{ .expr = expr, .options = options };
+    return .{ .session = session, .expr = expr, .options = options };
 }
 
-pub fn run(a: A, io: Io, args: []const S, stderr: *Io.Writer) !u8 {
+pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
     const cell = try parse(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
     var buffer: [4096]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buffer);
     const expr = if (common.eq(cell.expr, "-")) try stdin.interface.allocRemaining(a, .limited(engine.limit)) else cell.expr;
-    const result = try engine.evaluate(a, io, expr, cell.options);
+    var session = try repl.Session.open(a, io, cell.session);
+    defer session.close();
+    const line = std.mem.trim(u8, expr, " \t\r\n");
+    if (cell.session != null and line.len != 0 and line[0] == ':') {
+        if (common.eq(line, ":quit")) return 0;
+        return repl.command(a, io, line, stdout, stderr);
+    }
+    const result = try engine.evaluate(a, io, .{ .text = expr, .options = cell.options, .stream_stdout = cell.session == null, .snapshot = if (cell.session != null) session.snapshot else null });
+    try session.accept(result);
+    try stdout.writeAll(result.output);
     try stderr.writeAll(result.diagnostics_text);
     return result.status;
 }
@@ -41,6 +57,10 @@ test "eval accepts only grants followed by one expression" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const named = (try parse(a, &.{ "--grant", "net", "--session", "agent", "let a = 1" })).?;
+    try t.expectEqualStrings("agent", named.session.?);
+    try t.expect(named.options.net);
+    try t.expect(try parse(a, &.{ "--session", "a", "--session", "b", "1" }) == null);
     const plain = (try parse(a, &.{"-1"})).?;
     try t.expectEqualStrings("-1", plain.expr);
     try t.expect(plain.options.restricted and !plain.options.net and plain.options.write.len == 0);
