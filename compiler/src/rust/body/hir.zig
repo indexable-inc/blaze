@@ -37,6 +37,14 @@ pub const Format = @import("../names/format.zig").Lowered;
 pub const Asm = @import("../names/builtin/asm.zig").Asm(Path);
 pub const Unroll = @import("../types/members.zig").Unroll;
 
+pub fn reflection(n: Node) ?*const Path {
+    if (n != .path or n.path.base != .lang) return null;
+    const item = n.path.base.lang;
+    return if (item == .blaze_fields or item == .blaze_variants) n.path else null;
+}
+
+pub const Metadata = enum { index, name, tag, value, lower, snake, kebab, screaming, offset, size, @"align", ty_name, type_tag };
+
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
     int: struct { value: u128, suffix: ?ty.Prim, width: ?@FieldType(names.Res, "arbitrary_int") = null, negated: bool = false },

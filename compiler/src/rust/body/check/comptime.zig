@@ -10,6 +10,59 @@ const eq = @import("../../types/relate.zig").eq;
 const T = ty.Term;
 const E = hir.Expr;
 
+pub fn domainType(c: anytype, e: E, path: *const hir.Path) anyerror!T {
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
+    const args = path.args[0].explicit;
+    if (args.len != 1) return c.fault(e, .wrong_generic_count, .err, .err);
+    if (args[0] != .ty) return c.fault(e, .type_annotations_needed, .err, .err);
+    const container = try calls.known(c, try c.written(args[0].ty, .{ .expr = e }));
+    const variants = path.base.lang == .blaze_variants;
+    const def = (if (variants) c.q.lang(.blaze_variants) else c.q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
+    const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
+    return c.ts.make(.{ .adt = .{ .def = def, .args = try c.ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
+}
+
+fn bound(c: anytype, e: E, container: T, comptime item: @import("../../types/query.zig").LangItem) !void {
+    const tr = c.q.lang(item) orelse return error.MissingMemberBound;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    const goal = try s.traitGoal(tr, try c.ts.list(&.{.of(.ty, container)}));
+    const result = try s.prove(goal);
+    switch (result.status) {
+        .yes => {},
+        .no => return c.fault(e, .unsatisfied_bound, goal, result.failed orelse .err),
+        .ambiguous => return c.fault(e, .undecided_bound, goal, .err),
+        .overflow => return c.fault(e, .endless_goal, goal, .err),
+    }
+}
+
+pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T {
+    const l = c.table.loops.find(base) orelse return null;
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
+    if (!c.b.editionAt(l.origin).isBlaze() and hir.reflection(c.b.exprs[@backingInt(l.unroll.domain)]) == null) return null;
+    if (c.lambda.scope != null) return error.GapMemberCapture;
+    if (c.resolution[@backingInt(x.value)] != .local) return error.GapMemberExpression;
+    if (operator.mutating(c, e)) return c.fault(e, .invalid_place, base, .err);
+    const slot = std.meta.stringToEnum(hir.Metadata, c.q.text(x.name)) orelse return c.fault(e, .no_field, base, .err);
+    const variants = c.q.lang(.blaze_variants) == c.ts.field(l.domain, .adt, .def);
+    switch (slot) {
+        .index => return T.prim(.usize),
+        .name => {},
+        .value => {
+            if (!variants) return c.fault(e, .no_field, base, .err);
+            const container = l.container(c.ts);
+            try bound(c, e, container, .blaze_unit_enum);
+            return container;
+        },
+        .tag, .lower, .snake, .kebab, .screaming => if (!variants) return c.fault(e, .no_field, base, .err),
+        .ty_name, .type_tag => if (variants) return c.fault(e, .no_field, base, .err),
+        .offset, .size, .@"align" => {
+            if (variants) return c.fault(e, .no_field, base, .err);
+            return T.prim(.usize);
+        },
+    }
+    return try @import("ops.zig").reference(c.ts, .prim(.str), .not);
+}
+
 pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
     if (c.nesting != 0 or c.lambda.scope != null) return error.GapMemberLoopScope;
@@ -31,10 +84,20 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     }
     domain = try c.table.resolve(domain);
     const container = c.ts.items(c.ts.field(domain, .adt, .args))[0].term();
-    switch (c.ts.tag(container)) {
-        .infer => return c.fault(x.domain, .type_annotations_needed, domain, .err),
-        .param, .alias => if (!try c.table.loops.inside(c.ts, container)) return error.GapGenericMembers,
-        else => {},
+    const direct = hir.reflection(c.b.exprs[@backingInt(x.domain)]) != null;
+    const tag = c.ts.tag(container);
+    if (tag == .infer) return c.fault(x.domain, .type_annotations_needed, domain, .err);
+    if (tag == .param or tag == .alias) {
+        if (!try c.table.loops.inside(c.ts, container)) {
+            if (!direct and !c.b.editionAt(c.b.expr_origins[@backingInt(e)]).isBlaze()) return error.GapGenericMembers;
+            if (variants) try bound(c, x.domain, container, .blaze_enum) else try bound(c, x.domain, container, .blaze_struct);
+        }
+    } else if (direct) {
+        if (variants) {
+            if (try members.enumerable(c.ts, c.q, container) != true) return c.fault(x.domain, .not_iterable, container, .err);
+        } else if (tag != .tuple and (tag != .adt or (try c.q.adt(c.ts.field(container, .adt, .def))).kind != .struct_)) {
+            return c.fault(x.domain, .not_iterable, container, .err);
+        }
     }
     if (!variants and try members.reflectable(c.ts, c.q, container) == false) return c.fault(x.domain, .private, container, .err);
     const own = try members.params(c.ts, (try c.q.generics(c.b.owner)).count(), x.index);

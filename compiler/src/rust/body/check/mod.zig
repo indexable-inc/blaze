@@ -635,6 +635,8 @@ pub fn Context(comptime Q: type) type {
         }
         /// Whether a type may lack a known size, by a look at its outside.
         fn loose(c: *C, v: T) !bool {
+            // The loop token is zero-sized even before its owner is instantiated.
+            if (c.ts.tag(v) == .param and c.table.loops.find(v) != null) return false;
             return switch (c.ts.get(v)) {
                 .prim => |p| p == .str,
                 .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure, .arbitrary_int => false,
@@ -811,7 +813,10 @@ pub fn Context(comptime Q: type) type {
                     return v;
                 },
                 .struct_ => |x| return record(c, e, x, expected),
-                .path => |p| return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p),
+                .path => |p| {
+                    if (h.reflection(c.b.exprs[i])) |r| return comptime_check.domainType(c, e, r);
+                    return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p);
+                },
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {

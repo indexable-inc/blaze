@@ -343,7 +343,7 @@ fn Builder(comptime Names: type) type {
             for (segs[segs.len - rest.len ..], rest) |seg, *dest| dest.* = b.text(tr.token(seg));
             return b.pathStore(.{ .base = base, .args = args, .rest = rest });
         }
-        fn genericArgs(b: *B, suffix: I, segment: u32) Error![]h.Path.Args {
+        pub fn genericArgs(b: *B, suffix: I, segment: u32) Error![]h.Path.Args {
             const tr = b.tree();
             if (tr.tag(suffix) != .angle_args) return error.GenericArguments;
             const nodes = tr.list(tr.as(.angle_args, suffix).args);

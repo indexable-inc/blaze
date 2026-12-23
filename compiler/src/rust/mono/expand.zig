@@ -59,6 +59,15 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         const loop = u.exprs.items[i].inline_for;
         const domain = try queue.concrete(u.expr_ty.items[@backingInt(loop.domain)], T.no_args);
         const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
+        const di = @backingInt(loop.domain);
+        if (queue.q.lang(.blaze_variants) == u.ts.field(domain, .adt, .def)) {
+            if (all.kind != .variants or try members.enumerable(u.ts, queue.q, all.container) != true) return error.MemberContainer;
+        } else if (try members.reflectable(u.ts, queue.q, all.container) != true) return error.PrivateMember;
+        if (hir.reflection(u.exprs.items[di]) != null) {
+            // The domain is a query. No value of Fields or Variants is constructed.
+            u.exprs.items[di] = .zero_sized;
+            u.expr_ty.items[di] = T.unit;
+        }
         const own = try members.params(u.ts, base, loop.index);
         const count = @min(all.count(u.ts), most - copies);
         copies += count;
@@ -70,7 +79,7 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         steps[0] = .{ .expr = .{ .value = loop.domain, .semi = true } };
         for (steps[1..], 0..) |*step, k| {
             const m = try all.at(u.ts, queue.q, @intCast(k));
-            step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .variant = if (all.kind == .fields) all.kind.fields.variant else null, .annotations = annotations, .outlives = outlives, .given = given }), .semi = true } };
+            step.* = .{ .expr = .{ .value = try u.copy(queue, all, .{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .variant = if (all.kind == .fields) all.kind.fields.variant else null, .annotations = annotations, .outlives = outlives, .given = given }), .semi = true } };
         }
         const stmts = try u.append(hir.Stmt, "stmts", steps);
         u.exprs.items[i] = .{ .block = .{ .stmts = stmts, .tail = .none, .is_unsafe = false, .labelled = true } };
@@ -80,6 +89,73 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
     inline for (columns) |c| @field(if (c[1]) out.h else out.t, c[0]) = @field(u, c[0]).items;
     out.h.unrolled = 0;
     return out;
+}
+
+fn typeTag(queue: anytype, t: T) ![]const u8 {
+    const k = queue.ts.get(t);
+    if (k == .prim) return @tagName(k.prim);
+    if (k == .arbitrary_int) return if (k.arbitrary_int.value.signed) "int_bits" else "uint_bits";
+    if (k == .ref) return if (k.ref.ty == T.prim(.str)) "str" else "ref";
+    if (k == .fn_ptr) return "fn";
+    if (k == .ptr or k == .tuple or k == .array or k == .slice) return @tagName(k);
+    if (k == .adt) return switch ((try queue.q.adt(k.adt.def)).kind) {
+        .enum_ => "enum",
+        .struct_ => "struct",
+        .union_ => "union",
+    };
+    return error.MemberTypeTag;
+}
+
+fn number(value: u64) hir.Lit {
+    return .{ .int = .{ .value = value, .suffix = .usize } };
+}
+
+fn metadata(a: std.mem.Allocator, queue: anytype, all: members.Members, step: *const Step, slot: hir.Metadata) !hir.Lit {
+    const q = queue.q;
+    const index = step.field;
+    switch (slot) {
+        .value => return error.MemberConstructor,
+        .tag => {
+            const d = all.kind.variants[index].def;
+            q.read(d, .shell);
+            return .{ .str = q.db.crates[d.crate].metadata.items[d.index].variant_tag orelse q.name(d) };
+        },
+        .index => return number(index),
+        .size, .@"align" => {
+            const layout = try queue.layout.get(step.to.value);
+            if (layout.metadata != .none) return error.UnsizedMember;
+            return number(if (slot == .size) layout.size else layout.alignment);
+        },
+        .offset => {
+            const layout = try queue.layout.get(all.container);
+            if (index >= layout.offsets.len) return error.MemberOffset;
+            return number(layout.offsets[index]);
+        },
+        .ty_name => return .{ .str = try q.symbol(try @import("type_name.zig").of(queue, step.to.value)) },
+        .type_tag => return .{ .str = try q.symbol(try typeTag(queue, step.to.value)) },
+        .name, .lower, .snake, .kebab, .screaming => {},
+    }
+    switch (all.kind) {
+        .tuple => {},
+        .fields => |f| q.read(f.defs[index], .shell),
+        .variants => |v| q.read(v[index].def, .shell),
+    }
+    const name = try all.name(q, index);
+    if (slot == .name) return .{ .str = name };
+    const text = q.text(name);
+    const ascii = std.ascii;
+    const sep: u8 = if (slot == .kebab) '-' else '_';
+    var out: List(u8) = .empty;
+    defer out.deinit(a);
+    for (text, 0..) |ch, i| {
+        if (slot != .lower and i != 0 and ascii.isUpper(ch)) {
+            const prev = text[i - 1];
+            const acronym = ascii.isUpper(prev) and i + 1 < text.len and ascii.isLower(text[i + 1]);
+            if (ascii.isLower(prev) or ascii.isDigit(prev) or prev >= 128 or acronym) try out.append(a, sep);
+        }
+        try out.append(a, if (ch == '_') sep else if (slot == .screaming) ascii.toUpper(ch) else ascii.toLower(ch));
+    }
+    return .{ .str = try q.symbol(out.items) };
 }
 
 /// Name, and whether the column belongs to the HIR.
@@ -201,7 +277,7 @@ const Unroller = struct {
     }
 
     /// Returns the block of one iteration.
-    fn copy(u: *Unroller, step: Step) anyerror!E {
+    fn copy(u: *Unroller, queue: anytype, all: members.Members, step: Step) anyerror!E {
         var s = step;
         const first = s.loop.first;
         const last = s.loop.last;
@@ -228,15 +304,25 @@ const Unroller = struct {
         for (first.expr..last.expr) |i| {
             const n = u.exprs.items[i];
             const selected = u.selects(&s, i);
+            var resolution = try u.move(&s, u.resolution.items[i]);
             const moved: hir.Node = if (selected)
                 .{ .field = .{ .value = s.shift(n.member.value), .name = .empty } }
-            else switch (n) {
+            else if (n == .field and resolution == .builtin and u.expr_ty.items[@backingInt(n.field.value)] == s.own.key) blk: {
+                const slot = std.meta.stringToEnum(hir.Metadata, queue.q.text(n.field.name)) orelse return error.MemberMetadata;
+                if (slot != .value) break :blk .{ .lit = try metadata(u.a, queue, all, &s, slot) };
+                const v = all.kind.variants[s.field];
+                if (v.shape != .unit) return error.MemberConstructor;
+                const ctor = v.constructor orelse return error.MemberConstructor;
+                const path = try u.a.create(hir.Path);
+                path.* = .{ .base = .{ .res = .{ .def = ctor } }, .args = &.{}, .rest = &.{} };
+                resolution = .{ .item = .{ .def = ctor, .args = u.ts.field(all.container, .adt, .args) } };
+                break :blk .{ .path = path };
+            } else switch (n) {
                 .continue_ => |to| if (to == s.label) .{ .break_ = .{ .label = s.block, .value = .none } } else try u.move(&s, n),
                 else => try u.move(&s, n),
             };
             const id = try u.node(u.expr_origins.items[i], moved, try u.assign(&s, u.expr_ty.items[i]));
-            const moved_to: @TypeOf(u.resolution.items[i]) = if (selected) .{ .field = s.field } else try u.move(&s, u.resolution.items[i]);
-            u.resolution.items[@backingInt(id)] = moved_to;
+            u.resolution.items[@backingInt(id)] = if (selected) .{ .field = s.field } else resolution;
             for (u.adjust_at.items[i]..u.adjust_at.items[i + 1]) |j| {
                 const adj = u.adjusts.items[j];
                 try u.adjusts.append(u.a, .{ .kind = adj.kind, .target = try u.assign(&s, adj.target) });
