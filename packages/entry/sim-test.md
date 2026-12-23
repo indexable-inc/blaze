@@ -69,3 +69,54 @@ records have their own wire encoding. Treat saved copies as private.
 Pass the replay seed as a typed harness setting. Give the checker memory that
 survives simulated power loss so its expected result is independent of the disk
 being checked. Use this runner by default for Blaze edition tests.
+
+## Measure a function
+
+Run the [standalone integration test](/packages/measured-run/src/main.bl)
+with `blaze run packages/measured-run`. It exercises the public
+methods and formatting from a separate caller.
+
+Use `blaze_runtime::run(|| parse(text)).used` for a synchronous call.
+Display and Debug give one line each for instructions, allocations, allocated
+bytes and instrumented system calls. The full thread reading is in `used.0`.
+The totals include nested work on that thread, panic handling and any recording.
+They exclude work on other threads. A missing counter carries its reason.
+`value` returns a panic with its location when the target supports unwinding.
+
+To supply a private file tree and wall clock, use `blaze_entry::layers`.
+Given a checked relative file name and its bytes,
+
+```rust
+let disk = layers::memory([(move name, move bytes)]);
+let clock = layers::still(42);
+let world = layers::Providers {
+    fs: Some(&disk),
+    clock: Some(&clock),
+    ..layers::Providers::NONE
+};
+let report = world.run(inspect);
+```
+
+`inspect` takes a `layers::Guest`. Its `fs()`, `clock()`, `env()` and
+`out()` return only supplied providers. A nested `guest.run(offers, f)`
+can remove each one. The function pointer excludes closure captures.
+Only the host holds the driver context. This does not check for ambient
+effects or isolate arbitrary code. The folder lends its bytes read-only.
+For writable files provide a `Directory { cx, dir }`. On a simulated driver,
+`layers::slow(io, dir, delay)` delays writes and `layers::fails(io, dir, one_in)`
+uses the simulation’s seeded read faults. These settings affect the driver.
+
+Plain calls return empty `did`. To collect rows, wrap a repeatable provider
+and run on its recorder. For example, with the WallClock trait in scope,
+
+```rust
+let clock = session.wrap("clock", layers::still(42));
+let first = session.run(|| clock.wall_ns());
+let rows = first.did.events();
+let changed = session.wrap("clock", layers::still(99));
+let again = session.replay(move first.did, || changed.wall_ns());
+```
+
+The replay returns 42. Outside playback the replacement returns 99.
+Only wrapped calls are replayed. Unwrapped effects still execute, including
+file reads and writes. Keep them on a simulation when repeating a run.

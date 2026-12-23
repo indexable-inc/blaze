@@ -29,7 +29,7 @@ pub struct NoBuildId;
 impl core::fmt::Display for NoBuildId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(
-            "blaze_entry::host: this program's image carries no linker build id (Mach-O LC_UUID on macOS; on Linux the GNU \
+            "blaze_process::host: this program's image carries no linker build id (Mach-O LC_UUID on macOS; on Linux the GNU \
              build-id note, written when linked with --build-id)",
         )
     }

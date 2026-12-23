@@ -50,7 +50,7 @@ pub const ONE_DEVICE: [&str; 6] = ["audio", "audio_in", "camera", "bluetooth", "
 /// The whole capabilities a world has or lacks by its machine, not by a host's offer, so they
 /// are not [`blaze_runtime::io::Offers`] flags (whose accessor is `Some` exactly when the flag is set):
 /// a `Gpu` is had on a native macOS world and nowhere else yet ([`blaze_graphics::of`]); a
-/// `Hermetic` ([`crate::procs::hermetic::Hermetic`], D177) wherever the host's spawner is, made
+/// `Hermetic` ([`blaze_sandbox::Hermetic`], D177) wherever the host's spawner is, made
 /// from it and the clock, and narrower than either: it starts only confined children.
 pub const BY_MACHINE: [&str; 2] = ["gpu", "hermetic"];
 

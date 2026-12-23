@@ -11,8 +11,8 @@
 //! 3. `landlock_restrict_self` over the ruleset made in the parent.
 //! 4. the seccomp filter, last, so the calls above are not filtered.
 //!
-//! What this holds and what it does not is the runtime backend's doc (blaze-std
-//! procs/hermetic/landlock.rs). The filter is built here from a [`Filter`] description, so its
+//! What this holds and what it does not is the sandbox backend's doc
+//! (/packages/sandbox/src/landlock.bl). The filter is built here from a [`Filter`] description, so its
 //! instructions have one home and its syscall numbers one table per architecture ([`deny`]).
 //!
 //! The type lives here, not in blaze-core or the runtime: blaze-sys builds it (the filter, the

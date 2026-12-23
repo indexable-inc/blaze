@@ -256,6 +256,8 @@ pub fn main(init: std.process.Init) !u8 {
         const key = if (keep_bounds) hash(&("keep-bounds".* ++ d)) else d;
         try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, key });
     }
+    const revision = try digest(&tree, .{ .name = "compiler", .writer = "main.zig", .apart = &.{} }) orelse return 1;
+    try text.print(a, "pub const revision = \"{x}\";\n", .{&revision});
     if (bad) return 1;
     var out = try std.Io.Dir.cwd().createFileAtomic(init.io, args[2], .{ .replace = true });
     defer out.deinit(init.io);

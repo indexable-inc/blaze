@@ -59,21 +59,7 @@
 // `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
 extern crate alloc;
 
-/// Process sources checked by the confinement audit.
-pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
-    include_bytes!("procs.bl"),
-    include_bytes!("procs/linked.bl"),
-    include_bytes!("procs/linked/run.bl"),
-    include_bytes!("procs/hermetic.bl"),
-    include_bytes!("procs/hermetic/execution.bl"),
-    include_bytes!("procs/hermetic/inode_record.bl"),
-    include_bytes!("procs/hermetic/native.bl"),
-    include_bytes!("procs/hermetic/landlock.bl"),
-    include_bytes!("procs/hermetic/seatbelt.bl"),
-];
-
 pub mod entry;
-pub mod host;
 // `main`'s parameters as grants, and the run spec that grants them.
 pub mod grant;
 pub mod spec;
@@ -84,8 +70,6 @@ pub mod spec;
 pub mod hosting;
 // The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
-/// Other processes: `Procs`, from `Host`, narrowed to one.
-pub mod procs;
 /// `#[blaze_entry::test]`: a test shaped like `main`, run on the simulation under many seeds with its
 /// faults on. Its items are [`test`]'s.
 mod simtest;
@@ -114,7 +98,6 @@ pub mod test {
     };
 
     pub use blaze_runtime::rt::BUDGET;
-    pub use crate::simtest::{Outcome, seeded};
     /// `#[blaze_entry::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{

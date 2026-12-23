@@ -117,6 +117,7 @@ pub mod blaze_2026_11 {
     pub use blaze_code::Code;
     pub use blaze_input::In;
     pub use blaze_opener::Opener;
+    pub use blaze_process::host::Host;
     pub use blaze_power::Power;
     pub use blaze_streams::Streams;
     pub use blaze_automation::Automation;
@@ -126,7 +127,6 @@ pub mod blaze_2026_11 {
     pub use blaze_net::Net;
     pub use blaze_entry::{
         grant::Spec,
-        host::Host,
     };
     pub use blaze_file_system::{Dir, Fs, ReadOnly, ReadWrite};
     pub use blaze_output::out::Out;

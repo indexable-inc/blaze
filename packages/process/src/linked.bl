@@ -4,7 +4,7 @@
 //! zygote, the run parent and later the sandbox's helper, over blaze-core's one spawn path
 //! ([`blaze_core::linked`]).
 //!
-//! **Provider.** A native world on Linux and macOS ([`crate::procs::Spawner::need`]); the
+//! **Provider.** A native world on Linux and macOS ([`crate::Spawner::need`]); the
 //! simulation has none (`Missing { capability: "spawner" }`): a real child is not simulated.
 //!
 //! **Waits.** [`Linked::wait_until`] blocks the calling thread in blaze-core's wait for a
@@ -37,8 +37,8 @@ use blaze_runtime::io::Io;
 use blaze_stop::Stopped;
 use blaze_process_effects::ProcId;
 use blaze_runtime::{cx::Cx, hosted::Refused};
-use crate::procs::{ProcsError, ProcsOp};
-use crate::procs::Spawner;
+use crate::{ProcsError, ProcsOp};
+use crate::Spawner;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -58,7 +58,7 @@ pub mod sim_term;
 
 /// The span a linked child's wait is named by in a [`Stopped::Deadline`].
 #[cfg(unix)]
-const WAIT_SPAN: &str = "blaze_entry::procs wait_linked";
+const WAIT_SPAN: &str = "blaze_process wait_linked";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its arguments, its
 /// whole environment (nothing of this process's is inherited), its directory, the descriptors

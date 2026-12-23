@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use super::{root, world};
 use blaze_stop::Stopped;
-use blaze_process_effects::{ProcId, Signal};
 use blaze_runtime::{Plant, hosted::Refused, io::Io};
-use crate::procs::SimProc;
 use blaze_output::term::{Color, Key, KeyEvent, Size, Style, Styled};
 
 fn sim() -> Io {
@@ -75,27 +73,4 @@ fn the_terminal_is_sized_written_and_typed_at_and_raw_mode_ends() {
 fn the_locale_is_the_hosts() {
     let io = sim();
     assert_eq!(io.need_locale().expect("a locale"), blaze_locale::Locale::simulated());
-}
-
-#[test]
-fn other_processes_are_listed_signalled_and_ended() {
-    let io = sim();
-    let cx = root(&io);
-    io.script(|host| {
-        let script = host.script::<crate::procs::SimProcs>();
-        script.procs.push(SimProc { id: ProcId(40), parent: ProcId(1), alive: true });
-        script.procs.push(SimProc { id: ProcId(41), parent: ProcId(40), alive: true });
-    });
-    let procs = crate::procs::Procs::need(&io).expect("the simulation has processes");
-    let listed = procs.list(&cx, cx.frame()).expect("a list");
-    assert_eq!(listed.iter().map(|it| it.id).collect::<Vec<_>>(), [ProcId(40), ProcId(41)]);
-    procs.signal(&cx, ProcId(41), Signal::Terminate).expect("a signal");
-    assert!(!procs.inspect(&cx, ProcId(41)).expect("the process").alive);
-    assert!(procs.inspect(&cx, ProcId(40)).expect("the process").alive);
-    assert_eq!(io.script(|host| host.script::<crate::procs::SimProcs>().signals.clone()), Some(vec![(ProcId(41), Signal::Terminate)]));
-    // Narrowed to one process, the list is that one and a signal to another is refused.
-    let one = procs.only(ProcId(40));
-    assert_eq!(one.list(&cx, cx.frame()).expect("a list").len(), 1);
-    assert_eq!(one.signal(&cx, ProcId(41), Signal::Kill).expect_err("not its process").kind, Refused::NotAllowed);
-    assert_eq!(procs.signal(&cx, ProcId(99), Signal::Kill).expect_err("no such process").kind, Refused::NotFound);
 }

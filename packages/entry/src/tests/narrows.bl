@@ -17,6 +17,7 @@ use super::{control_case, path, root, world};
 use blaze_int::Int;
 use blaze_name::{AppName, Authority, DeviceName, KeyName, ModuleName, ServiceName};
 use blaze_url::{Origin, Url};
+use blaze_process::{Procs, SimProc};
 use blaze_process_effects::ProcId;
 use blaze_runtime::{Cx, narrow::Plant, hosted::Refused, io::Io};
 use blaze_keys::{Keys, SimKey};
@@ -32,7 +33,6 @@ use blaze_device::{
     };
 use blaze_window::{SimWindow, Surface, Window, WindowId};
 use blaze_net::{HostPort, NetKind, local::Local, resolver::Resolver};
-use crate::procs::{Procs, SimProc};
 use blaze_output::term::{Key, KeyEvent};
 
 /// A capability with a narrowing, as the harness tries it.
@@ -208,12 +208,12 @@ impl Narrows for ProcsCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Procs, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::procs::SimProcs>();
+            let script = host.script::<blaze_process::SimProcs>();
             for id in 0..3 {
                 script.procs.push(SimProc { id: ProcId(10 + id), parent: ProcId(1), alive: true });
             }
         })?;
-        Ok(crate::procs::Procs::need(io)?)
+        Ok(blaze_process::Procs::need(io)?)
     }
 
     fn narrow(cap: &Procs, step: usize) -> Procs {

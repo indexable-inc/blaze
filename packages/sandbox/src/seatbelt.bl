@@ -44,7 +44,7 @@ use blaze_sandbox_plan::{Fault, HermeticError, HermeticRun, HermeticSpec, Plan, 
 use super::{StartView, native::{Confiner, NativePort, run_spec},
     run_through};
 use blaze_clock::Clock;
-use crate::{procs::{Run, Spawner, Started, Streams}};
+use blaze_process::{Run, Spawner, Started, Streams};
 use blaze_runtime::cx::Cx;
 
 use blaze_sandbox_plan::plan::profile;

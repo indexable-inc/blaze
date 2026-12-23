@@ -51,15 +51,15 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         "clock" => (blaze_clock::Clock::of(io).is_some(), need(blaze_clock::Clock::need(io))),
         "rng" => (blaze_random::Rng::of(io).is_some(), need(blaze_random::Rng::need(io))),
         "mem" => (blaze_runtime::mem::Mem::of(io).is_some(), need(blaze_runtime::mem::Mem::need(io))),
-        "host" => (crate::host::Host::of(io).is_some(), need(crate::host::Host::need(io))),
+        "host" => (blaze_process::host::Host::of(io).is_some(), need(blaze_process::host::Host::need(io))),
         "term" => (blaze_output::term::Term::of(io).is_some(), need(blaze_output::term::Term::need(io))),
         "keys" => (blaze_keys::Keys::of(io).is_some(), need(blaze_keys::Keys::need(io))),
         "roots" => (blaze_trust_roots::Roots::of(io).is_some(), need(blaze_trust_roots::Roots::need(io))),
         "locale" => (io.locale().is_some(), need(io.need_locale())),
         "user" => (blaze_user::User::of(io).is_some(), need(blaze_user::User::need(io))),
         "procs" => (
-            crate::procs::Procs::of(io).is_some(),
-            need(crate::procs::Procs::need(io)),
+            blaze_process::Procs::of(io).is_some(),
+            need(blaze_process::Procs::need(io)),
         ),
         "code" => (blaze_code::Code::of(io).is_some(), need(blaze_code::Code::need(io))),
         "windows" => (blaze_window::Window::of(io).is_some(), need(blaze_window::Window::need(io))),
@@ -167,7 +167,7 @@ fn stream_operations_respect_independent_offers() {
 
 #[test]
 fn a_native_world_offers_only_what_blaze_core_has_effects_for() {
-    let native = crate::host::OFFERS;
+    let native = blaze_process::host::OFFERS;
     // `net` is offered but on wasi, where blaze-core has no sockets.
     let provided = ["fs", "net", "env", "args", "clock", "rng", "mem", "host", "out", "err"];
     for name in ["fs", "env", "args", "clock", "rng", "mem", "host", "out", "err"] {
