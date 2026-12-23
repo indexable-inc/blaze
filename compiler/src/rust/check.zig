@@ -62,6 +62,7 @@ pub const Fix = struct {
 };
 
 pub const Fault = struct {
+    wrapper: bodies.stored.Wrapper = .none,
     fixes: []const Fix = &.{},
     cause: Cause,
     state: State,
@@ -299,6 +300,7 @@ const Lane = struct {
                     .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
                     .left = f.left,
                     .right = f.right,
+                    .wrapper = f.wrapper,
                 });
             },
             .flow => |f| try l.faults.append(l.keep, .{

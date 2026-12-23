@@ -97,6 +97,38 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
     const wrong = lines.wrong;
     const open = lines.open;
     const cut = lines.cut;
+    var label: usize = 0;
+    var previous: ?Line = null;
+    for (wrong) |*line| {
+        const spot = line.spot orelse continue;
+        if (spot.expanded) continue;
+        if (previous) |p| {
+            if (!std.mem.eql(u8, p.file, line.file) or p.spot.?.line() != spot.line()) label = 0;
+        }
+        previous = line.*;
+        const f = line.fault.*;
+        const proposals = if (f.fixes.len != 0) f.fixes else if (f.wrapper != .none)
+            try @import("../rust/wrappers.zig").propose(a, f, try spot.text.read(a, files.again))
+        else
+            try @import("../rust/names/candidates.zig").propose(a, f);
+        if (proposals.len == 0) continue;
+        const source = try spot.text.read(a, files.again);
+        const fixes = try a.dupe(check.Fix, proposals);
+        for (fixes) |*fix| {
+            fix.label = try letter(a, label);
+            label += 1;
+            const edits = try a.dupe(check.Edit, fix.edits);
+            for (edits) |*edit| {
+                if (std.mem.eql(u8, edit.file, spot.file)) edit.original = source;
+                edit.file = try paths.shown(a, dir, edit.file);
+            }
+            fix.edits = edits;
+        }
+        const annotated = try a.create(check.Fault);
+        annotated.* = f;
+        annotated.fixes = fixes;
+        line.fault = annotated;
+    }
     if (rows) |result| {
         for ([_][]Line{ wrong, open }) |group| for (group) |line| {
             const f = line.fault.*;
@@ -112,6 +144,7 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
                 .line = if (line.spot) |spot| spot.line() else 1,
                 .code = code,
                 .message = message.written(),
+                .fixes = f.fixes,
             });
         };
     }
@@ -122,6 +155,7 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
         try sentence(w, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, line.fault.*);
+        if (line.fault.fixes.len != 0) try remedies(w, line.file, line.spot.?.line(), line.fault.fixes);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
@@ -137,6 +171,42 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
         if (cut != 0) try w.print(" ({d} definitions use something that was refused)", .{cut});
         try w.writeByte('\n');
     }
+}
+
+fn letter(a: A, index: usize) !S {
+    if (index < 26) return a.dupe(u8, &.{@as(u8, @intCast('a' + index))});
+    return std.fmt.allocPrint(a, "a{d}", .{index + 1});
+}
+
+fn remedies(w: *Io.Writer, file: S, number: usize, fixes: []const check.Fix) !void {
+    var skipped: usize = 0;
+    var accept: ?S = null;
+    for (fixes) |fix| {
+        const automatic = fix.kind == .sure and fix.outcome == .checks;
+        if (automatic) {
+            try w.writeAll("  sure  ");
+        } else {
+            try w.print("  {s}  ", .{fix.label});
+            if (accept == null and (fix.outcome == .checks or fix.outcome == .then)) accept = fix.label;
+        }
+        try w.print("{s}  ", .{fix.name});
+        switch (fix.outcome) {
+            .untried => {
+                skipped += 1;
+                try w.writeAll("not tried");
+            },
+            .unchanged => try w.writeAll("error remains"),
+            .incomplete => try w.writeAll("check incomplete"),
+            .then => try w.writeAll("then"),
+            .checks => try w.writeAll("checks"),
+        }
+        if (fix.first.len != 0) try w.print(" {s}", .{fix.first});
+        if (fix.scope.len != 0) try w.print(" ({s})", .{fix.scope});
+        if (fix.removed.len != 0) try w.print(" removes {s}", .{fix.removed});
+        try w.writeByte('\n');
+    }
+    if (skipped != 0) try w.print("  {d} not tried\n", .{skipped});
+    if (accept) |key| try w.print("accept: project.fix(\"{s}:{d}\", \"{s}\")\n", .{ file, number, key });
 }
 
 /// The same faults, `file:line: cause` each, for programs.
