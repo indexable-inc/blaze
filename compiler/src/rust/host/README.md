@@ -139,6 +139,9 @@ The C toolchain: the driver checks the command (`native_tool.zig`) and runs the 
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
 - it has its own limits (`Limits.tool` in `mod.zig`).
+- On Linux the broker runs the two jobs of `cc -c file.S -o file.o` separately under the same confinement.
+  The preprocessor writes dependencies for the object and assembly in the tool cache. The assembler runs only
+  after success. Clang then needs no child processes. The installed archive test covers both Linux targets.
 - a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
   fail the script by name. A compile error is an answer, and the script sees it.
 - the Apple SDK (`apple_sdk.zig`, D192): this machine's, because it cannot be redistributed. Only a compile for macOS
