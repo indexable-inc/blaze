@@ -1471,6 +1471,18 @@ test "rust.check a program that uses std runs" {
         \\    println!("{:?}", e.downcast_ref::<String>());
         \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
         \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
+        \\    #[cfg(target_arch = "aarch64")]
+        \\    {
+        \\        use core::arch::aarch64::{vld1q_u8, vpaddlq_u8, vst1q_u16};
+        \\        let bytes = [255u8, 255, 0, 0, 128, 128, 1, 2, 255, 2, 63, 64, 127, 128, 200, 100];
+        \\        let mut sums = [0u16; 8];
+        \\        // Both arrays span exactly one NEON vector.
+        \\        unsafe { vst1q_u16(sums.as_mut_ptr(), vpaddlq_u8(vld1q_u8(bytes.as_ptr()))) };
+        \\        for i in 0..8 {
+        \\            assert_eq!(sums[i], bytes[2 * i] as u16 + bytes[2 * i + 1] as u16);
+        \\        }
+        \\        println!("vpaddlq_u8 {}", sums[0]);
+        \\    }
         \\    std::process::exit(37);
         \\}
     });
@@ -1487,10 +1499,11 @@ test "rust.check a program that uses std runs" {
     @import("../rust/flow/drops/audit.zig").allow(.states);
     const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
+    const neon = if (builtin.cpu.arch == .aarch64) "vpaddlq_u8 510\n" else "";
     try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
         "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
         "panic at line 21\ndrop thread\nSome(\"told 3\")\n" ++
-        "panic at line 23\ndrop outer\nSome(\"in\")\n", got.stdout);
+        "panic at line 23\ndrop outer\nSome(\"in\")\n" ++ neon, got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
     // Scripts ask about this machine, by its name or without one. What they ask is like the question of anyhow.
     var live: @import("scripts.zig").Live = undefined;
