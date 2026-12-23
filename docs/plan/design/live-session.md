@@ -133,6 +133,7 @@ extern "C" fn cell(slots: *const *mut u8, report: *mut Report) -> u32   // 0 don
 struct Slot { id: u32, size: usize, align: usize }                      // new ones, sent before the call
 ```
 
+The report becomes a [sample](session-layers.md#a-value-is-described-not-printed) instead of text.
 The host never looks inside a slot. Code that drops or shows a value is in the cell that does it.
 At session end the process exits without running destructors. Undo also discards a process without dropping its values.
 
