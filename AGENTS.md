@@ -77,7 +77,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Fast
 
-- `dev pkgbench PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` lists coverage or times paired kernels on Apple Silicon. Record both revisions and compare only the named workload.
+- `dev pkgbench [--strict] PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` lists coverage or times paired kernels on Apple Silicon. Record both revisions. Strict fails on ties, losses or uncovered packages in scope.
 - Target [hardware limits](.agents/skills/compiler/SKILL.md#design-hot-code). Algorithm → less memory → dense L1 columns, small IDs, no pointer chasing → batching/prefetch → SIMD → parallelism/GPU. Per-item cost and pipelining, no per-crate barriers or per-node heap allocations.
 - Measure NEON/AVX, SME, CRC/AES, unified GPU and OS paths against scalar oracle. Report instructions, cycles, peak memory, unchanged answer count. Drop complexity without gains.
 
