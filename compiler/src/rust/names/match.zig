@@ -621,7 +621,7 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
     whole.remainder = parsed.remainder;
-    if (parsed.tree.errors.items.len != 0 or parsed.end <= start) return error.InvalidFragment;
+    if (parsed.tree.faults().len != 0 or parsed.end <= start) return error.InvalidFragment;
     const end = if (projection.back.len == 0) parsed.end else if (parsed.end < projection.back.len) projection.back[parsed.end] else return error.InvalidFragment;
     if (end > last) {
         if (projection.forward.len != 0 and projection.forward[last - projection.first] == parsed.end) return last;

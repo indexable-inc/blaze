@@ -194,8 +194,8 @@ pub const Result = struct {
                 continue;
             }
             self.lexed += 1;
-            if (src.tree.errors.items.len == 0) self.parsed += 1 else {
-                const err = src.tree.errors.items[0];
+            if (src.tree.faults().len == 0) self.parsed += 1 else {
+                const err = src.tree.faults()[0];
                 try self.at(keep, .syntax, .wrong, err.message, c, buffer, @backingInt(err.token));
             }
         }
@@ -480,10 +480,9 @@ const Lane = struct {
         for (targets, judged) |target, *one| one.* = target != null and opens;
         var programs: u32 = 0;
         for (targets) |target| programs += @intFromBool(target != null);
-        // What no reader came for goes with it.
-        var passing: @import("../fast/passing.zig") = .init(l.scratch.child_allocator);
-        defer passing.deinit();
-        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = judged, .programs = programs } } };
+        var waiting: @TypeOf(db.passing.?).Memory = .init(l.scratch.child_allocator);
+        defer waiting.deinit();
+        db.passing = .{ .until = .{ .readers = .{ .memory = &waiting, .judged = judged, .programs = programs } } };
         const backing = l.scratch.child_allocator;
         var bodies: ?@import("../project/bodies.zig").Bodies = if (l.kept == null or depthOf(l.stage) == null) null else try l.kept.?.open(a, backing, &p, &db, l.library.?.front.crates.items.len, l.team);
         defer if (bodies) |*b| b.close();

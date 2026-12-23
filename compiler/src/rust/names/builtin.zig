@@ -171,7 +171,7 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Need
         const close = if (block) v.mate(i) else blk: {
             var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .arm_expr, i);
             defer parsed.tree.deinit(a);
-            if (parsed.tree.errors.items.len != 0 or parsed.end > end) return error.InvalidCfgArmExpression;
+            if (parsed.tree.faults().len != 0 or parsed.end > end) return error.InvalidCfgArmExpression;
             break :blk parsed.end;
         };
         if (close <= i or (block and close >= end)) return error.InvalidCfgArm;
@@ -392,7 +392,7 @@ pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var d = scope;
     while (d != ids.Def.none) : (d = c.column(d, .parent)) if (c.column(d, .kind) == .module) {
-        try parts.append(c.a, c.text(c.column(d, .name)));
+        try parts.append(c.work, c.text(c.column(d, .name)));
     };
     std.mem.reverse([]const u8, parts.items);
     return std.mem.join(c.a, "::", parts.items);
@@ -427,8 +427,8 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         .line, .column, .file => {
             if (start != end) return error.UnexpectedArguments;
             const n = try input.location(c, p.buffer, @backingInt(c.ast(p.buffer).token(p.node)), name);
-            if (key == .file) return string(c.a, v, start, n, false);
-            return literal(c.a, v, start, .int_lit, try std.mem.concat(c.a, u8, &.{ n, "u32" }));
+            if (key == .file) return string(c.work, v, start, n, false);
+            return literal(c.work, v, start, .int_lit, try std.mem.concat(c.work, u8, &.{ n, "u32" }));
         },
         .compile_error => {
             const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
@@ -440,22 +440,24 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     }
     if (key == .include or key == .include_str or key == .include_bytes) {
         const last = if (start < end and v.tokens.tags[end - 1] == .comma) end - 1 else end;
+        // The text of an included file is a file of the crate from here on.
+        const a = if (key == .include) c.a else c.work;
         var included: input.Included = undefined;
         options.included = &included;
         const result = if (last > start + 1) blk: {
             const path = try input.message(c, scope, p, v, start, last);
-            const file_arg = try string(c.a, v, start, path, false);
-            break :blk try run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
-        } else try run(c.a, name, v, start, end, options);
-        try c.raw.append(c.a, included.file);
+            const file_arg = try string(c.work, v, start, path, false);
+            break :blk try run(a, name, try tt.index(c.work, c.symbols, file_arg, p.buffer), 0, 1, options);
+        } else try run(a, name, v, start, end, options);
+        try c.raw.append(c.a, if (key == .include) included.file else try c.a.dupe(u8, included.file));
         if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
         return result;
     }
-    if (key == .concat) return string(c.a, v, start, try input.join(c, scope, p, v, start, end, 0), false);
+    if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, 0), false);
     if (key == .env or key == .option_env) {
         const resolved = try input.variable(c, scope, p, v, start, end, 0, key == .option_env);
         if (key == .env) {
-            if (resolved.value) |value| return string(c.a, v, start, value, false);
+            if (resolved.value) |value| return string(c.work, v, start, value, false);
             if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
             const diagnostic = resolved.diagnostic orelse try std.fmt.allocPrint(c.a, "UndefinedEnvironmentVariable: {s}", .{resolved.key});
             try c.fault(p, .gap, diagnostic);
@@ -463,10 +465,10 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         }
         const variant = lang(h, if (resolved.value == null) "None" else "Some") orelse return error.MissingLanguageItem;
         const source = if (resolved.value) |value|
-            try std.fmt.allocPrint(c.a, "__variant({s})", .{try quote(c.a, value, false)})
+            try std.fmt.allocPrint(c.work, "__variant({s})", .{try quote(c.work, value, false)})
         else
             "__variant::<&'static str>";
-        const result = try generated(c.a, v, start, source);
+        const result = try generated(c.work, v, start, source);
         const row = h.row(variant);
         if (h.table.resolve(row.parent, .values, &.{row.name}, .scope)) |res| {
             if (res.unresolved != 0 or res.res != .def) return error.MissingConstructor;
@@ -477,7 +479,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         }
         return error.MissingConstructor;
     }
-    const out = try run(c.a, name, v, start, end, options);
+    const out = try run(c.work, name, v, start, end, options);
     try c.gate(p, &needs);
     return out;
 }

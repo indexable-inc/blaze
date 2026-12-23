@@ -153,8 +153,8 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         var table: calls.intrinsics.Table = .empty;
         try table.put(a, where, .caller_location);
         var instances: calls.Instances = .{};
-        try instances.put(a, leaf, .{ .id = 0, .signature = sig, .how = .located(true) });
-        try instances.put(a, middle, .{ .id = 1, .signature = sig, .how = .located(true) });
+        try instances.put(a, leaf, .{ .id = 0, .signature = try .ofSig(ts, sig), .how = .located(true) });
+        try instances.put(a, middle, .{ .id = 1, .signature = try .ofSig(ts, sig), .how = .located(true) });
         var opts: calls.Options = .{ .instances = &instances, .records = &records, .pool = &pool, .intrinsics = &table };
         const entry: g.Block = .entry;
         try t.expect(try calls.needsLocation(ts, &direct_body, opts, entry));

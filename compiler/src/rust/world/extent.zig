@@ -69,6 +69,11 @@ pub fn of(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) Error!Exte
     return out;
 }
 
+/// `of` or `part`.
+pub fn any(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) Error!Extent {
+    return of(scratch, t, v, n) catch |err| if (err == error.NotAnItem) try part(scratch, t, v, n) else err;
+}
+
 /// `n` is a statement, an expression, an arm, a field or a parameter: with its attributes and the `;` or `,` behind it.
 pub fn part(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) A.Error!Extent {
     const tags = v.tokens.tags;

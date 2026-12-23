@@ -5,9 +5,11 @@ const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
 const tokens = @import("../syntax/tokens.zig");
 const id = @import("id.zig");
+const extent = @import("extent.zig");
 const imports = @import("../names/imports.zig");
-const Outline = @import("outline.zig").Outline;
-const none = @import("outline.zig").none;
+const outline = @import("outline.zig");
+const Outline = outline.Outline;
+const none = outline.none;
 const Map = @import("../map.zig").Map;
 const Def = ids.Def;
 const Place = defs.Place;
@@ -27,6 +29,8 @@ const Mark = struct {
     const typed = unknown - 3;
     /// `cfg` turned it off.
     const off = unknown - 4;
+    /// `cfg` turned off all that has it, but not what stands around it.
+    const dead = unknown - 5;
 };
 
 pub const Uses = struct {
@@ -48,16 +52,91 @@ pub const Uses = struct {
         for (o.definitions) |x| if (x.def != Def.none) if (x.extent.name.unwrap()) |name| {
             try u.word(x.place.buffer, @backingInt(name), x.def);
         };
-        for (0..o.homes.len) |i| try u.buffer(@fromBackingInt(@as(u32, @intCast(i))));
         for (o.off.items) |x| @memset(marks[x.file][x.extent.first..x.extent.end], Mark.off);
+        const gone = try u.turnedOff();
+        for (gone, 0..) |list, i| try u.buffer(@fromBackingInt(@as(u32, @intCast(i))), list);
+        for (gone, 0..) |list, i| for (list) |x| try u.goneFrom(@fromBackingInt(@as(u32, @intCast(i))), x);
         return u;
     }
 
-    fn buffer(u: *Uses, b: ids.Buffer) !void {
+    /// By buffer that a macro gave: what `cfg` turned off in it, the outermost only.
+    fn turnedOff(u: *Uses) ![]const []const extent.Extent {
+        const c = u.o.c;
+        const all = try u.a.alloc([]const extent.Extent, u.o.homes.len);
+        // What an attribute's macro replaced is in another buffer.
+        var replaced: Map(Place, void) = .empty;
+        for (c.sources()) |s| switch (s.from) {
+            .file => {},
+            .call => |by| try replaced.put(u.a, by, {}),
+        };
+        for (all, 0..) |*to, i| {
+            const b: ids.Buffer = @fromBackingInt(@as(u32, @intCast(i)));
+            to.* = &.{};
+            if (u.o.isSource(b)) continue;
+            const t = c.ast(b);
+            var list: std.ArrayList(extent.Extent) = .empty;
+            for (0..t.len()) |k| {
+                const p: Place = .{ .buffer = b, .node = @fromBackingInt(@as(u32, @intCast(k))) };
+                if (!c.inactive.contains(p) or replaced.contains(p)) continue;
+                try list.append(u.a, try extent.any(u.a, t, c.view(b), p.node));
+            }
+            std.mem.sort(extent.Extent, list.items, {}, struct {
+                fn before(_: void, x: extent.Extent, y: extent.Extent) bool {
+                    return if (x.first != y.first) x.first < y.first else x.end > y.end;
+                }
+            }.before);
+            var n: usize = 0;
+            for (list.items) |x| if (n == 0 or list.items[n - 1].end < x.end) {
+                list.items[n] = x;
+                n += 1;
+            };
+            to.* = list.items[0..n];
+        }
+        return all;
+    }
+
+    /// Where a person wrote all of it in one piece, and nothing else came of that piece, the piece is turned off.
+    fn goneFrom(u: *Uses, b: ids.Buffer, x: extent.Extent) !void {
+        var file: u32 = none;
+        var first: u32 = std.math.maxInt(u32);
+        var end: u32 = 0;
+        var count: u32 = 0;
+        var alive = false;
+        for (x.first..x.end) |i| {
+            const at = u.source(b, @intCast(i)) orelse continue;
+            const home = u.o.homes[@backingInt(at.buffer)].file;
+            if (file == none) file = home;
+            alive = alive or file != home;
+            const slot = u.marks[home][at.token];
+            if (slot == Mark.off) return;
+            if (tokens.isIdentLike(u.o.c.view(at.buffer).tokens.tags[at.token])) alive = alive or (slot != Mark.unknown and slot != Mark.dead);
+            first = @min(first, at.token);
+            end = @max(end, at.token + 1);
+            count += 1;
+        }
+        if (count == 0) return;
+        if (!alive and end - first == count) {
+            @memset(u.marks[file][first..end], Mark.off);
+            const from_ = u.o.files[file].buffer;
+            const v = u.o.c.view(from_);
+            return u.o.unread.append(u.o.a, .{ .id = try id.text(u.o.a, v, first, @min(end, first + 12)), .why = "cfg off", .file = file, .span = u.o.span(from_, .{ .first = first, .end = end, .body = end }) });
+        }
+        for (x.first..x.end) |i| {
+            const at = u.source(b, @intCast(i)) orelse continue;
+            const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
+            if (slot.* == Mark.unknown and tokens.isIdentLike(u.o.c.view(at.buffer).tokens.tags[at.token])) slot.* = Mark.dead;
+        }
+    }
+
+    fn buffer(u: *Uses, b: ids.Buffer, gone: []const extent.Extent) !void {
         const c = u.o.c;
         const t = c.ast(b);
         for (0..t.len()) |i| {
             const p: Place = .{ .buffer = b, .node = @fromBackingInt(@as(u32, @intCast(i))) };
+            const token = @backingInt(t.token(p.node));
+            if (for (gone) |x| {
+                if (x.first <= token and token < x.end) break true;
+            } else false) continue;
             switch (t.tag(p.node)) {
                 .path => try u.path(p),
                 .item_use => if (c.owners.get(p)) |d| {
@@ -75,7 +154,7 @@ pub const Uses = struct {
                     const x = t.as(tag, p.node);
                     const name: ?tree.Token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
                     // An associated type is found by the bounds.
-                    if (name) |token| if (tag == .assoc_eq or tag == .assoc_bound) u.later(b, @backingInt(token)) else try u.word(b, @backingInt(token), null);
+                    if (name) |n| if (tag == .assoc_eq or tag == .assoc_bound) u.later(b, @backingInt(n)) else try u.word(b, @backingInt(n), null);
                 },
                 .item_extern_crate => if (c.owners.get(p)) |d| {
                     const x = t.as(.item_extern_crate, p.node);
@@ -175,7 +254,7 @@ pub const Uses = struct {
         const says = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
         const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
         if (slot.* == Mark.off) return;
-        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == says) says else Mark.several;
+        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == Mark.dead or slot.* == says) says else Mark.several;
     }
 
     fn later(u: *Uses, b: ids.Buffer, token: u32) void {
@@ -223,13 +302,14 @@ pub const Uses = struct {
     }
 
     /// What the word at a token of a file means. `unknown` where nothing said.
-    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, typed, nothing, off, item: Def } {
+    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, typed, nothing, off, dead, item: Def } {
         return switch (u.marks[file][token]) {
             Mark.unknown => .unknown,
             Mark.several => .several,
             Mark.typed => .typed,
             Mark.nothing => .nothing,
             Mark.off => .off,
+            Mark.dead => .dead,
             else => |n| .{ .item = u.targets.items[n] },
         };
     }

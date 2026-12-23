@@ -94,7 +94,7 @@ pub fn main(c: *Crate, walk: anytype) !void {
     try out.appendSlice(c.work, "__run(&[");
     for (0..cases.items.len) |i| try out.print(c.work, "&__t{d},", .{i});
     try out.appendSlice(c.work, "])}");
-    const tokens = try builtin.generated(c.a, c.view(root.buffer), @backingInt(c.ast(root.buffer).token(root.node)), out.items);
+    const tokens = try builtin.generated(c.work, c.view(root.buffer), @backingInt(c.ast(root.buffer).token(root.node)), out.items);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     for (tokens.text.all, 0..) |word, i| if (tokens.tags[i] == .ident) if (known.get(word)) |d| {
         try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, d);

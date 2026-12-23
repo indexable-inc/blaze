@@ -68,6 +68,16 @@ const Records = struct {
         return .{ .lines = lines.items, .src = src };
     }
 
+    /// The bodies that nobody read, which say nothing of what they do: a test that wants no `?` asks this too.
+    fn unreadBodies(r: *const Records, a: std.mem.Allocator) !S {
+        var out: std.ArrayList(u8) = .empty;
+        for (r.lines[r.lines.len - 1].object.get("unread").?.array.items) |x| {
+            const why = x.object.get("why").?.string;
+            if (std.mem.startsWith(u8, why, "body: ")) try out.print(a, "{s} {s}\n", .{ x.object.get("id").?.string, why });
+        }
+        return out.items;
+    }
+
     fn item(r: *const Records, id: S) !std.json.ObjectMap {
         for (r.lines) |x| if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
         return error.NoSuchItem;
@@ -221,6 +231,108 @@ test "rust.world a statement that cfg turned off is named as unread, and so are 
         try std.testing.expectEqualStrings("cfg off", x.object.get("why").?.string);
         try std.testing.expectEqualStrings(want, r.cut(x.object.get("span").?));
     }
+}
+
+test "rust.world what stands behind an impl Trait says what a call of it does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); } trait Go { fn go(&self) -> i32; }
+        \\struct Loud; impl Go for Loud { fn go(&self) -> i32 { unsafe { missing() } } }
+        \\struct Quiet; impl Go for Quiet { fn go(&self) -> i32 { 1 } }
+        \\struct Around<T>(T); impl<T: Go> Go for Around<T> { fn go(&self) -> i32 { self.0.go() } }
+        \\extern "C" { fn missing() -> i32; }
+        \\fn around(x: impl Go) -> impl Go { Around(x) }
+        \\fn quiet() -> i32 { around(Quiet).go() }
+        \\fn deep() -> i32 { around(around(Quiet)).go() }
+        \\fn loud() -> i32 { around(Loud).go() }
+        \\fn run() -> i32 { 1 }
+    );
+    try std.testing.expectEqualStrings("", try r.unreadBodies(a));
+    for ([_]S{ "crate::quiet", "crate::deep" }) |id| try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, id), "?") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::loud"), "? reaches") != null);
+}
+
+test "rust.world a closure behind an impl Trait brings what it does to who calls it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\#[lang="copy"] trait Copy {} impl Copy for i32 {} #[lang="tuple_trait"] trait Tuple {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A: Tuple> { #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self, a: A) -> Self::Output; }
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A: Tuple>: FnOnce<A> { extern "rust-call" fn call_mut(&mut self, a: A) -> Self::Output; }
+        \\extern "C" { fn usleep(n: i32) -> i32; }
+        \\fn still() -> impl FnMut(i32) -> i32 { |x: i32| x }
+        \\fn sleeper() -> impl FnMut(i32) -> i32 { |x: i32| unsafe { usleep(x) } }
+        \\fn faller() -> impl FnMut(i32) -> i32 { |x: i32| 5 / x }
+        \\fn twice(mut f: impl FnMut(i32) -> i32) -> impl FnMut(i32) -> i32 { move |x: i32| { let y = f(x); f(y) } }
+        \\fn neither() -> i32 { let mut f = still(); f(1) }
+        \\fn sleeps() -> i32 { let mut f = sleeper(); f(1) }
+        \\fn falls() -> i32 { let mut f = faller(); f(1) }
+        \\fn deep() -> i32 { let mut f = twice(faller()); f(1) }
+        \\fn run() -> i32 { 1 }
+    );
+    try std.testing.expectEqualStrings("", try r.unreadBodies(a));
+    const Case = struct { id: S, panics: bool, blocks: bool };
+    for ([_]Case{
+        .{ .id = "crate::neither", .panics = false, .blocks = false },
+        .{ .id = "crate::sleeps", .panics = false, .blocks = true },
+        .{ .id = "crate::falls", .panics = true, .blocks = false },
+        .{ .id = "crate::deep", .panics = true, .blocks = false },
+    }) |x| {
+        const said = try r.facts(a, x.id);
+        errdefer std.debug.print("{s}:\n{s}", .{ x.id, said });
+        try std.testing.expect(std.mem.indexOf(u8, said, "?") == null);
+        try std.testing.expectEqual(x.panics, std.mem.indexOf(u8, said, "panics @") != null);
+        try std.testing.expectEqual(x.blocks, std.mem.indexOf(u8, said, "blocks @") != null);
+    }
+}
+
+test "rust.world an impl Trait that nobody can look behind leaves a call unknown" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} trait Go { fn go(&self) -> i32; } trait Make { fn make(&self) -> impl Go; }
+        \\struct Two<T, U>(T, U); impl<T: Go, U: Go> Go for Two<T, U> { fn go(&self) -> i32 { self.0.go() } }
+        \\fn asked<M: Make>(m: &M) -> i32 { m.make().go() }
+        \\fn first() -> impl Go { Two(second(), second()) }
+        \\fn second() -> impl Go { Two(first(), first()) }
+        \\fn circle() -> i32 { first().go() }
+        \\fn broken() -> impl Go { absent() }
+        \\fn lost() -> i32 { broken().go() }
+        \\fn run() -> i32 { 1 }
+    );
+    try std.testing.expectEqualStrings("crate::broken body: RefusedName\n", try r.unreadBodies(a));
+    for ([_]S{ "crate::asked", "crate::circle", "crate::lost" }) |id| {
+        const said = try r.facts(a, id);
+        errdefer std.debug.print("{s}:\n{s}", .{ id, said });
+        for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x| try std.testing.expect(std.mem.indexOf(u8, said, x) != null);
+    }
+}
+
+test "rust.world an item that cfg turned off after a macro gave it is named as unread" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\macro_rules! some { ($($x:item)*) => { $(#[cfg(nothing)] $x)* } }
+        \\macro_rules! one { ($n:ident, $t:ty, $b:block) => { #[cfg(nothing)] fn $n() -> $t { Gone.f() } #[cfg(not(nothing))] fn $n() -> i32 $b } }
+        \\some! { fn lost(x: A) -> i32 { x.count() } struct T; }
+        \\one!(kept, Never<u8>, { run() });
+        \\fn run() -> i32 { 1 }
+    );
+    const unread = r.lines[r.lines.len - 1].object.get("unread").?.array.items;
+    for ([_]S{ "fn lost(x: A) -> i32 { x.count() }", "struct T;" }) |want| for (unread) |x| {
+        if (x.object.get("span")) |at| if (at == .array and std.mem.eql(u8, want, r.cut(at))) break;
+    } else return error.NotNamed;
+    var off: usize = 0;
+    for (r.lines) |line| if (line.object.get("refs")) |refs| for (refs.array.items) |x| if (std.mem.eql(u8, x.array.items[2].string, "unresolved")) {
+        try std.testing.expect(!std.mem.eql(u8, x.array.items[3].string, "needs types"));
+        if (std.mem.eql(u8, x.array.items[3].string, "cfg off")) off += 1;
+    };
+    try std.testing.expectEqual(2, off);
 }
 
 test "rust.world memory that runs out ends the program, which is not what others can see of it" {

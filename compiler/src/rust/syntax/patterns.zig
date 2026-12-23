@@ -273,10 +273,10 @@ test "rust.syntax pattern boundaries and children" {
         const parsed = try @import("parse.zig").parse(a, &tokens, .whole_pat, 0);
         const tree = &parsed.tree;
         const tag = case.tag orelse {
-            try testing.expect(tree.errors.items.len != 0);
+            try testing.expect(tree.faults().len != 0);
             continue;
         };
-        try testing.expectEqual(0, tree.errors.items.len);
+        try testing.expectEqual(0, tree.faults().len);
         try testing.expectEqual(tag, tree.tag(parsed.node));
         const list = switch (tree.get(parsed.node)) {
             .pat_or => |x| x.alts,

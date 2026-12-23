@@ -459,6 +459,7 @@ const Run = struct {
             if (!try r.settle(w, one.answer) or !one.changed) continue;
             try memory.earlier.append(r.c.a, try kept(r.c.a, request(w)));
             memory.chain = Memory.add(memory.chain, w.key(memory.chain));
+            r.c.remembered = true;
         }
     }
 
@@ -662,7 +663,7 @@ const Run = struct {
             const stands = spot.text.place(spot.offset);
             const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
             loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = stands.line, .column = stands.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
-            part.* = .{ .file = spot.file, .bytes = spot.text.bytes.?, .start = spot.offset, .end = end };
+            part.* = .{ .file = spot.file, .bytes = spot.text.bytes orelse return error.MacroSourceNotHeld, .start = spot.offset, .end = end };
         }
         std.mem.sort(Part, parts, {}, struct {
             fn before(_: void, x: Part, y: Part) bool {
@@ -787,6 +788,27 @@ const Fixture = struct {
     }
 };
 
+/// Puts `after` in for the only function of the crate `text`.
+fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
+    const splice = @import("../names/splice.zig");
+    const names = Fixture.names;
+    const syms = try a.create(names.Symbols);
+    try syms.init(a);
+    const lib = try a.create(Crate);
+    lib.* = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = "src/rust/host/fixture_macros.rs", .read = Fixture.read, .edition = .rust2021 });
+    const path = try join(a, &.{ dir, "lib.rs" });
+    try Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = text });
+    const units = try a.dupe(Unit, &.{ Fixture.unit("m", dir, .proc_macro, &.{}), Fixture.unit("caller", dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}) });
+    const built = try a.dupe(?*const Crate, &.{ lib, null });
+    const c = try a.create(Crate);
+    c.* = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "caller", .file = path, .read = Fixture.read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = lib }}, .again = true, .expander = try m.expander(a, units, built, 1, &.{}, null) });
+    try std.testing.expectEqual(0, c.faults().len);
+    try splice.prepare(a, c, &.empty);
+    var scratch: @import("../scratch.zig").Scratch = .init(a);
+    _ = try splice.into(a, &scratch, c, &.{c}, try .of(a, &.{c}), try m.expander(a, units, built, 1, &.{}, null), &.{.{ .buffer = @fromBackingInt(0), .src = after }});
+    return c;
+}
+
 test "rust.host a macro call without a program is a gap with its reason" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -865,6 +887,19 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Fixture.check(a, &m, dir, counted, &lines, &.{});
     try t.expectEqual(2, runs);
     m.started = null;
+    // An edited body that is put in asks as one that is read. Another input runs the macro.
+    const body = "fn f() { m::same!{ struct A; } }";
+    const other = "fn f() { m::same!{ struct Else; } }";
+    const worker = m.worker;
+    try t.expectEqual(0, (try putIn(a, &m, dir, body, "fn f() { let _x = 1; m::same!{ struct A; } }")).faults().len);
+    m.worker = "/none";
+    try t.expectEqual(0, (try putIn(a, &m, dir, body, "fn f() { let _x = 2; m::same!{ struct A; } }")).faults().len);
+    try t.expectError(error.NotSpliced, putIn(a, &m, dir, body, other));
+    m.worker = worker;
+    try t.expectEqual(0, (try putIn(a, &m, dir, body, other)).faults().len);
+    // What a macro remembers: before the edit, and because of it.
+    try t.expectError(error.NotSpliced, putIn(a, &m, dir, "fn f() { m::keeps!{ A } }", "fn f() {}"));
+    try t.expectError(error.NotSpliced, putIn(a, &m, dir, body, "fn f() { m::keeps!{ A } }"));
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.
     m.worker = "/none";
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] struct A { #[show] a: u8 }", &.{"AShown"}, &.{});

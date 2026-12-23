@@ -280,7 +280,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
 /// About how many attributes `synthetic` can add to this tree: a reservation, not a limit.
 pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
     var n: usize = 0;
-    const tags = t.rows.items(.tag);
+    const tags = (t.grown orelse return 0).rows.items(.tag);
     var at: usize = 0;
     while (std.mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
         at = i + 1;

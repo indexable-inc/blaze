@@ -122,8 +122,8 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     }
     const ast = try parser.parseFull(a, &tokens);
     out.parse_ns = now() - lexed_at;
-    if (ast.tree.errors.items.len == 0) return out;
-    const err = ast.tree.errors.items[0];
+    if (ast.tree.faults().len == 0) return out;
+    const err = ast.tree.faults()[0];
     const at = @backingInt(err.token);
     const before: @import("../rust/syntax/tokens.zig").Tag = if (at == 0) .eof else tokens.tags[at - 1];
     const kind = try std.fmt.allocPrint(keep, "{s} after {s}: {s}", .{ @tagName(tokens.tags[at]), @tagName(before), err.message });
@@ -375,6 +375,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    @import("texts.zig").forget();
     if (opts.rung == .code or opts.rung == .run) return @import("code.zig").run(a, io, roots, opts, w);
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);

@@ -63,8 +63,10 @@ fn say(uses: *Uses, buffer: ids.Buffer, token: u32, d: Def) !void {
 
 /// The associated type that the first `len` words of a path name.
 fn nth(q: *Database.Worker, owner: Def, at: Place, len: usize) !?Def {
-    // Another buffer means that a macro of the body gave it. The body's own types say what it is.
-    if (q.bufferOf(owner) != at.buffer) return null;
+    // A macro of the body can have given it.
+    const saved = q.expansion;
+    defer q.expansion = saved;
+    if (q.bufferOf(owner) != at.buffer) q.expansion = .{ .owner = owner, .depth = q.stack.items.len, .buffer = at.buffer };
     // Lifetimes do not change which item it is, so all that are left out count as new.
     var c: Context = .{ .input = true };
     const t = paths.pathTo(q, owner, &c, at.node, len) catch |err| switch (err) {

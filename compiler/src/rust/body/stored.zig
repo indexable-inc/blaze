@@ -101,11 +101,8 @@ pub const Checked = union(enum) {
             // A stored answer is read by many and changed only here.
             const k: *Kept = @constCast(kept);
             const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
-            if (before == Readers.bit(reader)) k.free(passing.until.readers.a);
-        }
-
-        fn free(k: *Kept, a: A) void {
-            a.free(k.bytes);
+            if (before != Readers.bit(reader)) return;
+            passing.until.readers.free(k.bytes);
             k.bytes = &.{};
         }
 
@@ -279,7 +276,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d) else q.a, room.arena.allocator(), ts, b);
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, .graph) else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {

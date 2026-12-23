@@ -523,18 +523,56 @@ test "rust.names settled places give what was recorded" {
 pub const Inactive = struct {
     const A = std.mem.Allocator;
     buffers: std.ArrayList(std.ArrayList(u64)) = .empty,
+    /// Of a finished crate that is not edited, in place of `buffers`. Few buffers have such a node.
+    settled: ?struct { spans: Sparse(Span), words: []const u64 } = null,
 
     pub const empty: Inactive = .{};
+    const Span = extern struct { start: u32, len: u32 };
+
+    /// `a` holds all that is left. `more`: nodes can still be added, after an edit.
+    pub fn settle(self: *Inactive, a: A, more: bool) A.Error!void {
+        const from = self.buffers.items;
+        if (more) {
+            const lists = try a.alloc(std.ArrayList(u64), from.len);
+            for (lists, from) |*to, x| to.* = .fromOwnedSlice(try a.dupe(u64, x.items));
+            self.buffers = .fromOwnedSlice(lists);
+            return;
+        }
+        var used: usize = 0;
+        var n: usize = 0;
+        for (from) |x| {
+            used += @intFromBool(x.items.len != 0);
+            n += x.items.len;
+        }
+        const words = try a.alloc(u64, n);
+        var spans: Sparse(Span).Builder = try .init(a, from.len, used);
+        var at: usize = 0;
+        for (from, 0..) |x, i| if (x.items.len != 0) {
+            @memcpy(words[at..][0..x.items.len], x.items);
+            // Nodes have 32 bits, and a word holds 64 of them.
+            spans.put(@intCast(i), .{ .start = @intCast(at), .len = @intCast(x.items.len) });
+            at += x.items.len;
+        };
+        self.* = .{ .settled = .{ .spans = spans.finish(), .words = words } };
+    }
+
+    fn wordsOf(self: *const Inactive, buffer: ids.Buffer) []const u64 {
+        const i = @backingInt(buffer);
+        if (self.settled) |*s| {
+            const span = s.spans.get(i) orelse return &.{};
+            return s.words[span.start..][0..span.len];
+        }
+        return if (i < self.buffers.items.len) self.buffers.items[i].items else &.{};
+    }
 
     pub fn contains(self: *const Inactive, p: Place) bool {
-        const i = @backingInt(p.buffer);
-        if (i >= self.buffers.items.len) return false;
-        const words = self.buffers.items[i].items;
+        const words = self.wordsOf(p.buffer);
         const node = @backingInt(p.node);
         return node / 64 < words.len and words[node / 64] & (@as(u64, 1) << @truncate(node)) != 0;
     }
 
     pub fn put(self: *Inactive, a: A, p: Place, _: void) A.Error!void {
+        std.debug.assert(self.settled == null);
         const i: usize = @backingInt(p.buffer);
         const old = self.buffers.items.len;
         if (i >= old) {
@@ -559,9 +597,13 @@ test "rust.names disabled nodes stay local to their buffer across word growth" {
     for ([_]u32{ 63, 128, 64, 0, 128 }) |n| {
         try set.put(arena.allocator(), .{ .buffer = @fromBackingInt(3), .node = @fromBackingInt(n) }, {});
     }
-    for (0..5) |b| {
-        for (0..130) |n| try std.testing.expectEqual(b == 3 and (n == 63 or n == 128 or n == 64 or n == 0), set.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(n))) }));
-    }
+    var more = set;
+    try more.settle(arena.allocator(), true);
+    var last = set;
+    try last.settle(arena.allocator(), false);
+    for ([_]*const Inactive{ &set, &more, &last }) |x| for (0..5) |b| {
+        for (0..130) |n| try std.testing.expectEqual(b == 3 and (n == 63 or n == 128 or n == 64 or n == 0), x.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(n))) }));
+    };
 }
 
 pub const Prim = enum(u32) { bool, char, str, never, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f16, f32, f64, f128 };

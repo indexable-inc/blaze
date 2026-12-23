@@ -129,7 +129,7 @@ const Ghost = struct {
                 else => return error.InvalidDeriveTarget,
             };
             const places = try attrs.decided(c, p, x.attrs) orelse {
-                try c.inactive.put(c.a, p, {});
+                try c.inactive.put(c.work, p, {});
                 continue;
             };
             const name = if (x.name) |token| c.symbol(p, token) else .empty;

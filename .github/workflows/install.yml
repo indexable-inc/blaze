@@ -29,9 +29,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
-      VERSION: ${{ inputs.version || '0.20261222.2' }}
+      ASKED: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Without a version, the latest
+        run: echo "VERSION=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}" >> "$GITHUB_ENV"
       - name: Install
         run: time sh site/install.sh --version "$VERSION"
       - uses: ./.github/actions/zig
@@ -48,9 +50,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      VERSION: ${{ inputs.version || '0.20261222.2' }}
+      ASKED: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Without a version, the latest
+        run: echo "VERSION=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}" >> "$GITHUB_ENV"
       - id: blaze
         uses: ./
         with:

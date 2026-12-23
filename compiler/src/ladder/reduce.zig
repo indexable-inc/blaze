@@ -222,7 +222,7 @@ const State = struct {
     fn load(s: *State) !void {
         s.view = try tt.lex(s.a, s.symbols, s.src, s.o.edition);
         const parsed = try parser.parse(s.a, &s.view.tokens, .file, 0);
-        if (parsed.tree.errors.items.len != 0) return error.PrintedProgramDoesNotParse;
+        if (parsed.tree.faults().len != 0) return error.PrintedProgramDoesNotParse;
         s.tree = parsed.tree;
         const starts = s.view.tokens.starts.?;
         s.item = for (1..s.tree.len()) |i| {

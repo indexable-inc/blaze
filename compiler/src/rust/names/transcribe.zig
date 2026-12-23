@@ -495,7 +495,7 @@ test "rust.names forward nonterminals and desugar documentation before matching"
         const second = (try matcher.match(a, view, 3, view.mate(2), parse)).?;
         const result = try run(a, a, output, 0, @intCast(output.tokens.tags.len - 1), view, second, @fromBackingInt(2));
         const parsed = try parse(a, &result, .items, 0);
-        try t.expectEqual(0, parsed.tree.errors.items.len);
+        try t.expectEqual(0, parsed.tree.faults().len);
         try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
         const wrapped = try run(a, a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const args = try tt.index(a, symbols, wrapped, @fromBackingInt(1));

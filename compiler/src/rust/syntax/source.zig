@@ -147,7 +147,9 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
             .empty;
         c.put(start, @fromBackingInt(@backingInt(tag)), text);
     }
-    return .{ .tags = c.tags[0..c.n], .text = .{ .all = c.text[0..c.n] }, .starts = try .of(keep, c.starts[0..c.n]), .edition = edition };
+    const near = try keep.create(@import("../../store/near.zig").Near);
+    near.* = try .of(keep, c.starts[0..c.n]);
+    return .{ .tags = c.tags[0..c.n], .text = .{ .all = c.text[0..c.n] }, .starts = near, .edition = edition };
 }
 
 /// Two files with one digest give the same tokens, which touch each other in the same places. Only where the tokens

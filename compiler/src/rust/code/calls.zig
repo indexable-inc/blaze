@@ -153,8 +153,8 @@ fn wordAt(b: *Builder, plan: *const Plan, args: []const V, i: u32) !V {
 
 /// What a function pointer to an `Instance.location` function calls: the same words, and `site` as the last one.
 pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: constants.Site, opts: Options) !ssa.Function {
-    if (!instance.location() or ts.tag(instance.signature) != .sig) return error.InvalidSignature;
-    const sig = ts.get(instance.signature).sig;
+    if (!instance.location()) return error.InvalidSignature;
+    const sig = instance.signature.get(ts);
     if (sig.abi != .empty or sig.flags.variadic) return error.GapLocationAbi;
     const types = ts.items(sig.tys);
     const result = types[types.len - 1].term();
@@ -362,28 +362,26 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const method = try virtual.method(c.vtables, t);
     var callee: ssa.Callee = undefined;
     var location = false;
-    const sig_id = switch (c.ts.get(t)) {
+    const sig = switch (c.ts.get(t)) {
         .fn_def => blk: {
             try checkItem(call.callee);
             if (method) |m| {
                 callee = .{ .indirect = try virtual.target(c, m, operands) };
                 location = m.location;
-                break :blk m.signature;
+                break :blk m.signature.get(c.ts);
             }
             const instances = opts.instances orelse return error.GapInstance;
             const instance = instances.get(t) orelse return error.GapInstance;
             callee = try instance.callee(c.b);
             location = instance.location();
-            break :blk instance.signature;
+            break :blk instance.signature.get(c.ts);
         },
         .fn_ptr => blk: {
             callee = .{ .indirect = try c.operand(call.callee) };
-            break :blk try @import("../types/fold.zig").called(c.ts, t);
+            break :blk c.ts.get(try @import("../types/fold.zig").called(c.ts, t)).sig;
         },
         else => return error.GapCallee,
     };
-    if (c.ts.tag(sig_id) != .sig) return error.InvalidSignature;
-    const sig = c.ts.get(sig_id).sig;
     if (sig.flags.variadic and sig.abi == .empty) return error.GapVariadicAbi;
     const foreign = try opts.follows(sig.abi);
     const is_c = foreign != null;
@@ -481,7 +479,7 @@ pub fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Valu
 /// Calls a library routine that takes and returns primitives.
 pub fn routine(c: *Context, instance: Instance, args: []const values.Value) !values.Value {
     const b = c.b;
-    const types = c.ts.items(c.ts.get(instance.signature).sig.tys);
+    const types = instance.signature.items(c.ts);
     if (types.len != args.len + 1 or instance.location()) return error.InvalidSignature;
     const result = types[args.len].term();
     var plan = try Plan.init(c.ts, result, c.target orelse return error.GapCTarget, .{ .records = c.records, .target = c.target });

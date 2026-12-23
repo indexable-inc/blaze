@@ -22,6 +22,16 @@ pub const View = struct {
         /// In the order of `at`.
         far: *const []const Far = &&.{},
 
+        pub fn copy(m: Mates, a: A) !Mates {
+            var out: Mates = .{ .near = try m.near.copy(a) };
+            if (m.far.len != 0) {
+                const list = try a.create([]const Far);
+                list.* = try a.dupe(Far, m.far.*);
+                out.far = list;
+            }
+            return out;
+        }
+
         const Far = struct { at: u32, mate: u32 };
         fn order(i: u32, x: Far) std.math.Order {
             return std.math.order(i, x.at);
@@ -47,9 +57,28 @@ pub const View = struct {
 
     /// The other end of a delimiter; any other token itself.
     pub inline fn mate(self: View, i: u32) u32 {
-        const distance = self.mates.near.get(i) orelse return i;
+        const distance = self.mates.near.get(i) orelse return if (self.mates.near.groups == 0) self.walk(i) else i;
         if (distance == 0) return self.mates.far.*[std.sort.binarySearch(Mates.Far, self.mates.far.*, i, Mates.order).?].mate;
         return if (isClose(self.tokens.tags[i])) i - distance else i + distance;
+    }
+
+    /// Without the index, which a finished crate has only for its macros.
+    noinline fn walk(self: View, i: u32) u32 {
+        const tags = self.tokens.tags;
+        const back = isClose(tags[i]);
+        if (!back and closer(tags[i]) == null) return i;
+        var depth: usize = 0;
+        var at: usize = i;
+        while (at < tags.len) : (at = if (back) at -% 1 else at + 1) {
+            if (isClose(tags[at]) == back and (back or closer(tags[at]) != null)) {
+                depth += 1;
+            } else if (if (back) closer(tags[at]) != null else isClose(tags[at])) {
+                depth -= 1;
+                if (depth == 0) return @intCast(at);
+            }
+        }
+        // A file without a tree.
+        return i;
     }
 
     pub fn word(self: View, i: u32) []const u8 {
@@ -251,6 +280,9 @@ test "rust.names token tree indexes both directions and keeps token provenance" 
     var v = try lex(a, syms, "fn r#fn([a::b], {})", .rust2021);
     v.buffer = @fromBackingInt(42);
     for ([_]u32{ 0, 1, 11, 7, 4, 5, 6, 3, 8, 10, 9, 2, 12 }, 0..) |mate, i| try t.expectEqual(mate, v.mate(@intCast(i)));
+    var bare = v;
+    bare.mates = .{};
+    for (0..v.tokens.tags.len) |i| try t.expectEqual(v.mate(@intCast(i)), bare.mate(@intCast(i)));
     try t.expectEqualStrings("fn", v.word(1));
     try t.expectEqualStrings("::", v.word(5));
     try t.expectEqual(v.tokens.text.at(0), v.tokens.text.at(1));

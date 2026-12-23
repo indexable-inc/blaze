@@ -86,7 +86,7 @@ const Named = struct {
         if (global) n.i += 1;
         while (true) {
             if (n.i >= end or !tt.ident(tags[n.i])) return error.InvalidDerivePath;
-            try n.segments.append(c.a, try c.intern(n.v.word(n.i)));
+            try n.segments.append(c.work, try c.intern(n.v.word(n.i)));
             n.i += 1;
             if (n.i >= end or tags[n.i] != .colon_colon) break;
             n.i += 1;
@@ -149,7 +149,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         };
         const name = c.text(if (key == .empty) c.column(m, .name) else key);
         copy.* = copy.* or eq(name, "Copy");
-        try found.append(c.a, .{ .tok = tok, .home = h, .name = name });
+        try found.append(c.work, .{ .tok = tok, .home = h, .name = name });
     }
     for (found.items) |x| {
         const tok = x.tok;
