@@ -982,6 +982,7 @@ dependencies = [
 name = "blaze-frame"
 version = "0.0.0"
 dependencies = [
+ "blaze-columns",
  "blaze-hash",
  "blaze-int",
  "blaze-iter",
