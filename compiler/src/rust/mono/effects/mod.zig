@@ -381,14 +381,12 @@ pub fn check(queue: anytype) !void {
         const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
         var msg: std.ArrayList(u8) = .empty;
         try msg.print(queue.a, "Forbidden effect {s} in {s}", .{ row.word(effect), names[i] });
-        var from: ?u32 = @intCast(i);
-        if (generic) {
-            const way = try defs.witness(seen, d, row.bit(effect));
+        const path = if (generic) blk: {
+            const way = try defs.witness(seen, d, row.bit(effect), calls, rows);
             for (way.defs[1..]) |x| try follows(queue, &msg, try label(queue, x));
-            from = way.vertex;
-            if (from) |v| try follows(queue, &msg, names[v]);
-        }
-        if (from) |v| for ((try graph.witness(a, calls.starts, calls.edges, calls.local, rows, v, row.bit(effect)))[1..]) |x| try follows(queue, &msg, calls.names[x]);
+            break :blk way.vertices;
+        } else (try graph.witness(a, calls.starts, calls.edges, calls.local, rows, @intCast(i), row.bit(effect)))[1..];
+        for (path) |x| try follows(queue, &msg, calls.names[x]);
         if (!whole and !d.isMade()) try items.describeLimit(queue.q, d, row.bit(effect), &msg, queue.a);
         queue.out.fault = msg.items;
         return error.EffectViolation;

@@ -182,3 +182,10 @@ test "rust.ext_effects trust is about the function's own code, not about what it
         .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "{ f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
     });
 }
+
+test "rust.ext_effects shortest witness crosses from a generic definition into concrete callees" {
+    try expect(.{
+        "fn longer()->i32 { reads() } fn choose<T>(_:&T)->i32 / {} { longer() ^ reads() } " ++ entry ++ "/ {io} { choose(&3) }",
+        .{ .fault = "Forbidden effect io in choose -> reads -> read" },
+    });
+}
