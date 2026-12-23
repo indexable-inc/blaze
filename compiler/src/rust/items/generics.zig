@@ -204,7 +204,7 @@ const Use = struct {
 };
 
 pub fn implSelfRegions(q: anytype, d: Def) u32 {
-    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d, .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    var uses = Uses(@TypeOf(q)).init(q, d);
     uses.walk(q.node(d).item_impl.self, .header);
     return uses.elided;
 }
@@ -223,7 +223,7 @@ fn argumentRegions(q: anytype, d: Def) E!u32 {
 }
 
 fn implRegions(q: anytype, d: Def) E!u32 {
-    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d, .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    var uses = Uses(@TypeOf(q)).init(q, d);
     const header = q.node(d).item_impl;
     uses.walk(header.self, .header);
     uses.walk(header.trait, .header);
@@ -257,7 +257,16 @@ pub fn omitted(q: anytype, d: Def, n: tree.Index) u32 {
     return count;
 }
 
-const Position = enum { input, output, predicate, header };
+const Position = enum {
+    input,
+    output,
+    predicate,
+    header,
+
+    fn counting(pos: Position) bool {
+        return pos == .header;
+    }
+};
 fn Uses(comptime Q: type) type {
     return struct {
         const Self = @This();
@@ -270,13 +279,18 @@ fn Uses(comptime Q: type) type {
         text: @import("../syntax/tokens.zig").Tokens.Words = undefined,
         t: *const tree.Tree = undefined,
 
+        fn init(q: Q, d: Def) Self {
+            const src = q.source(d);
+            return .{ .worker = q, .owner = d, .text = src.tokens.text, .t = &src.tree };
+        }
+
         fn get(self: *Self, name: ids.Symbol) ?*Use {
             for (self.small[0..self.len]) |*slot| if (slot.name == name) return &slot.value;
             return self.spill.getPtr(name);
         }
 
         fn mark(self: *Self, tok: tree.Token, pos: Position) void {
-            if (pos == .header) {
+            if (pos.counting()) {
                 if (self.text.at(@backingInt(tok)) == @import("../symbols.zig").known("'_")) self.elided +|= 1;
                 return;
             }
@@ -360,7 +374,7 @@ fn Uses(comptime Q: type) type {
                 .lifetime => self.mark(self.t.token(n), pos),
                 .param => |x| self.walk(x.ty, pos),
                 inline .param_self, .ty_ref => |x| {
-                    if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos == .header) {
+                    if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos.counting()) {
                         self.elided +|= 1;
                     }
                     self.walk(x.ty, pos);
@@ -387,7 +401,7 @@ fn Uses(comptime Q: type) type {
                     if (pos == .input and (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false))) return;
                     self.walk(x.qself, pos);
                     const segments = self.t.list(x.segments);
-                    if (pos == .header) self.elided +|= omitted(self.worker, self.owner, n);
+                    if (pos.counting()) self.elided +|= omitted(self.worker, self.owner, n);
                     if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
                 },
                 .segment => |x| self.walk(x.args, pos),
@@ -401,12 +415,12 @@ fn Uses(comptime Q: type) type {
                     self.list(x.bounds, pos);
                 },
                 .paren_args => |x| {
-                    if (pos == .header) return;
+                    if (pos.counting()) return;
                     self.list(x.inputs, pos);
                     self.walk(x.output, pos);
                 },
                 .ty_fn => |x| {
-                    if (pos == .header) return;
+                    if (pos.counting()) return;
                     self.list(x.params, pos);
                     self.walk(x.ret, pos);
                 },
