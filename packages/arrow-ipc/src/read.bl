@@ -299,11 +299,8 @@ impl<'a> Parts<'a> {
     /// The next buffer as `count` values of `N` bytes.
     fn fixed<const N: usize>(&mut self, count: usize, field: usize) -> Result<impl Iterator<Item = [u8; N]> + 'a, IpcError> {
         let values = self.fixed_bytes(count, N, field)?;
-        Ok(values.chunks_exact(N).map(|it| {
-            let mut out = [0; N];
-            out.copy_from_slice(it);
-            out
-        }))
+        // fixed_bytes returned count * N bytes, so there is no partial record.
+        Ok(values.as_chunks::<N>().0.iter().copied())
     }
 
     /// `count + 1` offsets, rebased onto their first: the offsets and where they began.

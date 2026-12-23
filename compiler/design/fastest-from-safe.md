@@ -14,7 +14,8 @@ instructions or a kind of processor, 92 of assembly and 2,405 orders to inline o
 
 | Safe code loses here | Who must change | What makes it true |
 |---|---|---|
-| Memory is filled with zeros before it is written | language | an `out` slice: it can be written and not read, and the checker knows how far it is full |
+| Initial stores are overwritten before any read | optimizer | remove only stores whose bytes are all overwritten before any observer, including on paths through calls |
+| A producer fills fresh storage or stops early | package | [guard the written prefix](/compiler/design/fresh-storage.md) and publish only initialized values |
 | An index is checked although it cannot be wrong | both | an index belongs to its list, ranges in types, and checks that move out of the loop |
 | Lists with links both ways, graphs, trees with parents | language | links are indexes of a pool that nobody can mix up. No count, no check |
 | A check for overflow keeps a loop from becoming vectors | optimizer | a panic ends the task, so nobody sees which of two came first: check a whole block at its end |
