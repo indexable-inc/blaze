@@ -39,7 +39,7 @@ harness-native-ui-inline.workspace = true
 harness-native-ui-motion-api.workspace = true
 harness-native-ui-draw-api.workspace = true
 harness-native-ui-draw.workspace = true
-png.workspace = true
+blaze-image = { path = "../../image" }
 # den's typesetter: HarfRust shapes, read-fonts reads, ICU4X breaks, blaze-bidi orders UTF-16 runs.
 harfrust.workspace = true
 read-fonts.workspace = true
