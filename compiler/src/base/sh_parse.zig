@@ -1,8 +1,9 @@
 //! The grammar of the shell (POSIX, chapter 2), and what scripts use of bash, which macOS also has as its `sh`: `[[`,
-//! `function`, `+=`, `${!x}`, `${x//a/b}`, `${x:1:2}`. The rest of bash is refused by name: a real `sh` may take it, and
+//! `function`, `+=`, `${!x}`, `${x//a/b}`, `${x:1:2}`, `$'\n'`. The rest of bash is refused by name: a real `sh` may take it, and
 //! a script that asks for it must not get another answer.
 const std = @import("std");
 const tool = @import("tool.zig");
+const regex = @import("regex.zig");
 const S = tool.S;
 const A = tool.A;
 
@@ -387,9 +388,9 @@ pub const Parser = struct {
         };
         p.i += op.len;
         p.blank();
-        const regex = tool.eql(op, "=~");
-        if (ends(p.at(0)) and !(regex and p.at(0) == '(')) return p.bad();
-        out.* = .{ .two = .{ .op = op, .left = left, .right = try p.parts(if (regex) .regex else .word, false) } };
+        const pattern = tool.eql(op, "=~");
+        if (ends(p.at(0)) and !(pattern and p.at(0) == '(')) return p.bad();
+        out.* = .{ .two = .{ .op = op, .left = left, .right = try p.parts(if (pattern) .regex else .word, false) } };
         return out;
     }
 
@@ -596,7 +597,7 @@ pub const Parser = struct {
                         continue;
                     };
                     try Flush.run(p, &out, &text, inside);
-                    try out.append(p.a, .{ .quoted = inside, .kind = got });
+                    try out.append(p.a, .{ .quoted = inside or got == .text, .kind = got });
                 },
                 else => {
                     try text.append(p.a, c);
@@ -639,8 +640,51 @@ pub const Parser = struct {
             p.i += 2;
             return .{ .param = .{ .name = p.text[p.i - 1 .. p.i] } };
         }
-        if (!quoted and (c == '\'' or c == '"')) return p.refuse("`$'` or `$\"`");
+        if (!quoted and c == '\'') {
+            p.i += 2;
+            return .{ .text = try p.spelled() };
+        }
+        if (!quoted and c == '"') return p.refuse("`$\"`");
         return null;
+    }
+
+    /// The rest of `$'a\nb'`.
+    fn spelled(p: *Parser) Error!S {
+        var out: std.ArrayList(u8) = .empty;
+        while (true) {
+            if (p.i == p.text.len) return p.bad();
+            const c = p.text[p.i];
+            p.i += 1;
+            if (c == '\'') return out.items;
+            if (c == '\n') p.line += 1;
+            if (c != '\\' or p.i == p.text.len) {
+                try out.append(p.a, c);
+                continue;
+            }
+            const x = p.text[p.i];
+            p.i += 1;
+            if (regex.control(x)) |real| try out.append(p.a, real) else switch (x) {
+                '0'...'7' => {
+                    var n: u32 = x - '0';
+                    for (0..2) |_| {
+                        const y = p.at(0);
+                        if (y < '0' or y > '7') break;
+                        n = n * 8 + y - '0';
+                        p.i += 1;
+                    }
+                    if (n == 0) return p.refuse("a byte 0 in `$'`");
+                    try out.append(p.a, @truncate(n));
+                },
+                'b' => try out.append(p.a, 8),
+                'e', 'E' => try out.append(p.a, 27),
+                '\\', '\'', '"', '?' => try out.append(p.a, x),
+                'x', 'u', 'U', 'c' => return p.refuse("a character by its number in `$'`"),
+                else => {
+                    if (x == '\n') p.line += 1;
+                    try out.appendSlice(p.a, &.{ '\\', x });
+                },
+            }
+        }
     }
 
     /// `$((`, or null when it is a subshell in a substitution.

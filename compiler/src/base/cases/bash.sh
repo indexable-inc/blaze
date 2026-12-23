@@ -18,6 +18,7 @@ export "NAME"="a b"; v=NAME; echo "${!v}"; set -- NAME; echo "${!1}" ${!1}
 echo "one  two three" | while read -r n v; do echo "$n:$v"; done
 echo body > file; echo "[$(<file)]"; source ./file 2>/dev/null; echo $?
 echo $(expr ${BASH_VERSINFO[0]} \* 1000 + ${BASH_VERSINFO[1]})
+x=$'a\tb\'c\\d\101\e[0m\q'; echo "$x" $'' "$'no'"; [[ $'\n'TERM == *$'\n'"TERM"* ]] && echo line; (set -- $'one two' ""; echo $#)
 trap "{ echo left; }" EXIT; trap - EXIT; trap 'echo end' EXIT
 while [[ ! -z $@ ]]; do echo "arg $1"; shift; done
 [[ -f file ]] && echo there; [[ a == b ]] || echo no; ( [[ a ]] ; exit $? ); echo $?

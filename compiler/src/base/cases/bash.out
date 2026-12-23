@@ -44,6 +44,9 @@ one:two three
 [body]
 127
 3002
+a	b'c\dA[0m\q  $'no'
+line
+2
 arg NAME
 there
 no
