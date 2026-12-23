@@ -13,7 +13,7 @@
 //! must trap alike.
 
 use alloc::{format, string::String, string::ToString};
-use blaze_format::Aligned;
+use blaze_format_core::Aligned;
 use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
 

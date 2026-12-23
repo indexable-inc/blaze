@@ -1,6 +1,6 @@
 [package]
 name = "blaze-format-core"
-description = "the part of blaze v2's zero-copy format that defines and reads records: the traits, the in-place views, the column and row helpers, the writer and `record!`, on `core` alone; blaze-format adds the tiers, the cursor and the codecs on top and re-exports all of this"
+description = "Checked binary records, views, cursors and writers"
 publish = false
 
 version.workspace = true
@@ -24,6 +24,7 @@ doctest = false
 alloc = []
 
 [dependencies]
+blaze-leb128.workspace = true
 blaze-ids = { path = "../ids", default-features = false }
 blaze-own.workspace = true
 

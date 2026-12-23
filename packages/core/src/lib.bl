@@ -2079,7 +2079,7 @@ enum Held {
     /// A file mapped by [`Effect::Map`].
     File(fs::Mapped),
     /// Bytes copied into blocks of sixteen-byte alignment: an image's records need their buffer
-    /// that aligned (`blaze_format::ALIGN`), as a mapped file's page is.
+    /// that aligned (`blaze_format_core::ALIGN`), as a mapped file's page is.
     Copied(raw::Aligned),
 }
 

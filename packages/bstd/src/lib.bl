@@ -444,7 +444,7 @@ pub use blaze_columns as columns;
 pub use blaze_arrow_ipc as arrow;
 
 pub mod record {
-    pub use blaze_format::{
+    pub use blaze_format_core::{
         ALIGN, Aligned, FormatError, HEADER_LEN, Header, MAGIC, Part, Persist, Placed, Record,
         Rel, SCHEMA_DOMAIN, SchemaHash, Slice, Str, Writer, buffer_id, bytes_of_slice,
         header, open, open_as, open_verified, read_verified, record_at, schema, schema_of,
