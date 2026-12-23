@@ -2,9 +2,22 @@
 
 ## Today
 
-The [declaration model](src/lib.bl) needs a front end.
-Keep Clang outside the compiler so that another front end can produce the
-same declarations and be compared on the same headers.
+The proposed call is `let posix = c.import("unistd.h", "sys/socket.h", for: target)`.
+It needs a compile-time function returning a namespace with type members.
+A schema reader could similarly return `events.Message` and `events.decode`.
+
+The existing [import function](src/import.bl) drives a declaration provider.
+The old macro grammar is a request parser. Neither form is wired into name
+resolution. [Aro](src/front/aro/mod.bl) preprocesses includes, tracks packing
+and parses syntax. It still needs to resolve typedefs, compute target record
+and bitfield layouts, bind symbol attributes and lower prototypes and
+constant macros into the [declaration model](src/model.bl). The model
+provider used in tests starts with those answers.
+
+Supply the target header tree by digest and set the macOS deployment version
+on the target when applicable. Both affect the request key before probing
+includes. Selecting a target never grants filesystem or network access.
+Keep Clang outside the compiler for comparisons on the same inputs.
 
 ## The toolchain side
 

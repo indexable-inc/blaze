@@ -1,9 +1,8 @@
 //! C in blaze, step 1 (packages/c/c.md, decision D174): everything of a header import
 //! that needs no C compiler.
 //!
-//! `blaze::c::import! { mod rocksdb; header "rocksdb/c.h"; include "vendor/rocksdb/include"; }`
-//! is a built-in macro whose expansion is ordinary Rust declarations. This crate is that macro's
-//! whole core, sans-IO:
+//! The import function takes a typed request and a declaration provider.
+//! The legacy macro grammar is one way to construct the request.
 //!
 //! | module | what |
 //! |---|---|

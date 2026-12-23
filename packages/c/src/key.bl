@@ -185,6 +185,10 @@ pub struct CTarget<'t> {
     /// The target triple, as the toolchain names it (`aarch64-apple-darwin`).
     pub triple: &'t str,
     pub abi: CAbi,
+    /// Digest of the supplied target header tree, including an empty tree for freestanding C.
+    pub sdk: ContentId,
+    /// Value of __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ for a macOS deployment.
+    pub macos_min: Option<u32>,
 }
 
 impl CTarget<'_> {
@@ -345,6 +349,8 @@ impl RequestKey {
         h.part(b"target");
         h.part(inputs.target.triple.as_bytes());
         h.part(&inputs.target.abi.bytes());
+        h.id(&inputs.target.sdk);
+        h.opt_part(inputs.target.macos_min.map(u32::to_le_bytes));
         h.part(&[inputs.dialect.byte()]);
         h.id(&inputs.toolchain);
         RequestKey(h.finish())

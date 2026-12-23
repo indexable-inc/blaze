@@ -73,7 +73,7 @@ const ABI: CAbi = CAbi {
     max_align: 8,
 };
 
-const TARGET: CTarget<'static> = CTarget { triple: "aarch64-apple-darwin", abi: ABI };
+const TARGET: CTarget<'static> = CTarget { triple: "aarch64-apple-darwin", abi: ABI, sdk: ContentId([2; 32]), macos_min: None };
 
 fn builder() -> DeclsBuilder<'static> {
     DeclsBuilder::new(DeclsOpts { abi: abi_row(&ABI), alloc: heap() })
@@ -1373,6 +1373,17 @@ fn grammar_errors_name_the_argument_and_range() {
 fn key(args: &'static str, toolchain: u8) -> RequestKey {
     let request = request(args);
     RequestKey::of(KeyInputs { request: &request, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([toolchain; 32]) })
+}
+
+#[test]
+fn headers_and_deployment_change_the_request_before_any_read() {
+    let request = request(r#"mod m; header "unistd.h";"#);
+    let inputs = KeyInputs { request: &request, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([1; 32]) };
+    let base = RequestKey::of(inputs);
+    let changed = CTarget { sdk: ContentId([3; 32]), ..TARGET };
+    assert_ne!(base, RequestKey::of(KeyInputs { target: changed, ..inputs }));
+    let deployed = CTarget { macos_min: Some(130000), ..TARGET };
+    assert_ne!(base, RequestKey::of(KeyInputs { target: deployed, ..inputs }));
 }
 
 #[test]
