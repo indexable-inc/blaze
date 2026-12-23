@@ -104,6 +104,8 @@ pub const Plan = struct {
 
 /// Null where every test runs and nobody keeps what passed.
 pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.Environ.Map, rerun: bool) !?Plan {
+    // `outside` cannot name that system's version, and no footprint was tried against its functions: every test runs.
+    if (builtin.os.tag == .windows) return null;
     const filter = try Filter.of(a, args) orelse return null;
     // One thread for all tests has one copy of each thread-local for all of them.
     // With a backtrace the text of an error has the names and places of functions.
@@ -137,10 +139,8 @@ fn outside(a: A, io: Io, env: *const std.process.Environ.Map) ![16]u8 {
     h.update(@import("sources").version);
     h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).size));
     h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).mtime.nanoseconds));
-    if (builtin.os.tag != .windows) {
-        const u = std.posix.uname();
-        inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(std.mem.sliceTo(&@field(u, name), 0));
-    }
+    const u = std.posix.uname();
+    inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(std.mem.sliceTo(&@field(u, name), 0));
     const cpu = @import("builtin").cpu;
     h.update(cpu.model.name);
     h.update(std.mem.asBytes(&@as(u64, std.Thread.getCpuCount() catch 0)));
@@ -199,4 +199,19 @@ pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
     var r = p.record;
     r.passed = passed.keys();
     try write(a, io, program, r);
+}
+
+test "rust.reuse a test program has a plan of what to leave out, but on Windows every test runs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "program", .data = "x" });
+    const file = try tmp.dir.realPathFileAlloc(t.io, "program", a);
+    try note(a, t.io, file, &.{});
+    const env: std.process.Environ.Map = .init(a);
+    const all = builtin.os.tag == .windows or try std.Thread.getCpuCount() == 1;
+    try t.expectEqual(all, try plan(a, t.io, file, &.{}, &env, false) == null);
 }

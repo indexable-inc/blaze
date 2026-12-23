@@ -10,6 +10,11 @@ description: Rust drivers, memory ownership, input validation, shared records or
 - Keep one absolute [Deadline](../../../crates/blaze-core/src/wait.rs) across interrupts and spurious wakes. Distinguish timeout from clock failure. Drop thread-local borrows and guards before fibers can switch threads.
 - Record direct macOS libSystem imports and reasons in the [ratchet](../../../tools/ratchets/blaze-sys-libsystem.txt). Exclude dynamic lookups. Test that required private symbols resolve.
 
+## Files and paths
+
+- [Path](../../../crates/blaze-std/src/path.rs) is relative: no root, `..` or `.`. [Dir](../../../crates/blaze-std/src/fs.rs) is the authority, handed in from `main`, narrowed by `read_only`, `flat`, `subdir`, `quota`. No current directory exists. `Dir` itself lists the directory, never `"."`.
+- `using dir: &Dir<ReadOnly>` keeps a call short and the signature honest. Never `std::fs`, `std::path`, `impl AsRef<Path>` or a real-disk default behind a trait. Tests hand in the simulation's `Dir`.
+
 ## Ownership and input
 
 - [cap::Vec](../../../crates/blaze-own/src/cap.rs) stores no allocator. Keep its growth allocator through element destruction, including `?`. Across helpers use `BrandedAlloc::scope` with `BrandedVec`. Check bounds separately.

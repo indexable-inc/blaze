@@ -76,6 +76,7 @@ other linker is needed. `blaze check`, `run`, `build` and `test` pass on a new p
 
 - **Build scripts and procedural macros do not run**, so a project with such a dependency is not built. ripgrep is one.
 - A panic ends the program: `catch_unwind` catches nothing, and the first test that fails ends the whole test run.
+- `blaze test` runs every test each time, also those that nothing changed for.
 
 `blaze run` and `blaze test` confine what they start in an AppContainer, as they confine it on the other systems. Three
 things differ. The program reaches no address of this machine, `localhost` included. One that has the
