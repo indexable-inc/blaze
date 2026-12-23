@@ -158,6 +158,7 @@ const Kernel = struct {
     pre: u32,
     iv: u32,
     bound: u32,
+    trips: ?u64,
     body: ssa.BlockInfo,
     result: u32,
     acc: u32 = none,
@@ -236,12 +237,13 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
         !constant(f, loop.init, 0) or body.inst_end - body.inst_start > max_kernel or
         body.preds_len != 1 or f.terminator(pre).op != .jump) return null;
     if (f.insts.items(.ty)[loop.bound] != .u64) return null;
-    if (f.insts.items(.op)[loop.bound] == .const_u64 and f.constValueAt(loop.bound) < 4) return null;
+    const trips = loop.trips(f);
+    if (trips) |n| if (n < 4) return null;
     const header = blocks[h];
     if (loop.bound >= header.inst_start and loop.bound < header.inst_end) return null;
     const br = f.insts.get(header.inst_end - 1);
     if (br.lhs != header.inst_end - 2 or br.rhs != loop.body) return null;
-    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .body = body, .result = none };
+    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .trips = trips, .body = body, .result = none };
     for (header.inst_start + 1..br.lhs) |id| {
         if (id == k.iv) continue;
         const phi = f.insts.get(id);
@@ -407,7 +409,7 @@ const Packet = struct {
         }
         // All integer data operations above commute with truncation to
         // the store width. Addresses and loop control keep the full index.
-        if (f.insts.items(.op)[k.bound] == .const_u64 and f.constValueAt(k.bound) < p.batch()) return null;
+        if (k.trips) |n| if (n < p.batch()) return null;
         return p;
     }
 
@@ -648,7 +650,8 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
     if (packet) |*p| try p.prepare(&b, src, k, zero);
     var index = zero;
     const batch: u64 = if (product != null) Product.width else if (packet) |*p| p.batch() else 4;
-    const limit = try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
+    const complete = if (k.trips) |n| n % batch == 0 else false;
+    const limit = if (complete) ids[k.bound] else try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
     const step = try b.constU64(batch);
     var steps: [4]u32 = undefined;
     for (&steps, 0..) |*s, i| s.* = try b.constU64(i);
@@ -658,6 +661,7 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
         if (k.kind == .min or k.kind == .max) acc = @splat(ids[k.init]);
     }
     for ([_]bool{ true, false }) |wide| {
+        if (!wide and complete) break;
         const head = try b.createBlock();
         const body = try b.createBlock();
         const done = try b.createBlock();
@@ -917,7 +921,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
     var block: u32 = 0;
     var pred: u32 = none;
     const args = [_]u64{ 0, dst * 8, n };
-    for (0..128) |_| {
+    for (0..256) |_| {
         const info = f.blocks.items[block];
         const old = block;
         for (info.inst_start + 1..info.inst_end) |id| {
