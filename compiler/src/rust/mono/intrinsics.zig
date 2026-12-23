@@ -48,7 +48,7 @@ pub const Rule = union(enum) {
     type_id,
     reflection: machine_ops.Reflection,
     type_name,
-    code_of,
+    code_of: @import("quote.zig").Form,
     code_run,
     /// The caller promises that the integer can hold the value.
     float_to_int,
@@ -163,7 +163,9 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "type_id_is_signed", Rule{ .reflection = .signed } },
     .{ "type_id_vtable", Rule{ .reflection = .vtable } },
     .{ "type_name", .type_name },
-    .{ "blaze_code_of", .code_of },
+    .{ "blaze_code_of", Rule{ .code_of = .typed } },
+    .{ "blaze_source_of", Rule{ .code_of = .source } },
+    .{ "blaze_text_template", Rule{ .code_of = .template } },
     .{ "blaze_code_run", .code_run },
     .{ "float_to_int_unchecked", .float_to_int },
     .{ "blaze_int_cast", .int_to_int },
@@ -596,7 +598,7 @@ pub const Rewrite = struct {
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
             .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
-            .code_of => if (generics.len == 1 and generics[0].sort == .ty) .{ .use = try queue.string(try @import("quote.zig").of(queue, generics[0].term()), dest) } else return error.InvalidIntrinsic,
+            .code_of => |form| if (generics.len == 1 and generics[0].sort == .ty) .{ .use = try queue.string(try @import("quote.zig").of(queue, generics[0].term(), form), dest) } else return error.InvalidIntrinsic,
             .code_run => return @import("splice.zig").run(queue, r.owner, block.origin, &block.terminator.call.callee.constant.ty, r.depth),
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
             .box_write => blk: {

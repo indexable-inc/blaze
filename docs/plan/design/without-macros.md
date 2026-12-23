@@ -2,7 +2,8 @@
 status: plan
 summary: "No macro is needed, not even println!: text with holes is a typed value, an argument can be code, a literal becomes the type that is wanted, and the rest is comptime. What replaces each standard macro, and what is no longer written: to_string on a literal, vec!, Ok(()), iter()."
 date: 2026-12-23
-phase: unstarted
+phase: partial
+built: [compiler/src/rust/names/interpolation.zig, compiler/src/rust/flow/code_param.zig, crates/blaze-text/src/interpolation.rs, crates/blaze-std/src/assert.rs]
 ---
 # Without macros, also the standard ones
 
@@ -11,7 +12,7 @@ cannot. Each is a feature of its own here, open to every library.
 
 | What the macro does | Feature | State |
 |---|---|---|
-| reads a text with holes at compile time | `f"{name} has {n + 1:>4}"` | works, but always makes a `String` |
+| reads a text with holes at compile time | `f"{name} has {n + 1:>4}"` | typed path pending verification |
 | takes any number of values of any type | a list or tuple, and `where each T: Bound` | known tuples work, generic bounds await a compiler run |
 | sees the code of its argument | [code as an argument](quoted-code.md) | works for closures |
 | makes a value of the type that is wanted | [typed literals](look-change-keep.md) | constant types only, not `String` or `Vec` |
@@ -35,6 +36,14 @@ cannot. Each is a feature of its own here, open to every library.
 A macro can also invent syntax and names. That is what the ban is for: a reader, a search and a checker cannot know what such a call
 means. Tables of flags are packed bits, impls for each integer type are one generic impl, and a small language inside a text is parsed at compile time.
 
+## Today
+
+Steps 2 and 3 have native compiler and library tests pending verification. Run
+`blaze test crates/blaze-text/template` to check the constant parser alone.
+The [compiler tests](../../../compiler/src/rust/tests/ownership.zig) use a small
+output function to isolate the effect of the argument. A custom output sink
+can still dispatch dynamically and a host error can allocate.
+
 ## Text with holes is a value
 
 `f"..{a}.."` has a type of its own: the fixed parts are known at compile time, and the holes are borrowed values with their types.
@@ -44,12 +53,50 @@ means. Tables of flags are packed bits, impls for each integer type are one gene
 - A function can check the parts at compile time and treat holes as values: `sql(f"select * from users where id = {id}")`
   sends `id` as a parameter. It never becomes part of the statement, so nothing can be injected.
 
+`Text::PARTS` starts at the first fixed part. Each `next()` returns the text before a hole
+and its options without the colon. `remaining()` gives the suffix. Literal braces stay
+doubled. A driver accepting a single integer parameter can split the query at compile time
+and send the two slices and the value separately.
+
+```rust
+use bstd::Text;
+
+fn sql<'a, T: Text<Holes = (&'a i32,)>>(query: T)
+    -> (&'static str, i32, &'static str)
+{
+    let (before, after) = const {
+        let mut parts = T::PARTS;
+        let Some((before, options)) = parts.next() else { panic!("expected one parameter") };
+        if !options.is_empty() || parts.next().is_some() { panic!("expected one plain parameter") }
+        (before, parts.remaining())
+    };
+    (before, *query.holes().0, after)
+}
+
+fn example(id: i32) -> (&'static str, i32, &'static str) {
+    sql(f"select name from users where id = {id}")
+}
+```
+
+The value is a pair of a capture-free template closure and a tuple of shared borrows.
+`Text::TEMPLATE` reads the normalized format string from the closure type.
+An ordinary `&str` has no holes and supplies its contents through `template()`.
+`print` and `eprint` take `using out: &Out, cx: &Cx`. Supply the matching stream
+in each scope. A different stream gives an error. Rendering accepts up to eight
+`Show` values, debug output and explicit alignment with literal widths.
+
 ## An argument that is code
 
 A parameter marked `code` gets the argument as a closure with [its code](quoted-code.md): `fn assert(code check: fn() -> bool)`. A call looks like
 any other call, so it has to behave like one: the function must run the code exactly once on each path, before anything else that has an effect. The compiler checks that.
 Whoever wants to run it later or not at all takes a closure, and the caller writes `|| ..`.
 
+Direct calls to resolved functions wrap the expression. A library can name the closure
+type with `fn verify<F: FnOnce() -> bool>(code check: F)` and read `blaze_code_of::<F>()`.
+`blaze_source_of::<F>()` prints the tokens with the spacing of `stringify!`.
+Call code parameters directly in declaration order. A preceding call needs an empty
+declared effect row. Move `?`, `return`, `break` and `continue` out of the argument
+to keep their original destinations. Method and indirect calls still need explicit closures.
 ## Any number of values
 
 There is no form for "any number of arguments". Such values are one argument, and the language has both kinds already:

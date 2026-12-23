@@ -36,6 +36,8 @@ const checkCached = @import("check/mod.zig").checkCached;
 const leaving = @import("check/mod.zig").leaving;
 const Left = @import("check/mod.zig").Left;
 const error_set = @import("../items/error_set.zig");
+const lowering = @import("lower/mod.zig");
+const checking = @import("check/mod.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 
@@ -438,8 +440,18 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked
     const home = q.db.crates[d.crate];
     q.whole(d);
     const h = try a.create(hir.Body);
-    h.* = try lower(a, home, d, home.symbols);
-    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, solved) };
+    // Each retry replaces one format call permanently. Rebuild before checking
+    // its operands so unused formatting obligations never enter the solver.
+    var choices: lowering.TextChoices = .{};
+    while (true) {
+        choices.pending.clearRetainingCapacity();
+        h.* = try lowering.lowerWithText(a, home, d, home.symbols, &choices);
+        const result = checking.checkWithText(a, ts, q, h, solved, if (choices.pending.count() == 0) null else &choices) catch |err| {
+            if (err == error.BorrowText) continue;
+            return err;
+        };
+        return .{ .h = h.*, .t = result };
+    }
 }
 
 /// Keep the relation while both terms are still live. Two items can print the same name.

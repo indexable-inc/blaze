@@ -111,7 +111,7 @@ None has to be written. A written one still works.
   Outside a condition its names are gone after it.
 - **`a ?? b`** gives what is in the `Some` or `Ok` of `a`, or else computes `b`. Lower than `||`, higher than `..`, right to left.
   `x??` with nothing after it that starts an expression is refused: write `(x?)?`.
-- **`f"{name} has {n + 1:>4}"`** is a `String`: `format!`, with any expression in the braces. `{{` is a brace.
+- **`f"{name} has {n + 1:>4}"`** defaults to a `String`. A [text parameter](without-macros.md#text-with-holes-is-a-value) gets borrowed holes. `{{` is a brace.
   The `f` touches the quote. A string inside the braces needs a name of its own first, for the first `"` ends the text.
 
 ## 6. Effects
@@ -130,7 +130,7 @@ effects, and below it the Rust signature with every reference, lifetime and boun
 | stage | adds |
 |---|---|
 | syntax | `param.mode`, `item_fn.from`, `expr_mode`, `expr_is`, `expr_default`, `expr_text`. A receiver becomes the `param_self` that Rust's spelling gives |
-| names | what they name; `f".."` becomes a `format!` |
+| names | what they name, including a template and the operands of `format!` for `f".."` |
 | items | the types of section 1, and section 4 |
 | body lowering | a parameter or binding that is a reference is a `through` local, each use of it the `deref` of it. `Body.passes` lists what section 2 judges, `look` how a pattern takes a place |
 | body check | section 2; `look` as the pattern's first binding mode |

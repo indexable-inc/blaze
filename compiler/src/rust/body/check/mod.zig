@@ -20,6 +20,7 @@ const Leaving = @import("leaving.zig").Leaving;
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
+const TextChoices = @import("../lower/mod.zig").TextChoices;
 fn fill(a: A, comptime V: type, n: usize, value: V) ![]V {
     const col = try a.alloc(V, n);
     @memset(col, value);
@@ -33,7 +34,12 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body) !t.Typed {
 
 /// Share only while the database and global type interner remain unchanged.
 pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !t.Typed {
+    return checkWithText(a, ts, q, b, cache, null);
+}
+
+pub fn checkWithText(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache, choices: ?*TextChoices) !t.Typed {
     var c = try initContext(a, ts, q, b, cache);
+    c.choices = choices;
     c.run() catch |err| {
         if (!c.tolerates(err)) return err;
     };
@@ -148,6 +154,7 @@ pub fn Context(comptime Q: type) type {
         ts: ty.Types,
         q: Q,
         b: *const h.Body,
+        choices: ?*TextChoices = null,
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
@@ -242,7 +249,7 @@ pub fn Context(comptime Q: type) type {
         /// A gap that comes first still ends the body. A snapshot has to end where it began.
         pub fn tolerates(c: *const C, err: anyerror) bool {
             return c.failures.items.len != 0 and c.table.level == 0 and switch (err) {
-                error.OutOfMemory, error.Canceled => false,
+                error.OutOfMemory, error.Canceled, error.BorrowText => false,
                 else => true,
             };
         }
@@ -850,7 +857,43 @@ pub fn Context(comptime Q: type) type {
         pub fn part(c: *C, e: E, expected: ?T, to: ?T) anyerror!T {
             return if (to == null and expected != null) c.hinted(e, expected) else c.expr(e, expected);
         }
+        fn textBound(c: *C, root: u32, goal: calls.Goal) bool {
+            const pred = c.ts.get(goal.pred);
+            if (pred != .is_trait or pred.is_trait.polarity != .positive) return false;
+            const args = c.ts.items(pred.is_trait.args);
+            if (args.len == 0 or c.table.root(args[0].term()) != root) return false;
+            const d = pred.is_trait.trait;
+            c.q.whole(d);
+            for (c.q.db.crates[d.crate].diagnosticItems()) |item| {
+                if (item.def != d) continue;
+                const name = c.q.text(item.name);
+                if (std.mem.eql(u8, name, "blaze_text") or std.mem.eql(u8, name, "blaze_show")) return true;
+            }
+            return false;
+        }
+        fn expectsText(c: *C, expected: T) bool {
+            if (comptime !@import("../written.zig").known(Q)) return false;
+            const want = c.table.shallow(expected);
+            if (c.ts.tag(want) == .tuple) {
+                const pair = c.ts.items(c.ts.get(want).tuple.elems);
+                return pair.len == 2 and c.ts.tag(c.table.shallow(pair[1].term())) == .tuple;
+            }
+            if (c.ts.tag(want) != .infer) return false;
+            const root = c.table.root(want) orelse return false;
+            // A preceding argument may already have moved these bounds to waits.
+            // Do not solve them here. The choice of argument is itself an input.
+            for (c.pending.items) |goal| if (c.textBound(root, goal)) return true;
+            var it = c.waits.on(root);
+            while (it.next()) |goal| if (c.textBound(root, goal)) return true;
+            return false;
+        }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
+            if (c.choices) |choices| if (expected) |want| if (choices.pending.get(e)) |site| {
+                if (c.expectsText(want)) {
+                    try choices.borrowed.put(c.a, site.literal, site.operands);
+                    return error.BorrowText;
+                }
+            };
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
                 .yield_ => |x| return @import("coroutine.zig").yieldValue(c, e, x),

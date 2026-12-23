@@ -56,7 +56,7 @@ pub mod blaze_2026_11 {
         mem::Mem,
         net::Net,
         opener::Opener,
-        out::{Out, print, println},
+        out::Out, fmt::{print, println},
         power::Power,
         rng::Rng,
         roots::Roots,
@@ -94,7 +94,7 @@ pub mod v2026_11 {
     pub use crate::mem::Alloc;
     pub use crate::memo::Memo;
     pub use crate::net::Net;
-    pub use crate::out::{Out, print, println};
+    pub use crate::{out::Out, fmt::{print, println}};
     pub use crate::rng::Rng;
     pub use crate::safety::{RelPath, ScopeGuard, Secret, Url};
 }
@@ -158,4 +158,10 @@ fn canonical_prelude() -> Result<(), crate::fmt::FmtError> {
         assert!(matches);
     }
     Ok(())
+}
+
+/// The explicit import shadows the two-argument print of the earlier prelude.
+pub mod blaze_2027 {
+    pub use super::blaze_2026_11::*;
+    pub use crate::{Text, assert, eprint, panic, print, todo, unreachable};
 }
