@@ -9,7 +9,7 @@
 use blaze_core::{Effect, FileName};
 use blaze_sim::{Broke, Config, Tape};
 
-use super::{CONTROL_SEEDS, check, path, root, world, write_synced};
+use super::{CONTROL_SEEDS, path, root, world, write_synced};
 use crate::{
     Plant,
     fs::{ByCount, Dir, EachPath, EntryKind, FactsError, Look, Meta, ReadWrite, SkipsLast as PlantedMerge, Strategy, Whole},
@@ -115,24 +115,24 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 /// The plan's world, the directory asked of, and the paths asked, sorted by their bytes.
-fn build(plan: &Plan) -> Result<(Io, crate::cx::Cx, Dir<ReadWrite>, std::vec::Vec<Path>), std::string::String> {
+fn build(plan: &Plan) -> Result<(Io, crate::cx::Cx, Dir<ReadWrite>, std::vec::Vec<Path>), Broke> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let fs = crate::fs::Fs::need(&io)?;
     let dir = match plan.beneath {
         true => {
-            write_synced(&cx, &fs.root(), &path("src/keep"), b"").map_err(|e| format!("harness: {e}"))?;
-            fs.open_dir(&cx, &path("src")).map_err(|e| format!("harness: {e}"))?
+            write_synced(&cx, &fs.root(), &path("src/keep"), b"")?;
+            fs.open_dir(&cx, &path("src"))?
         }
         false => fs.root(),
     };
     let files: std::collections::BTreeSet<(usize, usize)> = plan.files.iter().copied().collect();
     for &(folder, leaf) in &files {
-        write_synced(&cx, &dir, &path(&joined(FOLDERS[folder], LEAVES[leaf])), b"fn f() {}").map_err(|e| format!("harness: {e}"))?;
+        write_synced(&cx, &dir, &path(&joined(FOLDERS[folder], LEAVES[leaf])), b"fn f() {}")?;
     }
     if let Some(gone) = plan.vanish {
         for &(folder, leaf) in files.iter().filter(|(folder, _)| *folder == gone) {
-            dir.remove_synced(&cx, &path(&joined(FOLDERS[folder], LEAVES[leaf]))).map_err(|e| format!("harness: {e}"))?;
+            dir.remove_synced(&cx, &path(&joined(FOLDERS[folder], LEAVES[leaf])))?;
         }
         // A folder stays when its last file goes, as on a real disk (blaze-core's conformance
         // suite, `a_folder_outlives_its_last_file`): removed too, so the vanished folder is not
@@ -142,7 +142,7 @@ fn build(plan: &Plan) -> Result<(Io, crate::cx::Cx, Dir<ReadWrite>, std::vec::Ve
             FOLDERS[*folder].strip_prefix(FOLDERS[gone]).is_some_and(|rest| rest.starts_with('/'))
         });
         if made && !holds_more {
-            dir.remove_dir_synced(&cx, &path(FOLDERS[gone])).map_err(|e| format!("harness: {e}"))?;
+            dir.remove_dir_synced(&cx, &path(FOLDERS[gone]))?;
         }
     }
     let mut texts: std::vec::Vec<std::string::String> =
@@ -155,33 +155,33 @@ fn build(plan: &Plan) -> Result<(Io, crate::cx::Cx, Dir<ReadWrite>, std::vec::Ve
 }
 
 /// The rows strategy `S` gives, none of them failed.
-fn rows<S: Strategy>(cx: &crate::cx::Cx, dir: &Dir<ReadWrite>, asked: &[Path]) -> Result<std::vec::Vec<Look>, std::string::String> {
-    let facts = dir.facts_of_by::<S>(cx, asked, cx.frame()).map_err(|e| format!("facts_of: {e}"))?;
+fn rows<S: Strategy>(cx: &crate::cx::Cx, dir: &Dir<ReadWrite>, asked: &[Path]) -> Result<std::vec::Vec<Look>, Broke> {
+    let facts = dir.facts_of_by::<S>(cx, asked, cx.frame()).map_err(|e| Broke::Oracle(format!("facts_of: {e}")))?;
     if facts.len() != asked.len() {
-        return Err(format!("{} rows for {} paths", facts.len(), asked.len()));
+        return Err(Broke::Oracle(format!("{} rows for {} paths", facts.len(), asked.len())));
     }
     if let Some((at, error)) = (0..facts.len()).find_map(|at| facts.failure(at).map(|error| (at, error))) {
-        return Err(format!("row {at} failed with nothing refused: {error}"));
+        return Err(Broke::Oracle(format!("row {at} failed with nothing refused: {error}")));
     }
     Ok(facts.iter().collect())
 }
 
 /// Each row the same as a stat of its path.
-fn against_stat(cx: &crate::cx::Cx, dir: &Dir<ReadWrite>, asked: &[Path], got: &[Look], strategy: &str) -> Result<(), std::string::String> {
+fn against_stat(cx: &crate::cx::Cx, dir: &Dir<ReadWrite>, asked: &[Path], got: &[Look], strategy: &str) -> Result<(), Broke> {
     for (at, (asked, look)) in asked.iter().zip(got).enumerate() {
-        let stat: Option<Meta> = dir.stat(cx, asked).map_err(|e| format!("the oracle's stat: {e}"))?;
+        let stat: Option<Meta> = dir.stat(cx, asked)?;
         let same = match &stat {
             Some(meta) => look.same_as(meta),
             None => look.kind == EntryKind::Gone,
         };
         if !same {
-            return Err(format!("{strategy}: path {at} `{}`: row {look:?}, stat {stat:?}", asked.as_str()));
+            return Err(Broke::Oracle(format!("{strategy}: path {at} `{}`: row {look:?}, stat {stat:?}", asked.as_str())));
         }
     }
     Ok(())
 }
 
-fn run(plan: &Plan, _: Plant) -> Result<(), std::string::String> {
+fn run(plan: &Plan, _: Plant) -> Result<(), Broke> {
     let (_io, cx, dir, asked) = build(plan)?;
     let by_count = rows::<ByCount>(&cx, &dir, &asked)?;
     let whole = rows::<Whole>(&cx, &dir, &asked)?;
@@ -191,11 +191,11 @@ fn run(plan: &Plan, _: Plant) -> Result<(), std::string::String> {
     against_stat(&cx, &dir, &asked, &each, "EachPath")?;
     match whole == each && by_count == each {
         true => Ok(()),
-        false => Err(format!("the strategies' rows differ: whole {whole:?}, each path {each:?}, by count {by_count:?}")),
+        false => Err(Broke::Oracle(format!("the strategies' rows differ: whole {whole:?}, each path {each:?}, by count {by_count:?}"))),
     }
 }
 
-fn run_one<S: Strategy>(plan: &Plan) -> Result<(), std::string::String> {
+fn run_one<S: Strategy>(plan: &Plan) -> Result<(), Broke> {
     let (_io, cx, dir, asked) = build(plan)?;
     let got = rows::<S>(&cx, &dir, &asked)?;
     against_stat(&cx, &dir, &asked, &got, "one")
@@ -208,7 +208,7 @@ fn run_one<S: Strategy>(plan: &Plan) -> Result<(), std::string::String> {
 /// Prints `facts: every strategy's rows equal a stat of each path and each other`.
 #[test]
 fn facts_equal_a_stat_of_each_path_by_every_strategy() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
     std::println!("facts: every strategy's rows equal a stat of each path and each other");
 }
 
@@ -223,12 +223,10 @@ enum Merge {
 #[test]
 fn the_oracle_catches_a_merge_that_skips_a_folders_last_name() {
     blaze_sim::control(Config::cases(CONTROL_SEEDS), Merge::Right, Merge::SkipsLast, "", |tape, merge| {
-        let plan = plan(tape);
-        let got = match merge {
-            Merge::Right => run_one::<Whole>(&plan),
-            Merge::SkipsLast => run_one::<PlantedMerge>(&plan),
-        };
-        got.map_err(|why| Broke::Oracle(format!("{why}\nplan {plan:?}")))
+        blaze_sim::case(plan(tape), merge, |plan, merge| match merge {
+            Merge::Right => run_one::<Whole>(plan),
+            Merge::SkipsLast => run_one::<PlantedMerge>(plan),
+        })
     });
     std::println!("facts: a merge that skips a folder's last name is caught");
 }
