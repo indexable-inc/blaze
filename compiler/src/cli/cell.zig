@@ -74,7 +74,7 @@ pub fn publish(a: A, io: Io, files: []const File, digest: [32]u8) !S {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
-pub const Result = struct { events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+pub const Result = struct { report: S = "", events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 /// Says why a cell was refused before the compiler read it.
 pub fn refuse(w: *Io.Writer, err: anyerror) !void {
     if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
@@ -100,7 +100,7 @@ pub const Cell = struct {
 
 // Unlink before starting the guest. Neither another session nor a later run
 // can read or change this output by path.
-fn capture(a: A, io: Io, dir: S) !Io.File {
+pub fn capture(a: A, io: Io, dir: S) !Io.File {
     var id: [16]u8 = undefined;
     io.random(&id);
     const path = try std.fs.path.join(a, &.{ dir, &std.fmt.bytesToHex(id, .lower) });
@@ -110,7 +110,7 @@ fn capture(a: A, io: Io, dir: S) !Io.File {
     return file;
 }
 
-fn readOutput(a: A, io: Io, file: Io.File) !S {
+pub fn readOutput(a: A, io: Io, file: Io.File) !S {
     const len = try file.length(io);
     if (len > 64 << 20) return error.CellOutputTooLarge;
     const data = try a.alloc(u8, @intCast(len));
@@ -138,7 +138,8 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
                 batch.ending = .Refused;
             } else {
                 try batch.output(.Err, result.diagnostics_text);
-                if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = result.output } };
+                if (result.report.len != 0) try batch.callValue(result.report);
+                if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = if (result.report.len == 0) "Call failed" else "Call returned an error" } };
             }
         }
         return result;

@@ -178,6 +178,7 @@ const Request = struct {
     cargo: *W,
     source: *W,
     grant_count: usize,
+    report: bool,
 
     pub fn write(r: Request, a: A, _: S, roots: []const *const Crate, q: *Worker, err: *W) !u8 {
         const sym = try q.symbol(r.function);
@@ -246,12 +247,12 @@ const Request = struct {
             try dependency(a, r.cargo, "runtime", rt.name, rt.dir);
             try r.source.print("extern crate runtime as {s};\n", .{rt.crate.options.name});
         }
-        try generate(r.source, r.function, params, grants, r.grant_count);
+        try generate(r.source, r.function, params, grants, r.grant_count, r.report);
         return 0;
     }
 };
 
-fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !void {
+fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, report: bool) !void {
     try w.writeAll(generated.Start.call);
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
@@ -310,11 +311,11 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
     }
     try w.print("let answer = target::{s}(", .{name});
     for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("{s}p{d},", .{ if (p.change) "mut " else "", i });
-    try w.writeAll("); let code = view::finish(answer, arguments::send);\n");
+    try w.print("); let code = view::finish(answer, arguments::{s});\n", .{if (report) "reply" else "send"});
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
-fn prepare(a: A, io: Io, target: Target, count: usize, err: *W) !?S {
+fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, err: *W) !?S {
     const here = Io.Dir.cwd();
     const dir = here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
@@ -326,7 +327,7 @@ fn prepare(a: A, io: Io, target: Target, count: usize, err: *W) !?S {
     try cargo.writer.writeAll(call_manifest);
     try dependency(a, &cargo.writer, "target", m.package.name, dir);
     try source.writer.writeAll(features);
-    const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count };
+    const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
     const files = try package(a, cargo.written(), source.written());
     var parts: [files.len * 2]S = undefined;
@@ -368,14 +369,24 @@ fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S,
     for (options.write) |path| try words.append(a, try std.mem.concat(a, u8, &.{ "fs=rw:", path }));
     for (options.env) |key| try words.append(a, try std.mem.concat(a, u8, &.{ "env=", key }));
     var err: W.Allocating = .init(a);
-    options.build.dir = prepare(a, io, target, words.items.len, &err.writer) catch |e| {
+    options.build.dir = prepare(a, io, target, words.items.len, request.batch != null, &err.writer) catch |e| {
         try err.writer.print("Cannot call {s}.{s} ({t}). Use a local library package.\n", .{ target.package, target.function, e });
         return refused(err.written());
     } orelse return refused(err.written());
     try words.appendSlice(a, data);
     var rows: @import("../project/rows.zig").Rows = .{ .a = a, .count_only = true, .replay = .{ .expr = "", .earlier = 0, .call = true } };
     options.build.rows = &rows;
-    return cell.execute(a, io, request, options, 0, words.items);
+    const report = if (request.batch != null) try cell.capture(a, io, options.build.dir) else null;
+    defer if (report) |file| file.close(io);
+    if (report) |file| {
+        options.input = null;
+        options.input_file = file;
+    }
+    var result = try cell.execute(a, io, request, options, 0, words.items);
+    if (report) |file| {
+        if (result.status <= 1) result.report = try cell.readOutput(a, io, file);
+    }
+    return result;
 }
 
 pub fn shell(a: A, io: Io, args: []const S, err: *W) !?u8 {
@@ -438,7 +449,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
             .{ .name = "y", .text = "u32", .default = true },
         } },
         .{ .name = "scale", .text = "u32", .change = true },
-    }, false, 0);
+    }, false, 0, false);
     const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
     const target = [_]cell.File{
         .{ .path = "numbers/Cargo.toml", .text = comptime generated.manifest("target") },

@@ -18,7 +18,7 @@ impl<T, E> Status for Result<T, E> {
 }
 
 /// Send one bounded session sample, including its line terminator.
-pub fn finish<T: blaze_session::Describe>(answer: T, move send: fn(&[u8]) -> bool) -> u8 {
+pub fn finish<T: blaze_session::Describe>(answer: T, move send: fn(&str, &[u8]) -> bool) -> u8 {
     let ask = blaze_session::Ask {
         path: Vec::new(), skip: 0, items: 10, text: 64, depth: 3,
     };
@@ -26,7 +26,7 @@ pub fn finish<T: blaze_session::Describe>(answer: T, move send: fn(&[u8]) -> boo
     let mut line = String::new();
     if sample.report(mut line).is_err() { return 2; }
     line.push('\n');
-    if !send(line.as_bytes()) { return 2; }
+    if !send(core::any::type_name::<T>(), line.as_bytes()) { return 2; }
     Status::call_status(answer)
 }
 
@@ -34,9 +34,9 @@ pub fn finish<T: blaze_session::Describe>(answer: T, move send: fn(&[u8]) -> boo
 mod tests {
     #[test]
     fn call_sample_and_status() {
-        assert_eq!(super::finish(7u32, |line| line == b"{\"Number\":\"7\"}\n"), 0);
-        assert_eq!(super::finish(Ok::<u8, u8>(1), |_| true), 0);
-        assert_eq!(super::finish(Err::<u8, u8>(1), |_| true), 1);
-        assert_eq!(super::finish(7u32, |_| false), 2);
+        assert_eq!(super::finish(7u32, |_, line| line == b"{\"Number\":\"7\"}\n"), 0);
+        assert_eq!(super::finish(Ok::<u8, u8>(1), |_, _| true), 0);
+        assert_eq!(super::finish(Err::<u8, u8>(1), |_, _| true), 1);
+        assert_eq!(super::finish(7u32, |_, _| false), 2);
     }
 }

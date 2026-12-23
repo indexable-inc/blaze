@@ -58,7 +58,20 @@ impl fmt::Display for Error {
     }
 }
 
-pub fn send(bytes: &[u8]) -> bool {
+// Session stdin is an empty, unlinked file. Neither program stream can
+// inject a value. The host bounds the file before decoding its single sample.
+#[cfg(unix)]
+pub fn reply(ty: &str, bytes: &[u8]) -> bool {
+    use std::os::fd::AsFd;
+    use std::io::Write;
+    let input = std::io::stdin();
+    let Ok(fd) = input.as_fd().try_clone_to_owned() else { return false; };
+    let mut file = std::fs::File::from(move fd);
+    file.write_all(ty.as_bytes()).is_ok() && file.write_all(&[0]).is_ok()
+        && file.write_all(bytes).is_ok()
+}
+
+pub fn send(_: &str, bytes: &[u8]) -> bool {
     std::io::Write::write_all(&mut std::io::stdout().lock(), bytes).is_ok()
 }
 
