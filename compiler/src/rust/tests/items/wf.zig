@@ -667,3 +667,21 @@ test "rust.items a convention has a name that Rust knows and a system that has i
         .{ "trait T{extern \"riscv-interrupt-m\" fn f();}", "E0570" },
     });
 }
+
+test "rust.items the values of an enum's variants fit its tag and differ" {
+    try table(&.{
+        .{ "enum E{A=1,B,C=5}", null },
+        .{ "enum E{A=1,B=1}", "E0081" },
+        .{ "enum E{A=1,B=0,C}", "E0081" },
+        .{ "#[repr(u8)] enum E{A(u8)=1,B=1}", "E0081" },
+        .{ "const K:isize=2; enum E{A=K,B=-K}", null },
+        .{ "const K:isize=2; enum E{A=K,B=1+1}", "E0081" },
+        .{ "#[repr(u8)] enum E{A=254,B}", null },
+        .{ "#[repr(u8)] enum E{A=255,B}", "E0370" },
+        .{ "#[repr(i8)] enum E{A=127,B}", "E0370" },
+        .{ "#[repr(i8)] enum E{A=-1,B,C}", null },
+        .{ "enum E{A=9223372036854775807,B}", "E0370" },
+        .{ "#[repr(i128)] enum E{A=9223372036854775807,B}", null },
+        .{ "#[repr(u128)] enum E{A=0xffffffff_ffffffff_ffffffff_ffffffff,B}", "E0370" },
+    });
+}

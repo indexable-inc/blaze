@@ -286,6 +286,7 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
             const sized = @import("sizes.zig").check(q, d);
             try unused.data(q, d);
             try sized;
+            if (q.kind(d) == .enum_) try @import("discriminants.zig").check(q, d, try q.adt(d));
         },
         .type_alias => try unused.alias(q, d),
         // A block without functions names a convention as well.
