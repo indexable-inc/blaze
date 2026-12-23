@@ -139,9 +139,10 @@ mod tests {
         type Error = ();
 
         fn read(mut self, mut buffer: [u8]) -> Result<usize, ()> {
-            let n = self.chunk.min(buffer.len()).min(self.input.len() - self.at);
-            buffer[..n].copy_from_slice(&self.input[self.at..self.at + n]);
-            self.at += n;
+            let n = self.chunk.min(buffer.len()).min(self.input.len().checked_sub(self.at).unwrap());
+            let end = self.at.checked_add(n).unwrap();
+            buffer[..n].copy_from_slice(&self.input[self.at..end]);
+            self.at = end;
             Ok(n)
         }
 
@@ -152,7 +153,7 @@ mod tests {
         }
 
         fn flush(mut self) -> Result<(), ()> {
-            self.flushes += 1;
+            self.flushes = self.flushes.checked_add(1).unwrap();
             Ok(())
         }
     }
