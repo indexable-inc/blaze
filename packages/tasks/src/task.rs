@@ -130,7 +130,9 @@ impl<T: Send + 'static> Job for Task<T> {
     fn run(self: Arc<Self>) {
         let mut slot = lock(&self.future);
         let Some(future) = slot.as_mut() else { return };
-        self.queued.store(false, Ordering::Release);
+        // A concurrent wake may have found this task queued already. Acquire
+        // its writes (including abort) before polling on that wake's behalf.
+        self.queued.swap(false, Ordering::Acquire);
         let waker = Waker::from(self.clone());
         let outcome = if self.join.aborted.load(Ordering::Acquire) {
             Err(JoinError::Cancelled)
@@ -226,6 +228,24 @@ mod tests {
         runtime.block_on(async {
             let job = spawn_blocking(|| Handle::try_current().unwrap().block_on(spawn(async { 42 })));
             assert_eq!(job.await.unwrap().unwrap(), 42);
+        });
+    }
+
+    #[test]
+    fn self_wake_during_poll_schedules_the_next_poll() {
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut first = true;
+            let job = spawn(std::future::poll_fn(move |cx| {
+                if first {
+                    first = false;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(7)
+                }
+            }));
+            assert_eq!(job.await.unwrap(), 7);
         });
     }
 }
