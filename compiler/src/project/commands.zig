@@ -829,59 +829,53 @@ pub const RunOptions = struct {
         var read: std.ArrayList(S) = .empty;
         var write: std.ArrayList(S) = .empty;
         var env: std.ArrayList(S) = .empty;
-        var net = false;
         var limits: std.ArrayList(caps.Limit) = .empty;
         var caps_default: ?u16 = null;
-        var inherit_stdin = false;
-        var saved = false;
-        var member: ?S = null;
+        var o: RunOptions = .{ .build = .{} };
+        const Flag = enum { @"-p", @"--package", @"--caps-default", @"--caps", @"--use-grants", @"--grant" };
         var words: Words = .{ .args = args };
         while (words.next()) |arg| {
             // Don't remove an option from between --opt and its argument.
             if (words.index > 1 and std.mem.eql(u8, args[words.index - 2], "--opt") and std.mem.startsWith(u8, arg, "-")) return null;
-            if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--package")) {
-                const word = words.next() orelse return null;
-                if (member != null or word.len == 0 or word[0] == '-') return null;
-                for (word) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
-                member = word;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--caps-default")) {
-                const word = words.next() orelse return null;
-                if (caps_default != null) return null;
-                caps_default = caps.parseList(word) orelse return null;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--caps")) {
-                const word = words.next() orelse return null;
-                const limit = caps.parse(word) orelse return null;
-                for (limits.items) |old| if (std.mem.eql(u8, old.package, limit.package)) return null;
-                try limits.append(a, limit);
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--use-grants")) {
-                if (saved) return null;
-                saved = true;
-                continue;
-            }
-            if (!std.mem.eql(u8, arg, "--grant")) {
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 try rest.append(a, arg);
                 continue;
-            }
-            switch (@import("grants.zig").parse(words.next() orelse return null) orelse return null) {
-                .net => net = true,
-                .stdin => inherit_stdin = true,
-                .read => |granted| try read.append(a, granted),
-                .write => |granted| try write.append(a, granted),
-                .env => |granted| try env.append(a, granted),
+            };
+            switch (flag) {
+                .@"-p", .@"--package" => {
+                    const word = words.nonempty() orelse return null;
+                    if (o.member != null or word[0] == '-') return null;
+                    for (word) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+                    o.member = word;
+                },
+                .@"--caps-default" => {
+                    if (caps_default != null) return null;
+                    caps_default = caps.parseList(words.next() orelse return null) orelse return null;
+                },
+                .@"--caps" => {
+                    const limit = caps.parse(words.next() orelse return null) orelse return null;
+                    for (limits.items) |old| if (std.mem.eql(u8, old.package, limit.package)) return null;
+                    try limits.append(a, limit);
+                },
+                .@"--use-grants" => o.saved = if (o.saved) return null else true,
+                .@"--grant" => switch (@import("grants.zig").parse(words.next() orelse return null) orelse return null) {
+                    .net => o.net = true,
+                    .stdin => o.stdin = true,
+                    .read => |granted| try read.append(a, granted),
+                    .write => |granted| try write.append(a, granted),
+                    .env => |granted| try env.append(a, granted),
+                },
             }
         }
-        if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or env.items.len != 0 or member != null)) return null;
-        var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
-        if (opts.profile != null) return null;
-        opts.limits = limits.items;
-        opts.caps_default = caps_default;
-        return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .env = env.items, .stdin = inherit_stdin, .saved = saved };
+        o.read = read.items;
+        o.write = write.items;
+        o.env = env.items;
+        if (o.saved and (o.net or o.stdin or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
+        o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
+        if (o.build.profile != null) return null;
+        o.build.limits = limits.items;
+        o.build.caps_default = caps_default;
+        return o;
     }
 
     pub fn loadGrants(o: *RunOptions, a: A, io: Io, name: S) !void {
