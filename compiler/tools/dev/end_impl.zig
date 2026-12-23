@@ -25,13 +25,16 @@ const File = struct {
         return r.eql(f.tokens.symbols.?.get(f.tokens.text.at(@backingInt(token))), spelling);
     }
 
-    fn forwards(f: File, body: Index, param: Index) bool {
-        const tree = &f.tree;
-        if (tree.tag(body) != .block or tree.tag(param) != .param) return false;
-        const pat = tree.as(.param, param).pat;
-        if (tree.tag(pat) != .pat_bind) return false;
-        const cx = f.tokens.text.at(@backingInt(tree.as(.pat_bind, pat).name));
-        const statements = tree.list(tree.as(.block, body).stmts);
+    fn forwards(f: File, a: std.mem.Allocator, body: Index, param: Index) !bool {
+        if (f.tree.tag(body) != .lazy_body or f.tree.tag(param) != .param) return false;
+        const pat = f.tree.as(.param, param).pat;
+        if (f.tree.tag(pat) != .pat_bind) return false;
+        const cx = f.tokens.text.at(@backingInt(f.tree.as(.pat_bind, pat).name));
+        const span = f.tree.as(.lazy_body, body).body;
+        const parsed = try syntax.parse(a, &f.tokens, .block, @backingInt(span.start));
+        const tree = &parsed.tree;
+        if (tree.faults().len != 0 or parsed.end != @backingInt(span.end)) return false;
+        const statements = tree.list(tree.as(.block, parsed.node).stmts);
         if (statements.len == 0) return false;
         for (statements) |stmt| {
             if (tree.tag(stmt) != .stmt_expr) return false;
@@ -52,8 +55,8 @@ const File = struct {
     fn rows(a: std.mem.Allocator, source: S) ![]const Row {
         var symbols: syntax.Symbols = undefined;
         try symbols.init(a);
-        const tokens = try syntax.lex(a, &symbols, source, .blaze2027);
-        const tree = (try syntax.parseFull(a, &tokens)).tree;
+        const tokens = try syntax.lex(a, &symbols, source, .blaze);
+        const tree = (try syntax.parse(a, &tokens, .file, 0)).tree;
         if (tree.faults().len != 0) return error.Syntax;
         const f: File = .{ .tree = tree, .tokens = tokens };
         var out: std.ArrayList(Row) = .empty;
@@ -71,13 +74,10 @@ const File = struct {
                 const member = tree.list(impl.items)[0];
                 if (tree.tag(member) == .item_fn) {
                     const method = tree.as(.item_fn, member);
-                    if (method.params.len == 2 and f.named(method.name, "drop_with") and f.forwards(method.body, tree.list(method.params)[1])) {
-                        // A forwarding body has no nested blocks. Stop before any
-                        // comment or attribute belonging to the next item.
-                        var at = @backingInt(tree.token(method.body));
-                        while (at < tokens.tags.len and tokens.tags[at] != .r_brace) at += 1;
-                        if (at + 1 < tokens.tags.len and tokens.tags[at + 1] == .r_brace) {
-                            row.end = tokens.starts.?.at(at + 1) + 1;
+                    if (method.params.len == 2 and f.named(method.name, "drop_with") and try f.forwards(a, method.body, tree.list(method.params)[1])) {
+                        const at = @backingInt(tree.as(.lazy_body, method.body).body.end);
+                        if (at < tokens.tags.len and tokens.tags[at] == .r_brace) {
+                            row.end = tokens.starts.?.at(at) + 1;
                             const text = source[offset..row.end];
                             row.fields = std.mem.find(u8, text, "//") == null and std.mem.find(u8, text, "/*") == null;
                         }
@@ -100,9 +100,12 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const source = try d.read(path);
-        errdefer d.note("while reading {s}\n", .{path}) catch {};
+        const rows = File.rows(arena.allocator(), source) catch |err| {
+            try d.note("while reading {s}\n", .{path});
+            return err;
+        };
         var last: usize = 0;
-        for (try File.rows(arena.allocator(), source)) |row| {
+        for (rows) |row| {
             count += 1;
             candidates += @intFromBool(row.fields);
             if (!omit) {

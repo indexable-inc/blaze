@@ -4,4 +4,4 @@ pub const Symbols = @import("rust/symbols.zig").Symbols;
 pub const tree = @import("rust/syntax/tree.zig");
 pub const Tokens = @import("rust/syntax/tokens.zig").Tokens;
 pub const lex = @import("rust/syntax/source.zig").lex;
-pub const parseFull = @import("rust/syntax/parse.zig").parseFull;
+pub const parse = @import("rust/syntax/parse.zig").parse;
