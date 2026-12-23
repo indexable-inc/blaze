@@ -593,6 +593,9 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     assert_eq!(refuse(b"{a: 1} extra").what, What::Unexpected { found: 'e', expected: Expected::End });
     assert_eq!(refuse(b"[[a]; [_]] # done\n[]").what, What::Unexpected { found: '[', expected: Expected::End });
 
+    assert_eq!(line_col(b"", usize::MAX), (1, 1));
+    assert_eq!(line_col(b"a\n\n", usize::MAX), (3, 1));
+    assert_eq!(line_col("é".as_bytes(), 1), (1, 2));
     // line_col helper checks UTF-8 character columns
     assert_eq!(line_col("a\né😀x".as_bytes(), "a\né😀".len()), (2, 3));
 }

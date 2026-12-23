@@ -70,6 +70,8 @@ fn patterns_match_as_glob_s_do() {
         ("**/a/**/b/**/c", "αa/β/b/γ/c", false),
         ("*é*?", "xéζλ", true),
         ("é?", "éé", true),
+        ("*[]]*?*", "🦀]β", true),
+        ("*[]]*?*", "🦀]", false),
     ];
     for &(pattern, text, want) in cases {
         let parsed = Pattern::new_in(pattern, Root::default()).unwrap_or_else(|e| panic!("{pattern}: {e}"));
@@ -124,6 +126,8 @@ fn cloned_class_ranges_outlive_the_original() {
 fn bad_patterns_are_glob_s_errors() {
     let cases: &[(&str, usize, Refusal)] = &[
         ("***", 2, Refusal::Wildcards),
+        ("é***", 3, Refusal::Wildcards),
+        ("[!]]/**β", 7, Refusal::RecursiveWildcards),
         ("a/***", 4, Refusal::Wildcards),
         ("a**", 0, Refusal::RecursiveWildcards),
         ("**a", 2, Refusal::RecursiveWildcards),

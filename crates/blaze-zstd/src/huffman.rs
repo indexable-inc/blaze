@@ -133,7 +133,7 @@ impl HuffTable {
             if comp_size == 0 {
                 return None;
             }
-            let total_bytes = 1 + comp_size;
+            let total_bytes = comp_size.checked_add(1)?;
             let fse_data = src.get(1..total_bytes)?;
 
             let mut fse_table = FseDecTable::new_empty();
@@ -242,7 +242,7 @@ impl HuffTable {
             return None;
         }
         let max_bits = max_bits_u32.truncate_to::<u8>();
-        let total = 1u32 << max_bits_u32;
+        let total = 1u32.checked_shl(max_bits_u32)?;
         let left = total.wrapping_sub(weight_sum);
         if left == 0 || !left.is_power_of_two() {
             return None;
@@ -281,7 +281,7 @@ impl HuffTable {
         rank_origin.set_masked(max_bits_usize + 1, cursor);
         sym_start.set_masked(max_bits_usize + 1, s_off);
 
-        let table_size = 1usize << max_bits_usize;
+        let table_size = total.widen_to::<usize>();
         if cursor != table_size {
             return None;
         }
@@ -432,16 +432,22 @@ impl HuffTable {
         Some(())
     }
 
+    fn lookup_shift(&self) -> Result<u32, ZstdError> {
+        if self.max_bits == 0 || self.max_bits > MAX_HUFF_BITS {
+            return Err(ZstdError::CorruptHuffman);
+        }
+        64u32.checked_sub(u32::from(self.max_bits)).ok_or(ZstdError::CorruptHuffman)
+    }
+
     /// Decode the exact remaining tail of one reverse Huffman stream into `dst`, checking that the
     /// stream terminates with zero trailing bits. Drains any remaining `>= 8`-byte slack with
     /// `X2` quads first (handling streams left behind when one of 4 streams ends early), then
     /// finishes the final `< 8`-byte tail with exact `X1` checking.
     #[cold]
     #[inline(never)]
-    fn decode_tail(&self, mut br: RevBitCursor<'_>, dst: &mut [u8]) -> bool {
+    fn decode_tail(&self, mut br: RevBitCursor<'_>, dst: &mut [u8], shift_r: u32) -> bool {
         let mut sw = SliceWriter::new(dst);
         if sw.has_8() && br.has_slack8() {
-            let shift_r = 64u32 - u32::from(self.max_bits);
             let mut bf = br.open_slack8();
             while sw.has_8() {
                 let Some(b) = bf.reload_window_slack8() else {
@@ -471,12 +477,9 @@ impl HuffTable {
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<(), ZstdError> {
-        if self.max_bits == 0 || self.max_bits > MAX_HUFF_BITS {
-            return Err(ZstdError::CorruptHuffman);
-        }
+        let shift_r = self.lookup_shift()?;
         let mut br = RevBitCursor::new(src).ok_or(ZstdError::CorruptHuffman)?;
         let mut sw = SliceWriter::new(dst);
-        let shift_r = 64u32 - u32::from(self.max_bits);
 
         if sw.has_8() && br.has_slack8() {
             let mut bf = br.open_slack8();
@@ -489,13 +492,13 @@ impl HuffTable {
             bf.commit_to(&mut br);
         }
 
-        if !self.decode_tail(br, sw.into_rest()) {
+        if !self.decode_tail(br, sw.into_rest(), shift_r) {
             return Err(ZstdError::CorruptHuffman);
         }
         Ok(())
     }
 
-    fn decode_4_streams_inner(&self, src: &[u8], dst: &mut [u8]) -> bool {
+    fn decode_4_streams_inner(&self, src: &[u8], dst: &mut [u8], shift_r: u32) -> bool {
         // RFC 8878 §3.1.1.3.1.1 requires at least six regenerated literals
         // for four streams, even when a shorter length splits evenly.
         if dst.len() < 6 {
@@ -522,7 +525,7 @@ impl HuffTable {
         let (st3, st4) = rest.split_at(s3_len);
 
         let expected_len = dst.len();
-        let seg = expected_len / 4 + usize::from(expected_len % 4 != 0);
+        let seg = expected_len.div_ceil(4);
         let Some(three_segs) = seg.checked_mul(3) else {
             return false;
         };
@@ -561,10 +564,7 @@ impl HuffTable {
             match self.max_bits {
                 11 => decode_4_streams_fast_leaf_11(&self.entries_x2, &mut st),
                 10 => decode_4_streams_fast_leaf_10(&self.entries_x2, &mut st),
-                mb => {
-                    let shift_r = 64u32 - u32::from(mb);
-                    decode_4_streams_fast_leaf_var(&self.entries_x2, shift_r, &mut st);
-                }
+                _ => decode_4_streams_fast_leaf_var(&self.entries_x2, shift_r, &mut st),
             }
         }
 
@@ -583,10 +583,10 @@ impl HuffTable {
         };
 
         // Drain the exact remaining tail of each stream (X2 fast drain + X1 exact checking).
-        self.decode_tail(st.br1, t1)
-            && self.decode_tail(st.br2, t2)
-            && self.decode_tail(st.br3, t3)
-            && self.decode_tail(st.br4, t4)
+        self.decode_tail(st.br1, t1, shift_r)
+            && self.decode_tail(st.br2, t2, shift_r)
+            && self.decode_tail(st.br3, t3, shift_r)
+            && self.decode_tail(st.br4, t4, shift_r)
     }
 
     /// Decode an RFC 8878 §4.2.2 4-stream Huffman literals payload directly into pre-sized `dst`
@@ -597,10 +597,8 @@ impl HuffTable {
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<(), ZstdError> {
-        if self.max_bits == 0 || self.max_bits > MAX_HUFF_BITS {
-            return Err(ZstdError::CorruptHuffman);
-        }
-        if !self.decode_4_streams_inner(src, dst) {
+        let shift_r = self.lookup_shift()?;
+        if !self.decode_4_streams_inner(src, dst, shift_r) {
             return Err(ZstdError::CorruptHuffman);
         }
         Ok(())
@@ -643,6 +641,8 @@ fn decode_x2_quad(
     sw: &mut SliceWriter<'_>,
     shift_r: u32,
 ) {
+    // lookup_shift already validated 53..=63 before entering the loop.
+    let shift_r = shift_r & 63;
     let e0 = table.get_masked((b >> shift_r).truncate_to::<usize>());
     let mut meta = e0.meta();
     let b1 = b.wrapping_shl(meta);
@@ -868,7 +868,7 @@ fn build_huffman_weights(counts: &[u32; 256], weights: &mut [u8; 256]) -> Option
     let mut int_read: usize = num_leaves;
     let mut int_write: usize = num_leaves;
 
-    for _ in 0..(num_leaves - 1) {
+    for _ in 1..num_leaves {
         let pick = |l_idx: &mut usize, i_rd: &mut usize, i_wr: usize, ns: &[HuffNode; 512]| -> Option<usize> {
             let has_leaf = *l_idx < num_leaves;
             let has_int = *i_rd < i_wr;
@@ -1057,16 +1057,13 @@ fn encode_fse_weights<A: Allocator + Copy>(
         return Ok(false);
     };
 
+    let &[ref prefix @ .., penultimate, last] = explicit_weights else {
+        return Err(ZstdError::CorruptHuffman);
+    };
     let (last_even_w, last_odd_w) = if n % 2 == 0 {
-        (
-            *explicit_weights.get(n - 2).ok_or(ZstdError::CorruptHuffman)?,
-            *explicit_weights.get(n - 1).ok_or(ZstdError::CorruptHuffman)?,
-        )
+        (penultimate, last)
     } else {
-        (
-            *explicit_weights.get(n - 1).ok_or(ZstdError::CorruptHuffman)?,
-            *explicit_weights.get(n - 2).ok_or(ZstdError::CorruptHuffman)?,
-        )
+        (last, penultimate)
     };
 
     let Some(mut state1) = enc.init_state_biased(last_even_w) else {
@@ -1083,8 +1080,7 @@ fn encode_fse_weights<A: Allocator + Copy>(
     let mut write_byte = |byte| dst.try_push(byte).map_err(|r| r.why);
     write_fse_header(norm_slice, acc_log, &mut write_byte)?;
     let mut bw = FwdBitWriter::new(write_byte);
-    for i in (0..(n - 2)).rev() {
-        let w = explicit_weights.get(i).copied().unwrap_or(0);
+    for (i, &w) in prefix.iter().enumerate().rev() {
         if i % 2 == 0 {
             let (prev, bits, nb) = enc.encode_step_biased(w, state1);
             state1 = prev;
@@ -1101,7 +1097,7 @@ fn encode_fse_weights<A: Allocator + Copy>(
     bw.write(1, 1)?;
     bw.finish()?;
 
-    let len = dst.len() - start;
+    let len = dst.as_slice().get(start..).ok_or(ZstdError::CorruptHuffman)?.len();
     if len == 0 || len >= 128 {
         dst.truncate(header);
         return Ok(false);
@@ -1114,7 +1110,7 @@ fn encode_fse_weights<A: Allocator + Copy>(
 }
 
 fn literal_streams(literals: &[u8]) -> Result<[&[u8]; 4], ZstdError> {
-    let seg = literals.len() / 4 + usize::from(literals.len() % 4 != 0);
+    let seg = literals.len().div_ceil(4);
     if seg > literals.len() / 3 {
         return Err(ZstdError::CorruptHuffman);
     }
@@ -1122,6 +1118,30 @@ fn literal_streams(literals: &[u8]) -> Result<[&[u8]; 4], ZstdError> {
     let (st2, rest) = rest.split_at(seg);
     let (st3, st4) = rest.split_at(seg);
     Ok([st1, st2, st3, st4])
+}
+
+fn write_jump_table(
+    payload: &mut [u8],
+    jump_pos: usize,
+    [s1_start, s2_start, s3_start, s4_start]: [usize; 4],
+) -> Result<bool, ZstdError> {
+    let s1_len = payload.get(s1_start..s2_start).ok_or(ZstdError::CorruptHuffman)?.len();
+    let s2_len = payload.get(s2_start..s3_start).ok_or(ZstdError::CorruptHuffman)?.len();
+    let s3_len = payload.get(s3_start..s4_start).ok_or(ZstdError::CorruptHuffman)?.len();
+    let (Ok(l1), Ok(l2), Ok(l3)) =
+        (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len))
+    else {
+        return Ok(false);
+    };
+    let [a0, a1] = l1.to_le_bytes();
+    let [b0, b1] = l2.to_le_bytes();
+    let [c0, c1] = l3.to_le_bytes();
+    let jump = payload.get_mut(jump_pos..s1_start).ok_or(ZstdError::CorruptHuffman)?;
+    if jump.len() != 6 {
+        return Err(ZstdError::CorruptHuffman);
+    }
+    jump.copy_from_slice(&[a0, a1, b0, b1, c0, c1]);
+    Ok(true)
 }
 
 /// Encode `literals` (1 stream if `< 256`, 4 streams otherwise) into `payload` using
@@ -1146,36 +1166,23 @@ fn encode_huff_streams_checked<A: Allocator>(
     if !blaze_own::huff_encode_stream_checked_raw(st1, packed_codes, payload)? {
         return Ok(false);
     }
-    let s1_len = payload.len() - s1_start;
 
     let s2_start = payload.len();
     if !blaze_own::huff_encode_stream_checked_raw(st2, packed_codes, payload)? {
         return Ok(false);
     }
-    let s2_len = payload.len() - s2_start;
 
     let s3_start = payload.len();
     if !blaze_own::huff_encode_stream_checked_raw(st3, packed_codes, payload)? {
         return Ok(false);
     }
-    let s3_len = payload.len() - s3_start;
+    let s4_start = payload.len();
 
     if !blaze_own::huff_encode_stream_checked_raw(st4, packed_codes, payload)? {
         return Ok(false);
     }
 
-    let (Ok(l1), Ok(l2), Ok(l3)) =
-        (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len))
-    else {
-        return Ok(false);
-    };
-    let [a0, a1] = l1.to_le_bytes();
-    let [b0, b1] = l2.to_le_bytes();
-    let [c0, c1] = l3.to_le_bytes();
-    if let Some(jump_dst) = payload.as_mut_slice().get_mut(jump_pos..jump_pos + 6) {
-        jump_dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1]);
-    }
-    Ok(true)
+    write_jump_table(payload.as_mut_slice(), jump_pos, [s1_start, s2_start, s3_start, s4_start])
 }
 
 /// Encode `literals` (1 stream if `< 256`, 4 streams otherwise) into `payload` using
@@ -1199,30 +1206,17 @@ fn encode_huff_streams<A: Allocator>(
 
     let s1_start = payload.len();
     blaze_own::huff_encode_stream_raw(st1, packed_codes, payload)?;
-    let s1_len = payload.len() - s1_start;
 
     let s2_start = payload.len();
     blaze_own::huff_encode_stream_raw(st2, packed_codes, payload)?;
-    let s2_len = payload.len() - s2_start;
 
     let s3_start = payload.len();
     blaze_own::huff_encode_stream_raw(st3, packed_codes, payload)?;
-    let s3_len = payload.len() - s3_start;
+    let s4_start = payload.len();
 
     blaze_own::huff_encode_stream_raw(st4, packed_codes, payload)?;
 
-    let (Ok(l1), Ok(l2), Ok(l3)) =
-        (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len))
-    else {
-        return Ok(false);
-    };
-    let [a0, a1] = l1.to_le_bytes();
-    let [b0, b1] = l2.to_le_bytes();
-    let [c0, c1] = l3.to_le_bytes();
-    if let Some(jump_dst) = payload.as_mut_slice().get_mut(jump_pos..jump_pos + 6) {
-        jump_dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1]);
-    }
-    Ok(true)
+    write_jump_table(payload.as_mut_slice(), jump_pos, [s1_start, s2_start, s3_start, s4_start])
 }
 
 #[inline]
@@ -1279,7 +1273,7 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
 
     // Fast-mode zero-histogram Treeless reuse (`lit_type = 3`) on blocks 1..N:
     // encode directly with cached `packed_codes`, skipping the 4-way byte histogram completely.
-    // Accepts Treeless when the ratio stays within 5% of the trained block's ratio
+    // Accepts Treeless when the ratio stays within 7% of the trained block's ratio
     // (`prev_lit_len`/`prev_comp_size`) and saves at least the literals header; otherwise falls
     // through to rebuild a fresh Huffman table immediately.
     if fast_mode && cache.valid && lit_len >= 64 {
@@ -1293,14 +1287,16 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
             } else {
                 5
             };
-            let within_drift = cache.prev_lit_len > 0
-                && comp_size.widen_to::<u64>()
-                    * u64::from(cache.prev_lit_len)
-                    * 100u64
-                    <= u64::from(cache.prev_comp_size)
-                        * lit_len.widen_to::<u64>()
-                        * 107u64;
-            if within_drift && comp_size + hdr_len < lit_len {
+            let current = comp_size.widen_to::<u64>()
+                .checked_mul(u64::from(cache.prev_lit_len))
+                .and_then(|v| v.checked_mul(100))
+                .ok_or(ZstdError::CorruptLiterals)?;
+            let trained = lit_len.widen_to::<u64>()
+                .checked_mul(u64::from(cache.prev_comp_size))
+                .and_then(|v| v.checked_mul(107))
+                .ok_or(ZstdError::CorruptLiterals)?;
+            let encoded = comp_size.checked_add(hdr_len).ok_or(ZstdError::CorruptLiterals)?;
+            if cache.prev_lit_len > 0 && current <= trained && encoded < lit_len {
                 emit_compressed_literals(3, lit_len >= 256, lit_len, payload.as_slice(), write)?;
                 cache.has_pending = false;
                 return Ok(true);
@@ -1503,7 +1499,35 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use super::{HuffTable, ZstdError};
+    use super::{HuffTable, ZstdError, write_jump_table};
+
+    #[test]
+    fn jump_table_requires_ordered_streams_and_six_reserved_bytes() {
+        let mut payload = [0u8; 13];
+        assert_eq!(write_jump_table(&mut payload, 0, [6, 7, 9, 12]), Ok(true));
+        assert_eq!(payload, [1, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let invalid = Err(ZstdError::CorruptHuffman);
+        assert_eq!(write_jump_table(&mut payload, 0, [6, 9, 7, 12]), invalid);
+        assert_eq!(write_jump_table(&mut payload, 1, [6, 7, 9, 12]), invalid);
+        assert_eq!(write_jump_table(&mut payload, 0, [6, 7, 9, 14]), invalid);
+    }
+
+    #[test]
+    fn one_bit_codes_use_the_top_bit_and_round_the_last_stream_down() {
+        let mut table = HuffTable::new_empty();
+        assert_eq!(table.decode_description(&[128, 0x10]), Ok(2));
+        let mut dst = [0u8; 128];
+        let stream = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1];
+        assert_eq!(table.decode_1_stream_into_slice(&stream, &mut dst), Ok(()));
+        let [first, rest @ ..] = dst;
+        assert_eq!(first, 1);
+        assert_eq!(rest, [0; 127]);
+
+        let mut short = [0u8; 7];
+        let streams = [1, 0, 1, 0, 1, 0, 4, 7, 4, 3];
+        assert_eq!(table.decode_4_streams_into_slice(&streams, &mut short), Ok(()));
+        assert_eq!(short, [0, 0, 1, 1, 0, 0, 1]);
+    }
 
     #[test]
     fn paired_entries_cover_single_and_shared_ranks() {
