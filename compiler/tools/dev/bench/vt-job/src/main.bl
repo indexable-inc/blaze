@@ -1,0 +1,18 @@
+//! A recorded terminal session played into a screen of 50 rows and 132 columns; its last screen as text.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: vt FILE")?;
+    let session = std::fs::read(move name)?;
+    let options = vt::terminal::Opts::new(132, 50, 8 << 20);
+    let mut terminal = vt::terminal::Terminal::new_in(options, own::Heap::process().alloc())?;
+    terminal.feed(&session);
+    let screen = terminal.screen();
+    let mut out = String::new();
+    for y in 0..screen.rows() {
+        screen.row_text(screen.r(y), &mut out)?;
+        out.push('\n');
+    }
+    std::io::Write::write_all(mut std::io::stdout(), out.as_bytes())?;
+    Ok(())
+}

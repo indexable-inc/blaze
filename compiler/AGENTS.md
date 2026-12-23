@@ -67,11 +67,11 @@ For native optimisation evidence see [the explanation format](src/ir/explain.md)
 
 - Save both streams of `zig-out/bin/blaze check DIR` cold, unchanged and after one edit. Alternate builds in both orders with fixed caches and workers.
 - Profile a phase over five seconds cold or 100 ms warm. On a Mac use `sample PID 8`. If output ends but the process stays busy, sample cleanup and look for deferred work.
-- Compare runs with `/usr/bin/time -l` on one core, then all cores. Report code and file sizes separately. `dev pkgbench` includes linking in `build_us_once` and leaves caches uncontrolled.
+- Compare runs with `/usr/bin/time -l` on one core, then all cores. Report code and file sizes separately.
 
 ## Design hot code
 
-Pay per item and pipeline: no barrier per crate, no heap allocation per node. Report instructions, cycles, peak memory and an unchanged answer count. Drop complexity that gains nothing. `dev pkgbench [--strict] PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` compares kernels with Blood on Apple silicon: record both revisions and claim only the named workload.
+Pay per item and pipeline: no barrier per crate, no heap allocation per node. Report instructions, cycles, peak memory and an unchanged answer count. Drop complexity that gains nothing. `dev versus` compares whole programs with Blood on Apple silicon: claim only what [its table](tools/dev/bench/README.md) says.
 
 1. Estimate cost from bytes divided by bandwidth and cycles per item. If far above that floor, change the algorithm first. Check shortcuts against the full algorithm on random input.
 2. Compare 10 and 100 equal-sized items. Keep bytes hashed and outlined per item flat.
