@@ -6,7 +6,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 pub const usage =
-    \\dev vendor cases              writes codegen/x86_64/vendor_cases.txt: each `llvm.x86.*` function of library/
+    \\dev vendor cases              writes codegen/x86_64/vendor_cases.txt: each `llvm.x86.*` function of the pinned library
     \\  A line is a name, its arguments, `->` and its results: `4x8` eight elements of four bytes, `f4` `i4` scalars,
     \\  `p` a pointer.
     \\dev vendor texts [WORD]       writes codegen/x86_64/vendor_texts.txt: LLVM's code for each such function with AVX-512
@@ -32,7 +32,7 @@ const Declaration = struct { name: S, args: []const S, out: S };
 /// By name. Where two files declare one, the last counts.
 fn declarations(d: *Dev) ![]const Declaration {
     const a = d.a;
-    const src = try d.path(&.{ d.root, "library", "stdarch", "crates", "core_arch", "src" });
+    const src = try d.path(&.{ d.home, ".blaze", "library", try d.libraryDigest(), "library", "stdarch", "crates", "core_arch", "src" });
     var paths: std.ArrayList(S) = .empty;
     for ([_]S{ "x86", "x86_64" }) |arch| {
         const top = try d.path(&.{ src, arch });

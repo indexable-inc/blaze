@@ -716,12 +716,15 @@ pub const RunOptions = struct {
     net: bool = false,
     read: []const S = &.{},
     write: []const S = &.{},
+    /// Variables of the environment, for a program that does not get all of them.
+    env: []const S = &.{},
 
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?RunOptions {
         var rest: std.ArrayList(S) = .empty;
         var read: std.ArrayList(S) = .empty;
         var write: std.ArrayList(S) = .empty;
+        var env: std.ArrayList(S) = .empty;
         var net = false;
         var limits: std.ArrayList(caps.Limit) = .empty;
         var caps_default: ?u16 = null;
@@ -769,13 +772,14 @@ pub const RunOptions = struct {
                 .stdin => inherit_stdin = true,
                 .read => |granted| try read.append(a, granted),
                 .write => |granted| try write.append(a, granted),
+                .env => |granted| try env.append(a, granted),
             }
         }
-        if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or member != null)) return null;
+        if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or env.items.len != 0 or member != null)) return null;
         var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
         opts.limits = limits.items;
         opts.caps_default = caps_default;
-        return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .stdin = inherit_stdin, .saved = saved };
+        return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .env = env.items, .stdin = inherit_stdin, .saved = saved };
     }
 
     pub fn loadGrants(o: *RunOptions, a: A, io: Io, name: S) !void {
@@ -790,6 +794,7 @@ pub const RunOptions = struct {
         o.read = options.read;
         o.write = options.write;
         o.net = options.net;
+        o.env = options.env;
         o.stdin = options.stdin;
         o.saved = false;
     }
@@ -875,6 +880,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
         .net = given.net or !others,
+        .env = if (others) given.env else null,
     }, made.programs[0], args);
 }
 
@@ -1549,7 +1555,8 @@ test "rust.check the words of run: grants beside those of a build" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const o = (try RunOptions.parse(a, &.{ "--grant", "net", "gh:a/b", "--grant", "fs=ro:x", "--bin", "c", "--grant", "fs=rw:y" })).?;
+    const o = (try RunOptions.parse(a, &.{ "--grant", "net", "gh:a/b", "--grant", "fs=ro:x", "--bin", "c", "--grant", "fs=rw:y", "--grant", "env=TOKEN" })).?;
+    try t.expectEqualStrings("TOKEN", o.env[0]);
     try t.expect(o.net and o.read.len == 1 and o.write.len == 1);
     try t.expectEqualStrings("gh:a/b", o.build.dir);
     try t.expectEqualStrings("x", o.read[0]);

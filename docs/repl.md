@@ -105,9 +105,14 @@ check. The exit status reflects that check.
 
 ## What a cell may do
 
-An ordinary cell can read the current directory. It cannot write or use the network. To give a single
-evaluation more access use `--grant net`, `--grant fs=ro:PATH` or
-`--grant fs=rw:PATH`. Confined execution requires macOS or Linux with Landlock.
+An ordinary cell can read the current directory. It cannot write, use the network or see the environment.
+`blaze eval`, `blaze repl` and `blaze mcp` give more with `--grant net`, `--grant fs=ro:PATH`,
+`--grant fs=rw:PATH` or `--grant env=NAME`. Confined execution requires macOS or Linux with Landlock.
+
+The only variable that a cell always has is `TMPDIR`, a private folder that goes when the cell ends. On Windows
+these are `TMP` and `TEMP`, and `SystemRoot`, which the system needs to load its libraries. Blaze names the grant
+for each other variable that a cell asks for. The tests that `project.test` runs are not cells: they have the
+environment, as with `blaze test`.
 
 For a `project.` cell the host checks the query, runs the requested command in the current directory
 and sends up to 1 MiB of rows to the confined cell on stdin. The cell cannot
@@ -138,13 +143,17 @@ that session while the server runs.
 The answer is what `blaze eval` prints. Program output and diagnostics are in
 one text. A failed cell is a result with `isError`, never a protocol error.
 The server keeps the first 24 KiB and the last 8 KiB of an answer and says how
-many rows and bytes it left out. Cells run one after the other. A cell has no
-time limit: a client that cancels a call ends its cell.
+many rows and bytes it left out. Cells run one after the other.
+
+A cell is stopped after 60 seconds, with the time to compile it and to run a
+command of `project`. `blaze mcp --limit SECONDS` changes that. The answer says
+so and has what the cell printed until then. Changes to files stay. A client
+that cancels a call also ends its cell. `blaze eval` and `blaze repl` have no limit.
 
 Cells have the rights of `blaze eval`. Give all cells of a server more when
 you start it, for example `blaze mcp --grant net --grant fs=rw:/tmp/out`.
 A cell cannot do that. When the system refuses an access, the answer names the
-flag that would allow it. Paths must exist, and none may allow writes to
+flag that would allow it. Paths and variables must exist, and no path may allow writes to
 `~/.blaze`, which holds the programs of the next cells.
 
 The server speaks revision 2025-11-25 of the protocol and older ones that start

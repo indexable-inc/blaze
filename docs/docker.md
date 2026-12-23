@@ -24,13 +24,13 @@ Docker's default seccomp profile blocks three syscall families that blaze relies
   read-only. `clone` retains Docker's `CLONE_NEW*` mask.
 
 Rather than disabling seccomp completely (`--security-opt seccomp=unconfined`) or running
-`--privileged`, pass the minimal profile at `examples/docker/seccomp-blaze.json`. It starts from
+`--privileged`, pass the minimal profile at `docs/docker/seccomp-blaze.json`. It starts from
 Docker's default allowlist for Linux x86-64 and ARM64 and adds only those 13 syscalls. The image must have
 blaze in it: `debian:bookworm-slim` below stands for yours.
 
 ```sh
 docker run --rm \
-  --security-opt seccomp=examples/docker/seccomp-blaze.json \
+  --security-opt seccomp=docs/docker/seccomp-blaze.json \
   -v blaze-home:/root/.blaze \
   -v "$PWD:/src" \
   -w /src \
@@ -43,7 +43,7 @@ In a GitHub Actions `container:` job, pass the same profile path in `options:`:
 ```yaml
 container:
   image: debian:bookworm-slim
-  options: --security-opt seccomp=examples/docker/seccomp-blaze.json
+  options: --security-opt seccomp=docs/docker/seccomp-blaze.json
 ```
 
 If your Docker daemon or BuildKit worker does not permit a custom per-build seccomp profile, you can
@@ -53,7 +53,7 @@ fall back to `--security-opt seccomp=unconfined` where a managed runner requires
 
 ## Multi-stage BuildKit build
 
-`examples/docker/Dockerfile` builds one service in stages. On Linux ARM64 and x86-64
+`docs/docker/Dockerfile` builds one service in stages. On Linux ARM64 and x86-64
 `blaze build` writes a standalone executable by default.
 
 1. **Install stage (`debian:bookworm-slim`)**: Debian 12 has glibc 2.36, above blaze's floor of 2.34. The stage adds
@@ -67,7 +67,7 @@ fall back to `--security-opt seccomp=unconfined` where a managed runner requires
 
 ```sh
 docker buildx build \
-  -f examples/docker/Dockerfile \
+  -f docs/docker/Dockerfile \
   --build-arg BLAZE_VERSION=0.20261222.2 \
   --build-arg APP_BIN=server \
   -t my-service:latest .
