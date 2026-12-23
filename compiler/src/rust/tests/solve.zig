@@ -2832,15 +2832,12 @@ test "rust.names the writer's edition and resolved crate decide which macros may
     };
 }
 
-test "rust.names bstd exports have an exact macro list" {
+test "rust.names blaze-2027 refuses the same macros from bstd and other dependencies" {
     const t = std.testing;
     const Fake = @import("../names/proc.zig").Fake;
     const S = []const u8;
-    for ([_]struct { S, S, []const S }{
-        .{ "blaze-std", "bstd", &.{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne" } },
-        .{ "blaze-kit", "blaze_kit", &.{ "id", "newtype" } },
-        .{ "blaze-own", "blaze_own", &.{"format_in"} },
-    }) |row| {
+    const names = [_]S{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne", "id", "newtype", "format_in", "extra" };
+    for ([_]S{ "bstd", "other" }) |provider| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -2848,20 +2845,33 @@ test "rust.names bstd exports have an exact macro list" {
         try symbols.init(a);
         defer symbols.deinit();
         var definitions: std.ArrayList(u8) = .empty;
-        var calls: std.ArrayList(u8) = .empty;
-        for (row[2]) |name| {
-            try definitions.print(a, "#[macro_export] macro_rules! {s} {{ () => {{}} }}\n", .{name});
-            try calls.print(a, "dep::{s}!();\n", .{name});
+        try definitions.appendSlice(a, "#![feature(macro_attr)]\n");
+        for (names) |name| {
+            try definitions.print(a, "#[macro_export] macro_rules! {s} {{ attr() ($i:item) => {{$i}}; () => {{}}; }}\n", .{name});
         }
-        try definitions.appendSlice(a, "#[macro_export] macro_rules! extra { () => {} }");
-        const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .package_name = row[0], .name = row[1], .file = definitions.items, .read = Fake.read, .edition = .rust2024 });
+        const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = provider, .file = definitions.items, .read = Fake.read, .edition = .rust2024 });
         try t.expectEqual(0, dep.faults().len);
-        try calls.appendSlice(a, "dep::extra!();");
-        const c = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "client", .file = calls.items, .read = Fake.read, .edition = .blaze2027, .deps = &.{.{ .name = "dep", .crate = &dep }} });
-        try t.expectEqual(1, c.faults().len);
-        const f = c.faults()[0];
-        try t.expectEqual(.compile_error, f.code);
-        const spot = try c.find(f.place, @backingInt(f.token)) orelse return error.MissingLocation;
-        try t.expectEqualStrings("extra", calls.items[spot.offset..][0..spot.len]);
+        for (names) |name| {
+            var call: std.ArrayList(u8) = .empty;
+            if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "test")) {
+                try call.print(a, "#![feature(macro_attr)] #[{s}::{s}] fn f() {{}}", .{ provider, name });
+            } else {
+                try call.print(a, "{s}::{s}!();", .{ provider, name });
+            }
+            for ([_]Edition{ .rust2024, .blaze2027 }) |edition| {
+                errdefer std.debug.print("{t} {s}\n", .{ edition, call.items });
+                const c = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "client", .file = call.items, .read = Fake.read, .edition = edition, .deps = &.{.{ .name = provider, .crate = &dep }} });
+                if (edition == .rust2024) {
+                    try t.expectEqual(0, c.faults().len);
+                    continue;
+                }
+                try t.expectEqual(1, c.faults().len);
+                const f = c.faults()[0];
+                try t.expectEqual(.compile_error, f.code);
+                try t.expect(std.mem.find(u8, f.text, "user macros") != null);
+                const spot = try c.find(f.place, @backingInt(f.token)) orelse return error.MissingLocation;
+                try t.expectEqualStrings(name, call.items[spot.offset..][0..spot.len]);
+            }
+        }
     }
 }

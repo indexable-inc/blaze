@@ -64,7 +64,6 @@ pub const Options = struct {
     edition: ids.Edition,
     /// It is to run, so it needs a `main`.
     program: bool = false,
-    package_name: Str = "",
     proc_macro_target: bool = false,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
@@ -535,22 +534,9 @@ pub const Crate = struct {
     }
 
     fn standardMacro(c: *const Crate, d: Def) bool {
-        const h = c.home(d);
-        if (h == c) return false;
-        const o = h.options;
         for (c.options.libraries) |lib| if (lib.options.id == d.owner()) {
-            inline for (.{ "core", "alloc", "std" }) |name| if (std.mem.eql(u8, o.name, name)) return true;
+            inline for (.{ "core", "alloc", "std" }) |name| if (std.mem.eql(u8, lib.options.name, name)) return true;
         };
-        const name = c.text(c.column(d, .name));
-        inline for (.{
-            .{ "blaze-std", "bstd", .{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne" } },
-            .{ "blaze-kit", "blaze_kit", .{ "id", "newtype" } },
-            .{ "blaze-own", "blaze_own", .{"format_in"} },
-        }) |provider| {
-            if (std.mem.eql(u8, o.package_name, provider[0]) and std.mem.eql(u8, o.name, provider[1])) {
-                inline for (provider[2]) |allowed| if (std.mem.eql(u8, name, allowed)) return true;
-            }
-        }
         return false;
     }
 
@@ -560,10 +546,12 @@ pub const Crate = struct {
         if (target) |d| if (c.standardMacro(d)) return false;
         const span = v.origin(token).span;
         if ((try c.macros.refused.getOrPut(c.work, span)).found_existing) return true;
-        const message: Str = if (attribute)
-            "blaze-2027 has no user macros. Wrap the derive or attribute in a small Rust-edition crate."
+        const message: Str = if (target == null)
+            "blaze-2027 has no user macros. Use a generic function for a value, inline for with reflection for fields, or a comptime function for a table."
+        else if (attribute)
+            "blaze-2027 has no user macros. Use fn main() for an entry point or #[test] for a plain test. Wrap other attributes and derives in a Rust-edition crate."
         else
-            "blaze-2027 has no user macros. Use a function or generic function for a value, inline for with reflection for fields, or a comptime function for a table.";
+            "blaze-2027 has no user macros. Use a function, a tagged generic type or a typed literal. For formatting, pass the allocator and core::format_args!(...) to a function. For comparisons, use core::assert_eq! or core::assert_ne!.";
         // Nested eager expansion has no syntax tree. A captured name still points to its input.
         const site: tree.Token = if (span.buffer == p.buffer) @fromBackingInt(span.token) else if (v.tokens.tags.ptr == c.view(p.buffer).tokens.tags.ptr) @fromBackingInt(token) else c.ast(p.buffer).token(p.node);
         try c.issues.append(c.a, .{ .place = p, .token = site, .code = .compile_error, .text = message });

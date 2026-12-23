@@ -429,7 +429,6 @@ pub const Plan = struct {
         o.libraries = try a.dupe(*const Crate, o.libraries);
         o.file = try a.dupe(u8, o.file);
         o.name = try a.dupe(u8, o.name);
-        o.package_name = try a.dupe(u8, o.package_name);
         o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
         o.lane = &s.lane;
         const c = try a.create(Crate);
@@ -583,7 +582,6 @@ pub const Plan = struct {
             .read = read,
             .edition = u.edition,
             .name = u.crate_name,
-            .package_name = u.package.name,
             .proc_macro_target = u.target.kind == .proc_macro,
         };
         const given = try p.scripted(s.a, &u, index);
@@ -637,7 +635,6 @@ pub const Plan = struct {
             .env = env,
             .expander = try p.expander(a, p.built, index, u, given),
             .name = u.crate_name,
-            .package_name = u.package.name,
             .proc_macro_target = u.target.kind == .proc_macro,
             .harness = u.harness,
             .published = u.package.checksum != null,
