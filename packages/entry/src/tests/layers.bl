@@ -462,3 +462,28 @@ enum Plant {
     NoSaysOk,
     ReplayReachesHost,
 }
+
+#[test]
+fn a_child_cannot_recover_withheld_files_or_environment() {
+    use crate::layers::{memory, still, Providers};
+    use blaze_runtime::io::Offers;
+    let files = memory(17, &[(super::path("input"), b"given")]).unwrap();
+    let cx = files.cx(Duration::MAX, 1 << 20).unwrap();
+    let fixed = still(42);
+    let providers = Providers { fs: Some(files.files()), clock: Some(&fixed) };
+    let report = providers.run(&cx, |guest| {
+        let mut data = guest.cx().bytes();
+        let fs = guest.fs().unwrap();
+        fs.read(guest.cx(), &super::path("input"), &mut data).unwrap();
+        assert_eq!(data.as_slice(), b"given");
+        assert!(fs.read(guest.cx(), &super::path("blaze"), &mut data).is_err());
+        assert_eq!(guest.clock().unwrap().wall_ns(), 42);
+        let child = guest.run(Offers::NONE, |child| {
+            assert!(child.fs().is_none());
+            let inner = child.run(Offers::ALL, |inner| inner.fs().is_none() && inner.clock().is_none());
+            matches!(inner.value, Ok(true))
+        });
+        matches!(child.value, Ok(true))
+    });
+    assert!(matches!(report.value, Ok(true)));
+}

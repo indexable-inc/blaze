@@ -651,3 +651,111 @@ impl Recorded {
         &self.unanswered
     }
 }
+
+use blaze_file_system::{Dir, Fs, FsError, ReadWrite};
+use blaze_path::Path;
+use blaze_runtime::{Cx, Io, io::{Missing, Offers}, mem::Bytes, replay::{Boundary, Event, Report as RunReport}};
+use core::time::Duration;
+
+/// A caller supplies the buffer and hence its allocation bound.
+pub trait Files {
+    fn read(&self, cx: &Cx, path: &Path, into: &mut Bytes<'_>) -> Result<usize, FsError>;
+    fn write(&self, cx: &Cx, path: &Path, bytes: &[u8]) -> Result<(), FsError>;
+}
+
+impl Files for Dir<ReadWrite> {
+    fn read(&self, cx: &Cx, path: &Path, into: &mut Bytes<'_>) -> Result<usize, FsError> {
+        self.read_all_confined(cx, path, into)
+    }
+
+    fn write(&self, cx: &Cx, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+        blaze_file_system::write_atomic(cx, self, path, bytes)
+    }
+}
+
+/// The host keeps the simulation controls. Guests receive only the directory.
+pub struct Memory {
+    io: Io,
+    dir: Dir<ReadWrite>,
+}
+
+pub fn memory(seed: u64, files: &[(Path, &[u8])]) -> Result<Memory, Missing> {
+    let io = Io::sim_with(seed, Offers { fs: true, ..Offers::NONE });
+    let dir = Fs::need(&io)?.root();
+    io.with_sim(|sim| {
+        for (path, bytes) in files {
+            sim.change(path.name(), bytes);
+        }
+    }).ok_or(Missing { capability: "simulation" })?;
+    Ok(Memory { io, dir })
+}
+
+impl Memory {
+    pub fn files(&self) -> &dyn Files { &self.dir }
+
+    pub fn cx(&self, budget: Duration, scratch: usize) -> Result<Cx, blaze_stop::Stopped> {
+        self.io.cx(budget, scratch)
+    }
+
+    /// Simulation delays writes under this directory until the next crash.
+    pub fn slow(&self, dir: FileName, by: Duration) -> Result<(), Missing> {
+        self.io.with_sim(|sim| sim.slow_writes(dir, by)).ok_or(Missing { capability: "simulation" })
+    }
+
+    /// The simulation draws a fault on one in every n eligible reads on average.
+    pub fn fails(&self, dir: FileName, one_in: core::num::NonZeroU32) -> Result<(), Missing> {
+        self.io.with_sim(|sim| sim.fail_reads(dir, one_in.get())).ok_or(Missing { capability: "simulation" })
+    }
+}
+
+/// Wall time is independent of the driver's deadlines.
+#[blaze::intercept(Boundary)]
+pub trait WallClock {
+    fn wall_ns(&self) -> u64;
+}
+
+impl WallClock for blaze_clock::Clock {
+    fn wall_ns(&self) -> u64 { self.wall().as_ns() }
+}
+
+pub struct Still(u64);
+
+pub fn still(ns: u64) -> Still { Still(ns) }
+
+impl WallClock for Still {
+    fn wall_ns(&self) -> u64 { self.0 }
+}
+
+#[derive(Clone, Copy)]
+pub struct Providers<'a> {
+    pub fs: Option<&'a dyn Files>,
+    pub clock: Option<&'a dyn WallClock>,
+}
+
+/// A function pointer excludes captures. Ambient effects still require
+/// checking by the caller. This API controls only the values it supplies.
+pub struct Guest<'a> {
+    cx: &'a Cx,
+    providers: Providers<'a>,
+}
+
+impl Providers<'_> {
+    pub const NONE: Self = Self { fs: None, clock: None };
+
+    pub fn run<V>(&self, cx: &Cx, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
+        blaze_runtime::run(|| body(Guest { cx, providers: *self }))
+    }
+}
+
+impl Guest<'_> {
+    pub fn cx(&self) -> &Cx { self.cx }
+    pub fn fs(&self) -> Option<&dyn Files> { self.providers.fs }
+    pub fn clock(&self) -> Option<&dyn WallClock> { self.providers.clock }
+
+    pub fn run<V>(&self, offers: Offers, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
+        Providers {
+            fs: self.providers.fs.filter(|_| offers.fs),
+            clock: self.providers.clock.filter(|_| offers.clock),
+        }.run(self.cx, body)
+    }
+}
