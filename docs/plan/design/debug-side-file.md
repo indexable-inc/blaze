@@ -1,15 +1,12 @@
 ---
 status: plan
-summary: "The debug info of an image `blaze build` exports goes in a side file every debugger and std's backtrace find unaided (ELF `<name>.debug` by `.gnu_debuglink` with a CRC that is a function of the build id, Mach-O `<name>.dSYM` by `LC_UUID`), kept as per-function records so an edit rewrites only its functions' records; a build id of what the image holds, not of its directory. Not built: crates/blaze-export writes no debug info today. A program `run` places is described to a debugger by the GDB JIT interface (crates/blaze-launch-rt/src/jit_debug.rs) instead."
+summary: "Update ELF and Mach-O debug information per function while keeping debugger discovery automatic."
 date: 2026-11-10
 ---
 # Debug info beside the executable
 
 An image `blaze build` exports keeps its code, data, unwind tables, symbol table and build id;
-its debug info is a side file beside it. Nothing of this is built: crates/blaze-export writes no
-`.debug_*` section and no side file. Code `run` and `test` place in a running process is
-registered with a debugger through the GDB JIT interface (`crates/blaze-launch-rt/src/jit_debug.rs`)
-and needs no side file. Keys are [bottom.md](bottom.md) section 3's.
+its debug info goes beside it.
 
 ## Where debug info goes
 
@@ -20,19 +17,6 @@ tables inside.
 |---|---|---|---|
 | ELF | code, data, `.eh_frame`, `.symtab`, `.note.gnu.build-id`, a `.gnu_debuglink` (name, CRC-32) | `<name>.debug` beside it: the executable's sections with no bytes, its build id note, DWARF, a copy of `.symtab`/`.strtab` | `.gnu_debuglink` in the executable's directory |
 | Mach-O | the same, `LC_UUID` | `<name>.dSYM/Contents/Resources/DWARF/<name>`: `LC_UUID`, the segments with no bytes, `__DWARF`, the symbol table | the bundle beside it, by UUID |
-| PE, wasm | wasm: the name section | none: blaze writes no PDB | nothing |
-
-How sure, with nothing configured (none of it run):
-
-- **std's backtrace, Linux**: sure. `backtrace-rs` `gimli/elf.rs` tries the build id under
-  `/usr/lib/debug/.build-id` (absent), then `.gnu_debuglink` in the executable's directory,
-  with no CRC check, and then takes symbols from the side file, so it copies `.symtab`.
-- **std's backtrace, macOS**: sure. `gimli/macho.rs` scans the directory for a `*.dSYM` of its UUID.
-- **gdb**: fairly sure. It finds `<dir>/<debuglink name>` and checks the CRC; the side file has
-  the executable's program headers with nothing in the file but the build id note and its
-  sections as `NOBITS`, as `objcopy --only-keep-debug` leaves them.
-- **lldb**: fairly sure. Linux as gdb; macOS `<exe>.dSYM` beside the executable by UUID, with
-  the `Info.plist` dsymutil writes. No `.build-id/` directory: that needs a configured root.
 
 ## The CRC is of the build id
 
