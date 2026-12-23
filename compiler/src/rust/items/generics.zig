@@ -127,14 +127,6 @@ pub fn generics(q: anytype, d: Def) E!G {
     return g;
 }
 
-fn term(types: ty.Types, p: G.Param, index: u32) E!ty.Term {
-    return types.make(switch (p.sort) {
-        .ty => .{ .param = .{ .index = index, .name = p.name } },
-        .const_ => .{ .ct_param = .{ .index = index, .name = p.name } },
-        .region => .{ .re_param = .{ .index = index, .name = p.name } },
-    });
-}
-
 pub fn identity(q: anytype, d: Def) E!ty.List {
     return parameters(q, try q.generics(d));
 }
@@ -147,7 +139,7 @@ pub fn parameters(q: anytype, own: *const G) E!ty.List {
     const args = if (count <= buf.len) buf[0..count] else try q.a.alloc(ty.Arg, count);
     defer if (count > buf.len) q.a.free(args);
     while (true) {
-        for (g.own, g.start..) |p, i| args[i] = .of(p.sort, try term(q.types, p, @intCast(i)));
+        for (g.own, g.start..) |p, i| args[i] = .of(p.sort, try p.term(q.types, @intCast(i)));
         g = g.parent orelse break;
     }
     return q.types.list(args);
@@ -169,7 +161,7 @@ fn indexOf(g: *const G, d: Def) ?u32 {
 pub fn lookup(q: anytype, start: *const G, d: Def) E!?ty.Term {
     var g = start;
     while (true) {
-        if (indexOf(g, d)) |i| return try term(q.types, g.own[i], g.start + i);
+        if (indexOf(g, d)) |i| return try g.own[i].term(q.types, g.start + i);
         g = g.parent orelse return null;
     }
 }

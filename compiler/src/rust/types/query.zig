@@ -77,7 +77,20 @@ pub const Generics = struct {
     /// Regions that callers cannot name; they are bound by the signature.
     late_regions: u32,
 
-    pub const Param = struct { name: ids.Symbol, def: Def, sort: ty.Sort, synthetic: bool = false, default: ?ty.Arg = null };
+    pub const Param = struct {
+        name: ids.Symbol,
+        def: Def,
+        sort: ty.Sort,
+        synthetic: bool = false,
+        default: ?ty.Arg = null,
+        pub fn term(p: Param, types: ty.Types, index: u32) Error!ty.Term {
+            return types.make(switch (p.sort) {
+                .ty => .{ .param = .{ .index = index, .name = p.name } },
+                .const_ => .{ .ct_param = .{ .index = index, .name = p.name } },
+                .region => .{ .re_param = .{ .index = index, .name = p.name } },
+            });
+        }
+    };
 
     pub fn count(self: *const Generics) u32 {
         return self.start + @as(u32, @intCast(self.own.len));
