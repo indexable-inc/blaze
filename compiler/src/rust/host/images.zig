@@ -390,10 +390,10 @@ pub const Parts = struct {
     zig: S,
 
     /// Those that were installed with this program, whether they are there or not.
-    /// `zig` is the directory of the pinned one.
-    pub fn beside(a: A, io: std.Io, zig: S) !Parts {
+    /// `home` is the person's, which has the C compiler.
+    pub fn beside(a: A, io: std.Io, home: S) !Parts {
         const bin = try std.process.executableDirPathAlloc(io, a);
-        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, macro_library }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = zig };
+        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, macro_library }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = try compiler(a, home) };
     }
 
     /// The directory of the C compiler that scripts get.
@@ -647,6 +647,14 @@ test "rust.host two compilers never share a program or an output directory" {
         given[0] = o;
         try t.expect(!std.mem.eql(u8, before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, @splat(5))).runtime.out_dir));
     }
+}
+
+test "rust.host the C compiler of scripts is the pinned one of the person's home" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const parts = try Parts.beside(arena.allocator(), t.io, "/home");
+    try t.expectEqualStrings("/home/.blaze/zig/" ++ @import("../../store/pins.zig").zig_version, parts.zig);
 }
 
 test "rust.host a new macro library keeps the tools and the output directories of scripts" {
