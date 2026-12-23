@@ -109,6 +109,14 @@ fn holds(a: A, ws: toml.Table, root: S, dir: S) !bool {
     return true;
 }
 
+/// Whether the package in `dir` lies in the workspace of `root` and is of it. A package elsewhere may name a workspace, but
+/// that is its own word.
+pub fn isMember(a: A, io: Io, root: S, dir: S) !bool {
+    if (!within(root, dir)) return false;
+    const d = try Document.open(a, io, dir);
+    return eq((try d.workspace(a, io) orelse d).dir, root);
+}
+
 fn absolute(a: A, io: Io, dir: S) !S {
     return if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
 }
