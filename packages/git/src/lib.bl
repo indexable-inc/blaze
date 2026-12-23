@@ -140,7 +140,7 @@ pub fn valid_entry_path(path: &[u8], mode: u32) -> bool {
 }
 
 /// Resolve relative components lexically from the directory containing the link.
-pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
+pub fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
     if target.is_empty() || target.len() > MAX_PATH_BYTES || target.starts_with(b"/") {
         return false;
     }

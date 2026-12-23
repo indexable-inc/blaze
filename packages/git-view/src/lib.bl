@@ -3,9 +3,9 @@
 //! sorting by path gives Git order even when a sibling sorts before that slash.
 #![forbid(unsafe_code)]
 
-type Oid = git_fetch::Oid;
-type Buffer<'a> = git::guarded::Scratch<'a, u8>;
-type Files<'a> = git::guarded::Scratch<'a, File<'a>>;
+pub type Oid = git_fetch::Oid;
+pub type Buffer<'a> = git::guarded::Scratch<'a, u8>;
+pub type Files<'a> = git::guarded::Scratch<'a, File<'a>>;
 
 #[derive(Debug)]
 pub enum Error {
@@ -18,12 +18,14 @@ pub enum Error {
     Scratch,
 }
 
+#[derive(PartialEq, Eq)]
 pub enum Content<'a> {
     Bytes(Buffer<'a>),
     Gitlink(Oid),
     EmptyTree,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct File<'a> {
     pub path: Buffer<'a>,
     pub mode: u32,
@@ -181,13 +183,22 @@ pub struct Item<'a> {
     pub mode: u32,
 }
 
-type Items<'a, 'b> = git::guarded::Scratch<'a, Item<'b>>;
+pub type Items<'a, 'b> = git::guarded::Scratch<'a, Item<'b>>;
 
 pub fn items<'a, 'b>(files: &'b [File<'_>]) -> Result<Items<'a, 'b>, Error>
     using alloc: own::Alloc<'a>
 {
+    selected(files, &[])
+}
+
+fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'a, 'b>, Error>
+    using alloc: own::Alloc<'a>
+{
     let mut out = Items::new_in(alloc);
     for file in files {
+        if lookup(other, &file.path) == Some(file) {
+            continue;
+        }
         let path = file.path.as_slice();
         let bytes: &[u8] = match &file.content {
             Content::EmptyTree => b"",
@@ -323,4 +334,129 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
         a.path != b.path || a.name != b.name || a.mode != b.mode || a.place != b.place || a.bytes != b.bytes
     });
     Ok(changes)
+}
+
+fn lookup<'b, 'a>(files: &'b [File<'a>], path: &[u8]) -> Option<&'b File<'a>> {
+    let i = files.binary_search_by(|f| f.path.as_slice().cmp(path)).ok()?;
+    files.get(i)
+}
+
+fn ordered(files: &[File<'_>]) -> Result<(), Error> {
+    for pair in files.windows(2) {
+        if let [a, b] = pair {
+            if a.path.as_slice() >= b.path.as_slice() {
+                return Err(Error::Path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A driver must compare the current leaf (including mode) with expected
+/// under the folder lock. On mismatch, submit a save against the old root.
+/// Retry interrupted batches by skipping leaves already equal to desired.
+pub struct Write<'b, 'a> {
+    pub expected: Option<&'b File<'a>>,
+    pub desired: Option<&'b File<'a>>,
+}
+
+pub struct Delta<'a, 'b> {
+    pub old: Items<'a, 'b>,
+    pub new: Items<'a, 'b>,
+    pub changes: git::guarded::Scratch<'a, Change>,
+    pub files: git::guarded::Scratch<'a, Write<'b, 'a>>,
+}
+
+/// Compare complete trees or two sorted subsets covering the same paths.
+/// Deletes precede creates so a file can become a directory and vice versa.
+/// Raw sidecars travel even when only whitespace between definitions changed.
+pub fn delta<'a, 'b>(before: &'b [File<'a>], after: &'b [File<'a>])
+    -> Result<Delta<'a, 'b>, Error> using alloc: own::Alloc<'a>
+{
+    ordered(before)?;
+    ordered(after)?;
+    let mut files = git::guarded::Scratch::new_in(alloc);
+    for file in before.iter().rev() {
+        if lookup(after, &file.path).is_none() {
+            files.try_push(Write { expected: Some(file), desired: None }).map_err(|_| Error::Scratch)?;
+        }
+    }
+    for file in after {
+        let expected = lookup(before, &file.path);
+        if expected != Some(file) {
+            files.try_push(Write { expected, desired: Some(file) }).map_err(|_| Error::Scratch)?;
+        }
+    }
+    let old = selected(before, after)?;
+    let new = selected(after, before)?;
+    let changes = compare(&old, &new)?;
+    Ok(Delta { old, new, changes, files })
+}
+
+pub type Root = Option<[u8; 32]>;
+
+/// One call publishes both the definition edits and the raw sidecars.
+/// Resolve previous indices at read, never at the tip of the branch.
+/// An imported commit carries the complete ordered parent list in original.
+pub trait Transactions {
+    type Receipt;
+    type Failure;
+    fn submit(&mut self, branch: &str, read: Root, original: Option<&[u8]>, edits: &Delta<'_, '_>)
+        -> Result<Self::Receipt, Self::Failure>;
+}
+
+/// An editor save uses the same transaction as a Git import. A deletion has
+/// no after file. A rename supplies the old and new path in the same batch.
+pub struct Folder<'b> {
+    pub branch: &'b str,
+    pub read: Root,
+}
+
+impl Folder<'_> {
+    pub fn save<'a, T: Transactions>(&self, store: &mut T, before: &[File<'a>], after: &[File<'a>])
+        -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a>
+    {
+        let edits = delta(before, after)?;
+        Ok(store.submit(self.branch, self.read, None, &edits))
+    }
+
+    /// The caller supplies the first parent's projection, empty for a root.
+    pub fn receive<'a, T: Transactions>(&self, store: &mut T, db: &impl git::storage::ObjectStore<'a>,
+        id: Oid, parent: Option<&State<'a>>)
+        -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a>
+    {
+        let state = import_commit(db, id)?;
+        let commit = git_fetch::store::Commit::parse(&state.original)
+            .map_err(|(at, why)| Error::Commit(at, why))?;
+        if commit.parents().next() != parent.map(|p| git_fetch::oid_of(git_fetch::Kind::Commit, &p.original)) {
+            return Err(Error::Object(id));
+        }
+        let before = match parent {
+            Some(p) => p.files.as_slice(),
+            None => &[],
+        };
+        let edits = delta(before, &state.files)?;
+        Ok(store.submit(self.branch, self.read, Some(&state.original), &edits))
+    }
+}
+
+/// Validate the whole batch before issuing any write. Never follow a symlink
+/// in an ancestor. A directory capability must enforce this at execution too.
+pub fn checkout<'b, 'a>(edits: &'b Delta<'a, 'b>) -> Result<&'b [Write<'b, 'a>], Error> {
+    for write in edits.files.iter() {
+        for file in [write.expected, write.desired].into_iter().flatten() {
+            let path = file.path.as_slice();
+            let leaf = path.strip_suffix(b"/").unwrap_or(path);
+            if !git::valid_entry_path(leaf, file.mode) {
+                return Err(Error::Path);
+            }
+            if let Content::Bytes(target) = &file.content {
+                if file.mode == 0o120000 && !git::valid_symlink_target(target,
+                    leaf.iter().filter(|&&b| b == b'/').count()) {
+                    return Err(Error::Path);
+                }
+            }
+        }
+    }
+    Ok(edits.files.as_slice())
 }
