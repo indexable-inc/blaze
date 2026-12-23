@@ -1519,7 +1519,7 @@ pub const TestOptions = struct {
         o.build = BuildOptions.parse(rest.items) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         if (!o.weak and o.limit != null) return null;
-        if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null or o.build.source_root != null)) return null;
+        if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null)) return null;
         return o;
     }
 };
