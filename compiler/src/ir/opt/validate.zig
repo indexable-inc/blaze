@@ -370,7 +370,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
                     const pair = ty.isPair();
                     if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start], ty))) return error.TypeMismatch;
-                    if (reachable and !quadsWhole(tys, func.call_args.items[start .. start + argc])) return error.TypeMismatch;
+                    if (reachable) try checkQuads(tys, func.callArgsOf(i));
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
                         try uses.check(i, b_idx, callee);
@@ -428,18 +428,23 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
 }
 
 /// The code generators put `quad_hi` in the register that `quad_lo` just took.
-fn quadsWhole(tys: []const IrType, args: []const ssa.ValueId) bool {
+fn checkQuads(tys: []const IrType, args: []const ValueId) ValidateError!void {
     var open = false;
     var floats: usize = 0;
     var quads = false;
     for (args) |v| {
+        if (v >= tys.len) return error.OperandOutOfBounds;
         const ty = tys[v];
-        if (open != (ty == .quad_hi)) return false;
+        if (open != (ty == .quad_hi)) return error.TypeMismatch;
         open = ty == .quad_lo;
         quads = quads or open;
         floats += @intFromBool(open or ty.isFloat());
     }
-    return !open and (!quads or floats <= 8);
+    if (open or (quads and floats > 8)) return error.TypeMismatch;
+}
+
+test "call argument bounds precede quad type lookup" {
+    try std.testing.expectError(error.OperandOutOfBounds, checkQuads(&.{.u64}, &.{ 0, 1 }));
 }
 
 test "phi coverage follows distinct reachable predecessors in any order" {
