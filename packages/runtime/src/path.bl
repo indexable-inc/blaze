@@ -250,7 +250,7 @@ const fn validate_relative(raw: &str, portable: bool, parent: bool) -> Result<()
 }
 
 /// Why `raw` is no path, if it is not. `parent` lets `..` through, for the test that plants it.
-/// A `const fn`, so [`crate::path!`] checks a literal as the crate compiles by the same rule
+/// A `const fn`, so [`Path::literal`] checks a literal as the crate compiles by the same rule
 /// [`Path::new`] checks at run time.
 const fn refused(raw: &str, parent: bool) -> Option<PathWhy> {
     match validate_relative(raw, false, parent) {
@@ -290,19 +290,6 @@ pub const fn check_literal(raw: &str) {
         };
         panic!("{}", error.message());
     }
-}
-
-/// A [`Path`] from a string literal, checked as the crate compiles: `path!("data/log")`. A bad
-/// literal (`path!("../x")`) is a compile error saying why.
-///
-/// Legacy transition. Use [`RelPath::new`] with [`Path::from_rel`] for portable paths.
-/// Retained temporarily for external callers in `blaze-proc-macro`, `blaze-ctx`, `blaze-cli`,
-/// and `blaze-consteval` until migrated in the cross-crate cleanup pass.
-#[macro_export]
-macro_rules! path {
-    ($raw:literal) => {{
-        const { $crate::path::Path::literal($raw) }
-    }};
 }
 
 impl RelPath<'_> {
@@ -556,7 +543,7 @@ mod tests {
             assert_eq!(path.as_str(), raw);
             assert_eq!(path.as_ref(), raw);
             assert_eq!(format!("{path}"), raw);
-            assert_eq!(path.join_under(&crate::path!("cache/tree")).as_str(), format!("cache/tree/{raw}"));
+            assert_eq!(path.join_under(&const { Path::literal("cache/tree") }).as_str(), format!("cache/tree/{raw}"));
         }
         let mut parts = crate::path::RelPath::parse("a/b/c.txt")?.segments();
         assert_eq!(parts.next(), Some("a"));
@@ -594,7 +581,7 @@ mod tests {
     #[test]
     fn lexical_join_requires_a_root_and_a_checked_suffix() {
         assert!(crate::path::Path::new("").is_err());
-        let root = crate::path!("tree");
+        let root = const { Path::literal("tree") };
         for suffix in ["", "/abs", "../outside", "a/..", "a\\b", "a\0b", "C:/file"] {
             assert!(RelPath::parse(suffix).map(|path| path.join_under(&root)).is_err());
         }
@@ -648,10 +635,10 @@ mod tests {
             Err(_) => panic!("invalid test fixture"),
         };
         const SOURCE: Path = Path::literal(RAW);
-        const MACRO: Path = crate::path!("src/葉.");
+        const LITERAL: Path = Path::literal("src/葉.");
         assert_eq!(SOURCE.as_str().as_ptr(), RAW.as_ptr());
         assert_eq!(SOURCE, path(RAW));
-        assert_eq!(SOURCE, MACRO);
+        assert_eq!(SOURCE, LITERAL);
     }
 
     #[test]

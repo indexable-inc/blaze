@@ -36,7 +36,7 @@
 //!   typed `NoParallelism` before anything waits, where `may_overlap` runs it inline into its
 //!   deadline; and `may_overlap` gives one result under one worker and many.
 //! - [`flat`]: what the `AnyAddress` walk clears and refuses, decided as the crate compiles.
-//! - [`names`]: the compile-time checks of `path!` and `var!` are the run-time ones.
+//! - [`names`]: the compile-time checks of `Path::literal` and `var!` are the run-time ones.
 //! - [`scopes`]: when a scope joins, its tasks have all ended, and each join gives its own
 //!   outcome.
 //! - [`inflight`]: a `Pending` op waited for or cancelled never lands after it returned.
