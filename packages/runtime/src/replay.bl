@@ -1,11 +1,11 @@
-//! Local answer streams. A provider is present only while recording. Moving a
+//! Local answer streams. Playback never consults the provider. Moving a
 //! recording to another task moves its storage, with no serialization or file.
 //! The stream covers only calls through this wrapper. A returned error from
 //! the provider is an answer too. A mismatch poisons the rest of the run.
 
 use core::{any::Any, cell::{Cell, RefCell}, fmt::Debug, panic::AssertUnwindSafe};
 use blaze_machine::StepCopy;
-use blaze_own::{Box, SharedAlloc, Vec};
+use blaze_own::{AllocFailure, Box, Rc, SharedAlloc, Vec};
 use crate::own::{AnyCapability, AnySecret, none};
 
 type Heap = SharedAlloc<'static>;
@@ -27,6 +27,7 @@ impl<Q: Debug + Send + Sync + 'static, R: Send + Sync + 'static> Erased for Answ
 }
 
 pub struct Event {
+    pub source: &'static str,
     pub method: &'static str,
     data: Box<dyn Erased, Heap>,
 }
@@ -34,7 +35,7 @@ pub struct Event {
 // Session previews list what was captured. Inspecting values is explicit.
 impl Debug for Event {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Event").field("method", &self.method).finish_non_exhaustive()
+        f.debug_struct("Event").field("source", &self.source).field("method", &self.method).finish_non_exhaustive()
     }
 }
 
@@ -50,6 +51,7 @@ impl Event {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
+    Busy,
     Paused { at: usize },
     Different { at: usize },
     Storage { at: usize },
@@ -61,8 +63,8 @@ pub enum Stop {
 #[derive(Debug)]
 pub struct Difference<'a> {
     pub at: usize,
-    pub recorded: Option<(&'static str, &'a dyn Debug)>,
-    pub asked: Option<(&'static str, &'a dyn Debug)>,
+    pub recorded: Option<(&'static str, &'static str, &'a dyn Debug)>,
+    pub asked: Option<(&'static str, &'static str, &'a dyn Debug)>,
 }
 
 pub struct Recording {
@@ -91,26 +93,26 @@ impl Recording {
         let Stop::Different { at } = self.failed? else { return None };
         Some(Difference {
             at,
-            recorded: self.at(at).map(|e| (e.method, e.question())),
-            asked: self.asked.as_ref().map(|e| (e.method, e.question())),
+            recorded: self.at(at).map(|e| (e.source, e.method, e.question())),
+            asked: self.asked.as_ref().map(|e| (e.source, e.method, e.question())),
         })
     }
 
     /// Reuse the same recording even after a divergent edit. An incomplete
     /// capture cannot be used as a shorter, apparently successful run.
-    pub fn play<T, V>(self, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+    pub fn play<V>(self, body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
         self.play_until(usize::MAX, body)
     }
 
     /// Run from the beginning, returning at most n answers. The next
     /// question is checked before pausing. Replaying the whole recording
     /// checks the end as well.
-    pub fn play_until<T, V>(mut self, n: usize, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+    pub fn play_until<V>(mut self, n: usize, body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
         if !self.incomplete {
             self.failed = None;
             self.asked = None;
         }
-        Stream { recording: self, next: 0, limit: n }.run(None, body)
+        Stream { recording: self, next: 0, limit: n }.run(recorder, Mode::Play, body)
     }
 }
 
@@ -124,8 +126,17 @@ pub struct Run<V> {
 /// Use #[blaze::intercept(Boundary)] on the provider trait. A single
 /// cursor orders shared and mutable calls on this task.
 pub struct Boundary<T> {
-    provider: RefCell<Option<T>>,
-    stream: RefCell<Stream>,
+    source: &'static str,
+    provider: RefCell<T>,
+    channel: Rc<Channel, Heap>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Idle, Capture, Play }
+
+struct Channel {
+    mode: Cell<Mode>,
+    stream: RefCell<Option<Stream>>,
     reentered: Cell<bool>,
 }
 
@@ -135,23 +146,42 @@ struct Stream {
     limit: usize,
 }
 
-pub fn record<T, V>(alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+/// Give each provider a stable, distinct name across runs.
+pub struct Recorder {
+    channel: Rc<Channel, Heap>,
+}
+
+impl Recorder {
+    pub fn new(alloc: Heap) -> Result<Self, AllocFailure> {
+        let channel = Channel {
+            mode: Cell::new(Mode::Idle),
+            stream: RefCell::new(None),
+            reentered: Cell::new(false),
+        };
+        Ok(Self { channel: Rc::try_new_in(channel, alloc).map_err(|error| error.why)? })
+    }
+
+    pub fn wrap<T>(&self, source: &'static str, provider: T) -> Boundary<T> {
+        Boundary { source, provider: RefCell::new(provider), channel: self.channel.clone() }
+    }
+}
+
+pub fn record<V>(body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
     let recording = Recording {
-        events: Vec::new_in(alloc),
+        events: Vec::new_in(*Rc::allocator(&recorder.channel)),
         failed: None,
         asked: None,
         incomplete: false,
     };
-    Stream { recording, next: 0, limit: usize::MAX }.run(Some(provider), body)
+    Stream { recording, next: 0, limit: usize::MAX }.run(recorder, Mode::Capture, body)
 }
 
 /// Preserve the answer prefix even when the test body panics. The panic
 /// belongs to the returned value and never enters the recording.
 #[cfg(any(test, feature = "testing"))]
-pub fn record_test<T, V>(
-    alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>) -> V,
-) -> Run<Result<V, crate::test::Caught>> {
-    record(alloc, provider, |wrapped| crate::test::catch(|| body(wrapped)))
+pub fn record_test<V>(body: impl FnOnce() -> V) -> Run<Result<V, crate::test::Caught>>
+using recorder: &Recorder {
+    record(|| crate::test::catch(body))
 }
 
 // A zero-sized signal carries no program data. The actual error stays in
@@ -171,31 +201,43 @@ impl<T> Boundary<T> {
         Q: StepCopy + Eq + Debug + Send + Sync + 'static,
         R: StepCopy + Send + Sync + 'static,
     {
-        match self.stream.try_borrow_mut() {
-            Ok(mut stream) => {
-                if let Ok(value) = stream.answer(self.provider.borrow_mut().as_mut(), method, question, ask) {
+        let mode = self.channel.mode.get();
+        if mode == Mode::Idle {
+            return ask(&mut *self.provider.borrow_mut(), question);
+        }
+        match self.channel.stream.try_borrow_mut() {
+            Ok(mut current) => {
+                let stream = current.as_mut().expect("active recorder");
+                let mut provider = if mode == Mode::Capture { Some(self.provider.borrow_mut()) } else { None };
+                if let Ok(value) = stream.answer(provider.as_deref_mut(), self.source, method, question, ask) {
                     return value;
                 }
             }
-            Err(_) => self.reentered.set(true),
+            Err(_) => self.channel.reentered.set(true),
         }
         crate::rt::resume_unwind(alloc::boxed::Box::new(Interrupted))
     }
 }
 
 impl Stream {
-    fn run<T, V>(self, provider: Option<T>, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+    fn run<V>(self, recorder: &Recorder, mode: Mode, body: impl FnOnce() -> V) -> Run<V> {
         if let Some(stop) = self.recording.failed {
             return Run { value: Err(stop), recording: self.recording };
         }
-        let capturing = provider.is_some();
-        let mut boundary = Boundary { provider: RefCell::new(provider), stream: RefCell::new(self), reentered: Cell::new(false) };
-        let ran = crate::rt::catch_unwind(AssertUnwindSafe(|| body(&mut boundary)));
-        let stream = boundary.stream.into_inner();
+        let channel = &recorder.channel;
+        if channel.mode.get() != Mode::Idle {
+            return Run { value: Err(Stop::Busy), recording: self.recording };
+        }
+        channel.reentered.set(false);
+        channel.stream.replace(Some(self));
+        channel.mode.set(mode);
+        let ran = crate::rt::catch_unwind(AssertUnwindSafe(body));
+        channel.mode.set(Mode::Idle);
+        let stream = channel.stream.take().expect("active recorder");
         let mut recording = stream.recording;
-        if boundary.reentered.get() {
+        if channel.reentered.get() {
             recording.failed = Some(Stop::Reentered { at: stream.next });
-            recording.incomplete = capturing;
+            recording.incomplete = mode == Mode::Capture;
         } else if recording.failed.is_none() && stream.next != recording.events.len() {
             recording.failed = Some(Stop::Different { at: stream.next });
         }
@@ -211,6 +253,7 @@ impl Stream {
     fn answer<T, Q, R>(
         &mut self,
         provider: Option<&mut T>,
+        source: &'static str,
         method: &'static str,
         question: Q,
         ask: impl FnOnce(&mut T, Q) -> R,
@@ -235,7 +278,7 @@ impl Stream {
             let saved = question.copy_step();
             let result = ask(provider, question);
             if let Ok(row) = Box::try_new_in(Answer { question: saved, result: result.copy_step() }, alloc) {
-                if log.events.try_push(Event { method, data: row }).is_ok() {
+                if log.events.try_push(Event { source, method, data: row }).is_ok() {
                     log.failed = None;
                     log.incomplete = false;
                     self.next += 1;
@@ -246,7 +289,7 @@ impl Stream {
             return Err(Stop::Storage { at });
         }
         if let Some(event) = log.at(at) {
-            if event.method == method {
+            if event.source == source && event.method == method {
                 if let Some((expected, answer)) = event.values::<Q, R>() {
                     if *expected == question {
                         if at == self.limit {
@@ -261,7 +304,7 @@ impl Stream {
         }
         let stop = match Box::try_new_in(Answer { question, result: () }, alloc) {
             Ok(row) => {
-                log.asked = Some(Event { method, data: row });
+                log.asked = Some(Event { source, method, data: row });
                 Stop::Different { at }
             }
             Err(_) => Stop::Storage { at },
@@ -296,7 +339,7 @@ mod tests {
 
     #[test]
     fn interleaved_reads_lose_an_update_on_every_play() {
-        fn increment(s: &mut Boundary<blaze_sim::Tape>) -> u32 {
+        fn increment(s: &Boundary<blaze_sim::Tape>) -> u32 {
             let mut ready = 3;
             let mut saved = [None, None];
             let mut counter = 0;
@@ -311,19 +354,21 @@ mod tests {
             }
             counter
         }
-        let alloc = blaze_own::testing::heap().shared();
-        let serial = record(alloc, blaze_sim::Tape::calm(), increment);
-        assert_eq!(serial.value, Ok(2));
-        let race = record(alloc, blaze_sim::Tape::replay(&[0, 1, 0, 0]), increment);
-        assert_eq!(race.value, Ok(1));
-        let again = race.recording.play(increment);
-        assert_eq!(again.value, race.value);
-        // The same number of alternatives, with a different runnable task.
-        let changed = again.recording.play::<blaze_sim::Tape, _>(|s| s.turn(5));
-        assert_eq!(changed.value, Err(Stop::Different { at: 0 }));
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let serial = session.wrap("tasks", blaze_sim::Tape::calm());
+        let tasks = session.wrap("tasks", blaze_sim::Tape::replay(&[0, 1, 0, 0]));
+        with recorder = &session {
+            assert_eq!(record(|| increment(&serial)).value, Ok(2));
+            let race = record(|| increment(&tasks));
+            assert_eq!(race.value, Ok(1));
+            let again = race.recording.play(|| increment(&tasks));
+            assert_eq!(again.value, race.value);
+            let changed = again.recording.play(|| tasks.turn(5));
+            assert_eq!(changed.value, Err(Stop::Different { at: 0 }));
+        }
     }
 
-    fn draw(source: &mut Boundary<Source>, limit: u32) -> Result<u32, Stop> {
+    fn draw(source: &Boundary<Source>, limit: u32) -> Result<u32, Stop> {
         source.intercept("Source::draw", (limit,), |s, (n,)| {
             s.0 = s.0.wrapping_add(1);
             Ok(s.0.min(n))
@@ -331,40 +376,65 @@ mod tests {
     }
 
     #[test]
+    fn one_cursor_distinguishes_providers_and_never_reads_on_playback() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let left = session.wrap("left", Source(0));
+        let right = session.wrap("right", Source(10));
+        with recorder = &session {
+            let run = record(|| (draw(&left, 9), draw(&right, 9)));
+            let again = run.recording.play(|| (draw(&left, 9), draw(&right, 9)));
+            assert_eq!(again.value, run.value);
+            let changed = again.recording.play(|| draw(&right, 9));
+            let diff = changed.recording.difference().unwrap();
+            assert_eq!(diff.recorded.unwrap().0, "left");
+            assert_eq!(diff.asked.unwrap().0, "right");
+        }
+        assert_eq!(draw(&left, 9), Ok(2));
+    }
+
+    #[test]
     fn a_failed_test_keeps_its_answers_and_can_stop_at_a_prefix() {
-        let failed = super::record_test(blaze_own::testing::heap().shared(), Source(5), |s| -> () {
-            assert_eq!(draw(s, 9), Ok(6));
-            assert_eq!(draw(s, 9), Ok(7));
-            panic!("after the second answer");
-        });
-        assert_eq!(failed.value.unwrap().unwrap_err().message(), "after the second answer");
-        let paused = failed.recording.play_until(1, |s| (draw(s, 9), draw(s, 9)));
-        assert_eq!(paused.value, Err(Stop::Paused { at: 1 }));
-        assert!(paused.recording.difference().is_none());
-        let again = paused.recording.play(|s| (draw(s, 9), draw(s, 9)));
-        assert_eq!(again.value, Ok((Ok(6), Ok(7))));
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let s = &session.wrap("input", Source(5));
+        with recorder = &session {
+            let failed = super::record_test(|| -> () {
+                assert_eq!(draw(s, 9), Ok(6));
+                assert_eq!(draw(s, 9), Ok(7));
+                panic!("after the second answer");
+            });
+            assert_eq!(failed.value.unwrap().unwrap_err().message(), "after the second answer");
+            let paused = failed.recording.play_until(1, || (draw(s, 9), draw(s, 9)));
+            assert_eq!(paused.value, Err(Stop::Paused { at: 1 }));
+            assert!(paused.recording.difference().is_none());
+            let again = paused.recording.play(|| (draw(s, 9), draw(s, 9)));
+            assert_eq!(again.value, Ok((Ok(6), Ok(7))));
+        }
     }
 
     #[test]
     fn answers_survive_a_divergent_edit() {
-        let run = record(blaze_own::testing::heap().shared(), Source(5), |s| {
-            (draw(s, 9), draw(s, 9))
-        });
-        assert_eq!(run.value, Ok((Ok(6), Ok(7))));
-        let changed = run.recording.play(|s| {
-            assert_eq!(draw(s, 9), Ok(6));
-            let _ = draw(s, 8);
-            panic!("continued after divergence");
-        });
-        let diff = changed.recording.difference().unwrap();
-        assert_eq!(diff.at, 1);
-        assert_eq!(format!("{:?}", diff.recorded.unwrap().1), "(9,)");
-        assert_eq!(format!("{:?}", diff.asked.unwrap().1), "(8,)");
-        let short = changed.recording.play(|s| draw(s, 9));
-        assert_eq!(short.value, Err(Stop::Different { at: 1 }));
-        let again = short.recording.play(|s| (draw(s, 9), draw(s, 9)));
-        assert_eq!(again.value, run.value);
-        let extra = again.recording.play(|s| (draw(s, 9), draw(s, 9), draw(s, 9)));
-        assert_eq!(extra.value, Err(Stop::Different { at: 2 }));
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let s = &session.wrap("input", Source(5));
+        with recorder = &session {
+            let run = record(|| {
+                (draw(s, 9), draw(s, 9))
+            });
+            assert_eq!(run.value, Ok((Ok(6), Ok(7))));
+            let changed = run.recording.play(|| {
+                assert_eq!(draw(s, 9), Ok(6));
+                let _ = draw(s, 8);
+                panic!("continued after divergence");
+            });
+            let diff = changed.recording.difference().unwrap();
+            assert_eq!(diff.at, 1);
+            assert_eq!(format!("{:?}", diff.recorded.unwrap().2), "(9,)");
+            assert_eq!(format!("{:?}", diff.asked.unwrap().2), "(8,)");
+            let short = changed.recording.play(|| draw(s, 9));
+            assert_eq!(short.value, Err(Stop::Different { at: 1 }));
+            let again = short.recording.play(|| (draw(s, 9), draw(s, 9)));
+            assert_eq!(again.value, run.value);
+            let extra = again.recording.play(|| (draw(s, 9), draw(s, 9), draw(s, 9)));
+            assert_eq!(extra.value, Err(Stop::Different { at: 2 }));
+        }
     }
 }
