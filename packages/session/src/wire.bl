@@ -130,6 +130,29 @@ pub(crate) fn payload<'a>(name: &str, move mut map: blaze_data::Map<Alloc<'a>>, 
     tagged(name, Value::Map(map), alloc)
 }
 
+pub(crate) fn record_json<'a, T: core::reflect::Struct>(value: &T, move alloc: Alloc<'a>) -> Json<'a>
+where each T: Wire {
+    let mut map = blaze_data::Map::new_in(alloc);
+    inline for f in fields::<T>() {
+        let item = &value.[f];
+        map.insert(blaze_own::String::from_str_in(f.name, alloc), Wire::json(item, alloc));
+    }
+    Value::Map(map)
+}
+
+pub(crate) fn enum_json<'a, T: core::reflect::Enum>(value: &T, move alloc: Alloc<'a>) -> Json<'a> {
+    let result;
+    inline for arm in value {
+        let fields = arm.payload;
+        let mut map = blaze_data::Map::new_in(alloc);
+        inline for f in fields {
+            map.insert(blaze_own::String::from_str_in(f.name, alloc), Wire::json(f, alloc));
+        }
+        result = payload(arm.name, move map, alloc);
+    }
+    result
+}
+
 // Reflection projects fields but cannot initialize a discriminant. Generate
 // the matching typed constructors directly from the same declarations.
 macro_rules! wire_types {
@@ -143,12 +166,7 @@ macro_rules! wire_impl {
     (struct $name:ident { $($(#[$doc:meta])* pub $key:ident: $ty:ty),* $(,)? }) => {
         impl crate::Wire for $name {
             fn json<'a>(self, move alloc: blaze_own::Alloc<'a>) -> crate::wire::Json<'a> {
-                let mut map = blaze_data::Map::new_in(alloc);
-                inline for f in fields::<$name>() {
-                    let item = &self.[f];
-                    map.insert(blaze_own::String::from_str_in(f.name, alloc), crate::Wire::json(item, alloc));
-                }
-                blaze_data::Value::Map(map)
+                crate::wire::record_json(&self, alloc)
             }
             fn parse(value: &crate::wire::Json<'_>) -> Result<Self, crate::WireError> {
                 Ok(Self { $($key: crate::wire::field(value, stringify!($key))?),* })
@@ -158,16 +176,7 @@ macro_rules! wire_impl {
     (enum $name:ident { $($(#[$doc:meta])* $arm:ident $(($inner:ty))? $({$($key:ident: $ty:ty),* $(,)?})?),* $(,)? }) => {
         impl crate::Wire for $name {
             fn json<'a>(self, move alloc: blaze_own::Alloc<'a>) -> crate::wire::Json<'a> {
-                let result;
-                inline for arm in &self {
-                    let fields = arm.payload;
-                    let mut map = blaze_data::Map::new_in(alloc);
-                    inline for f in fields {
-                        map.insert(blaze_own::String::from_str_in(f.name, alloc), crate::Wire::json(f, alloc));
-                    }
-                    result = crate::wire::payload(arm.name, move map, alloc);
-                }
-                result
+                crate::wire::enum_json(&self, alloc)
             }
             fn parse(value: &crate::wire::Json<'_>) -> Result<Self, crate::WireError> {
                 let (name, body) = crate::wire::variant(value)?;
