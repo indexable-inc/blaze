@@ -112,17 +112,16 @@ pub(crate) fn tagged<'a>(name: &str, move body: Json<'a>, move alloc: Alloc<'a>)
     Value::Map(map)
 }
 
-// Reflection can project a payload but cannot initialize its discriminant.
-// Expand the declaration once in each direction so every constructor stays typed.
-macro_rules! object {
-    ($alloc:ident, $($key:ident => $value:expr),*) => {{
-        let mut map = blaze_data::Map::new_in($alloc);
-        $(map.insert(blaze_own::String::from_str_in(stringify!($key), $alloc),
-            crate::Wire::json($value, $alloc));)*
-        blaze_data::Value::Map(map)
-    }};
+pub(crate) fn payload<'a>(name: &str, move mut map: blaze_data::Map<Alloc<'a>>, move alloc: Alloc<'a>) -> Json<'a> {
+    if map.is_empty() { return Value::Text(blaze_own::String::from_str_in(name, alloc)); }
+    if map.len() == 1 {
+        if let Some(item) = map.remove("0") { return tagged(name, move item, alloc); }
+    }
+    tagged(name, Value::Map(map), alloc)
 }
 
+// Reflection projects fields but cannot initialize a discriminant. Generate
+// the matching typed constructors directly from the same declarations.
 macro_rules! wire_types {
     ($( $(#[$attr:meta])* pub $kind:ident $name:ident $body:tt )*) => {$(
         $(#[$attr])* pub $kind $name $body
@@ -134,7 +133,12 @@ macro_rules! wire_impl {
     (struct $name:ident { $($(#[$doc:meta])* pub $key:ident: $ty:ty),* $(,)? }) => {
         impl crate::Wire for $name {
             fn json<'a>(self, move alloc: blaze_own::Alloc<'a>) -> crate::wire::Json<'a> {
-                object!(alloc, $($key => &self.$key),*)
+                let mut map = blaze_data::Map::new_in(alloc);
+                inline for f in fields::<$name>() {
+                    let item = &self.[f];
+                    map.insert(blaze_own::String::from_str_in(f.name, alloc), crate::Wire::json(item, alloc));
+                }
+                blaze_data::Value::Map(map)
             }
             fn parse(value: &crate::wire::Json<'_>) -> Result<Self, crate::WireError> {
                 Ok(Self { $($key: crate::wire::field(value, stringify!($key))?),* })
@@ -144,10 +148,16 @@ macro_rules! wire_impl {
     (enum $name:ident { $($(#[$doc:meta])* $arm:ident $(($inner:ty))? $({$($key:ident: $ty:ty),* $(,)?})?),* $(,)? }) => {
         impl crate::Wire for $name {
             fn json<'a>(self, move alloc: blaze_own::Alloc<'a>) -> crate::wire::Json<'a> {
-                match self {
-                    $(arm_pattern!($arm $(($inner, payload))? $({$($key),*})?) =>
-                        arm_json!(alloc, $arm $(($inner, payload))? $({$($key),*})?),)*
+                let result;
+                inline for arm in &self {
+                    let fields = arm.payload;
+                    let mut map = blaze_data::Map::new_in(alloc);
+                    inline for f in fields {
+                        map.insert(blaze_own::String::from_str_in(f.name, alloc), crate::Wire::json(f, alloc));
+                    }
+                    result = crate::wire::payload(arm.name, move map, alloc);
                 }
+                result
             }
             fn parse(value: &crate::wire::Json<'_>) -> Result<Self, crate::WireError> {
                 let (name, body) = crate::wire::variant(value)?;
@@ -160,21 +170,6 @@ macro_rules! wire_impl {
     };
 }
 
-macro_rules! arm_pattern {
-    ($arm:ident ($ty:ty, $v:ident)) => { Self::$arm($v) };
-    ($arm:ident $({$($key:ident),*})?) => { Self::$arm $({$($key),*})? };
-}
-macro_rules! arm_json {
-    ($a:ident, $arm:ident) => {
-        blaze_data::Value::Text(blaze_own::String::from_str_in(stringify!($arm), $a))
-    };
-    ($a:ident, $arm:ident ($ty:ty, $v:ident)) => {
-        crate::wire::tagged(stringify!($arm), crate::Wire::json($v, $a), $a)
-    };
-    ($a:ident, $arm:ident {$($key:ident),*}) => {
-        crate::wire::tagged(stringify!($arm), object!($a, $($key => $key),*), $a)
-    };
-}
 macro_rules! arm_parse {
     ($body:ident, $arm:ident) => {{
         if $body.is_some() { return Err(crate::WireError::Expected("unit variant")); }
