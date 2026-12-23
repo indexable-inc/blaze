@@ -13,6 +13,11 @@ fn main() {
                 t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
             );
         }
+        "delayed" => {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            fs::write(&a[2], "new").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
         "write" => fs::write(&a[2], "new").unwrap(),
         "set" => fs::OpenOptions::new()
             .write(true)

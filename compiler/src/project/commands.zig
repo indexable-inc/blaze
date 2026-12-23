@@ -2288,8 +2288,8 @@ test "rust.check tests run again only when something they can reach changed, and
     var trial: Trial = undefined;
     try trial.open(a);
     defer trial.close();
-    const fields = "x_inode x_modified";
-    const always = "deadlock ignored x_command x_detached x_fd x_from x_pthread x_write_one x_write_two" ++ (if (builtin.os.tag == .macos) "" else " " ++ fields);
+    const fields = if (builtin.os.tag == .macos) "x_inode x_modified" else "x_modified";
+    const always = "deadlock ignored x_command x_detached x_fd x_from x_pthread x_write_one x_write_two" ++ (if (builtin.os.tag == .macos) "" else " x_inode");
     const dir = trial.tmp.dir;
     try dir.writeFile(t.io, .{ .sub_path = "app/stamp", .data = "same" });
     try dir.createDirPath(t.io, "app/entries");
@@ -2319,7 +2319,7 @@ test "rust.check tests run again only when something they can reach changed, and
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("step {d}: {s}", .{ number, out.written() });
         const made = try trial.build(text, &out.writer);
-        try trial.runs(made, &.{ always, step.runs, if (number == 0 and builtin.os.tag == .macos) fields else "" });
+        try trial.runs(made, &.{ always, step.runs, if (number == 0) fields else "" });
         const status: u8 = if (step.fails.len == 0) 0 else 101;
         try t.expectEqual(status, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
         // One that failed runs until it passes, and one that passed does not.
@@ -2331,7 +2331,7 @@ test "rust.check tests run again only when something they can reach changed, and
         try trial.runs(made, &.{ always, step.fails });
         try t.expectEqualStrings(winner, try trial.outcomes(made, "winner-", 1));
         if (number != 0) continue;
-        if (builtin.os.tag == .macos) {
+        {
             const stamp = try dir.openFile(t.io, "app/stamp", .{ .mode = .read_write });
             defer stamp.close(t.io);
             try stamp.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });

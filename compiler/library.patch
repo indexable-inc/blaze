@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..e621c6889fe38e61f2665ad1dce4522bd772d97d
+index 0000000000000000000000000000000000000000..ff889aa61145d6e9d942eec5a1c083f068de6d0b
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+e515c3a5d937878d7ff6493f7ec58d5a190e4f59cc77d21f37a6c08a87987947
++5ed4c2b14264ad8b32be115a39472473292867f26002aeaa3cdcd5d99433706a
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -3964,7 +3964,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
      with_native_path(path, &|path| imp::set_times_nofollow(path, times.clone()))
  }
 diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
-index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba3414f87363 100644
+index 76560a8e2eeaef6750d0992cecdfc2929950e979..216b3796300c4483c765309e7a25bd88b4b4f9ea 100644
 --- a/std/src/sys/fs/unix.rs
 +++ b/std/src/sys/fs/unix.rs
 @@ -54,6 +54,7 @@ use crate::os::unix::prelude::*;
@@ -4453,7 +4453,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba34
      pub fn duplicate(&self) -> io::Result<File> {
          self.0.duplicate().map(File)
      }
-@@ -1560,7 +1724,10 @@ impl File {
+@@ -1560,7 +1724,14 @@ impl File {
          Ok(())
      }
  
@@ -4461,10 +4461,14 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba34
      pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
 +        #[cfg(any(target_os = "macos", target_os = "linux"))]
 +        if world::current().is_some() && !self.is_private() { world::unsupported(); }
++        self.apply_times(times)
++    }
++
++    fn apply_times(&self, times: FileTimes) -> io::Result<()> {
          cfg_select! {
              any(
                  target_os = "redox",
-@@ -1728,7 +1895,16 @@ impl DirBuilder {
+@@ -1728,7 +1899,16 @@ impl DirBuilder {
          DirBuilder { mode: 0o777 }
      }
  
@@ -4481,7 +4485,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba34
          run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
      }
  
-@@ -1780,6 +1956,7 @@ impl AsFd for File {
+@@ -1780,6 +1960,7 @@ impl AsFd for File {
  
  impl AsRawFd for File {
      #[inline]
@@ -4489,7 +4493,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba34
      fn as_raw_fd(&self) -> RawFd {
          self.0.as_raw_fd()
      }
-@@ -1873,6 +2050,34 @@ impl fmt::Debug for Mode {
+@@ -1873,6 +2054,34 @@ impl fmt::Debug for Mode {
  }
  
  pub fn readdir(path: &Path) -> io::Result<ReadDir> {
@@ -4524,7 +4528,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba34
      let ptr = run_path_with_cstr(path, &|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?;
      if ptr.is_null() {
          Err(Error::last_os_error())
-@@ -2098,6 +2303,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
+@@ -2098,6 +2307,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
      Ok(())
  }
  
@@ -4540,7 +4544,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba34
  pub fn stat(p: &CStr) -> io::Result<FileAttr> {
      cfg_has_statx! {
          if let Some(ret) = unsafe { try_statx(
-@@ -2666,3 +2880,73 @@ mod remove_dir_impl {
+@@ -2666,3 +2884,73 @@ mod remove_dir_impl {
          run_path_with_cstr(p, &remove_dir_all_modern)
      }
  }
@@ -4592,7 +4596,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..fde16742d1ac85d80ae6501ba119ba34
 +    fn changed(&self) {
 +        if !self.is_private() { return world::unsupported(); }
 +        let Some(times) = stamp() else { return world::unsupported() };
-+        if self.set_times(times).is_err() { world::unsupported(); }
++        if self.apply_times(times).is_err() { world::unsupported(); }
 +    }
 +}
 +
@@ -6032,7 +6036,7 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +}
 diff --git a/std/src/sys/world/child.rs b/std/src/sys/world/child.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c468fd5e35949ed9d96cad5cd0370ad28d2b774
+index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c36930809bf1
 --- /dev/null
 +++ b/std/src/sys/world/child.rs
 @@ -0,0 +1,134 @@
@@ -6139,7 +6143,7 @@ index 0000000000000000000000000000000000000000..7c468fd5e35949ed9d96cad5cd0370ad
 +pub(crate) fn end() {
 +    let Some(world) = current() else { return };
 +    let Some(path) = &world.children.report else { return };
-+    let time = world.schedule.file_time();
++    let time = world.schedule.published();
 +    enter(None);
 +    schedule::root(false);
 +    #[cfg(unix)]
@@ -6172,10 +6176,10 @@ index 0000000000000000000000000000000000000000..7c468fd5e35949ed9d96cad5cd0370ad
 +}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1b444c052347a234637e18d3fb717bbc8d435a79
+index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903ad7cf2c3
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,633 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -6242,6 +6246,7 @@ index 0000000000000000000000000000000000000000..1b444c052347a234637e18d3fb717bbc
 +    epoch: u64,
 +    seed: u64,
 +    clock: Duration,
++    published: Duration,
 +    outside: bool,
 +    ended: bool,
 +}
@@ -6277,6 +6282,12 @@ index 0000000000000000000000000000000000000000..1b444c052347a234637e18d3fb717bbc
 +}
 +
 +impl State {
++    fn tick(&mut self) -> Duration {
++        let time = self.clock;
++        self.clock = time.saturating_add(Duration::from_micros(1));
++        time
++    }
++
 +    fn remove(&mut self, key: usize) -> Option<bool> {
 +        let index = self.held.iter().rposition(|&(k, _)| k == key)?;
 +        Some(self.held.swap_remove(index).1)
@@ -6382,14 +6393,22 @@ index 0000000000000000000000000000000000000000..1b444c052347a234637e18d3fb717bbc
 +    pub(crate) fn file_time(&self) -> Duration {
 +        let _native = native();
 +        let mut state = self.state.lock().unwrap();
-+        let time = state.clock;
-+        state.clock = time.saturating_add(Duration::from_micros(1));
++        let time = state.tick();
++        state.published = state.clock;
 +        time
++    }
++
++    // Only writes advance a waiting parent's clock. A child's own sleep
++    // after its last write has no cost in the parent's world.
++    pub(super) fn published(&self) -> Duration {
++        let _native = native();
++        self.state.lock().unwrap().published
 +    }
 +
 +    pub(super) fn advance(&self, time: Duration) {
 +        let mut state = self.state.lock().unwrap();
 +        state.clock = state.clock.max(time);
++        state.published = state.published.max(time);
 +    }
 +
 +    pub(super) fn resume(&self, time: Duration) {
@@ -6404,6 +6423,7 @@ index 0000000000000000000000000000000000000000..1b444c052347a234637e18d3fb717bbc
 +                owner: 0,
 +                epoch: 0,
 +                seed,
++                published: Duration::ZERO,
 +                clock: Duration::from_secs(1_767_225_600), // 2026-01-01
 +                outside: false,
 +                ended: false,
@@ -6609,11 +6629,7 @@ index 0000000000000000000000000000000000000000..1b444c052347a234637e18d3fb717bbc
 +}
 +
 +pub(super) fn now() -> Option<Duration> {
-+    with(|_, mut state, _| {
-+        let time = state.clock;
-+        state.clock = time.saturating_add(Duration::from_micros(1));
-+        time
-+    })
++    with(|_, mut state, _| state.tick())
 +}
 +
 +pub(super) fn sleep(dur: Duration) -> Option<()> {

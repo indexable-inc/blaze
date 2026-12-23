@@ -116,6 +116,17 @@ fn m9_dir_mtime() {
 }
 
 #[test]
+fn wait_observes_the_write_only() {
+    let p = dir("wait").join("a");
+    let start = SystemTime::now();
+    run(&["delayed", p.to_str().unwrap()]);
+    let now = SystemTime::now();
+    assert!(m(&p) >= start + Duration::from_secs(2));
+    assert!(m(&p) <= now);
+    assert!(now < start + Duration::from_secs(3));
+}
+
+#[test]
 fn child_sets_time() {
     let p = dir("set").join("a");
     fs::write(&p, "old").unwrap();
