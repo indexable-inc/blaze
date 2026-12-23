@@ -556,7 +556,13 @@ pub fn checkTemplate(a: A, files: []const File) !void {
         try tmp.dir.writeFile(t.io, .{ .sub_path = file.path, .data = file.text });
     }
     var log: Io.Writer.Allocating = .init(a);
-    const status = try commands.check(t.io, try tmp.dir.realPathFileAlloc(t.io, ".", a), .kept, &log.writer);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var driver = try commands.Persistent.init(t.io);
+    defer driver.deinit();
+    try driver.loadTestLibrary(dir);
+    driver.enter();
+    defer driver.exit();
+    const status = try commands.check(t.io, dir, .kept, &log.writer);
     if (status != 0) std.debug.print("{s}", .{log.written()});
     try t.expectEqual(0, status);
 }
@@ -568,4 +574,5 @@ test "cell edition checks eval and project templates with embedded rows and chan
     try checkTemplate(a, &try generate(a, "let n = 2; n + 1"));
     const request = (try project.parse(a, "project.check()")).?;
     try checkTemplate(a, &try package(a, try request.expression(a), true));
+    try @import("../rust/flow/drops/audit.zig").expect(.{ .states = 2 });
 }

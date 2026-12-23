@@ -29,8 +29,8 @@ seen: 2026-12-21
 Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## New internal crates may not use Rust's std
-holds: Cargo.toml has `std-allow-rust = [`
-Exempt crates are listed under `std-allow-rust`, which only shrinks.
+about: packages, std
+Use our packages, or `core` alone.
 
 ## Our std is Rust's source with compiler/library.patch
 about: library, std, compiler/library.patch, compiler/src/store/pins.zig
@@ -59,13 +59,7 @@ Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
 
 ## rustc_lexer is overwritten on every toolchain bump
 about: packages/rustc_lexer
-holds: Cargo.toml has `std-vendored-upstream`
 Edits there are lost unless the bump script changes too.
-
-## The homes checker requires a Cargo.toml even for Zig modules
-about: compiler/tools/dev/homes.txt compiler
-holds: compiler/tools/dev/homes.zig has `Cargo.toml`
-For a compiler intrinsic list its consuming crate and put the Zig module path in the last column.
 
 ## Every done extension links to a named Zig test
 about: compiler/src/rust/extensions.md
@@ -118,7 +112,7 @@ handed in. Neither reports an error of a cleanup that runs by itself: only a cal
 
 ## packages/ holds every package, and the older compiler is gone
 about: packages, crates, catalog, library, apps, scripts, examples
-holds: Cargo.toml has `"packages/harness/harness"`
+holds: project.bl has `name: "blaze"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.

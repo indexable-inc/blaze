@@ -39,7 +39,7 @@ test "rust.reuse adding a field invalidates a caller's finite proof" {
     defer arena.deinit();
     const a = arena.allocator();
     const prefix = prelude ++
-        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
         \\#[lang="blaze_field"] trait Member<Base> { type Value; }
         \\trait Mark {} impl Mark for i32 {}
         \\fn need<T>() where for<K: Member<T>> K::Value: Mark {}
@@ -48,6 +48,7 @@ test "rust.reuse adding a field invalidates a caller's finite proof" {
         \\struct Row { pub ok: i32,
     ;
     const first = try Run.in(a, .blaze, prefix ++ "}", &.{}, .flow);
+    errdefer std.debug.print("initial check:\n{s}", .{first.report});
     try std.testing.expectEqual(0, first.status);
     const edited = prefix ++ "pub bad: bool }";
     const again = try Run.in(a, .blaze, edited, try first.left(a, &.{}), .flow);

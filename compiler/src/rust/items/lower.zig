@@ -222,7 +222,7 @@ pub fn recordType(q: anytype, d: Def, columns: []Column, path: []const u8) Error
     for (columns, values, 0..) |column, *arg, i| {
         if (i != 0) {
             if (std.mem.eql(u8, column.name, columns[i - 1].name)) {
-                const msg = try std.fmt.allocPrint(q.a, "{s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
+                const msg = try std.fmt.allocPrint(q.a, "E0124 {s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
                 defer q.a.free(msg);
                 return q.fail(d, msg);
             }

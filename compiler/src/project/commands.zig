@@ -72,14 +72,33 @@ const timing = @import("../accel/platform.zig").timing;
 // Only the sequential driver enters this scope. Workers receive the pool explicitly.
 threadlocal var active: ?*Persistent = null;
 
+fn testLibrary() ?*Library {
+    if (!builtin.is_test) return null;
+    const p = active orelse return null;
+    return if (p.test_home != null) p.lib.? else null;
+}
+
 pub const Persistent = struct {
     lease: pool.SharedPoolLease,
     memory: std.heap.ArenaAllocator = .init(general),
     lib: ?*Library = null,
     key: S = "",
+    test_home: if (builtin.is_test) ?S else void = if (builtin.is_test) null else {},
 
     pub fn init(io: Io) !Persistent {
         return .{ .lease = try pool.acquirePool(io, try threads()) };
+    }
+    /// Integration tests that inspect and then run a package share one indexed
+    /// standard library. Keep their generated cells under the test directory.
+    pub fn loadTestLibrary(p: *Persistent, home: S) !void {
+        const io = std.testing.io;
+        const a = p.memory.allocator();
+        const source = @import("../fast/os_fast.zig").envVar("BLAZE_STD") orelse try session.pinned(a);
+        const lib = try a.create(Library);
+        lib.* = try Library.open(a, general, io, source, .to(checked.triple()), null, p.lease.pool);
+        p.lib = lib;
+        _ = try lib.index(a, general, @intCast(p.lease.pool.threadCount()));
+        p.test_home = home;
     }
     pub fn enter(self: *Persistent) void {
         std.debug.assert(active == null);
@@ -489,7 +508,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     const rows: ?*Rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
         if (err == error.BuildScriptInBlaze2027) return 1;
         if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
@@ -517,7 +536,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
 pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype) !u8 {
     const lease = try acquire(io);
     defer lease.release();
-    var opened = openQueries(a, io, null, dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
+    var opened = openQueries(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
         if (err == error.NoItemTarget) {
             try w.print("no target for {s}. Use -p with a workspace member that has a library or binary.\n", .{member orelse dir});
             return 1;
@@ -964,7 +983,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
+    const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
     // The program does not wait for this.
     defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
@@ -1406,6 +1425,7 @@ pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
 
 /// Its store keeps the machine code of functions from one build to the next.
 pub fn userHome() !S {
+    if (builtin.is_test) if (active) |p| if (p.test_home) |home| return home;
     return @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
 }
 
@@ -2203,7 +2223,7 @@ test "project.world a crate that does no input or output can be tested" {
     var out = Io.Writer.Allocating.init(arena.allocator());
     errdefer std.debug.print("{s}", .{out.written()});
     const head = "#![feature(register_tool, custom_inner_attributes)] #![register_tool(blaze)] #![blaze::sans_io] ";
-    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); }", &out.writer);
+    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); println!(\"doubled\"); }", &out.writer);
     try t.expectEqual(1, made.programs.len);
     try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }

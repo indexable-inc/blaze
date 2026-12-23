@@ -66,7 +66,7 @@ loop can be vectorized. That is a reason to give the range, not a duty.
 | not added | because |
 |---|---|
 | `x \|> f` | `x.f()` says it, and a second way must be chosen between each time |
-| `x.match { .. }` | the same: `match x { .. }` is what models write |
+| `x.match { .. }` | the same: `match x { .. }` says it |
 | `fails { A, B }` beside `Result` | an error that cannot be stored needs a second form to store it |
 | variables for effects | see above: checking each use needs none |
 | levels of verification for a project | one function is worth proving long before its project is |
