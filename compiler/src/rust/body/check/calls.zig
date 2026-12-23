@@ -107,7 +107,7 @@ pub fn clauses(c: anytype, of: Def) !T {
                 d = parent;
             },
             // A `const {}` can be in a closure and in the value of another constant.
-            .impl, .fn_, .assoc_fn, .assoc_const, .const_, .closure, .anon_const => d = parent,
+            .impl, .type_alias, .fn_, .assoc_fn, .assoc_const, .const_, .closure, .anon_const => d = parent,
             else => break,
         }
     } else return error.PredicateParentDepth;
