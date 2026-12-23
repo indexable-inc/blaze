@@ -470,9 +470,16 @@ pub fn undo<'a>(
     cx: &Cx, store: &Store<'_>, target: Digest, changes: &'a mut [super::Change],
 ) -> Result<&'a [super::Change], Error> {
     let log = record(cx, store, target)?;
-    let previous = index(cx, store, log.parent)?;
+    edits(cx, store, Some(target), log.parent, mut changes)
+}
+
+/// For offline work pass the original base and the imported tip. Submit
+/// the result against the base so concurrent writes are still checked.
+pub fn edits<'a>(
+    cx: &Cx, store: &Store<'_>, base: Root, tip: Root, changes: &'a mut [super::Change],
+) -> Result<&'a [super::Change], Error> {
     let mut n = 0;
-    diff(cx, store, index(cx, store, Some(target))?, previous, |d: Difference| {
+    diff(cx, store, index(cx, store, base)?, index(cx, store, tip)?, |d: Difference| {
         let edit = match d.after {
             Some(v) => super::Edit::Put(v),
             None => super::Edit::Remove,
@@ -570,4 +577,43 @@ pub fn follow(store: &Store<'_>, target: &super::Name<'_>, base: Digest) -> Resu
 pub fn copy(cx: &Cx, store: &Store<'_>, from: Index, id: Id, fresh: Id) -> Result<super::Change, Error> {
     let item = from.get(cx, store, id)?.ok_or(Error::Name)?;
     Ok(super::Change { id: fresh, edit: super::Edit::Put(item) })
+}
+
+pub struct Subscription<'a> {
+    pub name: &'a str,
+    pub seen: Root,
+}
+
+impl Subscription<'_> {
+    /// A poll coalesces intermediate heads. Some(None) reports deletion.
+    pub fn poll(mut self, store: &Store<'_>) -> Result<Option<Root>, Error> {
+        let head = store.root(self.name)?;
+        if self.seen == head { return Ok(None); }
+        self.seen = head;
+        Ok(Some(head))
+    }
+}
+
+pub enum Access<T> {
+    Allowed(T),
+    Denied(Id),
+}
+
+/// Expose these two operations through an authenticated owner. Keep the
+/// store handle, grant table and construction of proposals private there.
+pub fn read_as(
+    cx: &Cx, store: &Store<'_>, name: &super::Name<'_>, actor: Digest, id: Id,
+) -> Result<Access<Option<super::Value>>, Error> {
+    if !name.allows(actor, id, super::Right::Read) { return Ok(Access::Denied(id)); }
+    let state = index(cx, store, store.root(name.label)?)?;
+    Ok(Access::Allowed(state.get(cx, store, id)?))
+}
+
+pub fn land_as(
+    cx: &Cx, store: &Store<'_>, name: &super::Name<'_>, actor: Digest, request: &super::Append<'_>,
+) -> Result<Access<super::Landing>, Error> {
+    for row in request.proposal.delta {
+        if !name.allows(actor, row.id, super::Right::Write) { return Ok(Access::Denied(row.id)); }
+    }
+    Ok(Access::Allowed(land(cx, store, name.label, request)?))
 }
