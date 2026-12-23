@@ -27,7 +27,7 @@ const REST: &str = ContextPart::REST;
 
 /// `text`'s tokens under o200k_base.
 #[must_use]
-pub fn count(text: &str) -> u64 {
+pub fn count(text: &str, _a: H) -> u64 {
     u64::try_from(tiktoken_rs::o200k_base_singleton().encode_ordinary(text).len()).unwrap_or(u64::MAX)
 }
 
@@ -40,7 +40,7 @@ pub fn note_parts(of: &str, a: H) -> List<ContextPart> {
         out.push(ContextPart {
             id: proto::text(&format!("note.{topic}"), a),
             name: proto::text(&format!("{topic}.md"), a),
-            tokens: count(text.trim()),
+            tokens: count(text.trim(), a),
             of: proto::text(of, a),
             estimate: proto::text(O200K, a),
         });
@@ -145,18 +145,18 @@ pub struct Ledger {
 
 impl Ledger {
     /// The person's message.
-    pub fn user(&mut self, text: &str) {
-        self.user += count(text);
+    pub fn user(&mut self, text: &str, a: H) {
+        self.user += count(text, a);
     }
 
     /// An event the agent's adapter made; its text measured in `a`.
     pub fn see(&mut self, b: &Body, a: H) {
         match b {
-            Body::Block { kind: Kind::Text, text, .. } => self.assistant += count(text),
-            Body::Block { kind: Kind::Thinking, text, .. } => self.thinking += count(text),
+            Body::Block { kind: Kind::Text, text, .. } => self.assistant += count(text, a),
+            Body::Block { kind: Kind::Thinking, text, .. } => self.thinking += count(text, a),
             // The input's compact JSON text, keys sorted (as serde_json wrote it before the input was blaze-data's).
-            Body::ToolCall { name, input, .. } => self.calls += count(name) + count(&json::line(input, a)),
-            Body::ToolResult { text, .. } => self.results += count(text),
+            Body::ToolCall { name, input, .. } => self.calls += count(name, a) + count(&json::line(input, a), a),
+            Body::ToolResult { text, .. } => self.results += count(text, a),
             Body::Session { .. }
             | Body::Models { .. }
             | Body::Choice { .. }
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn codex_parts_add_up() {
         let mut l = Ledger::default();
-        l.user("count the files in src");
+        l.user("count the files in src", h());
         let (a, t) = (h(), |s: &str| proto::text(s, h()));
         l.see(&Body::ToolCall { block: t("c"), name: t("ts"), input: value!(in a; {"code": "await glob('src/*')"}) }, a);
         l.see(&Body::ToolResult { block: t("c"), text: t("a.rs\nb.rs\nc.rs"), error: false }, a);
