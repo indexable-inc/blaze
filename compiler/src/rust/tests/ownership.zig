@@ -673,6 +673,7 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
         .{ "match D(&raw mut n,1).1 {1=>{n=digit(n,2);},_=>{}}", 21, 21, 12 },
         .{ "match D(&raw mut n,1) {_=>{n=digit(n,2);}}", 21, 21, 12 },
         .{ "match D(&raw mut n,1).1 {1 if n==1=>{n=digit(n,2);},_=>{}}", 1, 1, 12 },
+        .{ "match D(&raw mut n,1) {D(_,1) if n==1=>{n=digit(n,2);},_=>{}}", 1, 1, 12 },
         .{ "match both(&D(&raw mut n,1),&D(&raw mut n,2)) {3=>{n=digit(n,3);},_=>{}}", 321, 321, 213 },
         .{ "if let 1=D(&raw mut n,1).1 {n=digit(n,2);}", 21, 21, 12 },
         .{ "if let 0=D(&raw mut n,1).1 {} else {n=digit(n,2);}", 21, 12, 12 },

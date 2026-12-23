@@ -912,7 +912,7 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
 }
 
 /// Goes on in the current block, with what `p` binds, when it matches and `guard` holds.
-fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fakes, no: g.Block) anyerror!void {
+fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fakes, no: g.Block, tests: ?[]const g.Place) anyerror!void {
     const o = s.h.pat_origins[@backingInt(p)];
     const go = s.h.expr_origins[@backingInt(guard)];
     const mark = s.active.items.len;
@@ -928,7 +928,7 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
         const more = ways.next();
         const miss = if (more) try s.block() else no;
         const enter = try s.block();
-        try subject.decide(s, p, enter, miss, 0);
+        if (tests) |flags| try s.branch(.{ .copy = flags[ways.count - 1] }, .bool, 1, enter, miss, o) else try subject.decide(s, p, enter, miss, 0);
         s.start(enter);
         if (map.count() != 0) {
             // What the guard declares, it declares again.
@@ -942,7 +942,7 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
         // A failed guard leaves the value whole, so it looks at what a binding will take where it is, and at a
         // reference to it through another, which allows no change.
         s.binding = .look;
-        try subject.bind(s, p, mode, 0);
+        if (tests == null) try subject.bind(s, p, mode, 0);
         s.binding = .all;
         // After the bindings: one that borrows for a change changes nothing yet.
         try fakes.take(s, go);
@@ -968,7 +968,7 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
         s.start(success);
         try fakes.release(s, .match_guard, go);
         s.binding = .take;
-        try subject.bind(s, p, mode, 0);
+        if (tests == null) try subject.bind(s, p, mode, 0);
         s.binding = .all;
         // They end before the bindings of the pattern.
         for (kept) |l| try s.activate(l, go);
@@ -986,6 +986,7 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
 const Head = struct {
     subject: Subject,
     pending: usize = 0,
+    tests: []const []const g.Place = &.{},
 
     const Patterns = union(enum) { one: hir.Pat, arms: []const hir.Arm, iterator };
 
@@ -1014,6 +1015,7 @@ const Head = struct {
             };
         }
         var pending: usize = 0;
+        var tests: []const []const g.Place = &.{};
         if (owner) |l| {
             const whole = place.?.local == l and place.?.path.len == 0;
             const required = switch (pats) {
@@ -1034,7 +1036,8 @@ const Head = struct {
             } else {
                 // Compare in place and extract only Copy bindings. Copying the
                 // entire aggregate would duplicate its non-Copy fields.
-                pending = ended.items.len;
+                if (pats == .arms) tests = try comparisons(s, subject, pats.arms);
+                if (tests.len == 0) pending = ended.items.len;
             }
         }
         if (ended.items.len != 0) {
@@ -1053,9 +1056,45 @@ const Head = struct {
             @memcpy(s.active.items[kept..], ended.items);
             if (base) |b| b.* -= extended;
             try s.endReordered(start, kept + pending, true, o);
-            if (pending == 0) if (subject.where()) |p| try s.emit(.{ .mention = p }, o);
+            if (pending == 0 and tests.len == 0) if (subject.where()) |p| try s.emit(.{ .mention = p }, o);
         }
-        return .{ .subject = subject, .pending = pending };
+        return .{ .subject = subject, .pending = pending, .tests = tests };
+    }
+
+    /// A failed guard may need the next comparison. Save each answer
+    /// while the non-Copy place is live, including each guarded alternative.
+    fn comparisons(s: anytype, subject: Subject, arms: []const hir.Arm) anyerror![]const []const g.Place {
+        var guard = false;
+        for (arms) |arm| {
+            if (binds(s, arm.pat)) return &.{};
+            if (arm.guard != .none) guard = true;
+        }
+        if (!guard) return &.{};
+        const tests = try s.a.alloc([]const g.Place, arms.len);
+        for (arms, tests) |arm, *answers| {
+            const o = s.h.pat_origins[@backingInt(arm.pat)];
+            var flags: @import("std").ArrayList(g.Place) = .empty;
+            var ways: Ways = .{};
+            while (true) {
+                if (arm.guard != .none) _ = try ways.choose(s, arm.pat);
+                const flag = try s.temp(.bool, o);
+                try flags.append(s.a, flag);
+                const yes = try s.block();
+                const no = try s.block();
+                const next = try s.block();
+                try subject.decide(s, arm.pat, yes, no, 0);
+                s.start(yes);
+                try s.assign(flag, .{ .use = try s.integer(.bool, 1) }, o);
+                s.finish(.{ .goto = next }, o);
+                s.start(no);
+                try s.assign(flag, .{ .use = try s.integer(.bool, 0) }, o);
+                s.finish(.{ .goto = next }, o);
+                s.start(next);
+                if (!ways.next()) break;
+            }
+            answers.* = flags.items;
+        }
+        return tests;
     }
 
     fn needsOwner(s: anytype, p: hir.Pat, whole: bool, depth: usize) anyerror!bool {
@@ -1082,15 +1121,21 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const rest: []const g.Local = if (head.pending == 0) &.{} else try s.a.dupe(g.Local, s.active.items[scope.base - head.pending ..]);
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
+        if (head.tests.len != 0) break;
         if (arm.guard == .none) continue;
         for (s.h.list(m.arms)) |every| try subject.watch(s, every.pat, &fakes, 0);
         break;
     }
     const join = try s.block();
-    for (s.h.list(m.arms)) |arm| {
+    for (s.h.list(m.arms), 0..) |arm, index| {
         const next = try s.block();
         const arm_mark = s.active.items.len;
-        if (arm.guard.unwrap()) |guard| try guarded(s, subject, arm.pat, guard, &fakes, next) else {
+        const tests = if (head.tests.len == 0) null else head.tests[index];
+        if (arm.guard.unwrap()) |guard| try guarded(s, subject, arm.pat, guard, &fakes, next, tests) else if (tests) |flags| {
+            const enter = try s.block();
+            try s.branch(.{ .copy = flags[0] }, .bool, 1, enter, next, o);
+            s.start(enter);
+        } else {
             const enter = try s.block();
             try subject.decide(s, arm.pat, enter, next, 0);
             s.start(enter);
