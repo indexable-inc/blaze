@@ -38,6 +38,23 @@ pub const Table = struct {
     callers: std.StringHashMapUnmanaged(List) = .empty,
     keys: std.HashMapUnmanaged(fact.Key, *const Row, Keys, 80) = .empty,
 
+    /// One successfully completed world --facts stream per pinned scope.
+    /// An unread record is not a Row. Reject it, a truncated final record
+    /// or a schema mismatch before a watch can report spurious deletions.
+    pub fn fromWorld(a: A, bytes: S) !Table {
+        if (bytes.len != 0 and bytes[bytes.len - 1] != '\n') return error.TruncatedFactStream;
+        var rows: std.ArrayList(Row) = .empty;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) {
+                if (lines.peek() != null) return error.EmptyFactRecord;
+                break;
+            }
+            try rows.append(a, try std.json.parseFromSliceLeaky(Row, a, line, .{ .allocate = .alloc_always }));
+        }
+        return init(a, rows.items);
+    }
+
     pub fn init(a: A, rows: []const Row) !Table {
         var t: Table = .{};
         for (rows) |*r| {
@@ -261,4 +278,19 @@ test "fact questions never infer equivalence from two empty answers" {
     try std.testing.expect((try review(a, base, branch)).machine_code == .changed);
     branch.configuration = @splat(5);
     try std.testing.expectError(error.DifferentConfigurations, review(a, base, branch));
+}
+
+test "fact questions read a pinned world and reject incomplete input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const row: Row = .{ .definition = "connect", .place = .{}, .value = .{ .effect = .network } };
+    var stream = std.Io.Writer.Allocating.init(a);
+    try std.json.Stringify.value(row, .{}, &stream.writer);
+    try std.testing.expectError(error.TruncatedFactStream, Table.fromWorld(a, stream.written()));
+    try stream.writer.writeByte('\n');
+    const table = try Table.fromWorld(a, stream.written());
+    var q = table.where(.{ .definition = "connect" });
+    try std.testing.expect(q.next().?.value.effect == .network);
+    try std.testing.expectError(error.UnknownField, Table.fromWorld(a, "{\"unread\":{}}\n"));
 }
