@@ -145,6 +145,7 @@ test "rust.items modes parameter and result signatures" {
     for ([_][2][]const u8{
         .{ "fn f(a:X,mut b:X,move c:X,move mut d:X){}", "fn(&X,&mut X,X,X)" },
         .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:extern \"C\" fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,extern \"C\" fn(X))" },
+        .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:unsafe fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,unsafe fn(X))" },
         .{ "fn f(a:Number, mut b:u8, c:(X,X)){}", "fn(&u32,&mut u8,&(X,X))" },
         .{ "fn f(a:str,b:[u8],c:dyn Tr){}", "fn(&str,&[u8],&dyn Tr)" },
         .{ "extern \"C\" fn f(x:X){}", "extern \"C\" fn(X)" },

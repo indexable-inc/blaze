@@ -99,6 +99,7 @@ comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/inliner.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scev.zig");

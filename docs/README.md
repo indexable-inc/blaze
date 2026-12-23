@@ -60,6 +60,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 
 Designs not (fully) built, newest first.
 
+- [plan/design/without-macros.md](plan/design/without-macros.md) (2026-12-23): No macro is needed, not even println!: text with holes is a typed value, an argument can be code, a literal becomes the type that is wanted, and the rest is comptime. What replaces each standard macro, and what is no longer written: to_string on a literal, vec!, Ok(()), iter().
 - [plan/design/live-session.md](plan/design/live-session.md) (2026-12-23): A REPL session is one function that grows at its end, in one process that stays: every value lives on, a cell happens entirely or not at all, and each result has a name. What the front end, the host process and the compiler each do.
 - [plan/design/panic-ends-the-task.md](plan/design/panic-ends-the-task.md) (2026-12-23): In blaze-2027 a panic ends the task that it happens in and everything that only this task owned. What others share goes to its owner as a failure. So no code sees half-changed data, and the optimizer may move work across a check that can panic.
 - [plan/design/pools-and-links.md](plan/design/pools-and-links.md) (2026-12-23): Graphs, trees with parents and caches: one Pool owns the nodes and a link is an Id that the pool opens. A dead id is an error and never another node.
