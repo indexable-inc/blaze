@@ -2,8 +2,6 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ty = @import("../ty.zig");
-const witness = @import("../witness.zig");
-const scoped = @import("../scoped.zig");
 const Def = @import("../../ids.zig").Def;
 const query = @import("../query.zig");
 const infer = @import("../infer.zig");
@@ -230,6 +228,14 @@ pub const Cache = struct {
         if (recording.from(q)) |r| @field(s, @tagName(table))[at] = r.here();
     }
 };
+fn replaceType(ts: ty.Types, args: Term, from: Term, to: Term) !Term {
+    const old = ts.items(args);
+    var small: [16]Arg = undefined;
+    const new = if (old.len <= small.len) small[0..old.len] else try ts.allocator().alloc(Arg, old.len);
+    defer if (old.len > small.len) ts.allocator().free(new);
+    for (old, new) |arg, *out| out.* = if (arg.sort == .ty and arg.term() == from) .of(.ty, to) else arg;
+    return ts.list(new);
+}
 pub fn concat(ts: ty.Types, a: []const Arg, b: []const Arg) !Term {
     var small: [16]Arg = undefined;
     const n = a.len + b.len;
@@ -373,7 +379,6 @@ pub fn Solver(comptime Q: type) type {
         closure_reads: usize = 0,
         /// The closures of this body that the goal which is proved now asked about.
         asked: Set = .none,
-        trace: ?*scoped.Trace = null,
         /// Whether the goals proved so far compared types whose lifetimes this
         /// table does not know. Kept with each cached answer. The root goal
         /// then owes itself, so no caller can take the answer for a full proof.
@@ -488,7 +493,7 @@ pub fn Solver(comptime Q: type) type {
         }
         fn search(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
-            const global = !g.isLocal() and !s.env.isLocal() and s.trace == null;
+            const global = !g.isLocal() and !s.env.isLocal();
             const k = s.sharedKey(.answer, g);
             const rejected = k | (1 << 63);
             if (global) {
@@ -508,7 +513,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
-            const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
+            const again: ?Term = if (global) g else try s.answerKey(g);
             if (again) |k2| if (s.table.proof(k2)) |found| if (try s.same(k2, found.goal, g)) {
                 recording.met(s.q, found.origin);
                 try s.table.oweAgain(found);
@@ -661,7 +666,7 @@ pub fn Solver(comptime Q: type) type {
             s.regional = false;
             s.uniform = false;
             defer s.regional = s.regional or outside;
-            const closed_goal = s.trace == null and s.concrete(g);
+            const closed_goal = s.concrete(g);
             const stated = closed_goal and try bounds.stated(s, g);
             const last = closed_goal and !stated;
             const impls = if (last) s.table.snapshot() else undefined;
@@ -1010,25 +1015,12 @@ pub fn Solver(comptime Q: type) type {
                 of = s.table.shallow(ts.items(alias.args)[0].term());
                 if (ts.tag(of) == .infer and ts.field(of, .infer, .kind) == .general) return ambiguous;
             }
-            if (comptime witness.known(Q)) if (s.trace) |trace| if (kind == .is_projection or kind.is_trait.polarity == .positive) {
-                const tr = if (kind == .is_trait) kind.is_trait.trait else s.q.parent(kind.is_projection.def) orelse return error.MissingProjectionParent;
-                const mark = trace.found.items.len;
-                if (try trace.replace(s, tr, t)) |via| {
-                    switch (kind) {
-                        inline .is_trait, .is_projection => |*p| p.args = try witness.wrap(ts, args, t, ts.field(via, .via, .witness)),
-                        else => unreachable,
-                    }
-                    const r = try s.rewrite(try ts.make(kind));
-                    if (r.status == .no) trace.found.shrinkRetainingCapacity(mark);
-                    return r;
-                }
-            };
             // An alias answers with the bounds that it declares only where it has no value: in
             // `type C: Add<Output = Self::U>; type U = <Self::C as Add>::Output` they lead back to U.
             if (kind == .is_projection and ts.tag(t) == .alias and !t.isLocal()) {
                 var value = t;
                 if ((try s.normalizeNamed(&value)).status == .yes and value != t) {
-                    kind.is_projection.args = try witness.replace(ts, args, t, value);
+                    kind.is_projection.args = try replaceType(ts, args, t, value);
                     return s.rewrite(try ts.make(kind));
                 }
             }
@@ -1092,19 +1084,6 @@ pub fn Solver(comptime Q: type) type {
                 s.uniform = true;
                 return answer;
             }
-            if (comptime witness.known(Q)) if (ts.tag(t) == .via) switch (try witness.source(s.q, s.table.a, tr, ts.field(t, .via, .witness))) {
-                .refused => return no(g),
-                .fixed => {
-                    if (!try witness.agreesAll(s, tr, trait_args)) return no(g);
-                    const bare = try concat(ts, ts.items(try witness.strip(ts, trait_args, t)), items[ts.items(trait_args).len..]);
-                    switch (kind) {
-                        inline .is_trait, .is_projection => |*p| p.args = bare,
-                        else => unreachable,
-                    }
-                    return s.rewrite(try ts.make(kind));
-                },
-                .witness, .receiver => {},
-            };
             // Two impls are compared for every crate: what another one may implement is open, at every depth, even
             // where an impl is there by now.
             if (s.table.intercrate and !try orphan.knowable(s.q, s.ts, s.table.home orelse return error.NoHomeCrate, tr, trait_args)) return ambiguous;
@@ -1219,7 +1198,7 @@ pub fn Solver(comptime Q: type) type {
             if (t.isLocal() and (try s.table.holds(t.*)).has_alias) t.* = try s.table.resolve(t.*);
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
-            const shared = !s.env.isLocal() and s.trace == null;
+            const shared = !s.env.isLocal();
             const closed = shared and !flags.has_infer;
             const k = s.sharedKey(.answer, t.*);
             const slot = s.cache.form(k);
@@ -1392,7 +1371,7 @@ pub fn Solver(comptime Q: type) type {
             const tr = s.q.parent(method) orelse return error.NotTraitMethod;
             const trait_args = try query.front(s.q, ts, tr, args);
             const self = ts.items(trait_args)[0].term();
-            if (ts.tag(self) == .alias or ts.tag(self) == .via) return null;
+            if (ts.tag(self) == .alias) return null;
             var by_trait = false;
             var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(ts, self));
             while (it.next()) |id| {
@@ -1464,7 +1443,7 @@ pub fn Solver(comptime Q: type) type {
         }
         /// `ignored`: the caller asks for what the impl owes in its own way.
         pub fn selection(s: *Self, tr: Def, args: Term, debts: enum { kept, ignored }) anyerror!?Instance {
-            const shared = !args.isLocal() and !s.env.isLocal() and s.trace == null;
+            const shared = !args.isLocal() and !s.env.isLocal();
             const key: u128 = if (shared) @bitCast(Pick.Key{
                 .args = @intCast(@backingInt(args)),
                 .env = @intCast(@backingInt(s.env)),
@@ -1837,16 +1816,7 @@ pub fn Solver(comptime Q: type) type {
             defer shared.deinit(s.table.a);
             var many = false;
             var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(ts, self));
-            var receiver = false;
-            if (comptime witness.known(Q)) if (ts.tag(self) == .via) {
-                const w = ts.field(self, .via, .witness);
-                switch (try witness.source(s.q, s.table.a, tr, w)) {
-                    .refused, .fixed => return null,
-                    .witness => it = s.q.witnessImpls(s.table.home, s.q.parent(w) orelse .none, s.q.name(w)),
-                    .receiver => receiver = true,
-                }
-            };
-            if (ts.tag(self) != .via) it.want = .of(s.table, args);
+            it.want = .of(s.table, args);
             while (it.next()) |id| {
                 const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
                 if (header.def != tr) continue;
@@ -1885,7 +1855,6 @@ pub fn Solver(comptime Q: type) type {
             }
             const imp = try s.q.impl(id);
             if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
-            if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const head = try s.instance(id, args, goals);
             if (head.result.status != .yes) return null;
             const vars = head.args;
@@ -1977,35 +1946,13 @@ pub fn Solver(comptime Q: type) type {
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result, sole: *?Def) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
-            var named: ?Def = null;
-            if (comptime witness.known(Q)) if (s.ts.tag(self) == .via) {
-                const w = s.ts.field(self, .via, .witness);
-                switch (try witness.source(s.q, s.table.a, tr, w)) {
-                    .refused => return no(try s.traitGoal(tr, args)),
-                    .fixed => {
-                        if (!try witness.agreesAll(s, tr, args)) return no(try s.traitGoal(tr, args));
-                        return s.choose(tr, try witness.strip(s.ts, args, self), neg, constness, out, refused, sole);
-                    },
-                    .witness => named = w,
-                    .receiver => {},
-                }
-            };
             // A rigid parameter or alias can match only blanket impls: `match.header` refuses any other
             // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
                 .param, .placeholder, .alias => s.q.blanketImpls(s.table.home, tr),
-                .via => switch (s.ts.tag(s.ts.field(self, .via, .ty))) {
-                    // What T gets from a bound may be a blanket impl.
-                    .param, .placeholder, .alias => s.q.blanketImpls(s.table.home, tr),
-                    else => s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self)),
-                },
                 else => s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self)),
             } else s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self));
-            if (comptime witness.known(Q)) if (named) |w| {
-                it = s.q.witnessImpls(s.table.home, s.q.parent(w) orelse .none, s.q.name(w));
-            };
-            // Shapes are of headers as written, for T and not for `T via W`.
-            if (s.ts.tag(self) != .via) it.want = .of(s.table, args);
+            it.want = .of(s.table, args);
             var best: ?Instance = null;
             var contested = false;
             var indebted = false;
@@ -2063,9 +2010,6 @@ pub fn Solver(comptime Q: type) type {
                     },
                     .yes => {},
                 }
-                if (comptime witness.known(Q)) if (s.ts.tag(self) == .via and named == null and witness.direct(s.q, id, imp)) {
-                    if (!try witness.agrees(s, id, tr, args)) continue;
-                };
                 // `impl<T> !Iterator for [T]` refuses `[?T]` whatever ?T is. `impl !Iterator for [u8]`
                 // leaves it to the other impls.
                 if (opposed) {
@@ -2124,11 +2068,7 @@ pub fn Solver(comptime Q: type) type {
         fn instance(s: *Self, id: Def, args: Term, goals: *std.ArrayList(Term)) anyerror!Attempt {
             const refuted: Attempt = .{ .result = .{ .status = .no } };
             const imp = try s.q.impl(id);
-            var pattern = imp.trait.?.args;
-            if (comptime witness.known(Q)) {
-                const self = s.ts.items(args)[0].term();
-                if (s.ts.tag(self) == .via and witness.direct(s.q, id, imp)) pattern = try witness.wrap(s.ts, pattern, imp.self, s.ts.field(self, .via, .witness));
-            }
+            const pattern = imp.trait.?.args;
             const gen = try s.q.generics(id);
             const n = gen.count();
             var small: [16]?Arg = undefined;

@@ -797,17 +797,6 @@ pub fn Database(comptime Names: type) type {
                 it.from = q.traitViewer(home, tr);
                 return it;
             }
-            pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
-                q.sought(.witness(scope, called));
-                return q.db.index.witnesses(scope, called);
-            }
-            pub fn witnessImpls(q: *Q, home: ?ids.Crate, scope: Def, called: ids.Symbol) idx.ImplIterator {
-                q.sought(.witness(scope, called));
-                var it = q.db.index.witnessImpls(scope, called);
-                it.reads = q.reads;
-                it.from = q.viewer(home);
-                return it;
-            }
             pub fn failedInherent(q: *Q, sym: ids.Symbol) []const Def {
                 q.sought(.failed(sym));
                 return q.db.index.failedInherent(sym);
