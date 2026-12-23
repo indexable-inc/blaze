@@ -2122,7 +2122,15 @@ test "rust.check source root is separate from runtime grants" {
 }
 
 test "rust.check source root shares a module for one invocation" {
+    try checkSharedModule(false);
+}
+
+test "rust.check source root follows a link to an authorized module" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try checkSharedModule(true);
+}
+
+fn checkSharedModule(link: bool) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -2136,13 +2144,20 @@ test "rust.check source root shares a module for one invocation" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/util.rs", .data = "pub fn value() -> bool { true }" });
     const app = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     const shared = try tmp.dir.realPathFileAlloc(t.io, "shared", a);
-    const file = try tmp.dir.realPathFileAlloc(t.io, "shared/util.rs", a);
-    try tmp.dir.symLink(t.io, file, "app/src/util.rs", .{});
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+    if (link) {
+        const file = try tmp.dir.realPathFileAlloc(t.io, "shared/util.rs", a);
+        try tmp.dir.symLink(t.io, file, "app/src/util.rs", .{});
+    }
+    const source: S = if (link)
         \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
         \\mod util;
         \\fn main() { include_str!("util.rs"); let x: bool = util::value(); }
-    });
+    else
+        \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
+        \\#[path = "../../shared/util.rs"] mod util;
+        \\fn main() { include_str!("../../shared/util.rs"); let x: bool = util::value(); }
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = source });
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try check(t.io, app, .{ .shared_source = shared }, &out.writer));
