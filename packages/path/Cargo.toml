@@ -1,0 +1,25 @@
+[package]
+name = "blaze-path"
+description = "Checked native and portable relative paths"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-core.workspace = true
+blaze-paths.workspace = true
+
+[dev-dependencies]
+blaze-assert.workspace = true
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

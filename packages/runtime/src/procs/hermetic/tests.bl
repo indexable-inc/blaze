@@ -23,10 +23,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_roots::{Digest, Glob, Mount, Root, RootId, RootKind, Roots, Seen};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
-use super::{
-    Act, Budget, Capture, ClockSpec, Fault, HermeticOpts, HermeticPlant, HermeticSpec, HermeticStreams, Level, LinesReport,
-    Program, Reads, ReportSpec, SimFiles, SimOs, SimPort, Source, Stop, Stream, run_through,
-};
+use blaze_sandbox_plan::{Budget, Capture, ClockSpec, Fault, HermeticOpts, HermeticPlant, HermeticSpec, HermeticStreams, Level, Program, Reads, ReportSpec, Stop, Stream};
+use super::{Act, LinesReport,
+    SimFiles, SimOs, SimPort, Source, run_through};
 use crate::procs::Exit;
 
 fn heap() -> Alloc<'static> {
@@ -203,7 +202,7 @@ fn one_run(case: &Case, start: Duration, plant: impl Planted<HermeticPlant>) -> 
     let parser = LinesReport;
     let deps = blaze_roots::RelPath::new("deps", 64).map_err(|e| Broken::Harness(std::format!("{e:?}")))?;
     let report = if case.report { ReportSpec::Program { file: deps, parser: &parser } } else { ReportSpec::WholeRoots };
-    let spec = HermeticSpec::new(HermeticOpts {
+    let spec = HermeticSpec::<super::VerifiedExec>::new(HermeticOpts {
         program: Program::Stored { name: "cc", digest: Digest([9; 32]), path: PROGRAM },
         args: &["-c", "src/lib.c"],
         env,
@@ -342,7 +341,7 @@ fn execution_is_refused_naming_the_level_and_the_backend() {
     let list = [Root { name: "out", kind: RootKind::Output }];
     let roots = Roots::new(&list).unwrap();
     let mounts = [Mount { spelling: b"/o", root: RootId(0) }];
-    let spec = HermeticSpec::new(HermeticOpts {
+    let spec = HermeticSpec::<super::VerifiedExec>::new(HermeticOpts {
         program: Program::Records { name: "build-script", code: Digest([1; 32]) },
         args: &[],
         env: &[],
@@ -363,47 +362,15 @@ fn execution_is_refused_naming_the_level_and_the_backend() {
     .unwrap();
     let backend = super::EXECUTION_BACKENDS[0];
     let why = backend.absent().unwrap();
-    assert_eq!(why, super::Absent::NotBuilt { piece: "packages/comptime: the host-call system layer D175 runs code records against" });
+    assert_eq!(why, blaze_sandbox_plan::Absent::NotBuilt { piece: "packages/comptime: the host-call system layer D175 runs code records against" });
     assert_eq!(spec.level(), Level::Execution);
-    assert_eq!(super::EXECUTION_BACKENDS[1].absent(), Some(super::Absent::OwnerHasNotAllowed));
-}
-
-#[test]
-fn a_spec_has_one_spelling() {
-    let list = [Root { name: "out", kind: RootKind::Output }];
-    let roots = Roots::new(&list).unwrap();
-    let mounts = [Mount { spelling: b"/o", root: RootId(0) }];
-    let opts = |env: &'static [(&'static str, &'static str)], clock, steps| HermeticOpts {
-        program: Program::Stored { name: "cc", digest: Digest([9; 32]), path: "/o/cc" },
-        args: &[],
-        env,
-        roots,
-        mounts: &mounts,
-        cwd: "/o",
-        helpers: &[],
-        helper_folders: &[],
-        channels: &[],
-        clock,
-        seed: 0,
-        budget: Budget { cpu: Duration::from_secs(1), memory: 1 << 30, steps },
-        deadline: Deadline::at(Duration::from_secs(1)),
-        streams: HermeticStreams { stdout: Capture::Null, stderr: Capture::Null },
-        level: Level::Inputs,
-        report: ReportSpec::WholeRoots,
-    };
-    let fault = |opts| HermeticSpec::new(opts).err().map(|e| e.fault);
-    assert_eq!(fault(opts(&[("B", "1"), ("A", "2")], ClockSpec::NeverAsks, None)), Some(Fault::EnvNotSorted { at: 1 }));
-    assert_eq!(fault(opts(&[("A=B", "1")], ClockSpec::NeverAsks, None)), Some(Fault::EnvSpelling { at: 0 }));
-    assert_eq!(fault(opts(&[], ClockSpec::Fixed { unix_secs: 5 }, None)), Some(Fault::ClockNotInEnv));
-    assert_eq!(fault(opts(&[("SOURCE_DATE_EPOCH", "6")], ClockSpec::Fixed { unix_secs: 5 }, None)), Some(Fault::ClockNotInEnv));
-    assert_eq!(fault(opts(&[], ClockSpec::NeverAsks, Some(1))), Some(Fault::StepsNotMetered));
-    assert_eq!(fault(opts(&[("SOURCE_DATE_EPOCH", "5")], ClockSpec::Fixed { unix_secs: 5 }, None)), None);
+    assert_eq!(super::EXECUTION_BACKENDS[1].absent(), Some(blaze_sandbox_plan::Absent::OwnerHasNotAllowed));
 }
 
 #[test]
 fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_errno_110() {
     use blaze_core::DirName;
-    use crate::Stopped;
+    use blaze_stop::Stopped;
     use crate::fs::{FsError, FsKind, FsOp};
 
     let make = |kind| FsError { op: FsOp::Open, path: DirName::Root, kind };
@@ -428,11 +395,11 @@ fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_e
         );
         assert_eq!(
             fault.rule(),
-            super::Rule::BoundedProgress,
+            blaze_sandbox_plan::Rule::BoundedProgress,
             "HostStopped belongs to Rule::BoundedProgress"
         );
         let mut rendered = blaze_own::FixedString::<256>::new();
-        let _ = core::fmt::write(&mut rendered, format_args!("{}", super::HermeticError::new("clang-23", fault)));
+        let _ = core::fmt::write(&mut rendered, format_args!("{}", blaze_sandbox_plan::HermeticError::new("clang-23", fault)));
         assert!(rendered.as_str().contains("HostStopped"), "rendered error missing HostStopped: {}", rendered.as_str());
         assert!(
             rendered.as_str().contains("open elf inode record"),
@@ -466,7 +433,7 @@ fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_e
     // Non-Stopped filesystem errors still map to Fault::Host with their POSIX errno and Rule::NoFallback.
     let f_not_found = super::fs_err_to_fault("open elf inode record", make(FsKind::NotFound));
     assert_eq!(f_not_found, Fault::Host { call: "open elf inode record", code: 2 });
-    assert_eq!(f_not_found.rule(), super::Rule::NoFallback);
+    assert_eq!(f_not_found.rule(), blaze_sandbox_plan::Rule::NoFallback);
     assert_eq!(
         super::fs_err_to_fault("open elf inode record", make(FsKind::IsADirectory)),
         Fault::Host { call: "open elf inode record", code: 21 }

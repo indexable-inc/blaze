@@ -965,21 +965,21 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                         ))))
                     }
                     Err(err) => match super::net_stop(&err.kind) {
-                        Some(crate::Stopped::Deadline { .. })
+                        Some(blaze_stop::Stopped::Deadline { .. })
                             if own_timeout =>
                         {
                             Ok(deliver(Perform::Answered(HttpStepAns::Sent(
                                 RaceOutcome::Second(()),
                             ))))
                         }
-                        Some(crate::Stopped::Cancelled { .. }) => {
+                        Some(blaze_stop::Stopped::Cancelled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::cancelled(
                                 GraceBudget::DEFAULT,
                             ))))
                         }
-                        Some(crate::Stopped::Deadline { .. })
-                        | Some(crate::Stopped::OutOfMemory { .. })
-                        | Some(crate::Stopped::Stalled { .. }) => {
+                        Some(blaze_stop::Stopped::Deadline { .. })
+                        | Some(blaze_stop::Stopped::OutOfMemory { .. })
+                        | Some(blaze_stop::Stopped::Stalled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::deadline(GraceBudget::DEFAULT))))
                         }
                         None => Ok(deliver(Perform::Answered(HttpStepAns::Sent(
@@ -1006,21 +1006,21 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                         RaceOutcome::First(Ok(received.as_slice())),
                     )))),
                     Err(err) => match super::net_stop(&err.kind) {
-                        Some(crate::Stopped::Deadline { .. })
+                        Some(blaze_stop::Stopped::Deadline { .. })
                             if own_timeout =>
                         {
                             Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                                 RaceOutcome::Second(()),
                             ))))
                         }
-                        Some(crate::Stopped::Cancelled { .. }) => {
+                        Some(blaze_stop::Stopped::Cancelled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::cancelled(
                                 GraceBudget::DEFAULT,
                             ))))
                         }
-                        Some(crate::Stopped::Deadline { .. })
-                        | Some(crate::Stopped::OutOfMemory { .. })
-                        | Some(crate::Stopped::Stalled { .. }) => {
+                        Some(blaze_stop::Stopped::Deadline { .. })
+                        | Some(blaze_stop::Stopped::OutOfMemory { .. })
+                        | Some(blaze_stop::Stopped::Stalled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::deadline(GraceBudget::DEFAULT))))
                         }
                         None => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
@@ -1132,7 +1132,7 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
                         RaceOutcome::First(Ok(self.received.as_slice())),
                     )))),
                     Err(err) => match super::net_stop(&err.kind) {
-                        Some(crate::Stopped::Deadline { .. })
+                        Some(blaze_stop::Stopped::Deadline { .. })
                             if own_timeout =>
                         {
                             Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
@@ -1140,10 +1140,10 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
                             ))))
                         }
                         None
-                        | Some(crate::Stopped::Deadline { .. })
-                        | Some(crate::Stopped::Cancelled { .. })
-                        | Some(crate::Stopped::OutOfMemory { .. })
-                        | Some(crate::Stopped::Stalled { .. }) => {
+                        | Some(blaze_stop::Stopped::Deadline { .. })
+                        | Some(blaze_stop::Stopped::Cancelled { .. })
+                        | Some(blaze_stop::Stopped::OutOfMemory { .. })
+                        | Some(blaze_stop::Stopped::Stalled { .. }) => {
                             self.last_net_err = Some(err);
                             Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                                 RaceOutcome::First(Err(TransportError::ReadFailed)),

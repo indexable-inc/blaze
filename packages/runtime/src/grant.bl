@@ -39,6 +39,7 @@ use blaze_json::WriteOptions;
 use blaze_own::{SharedAlloc, String, Vec};
 use blaze_text::{Writes as _, text_in};
 
+use blaze_path::Path;
 use crate::{
     cx::Cx,
     entry::{Outcome, Status},
@@ -46,7 +47,6 @@ use crate::{
     io::{Io, Missing},
     net::{Addr, HostPort},
     out::Out,
-    path::Path,
     spec::{Granted, Layers, Provider, RunSpec, Scope},
 };
 
@@ -852,11 +852,11 @@ impl Grant for crate::device::Notify {
     }
 }
 
-impl Grant for crate::gpu::Gpu {
+impl Grant for blaze_gpu_device::Gpu {
     const KIND: Kind = Kind::Whole("gpu");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::gpu::Gpu::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        crate::gpu::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -994,17 +994,5 @@ pub fn main_of<'p, R: Outcome>(
             Ok(ran) => Launched::Ran(ran),
             Err(refused) => Launched::Refused(refused),
         }
-    }
-}
-
-impl crate::gpu::Gpu {
-    /// Acquire the gpu capability if this world offers it.
-    pub fn of(io: &Io) -> Option<Self> {
-        Self::offered(!io.is_sim())
-    }
-
-    /// Require the gpu capability, naming the missing offer on failure.
-    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
-        Self::of(io).ok_or(crate::io::Missing { capability: "gpu" })
     }
 }

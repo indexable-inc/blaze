@@ -34,7 +34,7 @@ use blaze_runtime::entry::Error;
 use blaze_runtime::fs::{Dir, ReadOnly};
 use blaze_runtime::mem::Mem;
 use blaze_runtime::out::Out;
-use blaze_runtime::path::Path;
+use blaze_path::Path;
 
 /// The most one measurement's arena hands out: two diagrams of up to 2^23 nodes, their unique
 /// tables and caches, and the blocks their growth left behind.

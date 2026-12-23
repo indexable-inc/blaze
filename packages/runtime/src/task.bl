@@ -83,13 +83,9 @@
 
 #![blaze::bound_root = "the scheduler: each spawned task's frame is a root the scope reserves at the size its spawn names (Scope::prepare), the bound every allocation inside the task is a share of"]
 
-mod claim;
-mod deque;
 mod help;
-mod idle;
 #[expect(unsafe_code, reason = "per-worker slots handed to the worker that owns them: each `unsafe` states why")]
 mod per_worker;
-#[expect(unsafe_code, reason = "a batch's ring written by the tasks that end into it: each `unsafe` states its invariant")]
 mod ring;
 #[expect(unsafe_code, reason = "a running task's name read back from its pointer and length: the `unsafe` states why")]
 mod seat;
@@ -131,14 +127,15 @@ use blaze_int::Int as _;
 use blaze_mem::Frame;
 use blaze_own::{Alloc, Arc, DropWith, Erased, LinearGuard, cap};
 
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::{Canceller, Cx, Here},
     io::Exit,
     rt::{catch_unwind, resume_unwind},
-    unfinished::Unfinished,
 };
-use claim::Start;
+use blaze_work_queue::claim::Start;
 use threads::{Full, Pool, Queued, Ran, Tally};
 
 /// How a waiting task's frames are stored (std.md, "Layouts").
@@ -551,7 +548,7 @@ impl Live {
             Err(failed) => return Ok(failed),
         };
         // Reserved: only the worker it is handed to may start it, never its joiner, so it runs
-        // beside its spawner however soon the join comes (task/claim.bl).
+        // beside its spawner however soon the join comes (/packages/work-queue/src/claim.bl).
         let (queued, job) = self.pool_job(tally, name, index, frame, Start::Reserved, task);
         match pool.reserve(self.cx.here(), job) {
             Ok(_) => Ok(Scope::handle(name, Held::Queued(self.pending(pool, queued)))),
@@ -735,7 +732,7 @@ impl<'p> Scope<'p> {
     }
 
     /// A task's handle. `#[track_caller]` down from the spawn, so an unfinished task names the
-    /// line that spawned it (`crate::unfinished`).
+    /// line that spawned it (`blaze_stop::Unfinished`).
     #[track_caller]
     fn handle<T>(name: &'static str, held: Held<T>) -> Task<'_, T> {
         Task { name, held, scope: PhantomData, thread: PhantomData, unfinished: Unfinished::new("task::Task", "join(cx)") }

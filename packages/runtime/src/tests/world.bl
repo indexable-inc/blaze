@@ -26,7 +26,7 @@ fn args_and_host_are_the_worlds() {
         cores: NonZero::<usize>::MIN.saturating_add(7),
         name: Arc::from("box"),
         born: Born::Before(Duration::from_millis(3)),
-        build_id: crate::host::BuildId::of(&[5; 20]),
+        build_id: blaze_build_id::BuildId::of(&[5; 20]),
         exe: Some(Arc::from("/box/bin/prog")),
     };
     let io = Io::simulated(world);

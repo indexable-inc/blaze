@@ -31,11 +31,11 @@ use blaze_core::{
 // `Arc` is net.bl's import: the budget's shared form there.
 use super::{Addr, Allowed, Arc, Conn, HostPort, Listener, Net, NetError, NetKind, NetOp, error, options, unexpected};
 use blaze_budget::Budget;
+use blaze_stop::Unfinished;
 use crate::{
     Plant,
     cx::Cx,
     io::{Ends, Io},
-    unfinished::Unfinished,
 };
 
 /// Whether `allowed` reaches `peer` for a datagram: any, or only a UDP host whose address

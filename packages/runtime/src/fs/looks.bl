@@ -30,7 +30,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard, Share as _, Vec as OwnVec, cap::Ve
 
 use super::{Arc, Dir, EntryKind, FsError, FsKind, FsOp, Meta, Rights, Vec, call, scratch_oom, unexpected};
 use blaze_int::idx;
-use crate::{Stopped, cx::Cx, io::Ends, mem::Bytes, path::Path, safety::IntNarrowExt as _};
+use blaze_stop::Stopped;
+use blaze_path::Path;
+use crate::{cx::Cx, io::Ends, mem::Bytes, safety::IntNarrowExt as _};
 
 /// What one path is now, from a batched look ([`Dir::looks`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

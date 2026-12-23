@@ -54,8 +54,10 @@ pub use machine::{
 };
 
 use blaze_url::{Origin, Url, UrlError};
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Plant,
     clock::Clock,
     cx::Cx,
     io::Io,
@@ -63,7 +65,6 @@ use crate::{
     narrow::Allowed,
     net::{Addr, Conn, Net, NetError, NetKind},
     roots::Roots,
-    unfinished::Unfinished,
 };
 
 /// The redirect policy that follows none: a redirect is [`HttpKind::Redirect`] with

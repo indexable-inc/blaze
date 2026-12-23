@@ -19,6 +19,7 @@ blaze-int.workspace = true
 blaze-machine.workspace = true
 blaze-own.workspace = true
 blaze-runtime.workspace = true
+blaze-stop.workspace = true
 blaze-text.workspace = true
 
 [dev-dependencies]

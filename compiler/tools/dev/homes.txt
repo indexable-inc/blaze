@@ -60,7 +60,7 @@ lz4	packages/lz4	blaze_lz4
 lz77 match finding	packages/lz77	blaze_lz77
 markdown	packages/markdown	blaze_markdown
 memchr	packages/memchr	blaze_memchr::memchr
-memo (claimed, published, shared)	packages/runtime	blaze_runtime::sync::Memo
+memo (claimed, published, shared)	packages/memo-map	blaze_memo_map::Memo
 memoization and incremental dependency graphs	packages/memo	blaze_memo
 module lifetimes and stable backing	packages/module_region	blaze_module_region
 nested byte budgets	packages/budget	blaze_budget

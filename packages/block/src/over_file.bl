@@ -36,10 +36,10 @@
 use blaze_core::FileName;
 
 use super::{BlockError, BlockKind, BlockOp, BlockSize, Blocks, Device, DeviceFacts, DeviceFactsOpts, Durable, Lba};
+use blaze_path::Path;
 use blaze_runtime::{
     cx::Cx,
     fs::{Dir, File, ReadWrite, Unsynced},
-    path::Path,
 };
 
 /// A file standing in for a block device. Linear, as its file is: finished with
