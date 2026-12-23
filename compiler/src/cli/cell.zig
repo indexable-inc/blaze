@@ -79,7 +79,7 @@ pub fn publish(a: A, io: Io, files: []const File, digest: [32]u8) !S {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
-pub const Result = struct { report: S = "", events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+pub const Result = struct { eval_skip: ?u64 = null, report: S = "", events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 /// Says why a cell was refused before the compiler read it.
 pub fn refuse(w: *Io.Writer, err: anyerror) !void {
     if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
@@ -328,7 +328,10 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
             } else plan.skip = plan.body.len;
             const value = if (answer_path) |path| try query.liveExpression(a, path) else try query.expression(a);
             plan.start = if (answer_path != null) value.len else query_prefix.len + before.len + value.len;
-            if (req.result == .rows) plan.start -= query.chain.len + query.suffix().len;
+            if (req.result == .rows) {
+                plan.start -= query.chain.len;
+                if (answer_path == null or !query.keepsQuery()) plan.start -= query.suffix().len;
+            }
             break :blk value;
         } else plan.body;
         expr = try std.mem.concat(a, u8, &.{ before, generated });

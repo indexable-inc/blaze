@@ -13,6 +13,7 @@ pub const usage = "blaze repl " ++ flag_usage ++ " | blaze repl --launchers DIR"
 const help =
     \\Enter statements and an optional expression. Use rN for result N and undo() to go back. Open delimiters continue a cell.
     \\behavior  behavior.question  behavior.question = ask
+    \\project.packages()  page(&r1, 10)
     \\project.check().where(.code == "E0507")
     \\project.check().fix()  project.fix("job.rs:12", "a")
     \\project.rename("crate::old", "new")  append .write() to apply a private function rename
