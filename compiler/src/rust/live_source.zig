@@ -210,7 +210,7 @@ pub fn syntaxMessage(a: A, input: S) !S {
     return "Write complete statements and optionally a final expression.";
 }
 
-/// The caller owns the arena. A transient result is borrowed for Debug inside
+/// The caller owns the arena. A transient result is borrowed for sampling inside
 /// the match, before the scrutinee's temporaries go away.
 pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
     return body(a, cells, prelude, transient, false, &.{}, null);

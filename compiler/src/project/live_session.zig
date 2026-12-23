@@ -21,7 +21,8 @@ pub const Report = extern struct {
         return .{ .ptr = buffer.ptr, .capacity = buffer.len, .len = 0 };
     }
 
-    pub fn text(r: Report) S {
+    pub fn text(r: Report) ?S {
+        if (r.len > r.capacity) return null;
         return r.ptr[0..r.len];
     }
 };
@@ -311,12 +312,16 @@ test "live faults map the generated result binding or identify a compiler line" 
 
 const common =
     \\use blaze_session::report::Report as __BlazeReport;
+    \\use blaze_session::{Ask, Describe, Step};
+    \\fn __blaze_show<T: Describe>(report: *mut __BlazeReport, value: &T) {
+    \\    let out = unsafe { &mut *report };
+    \\    out.show(value, __blaze_ask());
+    \\}
     \\fn __blaze_begin() {}
 ;
 const prelude = common ++ "\n" ++
-    \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
-    \\    use std::fmt::Write;
-    \\    let _ = unsafe { &mut *report }.write_fmt(core::format_args!("{:?}", value));
+    \\fn __blaze_ask() -> Ask {
+    \\    Ask { path: Vec::new(), skip: 0, items: 10, text: 64, depth: 3 }
     \\}
     \\fn __blaze_end() {}
     \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
@@ -331,11 +336,6 @@ const prelude = common ++ "\n" ++
 // a prefix whose remaining locals have already been dropped.
 const cli_prelude = common ++ "\n" ++
     \\use blaze_rows::prelude::*;
-    \\use blaze_session::{Ask, Describe, Step};
-    \\fn __blaze_show<T: Describe>(report: *mut __BlazeReport, value: &T) {
-    \\    let out = unsafe { &mut *report };
-    \\    out.show(value, __blaze_ask());
-    \\}
     \\fn __blaze_end(mut complete: bool) -> Result<(), blaze_rows::Error> {
     \\    complete = true;
     \\    Ok(())
