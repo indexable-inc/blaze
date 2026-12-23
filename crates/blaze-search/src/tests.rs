@@ -1022,3 +1022,21 @@ fn score_rounding_at_subnormal_boundaries() {
         assert_eq!(crate::f64_to_f32(f64::from_bits(bits)).to_bits(), expected);
     }
 }
+
+#[test]
+fn bad_second_record_releases_the_partial_ledger() {
+    let mut ledger = SignalLedger::new_in(heap());
+    let event = SignalEvent { ts_ms: 1, actor: ActorKind::Human, kind: EventKind::Edit, doc_id: DocId(7), query_sig: None };
+    ledger.record_event(event);
+    ledger.record_event(SignalEvent { ts_ms: 2, ..event });
+    let mut bytes = ledger.encode_bsg1();
+    let body_len = bytes.len() - blaze_blake3::OUT_LEN;
+    let (body, checksum) = bytes.as_mut_slice().split_at_mut(body_len);
+    // Event tag in the second 28-byte record after the 12-byte header.
+    body[12 + 28 + 13] = 99;
+    checksum.copy_from_slice(&blaze_blake3::hash(body));
+
+    let counting = blaze_own::testing::Counting::new(heap());
+    assert_eq!(SignalLedger::decode_bsg1(bytes.as_slice(), &counting).err(), Some(LedgerError::UnknownEventTag(99)));
+    counting.check().unwrap();
+}

@@ -201,6 +201,7 @@ pub struct SignalLedger<A: Allocator + Clone> {
 }
 
 impl<A: Allocator + Clone> Drop for SignalLedger<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         let alloc = owner.handle();

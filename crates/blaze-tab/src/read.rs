@@ -62,6 +62,7 @@ struct Parser<'t, 'a> {
 const _: () = assert!(core::mem::size_of::<Parser<'static, 'static>>() == 240);
 
 impl Drop for Parser<'_, '_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = *self.build.alloc();
         replace_linear(&mut self.names, cap::String::new()).drop_with(alloc);

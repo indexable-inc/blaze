@@ -48,6 +48,7 @@ struct Layout<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Layout<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.leaves, cap::Vec::new()).drop_with_fn(&self.storage, drop);
     }
