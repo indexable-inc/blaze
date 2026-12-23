@@ -1,0 +1,22 @@
+//! An access log of `NANOSECONDS CLIENT` lines played through one limiter per client (5 requests a second, bursts of 10):
+//! `ok`, or the nanoseconds to wait, for each line. Our package has no keyed limiter, so both sides keep a map of limiters.
+use std::fmt::Write;
+
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: ratelimit FILE")?;
+    let text = std::fs::read_to_string(move name)?;
+    let fresh = rate::Gcra::from_rate_per_sec(5, 10)?;
+    let mut limiters = hash::HashMap::new_in(own::Heap::process().shared());
+    let mut out = String::new();
+    for line in text.lines() {
+        let (now, client) = line.split_once(' ').ok_or("a line without a client")?;
+        match limiters.entry(client).or_insert(fresh).check(now.parse()?) {
+            rate::Decision::Allowed { .. } => out.push_str("ok\n"),
+            rate::Decision::Limited { retry_after_ns } => writeln!(out, "{retry_after_ns}")?,
+        }
+    }
+    std::io::Write::write_all(mut std::io::stdout(), out.as_bytes())?;
+    Ok(())
+}

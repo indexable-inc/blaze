@@ -1,0 +1,1 @@
+Package { name: "ansi_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "ansi" }] }

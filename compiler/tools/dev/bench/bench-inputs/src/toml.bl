@@ -1,0 +1,14 @@
+//! A lock file: tables in a list, each with a sub-table, every kind of value, comments.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(1);
+    let mut out = String::new();
+    for i in 0..scale * 20_000 {
+        let (day, build, sum) = (i % 28 + 1, rng.below(1000), rng.next_u64());
+        out.push_str(&format!(
+            "[[package]]\nname = \"crate-{i}\"\nversion = \"{}.{}.{}\"\nsource = \"registry+https://example.org/index\"\nchecksum = \"{sum:016x}{i:016x}\"\nweight = {build}.{day:02}\nbuilt = 2026-03-{day:02}T09:12:33Z\nyanked = {}\ndependencies = [\n \"dep-{}\",\n \"dep-{} 1.0\", # pinned\n]\n\n[package.meta]\n\"quoted key\" = 'literal {i}'\npoint = {{ x = {i}, y = -{day} }}\n\n",
+            i % 9, i % 31, i % 7, i % 5 == 0, i % 77, i % 78,
+        ));
+    }
+    if scale == 0 { out.push_str("a = 1\n"); }
+    out.into_bytes()
+}

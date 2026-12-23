@@ -1,0 +1,32 @@
+/// The colours of a style sheet, one per line (`#rgb`, `#rrggbb`, `#rrggbbaa` or a name), each as `#rrggbbaa`.
+namespace color_job;
+
+fn parse(text: [u8]) -> Option<u32> {
+    match color.parse_hex(text) {
+        .Some(rgba) => .Some(rgba),
+        .None => color.lookup_named(text),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let text: [u8] = input.view_of()
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let at: u64 = 0u64
+            while at < text.len() {
+                let start: u64 = at
+                let end: u64 = std.bytes.next_line(text, mut at)
+                let .Some(rgba) = parse(text[start..end]) else { return 1u8 }
+                out.push_byte('#')
+                out.push_hex(rgba.to_u64(), 8u64, .Lower)
+                out.push_byte('\n')
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

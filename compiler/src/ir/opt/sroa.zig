@@ -198,6 +198,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
             }
             const writers = memory.read(inst, block);
             if (!try forwardLoad(f, &plan, src, bytes, i, writers)) {
+                plan.giveUp();
                 memory.retain(writers);
                 continue;
             }
@@ -621,4 +622,31 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     _ = try @import("driver.zig").optimizeFunc(a, &f2);
     try @import("validate.zig").validateFunc(a, &f2, null);
     try t.expect(std.mem.findScalar(ssa.Op, f2.insts.items(.op), .load64) == null);
+}
+
+test "sroa gives up on a vector of which only half is known and leaves nothing behind" {
+    const t = std.testing;
+    const a = t.allocator;
+    // The byte's load is replaced before or after the attempt: what is left over has no place, or a wrong one.
+    for ([_]bool{ true, false }) |first| {
+        var b = try ssa.SsaBuilder.init(a, "half", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const p = try b.param(1);
+        const slot = try b.stackAlloc(16, 16);
+        try b.store8(slot, x, 8);
+        const before = if (first) try b.load8(slot, 8) else NONE;
+        try b.store128(p, try b.load128(.u8x16, slot, 0), 0);
+        try b.ret(if (first) before else try b.load8(slot, 8));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expect(try runSroa(a, &f));
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .load8));
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load128));
+        // The low half was taken for zero, which nothing needs.
+        try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .const_u64));
+    }
 }

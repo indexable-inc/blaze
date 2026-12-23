@@ -1,0 +1,1 @@
+Package { name: "zstd_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [] }

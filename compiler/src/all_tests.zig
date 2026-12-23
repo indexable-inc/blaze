@@ -121,7 +121,6 @@ comptime {
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/inliner.zig");
-    _ = @import("ir/opt/transfers.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
@@ -141,6 +140,7 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
+    _ = @import("ir/opt/transfers.zig");
     _ = @import("ir/opt/validate.zig");
     _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");

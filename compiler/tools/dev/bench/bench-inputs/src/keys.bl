@@ -1,0 +1,12 @@
+//! A million keys of 8 to 31 bytes, letters and digits: how often to go over them, then each with its length before it.
+fn make(scale: u64) -> Vec<u8> {
+    let letters = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rng::SplitMix64::new(31);
+    let mut out = (scale * 8).to_le_bytes().to_vec();
+    for _ in 0..if scale == 0 { 1 } else { 1_000_000 } {
+        let len = 8 + rng.below(24) as u8;
+        out.push(len);
+        for _ in 0..len { out.extend(letters.get(rng.below(36) as usize)); }
+    }
+    out
+}

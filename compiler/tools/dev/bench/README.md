@@ -1,69 +1,59 @@
-# Package comparisons on Apple silicon
+# Blaze against other languages
 
-Use a clean local Blood tree and trusted compiler binaries. The original inventory used
-`anomalyco/blood` revision `41baa1c936a72866a49ec415e667473a18c62909` with Blood 0.0.19.
-Run from the Blaze root after installing `dev` and building Blaze. Keep revisions,
-binary checksums, machine model, coverage, TSV and diagnostics together.
+`dev versus` builds a program in Blaze and one in the other language for every workload, requires the same output from
+both, measures them and prints one table with the worst loss first. Blaze does not win it. The table that a run prints
+is the standing, and no other number here or elsewhere is.
+
+An earlier version of this folder said that Blaze used fewer cycles than Blood on 20 of 20 workloads. **That was
+wrong.** Its programs called one small function in a loop whose input repeats every 8 or 65,536 steps. The optimizer
+computes one period and multiplies, so 15 of the 20 measured how fast a process starts. With input that does not repeat,
+Blaze won 5 of the 17 that could be changed, and two of those because constant input became a table. Those programs are
+gone.
 
 ```sh
-git rev-parse HEAD
-git -C "$BLOOD_TREE" rev-parse HEAD
-shasum -a 256 "$BLOOD" "$BLAZE"
-sysctl -n machdep.cpu.brand_string
-dev pkgbench "$BLOOD_TREE/pkg" >coverage.tsv
-dev pkgbench --strict "$BLOOD_TREE/pkg" "$BLOOD" "$BLAZE" >results.tsv 2>run.log
+dev versus                          # everything; fetches the pinned release of Blood once
+dev versus cli-bwc packages         # some suites
+dev versus --blaze EXE --tsv FILE   # another compiler, and every number behind the table
+dev versus --blaze EXE --runs 1     # a quick round for a new compiler. Nothing counts as won in it.
 ```
 
-Each fixture pairs `NAME.blood` with `NAME.bl`. After an edition change, run
-`dev pkgbench --ours "$BLAZE"` to build and check the Blaze drivers without Blood.
-For syntax or indexing errors, compare `Package.older` with the source package's edition in the root `project.bl`.
+Apple silicon only. The exit code is 0 when every workload was measured and won, so it is 1 today.
 
-Inventory stages the drivers from `packages/` (override with `BLAZE_PACKAGES`) without compiling.
-A fixture covers just its input and operation. Color compares six- and eight-digit CSS hex,
-including an invalid digit. Both sides sum packed big-endian RGBA values, counting rejection
-as zero. The Blaze driver uses the parser from term-api and the decoder from hex.
+## What is compared
 
-Only verified pairs enter the TSV. Every process including warmup must return its fixture's
-expected answer. Each side gets six recorded runs with alternating start order.
-`cycle_samples` records cycles in execution order. See `dev pkgbench --help` for compiler
-flags and measurement scope. A failed fixture causes a nonzero exit even without strict mode.
+Each row in [versus_rows.zig](/compiler/tools/dev/versus_rows.zig) is a whole job: a program that reads its input from
+a file at run time and writes its result.
 
-Strict additionally fails for ties, losses or any package without a fixture. Append one
-fixture name after the compiler paths to restrict the verdict to that workload.
+- **Blood's own suites.** All 27 of its `bench/manifest.json`, with its arguments and its input files byte for byte.
+  Where Blaze has no such program the row says `missing`. A row is never left out.
+- **Packages.** `NAME-job` holds `src/main.bl` and `main.blood`: the same whole file through the public function of our
+  package and of theirs, such as every value of a TOML file as JSON or every block of an LZ4 file decoded.
+- **Substrate.** Jobs that languages are compared by in public: 500 words looked for at once, two hashes over a million
+  keys, an ordered map of 200,000 integers. Blood's side is `std.BTreeMap` for the map. Its library has no search for
+  many words and neither of the two hashes, so those three programs are ours, in Blood, with the same algorithm.
 
-### Scope of the additional pairs
+Blood is 0.0.20, its programs unchanged, built with `--release --opt 3 --lto full`. The checksums are in
+[versus.zig](/compiler/tools/dev/versus.zig). Ours are built with `--opt speed`. Ours are safe Blaze without copies of a
+loop made for speed, and nothing in a program or a package may know the input of a workload.
 
-- `image` reverses the low 1–16 bits of Huffman codes using Blood's image entropy
-  writer and Blaze's DEFLATE tables. The sum weights each result by the input plus one.
-- `lz4` computes XXH32 frame checksums on 0, 1, 3 and 26-byte alphabet prefixes
-  with seed zero. The expected digests come from the pinned LZ4 test vectors.
-- `snappy` masks framing checksums with both halves set to the same 16-bit word.
-  XOR with the input word before summing. This excludes CRC calculation and compression.
-- `regex` sums ASCII word characters across all 128 byte values. Blood's Unicode
-  predicate and Blaze's byte predicate agree in this domain.
-- `vt` sums private-use code points over 32 sweeps of U+0000 through U+10FFFF. Both sides extract the predicate alone. Blood 0.0.19 lacks the zstd interface used elsewhere by the terminal.
-  The runner stages the VT package's `ui.tokens` dependency from the same checkout.
-- `arrow` sums one-based valid row indices for 121–128 row batches with the
-  same 16 bitmap bytes. Both drivers use the original LSB-first readers
-  extracted from Arrow and arrow-ipc. No IPC or array construction is timed.
-- `binfmt` rounds 16-bit file offsets up to powers of two from 1 through 32768.
-  Inputs stay within the domain where both APIs return the same result.
-- `xz` computes the CRC-32 of empty input, `a`, `abc` and `123456789`.
-  This measures short checksums, including a full eight-byte group and tail,
-  using the XZ and DEFLATE implementations.
-- `cbor` widens every non-NaN binary16 pattern to binary64. The sum covers
-  the high 32 bits, which hold all significant bits of these exact conversions.
-  NaN payloads differ between libraries and are outside this comparison.
-- `git` validates eight reference names in the shared domain, including a
-  one-level name, nested paths, a hidden component, repeated slashes and whitespace.
-- `quic` checks the two endpoints of each RFC 9000 integer width, including
-  the 62-bit maximum. Only the length codec runs.
-- `shader` counts LF bytes in four source fragments, including an unterminated
-  line, against the formatter's newline counter.
-- `toml` checks whether eight key segments may be emitted without quoting.
-  The last four workloads weight each result by its input position.
+`bench-inputs NAME SCALE FILE` writes the inputs, the same bytes on every machine.
 
-For one loss, run `dev pkgbench --inspect "$BLOOD_TREE/pkg" "$BLOOD" "$BLAZE" snappy`.
-Stderr gives Blaze/Blood median ratios and the disassembly command for the measured
-binaries. Inspect keeps the named scratch directory including staged sources and logs,
-even on failure. Remove it after inspection. Ordinary runs still clean up.
+## How it is measured
+
+- Both sides must give the same output and exit code at each of three sizes before anything counts.
+- Five runs of each side, alternating, before anything counts as won. The median of each counter by itself.
+- Cycles, instructions and peak memory are those that the system counts for the process. The sandbox that confines both
+  programs starts before the counters.
+- **Too little work** is a failure: each side must spend 20 times the cycles of starting, measured with the least valid
+  input. So is a result that does not grow: twice the input must give at least 1.8 times the instructions.
+- A win needs fewer cycles, fewer instructions, less memory and a smaller program. Blaze wins only if every row does.
+- Wall time is printed and does not decide. On a machine with other work it says who had to wait. Cycles vary there too:
+  repeat a run before a difference under 10% means anything.
+
+## Add a workload
+
+Add the row, the input in `bench-inputs`, and for a pair of packages the folder `NAME-job`. Take the public function that
+a user would call, and check errors as a user would have to. If one side has no such function, take the nearest whole
+job that both have and say so in the row.
+
+[lastcall](/compiler/design/lastcall-bench.md) is a benchmark of its own.
