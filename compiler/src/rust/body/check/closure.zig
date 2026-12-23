@@ -409,7 +409,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
     // What the function around the closure binds is one lifetime here. `'static` stands for it until all are erased.
     const around: []ty.Arg = switch (c.q.kind(c.b.owner)) {
-        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try c.q.signature(c.b.owner)).regions),
+        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try @import("../../types/query.zig").outline(c.q, c.b.owner)).regions),
         else => &.{},
     };
     @memset(around, .of(.region, .re_static));
