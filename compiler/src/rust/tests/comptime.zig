@@ -493,3 +493,56 @@ test "rust.contracts disabled checks still type check the conditions in paramete
         }
     }
 }
+
+const descriptions =
+    \\struct Id(u128);
+    \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Id;
+    \\#[lang="blaze_type_desc"]
+    \\enum TypeDesc { Existing(Id), Record(&'static [Column]), Error(&'static str) }
+    \\struct Column { name: &'static str, ty: TypeDesc }
+    \\impl TypeDesc {
+    \\    const fn of<T>() -> Self { Self::Existing(type_id::<T>()) }
+    \\}
+    \\
+;
+
+test "rust.ext_comptime line descriptions give the same record as a written type in another crate" {
+    const schema = header ++ descriptions ++
+        \\const fn line(s: &'static [u8]) -> Column {
+        \\    let (name, ty) = match s {
+        \\        [n, b':', b' ', b'i', b'3', b'2'] => (*n, TypeDesc::of::<i32>()),
+        \\        [n, b':', b' ', b'b', b'o', b'o', b'l'] => (*n, TypeDesc::of::<bool>()),
+        \\        _ => (0u8, TypeDesc::Error("expected name: type")),
+        \\    };
+        \\    Column { name: match name { b'x' => "x", b'y' => "y", _ => "" }, ty }
+        \\}
+        \\const ROW: TypeDesc = TypeDesc::Record(&[line(b"y: bool"), line(b"x: i32")]);
+        \\pub type Row = const { ROW };
+        \\pub fn score(row: Row) -> i32 {
+        \\    let mut total = 0;
+        \\    inline for f in all(&row) { total += row.[f].weigh(); }
+        \\    total
+        \\}
+    ;
+    const caller =
+        \\#![feature(no_core)] #![no_core] #![no_main]
+        \\extern crate dep;
+        \\fn make() -> { x: i32, y: bool } { { y: true, x: 3 } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    let row: dep::Row = make();
+        \\    let { y, x } = row;
+        \\    if y { dep::score({ x, y }) } else { row.x }
+        \\}
+    ;
+    try @import("programs.zig").expectAcross(schema, caller, .{ .blaze, .blaze }, 103);
+}
+
+test "rust.ext_comptime an existing type keeps its methods through a description" {
+    const user =
+        \\struct Point(i32);
+        \\impl Point { fn read(self) -> i32 { self.0 } }
+        \\fn make() -> const { TypeDesc::of::<Point>() } { Point(42) }
+        \\fn f() -> i32 { make().read() }
+    ;
+    try @import("programs.zig").expectProgramIn(.blaze, header ++ descriptions, user, 42);
+}

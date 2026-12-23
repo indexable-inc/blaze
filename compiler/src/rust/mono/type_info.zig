@@ -293,19 +293,19 @@ const DescError = @import("../types/query.zig").Error;
 const Def = @import("../ids.zig").Def;
 const lower = @import("../items/lower.zig");
 
-fn parts(ts: ty.Types, value: ty.Term) ?[]const ty.Arg {
+fn descriptionParts(ts: ty.Types, value: ty.Term) ?[]const ty.Arg {
     const tree = ts.get(value);
     if (tree != .ct_tree) return null;
     return ts.items(tree.ct_tree.fields);
 }
 
 fn only(ts: ty.Types, value: ty.Term) ?ty.Term {
-    const row = parts(ts, value) orelse return null;
+    const row = descriptionParts(ts, value) orelse return null;
     return if (row.len == 1) row[0].term() else null;
 }
 
 fn textOf(q: anytype, d: Def, value: ty.Term) DescError![]const u8 {
-    const bytes = parts(q.types, only(q.types, value) orelse return q.fail(d, "expected a string reference")) orelse return q.fail(d, "expected a string");
+    const bytes = descriptionParts(q.types, only(q.types, value) orelse return q.fail(d, "expected a string reference")) orelse return q.fail(d, "expected a string");
     const buf = try q.a.alloc(u8, bytes.len);
     defer q.a.free(buf);
     for (bytes, buf) |byte, *out| {
@@ -321,7 +321,7 @@ fn textOf(q: anytype, d: Def, value: ty.Term) DescError![]const u8 {
 pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescError!ty.Term {
     const q = queue.q;
     const ts = queue.ts;
-    const row = parts(ts, value) orelse return q.fail(d, "expected TypeDesc");
+    const row = descriptionParts(ts, value) orelse return q.fail(d, "expected TypeDesc");
     if (row.len != 2) return q.fail(d, "expected a type description variant");
     const tag = ts.get(row[0].term());
     if (tag != .ct_int) return q.fail(d, "invalid type description tag");
@@ -336,11 +336,11 @@ pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescEr
         return queue.type_ids.get(id) orelse q.fail(d, "unknown reflected type identity");
     }
     if (tag.ct_int.w0 != 1) return q.fail(d, "invalid type description variant");
-    const fields = parts(ts, inner) orelse return q.fail(d, "expected a slice of fields");
+    const fields = descriptionParts(ts, inner) orelse return q.fail(d, "expected a slice of fields");
     const columns = try q.a.alloc(lower.Column, fields.len);
     defer q.a.free(columns);
     for (fields, columns, 0..) |item, *column, i| {
-        const pair = parts(ts, item.term()) orelse return q.fail(d, "expected a field description");
+        const pair = descriptionParts(ts, item.term()) orelse return q.fail(d, "expected a field description");
         if (pair.len != 2) return q.fail(d, "expected a field name and type");
         const name = try textOf(q, d, pair[0].term());
         var lexed = try @import("../syntax/lexer.zig").lex(q.a, name);
