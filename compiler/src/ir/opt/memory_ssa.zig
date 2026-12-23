@@ -8,7 +8,7 @@ const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const Memory = @This();
 
-const Base = enum { slot, parameter, unknown };
+const Base = enum { slot, parameter, scoped, unknown };
 
 pub const Access = struct {
     ptr: Id,
@@ -20,6 +20,7 @@ pub const Access = struct {
         const base: Base = switch (f.insts.items(.op)[ptr]) {
             .stack_alloc => if (@as(u64, offset) + width <= f.insts.items(.lhs)[ptr]) .slot else .unknown,
             .param => .parameter,
+            .copy => if (f.borrow(ptr) != null) .scoped else .unknown,
             else => .unknown,
         };
         return .{ .ptr = ptr, .offset = offset, .width = width, .base = base };
@@ -34,13 +35,8 @@ pub const Access = struct {
         // An incoming pointer cannot denote storage in this activation.
 
         if (a.base == .unknown or b.base == .unknown) return true;
-        if (a.base != .parameter or b.base != .parameter) return false;
-        if (f.param_noalias_mask == 0) return true;
-        const i = f.insts.items(.aux)[a.ptr];
-        const j = f.insts.items(.aux)[b.ptr];
-        if (i == j or i >= 32 or j >= 32) return true;
-        const pair = (@as(u32, 1) << @intCast(i)) | (@as(u32, 1) << @intCast(j));
-        return f.param_noalias_mask & pair == 0;
+        if (a.base == .slot or b.base == .slot) return a.base == .scoped or b.base == .scoped;
+        return !f.separate(a.ptr, b.ptr);
     }
 
     pub fn covers(a: Access, b: Access) bool {
@@ -217,6 +213,7 @@ pub const LoopWrites = struct {
             for (blk.inst_start + 1..blk.inst_end - 1) |i| {
                 const op = ops[i];
                 if (op == .memchr) continue;
+                if (op == .call and ssa.Attributes.movable(callees, f, i)) continue;
                 if (!op.isSideEffecting()) continue;
                 if (op == .call) {
                     const target = auxs[i];

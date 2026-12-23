@@ -259,7 +259,7 @@ pub fn coerceFrom(c: anytype, e: E, from: T, to: T, fresh_borrow: bool) anyerror
         const terms = c.ts.items(sig.tys);
         if (sig.flags.is_unsafe or sig.flags.variadic or terms.len != 2 or terms[0].term() != a or terms[1].term() != b) return error.InvalidUnionWiden;
         try calls.bounds(c, e, widen, args);
-        try c.adjust(e, .{ .union_widen = widen }, b);
+        try c.adjust(e, .{ .convert = widen }, b);
         return b;
     }
     if (x == .adt and y == .adt and x.adt.def == y.adt.def) {
@@ -486,9 +486,12 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const xs = c.b.list(r);
             const args = try c.a.alloc(ty.Arg, xs.len);
             const known = if (expected != null and hint.? != .tuple) c.ts.get(try calls.known(c, expected.?)) else hint;
-            const hints: []const ty.Arg = if (known != null and known.? == .tuple) c.ts.items(known.?.tuple.elems) else &.{};
+            const hints: []const ty.Arg = if (known != null and known.? == .tuple and known.?.tuple.names == r.labels) c.ts.items(known.?.tuple.elems) else &.{};
             for (xs, args, 0..) |child, *arg, i| arg.* = .of(.ty, try c.expr(child, if (hints.len == xs.len) hints[i].term() else null));
-            return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args), .names = r.labels } });
+            const actual = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args), .names = r.labels } });
+            if (r.labels != .empty and known != null and known.? == .tuple and known.?.tuple.names != .empty and known.?.tuple.names != r.labels)
+                return c.fault(e, .mismatched_types, actual, try calls.known(c, expected.?));
+            return actual;
         },
         .array => |r| {
             const children = c.b.list(r);
