@@ -5,7 +5,7 @@
 //!
 //! ```ignore
 //! #[blaze_runtime::test(data = files("ledger/head" => b"0\n"))]
-//! fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
+//! fn the_ledger_keeps_what_it_committed(cx: &Cx) -> Result<(), FsError> using data: Dir<ReadWrite>, clock: Clock { .. }
 //!
 //! #[blaze_runtime::test(without(Crashes))]          // a fault kind its folder meets, left out by name
 //! fn a_report_is_rendered(cx: &Cx, out: Out, data: Dir<ReadWrite>) { .. }
@@ -196,6 +196,18 @@ macro_rules! test {
             "(a folder's files, an endpoint, the environment are set up in the attribute: ",
             "`#[blaze_runtime::test(data = files(\"a\" => b\"..\"), api = connect(\"host:443\"))]`)"
         ));
+    };
+    // Bind grants in the capability scope as well as by name. Calls inside
+    // the body can then require them without taking explicit arguments.
+    attr($($arg:tt)*) (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(,)?) $(-> $out:ident $(<$($part:ty),+>)?)?
+        using $($param:ident : $ty:ty),+ $(,)? $body:block
+    ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)+)
+            $(-> $out $(<$($part),+>)?)? { with $($param = $param),+ $body }
+        }
     };
     // A test that names its grants (D109).
     attr($($arg:tt)*) (
