@@ -152,6 +152,7 @@ comptime {
     _ = @import("rust/code/records.zig");
     _ = @import("rust/code/scalar_eval.zig");
     _ = @import("rust/code/slices.zig");
+    _ = @import("rust/code/traces.zig");
     _ = @import("rust/code/virtual.zig");
     _ = @import("rust/code/wide.zig");
     _ = @import("rust/code/width_test.zig");
@@ -310,6 +311,7 @@ comptime {
     _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
+    _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/portable.zig");

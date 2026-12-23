@@ -689,8 +689,9 @@ pub const Rewrite = struct {
         block.terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = key, .value = .zero_sized } }, .args = .{ .start = first, .len = 1 }, .dest = never, .target = null, .unwind = c.unwind } };
     }
 
+    /// Nothing follows a call whose result is of a type without values.
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
-        block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
+        block.terminator = if (c.target) |t| .{ .goto = t } else .unreachable_;
     }
 
     fn fieldOffset(r: *Rewrite, queue: anytype, t: T, args: []const g.Operand) !u64 {

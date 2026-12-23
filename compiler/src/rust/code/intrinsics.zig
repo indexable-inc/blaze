@@ -218,10 +218,10 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const size = (try f.shape(try counted(f.ts, f.table, dest.t, x.t, y.t))).size;
             const p = try f.mem.readPointer(x.address, x.by(8));
             const q = try f.mem.readPointer(y.address, y.by(8));
-            if (p.id != q.id) return error.UnrelatedPointers;
+            if (p.id != q.id or (p.id == 0 and p.offset != q.offset)) return error.UnrelatedPointers;
             const bytes = @as(i128, p.offset) - q.offset;
             if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
-            const n: i64 = @intCast(@divExact(bytes, size));
+            const n = std.math.cast(i64, @divExact(bytes, size)) orelse return error.InvalidPointerDistance;
             try f.write(dest, @as(u64, @bitCast(n)));
         },
         .raw_equal => {
