@@ -1,4 +1,4 @@
-//! The edition of the crate in which a token was written, and the overflow checks of the crate that a body is in.
+//! The edition of the crate in which a token was written, and whether the arithmetic of a body is checked.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const hir = @import("hir.zig");
@@ -22,9 +22,13 @@ pub fn blaze(q: anytype, owner: ids.Def, o: hir.Origin) bool {
     return e.isBlaze();
 }
 
-/// Whether the code of `d` stops where the result of `+` and the like does not fit. A function of the library can take
-/// this from the program it is in.
+/// Whether `+` and the like stop the program in every build where the result does not fit: the rule of the blaze edition.
+pub fn stops(q: anytype, d: ids.Def) bool {
+    return q.db.crates[d.crate].options.edition.isBlaze();
+}
+
+/// Whether they do so in this build. A function of the library can take this from the program it is in.
 pub fn overflows(q: anytype, d: ids.Def) bool {
     if (comptime !known(@TypeOf(q))) return false;
-    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
+    return stops(q, d) or q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
 }

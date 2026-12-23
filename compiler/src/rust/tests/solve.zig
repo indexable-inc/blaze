@@ -126,8 +126,7 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
-const In = struct { standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false };
+const In = struct { standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
     const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;

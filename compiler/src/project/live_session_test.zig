@@ -8,6 +8,8 @@ const S = []const u8;
 const Entry = *const fn ([*]const [*]u8, *live.Report) callconv(.c) u32;
 
 const Trial = struct {
+    const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+
     tmp: t.TmpDir,
     arena: std.heap.ArenaAllocator,
     session: live.Session,
@@ -16,7 +18,7 @@ const Trial = struct {
     shown: ?[]u8 = null,
 
     fn init() !Trial {
-        if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+        if (!supported) return error.SkipZigTest;
         var tmp = t.tmpDir(.{});
         errdefer tmp.cleanup();
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -26,6 +28,7 @@ const Trial = struct {
     }
 
     fn deinit(s: *Trial) void {
+        if (!supported) return;
         while (s.images.pop()) |handle| std.debug.assert(std.c.dlclose(handle) == 0);
         s.session.deinit();
         s.arena.deinit();
@@ -37,6 +40,7 @@ const Trial = struct {
     }
 
     fn limited(s: *Trial, text: S, expected: ?S, limit: usize, transient: bool) !void {
+        if (!supported) return error.SkipZigTest;
         const next = switch (try s.session.add(text)) {
             .faults => |faults| {
                 for (faults) |f| std.debug.print("cell {d} ({s}) {s}\n", .{ f.cell, text, f.message });

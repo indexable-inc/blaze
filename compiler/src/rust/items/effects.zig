@@ -51,7 +51,7 @@ fn read(q: anytype, d: Def) !Attributes {
                 result.footprint = std.meta.stringToEnum(effect.Footprint, q.text(words.at(i + 1))) orelse return error.GapEffectArguments;
                 try trustReason(q, words, i + 3, tags[3..]);
             },
-            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect => return error.GapEffectArguments,
+            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect, .module => return error.GapEffectArguments,
         }
     }
     return result;

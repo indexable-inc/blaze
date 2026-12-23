@@ -118,6 +118,16 @@ pub const Given = struct { call: hir.Expr, value: hir.Expr };
 pub const MemberGoal = struct { at: hir.Expr, pred: ty.Term };
 
 pub const Typed = struct {
+    /// The field index belongs to the receiver after autoderef. Tuples have no definition.
+    pub fn fieldDef(t: *const Typed, types: ty.Types, q: anytype, i: usize, receiver: hir.Expr) !?Def {
+        if (t.resolution[i] != .field) return null;
+        const r = @backingInt(receiver);
+        const end = t.adjust_at[r + 1];
+        const base = if (end == t.adjust_at[r]) t.expr_ty[r] else t.adjusts[end - 1].target;
+        if (types.tag(base) != .adt) return null;
+        return (try q.adt(types.get(base).adt.def)).variants[0].fields[t.resolution[i].field];
+    }
+
     /// What an instance replaced the owner's generics with.
     args: ty.List = .no_args,
     expr_ty: []const ty.Ty,
@@ -133,6 +143,9 @@ pub const Typed = struct {
     /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.
     pat_derefs: []const []const ty.Ty,
     pat_resolution: []const Resolution,
+    /// Indices within the checked variant, in HIR field_inits then field_pats order.
+    /// An unvisited label has no index.
+    label_indices: []const u32 = &.{},
     /// For `bind` patterns.
     pat_mode: []const BindingMode,
     ty_nodes: []const ty.Ty,
@@ -273,7 +286,7 @@ pub const Code = enum(u16) {
     named_destructor = 40,
     // blaze edition rules have no rustc number.
     wildcard_enum_arm = 60001,
-    // 60002 to 60004 are flow faults.
+    // 60002 to 60004 and 60017 are flow faults.
     write_the_type = 60005,
     no_such_member = 60006,
     /// A `with` scope names an impl that a goal inside it does not use.

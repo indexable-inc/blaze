@@ -2,8 +2,8 @@
 //! flow graphs that code generation reads, with the caller's own type parameters where it has some, and settled once.
 //! A callee that nobody can name gives "unknown", never "does not".
 //!
-//! Not counted: cleanup after a panic, the text that a panic prints, overflow checks (they are facts of the item that has
-//! the operation), and what a constant does while the compiler evaluates it.
+//! Not counted: cleanup after a panic, the text that a panic prints, overflow checks of Rust's editions (they are
+//! facts of the item that has the operation), and what a constant does while the compiler evaluates it.
 const std = @import("std");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
@@ -14,6 +14,7 @@ const glue = @import("../glue.zig");
 const intrinsics = @import("../intrinsics.zig");
 const dispatch = @import("../dispatch.zig");
 const mono = @import("mod.zig");
+const editions = @import("../../body/written.zig");
 const flow = @import("../../flow/effects.zig");
 const settle = @import("graph.zig").settle;
 const row = @import("../../effect.zig");
@@ -42,6 +43,31 @@ pub const Node = enum(u32) { _ };
 pub const Called = struct { term: T, env: T };
 /// What a function does by itself, and what it calls and ends.
 pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node };
+/// What the body of one function does. `bits` are what `Rows` has no word for: loops, shared state and suspension.
+pub const Own = struct {
+    rows: Rows = .{},
+    bits: row.Row = 0,
+    /// What a caller does not hear of, because the source vouches for it.
+    trusted: row.Row = 0,
+    /// The caller chose what runs here, so it is no effect of the generic function that asks.
+    given: bool = false,
+    /// Not all that it calls is known, so it can also call what it was given.
+    lost: bool = false,
+    /// Its number in `Effects.program`, which then says all of it.
+    vertex: ?u32 = null,
+
+    /// All of it as one row.
+    pub fn whole(own: Own) row.Row {
+        const said: Signature = .from(own.rows, own.bits);
+        return if (said.unknown) row.all else said.bits;
+    }
+};
+/// `world`: what it does to the outside, kept from run to run. `signature`: its row, over unwind edges too.
+/// `contract`: the same as `effects/mod.zig` counts it, for what a definition promises: see `own.zig`.
+/// Only `world` counts what a value of a type parameter does as unknown. The others leave it to the caller.
+const Question = enum { world, signature, contract };
+/// The functions that a program already has. `contract` follows only those whose types name a parameter.
+pub const Program = struct { context: *anyopaque, find: *const fn (*anyopaque, T) A.Error!?u32 };
 
 /// What an earlier run said of a function, by a name that means the same in each run. `world/keep.zig` is one.
 pub const Memo = struct {
@@ -84,24 +110,28 @@ pub const Signature = struct {
 pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.solve.Cache, term: T, bounds: ?Def, filter: ?flow.Filter) anyerror!Signature {
     var arena: std.heap.ArenaAllocator = .init(backing);
     defer arena.deinit();
-    var extra: row.Row = 0;
     var ask: Effects = .{
         .a = arena.allocator(),
         .q = q,
         .ts = ts,
         .cache = cache,
         .keep = null,
-        .signature = &extra,
+        .question = .signature,
         .filter = filter,
     };
     // A recursive call runs the entire closure, even when the root only asks about one expression.
     const root = if (filter != null)
         try ask.new(.{ .term = try types.fold.erase(ts, term), .env = .no_args }, null)
+    else if (bounds) |d|
+        try ask.definition(d)
     else
-        try ask.node(term, if (bounds) |d| try ask.given(d) else T.no_args);
+        try ask.node(term, T.no_args);
     const found = (try ask.finish(backing))[@backingInt(root)];
+    const bits = try ask.a.alloc(row.Row, ask.owns.items.len);
+    for (bits, ask.owns.items) |*to, own| to.* = own.bits;
+    const extra = try settle(row.Row, ask.a, ask.starts.items, ask.edges.items, bits, row.cycle);
 
-    return .from(found, extra);
+    return .from(found, extra[@backingInt(root)]);
 }
 
 pub fn instanceRow(queue: anytype, def: Def, args: T) !row.Row {
@@ -120,9 +150,13 @@ pub const Effects = struct {
     ts: ty.Types,
     cache: *types.solve.Cache,
     keep: ?Memo,
-    /// For a single signature, also follow unwind edges and collect Blaze's
-    /// effects outside the world schema. World records do not cache these.
-    signature: ?*row.Row = null,
+    /// World records do not cache what a signature adds.
+    question: Question = .world,
+    program: ?Program = null,
+    /// Calls from the first to the second that happen only when the caller picks a certain type.
+    special: std.ArrayList([2]u32) = .empty,
+    /// Bodies that traits give, asked about themselves.
+    bodies: Map(Node, void) = .empty,
     filter: ?flow.Filter = null,
     /// Of those that no other run can name, or all where nothing is kept.
     numbers: Map(Key, Node) = .empty,
@@ -130,6 +164,9 @@ pub const Effects = struct {
     /// By number. Null for one that only an earlier run called so far.
     keys: std.ArrayList(?Key) = .empty,
     names: std.ArrayList(?u128) = .empty,
+    /// Of those that `follow` has seen. The edges of number `i` go from `starts[i]` to `starts[i + 1]`.
+    owns: std.ArrayList(Own) = .empty,
+    starts: std.ArrayList(usize) = .empty,
     edges: std.ArrayList(u32) = .empty,
     /// Whether a function without arguments says no when no checks for debugging are on.
     asks: Map(Def, bool) = .empty,
@@ -202,6 +239,18 @@ pub const Effects = struct {
         return @fromBackingInt(@as(u32, @intCast(e.keys.items.len - 1)));
     }
 
+    /// The definition `d` with its parameters open. The body that a trait gives a method is a function of its own here: a
+    /// call of that method runs what the type has, which only the caller knows.
+    pub fn definition(e: *Effects, d: Def) !Node {
+        const term = try e.q.typeOf(d);
+        const env = try e.given(d);
+        const parent = e.q.parent(d) orelse return e.node(term, env);
+        if (e.q.kind(parent) != .trait) return e.node(term, env);
+        const own = try e.new(.{ .term = try types.fold.erase(e.ts, term), .env = env }, null);
+        try e.bodies.put(e.a, own, {});
+        return own;
+    }
+
     /// How a `t` ends. A type parameter does not say what its destructor does.
     pub const Ending = union(enum) { nothing, unknown, node: Node };
     pub fn ending(e: *Effects, scratch: A, given_: T, env: T, end: glue.End) !Ending {
@@ -209,8 +258,15 @@ pub const Effects = struct {
         var table = types.infer.Table.codegen(scratch, e.ts);
         defer table.deinit();
         var solver = Solver.init(e.q, &table, e.cache, env);
-        const owed = types.select.needsDrop(&solver, t) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
+        const owed = glue.owes(&solver, t, e.form()) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
         return if (owed) .{ .node = try e.node(try glue.item(e.ts, e.q, t, end), env) } else .nothing;
+    }
+
+    fn form(e: *const Effects) glue.Form {
+        return switch (e.question) {
+            .world => .closed,
+            .signature, .contract => .open,
+        };
     }
 
     /// What is known of the type parameters of `d`.
@@ -334,23 +390,25 @@ pub const Effects = struct {
         };
     }
 
-    /// Follows every function that has a number. By number.
-    pub fn finish(e: *Effects, backing: A) ![]const Rows {
+    /// Lists what every function that has a number does by itself and calls.
+    pub fn follow(e: *Effects, backing: A) !void {
         var arena: std.heap.ArenaAllocator = .init(backing);
         defer arena.deinit();
-        var yes: std.ArrayList(Row) = .empty;
-        var perhaps: std.ArrayList(Row) = .empty;
-        var starts: std.ArrayList(usize) = .empty;
-        var i: usize = 0;
-        while (i < e.keys.items.len) : (i += 1) {
+        if (e.starts.items.len == 0) try e.starts.append(e.a, 0);
+        while (e.owns.items.len < e.keys.items.len) {
+            const i = e.owns.items.len;
             _ = arena.reset(.retain_capacity);
-            try starts.append(e.a, e.edges.items.len);
-            var own: Rows = .{};
+            var own: Own = .{};
             const name = if (i < limit) e.names.items[i] else null;
             if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {
-                own = .{ .yes = f.yes, .perhaps = f.perhaps };
+                own.rows = .{ .yes = f.yes, .perhaps = f.perhaps };
                 for (f.calls) |n| try e.edges.append(e.a, @backingInt(n));
-            } else if (i >= limit) own.perhaps = all else {
+            } else if (i >= limit) {
+                own.rows.perhaps = all;
+                own.lost = true;
+            } else if (try e.placed(i)) |vertex| {
+                own.vertex = vertex;
+            } else {
                 var table = types.infer.Table.codegen(arena.allocator(), e.ts);
                 defer table.deinit();
                 const key = e.keys.items[i] orelse blk: {
@@ -358,34 +416,47 @@ pub const Effects = struct {
                     break :blk Key{ .term = x.term, .env = x.env };
                 };
                 if (e.q.reads) |r| r.open();
-                var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .rows = &own };
+                var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .own = &own };
                 if (i == 0) one.filter = e.filter;
                 const failed = one.named(key.term);
                 const from: @import("../../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
                 // A signature consumes every reachable body directly, outside world records.
-                if (e.signature != null) if (e.q.reads) |r| r.touch(from);
+                if (e.question != .world) if (e.q.reads) |r| r.touch(from);
                 failed catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => own.perhaps = all,
+                    else => {
+                        own.rows.perhaps = all;
+                        own.lost = true;
+                    },
                 };
                 if (name) |x| {
-                    const calls: []const Node = @ptrCast(e.edges.items[starts.items[i]..]);
-                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.yes, .perhaps = own.perhaps, .calls = calls });
+                    const calls: []const Node = @ptrCast(e.edges.items[e.starts.items[i]..]);
+                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.rows.yes, .perhaps = own.rows.perhaps, .calls = calls });
                 }
             }
-            try yes.append(e.a, own.yes);
-            try perhaps.append(e.a, own.perhaps);
+            try e.owns.append(e.a, own);
+            try e.starts.append(e.a, e.edges.items.len);
         }
-        try starts.append(e.a, e.edges.items.len);
-        if (e.signature) |bits| {
-            const empty = try arena.allocator().alloc(row.Row, i);
-            @memset(empty, 0);
-            const cycles = try settle(row.Row, arena.allocator(), starts.items, e.edges.items, empty, row.cycle);
-            bits.* |= cycles[0];
+    }
+
+    fn placed(e: *Effects, i: usize) !?u32 {
+        const p = e.program orelse return null;
+        const key = e.keys.items[i].?;
+        return if (key.env == T.no_args) p.find(p.context, key.term) else null;
+    }
+
+    /// Follows every function that has a number. By number.
+    pub fn finish(e: *Effects, backing: A) ![]const Rows {
+        try e.follow(backing);
+        const out = try e.a.alloc(Rows, e.owns.items.len);
+        const yes = try e.a.alloc(Row, out.len);
+        const perhaps = try e.a.alloc(Row, out.len);
+        for (e.owns.items, yes, perhaps) |own, *x, *y| {
+            x.* = own.rows.yes;
+            y.* = own.rows.perhaps;
         }
-        const out = try e.a.alloc(Rows, i);
-        const can = try settle(Row, e.a, starts.items, e.edges.items, yes.items, 0);
-        const could = try settle(Row, e.a, starts.items, e.edges.items, perhaps.items, 0);
+        const can = try settle(Row, e.a, e.starts.items, e.edges.items, yes, 0);
+        const could = try settle(Row, e.a, e.starts.items, e.edges.items, perhaps, 0);
         for (out, can, could) |*to, x, y| to.* = .{ .yes = x, .perhaps = y & ~x };
         return out;
     }
@@ -397,17 +468,157 @@ const One = struct {
     a: A,
     solver: Solver,
     env: T,
-    rows: *Rows,
+    own: *Own,
     filter: ?flow.Filter = null,
 
     fn unknown(o: *One) void {
-        o.rows.perhaps = all;
+        o.own.rows.perhaps = all;
+    }
+
+    /// Nobody here can say what it calls.
+    fn lose(o: *One) void {
+        o.own.lost = true;
+        o.unknown();
+    }
+
+    /// Whether a call of `f` asks an object, though an impl for all types would fit it too.
+    fn objects(o: *One, f: Item) !bool {
+        const args = o.e.ts.items(f.args);
+        if (args.len == 0 or args[0].sort != .ty or o.e.ts.tag(args[0].term()) != .dynamic) return false;
+        for ((try types.select.vtable(&o.solver, o.a, args[0].term())).methods) |m| if (m.def == f.def) return true;
+        return false;
+    }
+
+    /// Whether only the caller of the generic function knows which type `t` is.
+    fn theirs(o: *One, t: T) !bool {
+        const ts = o.e.ts;
+        if (o.e.question == .world or !ts.flags(t).has_param) return false;
+        if (ts.tag(t) == .param) return true;
+        if (ts.tag(t) != .alias) return false;
+        const alias = ts.get(t).alias;
+        return switch (alias.kind) {
+            // One that an impl here defines has a value. A bound hides it.
+            .projection => {
+                var value = t;
+                return (try o.solver.normalize(&value)).status == .yes and value == t;
+            },
+            .opaque_ => {
+                const owner = @import("../../types/query.zig").definer(o.e.q, alias.def) orelse return false;
+                const parent = o.e.q.parent(owner) orelse return false;
+                return o.e.q.kind(parent) == .trait and try o.theirs(ts.items(alias.args)[0].term());
+            },
+            .inherent, .free => false,
+        };
+    }
+
+    /// Whether the caller chooses the impl of `tr` that `args` begin with. What a pointer calls has no name for it either.
+    fn chosen(o: *One, tr: Def, args: T) !bool {
+        const ts = o.e.ts;
+        const own = try @import("../../types/query.zig").front(o.e.q, ts, tr, args);
+        if (o.e.question == .world or !ts.flags(own).has_param) return false;
+        const self = ts.items(own)[0].term();
+        if (ts.tag(self) == .fn_ptr or ts.tag(self) == .dynamic) return false;
+        return try o.theirs(self) or try o.solver.bounded(tr, own);
+    }
+
+    /// What a method that the caller chose can do with the types that this function chose for it: end a value, and call all
+    /// that its bounds name. In `items.each(|x| read(x))` the closure is code of this function, whoever `items` is.
+    fn handed(o: *One, f: Item) !void {
+        const generics = try o.e.q.generics(f.def);
+        const args = o.e.ts.items(f.args);
+        var some = false;
+        for (generics.own, generics.start..) |p, i| if (p.sort == .ty and !try o.theirs(args[i].term())) {
+            some = true;
+            try o.ended(args[i].term(), .whole);
+        };
+        var seen: Promises = .empty;
+        if (some) try o.promised(try o.e.q.predicates(f.def), f.args, &seen);
+    }
+
+    /// Bounds whose methods an unknown function can call.
+    const Promises = Map(struct { trait: Def, args: T }, void);
+    const most_promises = 64;
+    fn promised(o: *One, bounds: []const T, args: T, seen: *Promises) anyerror!void {
+        const ts = o.e.ts;
+        for (bounds) |p| if (ts.tag(p) == .is_trait) {
+            const bound = ts.get(p).is_trait;
+            if (bound.polarity == .positive) try o.promise(bound.trait, try o.instance(bound.args, args), seen);
+        };
+    }
+
+    fn promise(o: *One, tr: Def, args: T, seen: *Promises) anyerror!void {
+        const ts = o.e.ts;
+        const q = o.e.q;
+        for (ts.items(args)) |arg| {
+            if (arg.sort == .ty and !try o.theirs(arg.term())) break;
+        } else return;
+        if ((try seen.getOrPut(o.a, .{ .trait = tr, .args = args })).found_existing) return;
+        if (seen.count() > most_promises) return o.lose();
+        // Those above it.
+        try o.promised(try q.predicates(tr), args, seen);
+        for (q.children(tr)) |m| {
+            const kind = q.kind(m);
+            if (kind == .assoc_fn) {
+                const all_args, const open = try o.anyOf(m, args);
+                if (try o.impossible(m, all_args)) continue;
+                var env = o.env;
+                if (open) {
+                    var known_here: std.ArrayList(ty.Arg) = .empty;
+                    try known_here.appendSlice(o.a, ts.items(o.env));
+                    for (try q.predicates(m)) |p| try known_here.append(o.a, .of(.ty, try types.fold.substErase(ts, p, all_args)));
+                    env = try ts.list(known_here.items);
+                }
+                const item = try ts.make(.{ .fn_def = .{ .def = m, .args = all_args } });
+                try o.e.edges.append(o.e.a, @backingInt(try o.e.node(item, env)));
+            } else if (kind == .assoc_type) {
+                const all_args, const open = try o.anyOf(m, args);
+                if (open) return o.lose();
+                const value = try o.instance(try ts.make(.{ .alias = .{ .kind = .projection, .def = m, .args = all_args } }), T.no_args);
+                try o.ended(value, .whole);
+                try o.promised(try q.itemBounds(m), all_args, seen);
+            }
+        }
+    }
+
+    /// `args` of a trait, then parameters for what its item `m` adds, which nobody else has. And whether it adds a type or a value.
+    fn anyOf(o: *One, m: Def, args: T) !struct { T, bool } {
+        const ts = o.e.ts;
+        const own = (try o.e.q.generics(m)).own;
+        if (own.len == 0) return .{ args, false };
+        var list: std.ArrayList(ty.Arg) = .empty;
+        try list.appendSlice(o.a, ts.items(args));
+        var open = false;
+        for (own) |p| {
+            const index: u32 = @intCast(fresh + list.items.len);
+            open = open or p.sort != .region;
+            try list.append(o.a, .of(p.sort, switch (p.sort) {
+                .region => .re_erased,
+                .ty => try ts.make(.{ .param = .{ .index = index, .name = p.name } }),
+                .const_ => try ts.make(.{ .ct_param = .{ .index = index, .name = p.name } }),
+            }));
+        }
+        return .{ try ts.list(list.items), open };
+    }
+    /// Past every parameter that a definition has.
+    const fresh = 1 << 20;
+
+    /// Whether `m` asks for what the types do not have, as `max` does of items without an order.
+    fn impossible(o: *One, m: Def, args: T) !bool {
+        const ts = o.e.ts;
+        for (try o.e.q.predicates(m)) |p| if (ts.tag(p) == .is_trait) {
+            const bound = ts.get(p).is_trait;
+            const of = try types.fold.substErase(ts, bound.args, args);
+            const self = ts.items(of)[0].term();
+            if (ts.tag(self) == .param) continue;
+            if ((try o.solver.prove(try o.solver.traitGoal(bound.trait, of))).status == .no) return true;
+        };
+        return false;
     }
 
     fn known(o: *One, symbol: []const u8) void {
         const x = symbols.of(symbol) orelse return o.unknown();
-        o.rows.yes |= x.yes.bits.mask;
-        o.rows.perhaps |= x.perhaps.bits.mask;
+        o.own.rows.yes |= x.yes.bits.mask;
+        o.own.rows.perhaps |= x.perhaps.bits.mask;
     }
 
     fn edge(o: *One, def: Def, args: T) !void {
@@ -421,55 +632,90 @@ const One = struct {
     fn ended(o: *One, t: T, how: glue.End) !void {
         switch (try o.e.ending(o.a, t, o.env, how)) {
             .nothing => {},
-            .unknown => o.unknown(),
+            .unknown => o.lose(),
             .node => |n| try o.e.edges.append(o.e.a, @backingInt(n)),
         }
     }
 
     /// An explicit row bounds a call across a boundary with no visible implementation.
     fn written(o: *One, d: Def, foreign: bool) !bool {
-        const bits = o.e.signature orelse return false;
+        if (o.e.question != .signature) return false;
         const q = o.e.q;
         const range = q.node(d).item_fn.effects;
         if (range.start == range.end) return false;
-        bits.* |= (try mono.declaration(q, d, foreign)).allowed;
+        o.own.bits |= (try mono.declaration(q, d, foreign)).allowed;
         return true;
     }
 
     fn function(o: *One, f: Item) anyerror!void {
         const q = o.e.q;
-        if (f.def.isMade()) return o.unknown();
+        if (f.def.isMade()) return o.lose();
         q.read(f.def, .shell);
         switch (q.kind(f.def)) {
             // It puts its arguments into a value.
             .constructor => return,
             .closure => return o.closure(f.def, f.args),
             .fn_, .assoc_fn => {},
-            else => return o.unknown(),
+            else => return o.lose(),
         }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
         if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.def, f.args);
-        const contract = try mono.declaration(q, f.def, false);
-        // Only a promise about everything is taken here: this reader has no mask per effect.
-        if (contract.trusted | row.cycle == row.all) return;
-        const said = contract.seeds;
-        if (said != 0) {
+        const said = try mono.declaration(q, f.def, false);
+        if (o.e.question == .contract) {
+            // The program can define another one in its place.
+            if (q.kind(f.def) == .fn_ and dispatch.linkage(q, f.def) != .external) return o.lose();
+            o.own.bits |= said.seeds;
+            o.own.trusted = said.trusted;
+            if (said.seeds != 0) return;
+        } else if (said.trusted | row.cycle == row.all) {
+            // Only a promise about everything is taken here: these readers have no mask per effect.
+            return;
+        } else if (said.seeds != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
-            if (said & row.bit(.panic) != 0) o.rows.yes |= bit(.panics);
-            if (said & row.bit(.alloc) != 0) o.rows.yes |= bit(.allocates);
+            if (said.seeds & row.bit(.panic) != 0) o.own.rows.yes |= bit(.panics);
+            if (said.seeds & row.bit(.alloc) != 0) o.own.rows.yes |= bit(.allocates);
             return;
         }
-        const parent = q.parent(f.def) orelse return o.unknown();
+        const parent = q.parent(f.def) orelse return o.lose();
         switch (q.kind(parent)) {
             .foreign_mod => {
+                if (o.e.question == .contract) {
+                    o.own.bits |= (try mono.declaration(q, f.def, true)).allowed;
+                    o.own.trusted = 0;
+                    return;
+                }
                 if (try o.written(f.def, true)) return;
                 return o.known(try dispatch.linkName(q, f.def));
             },
-            .trait => {
-                const from = try o.solver.provider(f.def, f.args) orelse {
+            .trait => given: {
+                if (o.e.question != .world and try o.objects(f)) {
+                    if (try o.written(f.def, false)) return;
+                    return o.unknown();
+                }
+                const found = o.solver.provider(f.def, f.args) catch |err| {
+                    if (err != error.AmbiguousImpl or o.e.question == .world) return err;
+                    // A specialized impl can fit too, once the caller has chosen the types.
+                    var several: std.ArrayList(Solver.Body) = .empty;
+                    if (!try o.solver.providers(f.def, f.args, &several)) return err;
+                    for (several.items) |x| {
+                        if (!x.special) {
+                            try o.edge(x.from.def, x.from.args);
+                            continue;
+                        }
+                        const to = try o.e.node(try o.e.ts.make(.{ .fn_def = .{ .def = x.from.def, .args = x.from.args } }), o.env);
+                        try o.e.special.append(o.e.a, .{ @intCast(o.e.owns.items.len), @backingInt(to) });
+                    }
+                    return;
+                };
+                const from = found orelse {
                     if (o.e.ts.tag(o.e.ts.items(f.args)[0].term()) == .dynamic) {
                         if (try o.written(f.def, false)) return;
                         return o.unknown();
+                    }
+                    if (o.e.bodies.contains(@fromBackingInt(@intCast(o.e.owns.items.len)))) break :given;
+                    if (try o.chosen(parent, f.args)) {
+                        o.own.given = true;
+                        return o.handed(f);
                     }
                     return o.language(parent, f);
                 };
@@ -477,10 +723,10 @@ const One = struct {
             },
             else => {},
         }
-        if (!hasBody(q.db.crates[f.def.crate], f.def, q.kind(f.def))) return o.unknown();
+        if (!hasBody(q.db.crates[f.def.crate], f.def, q.kind(f.def))) return o.lose();
         switch ((try flows.stored.graph(q, f.def, false)).*) {
             .family => |family| try o.scan(&try family.body.body(o.a), f.args),
-            .fault, .refused => o.unknown(),
+            .fault, .refused => o.lose(),
         }
     }
 
@@ -489,13 +735,13 @@ const One = struct {
         const ts = o.e.ts;
         const q = o.e.q;
         const args = ts.items(f.args);
-        const lang = q.langOf(tr) orelse return o.unknown();
+        const lang = q.langOf(tr) orelse return o.lose();
         const self = args[0].term();
         switch (lang) {
             .clone => {
-                const copy = q.lang(.copy) orelse return o.unknown();
+                const copy = q.lang(.copy) orelse return o.lose();
                 if ((try o.solver.prove(try o.solver.traitGoal(copy, try ts.list(args[0..1])))).status == .yes) return;
-                if (ts.tag(self) != .tuple) return o.unknown();
+                if (ts.tag(self) != .tuple) return o.lose();
                 for (ts.items(ts.get(self).tuple.elems)) |x| try o.edge(f.def, try ts.list(&.{x}));
             },
             .@"fn", .fn_mut, .fn_once => switch (ts.get(self)) {
@@ -506,27 +752,28 @@ const One = struct {
                     if (lang == .fn_once and (try q.callable(x.def)).kind != .fn_once)
                         try o.ended(self, .whole);
                 },
-                else => o.unknown(),
+                .fn_ptr => o.unknown(),
+                else => o.lose(),
             },
-            else => o.unknown(),
+            else => o.lose(),
         }
     }
 
     fn closure(o: *One, d: Def, args: T) !void {
         const q = o.e.q;
-        var owner = q.parent(d) orelse return o.unknown();
-        while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return o.unknown();
+        var owner = q.parent(d) orelse return o.lose();
+        while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return o.lose();
         const family = switch ((try flows.stored.graph(q, owner, false)).*) {
             .family => |x| x,
-            .fault, .refused => return o.unknown(),
+            .fault, .refused => return o.lose(),
         };
         var found: ?*const flows.stored.Stored = null;
         for (family.children) |*child| if (child.head.owner == d and child.head.frame == null) {
             // The copies of an `inline for` share it.
-            if (found != null) return o.unknown();
+            if (found != null) return o.lose();
             found = child;
         };
-        const body = found orelse return o.unknown();
+        const body = found orelse return o.lose();
         try o.scan(&try body.body(o.a), try @import("../../types/query.zig").front(q, o.e.ts, owner, args));
     }
 
@@ -534,6 +781,12 @@ const One = struct {
     fn end(o: *One, args: T) !void {
         const ts = o.e.ts;
         const given = ts.items(args);
+        if (try o.theirs(given[0].term())) {
+            o.own.given = true;
+            return;
+        }
+        // The table of the object says how it ends.
+        if (ts.tag(given[0].term()) == .dynamic) return o.unknown();
         const self = try ts.make(.{ .ref = .{ .ty = given[0].term(), .mutability = .mut, .region = .re_erased } });
         const item = o.e.q.lang(.drop_glue).?;
         const origin = dispatch.definitionSite(o.e.q, item).origin;
@@ -555,7 +808,7 @@ const One = struct {
             .asms = &.{},
             .annotations = &.{},
         };
-        try o.scan(&try glue.expand(o.a, ts, &o.solver, &body, if (given.len == 2) .shell else .whole), T.no_args);
+        try o.scan(&try glue.expandAs(o.a, ts, &o.solver, &body, if (given.len == 2) .shell else .whole, o.e.form()), T.no_args);
     }
 
     const Calls = struct {
@@ -563,7 +816,7 @@ const One = struct {
         args: T,
 
         pub fn seed(c: Calls, effect: row.Effect) void {
-            c.one.e.signature.?.* |= row.bit(effect);
+            c.one.own.bits |= row.bit(effect);
         }
 
         pub fn call(c: Calls, op: g.Operand) !void {
@@ -577,11 +830,25 @@ const One = struct {
             const all_types = c.ts();
             const t = try g.operandType(all_types, body.locals, body.projections, op);
             if (all_types.tag(t) == .fn_ptr and all_types.field(all_types.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
+            // The type alone says which function runs, so the value may come from anywhere.
+            if (c.one.e.question != .world and all_types.tag(t) == .fn_def and !(op == .constant and op.constant.value == .assembly))
+                return c.call(.{ .constant = .{ .ty = t, .value = .zero_sized } });
             try c.call(op);
+        }
+
+        /// What the failed assertion calls. A signature says only that it panics.
+        pub fn asserted(c: Calls, message: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !void {
+            if (c.one.e.question == .contract) try c.one.edge(try dispatch.failed(c.one.e.q, message), T.no_args);
         }
 
         pub fn ts(c: Calls) ty.Types {
             return c.one.e.ts;
+        }
+        /// Code moves the parts of a wrapped pointer one by one, and casts some.
+        pub fn rebuilds(c: Calls, t: T) !bool {
+            if (c.one.e.question != .contract) return false;
+            const made = try c.whole(t) orelse return true;
+            return c.ts().tag(made) != .ref and c.ts().tag(made) != .ptr;
         }
         pub fn isNonNull(c: Calls, d: Def) bool {
             return c.one.e.q.langOf(d) == .non_null;
@@ -604,7 +871,7 @@ const One = struct {
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
         const calls: Calls = .{ .one = o, .args = args };
-        if (o.e.signature != null) return flow.scanFiltered(o.a, body, calls, o.filter);
+        if (o.e.question != .world) return flow.scanFiltered(o.a, body, calls, o.filter);
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
@@ -612,10 +879,14 @@ const One = struct {
             .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
-                    o.rows.yes |= bit(.panics);
+                    o.own.rows.yes |= bit(.panics);
+                },
+                // Only some builds have them in Rust's editions.
+                .overflow, .overflow_neg => if (!body.owner.isMade() and editions.stops(o.e.q, body.owner) and !try certain.holds(n, x)) {
+                    o.own.rows.yes |= bit(.panics);
                 },
                 // Only some builds have them.
-                .overflow, .overflow_neg, .misaligned, .null_pointer, .invalid_enum => {},
+                .misaligned, .null_pointer, .invalid_enum => {},
             },
             .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .yield, .false_edge, .false_unwind => {},
         };
@@ -638,30 +909,49 @@ const One = struct {
         const kind = o.e.ts.get(t);
         if (kind == .fn_def) return o.edge(kind.fn_def.def, kind.fn_def.args);
         if (kind == .closure) return o.edge(kind.closure.def, kind.closure.args);
-        o.unknown();
+        if (try o.theirs(t)) {
+            o.own.given = true;
+            return;
+        }
+        o.lose();
     }
 
     fn intrinsic(o: *One, rule: intrinsics.Rule, def: Def, args: T) !void {
         switch (rule) {
             .code_run => {
                 // Even calls eliminated by the library count toward the caller's contract.
-                o.rows.yes |= bit(.panics);
+                o.own.rows.yes |= bit(.panics);
                 const ts = o.e.ts;
                 const given = ts.items(args);
-                if ((given.len != 4 and given.len != 5) or given[0].sort != .ty or given[1].sort != .ty) return o.unknown();
+                if ((given.len != 4 and given.len != 5) or given[0].sort != .ty or given[1].sort != .ty) return o.lose();
                 try o.callableEdge(given[0].term());
-                const words_item = try programItem(o.e.q, ts, def, .assoc_type, "Words") orelse return o.unknown();
+                const words_item = try programItem(o.e.q, ts, def, .assoc_type, "Words") orelse return o.lose();
                 const projection = try ts.make(.{ .alias = .{ .kind = .projection, .def = words_item, .args = try ts.list(&.{given[1]}) } });
-                const words = ts.get(try o.instance(projection, T.no_args));
-                if (words != .tuple) return o.unknown();
-                for (ts.items(words.tuple.elems)) |word| try o.callableEdge(word.term());
+                const words = try o.instance(projection, T.no_args);
+                if (ts.tag(words) != .tuple) return o.callableEdge(words);
+                for (ts.items(ts.get(words).tuple.elems)) |word| try o.callableEdge(word.term());
             },
-            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .reflection, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way, .va_arg => {},
+            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .module_type, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .raw_equal, .va_arg => {},
+            // The code of a program has a cast or a copy in place of each, and `flow.zig` counts those.
+            .vector, .vendor, .box_write, .mask, .type_id, .metadata, .copy, .three_way => if (o.e.question == .contract) {
+                o.own.bits |= row.bit(.state);
+            },
+            .transmute, .raw_ptr => if (o.e.question == .contract) {
+                const ts = o.e.ts;
+                const given = ts.items(args);
+                const from, const to, const same = if (rule == .transmute)
+                    .{ given[0].term(), given[1].term(), true }
+                else
+                    .{ given[1].term(), given[0].term(), given[2].term() == T.unit };
+                if (rule == .raw_ptr and given[2].term() == T.usize) return;
+                const calls: Calls = .{ .one = o, .args = T.no_args };
+                if (!same or !flow.shows(calls, from, to)) o.own.bits |= row.bit(.state);
+            },
             .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
-                if (o.e.signature) |bits| bits.* |= row.bit(.state);
+                o.own.bits |= row.bit(.state);
             },
-            .valid => o.rows.yes |= bit(.panics),
-            .abort => o.rows.yes |= bit(.abort),
+            .valid => o.own.rows.yes |= bit(.panics),
+            .abort => o.own.rows.yes |= bit(.abort),
             // Only a constant asks the evaluator for memory; a program that runs never does.
             .heap => {},
             // What the C library computes is a number.
@@ -671,11 +961,12 @@ const One = struct {
             // Its arguments, a function for the compiler, and the one that a program calls.
             .select_eval => {
                 const given = o.e.ts.items(args);
-                if (given.len < 3 or o.e.ts.tag(given[2].term()) != .fn_def) return o.unknown();
-                const f = o.e.ts.get(given[2].term()).fn_def;
-                try o.edge(f.def, f.args);
+                if (given.len < 3) return o.lose();
+                try o.callableEdge(given[2].term());
             },
-            .symbol => |name| o.known(name),
+            .symbol => |name| if (o.e.question == .contract) {
+                o.own.bits |= (try mono.declaration(o.e.q, def, true)).allowed;
+            } else o.known(name),
         }
     }
 };

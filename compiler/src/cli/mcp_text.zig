@@ -16,11 +16,11 @@ pub const description =
     \\
     \\Leave out `use` and `?`. Blaze checks edits and reports them in `did:`. Enter `behavior` for settings. If asked, send `yes` for one choice or its letter as the next cell.
     \\
-    \\Unlike Rust: where + - * may overflow, write checked_mul, wrapping_add and so on. Methods take `self`, `mut self` or `move self`, never `&self`. A parameter only looks at its argument unless marked: fn f(mut a: A, move b: B), called f(mut a, move b).
+    \\Unlike Rust: + - * never wrap; a result that does not fit stops the cell with a panic, in every build. Methods take `self`, `mut self` or `move self`, never `&self`. A parameter only looks at its argument unless marked: fn f(mut a: A, move b: B), called f(mut a, move b).
     \\
     \\Project, one direct call each: project.check() has a row for each error, project.build(), project.test("name") runs tests whose name has that text, project.sig("module::item") shows a signature. Narrow rows with .where(.code == "E0507"), .sort(.line), .take(20). ls(dir) and walk(dir) have name, path, size, is_dir.
     \\
-    \\Cells read the working directory, write nothing, have no network and start no program. Only the person starting Blaze can add grants.
+    \\Cells read the working directory, write nothing, have no network or environment variables and start no program. Only the person starting Blaze can add grants.
 ;
 
 pub const examples =
@@ -30,10 +30,11 @@ pub const examples =
     \\std::fs::read_to_string("Cargo.toml").lines().filter(|l| l.contains("version")).count()
 ;
 
-/// The description, and what this server was given beside it.
-pub fn describe(a: A, grants: []const S) !S {
-    if (grants.len == 0) return description;
-    return std.fmt.allocPrint(a, "{s}\n\nThis server was also given: {s}.", .{ description, try std.mem.join(a, ", ", grants) });
+/// The description, and how this server was started.
+pub fn describe(a: A, limit: u32, grants: []const S) !S {
+    const base = try std.fmt.allocPrint(a, "{s} A cell is stopped after {d} s.", .{ description, limit });
+    if (grants.len == 0) return base;
+    return std.fmt.allocPrint(a, "{s}\n\nThis server was also given: {s}.", .{ base, try std.mem.join(a, ", ", grants) });
 }
 
 /// Keeps the start and the end of an output of any length. The bytes may come in any pieces.

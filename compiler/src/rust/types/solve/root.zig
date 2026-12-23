@@ -58,6 +58,18 @@ const Normal = struct {
 };
 /// Which impl a goal without variables selects.
 const Pick = struct {
+    // Source checks and codegen share these slots. The same erased goal may
+    // name a downstream impl that an upstream crate cannot see.
+    const Key = packed struct(u128) {
+        args: u30,
+        env: u30,
+        trait: Def,
+        home: u32,
+        scoped: bool,
+        erased: bool,
+        intercrate: bool,
+        reserved: u1 = 0,
+    };
     /// `ignores`: finding it ignored a lifetime. `owes`: it left a debt, which has no room here.
     const Answer = struct { inst: ?Instance, ignores: bool, owes: bool };
     busy: std.atomic.Value(bool) = .init(false),
@@ -279,7 +291,7 @@ pub fn instantiate(s: anytype, g: Term, rigid: bool) anyerror!Term {
         else => return g,
     }
 }
-const Instance = struct { def: Def, args: Term };
+pub const Instance = struct { def: Def, args: Term };
 const Attempt = struct { result: Result, args: Term = .no_args };
 /// What a goal that needs itself through this one may conclude: a coinductive trait holds. A projection has no value
 /// from itself, yet passes the question on, as in `struct S(AtomicPtr<S>)`: `S: Sized` needs `<*mut S as P>::Storage`,
@@ -1382,18 +1394,56 @@ pub fn Solver(comptime Q: type) type {
             const ts = s.ts;
             const tr = s.q.parent(method) orelse return error.NotTraitMethod;
             const trait_args = try query.front(s.q, ts, tr, args);
-            const flags = ts.flags(trait_args);
-            // As in `rigid`, a bound hides every impl.
-            if (flags.has_param or flags.has_alias or flags.has_placeholder)
-                if (try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term())) |bound| switch (bound.status) {
-                    .yes => return null,
-                    .no => {},
-                    .ambiguous => return error.AmbiguousImpl,
-                    .overflow => return error.SolverOverflow,
-                };
+            if (try s.bounded(tr, trait_args)) return null;
             const inst = try s.selectImpl(tr, trait_args) orelse return null;
             const from = try s.given(tr, trait_args, inst, method, args) orelse return .{ .def = method, .args = args };
             return .{ .def = from.def, .args = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]) };
+        }
+        /// The bodies that `method` can have for open `args`, where a more special impl may still apply. One that asks
+        /// for more than the bounds in scope say is `special`: it runs when the caller picks such a type. False where the bodies
+        /// have no names.
+        pub const Body = struct { from: Instance, special: bool };
+        pub fn providers(s: *Self, method: Def, args: Term, out: *std.ArrayList(Body)) anyerror!bool {
+            const ts = s.ts;
+            const tr = s.q.parent(method) orelse return error.NotTraitMethod;
+            const trait_args = try query.front(s.q, ts, tr, args);
+            const self = ts.items(trait_args)[0].term();
+            if (ts.tag(self) == .param or ts.tag(self) == .alias or ts.tag(self) == .via) return false;
+            var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(ts, self));
+            while (it.next()) |id| {
+                const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
+                if (header.def != tr) continue;
+                const before = s.table.snapshot();
+                defer s.table.rollback(before);
+                var open: std.ArrayList(Term) = .empty;
+                defer open.deinit(s.table.a);
+                const head = try s.instance(id, trait_args, &open);
+                if (head.result.status == .no) continue;
+                const status = (try s.conditions(id, head.args, .not, open.items)).result.status;
+                const own = try s.table.resolve(head.args);
+                if (status == .overflow or header.polarity != .positive or own.isLocal()) return false;
+                const special = status == .no;
+                const imp = try s.q.impl(id);
+                const from: Instance = if (imp.provides(s.q, method)) |item| .{ .def = item, .args = own } else try s.inherited(tr, trait_args, id, method) orelse {
+                    try out.append(s.table.a, .{ .from = .{ .def = method, .args = args }, .special = special });
+                    continue;
+                };
+                const all = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]);
+                try out.append(s.table.a, .{ .from = .{ .def = from.def, .args = all }, .special = special });
+            }
+            return out.items.len != 0;
+        }
+        /// Whether a bound in scope says that open `args` have the trait. As in `rigid`, it hides every impl.
+        pub fn bounded(s: *Self, tr: Def, args: Term) anyerror!bool {
+            const flags = s.ts.flags(args);
+            if (!(flags.has_param or flags.has_alias or flags.has_placeholder)) return false;
+            const found = try bounds.search(s, try s.traitGoal(tr, args), s.ts.items(args)[0].term()) orelse return false;
+            return switch (found.status) {
+                .yes => true,
+                .no => false,
+                .ambiguous => error.AmbiguousImpl,
+                .overflow => error.SolverOverflow,
+            };
         }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             return s.selection(tr, args, .kept);
@@ -1401,7 +1451,15 @@ pub fn Solver(comptime Q: type) type {
         /// `ignored`: the caller asks for what the impl owes in its own way.
         pub fn selection(s: *Self, tr: Def, args: Term, debts: enum { kept, ignored }) anyerror!?Instance {
             const shared = !args.isLocal() and !s.env.isLocal() and s.trace == null;
-            const key = @as(u128, @intFromBool(s.table.erased)) << 96 | @as(u128, @as(u32, @bitCast(tr))) << 64 | @as(u64, @backingInt(s.env)) << 32 | @backingInt(args);
+            const key: u128 = if (shared) @bitCast(Pick.Key{
+                .args = @intCast(@backingInt(args)),
+                .env = @intCast(@backingInt(s.env)),
+                .trait = tr,
+                .home = if (s.table.home) |home| @backingInt(home) else 0,
+                .scoped = s.table.home != null,
+                .erased = s.table.erased,
+                .intercrate = s.table.intercrate,
+            }) else 0;
             const at = Cache.pickAt(key);
             if (shared) if (s.cache.picks[at].get(key)) |hit| if (!hit.owes or debts == .ignored) {
                 s.cache.met(s.q, .picks, at);

@@ -18,25 +18,42 @@ const Io = std.Io;
 const S = []const u8;
 const windows = builtin.os.tag == .windows;
 
-pub const usage = "blaze mcp [--session NAME] [--behavior NAME=VALUE] [--grant net | fs=ro:PATH | fs=rw:PATH]  (serves the REPL to an agent over stdin and stdout)";
+pub const usage = "blaze mcp [--session NAME] [--behavior NAME=VALUE] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME] [--limit SECONDS]  (serves the REPL to an agent over stdin and stdout)";
+
+/// Of what one cell prints. The file that holds it must not fill the disk.
+const most_output = 64 << 20;
 
 pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
     const inner = args.len != 0 and common.eq(args[0], "--cell");
-    const given = try eval_cmd.parseFlags(a, args[@intFromBool(inner)..]) orelse return common.diagnose("usage: " ++ usage, .{});
+    var limit: ?u32 = null;
+    var rest: std.ArrayList(S) = .empty;
+    var i: usize = @intFromBool(inner);
+    while (i < args.len) : (i += 2) {
+        const pair = args[i..@min(i + 2, args.len)];
+        if (pair.len != 2 or !common.eq(pair[0], "--limit")) {
+            try rest.appendSlice(a, pair);
+            continue;
+        }
+        const seconds = std.fmt.parseInt(u32, pair[1], 10) catch 0;
+        if (limit != null or seconds == 0) return common.diagnose("--limit takes one whole number of seconds, 1 or more", .{});
+        limit = seconds;
+    }
+    const given = try eval_cmd.parseFlags(a, rest.items) orelse return common.diagnose("usage: " ++ usage, .{});
     if (given.flags.json) return common.diagnose("usage: " ++ usage, .{});
     if (inner) return one(a, io, given.options, stdout, stderr);
     try checkGrants(a, io, given.options);
     var named: std.ArrayList(S) = .empty;
-    for (given.flags.grants, 0..) |word, i| if (i % 2 == 1) try named.append(a, word);
+    for (given.flags.grants, 0..) |word, at| if (at % 2 == 1) try named.append(a, word);
     var server: Server = .{
         .io = io,
         .machine = .init(std.heap.smp_allocator, .{
             .version = @import("sources").version,
-            .description = try words.describe(a, named.items),
+            .description = try words.describe(a, limit orelse 60, named.items),
             .writes = given.options.write.len != 0,
             .net = given.options.net,
         }),
         .net = given.options.net,
+        .limit = limit orelse 60,
         .argv = try std.mem.concat(a, S, &.{ &.{ try std.process.executablePathAlloc(io, a), "mcp", "--cell" }, given.flags.grants }),
         .session = repl.Session.open(a, io, given.flags.session) catch |err| return if (err == error.SessionBusy) common.diagnose("another process writes to session {s}: close it or name another", .{given.flags.session.?}) else err,
     };
@@ -52,6 +69,8 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
 /// A wrong grant would fail each cell with an error that the person never sees.
 fn checkGrants(a: A, io: Io, o: commands.RunOptions) !void {
     const cwd = Io.Dir.cwd();
+    const env = try confined.environment(a);
+    for (o.env) |name| if (env.get(name) == null) return common.diagnose("cannot grant env={s}: blaze was started without this variable", .{name});
     for ([_][]const S{ o.read, o.write }) |paths| for (paths) |path| {
         const real = cwd.realPathFileAlloc(io, path, a) catch |err| return common.diagnose("cannot grant {s}: {t}", .{ path, err });
         if (paths.ptr != o.write.ptr) continue;
@@ -67,6 +86,8 @@ const Server = struct {
     session: repl.Session,
     argv: []const S,
     net: bool,
+    /// Seconds for one cell.
+    limit: u32,
     /// Guards all of the above and `leash`, and stdout.
     lock: Io.Mutex = .init,
     called: Io.Condition = .init,
@@ -147,26 +168,30 @@ const Server = struct {
 
     fn cell(s: *Server, a: A, snapshot: S, code: S) !Said {
         const io = s.io;
-        const env = try confined.environment(a);
+        var env = try confined.environment(a);
+        // A cell that is stopped does not remove its own folders, so they are all in this one.
         const room = try confined.scratch(a, io, &env);
-        var there = true;
-        defer if (there) Io.Dir.cwd().deleteTree(io, room) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ room, err });
-        const log = try Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ room, "said" }), .{ .read = true, .exclusive = true });
+        defer Io.Dir.cwd().deleteTree(io, room) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ room, err });
+        for (confined.temps) |name| try env.put(name, room);
+        const log_path = try std.fs.path.join(a, &.{ room, "said" });
+        const log = try Io.Dir.cwd().createFile(io, log_path, .{ .read = true, .exclusive = true });
         defer log.close(io);
-        const state = try Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ room, "state" }), .{ .read = true, .exclusive = true });
+        const state_path = try std.fs.path.join(a, &.{ room, "state" });
+        const state = try Io.Dir.cwd().createFile(io, state_path, .{ .read = true, .exclusive = true });
         defer state.close(io);
+        // Keep the scratch directory for the child, but hide the open files by path.
+        if (!windows) {
+            try Io.Dir.cwd().deleteFile(io, log_path);
+            try Io.Dir.cwd().deleteFile(io, state_path);
+        }
         var token: Token = undefined;
         try io.randomSecure(&token);
-        // Only the open file is used, but Windows removes none that is open.
-        if (!windows) {
-            try Io.Dir.cwd().deleteTree(io, room);
-            there = false;
-        }
         var child = try std.process.spawn(io, .{
             .argv = s.argv,
             .stdin = .pipe,
             .stdout = .{ .file = state },
             .stderr = .{ .file = log },
+            .environ_map = &env,
             .pgid = if (windows) null else 0,
         });
         defer child.kill(io);
@@ -181,13 +206,17 @@ const Server = struct {
                 for ([_]S{ std.mem.asBytes(&sizes), &token, snapshot, code }) |part| s.leash.?.writeStreamingAll(io, part) catch break;
             }
         }
-        const term = try child.wait(io);
+        var watch: Watch = .{ .server = s, .log = log };
+        const watcher = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+        const term = child.wait(io);
+        watch.ended.set(io);
+        watcher.join();
         {
             s.lock.lockUncancelable(io);
             defer s.lock.unlock(io);
             s.stop();
         }
-        var said = try explain(a, term, code, try readLog(a, io, log), try Io.Dir.cwd().realPathFileAlloc(io, ".", a), s.net);
+        var said = try explain(a, try term, watch.why, code, try readLog(a, io, log), try Io.Dir.cwd().realPathFileAlloc(io, ".", a), s.net);
         const len = try state.length(io);
         if (len != 0) {
             if (len > Change.limit) return error.SessionTooLarge;
@@ -212,7 +241,44 @@ const Server = struct {
     }
 };
 
-fn explain(a: A, term: std.process.Child.Term, code: S, text: S, cwd: S, net: bool) !Server.Said {
+const Stop = union(enum) { seconds: u32, output };
+
+/// Ends the cell of a server that takes too long or prints too much.
+const Watch = struct {
+    server: *Server,
+    log: Io.File,
+    ended: Io.Event = .unset,
+    /// Read after the thread has ended.
+    why: ?Stop = null,
+
+    fn run(w: *Watch) void {
+        const io = w.server.io;
+        const start = Io.Timestamp.now(io, .awake);
+        const last: i96 = @as(i96, w.server.limit) * std.time.ns_per_s;
+        while (true) {
+            const left = last - start.untilNow(io, .awake).nanoseconds;
+            const pause: Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(@max(1, @min(left, 100 * std.time.ns_per_ms))), .clock = .awake } };
+            if (w.ended.waitTimeout(io, pause)) |_| return else |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            }
+            w.why = if (start.untilNow(io, .awake).nanoseconds >= last) .{ .seconds = w.server.limit } else if ((w.log.length(io) catch 0) > most_output) .output else continue;
+            w.server.lock.lockUncancelable(io);
+            defer w.server.lock.unlock(io);
+            return w.server.stop();
+        }
+    }
+};
+
+fn explain(a: A, term: std.process.Child.Term, stopped: ?Stop, code: S, text: S, cwd: S, net: bool) !Server.Said {
+    if (!term.success()) if (stopped) |why| {
+        const cause = switch (why) {
+            .seconds => |n| try std.fmt.allocPrint(a, "blaze: this cell was stopped after {d} s, the limit for one cell. Do less in one cell. Only the person can allow more, when they start it: blaze mcp --limit SECONDS", .{n}),
+            .output => "blaze: this cell was stopped because it printed more than 64 MiB.",
+        };
+        const printed = if (text.len == 0) "It had printed nothing." else "What it printed until then is above.";
+        return .{ .text = try std.fmt.allocPrint(a, "{s}{s}{s}\n{s}", .{ text, if (text.len == 0 or std.mem.endsWith(u8, text, "\n")) "" else "\n", cause, printed }), .failed = true };
+    };
     const end: S = switch (term) {
         // 128 and more: a signal ended the program, and it had no chance to say so.
         .exited => |status| if (status == 0 or (status < 128 and text.len != 0)) "" else if (status < 128) try std.fmt.allocPrint(a, "exit status {d}", .{status}) else try std.fmt.allocPrint(a, "the program was ended by signal {d}", .{status - 128}),
@@ -272,7 +338,10 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
     (try std.Thread.spawn(.{}, follow, .{ io, stdin })).detach();
     const text = trimmed(code);
     if (std.mem.startsWith(u8, text, ":")) return repl.command(a, io, text, stderr, stderr);
-    const result = engine.evaluate(a, io, .{ .text = text, .options = options, .snapshot = snapshot, .interactive = true }) catch |err| {
+    // The server watches stderr for output. Stdout carries only the session.
+    var run_options = options;
+    run_options.output = Io.File.stderr();
+    const result = engine.evaluate(a, io, .{ .text = text, .options = run_options, .snapshot = snapshot, .interactive = true, .stream_stdout = true, .stream_writer = stderr }) catch |err| {
         try engine.refuse(stderr, err);
         return 2;
     };
@@ -327,8 +396,13 @@ test "mcp the end of a cell is told when its output does not tell it" {
         .{ .{ .exited = 139 }, "x\n", "x\nthe program was ended by signal 11", true },
         .{ .{ .unknown = 9 }, "", "the compiler ended with 9", true },
     }) |case| {
-        const got = try explain(a, case[0], "1", case[1], "/w", false);
+        const got = try explain(a, case[0], null, "1", case[1], "/w", false);
         try t.expectEqualStrings(case[2], got.text);
         try t.expectEqual(case[3], got.failed);
     }
+    const killed: std.process.Child.Term = .{ .signal = .KILL };
+    try t.expect(std.mem.startsWith(u8, (try explain(a, killed, .{ .seconds = 60 }, "1", "row", "/w", false)).text, "row\nblaze: this cell was stopped after 60 s"));
+    try t.expect(std.mem.endsWith(u8, (try explain(a, killed, .output, "1", "", "/w", false)).text, "It had printed nothing."));
+    // It ended by itself just before.
+    try t.expectEqualStrings("42\n", (try explain(a, .{ .exited = 0 }, .{ .seconds = 60 }, "1", "42\n", "/w", false)).text);
 }

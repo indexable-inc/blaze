@@ -55,4 +55,3 @@ cat lib/DIGEST
 1. Copy `patch` to `compiler/library.patch`, set `library_digest` in pins.zig, and clone `lib` as library under the new digest only.
 2. Set `library.sha256` there to what `zig build release -- sum FOLDER/library` prints.
 3. Run `zig build quick`. It refuses a patch whose digest is not its own, as after a merge in which both sides changed it: git keeps one side's DIGEST. Rebuild the patch then.
-4. After an edit in `library/`, the older compiler's full copy, regenerate its digest with the command of `blaze know library`.

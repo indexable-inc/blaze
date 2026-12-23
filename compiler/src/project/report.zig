@@ -611,7 +611,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .unending => "a value of this type owns ever larger types without end, so no code can drop it",
             .destroyed => "the destructor of what holds this could still use it, so it cannot stay borrowed",
             .thread_borrow => "a reference to a thread-local variable outlives the function that made it",
-            .arithmetic_may_overflow => "this arithmetic may overflow",
+            .arithmetic_may_overflow, .arithmetic_always_overflows => {
+                const o = f.operation.?;
+                const wider = if (o.widens()) ", use a wider type" else "";
+                if (code == .arithmetic_always_overflows) return w.print("this `{s}` always overflows, which is a panic: write {s}{s}, or correct the operands", .{ o.sign(), o.explicit(), wider });
+                return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
+            },
             .divisor_may_be_zero => "this divisor may be zero",
             .index_may_be_outside => "this index may lie outside",
             .linear_drop => "this value must be used up and is dropped instead",
@@ -801,6 +806,24 @@ test "project. a move through a look parameter names it and explains how to keep
     f.cause = .{ .flow = .moved };
     try sentence(&w, f);
     try std.testing.expectEqualStrings("`row` was moved before", w.buffered());
+}
+
+test "project. arithmetic that does not fit names the operation and the forms that say what should happen" {
+    var buffer: [300]u8 = undefined;
+    for ([_]struct { check.Fault, S }{
+        .{
+            .{ .cause = .{ .flow = .arithmetic_may_overflow }, .state = .wrong, .reason = "", .at = null, .operation = .add },
+            "this `+` may overflow, which is a panic, and this function must not panic: write `checked_add`, `wrapping_add` or `saturating_add`, use a wider type, or check the operands first",
+        },
+        .{
+            .{ .cause = .{ .flow = .arithmetic_always_overflows }, .state = .wrong, .reason = "", .at = null, .operation = .shl },
+            "this `<<` always overflows, which is a panic: write `checked_shl` or `wrapping_shl`, or correct the operands",
+        },
+    }) |row| {
+        var w: Io.Writer = .fixed(&buffer);
+        try sentence(&w, row[0]);
+        try std.testing.expectEqualStrings(row[1], w.buffered());
+    }
 }
 
 test "project rows share the report's deduplication and code selection" {

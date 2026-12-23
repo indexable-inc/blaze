@@ -38,7 +38,7 @@ pub const Footprint = enum {
     descriptor,
     other_metadata,
 };
-pub const Mark = enum { noalloc, nonblocking, nopanic, pure, sans_io, linear, consumes, must_handle, drop_with, reflect, footprint };
+pub const Mark = enum { noalloc, nonblocking, nopanic, pure, sans_io, linear, consumes, must_handle, drop_with, reflect, module, footprint };
 pub fn mark(name: []const u8) ?Mark {
     return std.meta.stringToEnum(Mark, name);
 }
@@ -49,6 +49,6 @@ pub fn limit(m: Mark) Row {
         .nopanic => ~bit(.panic),
         .pure => bit(.panic) | bit(.alloc) | cycle,
         .sans_io => ~bit(.io),
-        .linear, .consumes, .must_handle, .drop_with, .reflect, .footprint => all,
+        .linear, .consumes, .must_handle, .drop_with, .reflect, .module, .footprint => all,
     };
 }

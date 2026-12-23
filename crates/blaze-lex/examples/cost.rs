@@ -1,4 +1,4 @@
-//! What each piece of blaze-lex costs over `library/` (or the directories given): MB/s and ns a
+//! What each piece of blaze-lex costs over `crates/` (or the directories given): MB/s and ns a
 //! line for rustc_lexer, the lexer, the body skipper and UTF-8 validation (against
 //! `core::str::from_utf8`), on every path this machine runs, on one thread and on all of them.
 //! The files are read once and timed in memory, best of 5.
@@ -105,7 +105,7 @@ fn best(files: &[File], threads: usize, work: &(dyn Fn(&File) -> (usize, usize) 
 fn main() -> Result<(), String> {
     let mut stack: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if stack.is_empty() {
-        stack.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library"));
+        stack.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates"));
     }
     let mut paths = Vec::new();
     while let Some(dir) = stack.pop() {

@@ -9,7 +9,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
-pub const usage = "blaze eval " ++ repl.flag_usage ++ " [--grant net | fs=ro:PATH | fs=rw:PATH] EXPR  (- reads stdin)";
+pub const usage = "blaze eval " ++ repl.flag_usage ++ " EXPR  (- reads stdin)";
 const Options = struct { flags: repl.Flags, expr: S = "", options: commands.RunOptions };
 
 fn parse(a: A, args: []const S) !?Options {
@@ -22,7 +22,7 @@ fn parse(a: A, args: []const S) !?Options {
 }
 
 pub fn parseFlags(a: A, args: []const S) !?Options {
-    const flags = try repl.Flags.parse(a, args, true) orelse return null;
+    const flags = try repl.Flags.parse(a, args) orelse return null;
     var options = try commands.RunOptions.parse(a, flags.grants) orelse return null;
     options.restricted = true;
     return .{ .flags = flags, .options = options };
@@ -74,6 +74,7 @@ test "eval accepts grants and session flags followed by one expression" {
     const cell = (try parse(a, &.{ "--grant", "fs=ro:x", "--grant", "net", "--grant", "fs=rw:y", "-" })).?;
     try t.expectEqualStrings("-", cell.expr);
     try t.expect(cell.options.net and cell.options.restricted);
+    try t.expectEqualStrings("HOME", (try parse(a, &.{ "--grant", "env=HOME", "1" })).?.options.env[0]);
     try t.expectEqualStrings("x", cell.options.read[0]);
     try t.expectEqualStrings("y", cell.options.write[0]);
     const asked = (try parse(a, &.{ "--behavior", "question=ask", "--json", "--grant", "net", "--behavior", "clone=off", "x" })).?;

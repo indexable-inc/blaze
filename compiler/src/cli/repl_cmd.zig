@@ -8,7 +8,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
 
-pub const flag_usage = "[--session NAME] [--behavior NAME=VALUE] [--json]";
+pub const flag_usage = "[--session NAME] [--behavior NAME=VALUE] [--json] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME]";
 pub const usage = "blaze repl " ++ flag_usage;
 const help =
     \\Enter one expression, item, or literal binding per cell. Open delimiters continue a cell.
@@ -94,7 +94,7 @@ pub const Flags = struct {
     behaviors: []const S = &.{},
     json: bool = false,
 
-    pub fn parse(a: A, args: []const S, eval: bool) !?Flags {
+    pub fn parse(a: A, args: []const S) !?Flags {
         var flags: Flags = .{};
         var grants: std.ArrayList(S) = .empty;
         var behaviors: std.ArrayList(S) = .empty;
@@ -112,7 +112,7 @@ pub const Flags = struct {
                 const spec = args[i + 1];
                 if (!behavior.valid(spec)) return common.diagnose("invalid --behavior {s}. {s}", .{ spec, behavior.usage });
                 try behaviors.append(a, spec);
-            } else if (eval and common.eq(args[i], "--grant")) {
+            } else if (common.eq(args[i], "--grant")) {
                 try grants.appendSlice(a, args[i..][0..2]);
             } else return null;
             i += 2;
@@ -124,7 +124,8 @@ pub const Flags = struct {
 };
 
 pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 {
-    const flags = try Flags.parse(a, args, false) orelse return common.diagnose("usage: " ++ usage, .{});
+    const given = try @import("eval_cmd.zig").parseFlags(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
+    const flags = given.flags;
     var session = try Session.open(a, io, flags.session);
     defer session.close();
     var input = try Input.init(io, a);
@@ -146,7 +147,7 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
         }
         const result = engine.evaluate(temp, io, .{
             .text = line,
-            .options = .{ .build = .{} },
+            .options = given.options,
             .snapshot = session.snapshot,
             .interactive = true,
             .json = flags.json,
@@ -176,17 +177,18 @@ test "repl accepts only published snapshots across cell arenas" {
     try t.expectEqualSlices(u8, &.{ 1, 2 }, session.snapshot);
 }
 
-test "repl accepts behavior overrides without granting execution permissions" {
+test "repl accepts behavior overrides and explicit grants" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const flags = (try Flags.parse(a, &.{ "--json", "--session", "notes", "--behavior", "wrap=off" }, false)).?;
+    const flags = (try Flags.parse(a, &.{ "--json", "--session", "notes", "--behavior", "wrap=off" })).?;
     try t.expect(flags.json);
     try t.expectEqualStrings("notes", flags.session.?);
     try t.expectEqualStrings("wrap=off", flags.behaviors[0]);
-    try t.expect(try Flags.parse(a, &.{ "--grant", "net" }, false) == null);
-    try t.expect(try Flags.parse(a, &.{"--behavior"}, false) == null);
+    try t.expectEqual(0, flags.grants.len);
+    try t.expectEqualStrings("net", (try Flags.parse(a, &.{ "--grant", "net" })).?.grants[1]);
+    try t.expect(try Flags.parse(a, &.{"--behavior"}) == null);
 }
 
 test "repl JSON reports edits separately and omits private session data" {

@@ -279,7 +279,7 @@ fn variantIndex(c: anytype, owner: Def, name: @import("../../ids.zig").Symbol) !
 }
 
 /// `raw` is `fixed` with the lifetimes that the source gives.
-const Target = struct { variant: Def, owner: Def, fixed: ?T, raw: ?T };
+const Target = struct { variant: Def, owner: Def, fixed: ?T, raw: ?T, projected: bool = false };
 
 fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
@@ -288,6 +288,14 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     var raw: ?T = null;
     // `E::<u8>::V::<u8>`: only one of the two can have them.
     if (path.args.len > 1) return report(c, p, .other, t, .err);
+    if (c.b.pats[@backingInt(p)] == .struct_ and path.rest.len == 1 and path.base == .res) {
+        const at = if (c.depth != 0) c.stack[c.depth - 1] else c.b.value;
+        if (try associated.record(c, at, path)) |found| {
+            const owner = c.ts.field(found.ty, .adt, .def);
+            if (q.kind(owner) == .enum_) return error.PatternVariant;
+            return .{ .owner = owner, .variant = owner, .fixed = found.ty, .raw = found.raw, .projected = true };
+        }
+    }
     const d: Def = if (throughType(path)) blk: {
         const node = c.b.pats[@backingInt(p)];
         // Only a feature lets fields follow a path that starts with `<`.
@@ -372,7 +380,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     const i: u32 = if (adt.kind == .enum_) blk: {
         const name = if (path.rest.len != 0 and variant == owner) path.rest[path.rest.len - 1] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
         break :blk try variantIndex(c, owner, name) orelse return error.PatternVariant;
-    } else if (path.rest.len == 0) 0 else return error.AssociatedPattern;
+    } else if (path.rest.len == 0 or to.projected) 0 else return error.AssociatedPattern;
     const v = adt.variants[i];
     c.pat_resolution[@backingInt(p)] = .{ .variant = i };
     const foreign = adt.kind == .struct_ and adt.flags.non_exhaustive and owner.crate != c.b.owner.crate;
@@ -409,12 +417,13 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
             _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
             var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
-            for (c.b.list(x.fields)) |field| {
+            for (c.b.list(x.fields), c.b.field_inits.len + x.fields.start..) |field, label| {
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
                 if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private_member, t, .err);
                 try visit(c, field.pat, try part(c, f, args, made), mode, depth);
+                c.label_indices[label] = j;
             }
             if (adt.kind != .union_ and !x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
         },

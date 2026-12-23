@@ -120,6 +120,58 @@ pub fn refuse(w: *Io.Writer, err: anyerror) !void {
     if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
 }
 
+const Reads = struct { names: std.array_hash_map.String(void) = .empty, computed: bool = false };
+
+/// The variables of the environment that `source` names in a call of `var` or `var_os`.
+fn reads(a: A, source: S) !Reads {
+    const lexer = @import("../rust/syntax/lexer.zig");
+    var lexed = try lexer.lex(a, source);
+    const tags = lexed.tokens.items(.tag);
+    var found: Reads = .{};
+    for (tags, 0..) |tag, i| {
+        if (tag != .ident or i + 2 >= tags.len or tags[i + 1] != .l_paren) continue;
+        const callee = lexed.slice(source, i);
+        if (!common.eq(callee, "var") and !common.eq(callee, "var_os")) continue;
+        const literal = tags[i + 2] == .str_lit or tags[i + 2] == .raw_str_lit;
+        const name = if (literal) lexer.unescapeStringLit(a, lexed.slice(source, i + 2), tags[i + 2]) catch null else null;
+        if (name) |n| try found.names.put(a, n, {}) else found.computed = true;
+    }
+    return found;
+}
+
+/// Names the grant for each variable that the program asks for and was not given. The program only learns that there is
+/// no such variable, and may well go on without it, so this goes by the source. The declarations of the session count
+/// only when the program failed, else each cell after one would say this.
+fn hidden(a: A, w: *Io.Writer, text: S, before: S, given: []const S, failed: bool) !void {
+    const own = try reads(a, text);
+    const others: Reads = if (failed and own.names.count() == 0) try reads(a, before) else .{};
+    const names = if (own.names.count() != 0) own.names.keys() else if (failed and (own.computed or others.computed) and others.names.count() == 0) &[_]S{"NAME"} else others.names.keys();
+    next: for (names) |name| {
+        for ([_][]const S{ given, @import("../project/confined.zig").temps }) |has| for (has) |n| if (common.eq(n, name)) continue :next;
+        try w.print("blaze: a cell sees no variable of the environment that it was not given. Only the person can give it {s}, when they start blaze: --grant 'env={s}'\n", .{ name, name });
+    }
+}
+
+test "eval names the grant for each variable that a cell asks for" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { S, S, bool, []const S }{
+        .{ "std::env::var(\"HOME\").is_ok()", "", false, &.{"HOME"} },
+        .{ "(env::var_os(r\"A\"), var(\"B\"), var(\"GIVEN\"), var(\"TMPDIR\"))", "", true, if (@import("builtin").os.tag == .windows) &.{ "A", "B", "TMPDIR" } else &.{ "A", "B" } },
+        .{ "home()", "fn home() -> String { std::env::var(\"HOME\").unwrap() }\n", true, &.{"HOME"} },
+        .{ "home()", "fn home() -> String { std::env::var(\"HOME\").unwrap() }\n", false, &.{} },
+        .{ "std::env::var(name()).unwrap()", "", true, &.{"NAME"} },
+        .{ "std::env::var(name()).is_ok()", "", false, &.{} },
+        .{ "\"HOME\".len() + variable(\"B\")", "", true, &.{} },
+    }) |case| {
+        var out = Io.Writer.Allocating.init(a);
+        try hidden(a, &out.writer, case[0], case[1], &.{"GIVEN"}, case[2]);
+        try t.expectEqual(case[3].len, std.mem.countScalar(u8, out.written(), '\n'));
+        for (case[3]) |name| try t.expect(std.mem.find(u8, out.written(), try std.fmt.allocPrint(a, "--grant 'env={s}'", .{name})) != null);
+    }
+}
+
 pub const Cell = struct {
     behaviors: []const S = &.{},
     eval_flags: []const S = &.{},
@@ -178,8 +230,8 @@ const Native = struct {
         options.build.dir = try prepare(a, io, expr, query);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
-    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, earlier: usize) !Result {
-        return execute(a, io, cell, options, expr, project_status, earlier);
+    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+        return execute(a, io, cell, options, expr, project_status, start);
     }
 };
 
@@ -277,7 +329,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         if (project_status == 2) project_log = log.written();
         run.input = result.input;
     }
-    var result = try driver.run(a, io, cell, run, expr, project_status, earlier);
+    var result = try driver.run(a, io, cell, run, expr, project_status, before.len);
     if (project_log.len != 0) result.diagnostics_text = try std.mem.concat(a, u8, &.{ project_log, result.diagnostics_text });
     if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
     result.snapshot = snapshot;
@@ -285,14 +337,17 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     return result;
 }
 
-fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, earlier: usize) !Result {
+fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
     var out = Io.Writer.Allocating.init(a);
     var rendered = Io.Writer.Allocating.init(a);
     var run = options;
-    run.output = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
-    defer if (run.output) |file| file.close(io);
+    const captured = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
+    run.output = captured orelse options.output;
+    defer if (captured) |file| file.close(io);
     const result = commands.run(io, run, &.{}, &out.writer);
-    try diagnostics(&rendered.writer, out.written(), expr, earlier);
+    try diagnostics(&rendered.writer, out.written(), expr, std.mem.countScalar(u8, expr[0..start], '\n'));
+    const refused = std.mem.find(u8, out.written(), "could not compile") != null or std.mem.find(u8, out.written(), "not checked") != null;
+    if (!refused) try hidden(a, &rendered.writer, expr[start..], expr[0..start], run.env, if (result) |code| code != 0 else |_| false);
     const status = result catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
@@ -301,7 +356,7 @@ fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, proj
     return .{
         .status = if (status != 0) status else project_status,
         .diagnostics_text = rendered.written(),
-        .output = if (run.output) |file| try readOutput(a, io, file) else "",
+        .output = if (captured) |file| try readOutput(a, io, file) else "",
     };
 }
 

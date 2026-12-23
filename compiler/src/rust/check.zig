@@ -80,6 +80,8 @@ pub const Fault = struct {
     field: S = "",
     through: S = "",
     look_param: bool = false,
+    /// The arithmetic that `flow` is about.
+    operation: ?@import("flow/fault.zig").Operation = null,
     /// The program is wrong, whatever blaze does not support yet.
     certain: bool = false,
 };
@@ -328,6 +330,7 @@ const Lane = struct {
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
+                .operation = f.operation,
                 .related = if (f.related) |at| .{ .crate = c, .place = at.place, .token = @backingInt(at.token) } else null,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
