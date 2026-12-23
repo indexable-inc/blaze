@@ -1,0 +1,33 @@
+fn item(id: u128) -> code_store::Row {
+    code_store::Row { id, value: Some(code_store::Value::Definition {
+        name: [1;32], owner: [2;32], syntax: [3;32], place: 0, mode: 0o100644,
+    }) }
+}
+
+#[test]
+fn one_row_rename_and_atomic_landing() {
+    own::testing::with_arena(|arena| {
+        let rows = [item(1), item(2)];
+        let snapshot = code_store::Snapshot { head: None, read: None, rows: &rows, concurrent: 0 };
+        let mut main = crate::open(arena, "main", &snapshot).unwrap();
+        let mut a = main.branch("a").unwrap();
+        let mut b = main.branch("b").unwrap();
+        a.rename(1, [4;32]).unwrap();
+        b.r#move(2, [5;32], 7).unwrap();
+        main.land(&a, |_| Ok(())).unwrap();
+        assert_eq!(main.at(0).unwrap().changes(main.read()).count(), 1);
+        assert!(main.land(&b, |_| Err(crate::Problem::Invalid(2))).is_err());
+        assert_eq!(main.time(), 1);
+        main.land(&b, |_| Ok(())).unwrap();
+        assert_eq!(main.read().get(2), b.read().get(2));
+        assert!(matches!(main.land(&a, |_| Ok(())),
+            Err(transact::LandError::Body(crate::Problem::Conflict(1)))));
+        main.undo(1).unwrap();
+        assert_eq!(main.read().get(2), rows[1].value);
+        assert_eq!(main.definition(2).history().count(), 3);
+        assert_eq!(main.definition(1).history().count(), 2);
+        assert!(main.edit(&[code_store::rename(1, [9;32]), code_store::rename(3, [0;32])],
+            |_| Ok(())).is_err());
+        assert_eq!(main.read().get(1), a.read().get(1));
+    });
+}
