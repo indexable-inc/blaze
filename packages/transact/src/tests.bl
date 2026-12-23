@@ -1,9 +1,9 @@
-type Table = crate::examples::Table;
-type Work<'a> = crate::examples::Work<'a>;
-type Input = crate::examples::Input;
-type Error = crate::examples::Failure;
-type Problem = crate::examples::Problem;
-type Question = crate::examples::Question;
+type Table = crate::fixtures::Table;
+type Work<'a> = crate::fixtures::Work<'a>;
+type Input = crate::fixtures::Input;
+type Error = crate::fixtures::Failure;
+type Problem = crate::fixtures::Problem;
+type Question = crate::fixtures::Question;
 type Name<'a> = crate::Name<'a,Table>;
 
 fn empty() -> Table { Table::new([None; 8]) }
@@ -36,11 +36,11 @@ fn no_caller_is_an_answer() {
     let mut table = Table::new([Some(1), None, None, None, None, None, None, None]);
     table.calls[5] = Some(0);
     let mut main = Name::new(1, table, arena.arena());
-    let p = main.preview(crate::examples::move_function, (0, 0, 2)).unwrap();
+    let p = main.preview(crate::fixtures::move_function, (0, 0, 2)).unwrap();
     assert!(main.land(set, (6, 0, 3)).is_ok());
     let i = main.commit(p).unwrap();
     assert!(!main.log().get(i).unwrap().retried());
-    let q = main.preview(crate::examples::move_function, (0, 0, 7)).unwrap();
+    let q = main.preview(crate::fixtures::move_function, (0, 0, 7)).unwrap();
     assert!(main.land(set, (5, 0, 2)).is_ok());
     let j = main.commit(q).unwrap();
     assert!(main.log().get(j).unwrap().retried());
@@ -104,7 +104,7 @@ fn moving_a_folder_into_itself_from_two_sides() {
 fn attempt(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
     tx.send((0, 1))?;
     set(mut tx, input)?;
-    crate::examples::take(mut tx, (1, 0, 5))
+    crate::fixtures::take(mut tx, (1, 0, 5))
 }
 
 fn fallback(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
@@ -149,7 +149,7 @@ fn each_concurrent_history_has_a_serial_witness() {
             for slot in &mut pending {
                 let from = tape.index(3);
                 let to = tape.index(3);
-                let attempt = main.preview(crate::examples::transfer, (from, to, 1));
+                let attempt = main.preview(crate::fixtures::transfer, (from, to, 1));
                 if model[from] == 0 {
                     assert!(matches!(attempt, Err(Error::Rejected(Problem::Funds))));
                     *slot = None;
@@ -178,7 +178,7 @@ fn each_concurrent_history_has_a_serial_witness() {
 #[derive(Clone, Copy)]
 struct Disk<'a> {
     root: Option<crate::recovery::Root<Table>>,
-    rows: [crate::examples::Slot<'a>; 2],
+    rows: [crate::fixtures::Slot<'a>; 2],
     arena: own::Arena<'a>,
 }
 
@@ -213,7 +213,7 @@ fn stop_at_each_write_and_between_delivery_and_ack() {
     let mut disk = Disk { root: None, rows: [None; 2], arena: arena.arena() };
     let mut main = Name::new(1, bank(), arena.arena());
     disk.write(&main, 2).unwrap();
-    main.land(crate::examples::transfer, (0, 1, 7)).unwrap();
+    main.land(crate::fixtures::transfer, (0, 1, 7)).unwrap();
     for cut in 0..=3 {
         let mut image = disk;
         let landed = image.write(&main, cut).is_ok();

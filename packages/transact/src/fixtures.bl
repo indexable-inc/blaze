@@ -1,5 +1,4 @@
-//! Three ordinary functions on small tables. Use an indexed root for larger
-//! states. Query identities and answers belong to the application.
+//! Fixed reference model for replay and crash tests.
 
 #[derive(Clone, Copy, Debug)]
 pub enum Problem { Missing, Taken, Funds, Overflow, Cycle }

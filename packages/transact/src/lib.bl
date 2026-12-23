@@ -493,7 +493,8 @@ impl<'a, S: State + 'a> Name<'a,S> {
 
 pub mod measure;
 pub mod recovery;
-pub mod examples;
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 mod tests;

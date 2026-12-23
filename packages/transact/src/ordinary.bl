@@ -83,3 +83,26 @@ fn board() {
         assert_eq!(board.read().tasks.get(49).unwrap().owner, Some(1));
     });
 }
+
+#[test]
+fn independent_names_and_failed_parts() {
+    own::testing::with_arena(|arena| {
+        let world = crate::World::new(arena);
+        let mut accounts = crate::Map::new(arena);
+        accounts.insert(1, 10).unwrap();
+        accounts.insert(2, 0).unwrap();
+        let mut bank = Bank { accounts };
+        let first = world.name("bank", bank).unwrap();
+        let mut second = world.name("bank", bank).unwrap();
+        let p = first.preview(|b| transfer(mut b, 1, 2, 3)).unwrap();
+        second.land(|b| transfer(mut b, 1, 2, 1)).unwrap();
+        assert!(matches!(second.commit(move p), Err(crate::LandError::WrongName)));
+        assert_eq!(second.read().accounts.get(1), Some(9));
+        let result = crate::part(&mut bank, |b| {
+            transfer(mut b, 1, 2, 3)?;
+            transfer(mut b, 1, 2, 10)
+        });
+        assert_eq!(result, Err(Problem::Funds(7)));
+        assert_eq!(bank.accounts.get(1), Some(10));
+    });
+}
