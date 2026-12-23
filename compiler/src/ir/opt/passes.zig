@@ -22,6 +22,7 @@ pub const Pass = enum {
     unroll,
     scalar_evolution,
     divisions,
+    gather,
     hoisting,
     // A module.
     evaluation,
