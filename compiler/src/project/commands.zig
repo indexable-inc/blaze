@@ -2323,7 +2323,7 @@ test "project.world a crate that does no input or output can be tested" {
     var out = Io.Writer.Allocating.init(arena.allocator());
     errdefer std.debug.print("{s}", .{out.written()});
     const head = "#![feature(register_tool, custom_inner_attributes)] #![register_tool(blaze)] #![blaze::sans_io] ";
-    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); }", &out.writer);
+    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); println!(\"doubled\"); }", &out.writer);
     try t.expectEqual(1, made.programs.len);
     try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
