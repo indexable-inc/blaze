@@ -1,4 +1,4 @@
-# Code is a database, git is its disk
+# Code is a database
 
 Files and lines are how people once kept programs. The unit of a program is a definition. Two agents that add two
 functions at the end of one file have no conflict, and git reports one. For each agent that works at the same time we keep a
@@ -15,6 +15,29 @@ whole copy of the repository: 693 of them on one machine on 23 December 2026.
 | other files | path, digest | Pictures and text are kept whole. |
 
 It is one more use of our stored form (`format-core`, `columns`) and of `store`, with no format of its own.
+
+## For now: one exact text
+
+The owner decided on 2026-12-23 that `.bl` stays text that a person can read, until the store has earned its place. The text is then not a
+view that loses something, but the store written out:
+
+    print(read(text)) = text        read(print(store)) = store
+
+- **Each content has one text.** Order, line breaks, blank lines, brackets, spelling of numbers: the printer decides all of it and has no
+  options. Text that differs is not in the form. `check` says so and `fix` writes it, and what lands is always in the form. So two
+  equal programs are equal bytes, and a diff shows only what changed.
+- **It is made to be read, not to be typed.** Anyone may still type what they like: the session and `fix` read loose text and print the exact one.
+- **What text cannot show stands at the end of the file**, below one line that says so: the number that stays for each definition, and for each
+  comment the digest of the code it was written for. One line for each, sorted, so two branches seldom touch the same. The
+  code above stays clean, and a model gets a file without that part unless it asks.
+- **A comment has one place for each kind**: `///` above what it describes, `//` above the statement or argument it gives the reason for, a heading between two
+  blank lines. Never at the end of a line, so nobody has to guess what it belongs to.
+- **What can be found again is not written**: inferred types, effects, proofs. They are facts in a cache.
+- A line without a known number is new. A number without its code is gone. Both are said, and a missing end part is made again, with guesses
+  marked, so a file from elsewhere always reads.
+
+Git, `rg` and a second reader work on it as before. The database is made from the text and can be thrown away. When the three conditions
+under "Later: git is a disk" hold, the same content moves into packs, and nothing about it has to be decided again.
 
 ## Text is a view too
 
@@ -77,7 +100,7 @@ It names the state it read and the changes it wants: put a definition, rename, m
 
 So a branch is a name for a state, a hundred agents work on one store, and what one of them has checked is checked for all.
 
-## Git is a disk
+## Later: git is a disk
 
 We control the repository, and nobody has to read it on GitHub. So what is committed is the store itself, and no `.bl` text.
 
