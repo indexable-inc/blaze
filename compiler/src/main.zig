@@ -266,6 +266,8 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         \\    if scale.0 == 0 { return Err(pair.x); }
         \\    Ok((pair.x + pair.y) * scale.0)
         \\}
+        \\mod inner { pub fn double(number: u32) -> u32 { number * 2 } }
+        \\pub use inner::double;
         \\pub fn callback(f: fn()) { f() }
     });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -277,6 +279,7 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
     try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer));
     const Case = struct { input: Bytes, status: u8, contains: Bytes };
     for ([_]Case{
+        .{ .input = ".double --number 7", .status = 0, .contains = "14" },
         .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "Ok(18)" },
         .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "Ok(27)" },
         .{ .input = ".total --x 2", .status = 2, .contains = "scale" },
