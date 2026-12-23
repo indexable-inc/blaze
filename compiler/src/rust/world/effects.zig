@@ -362,6 +362,8 @@ const One = struct {
             .abort => o.rows.yes |= bit(.process),
             // Only a constant asks the evaluator for memory; a program that runs never does.
             .heap => {},
+            // What the C library computes is a number.
+            .float => {},
             // It calls a pointer.
             .catch_panic => o.unknown(),
             // Its arguments, a function for the compiler, and the one that a program calls.
