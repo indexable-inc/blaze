@@ -120,3 +120,13 @@ A compiler bug on a large project can consume all memory on the machine in under
 Cap memory and time on the first run of any new project.
 
 Before a new experiment, search the recorded facts and dead ends: `rg -i <topic> agents/kb/`.
+
+Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
+Package parse and names are part of read. World includes the outline, facts and digests inside check.
+Read and parse lines are per file and can overlap. Types and flow sum worker times.
+Lower includes preparation, monomorphization, saving and test footprints. Compare native hits
+with the function count after an edit. Main excludes process startup and teardown.
+
+For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
+the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
+`RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.

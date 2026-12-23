@@ -12,6 +12,8 @@ const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
 
 pub fn main(init: std.process.Init) !u8 {
+    const timer = @import("accel/platform.zig").Timer.start();
+    defer timer.report("main");
     var buf: [4096]u8 = undefined;
     var out = std.Io.File.Writer.initStreaming(.stdout(), init.io, &buf);
     var errors: [4096]u8 = undefined;
@@ -154,7 +156,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     }
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "world")) {
-        const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests] [--graphs [--reached]]", .{});
+        const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "build")) {
