@@ -120,6 +120,9 @@ const Analysis = struct {
     work: Work,
     origin: Origin,
     fault: ?Fault = null,
+    failed_place: ?g.Place = null,
+    tracing: ?g.Local = null,
+    taken: ?Origin = null,
     reporting: bool = false,
     unwinding: bool = false,
     ends: ?*teardown.Ends = null,
@@ -242,6 +245,7 @@ const Analysis = struct {
 
     fn moveFault(self: *Analysis, place: g.Place, code: @FieldType(Fault, "code"), t: ?ty.Ty) void {
         if (self.fault != null) return;
+        self.failed_place = place;
         const local = self.body.locals[@backingInt(place.local)];
         self.fault = .{ .origin = self.origin, .code = code, .of = t, .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content)) local.origin else null };
     }
@@ -282,10 +286,33 @@ const Analysis = struct {
 
     fn consume(self: *Analysis, place: g.Place) !void {
         const id = self.part(place) orelse return error.PartialMove;
+        if (self.tracing == id and self.fault == null) self.taken = self.origin;
         if (place.path.len == 0) self.word(id).unavailable |= bit(id);
         self.plan.move(self.states, place);
         const at = self.bitOf(id);
         self.states.at(at / 64).moved |= @as(u64, 1) << @truncate(at);
+    }
+
+    /// Trace just the rejected path back through the settled rows. Keeping a source
+    /// location per bit in the dataflow state would charge every successful body.
+    fn movedAt(self: *Analysis, from: u32, place: g.Place) !?Origin {
+        const local = if (self.moved(place.local)) place.local else self.part(place) orelse return null;
+        self.tracing = local;
+        self.work.put(from);
+        while (self.work.pop()) |at| {
+            if (!self.seen[at]) continue;
+            self.seen[at] = false;
+            const block = self.order.blocks[at];
+            self.states.load(@backingInt(block));
+            const before = self.moved(local);
+            self.fault = null;
+            self.taken = null;
+            try self.transfer(block);
+            if (at != from and !self.moved(local)) continue;
+            if (self.taken) |origin| return origin;
+            if (before) for (self.order.before(at)) |prev| self.work.put(prev);
+        }
+        return null;
     }
 
     fn owe(self: *Analysis, code: ?@FieldType(Fault, "code")) void {
@@ -601,7 +628,13 @@ fn pass(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: 
         if (at == @import("../order.zig").none or !seen[at]) continue;
         states.load(i);
         try analysis.transfer(@fromBackingInt(@as(u32, @intCast(i))));
-        if (analysis.fault) |fault| return fault;
+        if (analysis.fault) |fault| {
+            var out = fault;
+            if (fault.code == .moved) if (analysis.failed_place) |p| {
+                out.related = try analysis.movedAt(at, p);
+            };
+            return out;
+        }
     }
     return null;
 }

@@ -48,6 +48,7 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
+    related: ?Site = null,
     /// The types that `typed` is about, or why a script has no output.
     left: S = "",
     right: S = "",
@@ -286,6 +287,7 @@ const Lane = struct {
                 .codes = try flowCodes(l.keep, f.code),
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
+                .related = if (f.related) |at| .{ .crate = c, .place = at.place, .token = @backingInt(at.token) } else null,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
             }),
