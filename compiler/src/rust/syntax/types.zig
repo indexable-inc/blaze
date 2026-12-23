@@ -60,6 +60,10 @@ fn primary(p: *P, plus: bool) E!t.Index {
             _ = try p.expect(.close_none);
             return inner;
         },
+        .kw_const => if (p.tokens.editionAt(p.pos).isBlaze() and p.peek(1) == .l_brace) {
+            _ = p.bump();
+            return p.add(at, .{ .ty_const = .{ .value = try @import("stmts.zig").block(p, .plain, .none) } });
+        },
         .bang => return p.add(p.bump(), .{ .ty_never = .{} }),
         .amp, .amp_amp => {
             _ = try p.expect(.amp);

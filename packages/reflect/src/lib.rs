@@ -595,3 +595,21 @@ mod tests {
         assert!(!screaming_eq("FooBar", "FOOBAR"));
     }
 }
+
+/// A description of an existing type for a constant block in type position.
+#[cfg(blaze)]
+#[lang = "blaze_type_desc"]
+#[repr(transparent)]
+pub struct TypeDesc(u128);
+
+#[cfg(blaze)]
+#[rustc_intrinsic]
+const fn type_id<T: ?Sized>() -> TypeDesc;
+
+#[cfg(blaze)]
+impl TypeDesc {
+    /// Preserve the identity of a concrete type, including its type arguments.
+    pub const fn of<T: ?Sized + 'static>() -> Self {
+        type_id::<T>()
+    }
+}

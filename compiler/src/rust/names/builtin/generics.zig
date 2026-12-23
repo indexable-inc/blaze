@@ -236,7 +236,7 @@ const Projections = struct {
                 try v.node(x.args);
                 try v.list(x.bounds);
             },
-            .ty_never, .ty_infer, .ty_typeof, .data_unit, .arg_const, .lifetime, .bound_outlives, .bound_use, .rtn_args => {},
+            .ty_never, .ty_infer, .ty_const, .ty_typeof, .data_unit, .arg_const, .lifetime, .bound_outlives, .bound_use, .rtn_args => {},
             .ty_macro => return error.DeriveFieldMacro,
             else => return error.DeriveProjectionNode,
         }

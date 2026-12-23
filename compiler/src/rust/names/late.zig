@@ -862,6 +862,7 @@ pub const Walk = struct {
                 try w.visit(p.witness);
             },
             .ty_slice => |p| try w.visit(p.elem),
+            .ty_const => |p| try w.constant(p.value, .argument),
             .ty_array => |p| {
                 try w.visit(p.elem);
                 // `[T; _]` has no expression that could be a body.

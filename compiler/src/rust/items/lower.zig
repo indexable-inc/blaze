@@ -243,6 +243,16 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_dyn => unreachable, // `object` answers it
         .ty_fn => return @import("signature.zig").pointer(q, d, c, n),
         .ty_macro => return q.macroType(d, n, c),
+        .ty_const => |x| {
+            const desc = q.lang(.blaze_type_desc) orelse return q.failAt(d, n, "expected a TypeDesc language item");
+            const above = q.db.above orelse return q.gap(d, "constant type evaluation");
+            const term = try constant(q, d, c, x.value, try q.typeOf(desc));
+            const value = q.types.get(term);
+            if (value != .ct_unevaluated) return q.failAt(d, n, "expected a TypeDesc block");
+            const call = value.ct_unevaluated;
+            const args = fold.erase(q.types, call.args) catch |err| return q.failed(d, err);
+            return above.described(q, call.def, args);
+        },
         .ty_typeof => return q.fail(d, "E0516"),
         .ty_unsafe_binder => return q.gap(d, "unsafe type binder"),
         .ty_pattern => |x| {
