@@ -115,26 +115,24 @@ fork under `vendor/` counts as third-party unless its manifest says
 the manifest lines they came in by (`scripts/src/bin/thirdparty.rs`); `docs/plan/third-party.md`
 says what replaces each.
 
-blaze's own code uses no `std` and no `alloc` in the end: a crate is `#![no_std]` on `core`, takes
-its collections from blaze-own and blaze-hash, and is passed its allocator (the same decision; rule
-nothing-ambient). The gate holds the way there by crate, outside test code: the lines naming
-`std` and those naming `alloc` as a path's first segment, 1 when the crate's root lacks
-`#![no_std]`, and the lines naming a `std` or `alloc` collection (`Vec`, `Box`, `String`, `Rc`,
-`Arc`, the `BTree*`, `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) written bare and not imported
-from blaze-own, blaze-mem or blaze-hash, or under `std::`/`alloc::`, equal its row in
-`tools/ratchets/std-alloc.txt`, which only shrinks; a crate with no row is held to 0 in every
-column. It reads the text, resolving no names: a rename, `vec!`, `format!` and a prelude use of
-`alloc` with no path are missed, and its usage lists the rest
-(`scripts/src/bin/ambient.rs`); blaze's lints are the definition once blaze checks its own crates.
+Blaze crates use `core` and `bstd` and take capabilities from their callers. `zig build check`
+runs `dev rules` over Rust sources under `crates/`. Outside tests it counts lines naming `std`
+as a path root in `tools/ratchets/std-alloc.txt` and calls reaching the clock, environment,
+randomness, exit, a whole world or a test root in `tools/ratchets/ambient-reach.txt`. The scan
+reads text and cannot resolve aliases. A missing row allows zero. Run `dev rules --write` to
+lower limits. Explain an entry point that needs authority in a comment above its row.
 
-Code may move between crates (splitting a crate that grew too large) under every one of these
+The manual Rust gate still checks the other columns (`is_std`, `alloc`, `vec_box`) with
+`scripts/src/bin/ambient.rs`. Its file transfer rule applies only to the Rust checks.
+
+Code may move between crates (splitting a crate that grew too large) under the Rust
 per-crate lists. Against the base, a crate's row may rise only by what files moved in whole from
 other crates held at the base, and must fall by what files moved out held there; a moved file may
 not hold more than it held at the base. A move is what git finds a rename (`git diff -M`), never
 declared by hand, so the tree's sum never rises, and a file that is only alike gets no credit. A
 crate held at 0 whatever its row stays there. The rule has one
 home, `blaze_script::ratchet::Moves`. After a split, run each list's write command; the lists
-whose write never raises a row (`heap-write`, `reach-write`, `sansio-write`)
+whose write never raises a row (`heap-write`, `sansio-write`)
 take `base` too (`{"command": "sansio-write", "base": "<rev>"}`), and then hold the receiving
 crate at what moved in. A split's new crate
 root is a new file, so it must already be `#![no_std]` and pass the per-crate checks, or the list

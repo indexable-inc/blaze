@@ -19,7 +19,7 @@ docs & ledgers | 300 | - | rc=0; "$BLAZE_SCRIPTS/blaze_scripts" ledgers --shard 
 structure & deps | 300 | base | "$BLAZE_SCRIPTS/blaze_scripts" structure '{"command": "all"}'
 # 4. Code ratchets: global heap (allocs), untyped errors, and cross-crate vocab duplicates (dups).
 code ratchets | 300 | base | "$BLAZE_SCRIPTS/blaze_scripts" ratchets '{"command": "all"}'
-# 5. Single-pass parallel ambient ratchets (std/alloc, sans-io/bare, tests, heap, reach, producers).
+# 5. Single-pass parallel ambient ratchets (is_std/alloc/vec_box, sans-io/bare, tests, heap, producers).
 ambient ratchets | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "check-all"}'
 # 6. Single-pass parallel blaze-lint ratchets (discarded, spelling, casts, clones, stops, recursion,
 #    fmt, magic, rustcsites).
