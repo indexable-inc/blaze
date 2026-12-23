@@ -23,7 +23,7 @@ fn needs(a: A, bytes: S) !?struct { machine: elf.EM, libraries: []const *const s
     var out: std.ArrayList(*const system.Library) = .empty;
     var it = header.iterateProgramHeadersBuffer(bytes);
     const dynamic = while (it.next() catch return null) |p| {
-        if (p.p_type == elf.PT_DYNAMIC) break slice(bytes, p.p_offset, p.p_filesz) orelse return null;
+        if (p.type == .DYNAMIC) break slice(bytes, p.offset, p.filesz) orelse return null;
     } else return .{ .machine = header.machine, .libraries = &.{} };
     const strings = for (0..dynamic.len / 16) |i| {
         if (word(dynamic, 2 * i) == elf.DT_STRTAB) break word(dynamic, 2 * i + 1);
@@ -31,7 +31,7 @@ fn needs(a: A, bytes: S) !?struct { machine: elf.EM, libraries: []const *const s
     // The table is told by its address.
     it = header.iterateProgramHeadersBuffer(bytes);
     const at = while (it.next() catch return null) |p| {
-        if (p.p_type == elf.PT_LOAD and strings >= p.p_vaddr and strings - p.p_vaddr < p.p_filesz) break strings - p.p_vaddr + p.p_offset;
+        if (p.type == .LOAD and strings >= p.vaddr and strings - p.vaddr < p.filesz) break strings - p.vaddr + p.offset;
     } else return null;
     for (0..dynamic.len / 16) |i| {
         if (word(dynamic, 2 * i) != elf.DT_NEEDED) continue;
