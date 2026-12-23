@@ -21,5 +21,5 @@ wait in bstd is an ordinary call that [takes the task's
 context](../plan/design/std.md#tasks-and-waiting), so there is one version of each function.
 
 The article is glad when the difference disappears from view. Blaze keeps it as a fact: whether a
-function can block is an [effect](../plan/design/effect-check.md) that a tool can print and an
+function can block is an [effect](../../compiler/src/rust/mono/effects/reach.zig) that a tool can print and an
 author can forbid. A colour that you can ask about, and that needs no second API, is worth having.
