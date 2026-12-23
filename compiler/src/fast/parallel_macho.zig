@@ -345,59 +345,70 @@ fn writeHeader(img: []u8, code_len: usize, entry_rel: u64, text_seg_size: u64, s
     return uuid;
 }
 
-const Writer = struct {
+/// The image is pre-zeroed, including name padding and C string terminators.
+pub const Writer = struct {
     buf: []u8,
     pos: usize = 0,
 
-    inline fn u8Byte(self: *Writer, v: u8) void {
+    pub inline fn u8Byte(self: *Writer, v: u8) void {
         self.buf[self.pos] = v;
         self.pos += 1;
     }
 
-    inline fn u32Le(self: *Writer, v: u32) void {
+    pub inline fn u16Le(self: *Writer, v: u16) void {
+        std.mem.writeInt(u16, self.buf[self.pos..][0..2], v, .little);
+        self.pos += 2;
+    }
+
+    pub inline fn u32Le(self: *Writer, v: u32) void {
         std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
         self.pos += 4;
     }
 
-    inline fn u64Le(self: *Writer, v: u64) void {
+    pub inline fn u64Le(self: *Writer, v: u64) void {
         std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
         self.pos += 8;
     }
 
-    inline fn u32Be(self: *Writer, v: u32) void {
+    pub inline fn u32Be(self: *Writer, v: u32) void {
         std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .big);
         self.pos += 4;
     }
 
-    inline fn u64Be(self: *Writer, v: u64) void {
+    pub inline fn u64Be(self: *Writer, v: u64) void {
         std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .big);
         self.pos += 8;
     }
 
-    inline fn bytes(self: *Writer, data: []const u8) void {
+    pub inline fn bytes(self: *Writer, data: []const u8) void {
         @memcpy(self.buf[self.pos .. self.pos + data.len], data);
         self.pos += data.len;
     }
 
-    inline fn fixedName(self: *Writer, name: []const u8) void {
+    pub inline fn fixedName(self: *Writer, name: []const u8) void {
         std.debug.assert(name.len <= 16);
         @memcpy(self.buf[self.pos .. self.pos + name.len], name);
         self.pos += 16;
     }
 
-    inline fn paddedCString(self: *Writer, s: []const u8, total_len: usize) void {
+    pub inline fn paddedCString(self: *Writer, s: []const u8, total_len: usize) void {
         std.debug.assert(s.len + 1 <= total_len);
         @memcpy(self.buf[self.pos .. self.pos + s.len], s);
         self.pos += total_len;
     }
 };
 
-inline fn alignUp32(v: u32, a: u32) u32 {
-    return (v + a - 1) & ~(a - 1);
+pub inline fn alignUp32(v: u32, a: u32) u32 {
+    return (v + (a - 1)) & ~(a - 1);
 }
 
-inline fn alignUp64(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
+pub inline fn alignUp64Checked(v: u64, a: u64) ?u64 {
+    const padded = std.math.add(u64, v, a - 1) catch return null;
+    return padded & ~(a - 1);
+}
+
+pub inline fn alignUp64(v: u64, a: u64) u64 {
+    return (v + (a - 1)) & ~(a - 1);
 }
 
 /// Zig's SHA-256 uses SHA256H/H2 on AArch64 targets with SHA2.

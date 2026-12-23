@@ -376,7 +376,7 @@ pub const Live = struct {
     fn meet(l: *Live, index: usize, id: [32]u8, r: Refusal) !void {
         try l.met.append(l.keep, r);
         try l.at(l.units[index]).store.refuse(l.a, id, r);
-        l.why[index] = try std.mem.concat(l.a, u8, &.{ r.script, ": ", r.err, if (r.detail.len == 0) "" else ": ", r.detail });
+        l.why[index] = try host.causes.describe(l.a, r.script, r.err, r.detail);
     }
 
     fn lock(l: *Live, unit: Unit, id: [32]u8) !Io.File {

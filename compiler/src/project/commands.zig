@@ -599,6 +599,7 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 
 pub const BuildOptions = struct {
     limits: []const caps.Limit = &.{},
+    caps_default: ?u16 = null,
     rows: ?*Rows = null,
     /// This process builds more after this, as a session does. The next library needs the address of this one.
     stays: bool = false,
@@ -690,6 +691,7 @@ pub const RunOptions = struct {
         var write: std.ArrayList(S) = .empty;
         var net = false;
         var limits: std.ArrayList(caps.Limit) = .empty;
+        var caps_default: ?u16 = null;
         var inherit_stdin = false;
         var saved = false;
         var member: ?S = null;
@@ -700,6 +702,12 @@ pub const RunOptions = struct {
                 if (i == args.len or member != null or args[i].len == 0 or args[i][0] == '-') return null;
                 for (args[i]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
                 member = args[i];
+                continue;
+            }
+            if (std.mem.eql(u8, args[i], "--caps-default")) {
+                i += 1;
+                if (i == args.len or caps_default != null) return null;
+                caps_default = caps.parseList(args[i]) orelse return null;
                 continue;
             }
             if (std.mem.eql(u8, args[i], "--caps")) {
@@ -731,6 +739,7 @@ pub const RunOptions = struct {
         if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or member != null)) return null;
         var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
         opts.limits = limits.items;
+        opts.caps_default = caps_default;
         return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .stdin = inherit_stdin, .saved = saved };
     }
 
@@ -876,24 +885,35 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         };
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const folder = try passed.room(a, io, file);
-        defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
-        try passed.tell(a, io, file, p, folder);
-        const launch = now();
-        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null }, file, args);
-        if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
-        if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
-            try passed.forget(a, io, file);
-            try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
-        };
-        if (p == null and said != 0) try passed.forget(a, io, file);
-        if (said != 0) if (asked.build.rows) |result| try result.add(.{
-            .crate = std.fs.path.basename(file),
-            .file = file,
-            .code = "test_failed",
-            .message = try std.fmt.allocPrint(a, "test harness exited with status {d}", .{said}),
-        });
-        if (status == 0) status = said;
+        var retries: passed.Retries = .{};
+        while (true) {
+            const folder = try passed.room(a, io, file);
+            defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
+            try passed.tell(a, io, file, p, folder, &retries);
+            const launch = now();
+            const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null }, file, args);
+            if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
+            if (said == 86) if (try retries.retry(a, io, file, p, folder)) |name| {
+                try w.print("{s} will run every time because the fixed scheduler could not safely switch threads. Retrying with the system scheduler.\n", .{name});
+                try w.flush();
+                continue;
+            };
+            if (retries.failed or (p == null and said != 0)) {
+                try passed.forget(a, io, file);
+            } else if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
+                try passed.forget(a, io, file);
+                try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
+            };
+            const verdict: u8 = if (retries.failed) 101 else said;
+            if (verdict != 0) if (asked.build.rows) |result| try result.add(.{
+                .crate = std.fs.path.basename(file),
+                .file = file,
+                .code = "test_failed",
+                .message = try std.fmt.allocPrint(a, "test harness exited with status {d}", .{verdict}),
+            });
+            if (status == 0) status = verdict;
+            break;
+        }
     }
     return status;
 }
@@ -956,7 +976,9 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var built: Built = .{ .what = try std.fmt.allocPrint(a, "{s}{t} {} {} {} {s} {s}", .{ if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
-    const from: From = if (lib == null and o.output == null and o.limits.len == 0) .{ .built = &built } else .verdicts;
+    // A reused executable has no per-instance capability evidence.
+    const audit_caps = o.limits.len != 0 or o.caps_default != null;
+    const from: From = if (lib == null and o.output == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
@@ -1001,7 +1023,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
-        const policy: ?caps.Policy = if (o.limits.len == 0) null else .{ .limits = o.limits, .plan = &l.package.plan };
+        const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
         const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy) orelse {
             status = 2;
             continue;
@@ -1148,16 +1170,14 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
-    const Cause = struct { reason: S, defs: std.AutoArrayHashMapUnmanaged(ids.Def, usize) = .empty, n: usize = 0 };
+    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, void) = .empty, n: usize = 0 };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (coverage.failures.items) |f| {
         const reason = try coverage.text(a, f);
         const slot = try causes.getOrPut(a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .reason = reason };
         slot.value_ptr.n += 1;
-        const d = try slot.value_ptr.defs.getOrPut(a, f.def);
-        if (!d.found_existing) d.value_ptr.* = 0;
-        d.value_ptr.* += 1;
+        try slot.value_ptr.locations.put(a, .{ .def = f.def, .site = f.flow_site }, {});
     }
     std.mem.sortUnstable(Cause, causes.values(), {}, struct {
         fn before(_: void, x: Cause, y: Cause) bool {
@@ -1169,15 +1189,11 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
-        for (c.defs.keys()) |d| {
-            if (d.isMade()) {
-                try w.writeAll("    in a function that the compiler makes\n");
-                continue;
-            }
-            const home = db.crates[d.crate];
+        for (c.locations.keys()) |location| {
+            const d = location.def;
             try w.writeAll("    ");
-            try path(w, &q, d);
-            if (try home.find(home.row(d).place, null)) |at| {
+            if (d.isMade()) try w.writeAll("in a function that the compiler makes") else try path(w, &q, d);
+            if (try location.find(db.crates)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
@@ -1810,6 +1826,60 @@ const Trial = struct {
         try std.testing.expectEqual(0, made.status);
         return made;
     }
+    fn outcomes(t: *Trial, made: Made, prefix: S, count: usize) !S {
+        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)).?;
+        var orders: std.ArrayList(S) = .empty;
+        for (p.record.passed) |pass| for (pass.inputs) |q| {
+            if (std.mem.startsWith(u8, q.given, prefix)) try orders.append(t.a, q.given);
+        };
+        try std.testing.expectEqual(count, orders.items.len);
+        std.mem.sort(S, orders.items, {}, struct {
+            fn less(_: void, x: S, y: S) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        return std.mem.join(t.a, " ", orders.items);
+    }
+    fn printing(t: *Trial, made: Made) !void {
+        const io = std.testing.io;
+        const file = made.programs[0];
+        const captured = try t.outcomes(made, "race-", 3);
+        // The CLI disables learning with harness flags. Read these runs' file
+        // questions too, to compare each world's order independently of output.
+        for (0..18) |i| {
+            const folder = try passed.room(t.a, io, file);
+            defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
+            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir)).?;
+            try passed.tell(t.a, io, file, p, folder, &.{});
+            const args: []const S = switch (i) {
+                0 => &.{ "t_print_", "--test-threads=1" },
+                1 => &.{ "t_print_", "--test-threads=1", "--nocapture" },
+                else => &.{ "t_print_", "--test-threads=3", "--nocapture" },
+            };
+            try std.testing.expectEqual(0, try confined.run(t.a, io, .{ .package = made.dir, .test_of = made.started, .told = folder, .quiet = true }, file, args));
+            try passed.learn(t.a, io, file, &p, folder);
+            try std.testing.expectEqualStrings(captured, try t.outcomes(made, "race-", 3));
+        }
+    }
+    fn deadlock(t: *Trial, made: Made) !void {
+        const io = std.testing.io;
+        const file = made.programs[0];
+        const folder = try passed.room(t.a, io, file);
+        defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
+        try passed.tell(t.a, io, file, null, folder, &.{});
+        const args: []const S = &.{ "--ignored", "deadlock" };
+        if (builtin.os.tag == .macos) {
+            var env = try confined.environment(t.a);
+            try env.put(passed.variable, folder);
+            const got = try confined.capture(t.a, io, made.dir, file, args, true, &env);
+            errdefer std.debug.print("{s}{s}", .{ got.stdout, got.stderr });
+            try std.testing.expect(got.end == .term and got.end.term == .exited);
+            try std.testing.expectEqual(101, got.end.term.exited);
+            for ([_]S{ "deadlock", "sleeper", "join", "park" }) |word| try std.testing.expect(std.mem.find(u8, got.stderr, word) != null);
+        } else {
+            try std.testing.expectEqual(101, try confined.run(t.a, io, .{ .package = made.dir, .test_of = made.started, .told = folder, .quiet = true }, file, args));
+        }
+    }
     /// The tests that would run are `names`, in any order.
     fn runs(t: *Trial, made: Made, wants: []const S) !void {
         const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)) orelse return error.SkipZigTest;
@@ -1842,7 +1912,7 @@ test "rust.check tests run again only when something they can reach changed, and
     var trial: Trial = undefined;
     try trial.open(a);
     defer trial.close();
-    const always = "ignored x_command x_fd x_from x_inode x_modified x_thread x_write_one x_write_two";
+    const always = "deadlock ignored x_command x_detached x_fd x_from x_inode x_modified x_pthread x_write_one x_write_two";
     const dir = trial.tmp.dir;
     try dir.createDirPath(t.io, "app/entries");
     try dir.writeFile(t.io, .{ .sub_path = "app/entries/z", .data = "" });
@@ -1850,7 +1920,8 @@ test "rust.check tests run again only when something they can reach changed, and
     // One build for all edits that do not touch the same tests. `runs` and `fails` are besides those that always run.
     const Step = struct { edits: []const [2]S, runs: S, fails: S = "" };
     for ([_]Step{
-        .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_canonical t_dir t_file t_missing t_temp t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word" },
+        .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_canonical t_dir t_file t_missing t_temp t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word " ++
+            "t_barrier t_channel t_condvar t_counter t_deadlines t_join t_order t_timeout t_notify_timeout t_park_token t_spin t_downgrade t_print_one t_print_two t_print_three" },
         .{ .edits = &.{
             .{ "a + b", "a - b" },                     .{ "\"word\" }", "\"ward\" }" }, .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]" }, .{ "\"cd\"", "\"ce\"" },
             .{ "self.0 * self.0", "self.0 + self.0" }, .{ ".max()", ".min()" },         .{ "K: i32 = 7", "K: i32 = 8" },     .{ "x > 2", "x > 3" },
@@ -1876,17 +1947,21 @@ test "rust.check tests run again only when something they can reach changed, and
         // One that failed runs until it passes, and one that passed does not.
         try trial.runs(made, &.{ always, step.fails });
         const first = try dir.readFileAlloc(t.io, "app/one", a, .limited(4096));
+        const winner = try trial.outcomes(made, "winner-", 1);
         // All of them say the same.
         try t.expectEqual(status, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, &.{}, &out.writer));
         try trial.runs(made, &.{ always, step.fails });
+        try t.expectEqualStrings(winner, try trial.outcomes(made, "winner-", 1));
         if (number != 0) continue;
+        try trial.printing(made);
+        try trial.deadlock(made);
         try t.expectEqualStrings(first, try dir.readFileAlloc(t.io, "app/one", a, .limited(4096)));
         const second = try dir.readFileAlloc(t.io, "app/two", a, .limited(4096));
         try t.expect(!std.mem.eql(u8, first, second));
         for ([_]S{ first, second }) |temp| try t.expectError(error.FileNotFound, Io.Dir.cwd().access(t.io, temp, .{}));
         for ([_][3]S{
             .{ "app/input", "one", "" },
-            .{ "app/input", "two", "t_file" },
+            .{ "app/input", "two", "t_file t_join" },
             .{ "app/missing", "", "t_missing" },
             .{ "app/entries/a", "", "t_dir" },
         }) |edit| {
@@ -1907,6 +1982,39 @@ test "rust.check tests run again only when something they can reach changed, and
         try trial.runs(made, &.{ always, "t_add t_dyn t_word" });
         try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
     }
+}
+
+test "rust.check tests run again after a bare atomic spin loses the fixed world" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try trial.build(
+        \\use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        \\#[test] fn spin() {
+        \\    let n = AtomicU32::new(0);
+        \\    let meet = || {
+        \\        n.fetch_add(1, SeqCst);
+        \\        while n.load(SeqCst) < 2 {}
+        \\    };
+        \\    std::thread::scope(|s| { s.spawn(meet); meet(); });
+        \\}
+    , &out.writer);
+    const env = try confined.environment(a);
+    for ([_]bool{ true, false }) |fixed| {
+        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir)) orelse return error.SkipZigTest;
+        try t.expectEqual(fixed, p.record.tests[0].fixed);
+        try t.expectEqual(fixed, p.record.tests[0].outside == null);
+        try t.expectEqual(1, p.rest);
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+    }
+    try trial.runs(made, &.{"spin"});
 }
 
 test "rust.check tests run again always where something else than their code can change them" {
@@ -2074,6 +2182,8 @@ test "rust.world reached bodies through library and path calls" {
 }
 
 test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build" {
+    // Its library calls getpid, which Windows does not have.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     confined.supported() catch return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;
@@ -2092,9 +2202,13 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     var out: Io.Writer.Allocating = .init(a);
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try run(t.io, .{ .build = .{ .dir = dir } }, &.{}, &out.writer));
-    const denied = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none" })).?;
+    const named_only = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none" })).?;
+    try t.expectEqual(2, try run(t.io, named_only, &.{}, &out.writer));
+    const unlisted = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none" })).?;
+    try t.expectEqual(2, try run(t.io, unlisted, &.{}, &out.writer));
+    const denied = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none", "--caps-default", "process" })).?;
     try t.expectEqual(2, try run(t.io, denied, &.{}, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "old-dep@1.0.0 exceeds its capability limit: process") != null);
-    const allowed = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=process" })).?;
+    const allowed = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none", "--caps", "old-dep=process" })).?;
     try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
 }

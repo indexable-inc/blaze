@@ -122,6 +122,7 @@ pub const Failure = struct {
     err: anyerror,
     step: ?mono.Step,
     text: ?S,
+    flow_site: ?constants.Site,
     member: S,
     constant: ids.Def,
     fault: ?cache.Fault,
@@ -552,6 +553,7 @@ pub const Lane = struct {
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
         l.out.fault = null;
+        l.out.flow_site = null;
         l.out.step = null;
         l.out.member = "";
         l.out.constant = ids.Def.none;
@@ -582,6 +584,7 @@ pub const Lane = struct {
                 .err = err,
                 .step = l.out.step,
                 .text = l.out.fault,
+                .flow_site = l.out.flow_site,
                 .member = l.out.member,
                 .constant = l.out.constant,
                 .fault = q.behind(err),

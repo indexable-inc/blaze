@@ -1053,7 +1053,11 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalizeNamed(&normalized);
-                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and !s.table.intercrate) {
+                // For ordinary traits, refutes re-enters this solver with fresh variables for projections.
+                // The orphan check below still applies to the generalized goal and every nested obligation.
+                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and
+                    (!s.table.intercrate or (s.q.kind(kind.is_trait.trait) == .trait and s.q.langOf(kind.is_trait.trait) == null)))
+                {
                     const refuted = try s.refutes(kind.is_trait);
                     if (refuted.status == .no) return no(g);
                     // One that ran out says nothing. Were it ambiguous to the refutation that asks, that would try
