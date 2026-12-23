@@ -1324,15 +1324,10 @@ pub struct ComponentMeta {
     pub is_sparse: bool,
     /// Flecs 4.2 `CanToggle` flag (per-table `BitCol` enable/disable without moving tables).
     pub can_toggle: bool,
-    pub(crate) make_column: for<'a> fn(Alloc<'a>) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, AllocFailure>,
-    pub(crate) make_sparse:
-        for<'a> fn(Alloc<'a>) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, AllocFailure>,
-    pub(crate) enable_copy_col: Option<fn(&mut dyn AnyColumn)>,
-    pub(crate) enable_reflect_col: Option<fn(&mut dyn AnyColumn)>,
-    pub(crate) enable_codec_col: Option<fn(&mut dyn AnyColumn)>,
-    pub(crate) enable_copy_sparse: Option<fn(&mut dyn AnySparseColumn)>,
-    pub(crate) enable_reflect_sparse: Option<fn(&mut dyn AnySparseColumn)>,
-    pub(crate) enable_codec_sparse: Option<fn(&mut dyn AnySparseColumn)>,
+    pub(crate) factory: &'static dyn ColumnFactory,
+    pub(crate) copy_hook: Option<ColumnHook>,
+    pub(crate) reflect_hook: Option<ColumnHook>,
+    pub(crate) codec_hook: Option<ColumnHook>,
     pub can_copy: bool,
     /// Whether live `bstd::data` reflection is enabled for this component.
     pub reflected: bool,
@@ -1363,15 +1358,15 @@ impl ComponentMeta {
     /// Construct a fresh empty dense column configured with this component's hooks & traits.
     pub(crate) fn create_column<'a>(&self) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, EcsError>
     using alloc: Alloc<'a> {
-        let mut col = (self.make_column)(alloc)?;
-        if let Some(enable) = self.enable_copy_col {
-            enable(col.as_mut());
+        let mut col = self.factory.dense(alloc)?;
+        if let Some(hook) = self.copy_hook {
+            hook.dense(self.id, col.as_mut())?;
         }
-        if let Some(enable) = self.enable_reflect_col {
-            enable(col.as_mut());
+        if let Some(hook) = self.reflect_hook {
+            hook.dense(self.id, col.as_mut())?;
         }
-        if let Some(enable) = self.enable_codec_col {
-            enable(col.as_mut());
+        if let Some(hook) = self.codec_hook {
+            hook.dense(self.id, col.as_mut())?;
         }
         if self.can_toggle {
             col.enable_toggle()?;
@@ -1384,15 +1379,15 @@ impl ComponentMeta {
         &self,
     ) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, EcsError>
     using alloc: Alloc<'a> {
-        let mut col = (self.make_sparse)(alloc)?;
-        if let Some(enable) = self.enable_copy_sparse {
-            enable(col.as_mut());
+        let mut col = self.factory.sparse(alloc)?;
+        if let Some(hook) = self.copy_hook {
+            hook.sparse(self.id, col.as_mut())?;
         }
-        if let Some(enable) = self.enable_reflect_sparse {
-            enable(col.as_mut());
+        if let Some(hook) = self.reflect_hook {
+            hook.sparse(self.id, col.as_mut())?;
         }
-        if let Some(enable) = self.enable_codec_sparse {
-            enable(col.as_mut());
+        if let Some(hook) = self.codec_hook {
+            hook.sparse(self.id, col.as_mut())?;
         }
         if self.can_toggle {
             col.enable_toggle()?;
@@ -1423,61 +1418,92 @@ impl<C: crate::guarded::Release> DropWith<C> for ComponentMeta {
     }
 }
 
-/// Helper column factory for any component type `T`.
-pub(crate) fn make_column_plain<'a, T: 'static>(
-    alloc: Alloc<'a>,
-) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, AllocFailure> {
-    let wrapped = GuardedColumn { inner: guard(TypedColumn::<T>::new(None), alloc) };
-    let boxed: OwnBox<GuardedColumn<'a, T>, Alloc<'a>> =
-        OwnBox::try_new_in(wrapped, alloc).map_err(|r| r.why)?;
-    let dyn_box: OwnBox<dyn AnyColumn + 'a, Alloc<'a>> = boxed;
-    Ok(dyn_box)
+// Trait methods carry the ECS effect contract across type erasure. Each registration
+// installs a dense/sparse pair, including upgrades of already allocated columns.
+pub(crate) trait ColumnFactory: Sync {
+    fn dense<'a>(&self, alloc: Alloc<'a>) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, AllocFailure>;
+    fn sparse<'a>(&self, alloc: Alloc<'a>) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, AllocFailure>;
 }
 
-/// Helper sparse column factory for any component type `T`.
-pub(crate) fn make_sparse_plain<'a, T: 'static>(
-    alloc: Alloc<'a>,
-) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, AllocFailure> {
-    let wrapped = GuardedSparseColumn { inner: guard(SparseColumn::<T>::new(), alloc) };
-    let boxed: OwnBox<GuardedSparseColumn<'a, T>, Alloc<'a>> =
-        OwnBox::try_new_in(wrapped, alloc).map_err(|r| r.why)?;
-    let dyn_box: OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>> = boxed;
-    Ok(dyn_box)
+struct Factory<T>(core::marker::PhantomData<fn() -> T>);
+
+pub(crate) fn column_factory<T: 'static>() -> &'static dyn ColumnFactory {
+    &Factory::<T>(core::marker::PhantomData)
 }
 
-// Keep the type-erased registration hooks paired across dense and sparse storage.
-pub(crate) fn enable_copy_any<T: Copy + 'static>(col: &mut dyn AnyColumn) {
-    if let Some(typed) = col.as_any_mut().downcast_mut::<TypedColumn<T>>() {
-        typed.enable_copy();
+impl<T: 'static> ColumnFactory for Factory<T> {
+    fn dense<'a>(&self, alloc: Alloc<'a>) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, AllocFailure> {
+        let wrapped = GuardedColumn { inner: guard(TypedColumn::<T>::new(None), alloc) };
+        let boxed: OwnBox<GuardedColumn<'a, T>, Alloc<'a>> =
+            OwnBox::try_new_in(wrapped, alloc).map_err(|r| r.why)?;
+        let dyn_box: OwnBox<dyn AnyColumn + 'a, Alloc<'a>> = boxed;
+        Ok(dyn_box)
+    }
+
+    fn sparse<'a>(&self, alloc: Alloc<'a>) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, AllocFailure> {
+        let wrapped = GuardedSparseColumn { inner: guard(SparseColumn::<T>::new(), alloc) };
+        let boxed: OwnBox<GuardedSparseColumn<'a, T>, Alloc<'a>> =
+            OwnBox::try_new_in(wrapped, alloc).map_err(|r| r.why)?;
+        let dyn_box: OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>> = boxed;
+        Ok(dyn_box)
     }
 }
 
-pub(crate) fn enable_reflect_any<T: ReflectComponent>(col: &mut dyn AnyColumn) {
-    if let Some(typed) = col.as_any_mut().downcast_mut::<TypedColumn<T>>() {
-        typed.enable_reflect();
+pub(crate) type ColumnHook = &'static dyn ConfigureColumn;
+
+pub(crate) trait ConfigureColumn: Sync {
+    fn dense(&self, cid: ComponentId, col: &mut dyn AnyColumn) -> Result<(), EcsError>;
+    fn sparse(&self, cid: ComponentId, col: &mut dyn AnySparseColumn) -> Result<(), EcsError>;
+}
+
+struct CopyColumns<T>(core::marker::PhantomData<fn() -> T>);
+struct ReflectColumns<T>(core::marker::PhantomData<fn() -> T>);
+struct CodecColumns<T>(core::marker::PhantomData<fn() -> T>);
+
+pub(crate) fn copy_hook<T: Copy + 'static>() -> ColumnHook {
+    &CopyColumns::<T>(core::marker::PhantomData)
+}
+
+pub(crate) fn reflect_hook<T: ReflectComponent>() -> ColumnHook {
+    &ReflectColumns::<T>(core::marker::PhantomData)
+}
+
+pub(crate) fn codec_hook<T: SnapshotCodec>() -> ColumnHook {
+    &CodecColumns::<T>(core::marker::PhantomData)
+}
+
+impl<T: Copy + 'static> ConfigureColumn for CopyColumns<T> {
+    fn dense(&self, cid: ComponentId, col: &mut dyn AnyColumn) -> Result<(), EcsError> {
+        downcast_typed_mut::<T>(col, cid)?.enable_copy();
+        Ok(())
+    }
+
+    fn sparse(&self, cid: ComponentId, col: &mut dyn AnySparseColumn) -> Result<(), EcsError> {
+        downcast_sparse_mut::<T>(col, cid)?.duplicator = Some(|v| *v);
+        Ok(())
     }
 }
 
-pub(crate) fn enable_codec_any<T: SnapshotCodec>(col: &mut dyn AnyColumn) {
-    if let Some(typed) = col.as_any_mut().downcast_mut::<TypedColumn<T>>() {
-        typed.codec = Some(snapshot_codec_vtable::<T>());
+impl<T: ReflectComponent> ConfigureColumn for ReflectColumns<T> {
+    fn dense(&self, cid: ComponentId, col: &mut dyn AnyColumn) -> Result<(), EcsError> {
+        downcast_typed_mut::<T>(col, cid)?.enable_reflect();
+        Ok(())
+    }
+
+    fn sparse(&self, cid: ComponentId, col: &mut dyn AnySparseColumn) -> Result<(), EcsError> {
+        downcast_sparse_mut::<T>(col, cid)?.reflect = Some(reflect_vtable::<T>());
+        Ok(())
     }
 }
 
-pub(crate) fn enable_copy_sparse_any<T: Copy + 'static>(col: &mut dyn AnySparseColumn) {
-    if let Some(typed) = col.as_any_mut().downcast_mut::<SparseColumn<T>>() {
-        typed.duplicator = Some(|v| *v);
+impl<T: SnapshotCodec> ConfigureColumn for CodecColumns<T> {
+    fn dense(&self, cid: ComponentId, col: &mut dyn AnyColumn) -> Result<(), EcsError> {
+        downcast_typed_mut::<T>(col, cid)?.codec = Some(snapshot_codec_vtable::<T>());
+        Ok(())
     }
-}
 
-pub(crate) fn enable_reflect_sparse_any<T: ReflectComponent>(col: &mut dyn AnySparseColumn) {
-    if let Some(typed) = col.as_any_mut().downcast_mut::<SparseColumn<T>>() {
-        typed.reflect = Some(reflect_vtable::<T>());
-    }
-}
-
-pub(crate) fn enable_codec_sparse_any<T: SnapshotCodec>(col: &mut dyn AnySparseColumn) {
-    if let Some(typed) = col.as_any_mut().downcast_mut::<SparseColumn<T>>() {
-        typed.codec = Some(snapshot_codec_vtable::<T>());
+    fn sparse(&self, cid: ComponentId, col: &mut dyn AnySparseColumn) -> Result<(), EcsError> {
+        downcast_sparse_mut::<T>(col, cid)?.codec = Some(snapshot_codec_vtable::<T>());
+        Ok(())
     }
 }

@@ -11342,7 +11342,7 @@ fn run_stretch_with<'n, 'd, 's, 'a, 'b, 'f, 'r, 'fr, 'm, R: ?Sized + CellDigests
     cx: &'n Cx,
     shared: &'n Shared<'s, '_, 'f, 'r, R>,
     driver: &mut StretchDriver<'d, 'a, 'b, 'f>,
-    frame: &'n Frame,
+    frame: &Frame,
     scratch: &mut Frame,
     worker_reads: &mut WorkerReads,
     freeze_alloc: blaze_own::Alloc<'static>,
@@ -11618,13 +11618,13 @@ where
     // The same preparation table serves bodies and their dependency constants. ScopedBy
     // calls Tables::macro_at (including the definition text read) before probing this table.
     let prepared = PreparedStretch::new(stretch_bump);
-    let seed = if let Some(table) = &stretch_heads {
+    seed_owner = if let Some(table) = &stretch_heads {
         failures = core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
             hasher: blaze_hash::FixedState,
             alloc: g,
             capacity: None,
         }));
-        seed_owner = LazyBodySeed {
+        Some(LazyBodySeed {
             names: opened.records,
             heads: table,
             dep_flights: shared.dep_flights,
@@ -11645,11 +11645,11 @@ where
             lang_refused: core::cell::Cell::new(None),
             inner: core::cell::OnceCell::new(),
             failures: &failures,
-        };
-        Some(&seed_owner)
+        })
     } else {
         None
     };
+    let seed = seed_owner.as_ref();
     // Clock-backed `Cost` meter reporting the 7 internal `cost::Part` buckets (`setup`, `lower`,
     // `heads`, `rounds`, `impls`, `borrows`, `reads`) and rounds into `.blaze/profile.txt`.
     let gauge: &BodyGauge<'_> = frame.alloc(BodyGauge { clock });

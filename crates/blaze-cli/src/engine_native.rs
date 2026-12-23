@@ -891,12 +891,12 @@ struct PreparedCrates<'r, 's> {
     crates: blaze_run::guarded::GuardedVec<'s, CrateIn<'s>>,
 }
 
-fn platform_sdk<'r, 'c>(
+fn platform_sdk<'r, 'm>(
     cx: &Cx,
-    standing: &mut Standing<'r, '_>,
-    closure: &'c [CrateAt],
+    standing: &mut Standing<'r, 'm>,
+    closure: &[CrateAt],
     scratch: &Frame,
-) -> Result<(&'c CrateAt, Platform, Option<blaze_apple_sdk::Sdk<'r>>), NativeError<'r>> {
+) -> Result<(CrateItemKey, Platform, Option<blaze_apple_sdk::Sdk<'r>>), NativeError<'r>> {
     let target = standing.target;
     let platform = match native_image::platform_for(target) {
         Some(platform) => platform,
@@ -914,7 +914,7 @@ fn platform_sdk<'r, 'c>(
         })?),
         Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
     };
-    Ok((first, platform, sdk))
+    Ok((first.key, platform, sdk))
 }
 
 /// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
@@ -927,7 +927,7 @@ fn prepare_crates<'r: 's, 'm: 's, 's>(
     watch: &dyn blaze_screen::Watch,
     scratch: &'s Frame,
 ) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
-    let (first, platform, sdk) = platform_sdk(cx, standing, closure, scratch)?;
+    let (program_key, platform, sdk) = platform_sdk(cx, standing, closure, scratch)?;
     let target = standing.target;
     let use_pinned_darwin = !target.is_host()
         || standing
@@ -967,8 +967,8 @@ fn prepare_crates<'r: 's, 'm: 's, 's>(
     let Some(list) = sections.crates().map_err(|why| NativeError::Graph { name: graph.name, why })? else {
         return Err(NativeError::NoWorld { name: graph.name });
     };
-    let Some(root) = (0..list.len()).find(|r| list.key(*r) == first.key) else {
-        return Err(NativeError::NotListed { krate: first.key });
+    let Some(root) = (0..list.len()).find(|r| list.key(*r) == program_key) else {
+        return Err(NativeError::NotListed { krate: program_key });
     };
     let _program = match list.root(root).strip_prefix("/0/") {
         Some(path) if native_image::linked(&list, root) => native_image::program_name_for(path, target),

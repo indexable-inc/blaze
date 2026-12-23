@@ -24,10 +24,8 @@ use blaze_own::{
 };
 
 use super::column::{
-    AnyColumn, AnySparseColumn, ComponentMeta, SnapshotCodec, TypedColumn, downcast_sparse,
-    downcast_sparse_mut, downcast_typed_mut, enable_codec_any, enable_codec_sparse_any, enable_copy_any,
-    enable_copy_sparse_any, enable_reflect_any, enable_reflect_sparse_any, make_column_plain,
-    make_sparse_plain, validate_reflected_value,
+    AnySparseColumn, ColumnHook, ComponentMeta, SnapshotCodec, codec_hook, column_factory, copy_hook,
+    downcast_sparse, downcast_sparse_mut, reflect_hook, validate_reflected_value,
 };
 use super::defer::{
     DeferGuard, DeferQueue, DeferredOp, box_deferred_pair_set, box_deferred_set,
@@ -118,12 +116,9 @@ impl<C: crate::guarded::Release> DropWith<C> for EntitySlot {
 /// Internal options bundle for [`World::register_component_inner`] (eliminates argument sprawl).
 struct ComponentRegisterOpts {
     schema_id: Option<u64>,
-    enable_copy_col: Option<fn(&mut dyn AnyColumn)>,
-    enable_reflect_col: Option<fn(&mut dyn AnyColumn)>,
-    enable_codec_col: Option<fn(&mut dyn AnyColumn)>,
-    enable_copy_sparse: Option<fn(&mut dyn AnySparseColumn)>,
-    enable_reflect_sparse: Option<fn(&mut dyn AnySparseColumn)>,
-    enable_codec_sparse: Option<fn(&mut dyn AnySparseColumn)>,
+    copy_hook: Option<ColumnHook>,
+    reflect_hook: Option<ColumnHook>,
+    codec_hook: Option<ColumnHook>,
     type_reflect: Option<&'static TypeReflect>,
     schema_fn: Option<for<'b> fn(Alloc<'b>) -> Result<Value<Alloc<'b>>, AllocFailure>>,
     validate_value_fn: Option<for<'b> fn(&Value<Alloc<'b>>, Alloc<'b>) -> Result<(), ReflectError>>,
@@ -138,12 +133,9 @@ impl ComponentRegisterOpts {
         Self {
             schema_id: None,
             is_sparse: false,
-            enable_copy_col: None,
-            enable_reflect_col: None,
-            enable_codec_col: None,
-            enable_copy_sparse: None,
-            enable_reflect_sparse: None,
-            enable_codec_sparse: None,
+            copy_hook: None,
+            reflect_hook: None,
+            codec_hook: None,
             type_reflect: None,
             schema_fn: None,
             validate_value_fn: None,
@@ -152,8 +144,7 @@ impl ComponentRegisterOpts {
 
     fn reflected<T: ReflectComponent + 'static>() -> Self {
         let mut opts = Self::plain();
-        opts.enable_reflect_col = Some(enable_reflect_any::<T>);
-        opts.enable_reflect_sparse = Some(enable_reflect_sparse_any::<T>);
+        opts.reflect_hook = Some(reflect_hook::<T>());
         opts.type_reflect = T::type_reflect();
         opts.schema_fn = Some(schema_bridge::<T>);
         opts.validate_value_fn = Some(validate_reflected_value::<T>);
@@ -161,8 +152,7 @@ impl ComponentRegisterOpts {
     }
 
     fn with_copy<T: Copy + 'static>(mut self) -> Self {
-        self.enable_copy_col = Some(|col| enable_copy_any::<T>(col));
-        self.enable_copy_sparse = Some(|col| enable_copy_sparse_any::<T>(col));
+        self.copy_hook = Some(copy_hook::<T>());
         self
     }
 }
@@ -653,33 +643,16 @@ impl<'a> World<'a> {
     /// Register a component with a deterministic [`SnapshotCodec`] for full binary round-trip.
     pub fn register_codec<T: SnapshotCodec>(&mut self) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
-        let dense: fn(&mut dyn AnyColumn) = |col| enable_codec_any::<T>(col);
-        let sparse: fn(&mut dyn AnySparseColumn) = |col| enable_codec_sparse_any::<T>(col);
+        let hook = codec_hook::<T>();
         if let Some(cid) = self.component_id::<T>() {
             if let Some(meta) = self.components.get_mut_at(u32_to_usize(cid.0)) {
-                meta.enable_codec_col = Some(dense);
-                meta.enable_codec_sparse = Some(sparse);
+                meta.codec_hook = Some(hook);
             }
-            for table in self.tables.as_mut_slice() {
-                if let Some(idx) = table.column_index(cid) {
-                    if let Some(entry) = table.columns.get_mut_at(idx) {
-                        dense(entry.col.as_mut());
-                    }
-                }
-            }
-            if let Some(col) = self.sparse_components.get_mut(&cid) {
-                sparse(col.as_mut());
-            }
-            for (&(component, _), col) in self.pair_data.iter_mut() {
-                if component == cid {
-                    sparse(col.as_mut());
-                }
-            }
+            self.upgrade_columns(cid, hook)?;
             return Ok(cid);
         }
         let mut opts = ComponentRegisterOpts::plain();
-        opts.enable_codec_col = Some(dense);
-        opts.enable_codec_sparse = Some(sparse);
+        opts.codec_hook = Some(hook);
         self.register_component_inner::<T>(short_type_name::<T>(), opts)
     }
 
@@ -823,25 +796,20 @@ impl<'a> World<'a> {
         self.register_component::<T>(short_type_name::<T>())
     }
 
-    fn upgrade_columns<T: 'static>(
-        &mut self,
-        cid: ComponentId,
-        mut dense: impl FnMut(&mut TypedColumn<T>),
-        mut sparse: impl FnMut(&mut dyn AnySparseColumn),
-    ) -> Result<(), EcsError> {
+    fn upgrade_columns(&mut self, cid: ComponentId, hook: ColumnHook) -> Result<(), EcsError> {
         for table in self.tables.as_mut_slice() {
             if let Some(idx) = table.column_index(cid) {
                 if let Some(entry) = table.columns.get_mut_at(idx) {
-                    dense(downcast_typed_mut::<T>(entry.col.as_mut(), cid)?);
+                    hook.dense(cid, entry.col.as_mut())?;
                 }
             }
         }
         if let Some(col) = self.sparse_components.get_mut(&cid) {
-            sparse(col.as_mut());
+            hook.sparse(cid, col.as_mut())?;
         }
         for (&(component, _), col) in self.pair_data.iter_mut() {
             if component == cid {
-                sparse(col.as_mut());
+                hook.sparse(cid, col.as_mut())?;
             }
         }
         Ok(())
@@ -852,18 +820,12 @@ impl<'a> World<'a> {
         if let Some(cid) = self.component_id::<T>() {
             let needs_upgrade = self.component_meta(cid).is_some_and(|meta| !meta.can_copy);
             if needs_upgrade {
-                let dense: fn(&mut dyn AnyColumn) = |col| enable_copy_any::<T>(col);
-                let sparse: fn(&mut dyn AnySparseColumn) = |col| enable_copy_sparse_any::<T>(col);
+                let hook = copy_hook::<T>();
                 if let Some(meta) = self.components.get_mut_at(u32_to_usize(cid.0)) {
-                    meta.enable_copy_col = Some(dense);
-                    meta.enable_copy_sparse = Some(sparse);
+                    meta.copy_hook = Some(hook);
                     meta.can_copy = true;
                 }
-                self.upgrade_columns::<T>(
-                    cid,
-                    |col| col.enable_copy(),
-                    |col| enable_copy_sparse_any::<T>(col),
-                )?;
+                self.upgrade_columns(cid, hook)?;
             }
             return Ok(cid);
         }
@@ -877,19 +839,15 @@ impl<'a> World<'a> {
         if let Some(cid) = self.component_id::<T>() {
             let needs_upgrade = self.component_meta(cid).is_some_and(|meta| !meta.reflected);
             if needs_upgrade {
+                let hook = reflect_hook::<T>();
                 if let Some(meta) = self.components.get_mut_at(u32_to_usize(cid.0)) {
-                    meta.enable_reflect_col = Some(enable_reflect_any::<T>);
-                    meta.enable_reflect_sparse = Some(enable_reflect_sparse_any::<T>);
+                    meta.reflect_hook = Some(hook);
                     meta.reflected = true;
                     meta.type_reflect = T::type_reflect();
                     meta.schema_fn = Some(schema_bridge::<T>);
                     meta.validate_value_fn = Some(validate_reflected_value::<T>);
                 }
-                self.upgrade_columns::<T>(
-                    cid,
-                    |col| col.enable_reflect(),
-                    |col| enable_reflect_sparse_any::<T>(col),
-                )?;
+                self.upgrade_columns(cid, hook)?;
             }
             return Ok(cid);
         }
@@ -976,16 +934,12 @@ impl<'a> World<'a> {
             on_instantiate: OnInstantiate::Copy,
             is_sparse: opts.is_sparse,
             can_toggle: false,
-            make_column: make_column_plain::<T>,
-            make_sparse: make_sparse_plain::<T>,
-            enable_copy_col: opts.enable_copy_col,
-            enable_reflect_col: opts.enable_reflect_col,
-            enable_codec_col: opts.enable_codec_col,
-            enable_copy_sparse: opts.enable_copy_sparse,
-            enable_reflect_sparse: opts.enable_reflect_sparse,
-            enable_codec_sparse: opts.enable_codec_sparse,
-            can_copy: opts.enable_copy_col.is_some(),
-            reflected: opts.enable_reflect_col.is_some(),
+            factory: column_factory::<T>(),
+            copy_hook: opts.copy_hook,
+            reflect_hook: opts.reflect_hook,
+            codec_hook: opts.codec_hook,
+            can_copy: opts.copy_hook.is_some(),
+            reflected: opts.reflect_hook.is_some(),
             type_reflect: opts.type_reflect,
             schema_fn: opts.schema_fn,
             validate_value_fn: opts.validate_value_fn,
