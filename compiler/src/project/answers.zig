@@ -46,8 +46,8 @@ pub const Replay = struct {
             return std.fmt.bytesToHex(hash.finalResult(), .lower);
         }
         const follow = switch (kind) {
-            'l', 'r' => false,
-            'm', 'c', 'f', 'd', 'e' => true,
+            'l', 'r', 'N', 'V', 'T' => false,
+            'm', 'c', 'f', 'd', 'e', 'n', 'v', 't' => true,
             else => return error.UnknownQuestion,
         };
         // Check parents even for negative answers. A dangling link may look
@@ -77,6 +77,21 @@ pub const Replay = struct {
             if (kind == 'f') return self.contents(buf[0..n], 16 << 20);
         }
         switch (kind) {
+            'n', 'N', 'v', 'V', 't', 'T' => {
+                if (comptime @import("builtin").os.tag != .macos) return error.UnknownQuestion;
+                var s: std.c.Stat = undefined;
+                if (std.c.fstatat(std.c.AT.FDCWD, try self.a.dupeSentinel(u8, path, 0), &s, if (follow) 0 else std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.UnknownFile;
+                switch (std.ascii.toLower(kind)) {
+                    'n' => hash.update(std.mem.asBytes(&@as(u64, s.ino))),
+                    'v' => hash.update(std.mem.asBytes(&@as(u64, @bitCast(@as(i64, s.dev))))),
+                    't' => {
+                        const stamp = s.mtime();
+                        const ns = @as(i128, stamp.sec) * std.time.ns_per_s + stamp.nsec;
+                        hash.update(std.mem.asBytes(&ns));
+                    },
+                    else => unreachable,
+                }
+            },
             'c', 'e' => {},
             'm', 'l' => {
                 const info = if (follow and stat.kind == .sym_link) try cwd.statFile(self.io, path, .{}) else stat;

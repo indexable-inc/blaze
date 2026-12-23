@@ -2239,8 +2239,10 @@ test "rust.check tests run again only when something they can reach changed, and
     var trial: Trial = undefined;
     try trial.open(a);
     defer trial.close();
-    const always = "deadlock ignored x_command x_detached x_fd x_from x_inode x_modified x_pthread x_write_one x_write_two";
+    const fields = "x_inode x_modified";
+    const always = "deadlock ignored x_command x_detached x_fd x_from x_pthread x_write_one x_write_two" ++ (if (builtin.os.tag == .macos) "" else " " ++ fields);
     const dir = trial.tmp.dir;
+    try dir.writeFile(t.io, .{ .sub_path = "app/stamp", .data = "same" });
     try dir.createDirPath(t.io, "app/entries");
     try dir.writeFile(t.io, .{ .sub_path = "app/entries/z", .data = "" });
     try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "one" });
@@ -2268,7 +2270,7 @@ test "rust.check tests run again only when something they can reach changed, and
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("step {d}: {s}", .{ number, out.written() });
         const made = try trial.build(text, &out.writer);
-        try trial.runs(made, &.{ always, step.runs });
+        try trial.runs(made, &.{ always, step.runs, if (number == 0 and builtin.os.tag == .macos) fields else "" });
         const status: u8 = if (step.fails.len == 0) 0 else 101;
         try t.expectEqual(status, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
         // One that failed runs until it passes, and one that passed does not.
@@ -2280,6 +2282,14 @@ test "rust.check tests run again only when something they can reach changed, and
         try trial.runs(made, &.{ always, step.fails });
         try t.expectEqualStrings(winner, try trial.outcomes(made, "winner-", 1));
         if (number != 0) continue;
+        if (builtin.os.tag == .macos) {
+            const stamp = try dir.openFile(t.io, "app/stamp", .{ .mode = .read_write });
+            defer stamp.close(t.io);
+            try stamp.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+            try trial.runs(made, &.{ always, "x_modified" });
+            try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+            try trial.runs(made, &.{always});
+        }
         try trial.printing(made);
         try trial.deadlock(made);
         try t.expectEqualStrings(first, try dir.readFileAlloc(t.io, "app/one", a, .limited(4096)));
@@ -2437,7 +2447,7 @@ test "rust.check tests run again when a package program or its input changes" {
         \\use std::os::fd::AsRawFd;
         \\fn main() {
         \\    let f = std::fs::File::open("input").unwrap();
-        \\    println!("{} {:?}", f.as_raw_fd(), f.metadata().unwrap().modified());
+        \\    println!("{} {:?}", f.as_raw_fd(), f.metadata().unwrap().accessed());
         \\}
     });
     const unknown = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
@@ -2667,7 +2677,7 @@ test "rust.check tests run again always where something else than their code can
     defer trial.close();
     for ([_][2]S{
         .{ "#[test] fn a() { std::panic::set_hook(Box::new(|_| {})); }\n#[test] fn b() { assert_eq!(1 + 1, 2); }\n", "a b" },
-        .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { let _ = std::fs::metadata(\"Cargo.toml\").unwrap().modified(); unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n#[test] fn d() { assert!(unsafe { sysconf(4) } != 0); }\n", "a b d" },
+        .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { let _ = std::fs::metadata(\"Cargo.toml\").unwrap().accessed(); unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n#[test] fn d() { assert!(unsafe { sysconf(4) } != 0); }\n", "a b d" },
         .{ "use std::sync::atomic::*;\nstatic X: AtomicU32 = AtomicU32::new(0);\nextern \"C\" fn init() { X.store(5, Ordering::SeqCst); }\n#[used] #[cfg_attr(target_os = \"macos\", unsafe(link_section = \"__DATA,__mod_init_func\"))] #[cfg_attr(target_os = \"linux\", unsafe(link_section = \".init_array\"))] static INIT: extern \"C\" fn() = init;\n#[test] fn a() { assert_eq!(X.load(Ordering::SeqCst), 5); }\n", "a" },
         .{ "use std::alloc::*; use std::sync::atomic::*;\nstruct G;\nstatic N: AtomicUsize = AtomicUsize::new(0);\nunsafe impl GlobalAlloc for G { unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Ordering::SeqCst); unsafe { System.alloc(l) } } unsafe fn dealloc(&self, p: *mut u8, l: Layout) { unsafe { System.dealloc(p, l) } } }\n#[global_allocator] static A: G = G;\n#[test] fn a() { assert!(N.load(Ordering::SeqCst) < 100_000); }\n#[test] fn b() {}\n", "a" },
     }) |case| {
