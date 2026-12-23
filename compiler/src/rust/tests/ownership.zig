@@ -1002,7 +1002,7 @@ test "rust.ownership End takes a provider on both success and failure" {
         \\}
     ++ endingSupport;
     const source = imports ++
-        \\struct Ticket(i32);
+        \\type Ticket(i32)
         \\impl End for Ticket {
         \\    type Error=i32;
         \\    type With=*mut i32;
@@ -1023,7 +1023,7 @@ test "rust.ownership End takes a provider on both success and failure" {
 
 // Each digit identifies a call. Abandon adds five to distinguish it from end.
 pub const guard = imports ++
-    \\struct Guard(*mut i32,i32,bool);
+    \\type Guard(*mut i32,i32,bool)
     \\impl End for Guard {
     \\    type Error=i32;
     \\    fn end(move self)->Result<(),i32> {
@@ -1078,8 +1078,8 @@ test "rust.ownership End runs once on each exit and the first error wins" {
 
 test "rust.ownership End visits the active payload in field order and abandons the rest" {
     const source = guard ++
-        \\struct Pack<T>(T,Guard);
-        \\enum Slot<T>{Vacant,Full(T)}
+        \\type Pack<T>(T,Guard)
+        \\type Slot<T>{Vacant | Full(T)}
         \\fn work(move p:*mut i32)->Result<(),i32>{
         \\    let a=Guard(p,4,false);
         \\    let b=Slot::Full(Pack(([Guard(p,1,false),Guard(p,2,true)],),Guard(p,3,false)));
@@ -1147,14 +1147,14 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         \\#[lang="sized"] trait Sized {}
         \\#[lang="copy"] trait Copy {}
         \\#[lang="drop"] trait Drop {}
-        \\#[lang="error_union"] struct U<M>(M);
-        \\enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
+        \\#[lang="error_union"] type U<M>(M)
+        \\type Result<T,E> { #[lang="Ok"] Ok(T) | #[lang="Err"] Err(E) }
         \\#[lang="end"] trait End {
         \\    #[lang="end_error"] type Error=!;
         \\    #[lang="end_fn"] fn end(move self)->Result<(),Self::Error>;
         \\    #[lang="abandon"] fn abandon(move self);
         \\}
-        \\struct Read; struct Write; struct Close; struct Handle;
+        \\type Read() type Write() type Close() type Handle()
         \\impl End for Handle {
         \\    type Error=Close;
         \\    fn end(move self)->Result<(),Close>{ Result::Err(Close) }
@@ -1167,8 +1167,8 @@ test "rust.ownership End errors join the inferred set and must fit a written set
     try std.testing.expectEqual(null, try check(.blaze2027, "static H:[Handle;0]=[];" ++ defs));
     inline for (.{
         "fn f(){ let h=Handle; }",
-        "fn f(move x:Envelope<(Handle,)>){ } enum Envelope<T>{Empty,Full(T)}",
-        "fn f(move x:Pair)->Result<(),Read|Write>{ Result::Ok(()) } struct Pair([Handle;2]);",
+        "fn f(move x:Envelope<(Handle,)>){ } type Envelope<T>{Empty | Full(T)}",
+        "fn f(move x:Pair)->Result<(),Read|Write>{ Result::Ok(()) } type Pair([Handle;2])",
         "fn f(move x:(Handle,Handle))->Handle{x.0}",
         "fn f()->Result<(),Read|Write>{ let h=Handle; Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
@@ -1179,9 +1179,9 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         "fn f(move x:[Handle;0]){}",
         "fn f(move x:(Handle,))->(Handle,){x}",
         "fn f(move x:(Handle,))->Handle{x.0}",
-        "fn f(move x:Bundle)->Handle{x.h} struct Bundle{h:Handle}",
+        "fn f(move x:Bundle)->Handle{x.h} type Bundle(h:Handle)",
         "fn f(move x:(Handle,)){match move x.0.end(){Result::Err(_)=>{},Result::Ok(())=>{}}}",
-        "fn caller(){ let _:Result<(),Close>=f(Bundle(Handle)); } struct Bundle(Handle); fn f(move x:Bundle)->Result<(),_>{Result::Ok(())}",
+        "fn caller(){ let _:Result<(),Close>=f(Bundle(Handle)); } type Bundle(Handle) fn f(move x:Bundle)->Result<(),_>{Result::Ok(())}",
         "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle; if yes(){return Result::Err(Read);} Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
 }
@@ -1196,9 +1196,9 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     const src =
         \\fn dropping() { let a=D; let b=D; }
         \\fn ending_both() { let a=E; let b=E; }
-        \\struct D;
+        \\type D()
         \\impl dep::Drop for D { fn drop(mut self) {} }
-        \\struct E;
+        \\type E()
         \\impl dep::End for E {
         \\    type Error=!;
         \\    fn end(move self)->dep::Result<(),!>{ dep::Ok(()) }
@@ -1245,7 +1245,7 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
     defer arena.deinit();
     const a = arena.allocator();
     const main = imports ++
-        \\struct Write(*mut i32,i32);
+        \\type Write(*mut i32,i32)
         \\#[unsafe(no_mangle)] pub extern "C" fn main(x:i32,_:*const u8)->i32 {
         \\    let mut n=0;
         \\    { let w=Write(&raw mut n,x); }
@@ -1273,8 +1273,8 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
 test "rust.ownership a wait in a field's End counts against its owner's effect row" {
     const source = imports ++
         \\unsafe extern "C" { fn wait_for_device() / {block}; }
-        \\struct Ticket;
-        \\struct Owner(Ticket);
+        \\type Ticket()
+        \\type Owner(Ticket)
         \\impl End for Ticket {
         \\    type Error=!;
         \\    fn end(move self)->Result<(),!>{unsafe(ffi){wait_for_device();} Ok(())}
