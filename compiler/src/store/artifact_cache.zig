@@ -128,3 +128,38 @@ fn readCompilerId(io: Io) !ValId {
 }
 
 pub const cloneOrCopyFile = os_fast.cloneOrCopyFile;
+
+test "store allocation failures leave a missing or complete artifact" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, putAndRead, .{});
+}
+
+fn putAndRead(a: std.mem.Allocator) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache: ArtifactCache = .{ .a = a, .io = t.io, .dir = tmp.dir };
+    const reader: ArtifactCache = .{ .a = t.allocator, .io = t.io, .dir = tmp.dir };
+    const key: Key = .{ .crate_name = "a", .ver = "1", .content_blake3 = @splat(1), .features_hash = @splat(2) };
+    const bytes: Bytes = &@as([384]u8, @splat(42));
+    cache.put(key, bytes, true) catch |err| {
+        if (try reader.get(key)) |result| {
+            var hit = result;
+            defer hit.deinit();
+            return error.PublishedFailedArtifact;
+        }
+        // A complete but unreferenced extent must be safe to reuse.
+        try reader.put(key, bytes, true);
+        try expectArtifact(reader, key, bytes);
+        return err;
+    };
+    expectArtifact(cache, key, bytes) catch |err| {
+        try expectArtifact(reader, key, bytes);
+        return err;
+    };
+}
+
+fn expectArtifact(cache: ArtifactCache, key: Key, bytes: Bytes) !void {
+    var hit = try cache.get(key) orelse return error.MissingArtifact;
+    defer hit.deinit();
+    try std.testing.expectEqualStrings(bytes, hit.bytes);
+}
