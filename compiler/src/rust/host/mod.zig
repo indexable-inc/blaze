@@ -51,10 +51,18 @@ pub const Output = struct {
     }
 };
 
-/// The image is an executable, not a library exporting blaze_entry. It may
-/// open one library. With `tools` it may ask for `rustc` and the pinned C
-/// toolchain, and start nothing else.
-pub const Program = struct { library: ?S = null, tools: ?tool_broker.Tools = null };
+/// Runtime authority for executable images. Only a script can receive command tools.
+pub const Program = union(enum) {
+    script: ?tool_broker.Tools,
+    macro_library: S,
+
+    fn defaults(self: Program) Limits {
+        return switch (self) {
+            .script => |tools| if (tools != null) .builder else .program,
+            .macro_library => .macros,
+        };
+    }
+};
 
 /// What one run may use. No answer depends on them, and none of a run that met one is stored: so they are in no key.
 pub const Limits = struct {
@@ -119,6 +127,7 @@ pub const Runner = struct {
 
     /// Trusted caller supplies canonical, private roots and a fresh output directory.
     pub fn run(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env) !Output {
+        if (self.program) |p| if (p != .script) return error.ExpectedScriptRuntime;
         // The script's TMPDIR. Its files are no output.
         const temporary = try @import("environment.zig").temporary(a, out);
         try std.Io.Dir.cwd().createDirPath(self.io, temporary);
@@ -149,6 +158,8 @@ pub const Runner = struct {
     }
 
     pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S) !std.process.RunResult {
+        // A library entry can serve either protocol and has no command grant.
+        if (self.program) |p| if (p != .macro_library) return error.ExpectedMacroRuntime;
         var dir = try std.Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
@@ -165,7 +176,7 @@ pub const Runner = struct {
         self.asked = &.{};
         self.missing = &.{};
         var args: std.ArrayList(S) = .empty;
-        const limits = self.limits orelse if (self.program) |p| (if (p.tools != null) Limits.builder else Limits.program) else Limits.library;
+        const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidHostPath;
@@ -174,16 +185,21 @@ pub const Runner = struct {
             try args.append(a, path);
             if (i == 0) try args.append(a, try limits.text(a));
         }
+        var broker: ?tool_broker.Broker = null;
+        defer if (broker) |*b| b.deinit();
         if (self.program) |program| {
             try args.append(a, "+exec");
-            if (program.library) |path| {
-                self.diagnostic = path;
-                if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
-                try args.appendSlice(a, &.{ "+library", path });
+            switch (program) {
+                .macro_library => |path| {
+                    self.diagnostic = path;
+                    if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
+                    try args.appendSlice(a, &.{ "+library", path });
+                },
+                .script => |maybe| if (maybe) |tools| {
+                    broker = try .init(a, self.io, .{ .worker = self.worker, .tools = tools, .source = source, .out = out, .reads = self.reads, .env = env, .probes = self.probes });
+                },
             }
         }
-        var broker: ?tool_broker.Broker = if (self.program) |program| if (program.tools) |tools| try .init(a, self.io, .{ .worker = self.worker, .tools = tools, .source = source, .out = out, .reads = self.reads, .env = env, .probes = self.probes }) else null else null;
-        defer if (broker) |*b| b.deinit();
         if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
         for ([_]S{ source, image, self.worker }) |path| {
             if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
@@ -281,7 +297,7 @@ test "rust.host confined program runs only itself and the shims" {
     var temp = t.tmpDir(.{});
     defer temp.cleanup();
     var fake: u8 = 0;
-    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }), .program = .{ .tools = .{ .zig = root, .shims = shims, .digest = @splat(0) } }, .probes = .{ .io = t.io, .dir = temp.dir, .compiler = .{ .context = &fake, .answer = Fake.answer }, .by = @splat(0) } };
+    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }), .program = .{ .script = .{ .zig = root, .shims = shims, .digest = @splat(0) } }, .probes = .{ .io = t.io, .dir = temp.dir, .compiler = .{ .context = &fake, .answer = Fake.answer }, .by = @splat(0) } };
     const image = try std.fs.path.join(a, &.{ root, "program" });
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const triple = "aarch64-apple-darwin";
@@ -357,3 +373,16 @@ test {
 pub const expansion = @import("expansion.zig");
 
 pub const batch = @import("batch.zig");
+
+test "rust.host command authority belongs to the script runtime only" {
+    const t = std.testing;
+    var runner: Runner = .{ .io = t.io, .worker = "", .program = .{ .script = null } };
+    try t.expectEqual(Limits.program, runner.program.?.defaults());
+    try t.expectError(error.ExpectedMacroRuntime, runner.expand(t.allocator, "", "", "", &.{}, ""));
+    runner.program = .{ .script = .{ .zig = "", .shims = "", .digest = @splat(0) } };
+    try t.expectEqual(Limits.builder, runner.program.?.defaults());
+    try t.expectError(error.ExpectedMacroRuntime, runner.expand(t.allocator, "", "", "", &.{}, ""));
+    runner.program = .{ .macro_library = "" };
+    try t.expectEqual(Limits.macros, runner.program.?.defaults());
+    try t.expectError(error.ExpectedScriptRuntime, runner.run(t.allocator, "", "", "", &.{}));
+}
