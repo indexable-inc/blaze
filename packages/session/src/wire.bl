@@ -49,20 +49,30 @@ impl Wire for bool {
     }
 }
 
-macro_rules! unsigned {
-    ($($ty:ty),*) => {$(
-        impl Wire for $ty {
-            fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
-                Value::Int(blaze_data::Int::from_u64(self as u64))
-            }
-            fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-                value.as_u64().and_then(|n| Self::try_from(n).ok())
-                    .ok_or(WireError::Expected(stringify!($ty)))
-            }
-        }
-    )*};
+fn unsigned<T: TryFrom<u64>>(value: &Json<'_>, name: &'static str) -> Result<T, WireError> {
+    value.as_u64().and_then(|n| T::try_from(n).ok()).ok_or(WireError::Expected(name))
 }
-unsigned!(u8, u32, u64);
+
+impl Wire for u8 {
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        Value::Int(blaze_data::Int::from_u64(u64::from(self)))
+    }
+    fn parse(value: &Json<'_>) -> Result<Self, WireError> { unsigned(value, "u8") }
+}
+
+impl Wire for u32 {
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        Value::Int(blaze_data::Int::from_u64(u64::from(self)))
+    }
+    fn parse(value: &Json<'_>) -> Result<Self, WireError> { unsigned(value, "u32") }
+}
+
+impl Wire for u64 {
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        Value::Int(blaze_data::Int::from_u64(self))
+    }
+    fn parse(value: &Json<'_>) -> Result<Self, WireError> { unsigned(value, "u64") }
+}
 
 impl<T: Wire> Wire for Option<T> {
     fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
