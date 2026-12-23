@@ -72,12 +72,12 @@ pub const Routine = enum {
             .__fixunstfti => .{ .args = &.{.f128}, .result = .u128 },
         };
     }
-    pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol) !ty.Sig {
+    pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol) !ty.FnShape {
         const s = r.signature();
         var tys: [3]ty.Arg = undefined;
         for (s.args, tys[0..s.args.len]) |arg, *slot| slot.* = .of(.ty, .prim(arg));
         tys[s.args.len] = .of(.ty, .prim(s.result));
-        return ts.make(.{ .sig = .{ .tys = try ts.list(tys[0 .. s.args.len + 1]), .abi = c_abi, .flags = .{} } });
+        return .of(ts, .{ .tys = try ts.list(tys[0 .. s.args.len + 1]), .abi = c_abi, .flags = .{} });
     }
     pub fn compares(r: Routine) bool {
         return switch (r) {
@@ -310,7 +310,7 @@ fn binary(c: *lower.Context, format: Format, op: g.BinaryOp, x: Value, y: Value)
     const v = try call(c, routine, &.{ x, y });
     if (!routine.compares()) return v;
     const zero = try b.constU64(0);
-    const sig = c.ts.get(c.routines.?.getAssertContains(routine).signature).sig;
+    const sig = c.routines.?.getAssertContains(routine).signature.get(c.ts);
     const sign = try (try lower.Integer.of(c.ts, c.ts.items(sig.tys)[2].term())).extend(b, v.word);
     return .{ .word = switch (op) {
         .eq => try b.cmp(.cmp_eq, sign, zero),

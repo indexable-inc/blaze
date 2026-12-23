@@ -84,7 +84,7 @@ pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Mac
     if (out) |t| try pointer(r, block, c.dest, t, &params, &given, &n);
     const output: T = if (result == T.never) T.never else T.unit;
     params[n] = .of(.ty, output);
-    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(params[0 .. n + 1]), .flags = .{}, .abi = .empty } });
+    const sig: ty.FnShape = .{ .term = try ts.list(params[0 .. n + 1]) };
     const key = try function(queue, machine, sig, depth);
     const at = std.math.cast(u32, r.operands.items.len) orelse return error.TooManyOperands;
     try r.operands.appendSlice(a, given[0..n]);
@@ -259,7 +259,7 @@ pub const Globals = struct {
         if (self.made.get(home)) |id| return id;
         const b = &self.blocks.items[home.block].block;
         const part = b.o.parts.items[home.part];
-        const sig = try queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(&.{.of(.ty, .unit)}), .flags = .{}, .abi = .empty } });
+        const sig: ty.FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
         const m = try queue.a.create(ssa.Machine);
         m.* = .{ .code = b.o.bytes.items[part.start..part.end], .alignment = part.alignment, .refs = &.{}, .frame = 0 };
         const key = try register(queue, m, sig, depth);
@@ -333,7 +333,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 }
 
 /// The item that names the function with this code.
-pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
+pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
         name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), machine.code });
@@ -351,7 +351,7 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
     return key;
 }
 
-pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
+pub fn register(queue: anytype, m: *const ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
     // Item 0 is the bounds check. The number of a job is unique too.
     const def = try ids.Def.init(.made, n + 1);
@@ -364,8 +364,8 @@ pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
 }
 
 /// `sig` is null where only the text knows it.
-pub fn lower(a: std.mem.Allocator, ts: ty.Types, m: *const ssa.Machine, sig: ?T) !ssa.Function {
-    const count = if (sig) |s| ts.items(ts.get(s).sig.tys).len - 1 else 0;
+pub fn lower(a: std.mem.Allocator, ts: ty.Types, m: *const ssa.Machine, sig: ?ty.FnShape) !ssa.Function {
+    const count = if (sig) |s| s.items(ts).len - 1 else 0;
     var b = try ssa.SsaBuilder.init(a, "", (&[_]ssa.IrType{ .ptr, .ptr })[0..count], .void);
     defer b.deinit();
     var f = try b.finish();

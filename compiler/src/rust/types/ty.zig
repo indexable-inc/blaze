@@ -80,6 +80,27 @@ pub const Constness = enum(u32) { not, const_, maybe };
 pub const PatternKind = enum(u32) { half_open, closed, alternatives, non_null };
 
 pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, _: u30 = 0 };
+pub const SigParts = @FieldType(Kind, "sig");
+
+/// What a function in a program takes and returns. The list of types alone says it for one that is safe, has no `...` and
+/// follows Rust's own convention; only another has a `Sig`. A program has a million functions, nearly all of the first kind.
+pub const FnShape = struct {
+    term: Term,
+
+    pub fn of(ts: Types, sig: SigParts) Error!FnShape {
+        const plain = sig.abi == .empty and sig.flags == SigFlags{};
+        return .{ .term = if (plain) sig.tys else try ts.make(.{ .sig = sig }) };
+    }
+    pub fn ofSig(ts: Types, sig: Sig) Error!FnShape {
+        return .of(ts, ts.get(sig).sig);
+    }
+    pub fn get(shape: FnShape, ts: Types) SigParts {
+        return if (ts.tag(shape.term) == .list) .{ .tys = shape.term, .flags = .{}, .abi = .empty } else ts.get(shape.term).sig;
+    }
+    pub fn items(shape: FnShape, ts: Types) []const Arg {
+        return ts.items(shape.get(ts).tys);
+    }
+};
 
 /// Binders bind regions only, counted by `regions`. `bound_region.depth` 0 is the
 /// innermost binder. Named generics are parameters, never bound variables.

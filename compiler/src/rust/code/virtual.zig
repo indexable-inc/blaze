@@ -22,7 +22,7 @@ pub const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct {
     interface: ty.Ty,
     index: u32,
-    signature: ty.Sig,
+    signature: ty.FnShape,
     /// The declaration is `#[track_caller]`, so every implementation is `Instance.location` and its slot takes the argument.
     location: bool = false,
     /// `self` is the object itself, as in `FnOnce::call_once`. `signature` and every entry take a pointer
@@ -145,8 +145,8 @@ pub const Registry = struct {
         defer a.free(ids);
         for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
-            if (instance.symbol() != null or instance.id >= functions or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
-            const sig = ts.get(instance.signature).sig;
+            if (instance.symbol() != null or instance.id >= functions or ts.tag(item) != .fn_def) return error.InvalidVtable;
+            const sig = instance.signature.get(ts);
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
             if (sig.flags.variadic or sig.abi != .empty or types.len < 2) return error.InvalidVtableSignature;
@@ -157,10 +157,10 @@ pub const Registry = struct {
         for (slots, 0..) |name, index| {
             const m = self.methods.get(name) orelse return error.GapVtableMethod;
             if (m.interface != interface or m.index != index) return error.InvalidVtableSlot;
-            if (m.index >= entries.len or ts.tag(m.signature) != .sig) return error.InvalidVtableSlot;
-            const declaration = ts.get(m.signature).sig;
+            if (m.index >= entries.len) return error.InvalidVtableSlot;
+            const declaration = m.signature.get(ts);
             const signature = instances.get(entries[m.index]).?.signature;
-            const actual = ts.items(ts.get(signature).sig.tys);
+            const actual = signature.items(ts);
             const expected = ts.items(declaration.tys);
             for (expected) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
             if (declaration.flags.variadic or declaration.abi != .empty or actual.len != expected.len) return error.InvalidVtableSignature;
@@ -324,7 +324,7 @@ pub const Loaded = struct {
         const have = registry.interfaces.get(t.key.interface) orelse return error.GapVtable;
         const at = try have.slot(v.before, registry.interfaces.get(m.interface) orelse return error.GapVtable, m.index);
         if (at >= t.entries.len) return error.InvalidVtableSlot;
-        return .{ .item = t.entries[at], .receiver = .{ .address = ptr, .t = t.key.source }, .declared = ts.items(ts.get(m.signature).sig.tys)[0].term() };
+        return .{ .item = t.entries[at], .receiver = .{ .address = ptr, .t = t.key.source }, .declared = m.signature.items(ts)[0].term() };
     }
 };
 
@@ -351,8 +351,8 @@ test "rust.code virtual methods select signed relative entries and preserve rece
             t.* = try ts.make(.{ .adt = .{ .def = wrapper, .args = try ts.list(&.{.of(.ty, inner)}) } });
             try known.put(a, t.*, .{ .fields = try a.dupe(ty.Ty, &.{inner}), .info = try @import("../layout/mod.zig").held(a, .{ .size = bytes, .alignment = 8, .offsets = &.{0} }), .c = false });
         };
-        const concrete_sig = try ts.make(.{ .sig = .{ .abi = .empty, .flags = .{}, .tys = try ts.list(&.{ .of(.ty, receivers[0]), .of(.ty, word), .of(.ty, word) }) } });
-        const abstract_sig = try ts.make(.{ .sig = .{ .abi = .empty, .flags = .{}, .tys = try ts.list(&.{ .of(.ty, receivers[1]), .of(.ty, word), .of(.ty, word) }) } });
+        const concrete_sig: ty.FnShape = .{ .term = try ts.list(&.{ .of(.ty, receivers[0]), .of(.ty, word), .of(.ty, word) }) };
+        const abstract_sig: ty.FnShape = .{ .term = try ts.list(&.{ .of(.ty, receivers[1]), .of(.ty, word), .of(.ty, word) }) };
         var registry: Registry = .{};
         var module: ssa.Module = .{};
         var instances: calls.Instances = .{};

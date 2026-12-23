@@ -12,7 +12,7 @@ const Stored = @import("../flow/stored.zig").Stored;
 const T = ty.Ty;
 
 /// A body that has no item of its own, and its type.
-pub const Made = struct { body: *const Stored, signature: T };
+pub const Made = struct { body: *const Stored, signature: ty.FnShape };
 
 /// `body` as a function of its own under `key`.
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
@@ -266,11 +266,11 @@ const Builder = struct {
     }
 };
 
-fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !T {
+fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !ty.FnShape {
     const parts = try queue.scratch.alloc(ty.Arg, b.args + 1);
     for (parts[0..b.args], b.locals[1..][0..b.args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, args));
     parts[b.args] = .of(.ty, try queue.represent(b.locals[0].ty, args));
-    return queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty } });
+    return .of(queue.ts, .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty });
 }
 
 /// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.

@@ -69,7 +69,7 @@ pub const Need = union(enum) {
     demanded: struct { callee: Callee, symbol: bool },
     address: struct { key: T, demanded: bool },
     bounds,
-    machine: struct { code: ssa.Machine, signature: T },
+    machine: struct { code: ssa.Machine, signature: ty.FnShape },
     table: Table,
     routine: struct { name: soft.Routine, symbol: bool },
     static: struct { def: ids.Def, form: Form },
@@ -78,7 +78,7 @@ pub const Need = union(enum) {
     end: End,
     site: Place,
 
-    pub const Callee = struct { key: T, signature: T, location: bool };
+    pub const Callee = struct { key: T, signature: ty.FnShape, location: bool };
     pub const Form = union(enum) { own, thread, external, function: T };
 };
 

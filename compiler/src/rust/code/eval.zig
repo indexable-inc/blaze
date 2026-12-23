@@ -789,8 +789,7 @@ pub const Frame = struct {
     fn variadicDefinition(self: *Frame, item: ty.Ty, callee: *const graph.Body) !bool {
         const instances = self.instances orelse return false;
         const instance = instances.get(item) orelse return false;
-        if (self.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
-        const sig = self.ts.get(instance.signature).sig;
+        const sig = instance.signature.get(self.ts);
         if (!sig.flags.variadic) return false;
         if (sig.abi == .empty) return error.GapVariadicAbi;
         const types = self.ts.items(sig.tys);

@@ -104,7 +104,7 @@ pub const Job = struct {
         bounds: ?ssa.FnId = null,
         shim: ?ssa.FnId = null,
         external: ?u32 = null,
-        external_signature: T = .err,
+        external_signature: ?tys.FnShape = null,
         machine: ?*const ssa.Machine = null,
         foreign: ?ssa.convention.Target = null,
 
@@ -775,6 +775,14 @@ pub const Queue = struct {
         return t;
     }
 
+    /// What code passes to and gets from a function whose written type is `sig`.
+    pub fn fnShape(self: *Queue, sig: T, args: T) anyerror!tys.FnShape {
+        var s = self.ts.get(sig).sig;
+        s.tys = try self.represent(s.tys, args);
+        if (s.abi == self.tupled) s.abi = .empty;
+        return .of(self.ts, s);
+    }
+
     fn form(self: *Queue, closed: T) anyerror!T {
         return self.settled(try witness.represent(self.ts, try self.concrete(closed, T.no_args)));
     }
@@ -915,8 +923,8 @@ pub const Queue = struct {
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;
         const signature = try q.signature(f.def);
-        const sig = try self.represent(signature.sig, f.args);
-        const abi = self.ts.get(sig).sig.abi;
+        const sig = try self.fnShape(signature.sig, f.args);
+        const abi = sig.get(self.ts).abi;
         const foreign_abi = if (abi == .empty) null else self.follows(abi);
         // Of a convention that only the text knows, the text is all there is. Nothing but text can call it.
         const custom = forward == null and !foreign and std.mem.eql(u8, q.text(abi), "custom") and (try self.dispatch.marksOf(self, f.def)).naked;
@@ -932,9 +940,9 @@ pub const Queue = struct {
             }
         };
         const symbol = if (try self.dispatch.symbol(self, f.def)) |name| blk: {
-            var s = self.ts.get(sig).sig;
+            var s = sig.get(self.ts);
             s.abi = self.c.c();
-            c_sig = try self.ts.make(.{ .sig = s });
+            c_sig = try .of(self.ts, s);
             break :blk try self.out.module.internExternSym(self.a, name);
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
@@ -1180,7 +1188,7 @@ pub const Queue = struct {
             const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
             try self.demand(key, depth + 1);
             const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
-            if (self.follows(self.ts.get(instance.signature).sig.abi) != self.out.target) return error.GapFloatRoutine;
+            if (self.follows(instance.signature.get(self.ts).abi) != self.out.target) return error.GapFloatRoutine;
             self.routines.put(routine, instance);
         } else {
             // `core` comes before the crate that defines them. Its position in `foreign` is never read.
@@ -1276,7 +1284,7 @@ pub const Queue = struct {
         const opts = self.options(job);
         if (made.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (made.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (made.external) |symbol| try adapters.thunk(a, self.ts, made.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, job.work.body.?, opts);
+        return if (made.external) |symbol| try adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts) else try code.lowerWith(a, self.ts, job.work.body.?, opts);
     }
 
     /// Makes the code of a job and drops it.
@@ -1324,7 +1332,7 @@ pub const Queue = struct {
         if (how.shim != null) try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
         // Only the arguments pass through these, and their caller can be a record, which needs no layouts here.
         if (how.shim != null or how.forward != null or how.external != null) {
-            for (self.ts.items(self.ts.get(self.ids.get(job.key).?.signature).sig.tys)) |t| try code.records_api.remember(&self.records, self.a, &self.layout, t.term());
+            for (self.ids.get(job.key).?.signature.items(self.ts)) |t| try code.records_api.remember(&self.records, self.a, &self.layout, t.term());
         }
     }
 
@@ -1401,7 +1409,7 @@ pub const Queue = struct {
             .demanded => |x| {
                 try self.demand(x.callee.key, depth + 1);
                 const instance = self.ids.get(x.callee.key) orelse return null;
-                if (x.symbol != (instance.symbol() != null) or instance.location() != x.callee.location or instance.signature != x.callee.signature) return null;
+                if (x.symbol != (instance.symbol() != null) or instance.location() != x.callee.location or instance.signature.term != x.callee.signature.term) return null;
                 return .{ .number = instance.id, .foreign = x.symbol };
             },
             .address => |x| {
@@ -1930,10 +1938,10 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             const item = try ty.make(.{ .fn_def = .{ .def = hook, .args = args } });
             try queue.demand(item, 1);
             try queue.seed(d);
-            const start_sig = ty.get(queue.ids.get(item).?.signature).sig;
+            const start_sig = queue.ids.get(item).?.signature.get(ty);
             const pointer = try ty.make(.{ .ptr = .{ .ty = T.prim(.u8), .mutability = .not } });
             const argv = try ty.make(.{ .ptr = .{ .ty = pointer, .mutability = .not } });
-            const fp = try ty.make(.{ .fn_ptr = .{ .regions = 0, .sig = queue.ids.get(queue.jobs.items[1].key).?.signature } });
+            const fp = try ty.make(.{ .fn_ptr = .{ .regions = 0, .sig = try ty.make(.{ .sig = queue.ids.get(queue.jobs.items[1].key).?.signature.get(ty) }) } });
             const expected = try ty.list(&.{ .of(.ty, fp), .of(.ty, T.prim(.isize)), .of(.ty, argv), .of(.ty, T.prim(.u8)), .of(.ty, T.prim(.isize)) });
             if (start_sig.tys != expected or start_sig.abi != .empty or start_sig.flags.variadic) return error.InvalidStart;
             wrap = true;
