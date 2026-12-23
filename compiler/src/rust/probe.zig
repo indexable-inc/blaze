@@ -489,7 +489,7 @@ fn refusal(mem: A, root: *const names.Crate, x: *const body.hir.Asm, triple: S) 
     return null;
 }
 
-/// Whether rustc refused the name of this instruction of another processor. host/foreign_instructions.py recorded it.
+/// Whether rustc refused the name of this instruction of another processor. `dev foreign` recorded it.
 fn foreign(triple: S, name: S) !bool {
     const list = if (std.mem.startsWith(u8, triple, "x86_64-"))
         @embedFile("host/foreign_instructions/x86_64.txt")

@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const r = @import("run.zig");
 const slot = @import("slot.zig");
 const rustc = @import("rustc.zig");
+const foreign = @import("foreign.zig");
 const Dev = r.Dev;
 const S = []const u8;
 
@@ -165,12 +166,14 @@ const Fixture = struct {
 
     /// Our own copy of the names that the pinned compiler refuses on other processors.
     fn instructions(f: Fixture) !void {
-        const now = try f.d.makeDir(try f.at("foreign"));
-        try f.d.run(.{ .argv = &.{ "python3", "-I", try f.source("foreign_instructions.py"), f.rustc, now } });
-        try f.d.run(.{ .argv = &.{ "diff", "-r", now, try f.source("foreign_instructions") } });
+        for (foreign.recorded, try foreign.ask(f.d, f.rustc)) |cpu, now| {
+            if (r.eql(now, try f.d.read(try foreign.place(f.d, cpu)))) continue;
+            try f.d.note("host: foreign_instructions/{s}.txt is not what rustc refuses: dev foreign\n", .{cpu.name});
+            return error.StaleForeignInstructions;
+        }
     }
 
-    /// Our shell and its programs against what the Mac's own printed: see base/record.py.
+    /// Our shell and its programs against what the Mac's own printed: see base/record.zig.
     fn base(f: Fixture) !void {
         const cases = try f.d.path(&.{ f.d.compiler, "src", "base", "cases" });
         var differs = false;
@@ -178,11 +181,11 @@ const Fixture = struct {
             const dir = try f.d.makeDir(try f.at(try f.d.fmt("base_{s}", .{case})));
             const shell = try f.d.path(&.{ f.top, "shims", if (r.eql(case, "bash")) "bash" else "sh" });
             // A case may end with a program that fails.
-            _, const ours = try f.d.textFor(.{ .cwd = dir, .argv = &.{ "/usr/bin/env", "-i", "HOME=/", try f.d.fmt("PATH={s}", .{try f.at("shims")}), shell, try f.d.path(&.{ cases, try f.d.fmt("{s}.sh", .{case}) }) } }, &.{ 0, 1 });
+            _, const ours = try f.d.textFor(.{ .cwd = dir, .argv = &.{ "/usr/bin/env", "-i", "HOME=/", try f.d.fmt("PATH={s}", .{try f.at("shims")}), shell, try f.d.path(&.{ cases, try f.d.fmt("{s}.in", .{case}) }) } }, &.{ 0, 1 });
             const theirs = try f.d.read(try f.d.path(&.{ cases, try f.d.fmt("{s}.out", .{case}) }));
             if (r.eql(std.mem.trimEnd(u8, theirs, "\n"), std.mem.trimEnd(u8, ours, "\n"))) continue;
             differs = true;
-            try f.d.note("host: base/cases/{s}.sh prints something else than the Mac's own programs\n", .{case});
+            try f.d.note("host: base/cases/{s}.in prints something else than the Mac's own programs\n", .{case});
         }
         if (differs) return error.BaseToolsDiffer;
     }

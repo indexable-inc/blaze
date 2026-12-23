@@ -1,4 +1,4 @@
-//! Written by record.py from the Mac's own programs.
+//! Written by record.zig from the Mac's own programs.
 pub const Case = struct { args: []const []const u8, input: []const u8 = "", output: []const u8, status: u8 = 0 };
 
 pub const sed = [_]Case{
