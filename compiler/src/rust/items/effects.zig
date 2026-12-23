@@ -33,8 +33,10 @@ pub fn describeLimit(q: anytype, d: Def, bit: Row, msg: *std.ArrayList(u8), a: s
     var at: ?Def = d;
     while (at) |owner| : (at = q.parent(owner)) {
         if (owner != d and q.kind(owner) != .module) continue;
-        const place = (try parse(q, owner, bit)).origin orelse continue;
-        if (try q.db.crates.unkept[owner.crate].find(place, null)) |spot|
+        const attrs = try parse(q, owner, bit);
+        if (owner == d and attrs.exceptions & bit != 0 and attrs.checked & bit == 0) return;
+        const place = attrs.origin orelse continue;
+        if (try q.db.crates.forReport(owner.crate).find(place, null)) |spot|
             try msg.print(a, " (limit at {s}:{d})", .{ spot.file, spot.line() });
         return;
     }

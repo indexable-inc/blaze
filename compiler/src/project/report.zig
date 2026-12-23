@@ -656,10 +656,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 const o = f.operation.?;
                 const wider = if (o.widens()) ", use a wider type" else "";
                 if (code == .arithmetic_always_overflows) return w.print("this `{s}` always overflows, which is a panic: write {s}{s}, or correct the operands", .{ o.sign(), o.explicit(), wider });
-                return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
+                return w.print("this `{s}` may overflow, which is a panic, and this function must not panic{s}: write {s}{s}, or check the operands first", .{ o.sign(), f.limit, o.explicit(), wider });
             },
-            .divisor_may_be_zero => "this divisor may be zero",
-            .index_may_be_outside => "this index may lie outside",
+            .divisor_may_be_zero => return w.print("this divisor may be zero{s}", .{f.limit}),
+            .index_may_be_outside => return w.print("this index may lie outside{s}", .{f.limit}),
             .linear_drop => "this value must be used up and is dropped instead",
             .linear_overwrite => "this value must be used up and is overwritten instead",
             .linear_lost => "this value must be used up and is lost on one path",
