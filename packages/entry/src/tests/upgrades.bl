@@ -176,14 +176,14 @@ fn rwlock_respects_deadlines_and_locks_wake_promptly_on_cancellation() {
     let rw = RwLock::new("test.rw", 10u32);
     {
         let _w = write_lock(&rw, &cx).expect("uncontended write lock");
-        let brief = cx.until(crate::clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
+        let brief = cx.until(blaze_clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
         assert!(matches!(read_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
         assert!(matches!(write_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
     }
     {
         let _r = read_lock(&rw, &cx).expect("uncontended read lock");
         let _r2 = read_lock(&rw, &cx).expect("concurrent readers allowed");
-        let brief = cx.until(crate::clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
+        let brief = cx.until(blaze_clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
         assert!(matches!(write_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
     }
 
@@ -409,8 +409,8 @@ fn net_connect_with_and_open_native_quiet_limits() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let quiet = blaze_runtime::rt::open_native_heap(
         blaze_core::testing::os(),
-        crate::args::ArgList::given(Vec::new()),
-        crate::env::Vars::given(Vec::new()),
+        blaze_args::ArgList::given(Vec::new()),
+        blaze_env::Vars::given(Vec::new()),
         &dir,
         0,
         blaze_runtime::mem::Heap::of(blaze_own::testing::heap()),
@@ -420,8 +420,8 @@ fn net_connect_with_and_open_native_quiet_limits() {
 
     let traced = blaze_runtime::rt::open_native_heap(
         blaze_core::testing::os(),
-        crate::args::ArgList::given(Vec::new()),
-        crate::env::Vars::given(vec![("BLAZE_TRACE".to_owned(), "1".to_owned())]),
+        blaze_args::ArgList::given(Vec::new()),
+        blaze_env::Vars::given(vec![("BLAZE_TRACE".to_owned(), "1".to_owned())]),
         &dir,
         0,
         blaze_runtime::mem::Heap::of(blaze_own::testing::heap()),
@@ -497,8 +497,8 @@ fn native_readonly_inline_calls_and_quiet_spans_take_zero_world_locks() {
 
     let io = blaze_runtime::rt::open_native_heap(
         blaze_core::testing::os(),
-        crate::args::ArgList::given(Vec::new()),
-        crate::env::Vars::given(Vec::new()),
+        blaze_args::ArgList::given(Vec::new()),
+        blaze_env::Vars::given(Vec::new()),
         &dir,
         0,
         blaze_runtime::mem::Heap::of(blaze_own::testing::heap()),
@@ -557,8 +557,8 @@ fn dir_read_all_confined_blocks_leaf_and_intermediate_symlink_escapes() {
 
     let io = blaze_runtime::rt::open_native_heap(
         blaze_core::testing::os(),
-        crate::args::ArgList::given(Vec::new()),
-        crate::env::Vars::given(Vec::new()),
+        blaze_args::ArgList::given(Vec::new()),
+        blaze_env::Vars::given(Vec::new()),
         &root_path,
         0,
         blaze_runtime::mem::Heap::of(blaze_own::testing::heap()),

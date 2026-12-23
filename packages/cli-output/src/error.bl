@@ -105,12 +105,12 @@ impl ErrorRenderOpts {
         Self::from_caps(detect(var, is_tty, width, Choice::Auto))
     }
 
-    /// Detect rendering options directly from a `blaze_entry::out::Out` stream and optional `blaze_entry::env::Env`.
+    /// Detect rendering options directly from a `blaze_entry::out::Out` stream and optional `blaze_env::Env`.
     #[must_use]
-    pub fn from_out(out: &blaze_entry::out::Out, env: Option<&blaze_entry::env::Env>) -> Self {
+    pub fn from_out(out: &blaze_entry::out::Out, env: Option<&blaze_env::Env>) -> Self {
         let lookup = |name: &str| -> Option<&str> {
             let env = env?;
-            let key = blaze_entry::env::VarName::new(name).ok()?;
+            let key = blaze_env::VarName::new(name).ok()?;
             env.get(&key).ok().flatten()
         };
         Self::detect_with(&lookup, out.is_terminal(), out.size().map(|s| s.cols))
@@ -564,7 +564,7 @@ pub fn format_error_in<A: Allocator + Copy>(
 pub fn write_error(
     cx: &blaze_runtime::cx::Cx,
     out: &blaze_entry::out::Out,
-    env: Option<&blaze_entry::env::Env>,
+    env: Option<&blaze_env::Env>,
     spec: &CommandSpec<'_>,
     args: &[&str],
     err: &CliError<'_>,

@@ -1002,7 +1002,7 @@ mod tests {
         }
 
         // 4. Write-side bounded directory cap (`max_entries = 4` across 10 distinct stamps).
-        let clock = crate::clock::Clock::need(&io).map_err(|_| "clock")?;
+        let clock = blaze_clock::Clock::need(&io).map_err(|_| "clock")?;
         for idx in 10..20usize {
             let rec = record_for(idx);
             let _ = publish_inode_record_capped(&dir_io, &rec, NOW_SEC, 4, plant)

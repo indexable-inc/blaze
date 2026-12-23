@@ -20,8 +20,8 @@ fn a_native_home_outside_the_start_folder_is_written() {
     let io = Io::native_in(blaze_core::testing::os(), NativeWorld {
         root: &start,
         threads: 1,
-        env: crate::env::Vars::given(Vec::new()),
-        args: crate::args::ArgList::given(Vec::new()),
+        env: blaze_env::Vars::given(Vec::new()),
+        args: blaze_args::ArgList::given(Vec::new()),
         host_name: Arc::from(""),
         seed: Some(7),
         above: 0,
@@ -87,8 +87,8 @@ fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
     let io = Io::native_in(blaze_core::testing::os(), NativeWorld {
         root: &start,
         threads: 1,
-        env: crate::env::Vars::given(Vec::new()),
-        args: crate::args::ArgList::given(Vec::new()),
+        env: blaze_env::Vars::given(Vec::new()),
+        args: blaze_args::ArgList::given(Vec::new()),
         host_name: Arc::from(""),
         seed: Some(9),
         above: 0,

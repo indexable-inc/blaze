@@ -10,9 +10,9 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, path, root};
 use blaze_runtime::{test::expect_ok, Plant, cx::Cx, io::Io};
+use blaze_args::Args;
+use blaze_clock::Clock;
 use crate::{
-    args::Args,
-    clock::Clock,
     entry::{Error, Status, launch_in},
     fs::{Dir, ReadOnly, ReadWrite},
     grant::{Grant, Kind, LaunchAlloc, Manifest, Param, Spec},

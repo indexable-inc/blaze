@@ -10,7 +10,7 @@
 //!   (`String::new_in`, `format_in!`, `Map::new(MapOpts { .. })`) with automatic `alloc: blaze_own::Alloc<'_>`
 //!   parameter threading on non-trait functions.
 //! - Direct capability rewriting (`Instant::now()` -> `clock.now()`, `env::var("K")` ->
-//!   `env.get(&blaze_entry::var!("K"))`) with automatic narrowed capability parameter threading.
+//!   `env.get(&blaze_env::var!("K"))`) with automatic narrowed capability parameter threading.
 //! - Automatic disambiguation of colliding state-machine names across files of one crate.
 //! - Graduation of eligible libraries to `#![no_std]` and `#![forbid(unsafe_code)]`.
 

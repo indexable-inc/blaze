@@ -43,7 +43,8 @@ use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::{Ends, Io}, mem::Bytes, pending::{self, Pending}};
-use crate::{env::{Env, NotAllowed, VarName}, resolver::Resolver};
+use blaze_env::{Env, NotAllowed, VarName};
+use crate::resolver::Resolver;
 
 /// Where to connect or listen.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a refcount or a copy

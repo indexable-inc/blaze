@@ -988,13 +988,13 @@ pub struct Hermetic {
         not(any(target_os = "linux", target_os = "macos")),
         expect(dead_code, reason = "only the Linux and macOS backends start a child")
     )]
-    clock: crate::clock::Clock,
+    clock: blaze_clock::Clock,
 }
 
 /// The fields of a [`Hermetic`]: the grants it is made from.
 pub struct HermeticCapOpts {
     pub spawner: Spawner,
-    pub clock: crate::clock::Clock,
+    pub clock: blaze_clock::Clock,
 }
 
 impl Hermetic {

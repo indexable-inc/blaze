@@ -56,7 +56,9 @@ pub use machine::{
 use blaze_url::{Origin, Url, UrlError};
 use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
-use crate::{clock::Clock, net::{Addr, Conn, Net, NetError, NetKind}, roots::Roots};
+use blaze_clock::Clock;
+use blaze_trust_roots::Roots;
+use crate::{net::{Addr, Conn, Net, NetError, NetKind}, };
 use blaze_runtime::{cx::Cx, io::Io, mem::Bytes, narrow::Allowed};
 
 /// The redirect policy that follows none: a redirect is [`HttpKind::Redirect`] with

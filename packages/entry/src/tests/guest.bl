@@ -162,7 +162,7 @@ fn a_hosted_world_is_reached_only_inside_its_run() {
 /// A sleep is an escaped `Effect::Timer`: the host waits for it on its driver, whose clock
 /// moves by the sleep; the program's clock is the host's.
 fn sleeper(cx: &Cx, io: Io) -> Status {
-    let clock = match crate::entry::grant::<crate::clock::Clock>(&io, "clock") {
+    let clock = match crate::entry::grant::<blaze_clock::Clock>(&io, "clock") {
         Some(clock) => clock,
         None => return Status::REFUSED,
     };
@@ -178,9 +178,9 @@ fn sleeper(cx: &Cx, io: Io) -> Status {
 fn an_escaped_timer_is_waited_for_by_the_host() {
     let io = Io::sim(4);
     let hosting = host(io.clone(), &[]);
-    let before = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
+    let before = blaze_clock::Clock::of(&io).expect("the simulation's clock").now();
     assert_eq!(guest::start(&hosting.table(), sleeper), 0);
-    let after = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
+    let after = blaze_clock::Clock::of(&io).expect("the simulation's clock").now();
     assert!(after.since_start() - before.since_start() >= Duration::from_millis(30));
 }
 

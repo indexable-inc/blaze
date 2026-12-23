@@ -243,7 +243,7 @@ fn a_test_that_asks_the_simulation_for_nothing_fails_by_name() {
     };
     assert!(!test.planned.once, "a clock meets late completions: the test is run under seeds");
     let idle = |given: &mut Given<'_>| -> Result<(), Refused> {
-        let _filled = given.checking().check::<crate::clock::Clock>("clock").filled()?;
+        let _filled = given.checking().check::<blaze_clock::Clock>("clock").filled()?;
         Ok(())
     };
     let idle = simulated(&test, SeedsGiven::NOTHING, alloc(), &idle).map_err(|broken| broken.failed);

@@ -592,7 +592,7 @@ pub fn scope_of<A: Allocator + Clone>(
             let mut names: Vec<String<A>, A> = Vec::new_in(alloc.clone());
             let mut parts = Vec::new_in(alloc.clone());
             for name in value.split(',') {
-                crate::env::VarName::new(name).map_err(|_| bad.clone())?;
+                blaze_env::VarName::new(name).map_err(|_| bad.clone())?;
                 parts.push(name);
             }
             parts.sort_unstable();

@@ -19,10 +19,16 @@ use blaze_name::{AppName, Authority, DeviceName, KeyName, ModuleName, ServiceNam
 use blaze_url::{Origin, Url};
 use blaze_process_effects::ProcId;
 use blaze_runtime::{Cx, narrow::Plant, hosted::Refused, io::Io};
-use crate::{audio::{AudioIn, AudioOut, Pcm}, automation::Automation, code::Code, device::{
+use blaze_keys::{Keys, SimKey};
+use blaze_trust_roots::{Anchor, Roots};
+use blaze_audio::{AudioIn, AudioOut, Pcm};
+use blaze_code::Code;
+use blaze_opener::Opener;
+use blaze_streams::Streams;
+use crate::{automation::Automation, device::{
         Bluetooth, Camera, Clipboard, DeviceKind, Location, Position, Precision, Screen, Serial, SimDevice, Target,
         Usb,
-    }, keys::{Keys, SimKey}, net::local::Local, net::{HostPort, NetKind}, opener::Opener, procs::{Procs, SimProc}, resolver::Resolver, roots::{Anchor, Roots}, streams::Streams, term::{Key, KeyEvent}, window::{SimWindow, Surface, Window, WindowId}};
+    }, net::local::Local, net::{HostPort, NetKind}, procs::{Procs, SimProc}, resolver::Resolver, term::{Key, KeyEvent}, window::{SimWindow, Surface, Window, WindowId}};
 
 /// A capability with a narrowing, as the harness tries it.
 trait Narrows {
@@ -140,12 +146,12 @@ impl Narrows for KeysCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Keys, String> {
         scripted(io, |host| {
-            let script = host.script::<crate::keys::SimKeys>();
+            let script = host.script::<blaze_keys::SimKeys>();
             for name in three(|raw| KeyName::new(raw).expect("a test's key name")) {
                 script.keys.push(SimKey { name, material: &[7; 4], hardware: false });
             }
         })?;
-        crate::keys::Keys::need(io).map_err(|e| format!("harness: {e}"))
+        blaze_keys::Keys::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Keys, step: usize) -> Keys {
@@ -174,7 +180,7 @@ impl Narrows for RootsCase {
                 host.roots.push(Anchor { name, der: std::sync::Arc::from(vec![0x30]) });
             }
         })?;
-        crate::roots::Roots::need(io).map_err(|e| format!("harness: {e}"))
+        blaze_trust_roots::Roots::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Roots, step: usize) -> Roots {
@@ -224,8 +230,8 @@ impl Narrows for CodeCase {
     type Cap = Code;
 
     fn whole(io: &Io, _: &Cx) -> Result<Code, String> {
-        scripted(io, |host| host.script::<crate::code::SimCode>().modules.extend(three(module)))?;
-        crate::code::Code::need(io).map_err(|e| format!("harness: {e}"))
+        scripted(io, |host| host.script::<blaze_code::SimCode>().modules.extend(three(module)))?;
+        blaze_code::Code::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Code, step: usize) -> Code {
@@ -297,7 +303,7 @@ impl Narrows for OpenerCase {
     type Cap = Opener;
 
     fn whole(io: &Io, _: &Cx) -> Result<Opener, String> {
-        crate::opener::Opener::need(io).map_err(|e| format!("harness: {e}"))
+        blaze_opener::Opener::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Opener, step: usize) -> Opener {
@@ -317,8 +323,8 @@ impl Narrows for AudioOutCase {
     type Cap = AudioOut;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioOut, String> {
-        scripted(io, |host| host.script::<crate::audio::SimAudio>().outputs.extend(three(device)))?;
-        Ok(crate::audio::Audio::need(io).map_err(|e| format!("harness: {e}"))?.out())
+        scripted(io, |host| host.script::<blaze_audio::SimAudio>().outputs.extend(three(device)))?;
+        Ok(blaze_audio::Audio::need(io).map_err(|e| format!("harness: {e}"))?.out())
     }
 
     fn narrow(cap: &AudioOut, step: usize) -> AudioOut {
@@ -336,8 +342,8 @@ impl Narrows for AudioInCase {
     type Cap = AudioIn;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioIn, String> {
-        scripted(io, |host| host.script::<crate::audio::SimAudio>().inputs.extend(three(device)))?;
-        crate::audio::Audio::need(io).and_then(|audio| audio.need_input()).map_err(|e| format!("harness: {e}"))
+        scripted(io, |host| host.script::<blaze_audio::SimAudio>().inputs.extend(three(device)))?;
+        blaze_audio::Audio::need(io).and_then(|audio| audio.need_input()).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &AudioIn, step: usize) -> AudioIn {
@@ -583,7 +589,7 @@ impl Narrows for StreamsCase {
     type Cap = Streams;
 
     fn whole(io: &Io, _: &Cx) -> Result<Streams, String> {
-        crate::streams::Streams::need(io).map_err(|e| format!("harness: {e}"))
+        blaze_streams::Streams::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Streams, step: usize) -> Streams {

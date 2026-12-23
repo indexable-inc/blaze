@@ -184,8 +184,8 @@ fn native_io(out: &str) -> blaze_runtime::io::Io {
     blaze_runtime::io::Io::native_in(blaze_core::testing::os(), blaze_runtime::io::NativeWorld {
         root: Path::new(out),
         threads: 1,
-        env: crate::env::Vars::given(StdVec::new()),
-        args: crate::args::ArgList::given(StdVec::new()),
+        env: blaze_env::Vars::given(StdVec::new()),
+        args: blaze_args::ArgList::given(StdVec::new()),
         host_name: std::sync::Arc::from(""),
         seed: Some(0),
         above: 0,
@@ -212,7 +212,7 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     mounts.push(Mount { spelling: out.as_bytes(), root: RootId::from_index(reads.len()).unwrap() });
     let io = native_io(&out);
     let spawner = crate::procs::Spawner::need(&io).expect("a native world's spawner");
-    let clock = crate::clock::Clock::need(&io).expect("a native world's clock");
+    let clock = blaze_clock::Clock::need(&io).expect("a native world's clock");
     let cx = io.cx(Duration::from_secs(120), blaze_runtime::mem::TASK_FRAME).expect("a test's root frame");
     let spec = HermeticSpec::<super::VerifiedExec>::new(HermeticOpts {
         program: Program::Stored { name: program, digest: Digest([5; 32]), path: program },
@@ -285,11 +285,11 @@ blaze_sim::kind_test! {
         let mounts = [Mount { spelling: out.as_bytes(), root: RootId(0) }];
         let io = native_io(&out);
         let spawner = crate::procs::Spawner::need(&io).expect("a native world's spawner");
-        let clock = crate::clock::Clock::need(&io).expect("a native world's clock");
+        let clock = blaze_clock::Clock::need(&io).expect("a native world's clock");
         let cx = io.cx(Duration::from_secs(60), blaze_runtime::mem::TASK_FRAME).expect("a test's root frame");
         let hermetic = super::Hermetic::new(super::HermeticCapOpts {
             spawner,
-            clock: crate::clock::Clock::need(&io).expect("a native world's clock"),
+            clock: blaze_clock::Clock::need(&io).expect("a native world's clock"),
         });
 
         // 1. Idle parent spawns a CPU-burning child: group metering stops it with Over::Cpu well
