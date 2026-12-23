@@ -1,5 +1,6 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
@@ -393,7 +394,7 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 
 /// `stays`: see `BuildOptions`.
 pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows, stays: bool) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -617,7 +618,7 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
 }
 
 pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     var o = given;
@@ -706,7 +707,7 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
 /// Builds one program and runs it. After that the status is the program's own.
 /// One's own has the network. One of GitHub reads the folder it is started in, and has no network unless asked.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     var o = given.build;
@@ -751,7 +752,7 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
 }
 
 pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, rows: ?*Rows) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     var o = asked.build;

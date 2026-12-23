@@ -1,6 +1,6 @@
 # Blaze
 
-Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once. Query facts with `blaze know <path|words>`.
+Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once. Find pages via `dev docs WORD...` (`--summary` first for details). Query facts with `blaze know <path|words>`.
 
 ## Audience
 
@@ -32,14 +32,14 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 - In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
 - `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
 - Mac `dev zig-fast` once, then `dev fast test FILTER...`. Elsewhere or aarch64 codegen use `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Ordinary PRs test Linux x64. Add `ci:windows`, `ci:macos`, `ci:linux-arm64` or `ci:all` for more. Platform changes, main and manual runs test all four systems. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
+- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. PRs run only `zig build quick`. Labels `ci:windows`, `ci:macos`, `ci:linux` or `ci:all` run all tests there before the merge. main runs all tests on four systems, one run at a time, newest commit next. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
 
 ## Work
 
 - One fix per branch. Name steps by result, split or ask after one hour. Before editing check `dev claim`, pick FREE via `dev claim --plan OUT/plan`, then `dev claim CAUSE`.
 - Delegate independent work to built-in subagents by default. Review each diff. Default model. No agent CLI. One worker per `/tmp/blaze-slot-1`…`8`, independent caches. Workers own files, read failures, fix causes, run `zig build check` and one filtered test, commit. Never amend/rebase, score everything, run gate or full suite.
 - One coordinator merges at least hourly with `dev join BRANCH...` (tests each, rejects failures). Before push `dev join-check LEDGER`. Build and score once per round via `dev round OUT`, return OUT to workers. Library + top 300 (`ALL=1` for 5000), then failures + 10% sample. `FULL=1` before landing. Exit 1 on lost function or newly accepted invalid program.
-- `dev land "Title" body.md` merges main in, runs `dev gate` once (`zig build gate` plus Rosetta tests), pushes branch, opens PR, admin squashes. Never push main.
+- `dev land "Title" body.md` merges main in, runs `zig build quick` (format, layers, type checks for every system), pushes branch, opens PR, admin squashes, and starts over when main moved. Run the tests of what you changed first. `dev gate` runs all of them for a risky change. A red main comes before new work: `dev ci RUN`. Never push main.
 
 ## Ladder
 

@@ -5,6 +5,7 @@
 //! computed by a database that does not know what is above.
 //! Only published packages: their unpacked sources never change, so their directory stands for them.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const heap_image = @import("../store/heap_image.zig");
 const dense = @import("../store/dense.zig");
 const session = @import("../rust/session.zig");
@@ -116,7 +117,7 @@ pub const Dependencies = struct {
         var crates: []const *const Crate = undefined;
         if (out.names == null) {
             try l.strays.ensureUnusedCapacity(long, 1);
-            const memory = try backing.create(std.heap.ArenaAllocator);
+            const memory = try backing.create(Arena);
             memory.* = .init(backing);
             // A package that is gone may have had them, so only the library knows when nobody reads them.
             l.strays.appendAssumeCapacity(memory);

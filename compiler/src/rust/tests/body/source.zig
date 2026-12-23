@@ -200,8 +200,31 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "#![blaze::arbitrary_ints] fn f(x:&u24)->u24{x as u24}", .invalid_cast },
         .{ "fn f(x:i32){x();}", .not_callable },
     };
+    // A refused body names all that is wrong with it, and nothing that only follows.
+    const several = [_]struct { []const u8, []const typed.Code }{
+        .{ "fn f()->u8{let a:u8=true;let _:bool=1u8;1u8.none();a+a;'c'}", &.{ .mismatched_types, .mismatched_types, .no_method, .mismatched_types } },
+        // Nothing is known of `a`, and `b` has the type that it says.
+        .{ "fn f(){let a=1u8.none();a.b;a.c();a+1;a[0];*a;a();-a;g(a,true);let b:u8=true;b+1;let c=a;c.d;match a{1=>c.e,_=>()}}fn g(_:u8,_:bool){}", &.{ .no_method, .mismatched_types } },
+        .{ "fn f(){let a=1u8.none();let g=|x|{x};g(a);for_(a);if a{}}fn for_<T>(_:T){}", &.{.no_method} },
+        .{ "fn f(){let a=1u8.none();a.b(1u8.c());a(1u8.d());a+1u8.e();a[1u8.g()];(a as u8).h();}", &.{ .no_method, .no_method, .no_method, .no_method, .no_method, .no_method } },
+        .{ "fn f(a:u8,b:bool){a&&b;b||a;a&&a;let _:u8=a==b;}", &.{ .mismatched_types, .mismatched_types, .mismatched_types, .mismatched_types, .mismatched_types } },
+        // Two arguments of the wrong type are one error of the call. What is wrong inside one is its own.
+        .{ "fn f(){g(true,1u8);g(1u8,1u8);}fn g(_:u8,_:bool){}", &.{ .mismatched_types, .mismatched_types } },
+        .{ "fn f(){g(true,1u8.none());}fn g(_:u8,_:bool){}", &.{ .mismatched_types, .no_method } },
+        // Each branch and arm, and a branch only once.
+        .{ "fn f(x:bool)->u8{if x{true}else{'c'}}", &.{ .mismatched_types, .mismatched_types } },
+        .{ "fn f(x:u8)->u8{match x{true=>1,'c'=>2,_=>true}}", &.{ .mismatched_types, .mismatched_types, .mismatched_types } },
+        .{ "fn f(){let (a,b,c)=(1u8,true);let d:u8=a;let e:bool=1u8;}", &.{ .mismatched_types, .mismatched_types } },
+        // As in rustc, the arms of a statement agree with each other, and only then the whole with `()`.
+        .{ "fn f(x:u8){match x{1=>1,2=>2,_=>3}match x{1=>true,2=>(),_=>false}}", &.{ .mismatched_types, .mismatched_types } },
+        .{ "fn f(x:bool)->u8{let _=if x{true}else{'c'};let _=if x{1u8.none()}else{'c'};let g=||{if x{return 1u8}true};if x{return 1u8}true}", &.{ .mismatched_types, .no_method, .mismatched_types, .mismatched_types } },
+        // What a closure captures is not asked for once a pattern in it has no type.
+        .{ "fn f(v:&mut V){||{let x;V(x)=v;v.0=0;};}struct V(i32);", &.{.mismatched_types} },
+        .{ "fn f(){let a=const{let b:u8=true;1u8};let d:u8=true;}", &.{ .mismatched_types, .mismatched_types } },
+    };
     var rows: Rows = .{};
-    for (cases) |case| judge(&rows, a, symbols, ts, case[0], case[1]) catch |err| rows.wrong(case[0], "the columns that the test names", @errorName(err), "");
+    for (cases) |case| judge(&rows, a, symbols, ts, case[0], if (case[1]) |code| &.{code} else &.{}) catch |err| rows.wrong(case[0], "the columns that the test names", @errorName(err), "");
+    for (several) |case| judge(&rows, a, symbols, ts, case[0], case[1]) catch |err| rows.wrong(case[0], "faults", @errorName(err), "");
     try rows.end();
     var asked = try @import("../asked.zig").Rustc.open(a) orelse return;
     for (cases) |case| try asked.check(case[0], if (case[1]) |code| @backingInt(code) else 0);
@@ -209,7 +232,7 @@ test "rust.body source to erased columns and rustc UI codes" {
 }
 
 /// Checks one source, and what else the row's shape says about the columns.
-fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, source: []const u8, want: ?typed.Code) !void {
+fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, source: []const u8, want: []const typed.Code) !void {
     const t = std.testing;
     const Fixture = struct {
         threadlocal var text: []const u8 = "";
@@ -229,13 +252,11 @@ fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, sou
     const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
     const out = try check(scratch.allocator(), ts, &q, &b);
     try t.expect(scratch.queryCapacity() < 1024 * 1024);
-    const same = if (want) |code| out.faults.len == 1 and out.faults[0].code == code else out.faults.len == 0;
-    if (!same) {
-        const got = if (out.faults.len == 0) "accepted" else @tagName(out.faults[0].code);
-        return rows.wrong(source, if (want) |code| @tagName(code) else "accepted", got, if (out.faults.len > 1) "and more faults" else "");
-    }
-    if (want) |code| {
-        if (code == .type_annotations_needed) try t.expect(out.faults[0].origin.place.node != b.expr_origins[@backingInt(b.value)].place.node);
+    const got = try a.alloc(typed.Code, out.faults.len);
+    for (got, out.faults) |*to, f| to.* = f.code;
+    if (!std.mem.eql(typed.Code, want, got)) return rows.wrong(source, try std.fmt.allocPrint(a, "{any}", .{want}), try std.fmt.allocPrint(a, "{any}", .{got}), "");
+    if (want.len != 0) {
+        if (want[0] == .type_annotations_needed) try t.expect(out.faults[0].origin.place.node != b.expr_origins[@backingInt(b.value)].place.node);
     } else {
         if (std.mem.indexOf(u8, source, "|x:i32|") != null) {
             try t.expectEqual(1, out.closures.len);
