@@ -181,6 +181,7 @@ impl<'buf, C: Complete<'buf>> Pending<'buf, C> {
         }
     }
 
+    #[blaze::consumes]
     fn finish_with(self, done: Result<Done, Stopped>) -> C::Output {
         let Pending { into, from: _, finish, mut settle, unfinished } = self;
         unfinished.finished();
