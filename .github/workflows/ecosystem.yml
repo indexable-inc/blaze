@@ -22,23 +22,31 @@ concurrency:
 
 jobs:
   ecosystem:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: macos-15, project: '', minutes: 45 }
-          # Exercise the parser build script (#4500) and bound the serialization test (#3251).
-          - { os: ubuntu-24.04-arm, project: json5-build, minutes: 10 }
-          - { os: ubuntu-24.04-arm, project: serde-json, minutes: 10 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.minutes }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./
+      - uses: ./.github/actions/zig
+      - run: cd compiler && zig build dev
+      - run: tools/bin/dev ecosystem
+
+  dependencies:
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./
         with:
-          cache: ${{ matrix.project == '' }}
+          cache: 'false'
       - uses: ./.github/actions/zig
-      - run: cd compiler && zig build dev
-      - run: tools/bin/dev ecosystem ${{ matrix.project }}
+      - id: setup
+        run: cd compiler && zig build dev
+      - name: Parse JSON5 in a build script (#4500)
+        run: tools/bin/dev ecosystem json5-build
+      - name: Serialize JSON in a test (#3251)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/bin/dev ecosystem serde-json
