@@ -85,7 +85,11 @@ pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
     return out;
 }
 
+pub const Given = enum { duplicate, compare, marker, format, hash_fields };
+
 pub const Attrs = struct {
+    given: ?Given = null,
+    no_given: []const ids.Symbol = &.{},
     transparency: ?Transparency = null,
     places: []const Place = &.{},
     /// Empty until the crate is complete.
@@ -118,11 +122,11 @@ pub const Attrs = struct {
     /// The function is a procedural macro.
     procedural: ?proc.Macro = null,
 
-    const single = .{ "places", "path", "macro_names", "features", "procedural" };
+    const single = .{ "places", "path", "macro_names", "features", "procedural", "no_given" };
 
     /// Whether other definitions can have the same but for `places`.
     fn common(m: *const Attrs) bool {
-        return m.path == null and m.macro_names.items.len == 0 and m.features.items.len == 0 and m.procedural == null;
+        return m.path == null and m.macro_names.items.len == 0 and m.features.items.len == 0 and m.procedural == null and m.no_given.len == 0;
     }
 
     const Common = struct {
@@ -256,6 +260,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
         if (v_out.* != .now) return null;
     }
     var helpers: IdMap(ids.Symbol, void) = .empty;
+    var blocked: std.ArrayList(ids.Symbol) = .empty;
     var out: Attrs = .{};
     for (places, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
@@ -275,8 +280,9 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
             .remove => return null,
             .ordinary => {},
         };
-        try inspect(c, t, v, place, at, &out);
+        try inspect(c, t, v, place, at, &out, &blocked);
     }
+    if (blocked.items.len != 0) out.no_given = try c.a.dupe(ids.Symbol, blocked.items);
     out.places = try c.a.dupe(Place, places);
     return out;
 }
@@ -339,7 +345,7 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
     } });
 }
 
-fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *Attrs) !void {
+fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *Attrs, blocked: *std.ArrayList(ids.Symbol)) !void {
     const attr = t.as(.attr, at.node);
     const path = t.as(.path, attr.path);
     const segments = t.list(path.segments);
@@ -350,6 +356,29 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
+        if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
+            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
+                return c.fault(at, .invalid_attribute, "#[blaze::given] requires a trait");
+            if (out.given != null) return c.fault(at, .duplicate, "#[blaze::given]");
+            const args = tags[start..end];
+            if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
+                return c.fault(at, .invalid_attribute, "expected #[blaze::given(recipe)]");
+            out.given = std.meta.stringToEnum(Given, v.word(start + 1)) orelse
+                return c.fault(at, .invalid_attribute, "unknown given trait recipe");
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
+        if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {
+            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or
+                (t.tag(place.node) != .item_struct and t.tag(place.node) != .item_enum))
+                return c.fault(at, .invalid_attribute, "#[blaze::no] requires a struct or enum");
+            const args = tags[start..end];
+            if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
+                return c.fault(at, .invalid_attribute, "expected one trait, as in #[blaze::no(Debug)]");
+            const trait = try c.intern(v.word(start + 1));
+            if (std.mem.findScalar(ids.Symbol, blocked.items, trait) != null) return c.fault(at, .duplicate, c.text(trait));
+            try blocked.append(c.scratch.allocator(), trait);
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
         if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "tag") and v.tokens.editionAt(start).isBlaze()) {
             if (path.global != .no or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .variant)
                 return c.fault(at, .invalid_attribute, "#[blaze::tag] requires an enum variant");

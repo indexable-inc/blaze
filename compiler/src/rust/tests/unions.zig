@@ -40,7 +40,7 @@ test "rust.ext_types canonical sets and injection paths" {
 
 const lib = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} #[lang=\"error_union\"] struct U<M>(M); #[lang=\"error_union_from\"] trait Fits<T>{type P;} #[lang=\"error_union_widen\"] fn widen<X,Y:Fits<X>>(x:X)->Y{loop{}}" ++
     " enum Result<T,E>{#[lang=\"Ok\"] Ok(T),#[lang=\"Err\"] Err(E)} use Result::*; trait From<T>{fn from(t:T)->Self;} impl<T> From<T> for T{fn from(t:T)->T{t}}" ++
-    " enum Option<T>{Some(T),None} use Option::*; enum Flow<B,C>{#[lang=\"Continue\"] Go(C),#[lang=\"Break\"] Stop(B)} trait Try{type Output; type Residual; #[lang=\"branch\"] fn branch(self)->Flow<Self::Residual,Self::Output>;} trait FromResidual<R>{#[lang=\"from_residual\"] fn from_residual(r:R)->Self;}" ++
+    " enum Option<T>{Some(T),None} use Option::*; enum Flow<B,C>{#[lang=\"Continue\"] Go(C),#[lang=\"Break\"] Stop(B)} #[lang=\"Try\"] trait Try{type Output; type Residual; #[lang=\"from_output\"] fn from_output(x:Self::Output)->Self{loop{}} #[lang=\"branch\"] fn branch(self)->Flow<Self::Residual,Self::Output>;} trait FromResidual<R>{#[lang=\"from_residual\"] fn from_residual(r:R)->Self;}" ++
     " impl<T,E> Try for Result<T,E>{type Output=T; type Residual=Result<!,E>; fn branch(self)->Flow<Result<!,E>,T>{loop{}}} impl<T,E,F:From<E>> FromResidual<Result<!,E>> for Result<T,F>{fn from_residual(r:Result<!,E>)->Result<T,F>{loop{}}}" ++
     " impl<T> Try for Option<T>{type Output=T; type Residual=Option<!>; fn branch(self)->Flow<Option<!>,T>{loop{}}} impl<T> FromResidual<Option<!>> for Option<T>{fn from_residual(r:Option<!>)->Option<T>{loop{}}}" ++
     " #[lang=\"fn_once\"] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] trait FnMut<A>:FnOnce<A>{} #[lang=\"fn\"] trait Fn<A>:FnMut<A>{}" ++
@@ -103,7 +103,7 @@ test "rust.ext_types a body is checked against the errors that it said" {
     const checkIn = @import("solve.zig").checkIn;
     const Case = struct { []const u8, @import("../body/typed.zig").Code };
     for ([_]Case{
-        // Only an error widens, not a `Result` that has one.
+        // In blaze-2026.11 only the error itself widens.
         .{ "fn f()->Result<u8,_>{if yes(){return a()} Err(B)}", .mismatched_types },
         // `?` takes no `None` to an error, as where the errors are written.
         .{ "fn f()->Result<u8,_>{let x=some()?; Ok(x)}", .unsatisfied_bound },
@@ -176,4 +176,28 @@ fn public(comptime source: []const u8) []const u8 {
         rest = rest[at + "enum ".len ..];
     }
     return out ++ rest;
+}
+
+test "rust.ext_types only a returned subset widens in blaze-2027" {
+    const solve = @import("solve.zig");
+    const library = comptime public(wide);
+    const defs = " use std::{Result,A,B,C}; fn a()->Result<u8,A>{loop{}} fn b()->Result<u8,B>{loop{}}";
+    inline for (.{
+        "fn f()->Result<u8,A|B>{a()}",
+        "fn f()->Result<u8,A|B>{let r=a(); return r}",
+        "fn f()->Result<u8,_>{if true{return a()} b()}",
+        "fn f()->Result<u8,_>{b()?; a()}",
+        "fn f()->Result<u8,A|B|C>{g()} fn g()->Result<u8,B|A>{loop{}}",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        try std.testing.expectEqual(null, try solve.withStd(library, src ++ defs));
+    }
+    inline for (.{
+        "fn f()->Result<u8,B|C>{a()}",
+        "fn f()->Result<u16,A|B>{return a()}",
+        "fn f()->Result<u8,A|B>{let r:Result<u8,A|B> = a(); r}",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        try std.testing.expectEqual(.mismatched_types, try solve.withStd(library, src ++ defs));
+    }
 }

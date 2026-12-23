@@ -22,6 +22,7 @@ pub const Record = struct {
     effects: ?S = null,
     layout: ?S = null,
     variance: ?S = null,
+    traits: ?S = null,
 
     pub fn before(_: void, x: Record, y: Record) bool {
         return switch (std.mem.order(u8, x.file, y.file)) {
@@ -37,6 +38,7 @@ pub const Record = struct {
         try w.print("rust   {s}\n", .{r.rust});
         if (r.layout) |x| try w.print("layout {s}\n", .{x});
         if (r.variance) |x| try w.print("variance {s}\n", .{x});
+        if (r.traits) |x| try w.print("traits {s}\n", .{x});
     }
 };
 
@@ -453,6 +455,7 @@ const Printer = struct {
             return;
         }
         const info = try q.adt(p.d);
+        if (info.kind != .union_) r.traits = try facts.traits(a, q, p.d);
         const vis = switch (info.kind) {
             .struct_ => q.node(p.d).item_struct.vis,
             .union_ => q.node(p.d).item_union.vis,
