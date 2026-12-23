@@ -116,19 +116,19 @@ test "rust.reuse Blaze checks a found name again when a second item appears and 
     const one = callers ++ "mod left { pub fn pick() -> i32 { 1 } }";
     const other = one ++ "mod right { pub fn spare() -> i32 { 2 } }";
     const two = one ++ "mod right { pub fn pick() -> i32 { 2 } }";
-    const first = try Run.inEdition(a, one, &.{}, .flow, .blaze);
+    const first = try Run.inEdition(a, one, &.{}, .flow, .blaze2027);
     try t.expectEqual(0, first.status);
-    const added = try Run.inEdition(a, other, try first.left(a, &.{}), .flow, .blaze);
+    const added = try Run.inEdition(a, other, try first.left(a, &.{}), .flow, .blaze2027);
     try t.expectEqual(0, added.status);
     try t.expectEqualStrings("right.spare", added.bodies);
     const before = try added.left(a, &.{});
-    const clash = try Run.inEdition(a, two, before, .flow, .blaze);
+    const clash = try Run.inEdition(a, two, before, .flow, .blaze2027);
     try t.expectEqual(1, clash.status);
-    try t.expectEqualStrings((try Run.inEdition(a, two, null, .flow, .blaze)).report, clash.report);
-    const back = try Run.inEdition(a, one, try clash.left(a, before), .flow, .blaze);
+    try t.expectEqualStrings((try Run.inEdition(a, two, null, .flow, .blaze2027)).report, clash.report);
+    const back = try Run.inEdition(a, one, try clash.left(a, before), .flow, .blaze2027);
     try t.expectEqualStrings(first.report, back.report);
     try t.expectEqual(0, back.status);
-    const moved = try Run.inEdition(a, callers ++ "mod right { pub fn pick() -> i32 { 2 } }", try back.left(a, before), .flow, .blaze);
+    const moved = try Run.inEdition(a, callers ++ "mod right { pub fn pick() -> i32 { 2 } }", try back.left(a, before), .flow, .blaze2027);
     try t.expectEqual(0, moved.status);
     try t.expectEqualStrings("call right.pick", moved.bodies);
 }

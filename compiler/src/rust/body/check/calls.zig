@@ -1180,7 +1180,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
         const crate = c.q.db.crates[c.b.owner.crate];
         if (comptime @hasDecl(@TypeOf(crate.*), "foundTraits")) {
-            if (crate.options.edition == .blaze) {
+            if (crate.options.edition == .blaze2027) {
                 if (try findTraitMethod(c, &s, e, x.name, &chain, crate)) |found| {
                     chain.settle(c, found.depth);
                     return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
