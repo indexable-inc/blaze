@@ -25,7 +25,7 @@ pub fn collect(c: anytype) !void {
                 if ((try c.q.impl(p)).trait) |tr| if (tr.def == c.q.lang(.end)) continue;
             };
         }
-        walk.local = @fromBackingInt(index);
+        walk.local = @fromBackingInt(@as(u32, @intCast(index)));
         walk.owed = false;
         var input = info.kind == .self;
         if (info.kind == .param) for (c.b.params) |p| {
