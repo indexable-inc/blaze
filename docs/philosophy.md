@@ -173,7 +173,9 @@ Take the first of these that works:
 4. A test.
 
 Proofs belong next to the code and are checked with it, so they cannot go stale. An optimizer's
-output is checked rather than trusted. `unsafe` is a proof somebody still owes.
+output is checked rather than trusted. `unsafe` marks a proof that is
+still missing, not a place where rules end. The aim is that the compiler finds it, or checks the one
+that is written next to the code. Until then the code counts as unproved, whatever its comment says.
 
 *Rules out:* a comment where a type would do, and a review as the only guard against a kind of bug
 seen before.
