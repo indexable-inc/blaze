@@ -72,6 +72,10 @@ being checked. Use this runner by default for Blaze edition tests.
 
 ## Measure a function
 
+Run the [standalone integration test](/packages/measured-run/src/main.bl)
+with `blaze run packages/measured-run`. It exercises the public
+methods and formatting from a separate caller.
+
 Use `blaze_runtime::run(|| parse(text)).used` for a synchronous call.
 Display and Debug give one line each for instructions, allocations, allocated
 bytes and instrumented system calls. The full thread reading is in `used.0`.
