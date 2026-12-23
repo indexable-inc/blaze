@@ -37,7 +37,9 @@ fn linearResult(f: *const ssa.Function, result_type: ssa.IrType) ?Inst {
 fn pairLeaf(f: *const ssa.Function) bool {
     const end = f.insts.len;
     // Same budget as nativeResult plus the slot and two output stores.
-    if (f.ret_type != .pair64 or f.attrs.cold or f.attrs.noreturn_ or end < 5 or end > @as(usize, f.param_count) + 13) return false;
+    // A zero literal can use the zero register when selecting either word.
+    if (f.ret_type != .pair64 or f.attrs.cold or f.attrs.noreturn_ or end < 5 or end > @as(usize, f.param_count) + 14) return false;
+    var cost = end;
     const slot = (linearResult(f, .ptr) orelse return false).lhs;
     if (!f.pairSlot(slot, f.ret_type) or f.insts.items(.aux)[slot] != NONE) return false;
     for (0..2) |word| {
@@ -48,6 +50,7 @@ fn pairLeaf(f: *const ssa.Function) bool {
     for (1..end - 3) |i| {
         if (i == slot) continue;
         const x = f.insts.get(i);
+        if (x.op == .const_u64 and x.constVal() == 0) cost -= 1;
         if (x.op == .block or x.op == .jump or x.op == .param) continue;
         if (!substitutable(x.op) and !x.op.isStore()) return false;
         switch (x.op.operands()) {
@@ -58,7 +61,7 @@ fn pairLeaf(f: *const ssa.Function) bool {
             .arguments, .indirect => return false,
         }
     }
-    return true;
+    return cost <= @as(usize, f.param_count) + 13;
 }
 
 /// Plain reads stay at their original call site, once and in order. This
@@ -788,4 +791,26 @@ test "inliner maps two-word returns after argument side effects and keeps escapi
     const g = &m.functions.items[target];
     g.insts.items(.rhs)[g.insts.len - 2] = g.insts.get(g.insts.len - 1).lhs;
     try std.testing.expect(!pairLeaf(g));
+}
+
+test "inliner admits a two-word conditional update with a zero result" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "advance", &.{.ptr}, .pair64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const x = try b.load64(p, 0);
+    const limit = try b.load64(p, 8);
+    const more = try b.cmp(.cmp_ult, x, limit);
+    const zero = try b.constU64(0);
+    const flag = try b.select(.u64, more, try b.constU64(1), zero);
+    const payload = try b.select(.u64, more, x, zero);
+    try b.store64(p, try b.add(x, flag), 0);
+    const slot = try b.stackAlloc(16, 16);
+    try b.store64(slot, flag, 0);
+    try b.store64(slot, payload, 8);
+    try b.ret(slot);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(pairLeaf(&f));
 }
