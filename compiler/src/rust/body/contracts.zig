@@ -493,6 +493,11 @@ pub fn search(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *
             continue;
         }
         if (supported and model.calls.len == 0) model.calls = try helpers(scratch, ts, q, b, t);
+        if (clause.law and supported and Fold.proves(&model)) {
+            finding.proved = true;
+            try findings.append(a, finding);
+            continue;
+        }
         if (supported) for (args) |*p| {
             if (p.len == 0) p.generate(b);
         };
@@ -551,3 +556,118 @@ test "rust.contracts small domains enumerate every distinct value" {
         try std.testing.expectEqual(if (p == .bool) @as(usize, 2) else budget, x.len);
     }
 }
+
+/// Compare multiplicities of the input locals under one homogeneous,
+/// associative and commutative operator. A checked add is not a wrapping add.
+/// Only empty blocks and primitive locals can disappear during normalization.
+const Fold = struct {
+    b: *const h.Body,
+    t: *const Typed,
+    word: ty.Term,
+    op: ?laws.Operation = null,
+    counts: [8]i16 = @splat(0),
+    fuel: usize = 128,
+
+    fn strip(f: *Fold, start: h.Expr) ?h.Expr {
+        var e = start;
+        while (f.fuel != 0) {
+            f.fuel -= 1;
+            const i = @backingInt(e);
+            if (f.t.adjust_at[i] != f.t.adjust_at[i + 1]) return null;
+            const node = f.b.exprs[i];
+            if (node != .block) return e;
+            if (node.block.stmts.len != 0) return null;
+            e = node.block.tail.unwrap() orelse return null;
+        }
+        return null;
+    }
+
+    fn parameter(f: *Fold, e: h.Expr) ?usize {
+        const i = @backingInt(f.strip(e) orelse return null);
+        const node = f.b.exprs[i];
+        if (node != .local or f.t.expr_ty[i] != f.word) return null;
+        for (f.b.params, 0..) |p, j| {
+            const pat = f.b.pats[@backingInt(p)];
+            if (pat == .bind and pat.bind.sub == .none and pat.bind.local == node.local) return j;
+        }
+        return null;
+    }
+
+    fn primitive(f: *Fold) ?laws.Operation {
+        if (f.b.params.len != 2) return null;
+        const i = @backingInt(f.strip(f.b.value) orelse return null);
+        const root = f.b.exprs[i];
+        if (f.t.expr_ty[i] != f.word) return null;
+        if (root == .binary and f.t.resolution[i] == .builtin) {
+            const a = f.parameter(root.binary.lhs) orelse return null;
+            const b = f.parameter(root.binary.rhs) orelse return null;
+            if (a == b) return null;
+            return bits(root.binary.op);
+        }
+        if (root != .if_) return null;
+        const j = @backingInt(f.strip(root.if_.cond) orelse return null);
+        const cmp = f.b.exprs[j];
+        if (cmp != .binary or f.t.resolution[j] != .builtin) return null;
+        const a = f.parameter(cmp.binary.lhs) orelse return null;
+        const b = f.parameter(cmp.binary.rhs) orelse return null;
+        const yes = f.parameter(root.if_.then) orelse return null;
+        const no = f.parameter(root.if_.else_.unwrap() orelse return null) orelse return null;
+        if (a == b or yes == no) return null;
+        const op = cmp.binary.op;
+        if (op == .lt or op == .le) return if (a == yes) .minimum else .maximum;
+        if (op == .gt or op == .ge) return if (a == yes) .maximum else .minimum;
+        return null;
+    }
+
+    fn bits(op: h.Op) ?laws.Operation {
+        if (op == .bit_or) return .bit_or;
+        if (op == .bit_and) return .bit_and;
+        if (op == .bit_xor) return .bit_xor;
+        return null;
+    }
+
+    fn visit(f: *Fold, m: *Model, e: h.Expr, sign: i16, depth: usize) bool {
+        if (depth == 0) return false;
+        const i = @backingInt(f.strip(e) orelse return false);
+        if (f.t.expr_ty[i] != f.word) return false;
+        const n = f.b.exprs[i];
+        if (n == .local) {
+            const j = f.parameter(e) orelse return false;
+            f.counts[j] += sign;
+            return true;
+        }
+        var op: laws.Operation = undefined;
+        var left: h.Expr = undefined;
+        var right: h.Expr = undefined;
+        if (n == .binary and f.t.resolution[i] == .builtin) {
+            op = bits(n.binary.op) orelse return false;
+            left = n.binary.lhs;
+            right = n.binary.rhs;
+        } else if (n == .call and m.calls.len != 0) {
+            const helper = m.calls[i] orelse return false;
+            const args = f.b.list(n.call.args);
+            if (args.len != 2) return false;
+            var child: Fold = .{ .b = &helper.h, .t = &helper.t, .word = f.word };
+            op = child.primitive() orelse return false;
+            left = args[0];
+            right = args[1];
+        } else return false;
+        if (f.op != null and f.op.? != op) return false;
+        f.op = op;
+        return f.visit(m, left, sign, depth - 1) and f.visit(m, right, sign, depth - 1);
+    }
+
+    fn proves(m: *Model) bool {
+        if (m.b.params.len > 8) return false;
+        var f: Fold = .{ .b = m.b, .t = m.t, .word = .err };
+        const i = @backingInt(f.strip(m.b.value) orelse return false);
+        const n = m.b.exprs[i];
+        if (n != .binary or n.binary.op != .eq or m.t.resolution[i] != .builtin) return false;
+        f.word = m.t.expr_ty[@backingInt(n.binary.lhs)];
+        _ = Domain.of(f.word) orelse return false;
+        if (!f.visit(m, n.binary.lhs, 1, 32) or !f.visit(m, n.binary.rhs, -1, 32)) return false;
+        for (f.counts) |count| if (count != 0) return false;
+        const op = f.op orelse return false;
+        return op.unordered().permitsRewrite();
+    }
+};

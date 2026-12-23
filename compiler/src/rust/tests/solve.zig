@@ -130,7 +130,7 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
+const In = struct { proven_law: bool = false, expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
     const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;
@@ -201,6 +201,11 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const checked = try rust.body.stored.run(a, ts, &q, owner, &answers);
     const body = checked.h;
     const out = checked.t;
+    if (in.proven_law) {
+        const findings = try @import("../body/contracts.zig").search(a, a, ts, &q, &body, &out, q.text(q.name(owner)));
+        try std.testing.expectEqual(1, findings.len);
+        try std.testing.expect(findings[0].law and findings[0].evidence().?.permitsRewrite());
+    }
     if (in.expected_failure) |call| {
         const findings = try @import("../body/contracts.zig").search(a, a, ts, &q, &body, &out, q.text(q.name(owner)));
         try std.testing.expectEqual(1, findings.len);
@@ -3094,5 +3099,18 @@ test "rust.laws shrink a false Boolean function" {
     _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "identity(7)" },
         \\#[blaze::law]
         \\fn identity(x: u8) -> bool { x != 7 }
+    ));
+}
+
+test "rust.laws prove regrouping through user functions on large domains" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .proven_law = true },
+        \\#[blaze::law]
+        \\fn order(a: u64, b: u64, c: u64) -> bool { merge(a, merge(b, c)) == merge(merge(c, a), b) }
+        \\fn merge(x: u64, y: u64) -> u64 { x | y }
+    ));
+    _ = try told(run(.body, .{ .edition = .blaze2027, .proven_law = true },
+        \\#[blaze::law]
+        \\fn order(a: i32, b: i32, c: i32) -> bool { pick(a, pick(b, c)) == pick(pick(c, a), b) }
+        \\fn pick(x: i32, y: i32) -> i32 { if x < y { x } else { y } }
     ));
 }
