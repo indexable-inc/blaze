@@ -150,6 +150,8 @@ pub fn Context(comptime Q: type) type {
         spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
         closure_results: std.ArrayList(h.TyNode) = .empty,
+        /// Written types whose value in `ty_nodes` no longer names their aliases, which have bounds of their own.
+        aliased: std.ArrayList(struct { node: h.TyNode, ty: T }) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
         waits: calls.Waits = .{},
@@ -416,6 +418,11 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            for (c.aliased.items) |*x| {
+                const said = try c.table.resolve(x.ty);
+                if (said.isLocal()) return c.report(c.b.ty_nodes[@backingInt(x.node)], .type_annotations_needed, said, .err);
+                x.ty = said;
+            }
             try c.sizes();
             try c.objects();
             if (comptime @hasField(@TypeOf(c.q.*), "db")) try @import("../../items/wf.zig").writtenIn(c, try calls.environment(c));
@@ -624,7 +631,9 @@ pub fn Context(comptime Q: type) type {
             c.q.types = c.ts;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
-            c.ty_nodes[i] = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, raw));
+            const plain = try types.fold.erase(c.ts, raw);
+            c.ty_nodes[i] = try @import("opaque.zig").declared(c, plain);
+            if (c.ty_nodes[i] != plain) try c.aliased.append(c.a, .{ .node = id, .ty = plain });
             return raw;
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
@@ -969,7 +978,9 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             if (adt.kind != .struct_) return error.VariantDefaultFields;
             for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
         },
-        .value => |base| {
+        .value => |base| if (!@import("../../items/data.zig").hasFeature(c.q, .{ .crate = c.b.owner.crate, .index = 0 }, "type_changing_struct_update")) {
+            _ = try c.expr(base, result);
+        } else {
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
             // `..BitPtr::DANGLING` has parameters that only the result decides.

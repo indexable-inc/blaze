@@ -39,20 +39,25 @@ pub fn writtenIn(c: anytype, env: Term) !void {
     const owed = c.table.owed.items.len;
     defer c.table.owed.shrinkRetainingCapacity(owed);
     // rustc judges what a closure returns by its uses alone. Results come in the order of their nodes.
-    var skipped: usize = 0;
+    const results = c.closure_results.items;
     std.mem.sort(@TypeOf(c.closure_results.items[0]), c.closure_results.items, {}, struct {
         fn less(_: void, a: @TypeOf(c.closure_results.items[0]), b: @TypeOf(c.closure_results.items[0])) bool {
             return @backingInt(a) < @backingInt(b);
         }
     }.less);
+    var skipped: usize = 0;
     for (c.ty_nodes, 0..) |t, i| {
-        if (skipped < c.closure_results.items.len and @backingInt(c.closure_results.items[skipped]) == i) {
+        if (skipped < results.len and @backingInt(results[skipped]) == i) {
             skipped += 1;
             continue;
         }
         w.node = i;
         try w.type_(t);
     }
+    for (c.aliased.items) |x| if (std.mem.indexOfScalar(@TypeOf(x.node), results, x.node) == null) {
+        w.node = @backingInt(x.node);
+        try w.type_(x.ty);
+    };
 }
 
 /// Judges the value `t` that a body gives to an alias's opaque type, and `bounds`, under the alias's

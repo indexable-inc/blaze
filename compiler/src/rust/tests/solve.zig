@@ -554,6 +554,50 @@ test "rust.body a binding has a known size" {
         .{ "fn f<X:?Sized>(){let c=|y:X|{};}", .unsatisfied_bound },
         .{ "fn f(){let g:fn(u8,[u8])->S<[u8]>=S;}", .unsatisfied_bound },
         .{ "fn f<X:?Sized>(x:&mut X,y:&X){*x=*y;}", .unsatisfied_bound },
+        // What a call takes as `self` and gives, and what a statement drops.
+        .{ "fn f<X:V>(x:&X,y:&dyn V){y.by(); x.it(); (*y).by();}", null },
+        .{ "fn f(x:&dyn V){(*x).it();}", .unsized_move },
+        .{ "fn f<X:V+?Sized>(x:&X){(*x).it();}", .unsized_move },
+        .{ "fn f(x:&dyn G<[u8]>){let _=x.g();}", .unsized_move },
+        .{ "fn f(x:&dyn G<[u8]>){x.g();}", .unsized_move },
+        .{ "fn f(x:&[u8]){*x;}", .unsized_move },
+    };
+    var table: Table = .{ .after = decl };
+    inline for (cases) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
+test "rust.body the rest of a record comes from a value of its own type" {
+    const decl = " #[lang=\"sized\"] trait Sized{} struct M<S>{s:S,c:u8} fn any<T>()->T{loop{}}";
+    // Every verdict is rustc's.
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(m:M<u8>)->M<u8>{M{s:1,..m}}", null },
+        .{ "fn f(){let x=M{s:true,..any()}; let y=M{s:true,..loop{}};}", null },
+        .{ "fn f(m:M<u8>)->M<bool>{M{s:true,..m}}", .mismatched_types },
+        .{ "fn f(m:M<u8>){let x=M{s:true,..m};}", .mismatched_types },
+        .{ "#![feature(type_changing_struct_update)] fn f(m:M<u8>)->M<bool>{M{s:true,..m}}", null },
+    };
+    var table: Table = .{ .after = decl };
+    inline for (cases) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
+test "rust.body an associated type that a body writes has its own bounds met" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{} impl<T:?Sized> Copy for &T{}
+        \\ struct N; trait D{type P<T:Copy>;} impl D for u8{type P<T:Copy>=();} impl D for bool{type P<T:Copy>=T;} trait B{type A where Self:Sized;} fn g<T>(){}
+    ;
+    // Every verdict is rustc's.
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(x:&u8){let y:<u8 as D>::P<&u8>; let z:<bool as D>::P<_>=1u8; g::<<u8 as D>::P<u8>>()}", null },
+        .{ "fn f<T:B>(){let y:T::A;}", null },
+        .{ "fn f(){let y:<u8 as D>::P<N>;}", .unsatisfied_bound },
+        .{ "fn f<X:D>(){let y:X::P<N>;}", .unsatisfied_bound },
+        .{ "fn f(){g::<<u8 as D>::P<N>>()}", .unsatisfied_bound },
+        .{ "fn f(){let c=|y:<u8 as D>::P<N>|{};}", .unsatisfied_bound },
+        .{ "fn f(){let y:<bool as D>::P<_>=N;}", .unsatisfied_bound },
+        .{ "fn f(){let y:<u8 as D>::P<_>=();}", .type_annotations_needed },
+        .{ "fn f<T:B+?Sized>(){let y:<T as B>::A;}", .unsatisfied_bound },
     };
     var table: Table = .{ .after = decl };
     inline for (cases) |case| table.row(case[0], case[1]);
