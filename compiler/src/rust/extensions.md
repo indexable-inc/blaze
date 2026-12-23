@@ -9,6 +9,7 @@ applicable stages work and link the exact Zig test name to its file.
 
 | Feature | Written form | State | Test |
 |---|---|---|---|
+| User macros | `blaze-2027` refuses definitions and calls before expansion. The writer's edition and the defining crate decide. See the [library exceptions](../../../docs/plan/design/edition.md#safe-by-default). | pending verification | [rust.names the writer's edition and resolved crate decide which macros may run](tests/solve.zig) |
 | Callback parameters | In `blaze-2027`, `f: fn(A) -> B` means `f: impl Fn(A) -> B` and `move f: fn(A) -> B` means `move f: impl FnOnce(A) -> B`. A row limits the callback. `mut f` still lends a writable pointer slot. | pending verification | [rust.ownership callback parameters accept captures, items and pointers](tests/ownership.zig) |
 | Typed string literals | `ls("src")` calls the expected type's `#[blaze::literal]` constructor in a constant in `blaze-2027` | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
 | Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |

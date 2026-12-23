@@ -9,10 +9,10 @@ This serves [the goal](../../philosophy.md#the-goal) twice. One generic body rep
 written for each type, so there is less to write and to get wrong. It is unrolled into plain field code,
 so the optimizer sees no reflection. The cost is new syntax, and code made again for each type.
 
-From `blaze-2026.11` onward, [`BlazeEdition::denies_macros()`](edition.md#safe-by-default)
-bans `macro_rules!` and procedural macros. `blaze::no_macros_in_blaze_edition` flags
-`macro_rules!` and proc-macro definitions. [Expansion](proc-macros.md) rejects user
-macros when the caller supplies a Blaze edition.
+The native compiler [refuses user macros](edition.md#safe-by-default) in `blaze-2027`.
+The older compiler applies its rule from `blaze-2026.11`. Write a function or
+generic function for a value and a comptime function for a table. To use a Rust
+derive or attribute, wrap the item in a small Rust-edition crate.
 
 Use `#[blaze::reflect]` to expose fields and `inline for` to traverse fields or variants.
 `BlazeEdition::enables_comptime_type_fns()` reports whether the edition permits
