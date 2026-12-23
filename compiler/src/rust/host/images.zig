@@ -280,7 +280,10 @@ pub const Store = struct {
     /// The image of one compiler's program, for example to compare two of them.
     pub fn imageBy(self: Store, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output, by: Digest) !cache.Image {
         const unit = units[index];
-        const tools = try self.toolchain(a) orelse return error.CorruptHostStore;
+        var tools = try self.toolchain(a) orelse return error.CorruptHostStore;
+        for (unit.run_env) |v| if (std.mem.eql(u8, v.name, "TARGET")) {
+            tools.libraries = host.libraries.of(v.value);
+        };
         var reads: std.ArrayList(S) = .empty;
         try reads.appendSlice(a, host.modules.reads(unit));
         for (try closure(a, units, index), 0..) |used, i| {

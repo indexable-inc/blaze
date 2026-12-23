@@ -9,6 +9,7 @@ const thread_site = @import("x86_64/module.zig").thread_site;
 const ssa = @import("../ir/ssa/mod.zig");
 const elf = std.elf;
 const glibc = @import("glibc.zig");
+const system_libraries = @import("../fast/system_libraries.zig");
 
 pub const DataPointer = @import("common.zig").DataPointer;
 const Tables = @import("unwind_tables.zig").Tables;
@@ -17,7 +18,8 @@ const Tables = @import("unwind_tables.zig").Tables;
 /// `target` is an offset in the globals, the number of an import or the number of a thread-local.
 /// For a thread-local on x86-64 `offset` names the first of `thread_site` bytes.
 /// Another `part` than a site names one instruction of compiled C on arm64.
-pub const Patch = struct { offset: u32, target: u32, rd: u5 = 0, part: ssa.Machine.Ref.Part = .site };
+/// `more`: bytes after the start of a thread-local.
+pub const Patch = struct { offset: u32, target: u32, more: u32 = 0, rd: u5 = 0, part: ssa.Machine.Ref.Part = .site };
 /// Internal references are resolved. The literals follow the code at once.
 pub const LinkInput = struct {
     code: []const u8,
@@ -32,6 +34,8 @@ pub const LinkInput = struct {
     global_patches: []const Patch = &.{},
     extern_patches: []const Patch = &.{},
     extern_syms: []const []const u8 = &.{},
+    /// Files of `system_libraries` that can have an import that says no library.
+    libraries: []const []const u8 = &.{},
     /// In order of `at`. An image offset counts through `code` and then `rodata`.
     data_pointers: []const DataPointer = &.{},
     threads: ssa.Threads = .{},
@@ -117,6 +121,19 @@ const Site = enum {
         }
     }
 };
+/// Null: the instruction has no room for it.
+fn distance(word: u32, part: ssa.Machine.Ref.Part, value: u64) ?u32 {
+    const from: u6, const width: u5, const at: u5 = switch (part) {
+        .high => .{ 12, 12, 10 },
+        .upper => .{ 16, 16, 5 },
+        .lower => .{ 0, 16, 5 },
+        .site, .page, .low => unreachable,
+    };
+    const mask = (@as(u32, 1) << width) - 1;
+    const bits = value >> from;
+    if (part != .lower and bits > mask) return null;
+    return word & ~(mask << at) | (@as(u32, @truncate(bits)) & mask) << at;
+}
 const mrs_tpidr = 0xD53B_D040;
 const msr_tpidr = 0xD51B_D040;
 fn page(rd: u5, at: u64, target: u64) u32 {
@@ -528,36 +545,47 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     defer a.free(symbols);
     var tags: std.ArrayList([2]u64) = .empty;
     defer tags.deinit(a);
-    // Of a row of `glibc.rows` that an import means: where its two names are.
-    const Meant = struct { file: u32, name: u32 };
-    var meant: [glibc.rows.len]?Meant = @splat(null);
-    var versions: usize = 0;
+    // The versions that the imports mean, each once, and where the two names of each are.
+    const Meant = struct { version: glibc.Version, file: u32 };
+    var versions: std.ArrayList(Meant) = .empty;
+    defer versions.deinit(a);
     if (linked) {
         try strings.append(a, 0);
         for (libraries) |library| {
             for (input.extern_syms) |s| {
-                if (!library.has((try ssa.Import.parse(s)).name)) continue;
+                const import = try ssa.Import.parse(s);
+                if (!library.has(import.name) or import.library != null and library.prefixes.len != 0 and library.prefixes[0].len != 0) continue;
                 try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
                 try strings.print(a, "{s}\x00", .{library.file});
                 break;
             }
         }
+        var used: [system_libraries.table.len]bool = @splat(false);
         for (symbols, 0..) |*slot, i| {
             const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
-            if (import.library != null) return error.UnsupportedLibrary;
+            const from = if (import.library) |file| system_libraries.ofFile(file) orelse return error.UnsupportedLibrary else system_libraries.owner(input.libraries, import.name);
+            const version: ?glibc.Version = if (from) |l| blk: {
+                for (&system_libraries.table, &used) |*library, *is| if (library == l) {
+                    is.* = true;
+                };
+                break :blk if (l.meant(import.name)) |name| .{ .file = l.file, .name = name } else null;
+            } else if (glibc.row(machine == .aarch64, import.name)) |row| glibc.rows[row].version else null;
             if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
-            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak, .version = glibc.row(machine == .aarch64, import.name) };
+            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak, .version = null };
             try strings.print(a, "{s}\x00", .{import.name});
+            const wanted = version orelse continue;
+            slot.version = for (versions.items, 0..) |old, at| {
+                if (std.mem.eql(u8, old.version.file, wanted.file) and std.mem.eql(u8, old.version.name, wanted.name)) break at;
+            } else blk: {
+                try versions.append(a, .{ .version = wanted, .file = @intCast(strings.items.len) });
+                try strings.print(a, "{s}\x00{s}\x00", .{ wanted.file, wanted.name });
+                break :blk versions.items.len - 1;
+            };
         }
-        for (symbols) |symbol| {
-            const row = symbol.version orelse continue;
-            if (meant[row] != null) continue;
-            const version = glibc.rows[row].version;
-            const file: u32 = @intCast(strings.items.len);
-            try strings.print(a, "{s}\x00{s}\x00", .{ version.file, version.name });
-            meant[row] = .{ .file = file, .name = @intCast(file + version.file.len + 1) };
-            versions += 1;
-        }
+        for (system_libraries.table, used) |library, is| if (is) {
+            try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
+            try strings.print(a, "{s}\x00", .{library.file});
+        };
     }
 
     const writable = linked or tls != null or globals.len != 0;
@@ -573,9 +601,9 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try l.add(.dynstr, strings.items.len, 1);
         try l.add(.dynsym, 24 * (imports + 1), 8);
         try l.add(.hash, 4 * (imports + 4), 4);
-        if (versions != 0) {
+        if (versions.items.len != 0) {
             try l.add(.versym, 2 * (imports + 1), 2);
-            try l.add(.verneed, 32 * versions, 8);
+            try l.add(.verneed, 32 * versions.items.len, 8);
         }
         try l.add(.rela, 24 * (imports + bound), 8);
     }
@@ -595,8 +623,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
     if (linked) {
         const fixed = 9;
-        const versioned = [_][2]u64{ .{ elf.DT_VERSYM, l.address(.versym) }, .{ elf.DT_VERNEED, l.address(.verneed) }, .{ elf.DT_VERNEEDNUM, versions } };
-        if (versions != 0) try tags.appendSlice(a, &versioned);
+        const versioned = [_][2]u64{ .{ elf.DT_VERSYM, l.address(.versym) }, .{ elf.DT_VERNEED, l.address(.verneed) }, .{ elf.DT_VERNEEDNUM, versions.items.len } };
+        if (versions.items.len != 0) try tags.appendSlice(a, &versioned);
         try l.add(.got, 8 * imports, 8);
         try l.add(.dynamic, 16 * (tags.items.len + fixed), 8);
         try tags.appendSlice(a, &[fixed][2]u64{
@@ -703,7 +731,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             // The first symbol that is not local.
             @as(u32, switch (s) {
                 .dynsym => 1,
-                .verneed => @intCast(versions),
+                .verneed => @intCast(versions.items.len),
                 .symtab => @intCast(input.functions.len + 1),
                 else => 0,
             }),
@@ -744,20 +772,15 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) }); // no type
             record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
         }
-        if (versions != 0) {
+        if (versions.items.len != 0) {
             // 0 and 1 are taken: a symbol of this image, and one without a version.
             const first = 2;
-            for (symbols, 1..) |symbol, i| put(u16, b, l.at(.versym) + 2 * i, if (symbol.version) |row| @intCast(first + row) else 1);
-            var written: usize = 0;
-            for (meant, glibc.rows, first..) |m, row, index| {
-                const names_at = m orelse continue;
-                written += 1;
-                record(b, l.at(.verneed) + 32 * (written - 1), .{
-                    // One file with one version, and where the next is.
-                    @as(u16, 1),        @as(u16, 1), names_at.file,             @as(u32, 16),  @as(u32, if (written == versions) 0 else 32),
-                    row.version.hash(), @as(u16, 0), @as(u16, @intCast(index)), names_at.name, @as(u32, 0),
-                });
-            }
+            for (symbols, 1..) |symbol, i| put(u16, b, l.at(.versym) + 2 * i, if (symbol.version) |at| @intCast(first + at) else 1);
+            for (versions.items, 0..) |m, i| record(b, l.at(.verneed) + 32 * i, .{
+                // One file with one version, and where the next is.
+                @as(u16, 1),      @as(u16, 1), m.file,                        @as(u32, 16),                                        @as(u32, if (i + 1 == versions.items.len) 0 else 32),
+                m.version.hash(), @as(u16, 0), @as(u16, @intCast(first + i)), @as(u32, @intCast(m.file + m.version.file.len + 1)), @as(u32, 0),
+            });
         }
         for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
     }
@@ -780,13 +803,19 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                 .slot => if (p.target < input.extern_syms.len) @intCast(l.address(.got) + 8 * @as(u64, p.target)) else return error.InvalidPatch,
                 .thread => blk: {
                     const offset = try input.threads.offset(p.target);
-                    break :blk tls.?.fromPointer(machine) + offset;
+                    break :blk tls.?.fromPointer(machine) + offset + p.more;
                 },
             };
             if (p.part != .site) {
-                if (machine != .aarch64 or site == .thread) return error.InvalidPatch;
-                const word = text[p.offset..][0..4];
-                put(u32, word, 0, enc.half(std.mem.readInt(u32, word, .little), p.part == .low, l.address(.text) + p.offset, @intCast(target)) orelse return error.InvalidPatch);
+                if (machine != .aarch64 or (site == .thread and p.part == .page)) return error.InvalidPatch;
+                const bytes = text[p.offset..][0..4];
+                const word = std.mem.readInt(u32, bytes, .little);
+                const value: u64 = @intCast(target);
+                put(u32, bytes, 0, switch (p.part) {
+                    .site => unreachable,
+                    .page, .low => enc.half(word, p.part == .low, l.address(.text) + p.offset, value) orelse return error.InvalidPatch,
+                    .high, .upper, .lower => if (site == .thread) distance(word, p.part, value) orelse return error.ThreadLocalsTooLarge else return error.InvalidPatch,
+                });
                 continue;
             }
             try site.write(machine, text[p.offset..][0..len], p.rd, l.address(.text) + p.offset, target);
@@ -850,7 +879,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                     .global => |offset| .{ &globals, offset },
                     .thread => |number| .{ &threads, number },
                 };
-                try list.append(scratch, .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd, .part = p.part });
+                try list.append(scratch, .{ .more = p.offset, .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd, .part = p.part });
             }
             const externs = try scratch.alloc(Patch, c.extern_patches.items.len);
             for (externs, c.extern_patches.items) |*to, p| to.* = .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = p.sym_id, .rd = p.rd, .part = p.part };
@@ -876,6 +905,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 .global_patches = globals.items,
                 .extern_patches = externs,
                 .extern_syms = c.extern_syms.items,
+                .libraries = c.libraries,
                 .data_pointers = c.data_pointers,
                 .threads = c.threads,
                 .thread_patches = threads.items,
