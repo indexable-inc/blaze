@@ -136,11 +136,59 @@ fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
     const forwarded = if (rd(b) == dst) (b & ~@as(u32, 31)) | rm(copy) else b;
     return pair(a, forwarded);
 }
+fn narrow32(a: u32, b: u32, tail: []const u32, last_use: bool) ?u32 {
+    // `and xD, xT, #0xffffffff` (N=1, immr=0, imms=31 => 0x9240_7C00).
+    if (b & 0xffff_fc00 != 0x9240_7c00) return null;
+    const t = rd(a);
+    const d = rd(b);
+    if (t == 31 or d == 31 or rn(b) != t) return null;
+    const is_alu_reg = a & 0xBFE0_0000 == 0x8B00_0000 and (a >> 10 & 63) < 32;
+    const is_alu_imm = a & 0xBF80_0000 == 0x9100_0000 and rn(a) != 31;
+    const is_mul = a & 0xFFE0_0000 == 0x9B00_0000;
+    if (!is_alu_reg and !is_alu_imm and !is_mul) return null;
+    if (d != t and !last_use and !dead(tail, t, false)) return null;
+    return (a & 0x7FFF_FFE0) | d;
+}
+fn subCompare(a: u32, b: u32) ?u32 {
+    const r = rd(a);
+    if (r == 31) return null;
+    if (a & 0xFFE0_0000 == 0xCB00_0000 and r != rn(a) and r != rm(a) and b == (a | 0x2000_001F))
+        return a | 0x2000_0000;
+    if (a & 0xFF80_0000 == 0xD100_0000 and rn(a) != 31 and r != rn(a) and b == (a | 0x2000_001F))
+        return a | 0x2000_0000;
+    return null;
+}
+fn addOverflow(a: u32, b: u32, c: u32) ?[2]u32 {
+    const r = rd(a);
+    if (r == 31) return null;
+    const adds: u32 = blk: {
+        if (a & 0xFFE0_FC00 == 0x8B00_0000) {
+            const x = rn(a);
+            const y = rm(a);
+            const match_x = r != x and x != 31 and b == enc.cmpReg(r, x);
+            const match_y = r != y and y != 31 and b == enc.cmpReg(r, y);
+            if (!match_x and !match_y) return null;
+            break :blk a | 0x2000_0000;
+        }
+        if (a & 0xFF80_0000 == 0x9100_0000 and rn(a) != 31) {
+            const x = rn(a);
+            const match_x = r != x and b == enc.cmpReg(r, x);
+            const match_imm = b == (0xF100_001F | (a & 0x007F_FC00) | (@as(u32, r) << 5));
+            if (!match_x and !match_imm) return null;
+            break :blk a | 0x2000_0000;
+        }
+        return null;
+    };
+    if (c & 0xFF00_000E == 0x5400_0002) return .{ adds, c ^ 1 };
+    if (c & 0xFFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
+    return null;
+}
 fn flagsDead(words: []const u32) bool {
     for (words[0..@min(words.len, 12)]) |w| {
-        if (w == enc.RET or w & 0xff800000 == 0xf1000000 or w & 0xff200000 == 0xeb000000) return true;
+        if (w == enc.RET or w & 0xFFE0_001F == 0xD420_0000 or
+            w & 0xBF80_0000 == 0xB100_0000 or w & 0xBF20_0000 == 0xAB00_0000) return true;
         if (move(w) or w & 0xff800000 == 0xf2800000 or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
-            w & 0xff800000 == 0x91000000 or w & 0xff000000 == 0x8b000000) continue;
+            w & 0xBF80_0000 == 0x9100_0000 or w & 0xBF00_0000 == 0x8B00_0000 or w & 0xFFE0_0000 == 0x9B00_0000) continue;
         return false;
     }
     return false;
@@ -253,7 +301,47 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         }
         if (w.len >= 2 and entries[i + 1].incoming == 0) {
             const b = w[1];
-            if (pair(a, b) orelse arithmetic(a, b, w[2..], entries[i].last_use, rounding)) |fused| {
+            if (w.len >= 3 and entries[i + 2].incoming == 0) {
+                if (addOverflow(a, b, w[2])) |seq| {
+                    const is_branch = w[2] >> 24 == 0x54;
+                    const safe = flagsDead(w[3..]) and (!is_branch or blk: {
+                        const dest: usize = @intCast(Branch.conditional.target(w[2], i + 2));
+                        const taken = if (dest < i) words[map[dest]..out] else words[dest..];
+                        break :blk flagsDead(taken);
+                    });
+                    if (safe) {
+                        words[out] = seq[0];
+                        words[out + 1] = seq[1];
+                        map[i + 1] = out + 1;
+                        map[i + 2] = out + 1;
+                        entries[i + 1].inside = true;
+                        entries[i + 2].inside = true;
+                        out += 2;
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            if (pair(a, b) orelse subCompare(a, b) orelse narrow32(a, b, w[2..], entries[i].last_use)) |fused| {
+                map[i + 1] = out;
+                words[out] = fused;
+                out += 1;
+                i += 2;
+                continue;
+            }
+            if (arithmetic(a, b, w[2..], entries[i].last_use, rounding)) |fused| {
+                if (w.len >= 3 and entries[i + 2].incoming == 0) {
+                    if (narrow32(fused, w[2], w[3..], entries[i + 1].last_use)) |w32| {
+                        map[i + 1] = out;
+                        map[i + 2] = out;
+                        entries[i + 1].inside = true;
+                        entries[i + 2].inside = true;
+                        words[out] = w32;
+                        out += 1;
+                        i += 3;
+                        continue;
+                    }
+                }
                 map[i + 1] = out;
                 words[out] = fused;
                 out += 1;

@@ -13,7 +13,7 @@ pub fn of(x: anytype) u64 {
 /// The data of a module: everything but its functions.
 pub fn data(m: *const ssa.Module) u64 {
     var h: Hash = .init(0);
-    inline for (comptime std.meta.fieldNames(ssa.Module)) |name| if (comptime !std.mem.eql(u8, name, "functions") and !std.mem.eql(u8, name, "extern_sym_map") and !std.mem.eql(u8, name, "callee_attrs")) add(&h, @field(m, name));
+    inline for (comptime std.meta.fieldNames(ssa.Module)) |name| if (comptime !std.mem.eql(u8, name, "functions") and !std.mem.eql(u8, name, "extern_sym_map")) add(&h, @field(m, name));
     return h.final();
 }
 
