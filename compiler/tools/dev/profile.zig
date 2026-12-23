@@ -2,7 +2,7 @@
 const std = @import("std");
 const r = @import("run.zig");
 const S = []const u8;
-const A = std.mem.Allocator;
+const convert = @import("sample_report").convert;
 
 pub const usage =
     \\dev profile MAP REPORT COUNTS   import a saved macOS sample report for a native speed build
@@ -23,90 +23,6 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
     try dir.writeFile(d.io, .{ .sub_path = args[2], .data = counts, .flags = .{ .exclusive = true } });
     try d.say("blaze build --opt speed --profile {s}\n", .{args[2]});
     return .ok;
-}
-
-fn imageBase(images: S, uuid: S) !u64 {
-    if (uuid.len != 32) return error.InvalidMap;
-    var lines = r.lines(images);
-    while (lines.next()) |line| {
-        const id = r.between(line, "<", ">") orelse continue;
-        var at: usize = 0;
-        for (id) |c| {
-            if (c == '-') continue;
-            if (at == uuid.len or std.ascii.toLower(c) != uuid[at]) break;
-            at += 1;
-        } else {
-            if (at != uuid.len) continue;
-            var fields = std.mem.tokenizeAny(u8, line, " \t");
-            const start = fields.next() orelse return error.InvalidImage;
-            if (!r.starts(start, "0x")) return error.InvalidImage;
-            return std.fmt.parseInt(u64, start[2..], 16);
-        }
-    }
-    return error.ProfileImageMismatch;
-}
-
-fn compare(pc: u64, start: u64) std.math.Order {
-    return std.math.order(pc, start);
-}
-
-fn accumulate(graph: S, base: u64, starts: []const u64, end: u64, counts: []u64) !void {
-    var lines = r.lines(graph);
-    var seen = false;
-    while (lines.next()) |line| {
-        if (r.starts(line, "Total number in stack") or r.starts(line, "Sort by top of stack")) break;
-        const marker = std.mem.findLast(u8, line, "[0x") orelse continue;
-        // sample collapses multiple PCs of one frame. The count is for the
-        // entire row, including PCs elided with an ellipsis.
-        const addresses = line[marker + 3 ..];
-        const stop = std.mem.findAny(u8, addresses, ",]") orelse return error.InvalidFrame;
-        const address = try std.fmt.parseInt(u64, addresses[0..stop], 16);
-        if (address < base) continue;
-        const pc = address - base;
-        if (pc >= end or pc < starts[0]) continue;
-        const rest = std.mem.trimStart(u8, line, " \t+!:|");
-        const space = std.mem.findAny(u8, rest, " \t") orelse return error.InvalidFrame;
-        const hits = try std.fmt.parseInt(u64, rest[0..space], 10);
-        const index = std.sort.upperBound(u64, starts, pc, compare) - 1;
-        counts[index] = try std.math.add(u64, counts[index], hits);
-        seen = seen or hits != 0;
-    }
-    if (!seen) return error.NoProgramSamples;
-}
-
-fn convert(a: A, map: S, report: S) !S {
-    var rows = r.lines(map);
-    var info = std.mem.tokenizeScalar(u8, rows.first(), ' ');
-    if (!r.eql(info.next() orelse "", "blaze-macho-v1")) return error.ExpectedMachMap;
-    const uuid = info.next() orelse return error.InvalidMap;
-    const end = try std.fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16);
-    const header = rows.next() orelse return error.InvalidMap;
-    if (!r.starts(header, "blaze-samples-v1 ")) return error.InvalidMap;
-    const n = std.mem.countScalar(u8, rows.rest(), '\n') + 1;
-    if (n > map.len / 4) return error.InvalidMap;
-    const starts = try a.alloc(u64, n);
-    for (starts, 0..) |*start, i| {
-        start.* = try std.fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16);
-        if (start.* >= end or (i != 0 and start.* <= starts[i - 1])) return error.InvalidMap;
-    }
-    if (info.next() != null) return error.InvalidMap;
-
-    const images = std.mem.find(u8, report, "\nBinary Images:") orelse return error.MissingBinaryImages;
-    const base = try imageBase(report[images..], uuid);
-    const graph = r.between(report, "Call graph:\n", "\nBinary Images:") orelse return error.MissingCallGraph;
-    const counts = try a.alloc(u64, n);
-    @memset(counts, 0);
-    try accumulate(graph, base, starts, end, counts);
-
-    var out: std.Io.Writer.Allocating = .init(a);
-    try out.writer.print("{s}\n", .{header});
-    for (counts) |count| {
-        const row = rows.next() orelse return error.InvalidMap;
-        if (!r.starts(row, "-\t")) return error.InvalidMap;
-        try out.writer.print("{d}{s}\n", .{ count, row[1..] });
-        if (out.written().len > 64 << 20) return error.ProfileTooLarge;
-    }
-    return out.written();
 }
 
 test "native samples count slid call graph frames once and reject stale reports" {

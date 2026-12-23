@@ -1,0 +1,129 @@
+//! A record schema names the encoding of each Slice<u8>. Open all fields once
+//! with one RowCount and keep the returned views for the lifetime of the mapping.
+
+use blaze_format_core::{Slice, Verified};
+use super::{IntView, StrView, IdView, EncError};
+
+/// A field type supplies its own decoder and row count. The record layer
+/// has already checked the relative reference and byte extent.
+pub trait Stored<'a>: Sized {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError>;
+    fn rows(&self) -> usize;
+}
+
+impl<'a> Stored<'a> for IntView<'a> {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
+        Self::open_record(bytes)
+    }
+    fn rows(&self) -> usize { self.len() }
+}
+
+/// An integer field with a schema-defined exclusive upper bound.
+/// Use a bound of two for a validity column, or the variant count for dense tags.
+pub struct Codes<'a, const LIMIT: u64>(IntView<'a>);
+
+impl<'a, const LIMIT: u64> Stored<'a> for Codes<'a, LIMIT> {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
+        let column = IntView::open_record(bytes)?;
+        column.check_range(LIMIT, 0)?;
+        Ok(Self(column))
+    }
+    fn rows(&self) -> usize { self.0.len() }
+}
+
+impl<const LIMIT: u64> Codes<'_, LIMIT> {
+    pub fn get(&self, row: usize) -> Option<u64> {
+        (row < self.0.len()).then(|| self.0.get(row))
+    }
+}
+
+impl<'a> Stored<'a> for StrView<'a> {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
+        Self::open(bytes)
+    }
+    fn rows(&self) -> usize { self.len() }
+}
+
+impl<'a> Stored<'a> for super::front::FrontView<'a> {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
+        Self::open(bytes)
+    }
+    fn rows(&self) -> usize { self.len() }
+}
+
+impl<'a, const W: usize> Stored<'a> for IdView<'a, W> {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
+        Self::open(bytes)
+    }
+    fn rows(&self) -> usize { self.len() }
+}
+
+#[derive(Default)]
+pub struct RowCount(Option<usize>);
+
+impl RowCount {
+    /// The first field fixes the row count, including zero.
+    pub fn field<'a, C: Stored<'a>>(&mut self, field: &'a Verified<Slice<u8>>) -> Result<C, EncError> {
+        let column = C::open_field(field.items().as_slice())?;
+        let rows = column.rows();
+        if *self.0.get_or_insert(rows) != rows {
+            return Err(EncError::Corrupt {
+                what: "columns of unequal length",
+                at: Verified::at(field),
+            });
+        }
+        Ok(column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_format_core::{Own, Writer, WriterOpts, schema, open_as};
+    use crate::enc::{IntPolicy, encode_ints, encode_ids, tests::{buffer, global}};
+
+    #[test]
+    fn a_single_validity_bit_can_be_one_but_never_two() {
+        let mut bytes = buffer();
+        with alloc = global() { encode_ints(&[1], IntPolicy::RECORD, &mut *bytes) }.unwrap();
+        let valid = Codes::<2>::open_field(&bytes).unwrap();
+        assert_eq!(valid.get(0), Some(1));
+        assert_eq!(valid.get(1), None);
+        bytes.clear();
+        with alloc = global() { encode_ints(&[2], IntPolicy::RECORD, &mut *bytes) }.unwrap();
+        assert!(Codes::<2>::open_field(&bytes).is_err());
+    }
+
+    #[test]
+    fn two_fields_share_one_row_count() {
+        type Root = [Slice<u8>; 2];
+        let schema = schema("example: counts, keys[2]");
+        for n in 0..=2 {
+            let mut writer = Writer::new(WriterOpts { schema, alloc: Own(global()), capacity: None });
+            let mut bytes = buffer();
+            with alloc = global() { encode_ints(&[4, 8], IntPolicy::RECORD, &mut *bytes) }.unwrap();
+            let counts = writer.push_slice(bytes.as_slice());
+            let count_len = bytes.len();
+            bytes.clear();
+            with alloc = global() { encode_ids(&[[1, 2], [3, 4]][..n], &mut *bytes) }.unwrap();
+            let keys = writer.push_slice(bytes.as_slice());
+            let root = writer.next::<Root>();
+            let fields: Root = [
+                Slice::between_as(root, counts, count_len).unwrap(),
+                Slice::between_as(root + 8, keys, bytes.len()).unwrap(),
+            ];
+            let pos = writer.push(&fields);
+            let record = writer.finish(pos);
+            let opened = open_as::<Root>(&record, schema).unwrap();
+            let mut rows = RowCount::default();
+            let counts: IntView<'_> = rows.field(opened.index(0).unwrap()).unwrap();
+            assert_eq!(counts.get(1), 8);
+            let keys = rows.field::<IdView<'_, 2>>(opened.index(1).unwrap());
+            if n == 2 {
+                assert_eq!(keys.unwrap().get(1), &[3, 4]);
+            } else {
+                assert!(keys.is_err());
+            }
+        }
+    }
+}

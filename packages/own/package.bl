@@ -1,4 +1,3 @@
-edition: "2024",
 features: (
     // `AsRef<OsStr>` and `AsRef<Path>` for `String`, which only this crate may write (the orphan
     // rule) and only std has; blaze-mem turns it on.
