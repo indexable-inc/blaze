@@ -86,7 +86,7 @@ test "rust.mono the memory of a constant or static is a value of its type" {
     var rows: Rows = .{};
     const more = "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; union U<T: Copy> { a: (), b: T } impl Copy for u8 {} impl Copy for usize {}" ++
         "#[lang=\"unsize\"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T> {} impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a U> for &'a T {} " ++
-        "#[lang=\"freeze\"] unsafe auto trait Freeze {} impl<T> !Freeze for Cell<T> {} #[lang=\"unsafe_cell\"] struct Cell<T>(T); #[lang=\"maybe_dangling\"] struct Md<T>(T); struct S<T>(T); unsafe impl<T> Sync for S<T> {} static mut M: u8 = 1; static I: u8 = 1; enum No {} " ++
+        "#[lang=\"freeze\"] unsafe auto trait Freeze {} impl<T> !Freeze for Cell<T> {} #[lang=\"unsafe_cell\"] struct Cell<T>(T); #[lang=\"maybe_dangling\"] struct Md<T>(T); struct S<T>(T); unsafe impl<T> Sync for S<T> {} static mut M: u8 = 1; static I: u8 = 1; static T: u8 = 2; enum No {} " ++
         "#[repr(u8)] enum E { A = 1, B(No) = 2, C(bool) = 5 } struct P(u8, bool); trait O { fn m(&self); } impl O for bool { fn m(&self) {} } const fn w(x: &'static bool) -> &'static dyn O { x } ";
     for ([_]struct { u16, S, S }{
         .{ 0, "bool", "1u8" },                                         .{ 80, "bool", "2u8" },
@@ -109,7 +109,11 @@ test "rust.mono the memory of a constant or static is a value of its type" {
         .{ 80, "&'static dyn O", "(&1u8, 0usize)" },                   .{ 80, "*const dyn O", "(&1u8, &1u8)" },
         .{ 0, "&'static dyn O", "w(&true)" },                          .{ 80, "&'static dyn O", "w(transmute(&3u8))" },
         .{ 80, "&'static Cell<u8>", "&1u8" },                          .{ 0, "S<Cell<u8>>", "1u8" },
-        .{ 80, "&'static mut u8", "&1u8" },                            .{ 0, "&'static mut [u8; 0]", "&1u8" },
+        .{ 80, "&'static mut u8", "&1u8" },                            .{ 80, "&'static mut [u8; 0]", "&1u8" },
+        .{ 0, "&'static mut [u8; 0]", "8usize" },                      .{ 80, "&'static mut ()", "&raw const I" },
+        .{ 80, "&'static Cell<u8>", "&raw const I" },                  .{ 0, "&'static Cell<()>", "&raw const I" },
+        .{ 0, "&'static mut ()", "&raw mut M" },                       .{ 0, "&'static bool", "&raw const M" },
+        .{ 0, "&'static bool", "&raw const I" },                       .{ 80, "&'static bool", "&raw const T" },
         .{ 0, "Md<&'static u8>", "8usize" },                           .{ 80, "Md<&'static u8>", "0usize" },
         .{ 80, "S<u8>", "U::<u8> { a: () }" },                         .{ 0, "S<U<u8>>", "U::<u8> { a: () }" },
     }) |case| {
@@ -126,6 +130,14 @@ test "rust.mono the memory of a constant or static is a value of its type" {
         .{ 0, "static mut A: &'static mut [u8] = &mut [1, 2];" },
         .{ 80, "static mut A: &'static mut u8 = unsafe { transmute(&5u8) };" },
         .{ 80, "static A: S<&'static Cell<u8>> = S(unsafe { transmute(&5u8) });" },
+        // Only a constant looks behind a reference to a static, also when that static was found good.
+        .{ 0, "static A: &'static bool = unsafe { transmute(&T) };" },
+        .{ 80, "static A: &'static bool = unsafe { transmute(&T) }; const B: &'static &'static bool = &A;" },
+        .{ 80, "static A: &'static &'static bool = &unsafe { transmute::<&'static u8, &'static bool>(&T) }; const B: &'static &'static &'static bool = &A;" },
+        .{ 0, "static A: S<Cell<u8>> = S(Cell(1)); const B: &'static bool = unsafe { transmute(&raw const A) };" },
+        .{ 391, "struct F(u8, &'static F); static A: F = F(1, B); const B: &'static F = &A;" },
+        .{ 0, "struct F(u8, *const F); unsafe impl Sync for F {} static A: F = F(1, B); const B: *const F = &raw const A;" },
+        .{ 0, "struct F(Cell<u8>, &'static F); unsafe impl Sync for F {} static A: F = F(Cell(1), B); const B: &'static F = &A;" },
         // An address of what can change is fine. Only a static reads it, and nobody writes to it before the program does.
         .{ 0, "static A: S<*const u8> = S(&raw const M); const B: *const u8 = &raw const M; static C: u8 = unsafe { M };" },
         .{ 80, "const A: u8 = unsafe { M };" },

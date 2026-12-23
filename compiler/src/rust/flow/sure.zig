@@ -71,7 +71,9 @@ fn operand(q: anytype, b: *const g.Body, o: g.Operand) bool {
         .constant => |c| c,
     };
     return switch (c.value) {
-        .zero_sized, .term, .static, .bytes => true,
+        .zero_sized, .term, .bytes => true,
+        // The check of a constant's value looks behind a reference to a static. That of a static's does not.
+        .static => q.kind(b.owner) == .static,
         .item => |x| if (x.promoted) |i|
             i < b.promoted.len and x.def == b.owner and sure(q, b.promoted[i])
         else

@@ -87,7 +87,7 @@ const Plan = struct {
 
 /// Beside a pointer to something unsized.
 const Meta = union(enum) { none, len: u64, table: virtual.View };
-const Place = struct { image: ImageId, offset: u64, t: ty.Ty, len: u64, table: u32, read_only: bool };
+const Place = struct { image: ImageId, offset: u64, t: ty.Ty, len: u64, table: u32, read_only: bool, statics: bool };
 
 /// What the checks of one queue share.
 pub const Known = struct {
@@ -331,12 +331,18 @@ fn Walk(comptime Cache: type) type {
             const code = target.function != null or target.vtable != null;
             const known = !target.static or target.bytes.len != 0;
             if (!code and known and (to.offset % size.alignment != 0 or target.alignment < size.alignment)) return w.wrong(t, .unaligned);
-            if (w.may_dangle or size.size == 0) return;
-            if (reach(target)) |end| if (to.offset > end or size.size > end - to.offset) return w.wrong(t, .dangling);
+            if (w.may_dangle) return;
             const can_write = w.writable(id, target);
-            if (p.kind != .shared and !can_write) return w.wrong(t, .mutable_to_read_only);
-            // A static has its own check, and its value may not be there yet.
-            if (target.static or target.external != null) return;
+            // `&mut []` points at memory without a byte.
+            if (p.kind != .shared and !can_write and (size.size != 0 or target.bytes.len != 0)) return w.wrong(t, .mutable_to_read_only);
+            if (size.size == 0) return;
+            if (reach(target)) |end| if (to.offset > end or size.size > end - to.offset) return w.wrong(t, .dangling);
+            if (target.external != null) return;
+            if (target.static) {
+                // A static has its own check, but only for its own type, and only a constant looks behind the reference.
+                if (w.owner != .constant or can_write) return;
+                if (target.state == .missing) return target.state.missing;
+            }
             const read_only = !can_write;
             if (inner.free and !(read_only and inner.cells) and target.whole(to.offset, size.size)) return;
             const place: Place = .{
@@ -346,6 +352,7 @@ fn Walk(comptime Cache: type) type {
                 .len = if (meta == .len) meta.len else 0,
                 .table = if (meta == .table) meta.table.offset() else 0,
                 .read_only = read_only,
+                .statics = w.owner == .constant,
             };
             if ((try w.known.seen.getOrPut(w.cache.arena, place)).found_existing) return;
             try w.waiting.append(w.a, .{ .image = id, .offset = to.offset, .t = p.to, .meta = meta, .read_only = read_only });
