@@ -177,10 +177,13 @@ pub const changes =
     \\chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat utimensat
     \\setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr
 ;
+/// These say in memory what they ask for, where no filter sees it: new namespaces, a setuid file. They are answered as by
+/// a kernel that is too old for them, and libc and our packages know how to do without.
+pub const hidden = "clone3 openat2";
 /// Setuid, setgid and sticky. With the first two others would run the file with this person's rights.
 pub const foreign_rights = 0o7000;
 /// Lets a program open and create files and make directories, but never one with `foreign_rights`. `place` is the answer for a file that is open
-/// as a mere place. `openat2` has its mode in memory, where no filter sees it.
+/// as a mere place.
 pub fn opening(a: A, out: *std.ArrayList(Filter), place: Filter) !void {
     const path: u32 = @bitCast(linux.O{ .PATH = true });
     const creates = 0x400040; // O_CREAT __O_TMPFILE. Without them the mode is whatever the register holds.
@@ -292,8 +295,7 @@ pub fn guest(a: A, forks: bool) ![]const Filter {
     try quiet(a, &out);
     // The supervisor counts them.
     if (forks) try each(a, &out, "fork vfork", .ask);
-    // Both hide their flags in memory, and libc knows how to do without them.
-    try each(a, &out, "clone3 openat2", Filter.refuse(.NOSYS));
+    try each(a, &out, hidden, Filter.refuse(.NOSYS));
     try out.appendSlice(a, &.{ Filter.call(.clone, 6), .argument(0), .{ .code = Filter.any, .yes = 3, .value = namespaces }, .{ .code = Filter.any, .no = 1, .value = linux.CLONE.THREAD }, .allow, if (forks) .ask else .deny, .deny });
     // Landlock lets everyone open a file as a mere place, and from there ask what it is.
     try opening(a, &out, .ask);

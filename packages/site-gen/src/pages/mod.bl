@@ -23,7 +23,7 @@ pub(crate) fn sha256_hex_prefix<'a>(bytes: &[u8], hex_len: usize, alloc: Alloc<'
     let mut out = RenderBuffer::new_in(len, alloc);
     for &b in digest.iter().take(len / 2 + len % 2) {
         for digit in [b >> 4, b & 0x0f] {
-            if out.text.len() == len {
+            if !out.as_str().is_ok_and(|s| s.len() < len) {
                 break;
             }
             out.push(char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }));
@@ -221,7 +221,7 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'
     let mut in_tag = false;
     let mut prev_space = true;
     for ch in html.chars() {
-        if out.text.len() >= max_bytes {
+        if !out.as_str().is_ok_and(|s| s.len() < max_bytes) {
             break;
         }
         match ch {

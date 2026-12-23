@@ -161,6 +161,7 @@ pub const here = @import("../rust/package/mod.zig").machine;
 pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, seed_only: bool = false, together: ?[]const u8 = null, from: ?[]const u8 = null, forms: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--edit-output")) return @import("commands.zig").editOutput(a, io, args[1..], w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--probes")) return @import("probes.zig").sources(a, io, if (args.len > 1) args[1] else "", w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--probes-stored")) return @import("probes.zig").stored(a, io, if (args.len > 1) args[1] else try std.fs.path.join(a, &.{ try @import("../project/files.zig").corpus(a), "host", "probes" }), w);

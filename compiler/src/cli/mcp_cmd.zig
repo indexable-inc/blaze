@@ -367,12 +367,14 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
     // The server watches stderr for output. Stdout carries only the session.
     var run_options = options;
     run_options.output = Io.File.stderr();
-    const request: engine.Cell = .{ .text = text, .options = run_options, .snapshot = snapshot, .interactive = true, .seconds = @intCast(seconds), .stream_stdout = true, .stream_writer = stderr };
+    var view: @import("render.zig").Agent = .{};
+    const request: engine.Cell = .{ .text = text, .options = run_options, .snapshot = snapshot, .interactive = true, .seconds = @intCast(seconds), .stream_stdout = true, .stream_writer = stderr, .stream_view = &view };
     const result = submit(a, io, endpoint, request) catch |err| {
         try engine.refuse(stderr, err);
         return 2;
     };
-    try @import("render.zig").agent(result, stderr);
+    try view.show(result, stderr);
+    try view.end(stderr);
     try stderr.flush();
     const change: Change = .{ .snapshot = result.snapshot, .did = result.did, .sample = @import("render.zig").resultSample(result) };
     try change.write(stdout, token);
