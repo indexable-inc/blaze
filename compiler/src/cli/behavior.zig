@@ -75,6 +75,15 @@ pub const Record = struct {
         }
         return out.written();
     }
+    pub fn enabled(self: Record) @import("../project/rows.zig").Enabled {
+        var mask: @import("../project/rows.zig").Enabled = undefined;
+        for (std.enums.values(@FieldType(check.Fix, "producer"))) |p| {
+            for (std.enums.values(@FieldType(check.Fix, "kind"))) |k| {
+                mask[@backingInt(p)][@backingInt(k)] = self.modes[policy(p, k, false)] != .off;
+            }
+        }
+        return mask;
+    }
     pub fn say(self: Record) bool {
         return self.modes[index("say").?] == .on;
     }
@@ -135,9 +144,9 @@ fn eligible(f: check.Fix, all: []const check.Fix) bool {
     return success == 1 and rejected == 1;
 }
 
-fn policy(fix: check.Fix, multiple: bool) usize {
-    if (multiple or (fix.producer == .imports and fix.kind == .choice)) return index("fix").?;
-    for (table, 0..) |entry, i| if (entry.producer == fix.producer) return i;
+fn policy(producer: @FieldType(check.Fix, "producer"), kind: @FieldType(check.Fix, "kind"), multiple: bool) usize {
+    if (multiple or (producer == .imports and kind == .choice)) return index("fix").?;
+    for (table, 0..) |entry, i| if (entry.producer == producer) return i;
     unreachable;
 }
 
@@ -204,7 +213,7 @@ pub const Plan = struct {
             }
             for (row.fixes) |fix| {
                 if (fix.outcome == .untried) continue;
-                const i = policy(fix, candidates > 1);
+                const i = policy(fix.producer, fix.kind, candidates > 1);
                 if (r.modes[i] == .off) continue;
                 const edits = try self.local(fix) orelse continue;
                 const note = try describe(a, table[i].name, fix);
@@ -270,6 +279,7 @@ test "each behavior auto, ask and off uses only tried fixes" {
         for ([_]Mode{ .auto, .ask, .off }) |mode| {
             var record: Record = .{};
             record.modes[i] = mode;
+            try t.expectEqual(mode != .off, record.enabled()[@backingInt(producer)][@backingInt(fix.kind)]);
             var plan = Plan.init(a, "x", 0);
             try t.expectEqual(mode == .auto, try plan.advance(&record, &rows, null));
             if (mode == .auto) {

@@ -226,7 +226,8 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
                 if (std.mem.eql(u8, edit.file, spot.file)) edit.original = source;
             }
             fix.edits = edits;
-            if (try budget.reserveTrial(spot.file)) try attempt(a, dir, wrong, line, fix, db);
+            const enabled = if (budget.cell) |cell| cell.enabled[@backingInt(fix.producer)][@backingInt(fix.kind)] else true;
+            if (enabled and try budget.reserveTrial(spot.file)) try attempt(a, dir, wrong, line, fix, db);
             for (edits) |*edit| edit.file = try paths.shown(a, dir, edit.file);
         }
         const annotated = try a.create(check.Fault);
