@@ -5,7 +5,7 @@
 //! hierarchy and transforms, PBR materials with texture bindings, LODs, mass properties, and
 //! embedded PNG images decoded via [`crate::png::decode_png`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, round_even, sub, unit, wide};
 use blaze_cad_mesh::{MaterialRole, Mesh, MeshColumnMut, MeshColumnsMut, MeshVecs, PartId, ShapeError};

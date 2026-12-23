@@ -68,8 +68,8 @@ pub fn extend(crc: u32, bytes: &[u8]) -> u32 {
 }
 
 /// The register (no initial or final inversion) after `bytes`, starting from `state`: table
-/// lookups only, on every record and page group the store checks (`#[blaze::noalloc]`).
-#[blaze::noalloc]
+/// lookups only, on every record and page group the store checks (`#[blaze::limit(alloc)]`).
+#[blaze::limit(alloc)]
 fn portable(mut state: u32, bytes: &[u8]) -> u32 {
     let [t0, t1, t2, t3, t4, t5, t6, t7] = &TABLES;
     let mut rem = bytes;

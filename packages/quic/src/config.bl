@@ -1,6 +1,6 @@
 //! Configuration types for [`crate::Endpoint`], [`crate::ClientConfig`], and [`crate::ServerConfig`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 use core::time::Duration;

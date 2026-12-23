@@ -6,7 +6,7 @@
 //! a gitlink) is handed out as [`Mode::Submodule`] carrying its pinned commit [`Oid`] with
 //! `object: None`, since its commit lives in another repository rather than this pack.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, fmt};
 

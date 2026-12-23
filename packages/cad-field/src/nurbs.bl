@@ -5,7 +5,7 @@
 //! Zero `unsafe`, zero `core::fmt`, zero `as` integer casts, zero stored allocators, zero
 //! recursion (iterative Cox-de Boor bounded by [`MAX_NURBS_DEGREE`]).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::Vec3;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};

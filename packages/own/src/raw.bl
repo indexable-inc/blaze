@@ -15,14 +15,14 @@ use crate::error::{AllocFailure, fail_in};
 /// Number of groups of nonzero width, including any partial group. Adding
 /// the remainder flag cannot overflow because width one leaves no remainder.
 #[inline]
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 pub(crate) const fn groups_for(len: usize, width: usize) -> usize {
     len / width + if len % width == 0 { 0 } else { 1 }
 }
 
 /// Round an address or offset up to a power-of-two layout alignment.
 #[inline]
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 pub(crate) const fn checked_align_up(value: usize, align: usize) -> Option<usize> {
     debug_assert!(align.is_power_of_two());
     let mask = align - 1;

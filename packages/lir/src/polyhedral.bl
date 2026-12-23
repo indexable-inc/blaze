@@ -1,5 +1,5 @@
 //! Integer affine domains and proof tokens for loop scheduling and bounds checks.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

@@ -8,8 +8,6 @@
 //! `blaze-ids` checks its lock-free code with `blaze-check`).
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
@@ -18,7 +16,7 @@
 extern crate alloc;
 
 mod rng {
-    #![blaze::sans_io]
+    #![blaze::limit(io)]
 
     /// The Weyl increment, `2^64 / φ` rounded to odd.
     pub const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;

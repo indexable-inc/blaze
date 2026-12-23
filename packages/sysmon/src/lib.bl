@@ -6,9 +6,7 @@
 //! tree aggregation, filtering, sorting, and box-drawing tree prefixes live here with zero IO.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]
@@ -32,7 +30,7 @@ pub struct CoreTicks {
 // Shell widens Mach's u32 scheduler ticks to u64. On a decrease, only accept
 // a wrap if forward progress is less than half the source counter's range.
 // A small backwards step is a reset and contributes no ticks.
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn tick_delta(current: u64, previous: u64, range: u128) -> u128 {
     if current >= previous {
         return u128::from(current - previous);
@@ -118,7 +116,7 @@ impl RawMemSample {
 
 // Keep the leading 64 bits and a sticky low bit so discarding the tail
 // cannot turn a value above a rounding midpoint into an exact tie.
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn u128_to_f64(value: u128) -> f64 {
     let shift = 64u32.saturating_sub(value.leading_zeros());
     let top = value >> shift;
@@ -130,7 +128,7 @@ fn u128_to_f64(value: u128) -> f64 {
 }
 
 // Round once after division. A process can consume more than one core.
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn counter_pct(active: u128, total: u128, ceiling: f32) -> f32 {
     if total == 0 || active == 0 {
         return 0.0;
@@ -354,7 +352,7 @@ impl<'a> DropWith<Alloc<'a>> for ProcessRow {
     }
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn app_stem(component: &str) -> Option<&str> {
     match component.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case("app") => Some(stem),

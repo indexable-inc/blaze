@@ -39,47 +39,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 
 #[cfg(test)]
 extern crate alloc;
@@ -149,9 +108,7 @@ impl BlockSize {
     pub const PAGE: BlockSize = BlockSize(NonZeroU32::new(4096).unwrap());
 
     /// `bytes` as a block size, if it is one.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(bytes: u32) -> Option<BlockSize> {
         match NonZeroU32::new(bytes) {
             Some(n) if bytes.is_power_of_two() && bytes >= 512 && bytes <= 65_536 => Some(BlockSize(n)),
@@ -160,25 +117,19 @@ impl BlockSize {
     }
 
     /// Its bytes.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn get(self) -> u32 {
         self.0.get()
     }
 
     /// Its bytes, as an offset's type.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn bytes(self) -> u64 {
         Cast::<u32, u64>::widen(self.get())
     }
 
     /// Whether `other` is a whole multiple of it.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn divides(self, other: BlockSize) -> bool {
         matches!(other.get().checked_rem(self.get()), Some(0))
     }
@@ -194,17 +145,13 @@ pub struct Blocks(pub u64);
 
 impl Lba {
     /// Its first byte's offset, on a device of `size` blocks; `None` past `u64`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn offset(self, size: BlockSize) -> Option<u64> {
         self.0.checked_mul(size.bytes())
     }
 
     /// The block `n` after it; `None` past `u64`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn plus(self, n: Blocks) -> Option<Lba> {
         match self.0.checked_add(n.0) {
             Some(at) => Some(Lba(at)),
@@ -215,9 +162,7 @@ impl Lba {
 
 impl Blocks {
     /// Their bytes, at `size`; `None` past `u64`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn bytes(self, size: BlockSize) -> Option<u64> {
         self.0.checked_mul(size.bytes())
     }
@@ -291,8 +236,7 @@ pub struct Aligned<'a> {
 
 impl<'a> Aligned<'a> {
     /// `bytes`, if their address and length are whole blocks of `size` and not empty.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc)]
     pub fn new(bytes: &'a [u8], size: BlockSize) -> Result<Aligned<'a>, Misaligned> {
         Aligned::planted(bytes, size, blaze_core::planted::NoPlant)
     }
@@ -304,25 +248,19 @@ impl<'a> Aligned<'a> {
     }
 
     /// The bytes.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
 
     /// The block they are whole multiples of.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn size(&self) -> BlockSize {
         self.size
     }
 
     /// How many blocks of `of` they are (`of` divides their size).
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
         Blocks(Cast::<usize, u64>::widen(self.bytes.len()).checked_div(of.bytes()).unwrap_or(0))
     }
@@ -337,8 +275,7 @@ pub struct AlignedMut<'a> {
 
 impl<'a> AlignedMut<'a> {
     /// `bytes`, if their address and length are whole blocks of `size` and not empty.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc)]
     pub fn new(bytes: &'a mut [u8], size: BlockSize) -> Result<AlignedMut<'a>, Misaligned> {
         AlignedMut::planted(bytes, size, blaze_core::planted::NoPlant)
     }
@@ -383,55 +320,43 @@ impl<'a> AlignedMut<'a> {
     }
 
     /// The bytes.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn bytes(&self) -> &[u8] {
         self.bytes
     }
 
     /// The bytes, to fill.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc)]
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         self.bytes
     }
 
     /// The same room, to write from.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn as_aligned(&self) -> Aligned<'_> {
         Aligned { bytes: self.bytes, size: self.size }
     }
 
     /// Reborrow the mutable aligned buffer for a shorter lifetime.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc)]
     pub fn as_aligned_mut_reborrow(&mut self) -> AlignedMut<'_> {
         AlignedMut { bytes: self.bytes, size: self.size }
     }
 
     /// Consume the wrapper and return the backing `'a` mutable byte slice.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn into_bytes(self) -> &'a mut [u8] {
         self.bytes
     }
 
     /// The block it is whole multiples of.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn size(&self) -> BlockSize {
         self.size
     }
 
     /// How many blocks of `of` it holds.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
         self.as_aligned().blocks(of)
     }
@@ -504,8 +429,7 @@ impl core::error::Error for FactsError {}
 
 impl DeviceFacts {
     /// The facts, checked.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc)]
     pub fn new(opts: DeviceFactsOpts) -> Result<DeviceFacts, FactsError> {
         let DeviceFactsOpts { logical, physical, atomic_write, queue_depth, volatile_cache, size } = opts;
         if !logical.divides(physical) {
@@ -521,9 +445,7 @@ impl DeviceFacts {
     }
 
     /// Its bytes.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn bytes(&self) -> u64 {
         // Checked at `new`.
         self.size.0.wrapping_mul(self.logical.bytes())

@@ -3,8 +3,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(allocator_ext, custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
 pub mod par;
 #[expect(

@@ -7,7 +7,6 @@
 //! `cargo run --release -p blaze-cad --example cabin -- target/cabin`
 
 #![forbid(unsafe_code)]
-#![feature(default_field_values)]
 
 use std::time::Instant;
 

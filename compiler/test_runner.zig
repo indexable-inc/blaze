@@ -230,3 +230,13 @@ fn report(results: []const Outcome, order: []const u32) u8 {
     std.debug.print("{d} passed, {d} skipped, {d} failed of {d}\n", .{ passed, skipped, bad, order.len });
     return @intFromBool(bad != 0);
 }
+
+/// Match Zig's corpus replay. Coverage collection uses Zig's own runner.
+pub fn fuzz(context: anytype, comptime one: fn (@TypeOf(context), *testing.Smith) anyerror!void, options: testing.FuzzInputOptions) !void {
+    for (options.corpus) |input| {
+        var smith: testing.Smith = .{ .in = input };
+        try one(context, &smith);
+    }
+    var empty: testing.Smith = .{ .in = "" };
+    try one(context, &empty);
+}

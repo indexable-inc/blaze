@@ -147,7 +147,7 @@ impl fmt::Display for HostPortError {
 impl core::error::Error for HostPortError {}
 
 /// Four decimal octets, alone or occupying the final two IPv6 groups.
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 const fn ipv4_tail(mut bytes: &[u8]) -> bool {
     let mut octets = 0;
     while !bytes.is_empty() {
@@ -182,7 +182,7 @@ const fn ipv4_tail(mut bytes: &[u8]) -> bool {
 }
 
 /// Count explicit 16-bit groups. A single `::` must supply at least one missing group.
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 const fn bracketed_ipv6(bytes: &[u8]) -> bool {
     let [b'[', inner @ .., b']'] = bytes else { return false };
     let mut bytes = inner;
@@ -233,7 +233,7 @@ const fn bracketed_ipv6(bytes: &[u8]) -> bool {
 }
 
 /// WHATWG treats a numeric last label as IPv4, including a bare `0x` prefix.
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 const fn numeric_label(bytes: &[u8]) -> bool {
     let (hex, mut digits) = if let [b'0', b'x' | b'X', rest @ ..] = bytes {
         (true, rest)
@@ -252,9 +252,7 @@ const fn numeric_label(bytes: &[u8]) -> bool {
 
 /// Check a DNS name, dotted-decimal IPv4, or an IPv6 address in brackets.
 /// Shared by run time and the runtime's `host!`.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
 pub const fn refused_host(host: &str) -> Option<HostPortWhy> {
     let bytes = host.as_bytes();
     if bytes.is_empty() {
@@ -342,9 +340,8 @@ const fn port_of(mut digits: &[u8]) -> Result<u16, HostPortWhy> {
 }
 
 /// Check the parts once for both literal and runtime parsing.
-#[blaze::pure(trusted = "slice::split_at returns sub-slices without mutating state")]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(block, io, suspend, positions, state, trusted = "slice::split_at returns sub-slices without mutating state")]
+#[blaze::limit(alloc, block)]
 const fn checked_parts(raw: &str) -> Result<(&str, u16), HostPortWhy> {
     // Bound the reverse search even for a missing colon or millions of port digits.
     if raw.len() > HOST_MOST + 1 + 5 {
@@ -374,9 +371,7 @@ const fn checked_parts(raw: &str) -> Result<(&str, u16), HostPortWhy> {
 }
 
 /// Why `raw` (`host:port`) is none, if it is not: [`HostPort::parse`]'s rule, as a `const fn`.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
 pub const fn refused(raw: &str) -> Option<HostPortWhy> {
     match checked_parts(raw) {
         Ok(_) => None,
@@ -385,9 +380,7 @@ pub const fn refused(raw: &str) -> Option<HostPortWhy> {
 }
 
 /// Compile-time assertion for the runtime's `host!`. Use [`refused`] for runtime input.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
 pub const fn check_literal(raw: &str) {
     let refusal = refused(raw);
     assert!(refusal.is_none(), "{}", match refusal {
@@ -398,8 +391,7 @@ pub const fn check_literal(raw: &str) {
 
 impl HostPort {
     /// `host` and `port`, checked.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub fn new(host: &str, port: u16) -> Result<HostPort, HostPortError> {
         let why = match refused_host(host) {
             Some(why) => Some(why),
@@ -414,8 +406,7 @@ impl HostPort {
     }
 
     /// `host:port`, checked: `api.stripe.com:443`, `127.0.0.1:8080`, `[::1]:443`.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub fn parse(raw: &str) -> Result<HostPort, HostPortError> {
         let refuse = |why| HostPortError { given: given_str(raw), why };
         let (host, port) = checked_parts(raw).map_err(refuse)?;
@@ -423,24 +414,20 @@ impl HostPort {
     }
 
     /// The host, an IPv6 address with its brackets.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn port(&self) -> u16 {
         self.port
     }
 
     /// The socket address it names when its host is an IP address; `None` for a DNS name,
     /// which needs a lookup.
-    #[blaze::noalloc(trusted = "core::net::IpAddr::from_str parses into a stack [u16; 8] and never allocates")]
-    #[blaze::nonblocking(trusted = "core::net::IpAddr::from_str and ASCII bracket stripping never block")]
+    #[blaze::limit(alloc, trusted = "core::net::IpAddr::from_str parses into a stack [u16; 8] and never allocates")]
+    #[blaze::limit(block, trusted = "core::net::IpAddr::from_str and ASCII bracket stripping never block")]
     pub fn socket_addr(&self) -> Option<SocketAddr> {
         let host = self.host();
         let host = host.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(host);
@@ -467,8 +454,7 @@ impl fmt::Debug for HostPort {
 impl TryFrom<&str> for HostPort {
     type Error = HostPortError;
 
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state)]
     fn try_from(raw: &str) -> Result<HostPort, HostPortError> {
         HostPort::parse(raw)
     }

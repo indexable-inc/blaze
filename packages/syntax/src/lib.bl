@@ -20,10 +20,7 @@
 //! [Swift]: <https://github.com/apple/swift/blob/13d593df6f359d0cb2fc81cfaac273297c539455/lib/Syntax/README.md>
 
 #![deny(unsafe_code)]
-#![feature(allocator_api)]
 // `#[expect(blaze::..)]` names blaze's own lints; inert under rustc.
-#![feature(register_tool)]
-#![register_tool(blaze)]
 
 extern crate rustc_lexer;
 

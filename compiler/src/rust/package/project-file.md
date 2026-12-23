@@ -5,7 +5,7 @@ The code is the list of what a package depends on. A file says only what code ca
 | File | Holds | Needed when |
 |---|---|---|
 | `project.bl` at the root | name, licence, authors, repository, versions of outside crates, features this project turns on | always |
-| `packages/NAME/package.bl` | facts about one package: `features`, `default`, `test`, `summary`, `call_grant` and `call_context`; or the pin of a tool outside | it has such a fact |
+| `packages/NAME/package.bl` | facts about one package: `limit`, `features`, `default`, `test`, `summary`, `call_grant` and `call_context`; or the pin of a tool outside | it has such a fact |
 | `blaze.lock` at the root | one sorted line for each outside crate: name, version, digest | an outside crate is used |
 
 Both `.bl` files hold the fields of one [record](/compiler/design/records.md), as in a call. They are read as data

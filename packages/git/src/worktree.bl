@@ -1,7 +1,7 @@
 //! Sans-IO worktree manager, `BGWT` v1 manifest codec, automatic tracked-branch merge evaluator,
 //! and filesystem-aware 3-way worktree update planner.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit [`Alloc`].
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, explicit [`Alloc`].
 //!
 //! - **Tracked-branch auto-merge**: [`evaluate_worktree_sync`] checks each worktree's branch
 //!   against its `track_branch` (using O(log N) `CGPH` commit-graph ancestry), fast-forwarding
@@ -16,7 +16,7 @@
 //!   after `bgit merge <ours> <theirs>`), emits [`WorktreeSyncDecision::MergedIntoTracked`] so
 //!   the driver can safely remove the worktree folder by default (unless dirty or opted out).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 
