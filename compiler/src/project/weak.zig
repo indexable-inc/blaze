@@ -328,6 +328,8 @@ fn attempt(io: Io, asked: commands.TestOptions, home: S, library: *@import("libr
 
 test "rust.check weak lists what no test notices, and stops a change that never ends" {
     const t = std.testing;
+    // `blaze test --weak` says that it has no way yet to stop a program there.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     confined.supported() catch return error.SkipZigTest;
     if (@import("../fast/os_fast.zig").envVar("BLAZE_STD") == null) return error.SkipZigTest;
     defer @import("../rust/flow/drops/audit.zig").allow(.states);
