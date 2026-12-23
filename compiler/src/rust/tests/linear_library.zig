@@ -57,3 +57,35 @@ test "rust.ext_effects linear library cleanup runs once on replacement and quest
         \\fn f() -> i32 { let mut n = 0; work(&mut n as *mut i32, 0); work(&mut n as *mut i32, 1); n }
     , 12123);
 }
+
+test "rust.ext_effects discarded closure arguments keep the obligations of the error" {
+    try linear.run(&.{
+        .{ null, owner ++ "enum Done { Exited(Owner), Failed }", "let _map = |_: Result<Done, i32>| 1; 0" },
+        .{ null, "", "let _map = |_: i32| 1; 0" },
+        .{ "linear_drop", "", "let _map = |_: Token| 1; 0" },
+        .{ "unhandled", "", "let _map = |_: E| 1; 0" },
+        .{ null, "", "let _map = |e: E| match e { E::Lost => 0, E::Busy(n) => n }; 0" },
+    }, false);
+}
+
+test "rust.ext_effects releasing a buffer also requires ending its marked request" {
+    const request = "#[blaze::linear] struct Request { buf: Token, at: i32 }";
+    try linear.run(&.{
+        .{ null, request ++ "fn discard(r: Request) { let Request { buf, at: _ } = r; consume(buf); }", "0" },
+        .{ "linear_drop", request ++ "fn discard(r: Request) { let Request { buf, .. } = r; consume(buf); }", "0" },
+        .{ "linear_drop", request ++ "fn discard(r: Request) { let Request { buf: _, at: _ } = r; }", "0" },
+    }, false);
+}
+
+test "rust.ext_effects allocator alias scoped to construction leaves one teardown context" {
+    const context =
+        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
+        \\struct Heap(i32);
+        \\impl With<&Heap> for Token { fn end(self, _h: &Heap) { consume(self); } }
+        \\
+    ;
+    try linear.run(&.{
+        .{ null, context ++ "fn rank(output: &Heap) { let ranks = { let alloc = output; Token(alloc.0) }; }", "0" },
+        .{ "linear_context", context ++ "fn rank(output: &Heap) { let alloc = output; let ranks = Token(alloc.0); }", "0" },
+    }, false);
+}
