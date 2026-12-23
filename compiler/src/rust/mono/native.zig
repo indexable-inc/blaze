@@ -352,6 +352,7 @@ test "explain preserves executable bytes for every goal and selects symbols" {
         try t.expectEqualSlices(u8, try plain.link(a, 0, "step"), try traced.link(a, 0, "step"));
         const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
         try t.expectEqualStrings("step", row.object.get("function").?.string);
+        try @import("../../ir/explain_test.zig").check(a, log.bytes, goal != .build);
         log.filter = "absent";
         _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
         try t.expectEqual(0, log.bytes.len);
