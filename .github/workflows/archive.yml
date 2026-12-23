@@ -103,9 +103,12 @@ jobs:
                 --mount "type=bind,src=$HOME/.blaze/bin,dst=/opt/blaze,readonly")
           docker run "${opts[@]}" "$image" /opt/blaze/blaze --version
           docker run "${opts[@]}" "$image" /opt/blaze/blaze --help
+          # The installed CLI uses its versioned store. BLAZE_STD is for compiler tests.
+          pin=$(basename "$(dirname "$BLAZE_STD")")
+          [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
           docker run "${opts[@]}" --security-opt "seccomp=$guide/seccomp-blaze.json" \
-            --mount "type=bind,src=$BLAZE_STD,dst=/opt/library,readonly" \
-            -e BLAZE_STD=/opt/library -w /tmp "$image" sh -ec '
+            --mount "type=bind,src=$BLAZE_STD,dst=/root/.blaze/library/$pin/library,readonly" \
+            -w /tmp "$image" sh -ec '
               /opt/blaze/blaze warm-toolchain
               echo "fn main() { println!(\"hello\"); }" > main.rs
               /opt/blaze/blaze check main.rs

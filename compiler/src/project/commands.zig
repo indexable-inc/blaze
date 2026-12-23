@@ -700,6 +700,7 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 const samples = @import("../ir/opt/profile.zig");
 const Optimization = struct {
     goal: native.Goal,
+    explanation: ?*native.Explanation = null,
     counts: ?S = null,
     map: ?*S = null,
 
@@ -711,6 +712,8 @@ const Optimization = struct {
 
 pub const BuildOptions = struct {
     profile: ?S = null,
+    explain: ?S = null,
+    explain_only: ?S = null,
     profile_map: ?S = null,
     goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
@@ -760,6 +763,13 @@ pub const BuildOptions = struct {
                 o.target = Target.parse(args[i]) orelse return null;
                 continue;
             }
+            if (std.mem.eql(u8, arg, "--explain") or std.mem.eql(u8, arg, "--explain-only")) {
+                const slot = if (std.mem.eql(u8, arg, "--explain")) &o.explain else &o.explain_only;
+                i += 1;
+                if (slot.* != null or i == args.len or args[i].len == 0 or args[i][0] == '-') return null;
+                slot.* = args[i];
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--profile") or std.mem.eql(u8, arg, "--profile-map")) {
                 i += 1;
                 if (i == args.len or o.profile != null or o.profile_map != null or args[i].len == 0 or args[i][0] == '-') return null;
@@ -776,6 +786,8 @@ pub const BuildOptions = struct {
             if (i == args.len or value.* != null) return null;
             value.* = args[i];
         }
+        if (o.explain_only != null and o.explain == null) return null;
+        if (o.explain != null and o.module != null) return null;
         if ((o.profile != null or o.profile_map != null) and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
     }
@@ -890,7 +902,7 @@ pub const RunOptions = struct {
         }
         if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or env.items.len != 0 or member != null)) return null;
         var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
-        if (opts.profile != null or opts.profile_map != null) return null;
+        if (opts.explain != null or opts.profile != null or opts.profile_map != null) return null;
         opts.limits = limits.items;
         opts.caps_default = caps_default;
         return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .env = env.items, .stdin = inherit_stdin, .saved = saved };
@@ -1172,7 +1184,7 @@ pub const TestOptions = struct {
         }
         if (o.inventory and o.list) return null;
         o.build = BuildOptions.parse(rest.items) orelse return null;
-        if (o.build.profile != null or o.build.profile_map != null) return null;
+        if (o.build.explain != null or o.build.profile != null or o.build.profile_map != null) return null;
         return o;
     }
 };
@@ -1224,7 +1236,8 @@ fn store(o: BuildOptions) !S {
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var map: S = "";
-    var optimization = Optimization{ .goal = o.goal, .map = if (o.profile_map != null) &map else null };
+    var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
+    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .goal = o.goal, .map = if (o.profile_map != null) &map else null };
     if (o.profile != null or o.profile_map != null) {
         if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
         if (o.profile) |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
@@ -1236,7 +1249,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and o.profile_map == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and o.profile_map == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules, .plan = built.test_plan };
         if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
@@ -1280,6 +1293,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     }
     if ((o.profile != null or o.profile_map != null) and (asked != 1 or entries.len != 0)) {
         try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
+        return .{ .status = 1, .library = l.library };
+    }
+    if (o.explain != null and (asked != 1 or entries.len != 0)) {
+        try w.writeAll("An explanation describes one program. Select it with --bin NAME.\n");
         return .{ .status = 1, .library = l.library };
     }
     if (o.output != null and asked + entries.len != 1) {
@@ -1334,7 +1351,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                     const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
                     map = try samples.machMap(a, map, layout.uuid, layout.text_offset, end, offsets[0..owners]);
                 }
-                writeProfileMap(io, file, map) catch |err| {
+                writeSideFile(io, file, map) catch |err| {
                     try notDone(a, w, "write", file, err);
                     return .{ .status = 2, .library = l.library };
                 };
@@ -1345,6 +1362,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 continue;
             };
         }
+        if (o.explain) |file| writeSideFile(io, file, explanation.bytes) catch |err| {
+            try notDone(a, w, "write", file, err);
+            return .{ .status = 2, .library = l.library };
+        };
         if (o.tests) try passed.note(a, io, out, p.tests, if (at < asked) l.package.plan.built[i].?.cases else null);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
@@ -1370,7 +1391,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
-fn writeProfileMap(io: Io, file: S, map: S) !void {
+fn writeSideFile(io: Io, file: S, map: S) !void {
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } });
 }
 
@@ -1549,7 +1570,8 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
         return null;
     } else product.module;
-    var image = try native.build(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
+    if (optimization.explanation) |ex| ex.symbols = try @import("../rust/mono/symbols.zig").expanded(a, if (goal == .size) try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len) else symbols, product.module.functions.items.len + native.extra_symbols);
+    var image = try native.buildExplained(a, io, if (optimization.explanation == null) home else null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.explanation);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
@@ -1635,6 +1657,9 @@ test "native samples belong to a single speed build and key the whole executable
     const a = mem.allocator();
     const args = &.{ "--opt", "speed", "--profile", "counts" };
     try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?);
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain-only", "f" }));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain", "x", "--explain", "y" }));
+    try t.expectEqualStrings("f", BuildOptions.parse(&.{ "--explain", "x", "--explain-only", "f" }).?.explain_only.?);
     try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile_map.?);
     try t.expectEqual(null, try TestOptions.parse(a, args));
     try t.expectEqual(null, try RunOptions.parse(a, args));

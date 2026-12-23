@@ -452,6 +452,7 @@ pub const Threads = struct {
 };
 
 pub const Module = struct {
+    traces: ?[]@import("../explain.zig").Trace = null,
     /// Immutable during a parallel optimization batch. Workers replace whole functions.
     callee_attrs: []const Attributes = &.{},
     threads: Threads = .{},
