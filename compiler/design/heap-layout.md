@@ -13,7 +13,7 @@ summary: "Choose rows or columns per private allocation after exposing field rea
   marks the resolved targets. An allocation effect alone says too little.
 - [Stack promotion](/compiler/src/ir/opt/sroa.zig#L328) already checks literal
   size and alignment and a matching release. Its one-block rule excludes scans.
-- [Private layout](/compiler/src/ir/opt/private_layout.zig#L64) checks every use,
+- [Private layout](/compiler/src/ir/opt/private_layout.zig#L120) checks every use,
   then permutes uniform cells. [Release rounds](/compiler/src/ir/opt/driver.zig#L409)
   expose field reads by inlining. [Profiles](/compiler/src/ir/opt/profile.zig#L111)
   count functions. [Range proofs](/compiler/src/rust/flow/range/prove.zig#L943)
@@ -40,6 +40,27 @@ when the expected traffic saved pays for extra streams and address work.
 Function samples can veto cold work. Never invent loop counts from them.
 Use affine unit strides and exact trip counts where proved before claiming
 a vector opportunity. Compare the final vector loads and scalar tail.
+
+## Ask the optimizer
+
+Call `opt.explainHeapLayout(scratch, f, functions, allocation_id)` on the
+final SSA caller before rewriting. A pin names the instruction and
+`pin.remedy()` gives a next step. Otherwise inspect `columns` and
+`cell_bytes`. This answers for one candidate. The driver examines at most
+four and changes at most one heap buffer per function.
+
+Index `reads.alone`, `reads.together` and `reads.sequential` by original
+cell number. A group is one indexed row address in one loop block.
+The diagonal counts the groups reading each cell. Unit induction steps
+mark possible sequential reads. Neither count estimates dynamic frequency.
+More than 32 row addresses in a block keeps rows. The current cutoff is
+half the fields on average. Stores constrain legality but have no cost yet.
+
+For buffers of at least 4096 bytes with a sequential read, the existing
+byte analysis can prove every stored integer fits one byte. With u64 loads
+and values, use byte stores and zero-extending loads throughout. The
+allocation size stays unchanged. The threshold is a heuristic. It gives
+no guarantee about elapsed time, vectorization or resident memory.
 
 ## What needs earlier facts
 
