@@ -151,7 +151,8 @@ impl Counter {
         if !self.want.width {
             return;
         }
-        for c in text {
+        let mut text = text;
+        while let Some(c) = text.next() {
             match c {
                 '\n' | '\r' | '\x0c' => {
                     self.counts.width = self.counts.width.max(self.column);
@@ -170,7 +171,7 @@ fn open_character(bytes: &[u8]) -> usize {
     let Some(lead) = tail.iter().rposition(|&b| b >= 0xC0) else { return 0 };
     match std::str::from_utf8(&tail[lead..]) {
         Err(error) if error.error_len().is_none() => tail.len() - lead,
-        _ => 0,
+        Err(_) | Ok(_) => 0,
     }
 }
 
