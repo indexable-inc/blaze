@@ -556,6 +556,7 @@ mod tests {
 
 /// In-process calls retain the caller's captures. Only calls on boundaries
 /// belonging to the active recorder appear in the returned recording.
+#[derive(Debug)]
 pub struct Report<V, D> {
     pub value: Result<V, Failure>,
     pub used: blaze_meter::Usage,
@@ -565,6 +566,18 @@ pub struct Report<V, D> {
 pub enum Failure {
     Panicked(crate::test::Caught),
     Stopped(Stop),
+}
+
+impl Debug for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Panicked(panic) => f.debug_struct("Panicked")
+                .field("at", &panic.at())
+                .field("message", &panic.message())
+                .finish(),
+            Self::Stopped(stop) => Debug::fmt(stop, f),
+        }
+    }
 }
 
 /// Measure a synchronous call without allocating a recording. This includes
