@@ -616,6 +616,13 @@ pub const Table = struct {
         return .{ .binding = found };
     }
 
+    /// The binding a use in `from` could name, including a restricted re-export.
+    pub fn importable(t: *const Table, from: Def, key: Key) ?Def {
+        const b = t.home(key.scope).winner(key) orelse return null;
+        if (b.problem != null or b.primitive != null or !t.visible(b.vis, from)) return null;
+        return b.def;
+    }
+
     pub fn lookup(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?defs.Res {
         const b = t.home(scope).winner(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
         if (b.problem != null or b.vis != .public) return null;
