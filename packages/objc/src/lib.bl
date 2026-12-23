@@ -229,28 +229,93 @@ impl Drop for Owned {
 }
 
 // A variadic call puts floating point arguments in the wrong place on arm64.
-macro_rules! messages {
-    ($name:ident $(, $a:ident: $ty:ident)*) => {
-        /// # Safety
-        /// The receiver must implement the selector with these exact C argument
-        /// and result types. Obey method ownership, lifetime and thread rules.
-        #[inline]
-        pub unsafe fn $name<$($ty,)* R>(obj: Id, selector: Sel, $($a: $ty),*) -> R {
-            let send: unsafe extern "C" fn(Id, Sel, $($ty),*) -> R =
-                unsafe { core::mem::transmute(message_entry::<R>()) };
-            unsafe { send(obj, selector, $($a),*) }
-        }
-    };
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector) }
 }
 
-messages!(msg0);
-messages!(msg1, a: A);
-messages!(msg2, a: A, b: B);
-messages!(msg3, a: A, b: B, c: C);
-messages!(msg4, a: A, b: B, c: C, d: D);
-messages!(msg5, a: A, b: B, c: C, d: D, e: E);
-messages!(msg6, a: A, b: B, c: C, d: D, e: E, f: F);
-messages!(msg7, a: A, b: B, c: C, d: D, e: E, f: F, g: G);
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg1<A, R>(obj: Id, selector: Sel, a: A) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel, A) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector, a) }
+}
+
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg2<A, B, R>(obj: Id, selector: Sel, a: A, b: B) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel, A, B) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector, a, b) }
+}
+
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg3<A, B, C, R>(obj: Id, selector: Sel, a: A, b: B, c: C) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector, a, b, c) }
+}
+
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg4<A, B, C, D, R>(obj: Id, selector: Sel, a: A, b: B, c: C, d: D) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector, a, b, c, d) }
+}
+
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg5<A, B, C, D, E, R>(obj: Id, selector: Sel, a: A, b: B, c: C, d: D, e: E) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D, E) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector, a, b, c, d, e) }
+}
+
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg6<A, B, C, D, E, F, R>(obj: Id, selector: Sel, a: A, b: B, c: C, d: D, e: E, f: F) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D, E, F) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector, a, b, c, d, e, f) }
+}
+
+/// # Safety
+/// The receiver must implement the selector with these exact C argument
+/// and result types. Obey method ownership, lifetime and thread rules.
+#[inline]
+pub unsafe fn msg7<A, B, C, D, E, F, G, R>(obj: Id, selector: Sel, a: A, b: B, c: C, d: D, e: E, f: F, g: G) -> R {
+    // SAFETY: the selector contract fixes the ABI, including the return convention.
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D, E, F, G) -> R =
+        unsafe { core::mem::transmute(message_entry::<R>()) };
+    unsafe { send(obj, selector, a, b, c, d, e, f, g) }
+}
 
 #[repr(C)]
 struct Super {
