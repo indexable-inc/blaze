@@ -167,6 +167,8 @@ pub const Code = enum(u16) {
     /// `dyn Trait` names a trait that no object can have.
     no_object = 38,
     unsatisfied_bound = 277,
+    /// A call gives a value whose size nobody knows.
+    unsized_move = 161,
     projection_mismatch = 271,
     type_annotations_needed = 282,
     /// Several impls could answer a bound.
@@ -266,7 +268,7 @@ pub const Code = enum(u16) {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .circular_bound, .undecided_self, .call_inputs, .call_arity, .closure_kind, .missing_else, .missing_return_value, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .no_object, .opaque_parameters, .open_constant, .other, .thread_local_in_constant => .wrong,
+            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .circular_bound, .undecided_self, .call_inputs, .call_arity, .closure_kind, .missing_else, .missing_return_value, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .no_object, .opaque_parameters, .open_constant, .other, .thread_local_in_constant => .wrong,
         };
     }
 };

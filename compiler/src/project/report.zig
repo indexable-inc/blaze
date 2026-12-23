@@ -221,6 +221,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                     try w.print("`{s}` does not hold", .{l});
                     if (r.len != 0 and !std.mem.eql(u8, l, r)) try w.print(", because `{s}` does not", .{r});
                 },
+                .unsized_move => return w.writeAll("this call gives a value whose size is not known, and only a reference can point to one"),
                 .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
                 .undecided_bound, .undecided_projection => return if (one) w.print("several types could satisfy `{s}` here: write the one that is meant", .{l}) else w.writeAll("several types could satisfy a bound here: write the one that is meant"),
                 .circular_bound => return if (one) w.print("`{s}` holds only if it holds itself", .{l}) else w.writeAll("a bound here holds only if it holds itself"),
