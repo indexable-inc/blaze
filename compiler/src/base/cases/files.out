@@ -102,3 +102,13 @@ mkdir has no version
 sed has no version
 --version
 a word
+1
+error: /dev/null: The file was not recognized as a valid object file
+0
+1
+no help
+f
+-rwxr-x--- 1 4 f  
+lrwxr-xr-x 1 1 l -> f
+-rwxr-x---
+0

@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <sys/random.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -40,7 +43,22 @@ static int dial(void) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     return s < 0 ? -1 : connect(s, (struct sockaddr *)&to, sizeof(to));
 }
+// Random bytes with and without a file. The devices beside them are open to every program outside a sandbox.
+static int devices(void) {
+    unsigned char got[64] = {0}, any = 0;
+    int failed = getentropy(got, sizeof(got));
+    for (size_t i = 0; i < sizeof(got); i++) any |= got[i];
+    say(any || failed ? "getentropy" : "getentropy-zeros", failed);
+    for (const char **p = (const char *[]){"/dev/urandom", "/dev/random", "/dev/zero", "/dev/ptmx", NULL}; *p; p++) {
+        int f = open(*p, O_RDONLY | O_NONBLOCK);
+        say(*p, f < 0 || read(f, got, 1) != 1);
+        say("write", open(*p, O_WRONLY) < 0);
+        say("both", open(*p, O_RDWR) < 0);
+    }
+    return 0;
+}
 static int common(const char *what, const char *path) {
+    if (!strcmp(what, "devices")) return devices();
     if (!strcmp(what, "connect")) return say(what, dial());
     if (!strcmp(what, "exec")) return say(what, start(path, (char *[]){(char *)path, NULL}) < 0);
     if (!strcmp(what, "write")) return say(what, open(path, O_WRONLY | O_CREAT, 0600) < 0);
@@ -65,6 +83,8 @@ static int common(const char *what, const char *path) {
         while (wait(NULL) > 0) {}
         return 0;
     }
+    if (!strcmp(what, "sleep")) return pause();
+    if (!strcmp(what, "work")) { while (clock() < CLOCKS_PER_SEC * 3) {} return 0; }
     if (!strcmp(what, "grow")) {
         for (int i = 0; i < 4; i++) if (!fork()) {
             setsid();
@@ -134,7 +154,7 @@ int main(int argc, char **argv) {
         if (cc((char *[]){"cc", "-O2", "-g", "-c", "t.c", "-o", a, NULL})) return 1;
         return cc((char *[]){"ar", "cq", b, a, NULL});
     }
-    if (!strcmp(what, "base-refuses")) return cc((char *[]){"sh", "-c", "if ls -l; then :; fi; echo went on", NULL});
+    if (!strcmp(what, "base-refuses")) return cc((char *[]){"sh", "-c", "if ls -S; then :; fi; echo went on", NULL});
     // What configure scripts do: a probe that compiles, runs and is read back, then a header, then make.
     if (!strcmp(what, "base")) return chdir(out) || configure() || cc((char *[]){"sh", "-c",
         "PATH=$0; export PATH\n"

@@ -291,7 +291,7 @@ const Rig = struct {
         defer held.deinit();
         const mem = held.allocator();
         const dir = try std.fs.path.join(mem, &.{ rig.root, "core" });
-        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ rig.root, "home" }), dir, .{}, "");
+        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ rig.root, "home" }), dir, .own, "");
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, rig.lanes);
         defer l.close();
         var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };

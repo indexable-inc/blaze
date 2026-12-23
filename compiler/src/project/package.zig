@@ -29,7 +29,7 @@ pub const Options = struct {
     roots: []const S = &.{},
     /// The library, or the programs of a package without one; or every target.
     goal: enum { main, targets },
-    graph: graph.Options = .{},
+    graph: graph.Options = .own,
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
     held: ?*Shared.Held = null,

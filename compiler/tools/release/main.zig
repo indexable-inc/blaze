@@ -230,8 +230,10 @@ const uses = [_]Use{
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
     .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
-    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux }, .{ .os = .macos, .version = "0.20261202.0" } } },
-    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{.{ .os = .linux }} },
+    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
+    .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{"test"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" } } },
 };
 
 fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {
@@ -316,7 +318,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
-        try write(a, io, rest[0], comptime pins.zig_macos.file(), try get(a, io, pins.zig_macos_source, pins.zig_macos.sha256));
+        inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {

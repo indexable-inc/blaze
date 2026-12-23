@@ -23,7 +23,7 @@ const Copy = struct { deep: bool = false, times: bool = false, force: bool = fal
 fn into(t: *Tool, names: []const S, one: anytype, context: anytype) Error!u8 {
     if (names.len < 2) return error.Usage;
     const to = names[names.len - 1];
-    const dir = if (tool.stat(t.a, to)) |s| tool.isDir(s) else false;
+    const dir = if (tool.stat(t.a, to)) |s| s.kind == .dir else false;
     if (!dir and names.len > 2) {
         t.say("{s} is not a directory", .{to});
         return 1;
@@ -39,7 +39,7 @@ fn into(t: *Tool, names: []const S, one: anytype, context: anytype) Error!u8 {
 fn copy(t: *Tool, o: Copy, from: S, to: S) Error!u8 {
     const a = t.a;
     const s = (if (o.links) tool.lstat(a, from) else tool.stat(a, from)) orelse return fault(t, from);
-    if (tool.isLink(s)) {
+    if (s.kind == .link) {
         var buffer: [4096]u8 = undefined;
         const n = c.readlink(tool.z(a, from), &buffer, buffer.len);
         if (n < 0) return fault(t, from);
@@ -47,11 +47,11 @@ fn copy(t: *Tool, o: Copy, from: S, to: S) Error!u8 {
         return if (c.symlink(tool.z(a, buffer[0..@intCast(n)]), tool.z(a, to)) == 0) 0 else fault(t, to);
     }
     const there = tool.stat(a, to);
-    if (there) |d| if (d.ino == s.ino and d.dev == s.dev) {
+    if (there) |d| if (d.same(s)) {
         t.say("{s} and {s} are identical (not copied).", .{ to, from });
         return 1;
     };
-    if (tool.isDir(s)) {
+    if (s.kind == .dir) {
         if (!o.deep) {
             t.say("{s} is a directory (not copied).", .{from});
             return 1;
@@ -88,8 +88,8 @@ fn copy(t: *Tool, o: Copy, from: S, to: S) Error!u8 {
     return 0;
 }
 
-fn times(a: tool.A, file: S, s: c.Stat) void {
-    _ = c.utimensat(c.AT.FDCWD, tool.z(a, file), &.{ s.mtime(), s.mtime() }, 0);
+fn times(a: tool.A, file: S, s: tool.Status) void {
+    _ = c.utimensat(c.AT.FDCWD, tool.z(a, file), &.{ s.time(), s.time() }, 0);
 }
 
 pub fn cp(t: *Tool) Error!u8 {
@@ -128,7 +128,7 @@ pub fn mv(t: *Tool) Error!u8 {
 
 pub fn remove(a: tool.A, file: S, deep: bool) bool {
     const s = tool.lstat(a, file) orelse return false;
-    if (!tool.isDir(s)) return c.unlink(tool.z(a, file)) == 0;
+    if (s.kind != .dir) return c.unlink(tool.z(a, file)) == 0;
     if (!deep) {
         c._errno().* = @backingInt(c.E.ISDIR);
         return false;
@@ -157,7 +157,7 @@ pub fn rm(t: *Tool) Error!u8 {
 }
 
 fn makeAll(a: tool.A, dir: S, mode: c.mode_t) bool {
-    if (tool.stat(a, dir)) |s| return tool.isDir(s) or blk: {
+    if (tool.stat(a, dir)) |s| return s.kind == .dir or blk: {
         c._errno().* = @backingInt(c.E.EXIST);
         break :blk false;
     };
@@ -248,7 +248,7 @@ fn chmodAll(t: *Tool, how: S, file: S, deep: bool) Error!u8 {
     const mode = changed(how, s.mode) orelse return error.Usage;
     if (c.chmod(tool.z(t.a, file), mode) != 0) return fault(t, file);
     var code: u8 = 0;
-    if (deep and tool.isDir(s)) for (tool.list(t.a, file) catch return fault(t, file)) |name| {
+    if (deep and s.kind == .dir) for (tool.list(t.a, file) catch return fault(t, file)) |name| {
         code |= try chmodAll(t, how, try tool.join(t.a, file, name), true);
     };
     return code;
@@ -282,7 +282,7 @@ pub fn touch(t: *Tool) Error!u8 {
         'a', 'm' => {},
         'r' => {
             const file = try l.value();
-            when = (tool.stat(t.a, file) orelse return fault(t, file)).mtime();
+            when = (tool.stat(t.a, file) orelse return fault(t, file)).time();
         },
         't' => {
             const word = try l.value();
@@ -393,7 +393,32 @@ pub fn resolved(a: tool.A, file: S) ?S {
     return a.dupe(u8, std.mem.span(p)) catch null;
 }
 
-const Seen = struct { name: S, s: c.Stat };
+const Seen = struct { name: S, s: tool.Status };
+
+/// One line of `ls -l`. Owner, time and blocks are fixed: they differ from run to run, and a script would keep them.
+fn row(t: *Tool, dir: S, f: anytype) Error!void {
+    const m = f.s.mode;
+    var bits: [9]u8 = "rwxrwxrwx".*;
+    for (&bits, 0..) |*b, i| if (m >> @intCast(8 - i) & 1 == 0) {
+        b.* = '-';
+    };
+    const kind: u8 = switch (f.s.kind) {
+        .dir => 'd',
+        .link => 'l',
+        .fifo => 'p',
+        .char => 'c',
+        .block => 'b',
+        .socket => 's',
+        .file, .other => '-',
+    };
+    try t.out.print(t.a, "{c}{s} {d} 501 20 {d} Jan  1  1970 {s}", .{ kind, bits, f.s.links, f.s.size, f.name });
+    if (kind == 'l') {
+        var buffer: [4096]u8 = undefined;
+        const n = c.readlink(tool.z(t.a, if (dir.len == 0) f.name else try tool.join(t.a, dir, f.name)), &buffer, buffer.len);
+        if (n >= 0) try t.out.print(t.a, " -> {s}", .{buffer[0..@intCast(n)]});
+    }
+    try t.out.add(t.a, "\n");
+}
 
 pub fn ls(t: *Tool) Error!u8 {
     const a = t.a;
@@ -405,8 +430,10 @@ pub fn ls(t: *Tool) Error!u8 {
     var back = false;
     var deep = false;
     var follow = false;
+    var long = false;
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |x| switch (x) {
+        'l' => long = true,
         'a' => all = true,
         'A' => hidden = true,
         'd' => dirs = true,
@@ -423,32 +450,27 @@ pub fn ls(t: *Tool) Error!u8 {
     var queue: std.ArrayList(Seen) = .empty;
     const names: []const S = if (l.left().len == 0) &.{"."} else l.left();
     for (names) |name| {
-        const s = tool.stat(a, name) orelse tool.lstat(a, name) orelse {
+        const s = (if (long and !follow) null else tool.stat(a, name)) orelse tool.lstat(a, name) orelse {
             code = fault(t, name);
             continue;
         };
-        try (if (tool.isDir(s) and !dirs) &queue else &files).append(a, .{ .name = name, .s = s });
+        try (if (s.kind == .dir and !dirs) &queue else &files).append(a, .{ .name = name, .s = s });
     }
     const Order = struct {
         fn less(newer: bool, x: Seen, y: Seen) bool {
-            if (newer) {
-                const l_ = x.s.mtime();
-                const r_ = y.s.mtime();
-                if (l_.sec != r_.sec) return l_.sec > r_.sec;
-                if (l_.nsec != r_.nsec) return l_.nsec > r_.nsec;
-            }
+            if (newer and x.s.mtime != y.s.mtime) return x.s.mtime > y.s.mtime;
             return std.mem.lessThan(u8, x.name, y.name);
         }
-        fn show(tt: *Tool, list: []Seen, with: bool, newer: bool, reverse: bool) Error!void {
+        fn show(tt: *Tool, list: []Seen, with: bool, dir: ?S, newer: bool, reverse: bool) Error!void {
             std.mem.sortUnstable(Seen, list, newer, less);
             if (reverse) std.mem.reverse(Seen, list);
             for (list) |f| {
                 if (with) try tt.out.print(tt.a, "{d} ", .{f.s.ino});
-                try tt.out.print(tt.a, "{s}\n", .{f.name});
+                if (dir) |in| try row(tt, in, f) else try tt.out.print(tt.a, "{s}\n", .{f.name});
             }
         }
     };
-    try Order.show(t, files.items, ids, newest, back);
+    try Order.show(t, files.items, ids, if (long) "" else null, newest, back);
     std.mem.sortUnstable(Seen, queue.items, newest, Order.less);
     const titles = names.len > 1;
     var at: usize = 0;
@@ -466,10 +488,11 @@ pub fn ls(t: *Tool) Error!u8 {
             const s = (if (follow) tool.stat(a, full) else tool.lstat(a, full)) orelse continue;
             try list.append(a, .{ .name = name, .s = s });
         }
-        try Order.show(t, list.items, ids, newest, back);
+        if (long) try t.out.add(a, "total 0\n");
+        try Order.show(t, list.items, ids, if (long) dir else null, newest, back);
         if (deep) {
             var put = at + 1;
-            for (list.items) |f| if (tool.isDir(f.s) and !eql(f.name, ".") and !eql(f.name, "..")) {
+            for (list.items) |f| if (f.s.kind == .dir and !eql(f.name, ".") and !eql(f.name, "..")) {
                 try queue.insert(a, put, .{ .name = try tool.join(a, dir, f.name), .s = f.s });
                 put += 1;
             };
@@ -482,7 +505,7 @@ const Find = union(enum) {
     name: S,
     path: S,
     type: u8,
-    newer: c.Stat,
+    newer: tool.Status,
     empty,
     print,
     print0,
@@ -582,7 +605,7 @@ const Find = union(enum) {
         }
     };
 
-    const At = struct { t: *Tool, file: S, s: c.Stat, prune: *bool, code: *u8 };
+    const At = struct { t: *Tool, file: S, s: tool.Status, prune: *bool, code: *u8 };
 
     fn is(f: *const Find, at: At) Error!bool {
         const t = at.t;
@@ -591,17 +614,13 @@ const Find = union(enum) {
             .name => |p| return glob.match(p, if (at.file.len == 1) at.file else base(at.file)),
             .path => |p| return glob.match(p, at.file),
             .type => |x| return switch (x) {
-                'd' => tool.isDir(at.s),
-                'f' => tool.isFile(at.s),
-                'l' => tool.isLink(at.s),
+                'd' => at.s.kind == .dir,
+                'f' => at.s.kind == .file,
+                'l' => at.s.kind == .link,
                 else => t.unsupported("-type {c}", .{x}),
             },
-            .newer => |s| {
-                const l = at.s.mtime();
-                const r = s.mtime();
-                return l.sec > r.sec or l.sec == r.sec and l.nsec > r.nsec;
-            },
-            .empty => return if (tool.isDir(at.s)) (tool.list(t.a, at.file) catch return false).len == 0 else at.s.size == 0,
+            .newer => |s| return at.s.mtime > s.mtime,
+            .empty => return if (at.s.kind == .dir) (tool.list(t.a, at.file) catch return false).len == 0 else at.s.size == 0,
             .print => try t.out.print(t.a, "{s}\n", .{at.file}),
             .print0 => try t.out.print(t.a, "{s}\x00", .{at.file}),
             .prune => at.prune.* = true,
@@ -646,7 +665,7 @@ const Find = union(enum) {
         for (0..2) |turn| {
             if ((turn == 1) == p.first_inside) {
                 if (depth >= p.least and try f.is(at) and print) try t.out.print(t.a, "{s}\n", .{file});
-            } else if (tool.isDir(s) and !prune and depth < p.most) {
+            } else if (s.kind == .dir and !prune and depth < p.most) {
                 for (tool.list(t.a, file) catch {
                     code.* = fault(t, file);
                     continue;

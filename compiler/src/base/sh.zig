@@ -14,16 +14,29 @@ const eql = tool.eql;
 pub const Stop = tool.Error || error{ Break, Continue, Return, Exit };
 
 const Var = struct { value: ?S, exported: bool = false, fixed: bool = false };
-const Kept = struct { name: S, old: ?Var };
+/// `by` is the command whose assignment it was, and 0 for `local`.
+const Kept = struct { name: S, old: ?Var, by: usize = 0 };
 const Saved = struct { fd: i32, copy: ?c.fd_t, writer: ?c.pid_t = null };
 
+/// What outlives a command. A script such as libtool's runs tens of thousands, and each fork copies what the shell holds.
+const keep = std.heap.c_allocator;
+
 pub const Shell = struct {
+    /// Ends with the command that runs, or with the script outside of one.
     a: tool.A,
+    /// Of `keep`. A slice of one may still be read by the command that replaced it, so it goes with that command.
+    dead: std.ArrayList(S) = .empty,
+    /// The names of variables, once each and for ever.
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    /// How many functions were defined. One points into its script.
+    defined: usize = 0,
     vars: std.StringArrayHashMapUnmanaged(Var) = .empty,
     functions: std.StringHashMapUnmanaged(@FieldType(@FieldType(ast.Command, "kind"), "function")) = .empty,
     /// Started as `bash`. Then `echo` keeps escapes, and what is set for one builtin does not stay.
     bash: bool = false,
     args: []const S = &.{},
+    /// What `set` gave `args`, if it did.
+    given: []const S = &.{},
     name: S = "sh",
     status: u8 = 0,
     substituted: bool = false,
@@ -37,7 +50,14 @@ pub const Shell = struct {
     loops: usize = 0,
     leave: usize = 0,
     calls: usize = 0,
+    /// Set right before what this process ends with. A program then takes its place, as in the system's shell: each
+    /// level of `make` would hold one more process otherwise.
+    last: bool = false,
+    /// What `local`, or an assignment before a call of a function, hides.
     locals: std.ArrayList(Kept) = .empty,
+    /// Where those of the function that runs start.
+    frame: usize = 0,
+    assigners: usize = 0,
     traps: std.StringArrayHashMapUnmanaged(S) = .empty,
     why: S = "",
     /// Called where the script asks for what is not built. It does not return.
@@ -51,8 +71,13 @@ pub const Shell = struct {
 
     pub fn init(a: tool.A, env: *const tool.Env) error{OutOfMemory}!Shell {
         var sh: Shell = .{ .a = a, .pid = c.getpid() };
-        for (env.keys(), env.values()) |k, v| if (k.len != 0 and ast.isName(k[0])) try sh.vars.put(a, k, .{ .value = v, .exported = true });
-        for ([_][2]S{ .{ "IFS", " \t\n" }, .{ "PS4", "+ " }, .{ "OPTIND", "1" } }) |v| try sh.vars.put(a, v[0], .{ .value = v[1] });
+        for (env.keys(), env.values()) |k, v| if (k.len != 0 and ast.isName(k[0])) try sh.put(k, v, true);
+        for ([_][2]S{ .{ "IFS", " \t\n" }, .{ "PS4", "+ " }, .{ "OPTIND", "1" } }) |v| try sh.put(v[0], v[1], false);
+        // A name for this directory is kept, though it goes through a link.
+        const named = sh.get("PWD") orelse "";
+        const now = tool.stat(a, ".");
+        const stays = named.len != 0 and named[0] == '/' and if (tool.stat(a, named)) |s| now != null and s.same(now.?) else false;
+        if (!stays) try sh.put("PWD", try directory(a), if (sh.vars.get("PWD")) |v| v.exported else false);
         return sh;
     }
 
@@ -86,16 +111,66 @@ pub const Shell = struct {
         return if (sh.vars.get(name)) |v| v.value else null;
     }
 
+    fn known(sh: *Shell, name: S) error{OutOfMemory}!S {
+        const all = try sh.names.getOrPut(keep, name);
+        if (!all.found_existing) all.key_ptr.* = try keep.dupe(u8, name);
+        return all.key_ptr.*;
+    }
+
+    fn slot(sh: *Shell, name: S) error{OutOfMemory}!*Var {
+        if (sh.vars.getPtr(name)) |v| return v;
+        try sh.vars.put(keep, try sh.known(name), .{ .value = null });
+        return sh.vars.getPtr(name).?;
+    }
+
+    fn bury(sh: *Shell, value: ?S) error{OutOfMemory}!void {
+        if (value) |bytes| try sh.dead.append(keep, bytes);
+    }
+
+    fn put(sh: *Shell, name: S, value: ?S, exported: bool) error{OutOfMemory}!void {
+        const v = try sh.slot(name);
+        const copy = if (value) |bytes| try keep.dupe(u8, bytes) else null;
+        try sh.bury(v.value);
+        v.* = .{ .value = copy, .exported = exported };
+    }
+
+    fn forget(sh: *Shell, name: S) error{OutOfMemory}!void {
+        if (sh.vars.fetchOrderedRemove(name)) |v| try sh.bury(v.value.value);
+    }
+
+    /// The variable as it is, for `back`. Its value belongs to the answer from now on.
+    fn take(sh: *Shell, name: S) error{OutOfMemory}!Kept {
+        const own = try sh.known(name);
+        const v = sh.vars.getPtr(name) orelse return .{ .name = own, .old = null };
+        defer v.value = null;
+        return .{ .name = own, .old = v.* };
+    }
+
+    fn setArgs(sh: *Shell, words: []const S) error{OutOfMemory}!void {
+        const all = try keep.alloc(S, words.len);
+        for (all, words) |*to, w| to.* = try keep.dupe(u8, w);
+        try sh.dropArgs();
+        sh.given = all;
+        sh.args = all;
+    }
+
+    fn dropArgs(sh: *Shell) error{OutOfMemory}!void {
+        for (sh.given) |w| try sh.bury(w);
+        try sh.bury(std.mem.sliceAsBytes(sh.given));
+        sh.given = &.{};
+    }
+
     pub fn set(sh: *Shell, name: S, value: S) Stop!void {
-        const slot = try sh.vars.getOrPut(sh.a, name);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .value = null };
-        if (slot.value_ptr.fixed) {
+        const v = try sh.slot(name);
+        if (v.fixed) {
             sh.say("{s}: readonly variable", .{name});
             sh.status = 1;
             return error.Exit;
         }
-        slot.value_ptr.value = value;
-        slot.value_ptr.exported = slot.value_ptr.exported or sh.options.all;
+        const copy = try keep.dupe(u8, value);
+        try sh.bury(v.value);
+        v.value = copy;
+        v.exported = v.exported or sh.options.all;
     }
 
     fn say(sh: *Shell, comptime how: S, args: anytype) void {
@@ -112,8 +187,21 @@ pub const Shell = struct {
     // -- scripts
 
     pub fn source(sh: *Shell, script: S) Stop!void {
-        var p: Parser = .{ .a = sh.a, .text = script };
+        return sh.lines(script, false);
+    }
+
+    fn lines(sh: *Shell, script: S, last: bool) Stop!void {
+        const own = try keep.dupe(u8, script);
+        var stays = false;
+        defer if (!stays) keep.free(own);
+        var p: Parser = .{ .a = undefined, .text = own };
         while (true) {
+            var arena = std.heap.ArenaAllocator.init(keep);
+            const defined = sh.defined;
+            defer if (sh.defined == defined) arena.deinit() else {
+                stays = true;
+            };
+            p.a = arena.allocator();
             const all = p.next() catch |err| switch (err) {
                 error.Unsupported => sh.refuse(p.why),
                 error.Syntax => {
@@ -123,13 +211,15 @@ pub const Shell = struct {
                 },
                 error.OutOfMemory => return error.OutOfMemory,
             } orelse return;
-            if (!sh.options.no_run) try sh.list(all);
+            if (sh.options.no_run) continue;
+            sh.last = last and std.mem.trim(u8, own[p.i..], " \t\n").len == 0;
+            try sh.list(all);
         }
     }
 
     /// Runs `script` and what it left for its end. The status is the program's.
     pub fn whole(sh: *Shell, script: S) u8 {
-        sh.finish(sh.source(script));
+        sh.finish(sh.lines(script, true));
         if (sh.traps.fetchSwapRemove("EXIT")) |t| {
             const code = sh.status;
             sh.finish(sh.source(t.value));
@@ -151,26 +241,41 @@ pub const Shell = struct {
     }
 
     fn list(sh: *Shell, all: ast.List) Stop!void {
-        for (all) |one| {
+        const ends = sh.last;
+        sh.last = false;
+        for (all, 1..) |one, nth| {
+            const last = ends and nth == all.len;
+            const a = sh.a;
+            const dead = sh.dead.items.len;
+            var arena = std.heap.ArenaAllocator.init(keep);
+            sh.a = arena.allocator();
+            defer {
+                sh.a = a;
+                for (sh.dead.items[dead..]) |bytes| keep.free(bytes);
+                sh.dead.shrinkRetainingCapacity(dead);
+                arena.deinit();
+            }
             if (one.background) {
                 const pid = try sh.fork();
                 if (pid == 0) {
                     var copy = one;
                     copy.background = false;
+                    sh.last = true;
                     sh.leaveChild(sh.list(&.{copy}));
                 }
                 sh.last_background = pid;
-                try sh.background.append(sh.a, pid);
+                try sh.background.append(keep, pid);
                 sh.status = 0;
                 continue;
             }
-            if (one.rest.len != 0) sh.asked += 1;
+            if (one.rest.len != 0) sh.asked += 1 else sh.last = last;
             sh.pipeline(one.first) catch |err| {
                 if (one.rest.len != 0) sh.asked -= 1;
                 return err;
             };
             for (one.rest, 1..) |next, n| {
                 if (n == one.rest.len) sh.asked -= 1;
+                sh.last = last and n == one.rest.len;
                 if (next.both == (sh.status == 0)) sh.pipeline(next.pipeline) catch |err| {
                     if (n != one.rest.len) sh.asked -= 1;
                     return err;
@@ -180,6 +285,7 @@ pub const Shell = struct {
     }
 
     fn pipeline(sh: *Shell, p: ast.Pipeline) Stop!void {
+        if (p.not or p.commands.len != 1) sh.last = false;
         if (p.not) sh.asked += 1;
         defer if (p.not) {
             sh.asked -= 1;
@@ -198,6 +304,7 @@ pub const Shell = struct {
                         _ = c.close(e[0]);
                         move(e[1], 1);
                     }
+                    sh.last = true;
                     sh.leaveChild(sh.command(one));
                 }
                 if (in) |fd| _ = c.close(fd);
@@ -230,6 +337,7 @@ pub const Shell = struct {
         const pid = c.fork();
         if (pid < 0) sh.refuse("so many processes at once");
         if (pid == 0) {
+            sh.last = false;
             sh.traps = .empty;
             sh.background = .empty;
         }
@@ -246,10 +354,13 @@ pub const Shell = struct {
 
     fn command(sh: *Shell, one: *const ast.Command) Stop!void {
         sh.line = one.line;
-        if (one.kind == .simple) return sh.simple(one);
+        const last = sh.last;
+        sh.last = false;
+        if (one.kind == .simple) return sh.simple(one, last);
         if (one.kind == .function) {
             const f = one.kind.function;
-            try sh.functions.put(sh.a, f.name, f);
+            try sh.functions.put(keep, f.name, f);
+            sh.defined += 1;
             sh.status = 0;
             return;
         }
@@ -265,18 +376,27 @@ pub const Shell = struct {
                 sh.status = @intFromBool(!try sh.judge(x));
                 try sh.failed();
             },
-            .group => |all| try sh.list(all),
+            .group => |all| {
+                sh.last = last;
+                try sh.list(all);
+            },
             .subshell => |all| {
                 const pid = try sh.fork();
-                if (pid == 0) sh.leaveChild(sh.list(all));
+                if (pid == 0) {
+                    sh.last = true;
+                    sh.leaveChild(sh.list(all));
+                }
                 sh.status = wait(pid);
                 try sh.failed();
             },
             .cond => |x| {
                 for (x.branches) |b| {
-                    if (try sh.question(b.cond)) return sh.list(b.body);
+                    if (!try sh.question(b.cond)) continue;
+                    sh.last = last;
+                    return sh.list(b.body);
                 }
                 sh.status = 0;
+                sh.last = last;
                 try sh.list(x.last);
             },
             .loop => |x| {
@@ -291,7 +411,12 @@ pub const Shell = struct {
                 sh.status = status;
             },
             .each => |x| {
-                const words = if (x.words) |w| try sh.fields(w) else sh.args;
+                const words = if (x.words) |w| try sh.fields(w) else blk: {
+                    // The body may replace them.
+                    const copy = try sh.a.dupe(S, sh.args);
+                    for (copy) |*w| w.* = try sh.a.dupe(u8, w.*);
+                    break :blk copy;
+                };
                 sh.status = 0;
                 sh.loops += 1;
                 defer sh.loops -= 1;
@@ -408,7 +533,7 @@ pub const Shell = struct {
                         tool.put(ends[1], body) catch {};
                         c._exit(0);
                     }
-                    if (saved) |list_| list_.items[list_.items.len - 1].writer = pid else try sh.background.append(sh.a, pid);
+                    if (saved) |list_| list_.items[list_.items.len - 1].writer = pid else try sh.background.append(keep, pid);
                 }
                 _ = c.close(ends[1]);
                 move(ends[0], r.fd);
@@ -459,7 +584,7 @@ pub const Shell = struct {
         }
     }
 
-    fn simple(sh: *Shell, one: *const ast.Command) Stop!void {
+    fn simple(sh: *Shell, one: *const ast.Command, last: bool) Stop!void {
         const x = one.kind.simple;
         sh.substituted = false;
         const words = blk: {
@@ -503,17 +628,31 @@ pub const Shell = struct {
             sh.status = 1;
             return sh.failed();
         }
-        var kept: std.ArrayList(Kept) = .empty;
+        if (x.assigns.len != 0) sh.assigners += 1;
+        const by = sh.assigners;
         for (x.assigns) |v| {
             const value = try sh.assigned(v);
-            try kept.append(sh.a, .{ .name = v.name, .old = sh.vars.get(v.name) });
+            var old = try sh.take(v.name);
+            old.by = by;
+            try sh.locals.append(keep, old);
             try sh.set(v.name, value);
             sh.vars.getPtr(v.name).?.exported = true;
         }
         const special = for ([_]S{ ":", ".", "eval", "export", "readonly", "set", "shift", "unset", "return", "break", "continue", "exit", "trap" }) |w| {
             if (eql(w, name)) break true;
-        } else false;
-        defer if (!special or sh.bash) for (kept.items) |k| sh.back(k);
+        } else sh.functions.contains(name) and (sh.calls == 0 or sh.hasLocals());
+        defer if (x.assigns.len != 0) {
+            var i = sh.locals.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (sh.locals.items[i].by == by) sh.shown(sh.locals.orderedRemove(i), !special or sh.bash);
+            }
+        };
+        if (last and sh.traps.count() == 0 and !sh.functions.contains(name)) {
+            for (builtins) |b| {
+                if (eql(b[0], name)) break;
+            } else sh.start(words);
+        }
         try sh.call(words, false);
         // What the last command in a group or function said already went through here.
         return sh.failed();
@@ -524,8 +663,23 @@ pub const Shell = struct {
         return if (v.more) std.mem.concat(sh.a, u8, &.{ sh.get(v.name) orelse "", value }) else value;
     }
 
+    /// The `sh` of macOS keeps an assignment before a function also in a function that has a `local`.
+    fn hasLocals(sh: *Shell) bool {
+        for (sh.locals.items[sh.frame..]) |k| if (k.by == 0) return true;
+        return false;
+    }
+
+    fn shown(sh: *Shell, k: Kept, again: bool) void {
+        if (again) return sh.back(k);
+        if (k.old) |v| sh.bury(v.value) catch sh.finish(error.OutOfMemory);
+    }
+
     fn back(sh: *Shell, k: Kept) void {
-        if (k.old) |v| sh.vars.getPtr(k.name).?.* = v else _ = sh.vars.orderedRemove(k.name);
+        if (k.old) |old| {
+            const v = sh.slot(k.name) catch return sh.finish(error.OutOfMemory);
+            sh.bury(v.value) catch return sh.finish(error.OutOfMemory);
+            v.* = old;
+        } else sh.forget(k.name) catch sh.finish(error.OutOfMemory);
     }
 
     fn plain(w: ast.Word) ?S {
@@ -536,16 +690,22 @@ pub const Shell = struct {
         const name = words[0];
         if (!no_function) if (sh.functions.get(name)) |f| {
             const args = sh.args;
-            const locals = sh.locals.items.len;
+            const given = sh.given;
+            const frame = sh.frame;
+            sh.frame = sh.locals.items.len;
             const loops = sh.loops;
             sh.args = words[1..];
+            sh.given = &.{};
             sh.calls += 1;
             sh.loops = 0;
             defer {
+                sh.dropArgs() catch sh.finish(error.OutOfMemory);
+                sh.given = given;
                 sh.args = args;
                 sh.calls -= 1;
                 sh.loops = loops;
-                while (sh.locals.items.len > locals) sh.back(sh.locals.pop().?);
+                while (sh.locals.items.len > sh.frame) sh.back(sh.locals.pop().?);
+                sh.frame = frame;
             }
             sh.command(f.body) catch |err| if (err != error.Return) return err;
             return;
@@ -584,7 +744,7 @@ pub const Shell = struct {
         const options = for ([_]S{ "[", "echo", "expr", "false", "make", "printf", "test", "true" }) |name| {
             if (eql(p.name, name)) break false;
         } else true;
-        if (options and t.args.len == 1 and eql(t.args[0], "--version")) {
+        if (options and t.args.len == 1 and (eql(t.args[0], "--version") or eql(t.args[0], "--help"))) {
             t.say("illegal option -- -", .{});
             return 1;
         }
@@ -617,7 +777,7 @@ pub const Shell = struct {
 
     fn runs(a: tool.A, file: S) bool {
         const s = tool.stat(a, file) orelse return false;
-        return tool.isFile(s) and s.mode & 0o111 != 0;
+        return s.kind == .file and s.mode & 0o111 != 0;
     }
 
     /// Becomes the program. Only a fork of the shell calls it, or `exec`.
@@ -690,14 +850,14 @@ pub const Shell = struct {
                 for (sh.vars.values()) |*v| v.exported = false;
             } else if (eql(w, "-u") and i + 1 < words.len) {
                 i += 1;
-                _ = sh.vars.orderedRemove(words[i]);
+                try sh.forget(words[i]);
             } else if (std.mem.findScalar(u8, w, '=')) |at| {
-                try sh.vars.put(sh.a, w[0..at], .{ .value = w[at + 1 ..], .exported = true });
+                try sh.put(w[0..at], w[at + 1 ..], true);
             } else break;
         }
         if (i < words.len) {
             if (words[i].len != 0 and words[i][0] == '-') {
-                sh.why = try std.fmt.allocPrint(sh.a, "env {s}", .{words[i]});
+                sh.why = try std.fmt.allocPrint(keep, "env {s}", .{words[i]});
                 return error.Unsupported;
             }
             return sh.become(words[i..]);
@@ -975,6 +1135,7 @@ pub const Shell = struct {
         if (pid == 0) {
             _ = c.close(ends[0]);
             move(ends[1], 1);
+            sh.last = true;
             sh.leaveChild(sh.list(all));
         }
         _ = c.close(ends[1]);
@@ -1087,7 +1248,7 @@ fn option(sh: *Shell, x: u8, on: bool) bool {
 
 const builtins = [_]struct { S, *const fn (*Shell, []const S) Stop!u8 }{
     .{ ":", nothing },        .{ "declare", declare_ }, .{ "source", dot }, .{ ".", dot },         .{ "break", leaveLoop }, .{ "continue", nextTurn }, .{ "cd", cd },
-    .{ "command", command_ }, .{ "echo", echo },        .{ "eval", eval },  .{ "exit", exit },     .{ "export", export_ },  .{ "getopts", getopts },   .{ "hash", nothing },
+    .{ "command", command_ }, .{ "echo", echo },        .{ "eval", eval },  .{ "exit", exit },     .{ "export", export_ },  .{ "getopts", getopts },   .{ "hash", hash },
     .{ "kill", kill },        .{ "local", local },      .{ "read", read },  .{ "readonly", fix },  .{ "return", return_ },  .{ "set", set_ },          .{ "shift", shift },
     .{ "times", nothing },    .{ "trap", trap },        .{ "type", type_ }, .{ "ulimit", ulimit }, .{ "umask", umask },     .{ "unalias", nothing },   .{ "unset", unset },
     .{ "wait", wait_ },       .{ "alias", aliases },    .{ "pwd", pwd },
@@ -1098,7 +1259,7 @@ fn nothing(_: *Shell, _: []const S) Stop!u8 {
 }
 
 fn unsupported(sh: *Shell, comptime how: S, args: anytype) Stop {
-    sh.why = std.fmt.allocPrint(sh.a, how, args) catch return error.OutOfMemory;
+    sh.why = std.fmt.allocPrint(keep, how, args) catch return error.OutOfMemory;
     return error.Unsupported;
 }
 
@@ -1183,9 +1344,23 @@ fn cd(sh: *Shell, args: []const S) Stop!u8 {
 }
 
 fn here(sh: *Shell) Stop!S {
+    return try directory(sh.a) orelse sh.get("PWD") orelse "";
+}
+
+fn directory(a: tool.A) error{OutOfMemory}!?S {
     var buffer: [4096]u8 = undefined;
-    const p = c.getcwd(&buffer, buffer.len) orelse return sh.get("PWD") orelse "";
-    return sh.a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p))));
+    const p = c.getcwd(&buffer, buffer.len) orelse return null;
+    return try a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p))));
+}
+
+/// Programs are looked up anew each time, so only the question whether there is one is left of it.
+fn hash(sh: *Shell, args: []const S) Stop!u8 {
+    var code: u8 = 0;
+    for (args) |name| if (!eql(name, "-r") and where(sh, name) == null) {
+        sh.say("hash: {s}: not found", .{name});
+        code = 1;
+    };
+    return code;
 }
 
 fn pwd(sh: *Shell, _: []const S) Stop!u8 {
@@ -1286,9 +1461,7 @@ fn declare(sh: *Shell, args: []const S, comptime field: S) Stop!u8 {
             return 1;
         }
         if (at) |i| try sh.set(name, arg[i + 1 ..]);
-        const slot = try sh.vars.getOrPut(sh.a, name);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .value = null };
-        @field(slot.value_ptr, field) = true;
+        @field(try sh.slot(name), field) = true;
     }
     return 0;
 }
@@ -1310,9 +1483,9 @@ fn local(sh: *Shell, args: []const S) Stop!u8 {
         const at = std.mem.findScalar(u8, arg, '=');
         const name = arg[0 .. at orelse arg.len];
         if (name.len == 0 or name[0] == '-') return unsupported(sh, "local {s}", .{arg});
-        const old = sh.vars.get(name);
-        try sh.locals.append(sh.a, .{ .name = name, .old = old });
-        try sh.vars.put(sh.a, name, .{ .value = if (at) |i| arg[i + 1 ..] else null, .exported = if (old) |o| o.exported else false });
+        const old = try sh.take(name);
+        try sh.locals.append(keep, old);
+        try sh.put(name, if (at) |i| arg[i + 1 ..] else null, if (old.old) |v| v.exported else false);
     }
     return 0;
 }
@@ -1334,7 +1507,7 @@ fn set_(sh: *Shell, args: []const S) Stop!u8 {
     while (i < args.len) : (i += 1) {
         const w = args[i];
         if (eql(w, "--")) {
-            sh.args = args[i + 1 ..];
+            try sh.setArgs(args[i + 1 ..]);
             return 0;
         }
         if (w.len < 2 or (w[0] != '-' and w[0] != '+')) break;
@@ -1357,7 +1530,7 @@ fn set_(sh: *Shell, args: []const S) Stop!u8 {
         }
         for (w[1..]) |x| if (!option(sh, x, w[0] == '-')) return unsupported(sh, "set {s}", .{w});
     }
-    if (i < args.len) sh.args = args[i..];
+    if (i < args.len) try sh.setArgs(args[i..]);
     return 0;
 }
 
@@ -1376,7 +1549,7 @@ fn trap(sh: *Shell, args: []const S) Stop!u8 {
     for (if (drops and !eql(rest[0], "-")) rest else rest[1..]) |name| {
         // Nothing sends a script another signal.
         if (!eql(name, "0") and !eql(name, "EXIT")) continue;
-        if (drops) _ = sh.traps.swapRemove("EXIT") else try sh.traps.put(sh.a, "EXIT", rest[0]);
+        if (drops) _ = sh.traps.swapRemove("EXIT") else try sh.traps.put(keep, "EXIT", try keep.dupe(u8, rest[0]));
     }
     return 0;
 }
@@ -1386,7 +1559,15 @@ fn unset(sh: *Shell, args: []const S) Stop!u8 {
     for (args) |arg| {
         if (eql(arg, "-f")) functions = true else if (eql(arg, "-v")) functions = false else if (functions) _ = sh.functions.remove(arg) else {
             if (sh.vars.get(arg)) |v| if (v.fixed) return 1;
-            _ = sh.vars.orderedRemove(arg);
+            // What a caller has hidden is seen again.
+            var i = sh.frame;
+            while (i > 0) {
+                i -= 1;
+                if (!eql(sh.locals.items[i].name, arg)) continue;
+                sh.back(sh.locals.orderedRemove(i));
+                sh.frame -= 1;
+                break;
+            } else try sh.forget(arg);
         }
     }
     return 0;
@@ -1515,7 +1696,7 @@ fn getopts(sh: *Shell, args: []const S) Stop!u8 {
     at += 1;
     const found = std.mem.findScalar(u8, how, x);
     var name: S = try sh.a.dupe(u8, &.{x});
-    _ = sh.vars.orderedRemove("OPTARG");
+    try sh.forget("OPTARG");
     if (found == null or x == ':') {
         if (how[0] == ':') try sh.set("OPTARG", name) else sh.say("illegal option -- {s}", .{name});
         name = "?";

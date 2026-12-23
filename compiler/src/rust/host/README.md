@@ -16,14 +16,14 @@ environment. The child confines itself before loading the library, including
 its initializers. Commands and arbitrary executables have no grant.
 
 `Image.program` marks an image that is an executable with `main` instead of a
-library. macOS only. The worker applies the same profile, then replaces itself
+library. The worker applies the same rules, then replaces itself
 with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
 our shims, which only ask the driver, and what it compiled itself: see "Programs that a script starts". Memory,
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
-no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work; the clock (60 s) only ends one that
-sleeps for ever, so a loaded machine refuses nothing.
+no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
+nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.
@@ -103,7 +103,12 @@ is native code of its own either way, so it gains nothing:
 - the program keeps the profile: no network, the same files, no other program of the machine.
 - a setuid or setgid file is refused.
 - a run without shims has no such grant. Proc macros never have shims.
-Each of these is a case of the test "a script starts programs below its OUT_DIR". macOS only, as are the shims.
+Each of these is a case of the test "a script starts programs below its OUT_DIR" on macOS, and of `linux_acts.zig` on Linux.
+
+Random bytes: the output of a script may hold them, so two runs of one script may differ. `getentropy` answers in every
+profile. A script with the shims may also read `/dev/urandom` and `/dev/random`, by exact name and never to write, because
+libsodium aborts without them. No other device but `/dev/null`. The test "only a script with tools reads the random
+devices" holds each of these on macOS, `linux_acts.zig` on Linux.
 
 The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
 the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
@@ -120,6 +125,7 @@ the driver nothing:
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - its standard input is `/dev/null`. With none at all, Zig cannot become clang, so every bare `cc -E` and `cc -MM` fails
+- a list of dependencies (`-MD`, `-M`) leaves out the system headers, as `-MMD` does: the script cannot read them
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
 - it has its own limits (`Limits.tool` in `mod.zig`).
@@ -144,6 +150,29 @@ it says as an output for checking only: `Output.without` names the libraries, al
   (`include!`, `env!`) is the fault `missing_library`.
 - it cannot tell whether an installed library is new enough for the features that the crate asks for.
 
+## What refuses it on Linux
+
+No namespaces: Ubuntu since 23.10 keeps them from a program without an AppArmor profile, so they
+would work in CI and fail on a person's machine. Landlock (version 3, Linux 6.2) and seccomp need no
+right. A system without Landlock 3 runs no script: `GapLandlock`, from the worker. `linux_acts.zig` tries each row for
+real, once free and once confined, and `zig build test` runs it on both Linux machines of CI.
+
+| rule | by |
+|---|---|
+| read only sources, `OUT_DIR` and grants; also through links, `..` and `/proc` | Landlock |
+| write, truncate, make, move, link and remove only below `OUT_DIR` | Landlock |
+| start only programs that a grant names | Landlock; the loader is one, so libraries are granted by file |
+| learn nothing about other files (`stat`, `statx`, `access`, `readlink`, `chdir`) | seccomp asks the supervisor |
+| no file opened as a mere place (`O_PATH`), which Landlock does not judge | seccomp |
+| modes and times change only below `OUT_DIR`, never to setuid or setgid | seccomp asks the supervisor |
+| no signal outside the run | seccomp asks the supervisor, which is the reaper of the run |
+| no network, and no socket of any kind | seccomp |
+| no trace, foreign limits, namespace, mount, file in memory or `io_uring` | seccomp |
+
+The supervisor (`linux_answers.zig`) opens the named file itself and asks the system about what it
+opened, so a path that the guest changes meanwhile changes nothing. A directory above a granted one
+has the same answer on every machine, as on macOS.
+
 ## Corpus outputs
 
 `zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus` compiles and runs
@@ -160,7 +189,7 @@ compiling them.
 The compiler never loads a macro crate. Each becomes a program (`macros.zig`, `macro_program.rs`) that
 runs confined and opens one library, our bridge server (`src/macro_host_main.zig`, step `host-macros`).
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
-`macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
+On macOS `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 The program only opens the library, so a change of how macros run compiles none of them again.
 `bridge-<hash of the bridge's text>` in the store names the library that this checkout uses. The scheme does not
 have that text, so a checkout with a changed bridge finds all outputs. If its library is not there, a reader takes

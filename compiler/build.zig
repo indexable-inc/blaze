@@ -58,6 +58,9 @@ fn buildBlaze(b: *std.Build) void {
     const score_step = b.step("ladder-score", "Install the optimised, checked ladder that dev round runs");
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
     const user = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, lib, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .zig_lib_dir = lib, .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
+    // Compile steps without output consumers use -fno-emit-bin.
+    const check = b.step("check", "Typecheck blaze, the programs that scripts run in, and both test suites without linking");
+    confining(b, check, sources, target, optimize);
     const user_step = b.step("user", "Install the optimised, checked blaze that dev commands judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
@@ -92,10 +95,18 @@ fn buildBlaze(b: *std.Build) void {
         user_step.dependOn(&loaded.step);
         b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
+    if (target.result.os.tag == .linux) {
+        const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = .safe, .strip = true }) });
+        const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
+        const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
+        const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
+        parents.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/linux_shells.c") });
+        for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| user_step.dependOn(&b.addInstallArtifact(tool, .{}).step);
+        for ([_]*std.Build.Step.Compile{ macros, parents }) |library| user_step.dependOn(&b.addInstallArtifact(library, .{ .dest_dir = .{ .override = .bin } }).step);
+    }
 
     try_.addPassthruArgs();
 
-    // Compile steps without output consumers use -fno-emit-bin.
     const release = b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = b.graph.host, .optimize = .safe, .imports = &.{
         .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = b.graph.host }) },
         .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = b.graph.host }) },
@@ -106,7 +117,6 @@ fn buildBlaze(b: *std.Build) void {
     releasing.addPassthruArgs();
     b.step("release", "Make or test what a release holds").dependOn(&releasing.step);
 
-    const check = b.step("check", "Typecheck blaze and both test suites without linking");
     const dev_tests = devTool(b, target, &.{ dev_step, try_step, score_step, user_step, check });
     check.dependOn(dev_tests);
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
@@ -139,11 +149,13 @@ fn buildBlaze(b: *std.Build) void {
     gate.dependOn(&lists.step);
     gate.dependOn(dev_tests);
     gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
-    for ([_]std.Target.Query{
+    const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
-    }) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
+    };
+    for (systems) |query| confining(b, gate, sources, b.resolveTargetQuery(query), optimize);
+    for (systems) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
         const foreign = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{root})),
             .imports = &.{sources},
@@ -285,4 +297,15 @@ fn splitTool(b: *std.Build, target: std.Build.ResolvedTarget, digests: std.Build
         cc.addFileArg(dir.path(b, b.fmt("{d}.bc", .{i})));
     }
     return exe;
+}
+
+/// Type checks what a script and a macro run in, which no other program holds. These steps are apart from those that `user`
+/// installs, because one with a user of its output is also linked.
+fn confining(b: *std.Build, step: *std.Build.Step, sources: std.Build.Module.Import, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const os = target.result.os.tag;
+    if (os == .windows) return;
+    step.dependOn(&b.addExecutable(.{ .name = "host_tool_main", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = optimize, .link_libc = true }) }).step);
+    step.dependOn(&b.addLibrary(.{ .name = "macro_host_main", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = optimize, .link_libc = true }) }).step);
+    // That of macOS is worker.c.
+    if (os == .linux) step.dependOn(&b.addExecutable(.{ .name = "linux_worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = optimize }) }).step);
 }

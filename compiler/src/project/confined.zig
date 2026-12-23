@@ -1,6 +1,7 @@
 //! Runs a built program for a person: its streams, arguments and environment are theirs.
 //! It reads the system's libraries and its package, writes there and in a temporary folder of its own, starts no other
-//! program or process and reaches no other process. `May` says what else it is given.
+//! program or process and reaches no other process. `May` says what else it is given. What a test starts has the same
+//! confinement.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -13,10 +14,7 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
     switch (builtin.os.tag) {
         .macos => {},
         .linux => {
-            const version = 1;
-            const abi = linux.syscall3(.landlock_create_ruleset, 0, 0, version);
-            // The third is the first that keeps a program from truncating files.
-            if (linux.errno(abi) != .SUCCESS or abi < 3) return error.GapLandlock;
+            if (!rules.supported()) return error.GapLandlock;
         },
         else => return error.GapConfinedRunner,
     }
@@ -32,6 +30,9 @@ pub const May = struct {
     write: []const S = &.{},
     /// Addresses of the internet and of this machine, never a socket that is a file.
     net: bool = false,
+    /// For a test: the package's programs. It may start these and itself, is told where they are, and starts in its
+    /// package, all as with Cargo.
+    test_of: ?[]const S = null,
 };
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
@@ -48,10 +49,16 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     for (may.write) |p| try writes.append(a, try cwd.realPathFileAlloc(io, p, a));
     try writes.append(a, temp);
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
-    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net };
+    const starts: ?[]S = if (may.test_of) |given| try a.alloc(S, given.len) else null;
+    if (starts) |all| for (may.test_of.?, all) |p, *to| {
+        to.* = try cwd.realPathFileAlloc(io, p, a);
+        try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
+    };
+    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
+    const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
-        .macos => apple(a, io, whole, real, args, &env),
-        .linux => landlock(a, io, whole, real, args, &env),
+        .macos => apple(a, io, whole, home, real, args, &env),
+        .linux => landlock(a, io, whole, home, real, args, &env),
         else => error.GapConfinedRunner,
     };
 }
@@ -209,22 +216,30 @@ const internet =
     \\    (literal "/private/var/run/resolv.conf") (subpath "/private/etc/ssl"))
 ;
 
-fn apple(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
-    var rules = Io.Writer.Allocating.init(a);
+fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    var policy = Io.Writer.Allocating.init(a);
     var words: std.ArrayList(S) = .empty;
     // The profile's own package is the program: all folders are given below.
     try words.appendSlice(a, &.{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{real}) });
-    try rules.writer.writeAll(profile);
+    try policy.writer.writeAll(profile);
     // The last rule that fits decides. Nobody but its own package may change a program.
-    try rules.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
-    if (may.net) try rules.writer.writeAll(internet);
+    try policy.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
+    if (may.net) try policy.writer.writeAll(internet);
+    if (may.test_of) |programs| {
+        // Each process that it starts has these rules too.
+        try policy.writer.writeAll("\n(allow process-fork)\n(allow signal (target same-sandbox))");
+        for (programs, 0..) |p, i| {
+            try words.appendSlice(a, &.{ "-D", try std.fmt.allocPrint(a, "S{d}={s}", .{ i, p }) });
+            try policy.writer.print("\n(allow process-exec file-read* (literal (param \"S{d}\")))", .{i});
+        }
+    }
     inline for (.{ .{ may.read, "R", "file-read*" }, .{ may.write, "W", "file-read* file-write*" } }) |kind| for (kind[0], 0..) |p, i| {
         try words.appendSlice(a, &.{ "-D", try std.fmt.allocPrint(a, kind[1] ++ "{d}={s}", .{ i, p }) });
-        try rules.writer.print("\n(allow " ++ kind[2] ++ " (subpath (param \"" ++ kind[1] ++ "{d}\")))", .{i});
+        try policy.writer.print("\n(allow " ++ kind[2] ++ " (subpath (param \"" ++ kind[1] ++ "{d}\")))", .{i});
     };
-    try words.appendSlice(a, &.{ "-p", rules.written(), real });
+    try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
-    var child = try std.process.spawn(io, .{ .argv = words.items, .environ_map = env });
+    var child = try std.process.spawn(io, .{ .argv = words.items, .cwd = if (home) |p| .{ .path = p } else .inherit, .environ_map = env });
     defer child.kill(io);
     return switch (try child.wait(io)) {
         .exited => |code| code,
@@ -233,29 +248,10 @@ fn apple(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.proce
     };
 }
 
-/// What Landlock can refuse. The rights of its third version, which are the lowest 15 bits.
-const Rights = packed struct(u64) {
-    execute: bool = false,
-    write_file: bool = false,
-    read_file: bool = false,
-    read_dir: bool = false,
-    remove_dir: bool = false,
-    remove_file: bool = false,
-    make_char: bool = false,
-    make_dir: bool = false,
-    make_reg: bool = false,
-    make_sock: bool = false,
-    make_fifo: bool = false,
-    make_block: bool = false,
-    make_sym: bool = false,
-    refer: bool = false,
-    truncate: bool = false,
-    _: u49 = 0,
-
-    const all: u64 = (1 << 15) - 1;
-    const read: Rights = .{ .read_file = true, .read_dir = true };
-};
-const Grant = struct { path: [*:0]const u8, rights: Rights, required: bool = false };
+const rules = @import("../rust/host/linux_rules.zig");
+const Rights = rules.Rights;
+const Grant = rules.Grant;
+const Filter = rules.Filter;
 
 /// Every call that a program may make. No list names a socket, a new process, another process, a key,
 /// a mount, a trace or a ring of requests, which would go around this filter. Landlock does not see a
@@ -280,65 +276,28 @@ const calls =
     \\prctl arch_prctl
 ;
 
-/// Zig's own list of these does not compile.
-const architecture: u32 = switch (builtin.cpu.arch) {
-    .x86_64 => 0xC000003E,
-    .aarch64 => 0xC00000B7,
-    else => @compileError("no programs are built here"),
-};
-
-const Filter = extern struct {
-    code: u16,
-    yes: u8 = 0,
-    no: u8 = 0,
-    value: u32,
-
-    const load = 0x20; // BPF_LD | BPF_W | BPF_ABS
-    const equal = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
-    const any = 0x45; // BPF_JMP | BPF_JSET | BPF_K
-    const end = 0x06; // BPF_RET | BPF_K
-    const allow: Filter = .{ .code = end, .value = linux.SECCOMP.RET.ALLOW };
-    const deny: Filter = .{ .code = end, .value = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.PERM)) };
-    /// The low half of an argument.
-    fn argument(i: u32) Filter {
-        return .{ .code = load, .value = 16 + 8 * i };
-    }
-    /// Skips the next `skip` when the number is not this one.
-    fn call(number: linux.SYS, skip: u8) Filter {
-        return .{ .code = equal, .no = skip, .value = @intCast(@backingInt(number)) };
-    }
-};
+/// Whether a process may start others, and whether the kernel keeps their signals among them.
+const Starts = enum { none, silent, scoped };
 
 /// `pid` is the process that installs it.
-fn filter(a: A, pid: u32, net: bool) ![]const Filter {
+fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
     var out: std.ArrayList(Filter) = .empty;
-    try out.appendSlice(a, &.{
-        .{ .code = Filter.load, .value = 4 },
-        .{ .code = Filter.equal, .yes = 1, .value = architecture },
-        .{ .code = Filter.end, .value = linux.SECCOMP.RET.KILL_PROCESS },
-        .{ .code = Filter.load, .value = 0 },
-    });
-    @setEvalBranchQuota(200_000);
-    comptime var names = std.mem.tokenizeAny(u8, calls, " \n");
-    inline while (comptime names.next()) |name| {
-        // Arm64 never had the older ones.
-        if (!@hasField(linux.syscalls.X64, name) and !@hasField(linux.syscalls.Arm64, name)) @compileError("no system call " ++ name);
-        if (@hasField(linux.SYS, name)) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, name), 1), .allow });
-    }
+    try out.appendSlice(a, &rules.head);
+    try rules.each(a, &out, calls, .allow);
     if (net) {
         // One that is a file, or netlink, would reach other processes and the system.
         try out.appendSlice(a, &.{ Filter.call(.socket, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = linux.AF.INET }, .{ .code = Filter.equal, .no = 1, .value = linux.AF.INET6 }, .allow, .deny });
-        inline for (.{ .connect, .accept, .accept4, .bind, .listen, .getsockname, .getpeername, .getsockopt, .setsockopt, .sendto, .recvfrom, .sendmsg, .recvmsg, .sendmmsg, .recvmmsg, .shutdown, .socketpair }) |name| {
-            try out.appendSlice(a, &.{ Filter.call(name, 1), .allow });
-        }
+        try rules.each(a, &out, "connect accept accept4 bind listen getsockname getpeername getsockopt setsockopt sendto recvfrom sendmsg recvmsg sendmmsg recvmmsg shutdown socketpair", .allow);
     }
-    // A thread, not a process. `clone3` hides its flags in memory, and libc knows how to do without it.
-    try out.appendSlice(a, &.{
-        Filter.call(.clone3, 1),                                       .{ .code = Filter.end, .value = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.NOSYS)) },
-        Filter.call(.clone, 4),                                        .argument(0),
-        .{ .code = Filter.any, .no = 1, .value = linux.CLONE.THREAD }, .allow,
-        .deny,
-    });
+    // `clone3` hides its flags in memory, and libc knows how to do without it.
+    try rules.each(a, &out, "clone3", Filter.refuse(.NOSYS));
+    if (starts == .none) {
+        // A thread, not a process.
+        try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .no = 1, .value = linux.CLONE.THREAD }, .allow, .deny });
+    } else {
+        try rules.each(a, &out, "fork vfork setpgid setsid", .allow);
+        try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .yes = 1, .value = rules.namespaces }, .allow, .deny });
+    }
     // Characters put into the terminal would be read by the shell.
     try out.appendSlice(a, &.{
         Filter.call(.ioctl, 5), .argument(1),
@@ -349,7 +308,7 @@ fn filter(a: A, pid: u32, net: bool) ![]const Filter {
     });
     // The limits of 0 are its own, but a signal to 0 reaches the compiler too.
     try out.appendSlice(a, &.{ Filter.call(.prlimit64, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = 0 }, .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
-    inline for (.{ .kill, .tgkill }) |number| {
+    if (starts == .scoped) try rules.each(a, &out, "kill tgkill", .allow) else inline for (.{ .kill, .tgkill }) |number| {
         try out.appendSlice(a, &.{ Filter.call(number, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
     }
     // Without a path it changes an open file.
@@ -365,9 +324,9 @@ fn filter(a: A, pid: u32, net: bool) ![]const Filter {
 
 /// Where the child failed before it became the program.
 const Failure = extern struct { step: Step, number: u32 };
-const Step = enum(u32) { rules, path, privileges, landlock, filter, start };
+const Step = rules.Step;
 
-fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
     const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
     argv[0] = try a.dupeSentinel(u8, real, 0);
     for (argv[1..], args) |*to, from| to.* = try a.dupeSentinel(u8, from, 0);
@@ -399,19 +358,19 @@ fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.pr
         .{ .path = "/dev/random", .rights = .{ .read_file = true } },
         .{ .path = "/dev/urandom", .rights = .{ .read_file = true } },
     });
-    if (may.net) {
-        for ([_][*:0]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services" }) |p| try grants.append(a, .{ .path = p, .rights = .{ .read_file = true } });
-        for ([_][*:0]const u8{ "/etc/ssl", "/etc/pki", "/etc/ca-certificates" }) |p| try grants.append(a, .{ .path = p, .rights = .read });
-    }
+    if (may.net) for ([_][*:0]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services", "/etc/ssl", "/etc/pki", "/etc/ca-certificates" }) |p| try grants.append(a, .{ .path = p, .rights = .read });
     inline for (.{ .{ may.read, Rights.read }, .{ may.write, own } }) |kind| for (kind[0]) |p| {
-        var rights: Rights = kind[1];
-        // The kernel refuses the rights of a folder on a file.
-        if ((try Io.Dir.cwd().statFile(io, p, .{})).kind != .directory) rights = .{ .read_file = true, .write_file = rights.write_file, .truncate = rights.truncate };
-        try grants.append(a, .{ .path = try a.dupeSentinel(u8, p, 0), .rights = rights, .required = true });
+        try grants.append(a, .{ .path = try a.dupeSentinel(u8, p, 0), .rights = kind[1], .required = true });
     };
+    if (may.test_of) |programs| for (programs) |p| {
+        try grants.append(a, .{ .path = try a.dupeSentinel(u8, p, 0), .rights = .{ .execute = true, .read_file = true }, .required = true });
+    };
+    // Before Linux 6.12 a test cannot end what it starts: the kernel would let it reach every process of the person.
+    const starts: Starts = if (may.test_of == null) .none else if (rules.scopes()) .scoped else .silent;
+    const at: ?[*:0]const u8 = if (home) |p| try a.dupeSentinel(u8, p, 0) else null;
     // The child knows its number, and then writes it over this one.
     const unknown = std.math.maxInt(u32);
-    const program = try a.dupe(Filter, try filter(a, unknown, may.net));
+    const program = try a.dupe(Filter, try filter(a, unknown, may.net, starts));
     // The child allocates nothing.
     const environ = try env.createPosixBlock(a, .{});
 
@@ -419,7 +378,7 @@ fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.pr
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
     const forked = linux.fork();
-    if (forked == 0) become(report[1], grants.items, program, unknown, argv, environ.slice.ptr);
+    if (forked == 0) become(report[1], at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
     const pid: linux.pid_t = @intCast(forked);
@@ -450,7 +409,7 @@ fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.pr
 }
 
 /// Only system calls: no other thread of the compiler lives here, and one may have held a lock.
-fn become(report: linux.fd_t, grants: []const Grant, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
+fn become(report: linux.fd_t, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
     const Report = struct {
         to: linux.fd_t,
         fn check(r: @This(), step: Step, result: usize) usize {
@@ -462,20 +421,11 @@ fn become(report: linux.fd_t, grants: []const Grant, program: []Filter, unknown:
         }
     };
     const r: Report = .{ .to = report };
-    const handled: u64 = Rights.all;
-    const rules = r.check(.rules, linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), @sizeOf(u64), 0));
-    for (grants) |g| {
-        const opened = linux.open(g.path, .{ .PATH = true, .CLOEXEC = true }, 0);
-        if (!g.required and linux.errno(opened) == .NOENT) continue;
-        // The kernel reads twelve bytes, without padding.
-        var rule: [12]u8 = undefined;
-        std.mem.writeInt(u64, rule[0..8], @bitCast(g.rights), .native);
-        std.mem.writeInt(i32, rule[8..12], @intCast(r.check(.path, opened)), .native);
-        const beneath = 1;
-        _ = r.check(.path, linux.syscall4(.landlock_add_rule, rules, beneath, @intFromPtr(&rule), 0));
+    if (home) |p| _ = r.check(.path, linux.chdir(p));
+    switch (rules.landlock(grants, scoped)) {
+        .done => {},
+        .failed => |f| _ = r.check(f.step, f.result),
     }
-    _ = r.check(.privileges, linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0));
-    _ = r.check(.landlock, linux.syscall2(.landlock_restrict_self, rules, 0));
     // What the compiler has open is not the program's.
     _ = r.check(.filter, linux.close_range(3, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = true }));
     const pid: u32 = @intCast(linux.getpid());
@@ -493,7 +443,7 @@ test "rust.check the filter of a confined program answers each call" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const program = try filter(arena.allocator(), 77, false);
+    const program = try filter(arena.allocator(), 77, false, .none);
     const allow = linux.SECCOMP.RET.ALLOW;
     const refused = Filter.deny.value;
     for ([_]struct { linux.SYS, [2]u64, u32 }{
@@ -521,26 +471,33 @@ test "rust.check the filter of a confined program answers each call" {
     }) |row| {
         var data: [16]u32 = @splat(0);
         data[0] = @intCast(@backingInt(row[0]));
-        data[1] = architecture;
+        data[1] = rules.architecture;
         for (row[1], 0..) |argument, i| {
             data[4 + 2 * i] = @truncate(argument);
             data[5 + 2 * i] = @intCast(argument >> 32);
         }
-        var at: usize = 0;
-        var word: u32 = 0;
-        const answer = while (true) : (at += 1) {
-            const f = program[at];
-            switch (f.code) {
-                Filter.load => word = data[f.value / 4],
-                Filter.equal => at += if (word == f.value) f.yes else f.no,
-                Filter.any => at += if (word & f.value != 0) f.yes else f.no,
-                Filter.end => break f.value,
-                else => return error.InvalidFilter,
-            }
-        };
+        const answer = try rules.judge(program, data);
         t.expectEqual(row[2], answer) catch |err| {
             std.debug.print("{t} {any}\n", .{ row[0], row[1] });
             return err;
         };
+    }
+    for ([_]Starts{ .silent, .scoped }) |starts| {
+        const tests = try filter(arena.allocator(), 77, false, starts);
+        for ([_]struct { linux.SYS, u64, u32 }{
+            .{ .clone, linux.CLONE.VM | linux.CLONE.VFORK, allow },
+            .{ .clone, linux.CLONE.NEWUSER, refused },
+            .{ .clone, linux.CLONE.VM | linux.CLONE.NEWNET, refused },
+            .{ .kill, 77, allow },
+            .{ .kill, 78, if (starts == .scoped) allow else refused },
+            .{ .socket, 2, refused },
+            .{ .ptrace, 0, refused },
+        }) |row| {
+            var data: [16]u32 = @splat(0);
+            data[0] = @intCast(@backingInt(row[0]));
+            data[1] = rules.architecture;
+            data[4] = @truncate(row[1]);
+            try t.expectEqual(row[2], try rules.judge(tests, data));
+        }
     }
 }

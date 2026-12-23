@@ -8,6 +8,7 @@ const enc = aarch64.enc;
 const thread_site = @import("x86_64/module.zig").thread_site;
 const ssa = @import("../ir/ssa/mod.zig");
 const elf = std.elf;
+const glibc = @import("glibc.zig");
 
 pub const DataPointer = @import("common.zig").DataPointer;
 const Tables = @import("unwind_tables.zig").Tables;
@@ -373,6 +374,8 @@ const Section = enum {
     dynstr,
     dynsym,
     hash,
+    versym,
+    verneed,
     rela,
     start,
     text,
@@ -397,6 +400,8 @@ const Section = enum {
             .dynstr => .{ .name = ".dynstr", .kind = elf.SHT_STRTAB },
             .dynsym => .{ .name = ".dynsym", .kind = elf.SHT_DYNSYM, .entry = 24, .link = .dynstr },
             .hash => .{ .name = ".hash", .kind = elf.SHT_HASH, .entry = 4, .link = .dynsym },
+            .versym => .{ .name = ".gnu.version", .kind = elf.SHT_GNU_VERSYM, .entry = 2, .link = .dynsym },
+            .verneed => .{ .name = ".gnu.version_r", .kind = elf.SHT_GNU_VERNEED, .link = .dynstr },
             .rela => .{ .name = ".rela.dyn", .kind = elf.SHT_RELA, .entry = 24, .link = .dynsym },
             .start => .{ .name = ".start", .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR },
             .text => .{ .name = ".text", .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR },
@@ -511,11 +516,15 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const imports = if (linked) input.extern_syms.len + 1 else 0;
     var strings: std.ArrayList(u8) = .empty;
     defer strings.deinit(a);
-    const Symbol = struct { name: u32, weak: bool };
+    const Symbol = struct { name: u32, weak: bool, version: ?usize };
     const symbols = try a.alloc(Symbol, imports);
     defer a.free(symbols);
     var tags: std.ArrayList([2]u64) = .empty;
     defer tags.deinit(a);
+    // Of a row of `glibc.rows` that an import means: where its two names are.
+    const Meant = struct { file: u32, name: u32 };
+    var meant: [glibc.rows.len]?Meant = @splat(null);
+    var versions: usize = 0;
     if (linked) {
         try strings.append(a, 0);
         for (libraries) |library| {
@@ -530,8 +539,17 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
             if (import.library != null) return error.UnsupportedLibrary;
             if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
-            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak };
+            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak, .version = glibc.row(machine == .aarch64, import.name) };
             try strings.print(a, "{s}\x00", .{import.name});
+        }
+        for (symbols) |symbol| {
+            const row = symbol.version orelse continue;
+            if (meant[row] != null) continue;
+            const version = glibc.rows[row].version;
+            const file: u32 = @intCast(strings.items.len);
+            try strings.print(a, "{s}\x00{s}\x00", .{ version.file, version.name });
+            meant[row] = .{ .file = file, .name = @intCast(file + version.file.len + 1) };
+            versions += 1;
         }
     }
 
@@ -548,6 +566,10 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try l.add(.dynstr, strings.items.len, 1);
         try l.add(.dynsym, 24 * (imports + 1), 8);
         try l.add(.hash, 4 * (imports + 4), 4);
+        if (versions != 0) {
+            try l.add(.versym, 2 * (imports + 1), 2);
+            try l.add(.verneed, 32 * versions, 8);
+        }
         try l.add(.rela, 24 * (imports + bound), 8);
     }
     var start: Start = .{ .tls = tls, .libc = if (linked) base else null };
@@ -566,6 +588,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
     if (linked) {
         const fixed = 9;
+        const versioned = [_][2]u64{ .{ elf.DT_VERSYM, l.address(.versym) }, .{ elf.DT_VERNEED, l.address(.verneed) }, .{ elf.DT_VERNEEDNUM, versions } };
+        if (versions != 0) try tags.appendSlice(a, &versioned);
         try l.add(.got, 8 * imports, 8);
         try l.add(.dynamic, 16 * (tags.items.len + fixed), 8);
         try tags.appendSlice(a, &[fixed][2]u64{
@@ -672,6 +696,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             // The first symbol that is not local.
             @as(u32, switch (s) {
                 .dynsym => 1,
+                .verneed => @intCast(versions),
                 .symtab => @intCast(input.functions.len + 1),
                 else => 0,
             }),
@@ -711,6 +736,21 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         for (symbols, 0..) |symbol, i| {
             record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) }); // no type
             record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
+        }
+        if (versions != 0) {
+            // 0 and 1 are taken: a symbol of this image, and one without a version.
+            const first = 2;
+            for (symbols, 1..) |symbol, i| put(u16, b, l.at(.versym) + 2 * i, if (symbol.version) |row| @intCast(first + row) else 1);
+            var written: usize = 0;
+            for (meant, glibc.rows, first..) |m, row, index| {
+                const names_at = m orelse continue;
+                written += 1;
+                record(b, l.at(.verneed) + 32 * (written - 1), .{
+                    // One file with one version, and where the next is.
+                    @as(u16, 1),        @as(u16, 1), names_at.file,             @as(u32, 16),  @as(u32, if (written == versions) 0 else 32),
+                    row.version.hash(), @as(u16, 0), @as(u16, @intCast(index)), names_at.name, @as(u32, 0),
+                });
+            }
         }
         for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
     }
