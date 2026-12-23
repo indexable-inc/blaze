@@ -1,12 +1,12 @@
 //! Check the complete session before mono selects the new statements. The source is in memory.
 //! In particular, a module or include! in a cell cannot read the compiler's files.
 const std = @import("std");
-const check = @import("check.zig");
-const mono = @import("mono/mod.zig");
-const names = @import("names/crate.zig");
-const cfg = @import("names/cfg.zig");
-const report = @import("../project/report.zig");
-const Library = @import("../project/library.zig").Library;
+const check = @import("../rust/check.zig");
+const mono = @import("../rust/mono/mod.zig");
+const names = @import("../rust/names/crate.zig");
+const cfg = @import("../rust/names/cfg.zig");
+const report = @import("report.zig");
+const Library = @import("library.zig").Library;
 const executable = @import("../codegen/executable.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -68,7 +68,7 @@ pub const Base = struct {
         base.arena = .init(backing);
         errdefer base.arena.deinit();
         const a = base.arena.allocator();
-        base.lib = try Library.open(a, backing, io, try @import("session.zig").pinned(a), .own, null, null);
+        base.lib = try Library.open(a, backing, io, try @import("../rust/session.zig").pinned(a), .own, null, null);
         errdefer base.lib.close();
         _ = try base.lib.index(a, backing, 1);
         return base;
@@ -88,7 +88,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
     defer front.lane.deinit();
     var flags: std.ArrayList(S) = .empty;
     var values: std.ArrayList(cfg.Value) = .empty;
-    for (try @import("package/cfg.zig").flags(lib.triple, .target)) |flag| {
+    for (try @import("../rust/package/cfg.zig").flags(lib.triple, .target)) |flag| {
         if (std.mem.indexOfScalar(u8, flag, '=')) |i| {
             try values.append(a, .{ .key = flag[0..i], .value = std.mem.trim(u8, flag[i + 1 ..], "\"") });
         } else try flags.append(a, flag);
@@ -105,7 +105,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
         .cfg = .{ .flags = flags.items, .values = values.items },
     });
     var db = try front.queries(1);
-    defer @import("body/stored.zig").dismiss(&db);
+    defer @import("../rust/body/stored.zig").dismiss(&db);
     if (root.table.resolve(root.table.root, .values, &.{try root.intern("__blaze_body")}, .scope)) |found| {
         if (found.unresolved == 0 and found.res == .def) db.session_body = found.res.def;
     }
@@ -124,7 +124,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
         return faults;
     }
     var hits: usize = 0;
-    var image = try @import("mono/native.zig").compile(a, io, dir, .aarch64_macos, &out.module, &hits);
+    var image = try @import("../rust/mono/native.zig").compile(a, io, dir, .aarch64_macos, &out.module, &hits);
     defer image.deinit(a);
     try executable.writeCell(&image, a, io, path, out.entry);
     return &.{};

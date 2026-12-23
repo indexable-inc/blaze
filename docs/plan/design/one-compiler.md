@@ -16,9 +16,8 @@ This is a source and manifest inventory. A clean build with the old sources abse
 ## Separate shared crates from the compiler
 
 - `Cargo.toml:3–7,54,380,400,542` includes every crate except explicit exclusions, gives scripts
-  workspace membership and resolves local paths. `apps/Cargo.toml:3,299,301` has a second set
-  of members and paths. Remove compiler members, profile overrides and dependency entries together.
-  Regenerate both locks and check both workspaces. Check optional, example and test dependencies
+  workspace membership and resolves local paths. Remove compiler members, profile overrides and dependency entries together.
+  Regenerate the lock and check the workspace. Check optional, example and test dependencies
   before classifying an apparently unused crate.
 - `crates/blaze-std/Cargo.toml:34,71` builds bstd with `blaze-comptime` and `blaze-report`.
   Reflection re-exports the former at `crates/blaze-std/src/reflect.rs:246–248`.

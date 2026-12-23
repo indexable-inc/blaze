@@ -1,8 +1,8 @@
 //! One outstanding module at a time. The host commits only after the entry
 //! returned zero in a process it can keep. Failed children own all their writes.
 const std = @import("std");
-const cell = @import("mono/cell.zig");
-const source = @import("live_source.zig");
+const cell = @import("../rust/mono/cell.zig");
+const source = @import("../rust/live_source.zig");
 const driver = @import("live_build.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -133,7 +133,7 @@ pub const Session = struct {
                 return .{ .faults = faults };
             };
             var plan: cell.Cell = .{ .before = before };
-            var product: @import("mono/mod.zig").Product = .{ .cell = &plan };
+            var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan };
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io);
             const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path);
             if (errors.len != 0) {
