@@ -357,8 +357,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
     if (std.mem.eql(u8, name, "include_str")) {
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
         const path = try part(c, scope, p, v, begin, last, depth + 1, false);
-        const file = try location(c, v.buffer, first, "file");
-        const included = try readInclude(c.a, c.options.read, file, path, false);
+        const included = try readInclude(c.a, c.options.read, (try position(c, v.buffer, first)).text.file, path, false);
         try c.raw.append(c.a, included.file);
         const source = included.source;
         var h = std.crypto.hash.Blake3.init(.{});

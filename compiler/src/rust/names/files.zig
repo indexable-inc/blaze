@@ -54,8 +54,9 @@ fn spell(scratch: A, t: *const tree.Tree, tokens: *Tokens, symbols: *tt.Symbols,
         if (t.tag(node) == .doc) marked.set(@backingInt(t.token(node)));
     }
     const text = @constCast(tokens.text.all);
+    const source = @import("../syntax/source.zig");
     for (left.items) |i| {
-        if (!marked.isSet(i)) text[i] = try symbols.intern(@import("../syntax/source.zig").comment(src, tokens.starts.?.at(i)));
+        if (!marked.isSet(i)) text[i] = try source.intern(scratch, symbols, source.comment(src, tokens.starts.?.at(i)));
     }
 }
 
