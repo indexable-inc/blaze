@@ -170,6 +170,55 @@ fn ratio(w: *Io.Writer, from: f64, to: f64) !void {
     try w.print(", {s}{d:.1}%", .{ if (percent >= 0) "+" else "", percent });
 }
 
+/// Functions that were ok on the code rung of one crate and have no row of any kind there now: nothing asked for their code.
+const Unasked = struct {
+    /// Ok on the code rung of some crate now, or in the old score of a crate that the new one was not asked about.
+    somewhere: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Those of other crates that still have code in the score of some crate.
+    others: usize = 0,
+
+    fn init(a: A, old: *const ledger.Table, new: *const ledger.Table) !Unasked {
+        var u: Unasked = .{};
+        for (std.enums.values(ledger.Group)) |group| {
+            const now = new.getPtrConst(group);
+            for (now.values()) |*root| for (root.rows.ok.getPtrConst(.code).items) |key| try u.somewhere.put(a, key, {});
+            for (old.getPtrConst(group).keys(), old.getPtrConst(group).values()) |name, *root| if (!now.contains(name)) {
+                for (root.rows.ok.getPtrConst(.code).items) |key| try u.somewhere.put(a, key, {});
+            };
+        }
+        return u;
+    }
+
+    /// How many have no code in any crate now. A crate that stopped or waits has rows that say so.
+    fn count(u: *Unasked, a: A, w: *Io.Writer, name: S, before: *const ledger.Root, root: *const ledger.Root) !usize {
+        for ([_]*const ledger.Root{ before, root }) |x| if (!x.cells.getPtrConst(.code).measured) return 0;
+        // Each system has a library of its own, so other functions are asked for.
+        if (!std.mem.eql(u8, before.system, root.system)) {
+            const names = [_]S{ before.system, root.system };
+            try w.print("OTHER SYSTEM {s}: {s} -> {s}, so which functions have code is not compared\n", .{ name, if (names[0].len == 0) "this one" else names[0], if (names[1].len == 0) "this one" else names[1] });
+            return 0;
+        }
+        var bad: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for (root.rows.bad.items) |row| {
+            if (row.path.len == 0) return 0;
+            try bad.put(a, row.key, {});
+        }
+        var nowhere: std.ArrayList(u64) = .empty;
+        var own: usize = 0;
+        for (before.rows.ok.getPtrConst(.code).items) |key| {
+            if (root.rows.has(.code, key) or bad.contains(key)) continue;
+            if (!u.somewhere.contains(key)) try nowhere.append(a, key) else if (root.rows.has(.items, key)) own += 1 else u.others += 1;
+        }
+        if (own != 0) try w.print("ELSEWHERE {s}: {d} of its functions have code only in the score of another crate now\n", .{ name, own });
+        if (nowhere.items.len != 0) {
+            try w.print("NO CODE {s}: {d} functions that were ok on the code rung have no code in any crate now, keys", .{ name, nowhere.items.len });
+            for (nowhere.items[0..@min(nowhere.items.len, 3)]) |key| try w.print(" {x}", .{key});
+            try w.writeByte('\n');
+        }
+        return nowhere.items.len;
+    }
+};
+
 /// True when anything got worse. The new score of a `part` was asked about some crates only, and one that it has not is no loss.
 pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table, part: bool) !bool {
     var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
@@ -177,6 +226,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
     var gained: usize = 0;
     var unloaded: usize = 0;
     var skipped: usize = 0;
+    var unasked: Unasked = try .init(a, old, new);
     for (std.enums.values(ledger.Group)) |group| {
         const now = new.getPtrConst(group);
         for (old.getPtrConst(group).keys(), old.getPtrConst(group).values()) |name, *before| {
@@ -230,7 +280,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
                 for (before.rows.ok.getPtrConst(.items).items) |key| here += @intFromBool(!root.rows.has(.items, key) and !bad.contains(key));
             }
             if (here != 0) try w.print("GONE {s}: {d} items that were ok no longer exist\n", .{ name, here });
-            gone += here;
+            gone += here + try unasked.count(a, w, name, before, root);
         }
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
@@ -239,6 +289,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
         totals.getPtr(c.change).* += c.n;
         try c.print(w);
     }
+    if (unasked.others != 0) try w.print("ELSEWHERE: {d} times a function of another crate has no code in a crate's score and still has it in one of the others\n", .{unasked.others});
     try work(w, old, new);
     if (totals.get(.unknown) != 0) try w.print("compare: {d} are not ok on a rung that the old score did not measure, and it cannot say whether they were: score the old compiler with the same --rung\n", .{totals.get(.unknown)});
     try w.print("compare: {d} lost, {d} gap->wrong, {d} waiting on those, {d} gone, {d} crates unloaded; {d} newly ok\n", .{ totals.get(.lost), totals.get(.accused), totals.get(.waits), gone, unloaded, gained });
@@ -389,6 +440,49 @@ test "rust.session compare asks a later rung about one that the old score did no
         errdefer std.debug.print("{s}", .{out.written()});
         try t.expectEqual(case[2], try print(a, &out.writer, &tables[0], &tables[1], true));
         try t.expect(std.mem.indexOf(u8, out.written(), case[3]) != null);
+    }
+}
+
+test "rust.session compare names a function that nothing asks for code any more" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad = struct {
+        fn of(path: S) ledger.Row {
+            return .{ .key = 1, .rung = .flow, .mark = .gap, .path = path, .reason = "r" };
+        }
+    }.of;
+    // Crate c owns 1 and had code for 1 and 2. What c has now, what d has, and whether d was scored.
+    for ([_]struct { ok: []const u64, bad: ?ledger.Row = null, d: []const u64 = &.{}, scored: bool = true, system: S = "", fails: bool, says: S, not: S }{
+        .{ .ok = &.{ 1, 2 }, .fails = false, .says = " 0 gone", .not = "ELSEWHERE" },
+        .{ .ok = &.{2}, .fails = true, .says = "NO CODE c: 1 functions that were ok on the code rung have no code in any crate now, keys 1\n", .not = "ELSEWHERE" },
+        .{ .ok = &.{2}, .d = &.{1}, .fails = false, .says = "ELSEWHERE c: 1 of its functions", .not = "NO CODE" },
+        .{ .ok = &.{1}, .d = &.{2}, .fails = false, .says = "ELSEWHERE: 1 times", .not = "NO CODE" },
+        .{ .ok = &.{1}, .fails = true, .says = " 1 gone", .not = "ELSEWHERE" },
+        .{ .ok = &.{1}, .scored = false, .fails = false, .says = "ELSEWHERE: 1 times", .not = "NO CODE" },
+        .{ .ok = &.{2}, .bad = bad("c::f"), .fails = true, .says = "1 lost, 0 gap->wrong, 0 waiting on those, 0 gone", .not = "NO CODE" },
+        .{ .ok = &.{2}, .system = "x", .fails = false, .says = "OTHER SYSTEM c: this one -> x", .not = "NO CODE" },
+        .{ .ok = &.{}, .bad = bad(""), .fails = true, .says = "1 lost, 0 gap->wrong, 0 waiting on those, 0 gone", .not = "NO CODE" },
+    }) |case| {
+        var tables: [2]ledger.Table = @splat(.initFill(.empty));
+        for (&tables, [_][2][]const u64{ .{ &.{ 1, 2 }, &.{2} }, .{ case.ok, case.d } }, 0..) |*table, oks, new| for ([_]S{ "c", "d" }, oks, 0..) |name, ok, d| {
+            if (new == 1 and d == 1 and !case.scored) continue;
+            // What d had is only of interest where d is not scored again.
+            if (new == 0 and d == 1 and case.scored) continue;
+            var root: ledger.Root = .{ .dir = "/x", .system = if (new == 1) case.system else "" };
+            for ([_]Rung{ .names, .items, .flow, .code }) |rung| root.cells.getPtr(rung).measured = true;
+            if (d == 0) try root.rows.ok.getPtr(.items).append(a, 1);
+            if (d == 0 and new == 0) try root.rows.ok.getPtr(.flow).append(a, 1);
+            try root.rows.ok.getPtr(.code).appendSlice(a, ok);
+            if (new == 1 and d == 0) if (case.bad) |row| try root.rows.bad.append(a, row);
+            try table.getPtr(.corpus).put(a, name, root);
+        };
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        try t.expectEqual(case.fails, try print(a, &out.writer, &tables[0], &tables[1], !case.scored));
+        try t.expect(std.mem.indexOf(u8, out.written(), case.says) != null);
+        try t.expect(std.mem.indexOf(u8, out.written(), case.not) == null);
     }
 }
 
