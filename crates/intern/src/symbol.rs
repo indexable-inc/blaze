@@ -435,7 +435,7 @@ mod tests {
         }
     }
 
-    /// The names the coordinator named, and the most frequent of `library/` and `harness/`,
+    /// The names the coordinator named, and the most frequent of `library/` and `tools/harness/`,
     /// are fixed symbols.
     #[test]
     fn common_names_are_compiled_in() {

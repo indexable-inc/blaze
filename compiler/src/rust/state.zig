@@ -482,7 +482,5 @@ pub const Gap = error{
     UnsupportedTargetPredicate,
     UnsupportedTraitAliasGoal,
     UnsupportedVector,
-    UnsupportedWindowsDependencyGrant,
-    UnsupportedWindowsMacroInput,
     UnsupportedWorkspaceGlob,
 };

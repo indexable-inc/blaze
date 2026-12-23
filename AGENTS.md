@@ -1,82 +1,125 @@
 # Blaze
 
-Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once. Find pages via `dev docs WORD...` (`--summary` first for details). Query facts with `blaze know <path|words>`.
+Start each task with the [blaze skill](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once.
+Ask before you search: `blaze know <path|words>` for facts, `dev docs WORD...` for pages (`--summary` first for details).
+
+## Ideal
+
+**The fewest bits of intent in, the best machine code out, for any program.** [Why](docs/philosophy.md#the-goal).
+
+- Count every token a model spends until the program is right: reading, writing, each error, each retry.
+- Never leave out what changes the answer, the safety or a resource limit.
+- Put everything else in a shared layer. **bstd** holds known algorithms, tuned and verified, under names a model would guess. The **language** says what, not how, and keeps facts (ownership, bounds) for the optimizer. The **optimizer** turns plain composition into expert code.
+- Design language, bstd and optimizer as one. The idiomatic form must be the form that the optimizer compiles best. A new feature or call says which fact it hands to the optimizer or which freedom it leaves (order, layout, evaluation), has a test on the emitted code, and costs nothing over the hand-written version. Never add a second, uglier spelling that is faster: teach the optimizer the normal one.
+- Judge a change by two numbers: tokens, and distance from the best known version of the same work on the same input. Lower one without raising the other.
+- When a program is too long or too slow, do not patch it. Fix the missing call, lost fact or missing rewrite once, and keep the short program as the test.
 
 ## Audience
 
-All internal Markdown, memory, code, comments, tests and tools serve LLM maintainers. Minimize tokens to locate, change and verify.
-- One home per concept ([homes](tools/homes.txt) before adding), one unique searchable name. Comments only for why, invariants and traps.
-- Cut generic knowledge and repetition. Each instruction must change behavior. Checkable claims → `agents/know.md` with checks. Tool output short, stable, complete, next command included.
-- Judge language, API and tool designs by the model that writes and reads them, in replies too. Typing comfort, looks and editor completion are no argument. Order: [what a model needs](docs/philosophy.md#10-design-the-language-for-models).
-- Plain human prose only on human surfaces (README, [user guides](docs/README.md), diagnostics, issues, PRs, replies).
+Models read and maintain everything internal. Spend the fewest tokens to find, change and verify it.
 
-## Map
-
-- `pkgs/NAME/package.bl` → [Blazepkgs](.agents/skills/blazepkgs/SKILL.md). Validate with `zig run compiler/catalog.zig`.
-- `compiler/` native Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
-- `crates/blaze-std` exports bstd from `crates/blaze-*`. Older Rust compiler in `crates/` ships releases and runs scripts.
-- We ship our own std. Native compiler: official Rust source + `compiler/library.patch` (lines added only). Older compiler: `library/`, a full copy; regenerate its digest after edits. Public API stays Rust's; what is inside is ours to change.
+- **Be highly opinionated.** One way to do each thing, one format, no style options or config files for taste. Choose the best default and delete the knob. Drop what only served human habit (editor and vendor folders, badges, alternative spellings). Keep a setting only where the correct answer differs between users.
+- Keep agent files vendor-neutral: `AGENTS.md` and `.agents/`. No folder for one vendor's agent.
+- Give each concept one home and one unique, searchable name. Check [homes](tools/homes.txt) before you add one.
+- Comment only why, invariants and traps.
+- Before you write docs, instructions, tool output or a report, read the [writing skill](.agents/skills/writing/SKILL.md).
+- Judge a language, API or tool design by the model that writes and reads it, in replies too. Typing comfort, looks and editor completion are no argument. [What counts, in order](docs/philosophy.md#10-design-the-language-for-models).
+- Write plain prose for people only where people read: README, [user guides](docs/README.md), diagnostics, issues, PRs, replies.
 
 ## Never
 
-- No AWS. On Mac no Hypervisor.framework or `hvbox` (kernel panic).
-- Sandbox user code, build scripts and macros. No secrets or private code in public output.
-- Fix broken `~/.blaze/store`. No scratch HOME. Never stash others' work or delete unread files.
-
-## Check
-
-- Test observable behavior and invariants. Require identical bytes only when the contract specifies them (wire format, digest, reproducible build). Ignore incidental layout, ordering and wording.
-- Verify CLI selection end to end. Give competing inputs the same name and distinct outputs, then check which one the actual command runs.
-- Claim language support only after compiling a minimal example with Blaze in the stated edition. Mark planned or unverified cases pending.
-- For verification claims, name the checked representation and trusted steps. Distinguish proved, compiler-derived, tested and unknown.
-- Replace a wrong requirement explicitly. State why, define the new behavior, migrate callers, tests and docs together. Preserve promised compatibility or provide a migration.
-
-- Rust from root, both workspaces → `blaze check .` and `blaze check apps`. Exit 0 complete, 1 errors, 2 incomplete. `blaze test DIR` per crate. Never cargo. rustc only as oracle.
-- In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
-- `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
-- Mac `dev zig-fast` once, then `dev fast test FILTER...`. Elsewhere or aarch64 codegen use `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. PRs run only `zig build quick`. Labels `ci:windows`, `ci:macos`, `ci:linux` or `ci:all` run all tests there before the merge. main runs all tests on four systems, one run at a time, newest commit next. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
+- Never use AWS.
+- Never start Hypervisor.framework or `hvbox` on a Mac. The kernel panics.
+- Never run user code, build scripts or macros outside the sandbox.
+- Never put secrets or private code in public output.
+- Never run cargo. Run rustc only as an oracle (`dev rustc`).
+- Never work around a broken `~/.blaze/store` with a scratch HOME. Fix it.
+- Never stash others' work. Never delete a file you have not read.
+- Never push main.
+- Never skip a check, or say that a skipped one passed.
 
 ## Work
 
-- One fix per branch. Name steps by result, split or ask after one hour. Before editing check `dev claim`, pick FREE via `dev claim --plan OUT/plan`, then `dev claim CAUSE`.
-- By default, delegate independent tasks in parallel to built-in subagents (default model). Assign disjoint files and review each diff. No agent CLI. One worker per `/tmp/blaze-slot-1`…`8`, independent caches. Workers read failures, fix causes, run `zig build check` and one filtered test, commit. Never amend/rebase, score everything, run gate or full suite.
-- One coordinator merges at least hourly with `dev join BRANCH...` (tests each, rejects failures). Before push `dev join-check LEDGER`. Build and score once per round via `dev round OUT`, return OUT to workers. Library + top 300 (`ALL=1` for 5000), then failures + 10% sample. `FULL=1` before landing. Exit 1 on lost function or newly accepted invalid program.
-- `dev land "Title" body.md` merges main in, runs `zig build quick` (format, layers, type checks for every system), pushes branch, opens PR, admin squashes, and starts over when main moved. Run the tests of what you changed first. `dev gate` runs all of them for a risky change. A red main comes before new work: `dev ci RUN`. Never push main.
-
-## Ladder
-
-- `zig build ladder -- DIR --rung=R` groups failures. After edits `dev fast ladder --score --rung=flow` compares 300 (any stage except code). For code shard `--score --ranks=301-1000 --rung=code`.
-- `blaze-ladder --score [--since=OLD] [--limit=300]` records crashes and limits (300 G instructions, 4 GB). Interrupted ledger → `LEDGER.part/journal`. Inspect with `--rows LEDGER TEXT`, `--compare OLD NEW`, `--plan LEDGER` or `--slow LEDGER`.
-- Changed check → `blaze-ladder ~/.blaze/ui/*/tests/ui/DIR --rung=reject`. Compare confined tests against rustc with `blaze-ladder --rung=tests [--only=heck,strsim|--ranks=A-B] [--since=LEDGER]`. Compare check/build with score via `LEDGER=F dev commands OUT [A-B]` cold, warm and after edit.
-
-## Determinism (mandatory)
-
-- Same inputs and seed → same observable behavior and verdict regardless of clock, load, worker count or completion order. Preserve contractually significant order. Inject clocks and randomness.
-- Bound work by input size or explicit fuel per logical step. Test exhaustion. Never use elapsed time, sleeps or race winners for correctness. Cancellation → incomplete, never rejection or a cached answer. Measure speed separately.
+- Put one fix on one branch. Name steps by result. After one hour on a step, split it or ask.
+- Run `dev claim CAUSE` before the first edit, so that no two agents fix the same cause. `dev claim --plan OUT/plan` shows which are FREE.
+- Delegate independent tasks in parallel to built-in subagents (default model), with disjoint files. Review each diff. Never start an agent CLI. First read [coordinate workers](.agents/skills/landing/SKILL.md#coordinate-workers).
+- As a worker: read the failures, fix causes, run `zig build check` and one filtered test, commit. Never amend, rebase, score everything, or run the gate or full suite.
+- Spend 90% of the time or more writing code. Measure queue, build, run and retries. Narrow to the stage, crate and module. Reuse unchanged results. Check before you test, build debug before optimized. Batch edits, and work while builds run.
+- Test what you changed, then land with `dev land "Title" body.md`. Run all tests first (`dev gate`) if the change is risky.
+- Fix a red main before new work: `dev ci RUN`.
 
 ## Code
 
-- Expose each new tool as a typed call in the REPL first and a command second.
-- Match rustc on frozen Rust editions. Breaking changes only in [Blaze edition](docs/plan/design/edition.md). Move all internal callers together.
-- New Rust uses bstd, no std/global allocator. Pass allocator, files, clock and network explicitly. New API → first read how bstd shapes that thing (files = relative `Path` under a handed-in `Dir`, no current directory), also for examples, prototypes and library ideas in a reply. Pure state machine, thin I/O.
-- Prefer compile-time rejection. Typed errors naming failure. No production panic, swallowed error, fallback, stub or finite enum wildcard.
-- Check external sizes and arithmetic before allocation/indexing. Unsafe only in designated crates with written proof. Simulate crashes and all orders for data loss.
-- Key caches on every input. Never cache “no” from incomplete search. Hash once, pass identity.
+- Do throwaway work (bulk edits, counting, checking) with `blaze eval 'ls("src").where(.size > 10k)'` or `blaze repl` before Python or shell. Writes need `--grant fs=rw:PATH`. If the installed `blaze` refuses `eval`, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Where Blaze is the worse choice, the missing call is a bug in bstd: fix it.
+- Expose a new tool as a typed REPL call first, a command second.
+- Match rustc on frozen Rust editions. Break things only in the [Blaze edition](docs/plan/design/edition.md), and move all internal callers together.
+- Use bstd in new Rust, never std or the global allocator. Pass allocator, files, clock and network explicitly. Keep a pure state machine behind thin I/O.
+- Before you write a new API, example, prototype or library idea, in replies too, read how [bstd](.agents/skills/bstd/SKILL.md) shapes that thing. Files are a relative `Path` under a handed-in `Dir`. There is no current directory.
+- Reject at compile time where you can. Else return a typed error that names the failure. No production panic, swallowed error, fallback, stub or wildcard over a finite enum.
+- Check external sizes and arithmetic before you allocate or index.
+- Write unsafe only in designated crates, with a written proof.
+- Where data can be lost, simulate crashes and every order of events.
+- Key a cache on every input. Never cache "no" from an incomplete search. Hash once, pass the identity.
+
+## Determinism (mandatory)
+
+- Give the same behavior and verdict for the same inputs and seed, whatever the clock, load, worker count or completion order. Keep any order the contract promises. Inject clocks and randomness.
+- Bound work by input size or explicit fuel per logical step. Test exhaustion.
+- Never let elapsed time, a sleep or a race winner decide what is correct. Measure speed separately.
+- Report cancelled work as incomplete, never as a rejection. Never cache it.
 
 ## Fast
 
-- Target [hardware limits](.agents/skills/compiler/SKILL.md#design-hot-code). Algorithm → less memory → dense L1 columns, small IDs, no pointer chasing → batching/prefetch → SIMD → parallelism/GPU. Per-item cost and pipelining, no per-crate barriers or per-node heap allocations.
-- Measure NEON/AVX, SME, CRC/AES, unified GPU and OS paths against scalar oracle. Report instructions, cycles, peak memory, unchanged answer count. Drop complexity without gains.
+- Aim for the hardware limit. Read [design hot code](.agents/skills/compiler/SKILL.md#design-hot-code) first: it orders what to try.
+- Pay per item and pipeline. No barrier per crate, no heap allocation per node.
+- Compare the shortest idiomatic program with the best known version. Read the emitted code. Report instructions, cycles, peak memory and an unchanged answer count.
+- Compare kernels with Blood on Apple silicon: `dev pkgbench PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` lists coverage or times pairs. Record both revisions and claim only the named workload.
+- Drop complexity that gains nothing.
 
 ## Evolve
 
-- Change is hard → fix the code first, then make the now easy change. Separate commit, same behavior, only what this change needs. Hard = one list edited in many places, a function with several jobs, a rule without one home. Put this in worker briefs.
-- Target ≥90% writing code. Measure queue/build/run/retries. Narrow stage, crate and module, reuse unchanged results, check before testing, debug before optimizing. Batch edits, work during builds. Never skip checks.
-- Fix causes via types → lint/simulation → test → rule. Repeated lookup, workaround, command or costly retry → improve tooling now, test, list here, delete old path. New tools/checks in Zig under `tools/dev/` or build steps. `dev rules` rejects Python/shell files.
-- Fix misleading guidance or record a checked fact. Split mixed concerns. Remove dead, duplicate and special-case paths in touched areas. Require real command use. `dev reach` finds unimported Zig. Low disk → `dev trim DIR 60` (du double-counts shared blocks).
+- When a change is hard, first make it easy in a separate commit: same behavior, only what this change needs. Hard means one list edited in many places, a function with several jobs, or a rule without one home.
+- Prevent a repeat with the first that works: type, lint or simulation, test, written rule.
+- When you repeat a lookup, workaround, command or costly retry, improve the tool now. Test it, name it in the skill for that task (here only if every task needs it), delete the old path.
+- Write new tools and checks in Zig, under `tools/dev/` or as build steps. `dev rules` rejects Python and shell files.
+- Fix misleading guidance where you find it, or record a checked fact in `.agents/know.md`.
+- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev reach` finds Zig that nothing imports.
+- Call code done only when a real command uses it.
+- Replace a wrong requirement openly: say why, define the new behavior, move callers, tests and docs together. Keep promised compatibility or provide a migration.
+
+## Check
+
+First `export PATH=<checkout>/tools/bin:$PATH`. `zig build dev` in `compiler/` puts `dev` there, and a `zig` that queues heavy builds machine-wide. `dev` lists commands, `dev COMMAND --help` explains one.
+
+- Rust, from the root, both workspaces: `blaze check .` and `blaze check apps`. Exit 0 complete, 1 errors, 2 incomplete. One crate: `blaze test DIR`.
+- Zig, in `compiler/`: `zig build check`, also on battery.
+- One topic: on a Mac `dev fast test FILTER...` (first, once: `dev zig-fast`). Elsewhere and for aarch64 codegen `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
+- After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`.
+- Real crates (ladder): [score the front end](.agents/skills/compiler/SKILL.md#score-the-front-end).
+- A PR runs only `zig build quick`, main runs all tests on four systems. If you cannot test a system, [label the PR](.agents/skills/landing/SKILL.md#verify-the-tree).
+- Compare failures with main's: `dev ci [--wait] [branch|run|job] [regex]`.
+- On a Mac run one heavy process per worker. Heavy tools wait for mains power and 24 GB of free memory. On battery leave heavy work to CI.
+- In a pipe, read the final FAIL line and the exit code.
+- Low disk: `dev trim DIR 60` (`du` counts shared blocks twice).
+
+What counts as evidence:
+
+- Test observable behavior and invariants. Require identical bytes only where the contract does (wire format, digest, reproducible build). Ignore incidental layout, order and wording.
+- Claim language support only after Blaze compiled a minimal example in that edition. Mark planned or unverified cases pending.
+- For a verification claim, name the checked representation and trusted steps. Separate proved, compiler-derived, tested and unknown.
+
+## Map
+
+- `compiler/`: native compiler, Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
+- `crates/blaze-std` exports bstd from `crates/blaze-*`. `crates/` also holds the older Rust compiler, which releases ship as `blaze-old` and which runs `scripts/`.
+- std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline) for the native compiler, `library/` for the older one. Its public API stays Rust's. What is inside is ours to change.
+- `pkgs/NAME/package.bl`: a pinned tool. [Blazepkgs](.agents/skills/blazepkgs/SKILL.md).
 
 ## Reply
 
-A question → answer it in the first sentence, plainly (yes, no, the fact), then only what it needs. The user is right about the main point → say so first; do not open with an exception or a detail. No table, code or history unless asked or shorter than words. Explain by what the user sees, not by how it is built.
-Failures and unfinished first, then what changed and why. Never claim skipped work passed. 3–6 plain lines. Timings 🔅 warm / 🧊 cold + cores. No other emoji, hashes or internal names.
+- Answer a question in the first sentence, plainly (yes, no, the fact), then only what it needs.
+- If the user is right about the main point, say so first. Do not open with an exception or a detail.
+- Put failures and unfinished work first, then what changed and why.
+- Write 3–6 plain lines. Explain by what the user sees, not by how it is built.
+- No table, code or history unless asked or shorter than words. No hashes or internal names.
+- Mark timings 🔅 warm or 🧊 cold, with cores. No other emoji.

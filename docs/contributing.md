@@ -6,15 +6,12 @@ summary: "How to build, test and change blaze: AI use, where new code goes, rule
 
 ## AI use
 
-This code was written largely with AI assistance under human direction. The same is true
-of the harnesses, the reports under `fed1eb428d:docs/reports/` and these documents. The reports are
-written in the first person by the session that did the work; "I ran" in a report means
-that session ran it.
+Models wrote most of this code and these documents, under human direction. The same is true of the reports under
+`fed1eb428d:docs/reports/`, where "I ran" means that the session that wrote the report ran it.
 
-What makes that workable is the testing method. Every change is judged by real crates' own
-test suites passing under blaze and by tests that state their expected result, and a change
-that breaks one does not land. If you contribute with AI assistance, the expectation is the same as without: you
-understand the change, you ran the gate, and you say what you ran and what you did not.
+Whoever or whatever wrote a change, the same holds: you understand it, you ran the checks, and you say what you ran
+and what you did not. A change lands when real crates' own test suites and tests that state their expected result
+pass. Code from a model looks right when it is wrong, so reading it is not enough.
 
 rust-analyzer has its own AI policy for contributions to rust-analyzer. It applies to what
 you send them, including fixes you find here and want to upstream.
@@ -24,21 +21,22 @@ you send them, including fixes you find here and want to upstream.
 The root holds only what a reader needs first or a tool requires there; everything else is
 one level down:
 
-    crates/                   blaze's crates, and the front end's (below)
-    library/                  the standard library blaze builds, upstream's sources with blaze's changes
-    vendor/                   third-party crates blaze patches or builds as dependencies
-    harness/                  the test harnesses and their fixtures
-    tools/                    what builds, releases and measures blaze: ratchets/, astlog/, and pgo/
-                              (the pinned PGO profiles)
+    compiler/                 the native compiler, in Zig; fix compiler bugs here (compiler/README.md)
+    crates/                   bstd, and the older Rust compiler (below)
+    pkgs/                     the Blazepkgs catalog
+    library/                  the standard library the older compiler builds, upstream's sources with changes
+    tools/                    what checks and measures blaze: dev/ (the `dev` command), ratchets/, astlog/, pins/ (the
+                              pinned toolchain), lean/ (the proofs) and harness/ (test harnesses and fixtures)
+    scripts/                  the older checks, run with `blaze run -p scripts`
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
-                              historical working reports
+                              historical working reports; docs/licenses/ NOTICE and the license texts of
+                              code blaze includes
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
-    licenses/                 NOTICE and the license texts of code blaze includes
     Cargo.toml                the Rust workspace
-    nix/                      release pins and the package for default.nix, overlay.nix and flake.nix
+    nix/                      release pins, the package and the overlay, for default.nix and flake.nix
 
-The crates to know first:
+The crates of the older compiler to know first:
 
     crates/blaze-cli/          the program `blaze` (its commands: crates/blaze-cli-spec/)
     crates/blaze-engine/       the execution engine: one driver, tasks that end Done, Need or Failed
@@ -50,7 +48,7 @@ The crates to know first:
     crates/blaze-scope/, blaze-ty/, blaze-typeck/, blaze-borrow/, ...
                               the front end (Where new code goes)
     crates/syntax-tree/             rowan 0.17.0 with a flat kind of tree behind its cursor (flat-syntax.md)
-    vendor/source.rev         the commit of the old development branch this tree last took from
+    tools/pins/library.rev     the commit of the old development branch this tree last took from
 
 `crates/blaze-air` defines the verified bodies that `blaze_build::lower_lir` lowers
 to LIR. `blaze_lir::simplify` optimizes LIR and `blaze-emit` emits machine code.
@@ -63,18 +61,25 @@ The front end's crates depend on none of blaze's machinery
 rust-analyzer's (DioxusLabs' rustd branch merged with upstream master at `0b21bd6596`); until
 2026-10-28 they were a subtree under vendor/. They are not synced with upstream or with a fork
 repository, and keep rust-analyzer's crate names. Edit them, build and test from the root, and
-commit like any other file. A plain clone builds:
+commit like any other file.
 
-    git clone https://github.com/indexable-inc/blaze && cd blaze
-    curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
-    blaze build --release -p blaze-cli
+## Build
 
-The fork repositories (indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
+    git clone https://github.com/indexable-inc/blaze && cd blaze/compiler
+    zig build
 
-### Where new code goes
+This needs Zig 0.17.1 and writes `zig-out/bin/blaze`, the native compiler.
+[compiler/README.md](../compiler/README.md) has the other steps. The older compiler in `crates/` no longer builds itself:
+releases take it from an earlier release ([release.md](release.md#what-an-archive-holds)).
 
-Break public Blaze APIs freely when a simpler design replaces them. Migrate all callers
-in the same change and delete the old API and any compatibility shims.
+## Where new code goes
+
+Code that many programs need belongs in the library, so that each of them can name it and not write it again: `bstd`, in
+`crates/blaze-*`. Break its public API when a simpler design replaces it, move all callers in the same change, and delete
+the old one.
+
+A change to the compiler goes into `compiler/src/`, by [symptom](../compiler/README.md#where-to-change-things). The rest of
+this section is about `crates/`.
 
 New code that is the language's semantics goes in the front end's crates: name resolution
 (`blaze-scope`), traits (`blaze-solve`), types (`blaze-ty`, `blaze-typeck`), the body and its
@@ -153,76 +158,65 @@ to leave to rustc, and does not use rustc's rlibs, objects, symbols or link line
 new. Where a feature needs what rustc does, the change builds that piece in blaze, or waits for
 it. The paths that remain may be fixed where they are wrong, and are otherwise only removed.
 
-### Where the history is
-
-`main` began as a tree generated from a development branch that was rust-analyzer's tree
-with blaze's changes made in place. That branch and its history are kept as
-`blaze-collate` and `blaze-spike`. `publish/split.py` there is what wrote this layout.
-
 ## The toolchain
 
-blaze supports one toolchain, the latest nightly, pinned by date in `pins/toolchain`
+blaze supports one toolchain, the latest nightly, pinned by date in `tools/pins/toolchain`
 (`nightly-2026-10-27`, which says `rustc 1.101.0-nightly (16d1ffac1 2026-10-26)`). Stable
-Rust is not a separate target: what a stable release builds, the nightly builds. blaze
-itself is built with that nightly by blaze, which brings it (`blaze toolchain`): no rustup, and
-no `cargo` or `rustc` of it is run. The pin is written in that
+Rust is not a separate target: what a stable release builds, the nightly builds. The pin is written in that
 one file; everything else reads it or is written from it:
 
-- `pins/rust.txt` (by `blaze run -q -p scripts --bin toolchain_pins -- '{"write": true}'`): the
+- `tools/pins/rust.txt` (by `blaze run -q -p scripts --bin toolchain_pins -- '{"write": true}'`): the
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
 - What mirrors rustc, all from that commit: `crates/rustc_lexer`,
   `crates/blaze-proc-macro` (blaze's proc-macro runner, which speaks the pinned
   `library/proc_macro` bridge's protocol by hand and checks it at load), the answers to rustc's
-  questions (`pins/answers/rustc.json`), and the code written by hand to agree with rustc:
+  questions (`tools/pins/answers/rustc.json`), and the code written by hand to agree with rustc:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
-  `pins/`, [pins/README.md](../pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
-  `pins/rust.txt`; no copy of a pinned value is kept anywhere else.
+  `tools/pins/`, [tools/pins/README.md](../tools/pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
+  `tools/pins/rust.txt`; no copy of a pinned value is kept anywhere else.
 - `Cargo.toml`'s `rust-version`.
 
 ### Moving to a newer nightly
 
-Follow [Moving the pin](toolchain.md#moving-the-pin) to update `pins/toolchain`, regenerate
-`pins/rust.txt` with `scripts/src/bin/toolchain_pins.rs`, and refresh the library and lint registry.
+Follow [Moving the pin](toolchain.md#moving-the-pin) to update `tools/pins/toolchain`, regenerate
+`tools/pins/rust.txt` with `scripts/src/bin/toolchain_pins.rs`, and refresh the library and lint registry.
 Then verify the new pin.
 
-1. Refresh `pins/answers/rustc.json` and the CPU table
+1. Refresh `tools/pins/answers/rustc.json` and the CPU table
    (`crates/target-features/src/cpus/table.rs`) for the new nightly and commit both.
-2. `blaze build -p blaze-cli --release`, fixing what the new ABI and standard library
+2. Run `blaze check .` from the root, fixing what the new ABI and standard library
    ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
    symbol names, new intrinsics and lang items. The move to `nightly-2026-10-25` needed
    `rustc_abi`'s renamed layout calls, vectors of at most 128 bits passed in registers on
    x86-64 and AArch64, Windows x64's rule for zero-sized types, the `f16b` and `ppcf128`
    layouts, libtest's new entry `test_main_env_args` and the intrinsic `abort_immediate`.
-3. Check `pins/rust.txt` with `blaze run -q -p scripts --bin toolchain_pins -- '{}'` and run
+3. Check `tools/pins/rust.txt` with `blaze run -q -p scripts --bin toolchain_pins -- '{}'` and run
    the gate's quick checks on the Mac.
 4. The full tier re-measured at the new commit: the crates' own test suites.
 5. One commit for the bump, landed like any other change.
 
-A blaze built before the bump refuses the new nightly until it is rebuilt, since the two
-match by the whole version line.
+A blaze built before the bump refuses the new nightly until it is rebuilt.
 
 ## Rules for code
 
-1. **rustc is the reference.** If blaze's program behaves differently from rustc's, blaze
-   is wrong, even where rustc's behaviour looks like an accident. That is proven by real
-   crates' own test suites passing under blaze and by tests that state their expected result,
-   not by harnesses that run rustc to compare with (deleted on 2026-10-30); blaze itself never
-   runs rustc ([no-rustc.md](no-rustc.md)).
+1. **rustc is the reference for Rust editions.** A [Blaze edition](plan/design/edition.md) may differ. On a Rust edition, if
+   blaze's program behaves differently from rustc's, blaze is wrong, even where rustc's behaviour looks like an accident. Real crates' own test suites and tests that
+   state their expected result prove it ([harness.md](harness.md)).
 2. **Never guess.** Input the code generator has no explicit lowering for is refused with a
-   reason, not lowered on a best-effort basis. A refusal is visible and
-   counted. A wrong guess is a miscompile nobody sees.
+   reason, not lowered on a best-effort basis. A refusal costs one
+   round. A wrong guess is a miscompile that nobody sees.
 3. **A refused function is a bug**, to be listed and fixed, not a normal path to design
    around.
 4. **General fixes.** A fix that tests for one crate, one function name or one test is not
-   a fix. Find what the case is an instance of.
+   a fix. Find what the case is an instance of, so that every program gets it. When a short program is slow, fix the
+   library or the optimizer and keep the program as the test ([the goal](philosophy.md#the-goal)).
 
 Style follows rust-analyzer's guide
-([style.md](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/style.md)): formatting by
-`fmt.yaml` after the merge, no new
+([style.md](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/style.md)): no new
 dependencies without a reason, small focused changes. Comments say what the code is for and
 why, not what was changed. Messages printed to the user say what happened and what blaze
 did about it in one line.
@@ -238,14 +232,12 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
 - For concurrent, durable, crash-recovering, billing or data-deleting code: a deterministic
   simulation test (`blaze_sim::check`) whose oracle checks the invariant, with a planted bug it
   catches ([Tests](#tests)). A review does not stand in for it.
-- The gate, on the platform you have. Say which platforms you did not run. Ordinary code PRs run the native
-  compiler's suite on Linux x86-64. Add `ci:windows`, `ci:macos`, `ci:linux-arm64` or `ci:all` to request extra tests. Platform changes, pushes to main and manual runs cover
-  [all four systems](harness.md#ci). CI does not run the checks in
-  `tools/gate.txt` or the tests of `crates/`, so run those yourself.
-- Build blaze with the stage-0 release installed [above](#rust-analyzer) using
-  `blaze build --release -p blaze-cli`.
-- Run `blaze test -p blaze-engine -p parser -p syntax` from the root and include the crates
-  you changed. Compare failures with `harness/known-failures.toml` ([harness.md](harness.md#ci)).
+- The checks, on the platform you have. Say which platforms you did not run. In `compiler/`, `zig build quick` is what a
+  pull request runs, and `zig build test` is the whole suite, which runs on [all four systems](harness.md#ci) after the merge.
+  The labels `ci:windows`, `ci:macos`, `ci:linux` and `ci:all` run it before.
+- For a change under `crates/`: `blaze check .` from the root and `blaze test DIR` for each crate you changed. CI runs
+  neither these nor the checks in `tools/gate.txt`. Compare failures with `tools/harness/known-failures.toml`
+  ([harness.md](harness.md#ci)).
 - For anything that changes numbers in [results.md](results.md): the command, the commit
   and the machine, so the entry can be replaced and not just appended to.
 
@@ -254,32 +246,17 @@ under `fed1eb428d:docs/reports/` do this and it is the reason they can be used.
 
 ### Checking a change fast
 
-Code is checked as it is written, a commit at a time, on the packages it touched. The
-workspace's build and check take an hour and, with the released blaze, more memory than most
-machines have; when that is the only loop, thousands of lines are written before anything
-compiles them, and the first error (2026-11-10: a shadowed binding, then a struct named like
-its crate) arrives an hour in, with the next one an hour after.
+Check code as it is written, one commit at a time and only the packages it touches. An error then comes back while the
+change is small. In `compiler/`, `zig build check` typechecks and `zig build test -Dfilter=TOPIC` tests one topic.
 
-`scripts/src/bin/changed.rs` names what a change touches: the packages its files are in and the
-packages that depend on them, each after what it needs, so the first error is the earliest
-cause.
+Under `crates/`, `scripts/src/bin/changed.rs` names the packages that a change touches and those that depend on them,
+each after what it needs, so the first error is the earliest cause:
 
-    blaze check
-    blaze test $(blaze run -q -p scripts --bin changed -- '{"base": "origin/main", "print": "args"}')
+    blaze check .
+    blaze run -q -p scripts --bin changed -- '{"base": "origin/main", "print": "packages"}'
 
-`blaze check` takes a directory, not `-p` (checking only the named packages is not in the CLI
-yet); `blaze test` takes the `-p` list.
-
-- The session that integrates agents' work (rule fan-out-write-only) runs that on the Mac
-  after each commit it takes, with `"base"` the commit before, in parallel with the build:
-  the check of a few packages does not wait for the build of all of them, and an error goes
-  back to the agent that wrote the code while it still has it in mind. `"dependents": false`
-  checks the touched packages alone, for a first answer; the dependents follow.
-- A change to a file every package's check reads (the root manifest, the lock file,
-  `.rustfmt.toml`, the pinned toolchain) is the workspace's: the script prints `--workspace`,
-  which `blaze test` does not take; run `blaze test` alone then.
-- The gate's workspace check does the same first, so a pull request's first compile error
-  comes in minutes ([harness.md](harness.md#ci)).
+Then run `blaze test DIR` on the folder of each package that it names. `"dependents": false` names only the touched ones, for a first
+answer.
 
 ### Scripts that run commands
 
@@ -292,8 +269,7 @@ A command that you type into a loop checks every exit code too, and says which s
 Use `crates/blaze-sim` for property tests and simulations. Never use proptest, quickcheck,
 arbitrary or bolero. Follow the
 [bstd skill](../.agents/skills/bstd/SKILL.md#simulation-tests) for fault injection,
-replay and controls. Cover concurrent, durable, crash-recovering, billing and
-data-deleting code with deterministic simulation tests.
+replay and controls.
 
 An incremental-build bug gets a regression test ([harness.md](harness.md#adding-a-test)): a
 test in `crates/blaze-cli/tests/` or `crates/blaze-engine` with the project, the edit and what
@@ -319,33 +295,16 @@ Update affected current docs with the change. Regenerate the index with
 
 ## Working in parallel
 
-Several lanes, people or agents, change blaze at once. A lane shares `git`'s metadata and
-main with all the others, so:
+Several people and agents change blaze at once. [AGENTS.md](../AGENTS.md) has the rules for who claims, builds, tests and
+merges. These protect the others:
 
-- **Work comes from decisions and designs.** A lane is one task: a named piece of a row of
-  [v2/plan/decisions.json](plan/decisions.json) or of a design, done when its check passes. How a session
-  picks, briefs, integrates and lands is [the plan's loop](plan.md#how-the-work-is-run).
-- **Work runs on the Mac**: builds, tests, smokes and benches, at most three heavy builds at
-  once; no VM and no AWS host. Linux-only work runs in CI. Where neither can do something, stop
-  and say what is missing (rule `work-on-the-mac`).
-- For reproducible checks, use a fixed seed and count logical steps. Report the seed, input and
-  consumed fuel on exhaustion. An interrupted run is incomplete. Collect progress or stacks to
-  diagnose stalls. Measure elapsed time separately in benchmarks.
-- **Lanes write; the main agent compiles.** A lane writes in the one integration directory, in
-  new files or one area's files no other lane touches, with the edit tools or `ast-grep` and
-  never a heredoc, `sed` or a script (rule `edit-rust-by-syntax`), and commits its own piece;
-  it builds nothing. A rewrite gets a fresh core in new crates beside the old code. The main
-  agent builds once and admits each piece alone onto the last green head; no new wave of lanes starts while the tree does not compile (rules
-  `fan-out-write-only`, `one-directory-for-lanes`, `agents-are-a-cost`). There is no worktree
-  per lane and no cap on the number of lanes.
-- **Never `git stash`.** It takes every lane's uncommitted changes in the directory, so a pop
-  can take another lane's changes.
-- **Run harnesses with `RUST_BACKTRACE=0`**, so a test that panics prints its message and
-  not a backtrace into what the harness compares.
-- **Land small and often, through a pull request** ([below](#landing-a-change)), each merge
-  after the smoke run of the branch head's exact tree with `origin/main` included.
-- **Clean up when done:** the lane's scratch homes and directories, any blaze process it left
-  running and the merged branch (rule `clean-up-lane`).
+- **One task for each branch**, done when its check passes. Take one that nobody else has: `dev claim` lists what is taken.
+- **Never `git stash`.** It takes every uncommitted change in the directory, so a pop can take somebody else's.
+- **Use a fixed seed and count logical steps**, so that a result does not depend on the machine's load. Report the seed,
+  the input and the fuel used. An interrupted run is incomplete. Measure time separately, in benchmarks.
+- **Unset `RUST_BACKTRACE` when you run tests.** A panic then prints its message without a backtrace. With the variable set,
+  even to `0`, `blaze test` runs every test again.
+- **Clean up when done:** scratch directories, processes that still run and the merged branch.
 
 ## Landing a change
 
@@ -360,19 +319,16 @@ run on main afterwards ([CI](harness.md#ci)), so run those of what you changed y
 
 - Land each fix as soon as it passes. A small branch does not conflict; a batch does.
 - The body says what changed, what you ran, and what you did not run.
-- A change under `crates/` also needs that crate's tests and the hello-world smoke
-  (`scripts/src/bin/smoke.rs`) from a build of the same tree.
+- A change under `crates/` also needs that crate's tests.
 
 ## The build that ships
 
 A release holds the native compiler and a pinned build of the older one: [release.md](release.md).
 
-Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile-generate`, since its linker writes no profile sections (`crates/blaze-code`), and the profiles pinned earlier were cargo's.
-
 ## LLVM
 
 No crate of the workspace links LLVM (the legacy LLVM tier and vendored `llvm-sys` crate were deleted):
-native code comes from blaze's own back end (`crates/blaze-emit`). `pins/llvm.json` pins the
+native code comes from blaze's own back end (`crates/blaze-emit`). `tools/pins/llvm.json` pins the
 reference LLVM/Clang version (23.1.4) used for CPU-alias metadata (`crates/target-features/llvm_cpus.json`)
 and pinned clang tooling.
 

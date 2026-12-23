@@ -63,15 +63,15 @@ The input is one JSON object:
 those that depend on one, and `order` both with every package after the packages it depends on
 (normal and build dependencies; a dev-dependency orders nothing, as cargo lets those cycle), so
 the first error is the earliest cause. A file that every package's build reads (`EVERYTHING`: the
-root manifest, the lock file, the lints' and the formatter's configuration, the pinned toolchain)
+root manifest, the lock file, the lints' configuration, the pinned toolchain)
 makes it all of them: `all` is true and `why_all` names the file. `elsewhere` counts the changed
 files in no package (docs, harness scripts, workflows).
 
 The root manifest's package is a member at `.` unless excluded; a deeper member owns its files.
 Only CI filters root-owned documentation and repository metadata (keeping documentation whose
 basename occurs in a Rust file under root src/). CI triggers on Cargo.toml, Cargo.lock,
-.rustfmt.toml, rust-toolchain, rust-toolchain.toml,
-scripts/src/bin/{changed.rs,thirdparty/checkout.rs}, and paths under pins/, .cargo/,
+rust-toolchain, rust-toolchain.toml,
+scripts/src/bin/{changed.rs,thirdparty/checkout.rs}, and paths under tools/pins/, .cargo/,
 library/ or vendor/. An override or trigger selects full; otherwise
 all members or more than threshold_pct selects full, a positive count at or below it selects
 scoped, and zero selects none. CI packages are in dependency order and direct lists the owners;
@@ -112,7 +112,7 @@ const SCRIPT: &str = "changed";
 const SELECTOR: [&str; 2] = ["scripts/src/bin/changed.rs", "scripts/src/bin/thirdparty/checkout.rs"];
 const ROUTE_SELECTOR: [&str; 3] = [SELECTOR[0], SELECTOR[1], "scripts/src/bin/thirdparty/atomic.rs"];
 /// What every package's check reads besides its own files.
-const EVERYTHING: [&str; 5] = ["Cargo.toml", "Cargo.lock", ".rustfmt.toml", "pins/", ".cargo/"];
+const EVERYTHING: [&str; 4] = ["Cargo.toml", "Cargo.lock", "tools/pins/", ".cargo/"];
 const TABLES: [&str; 3] = ["dependencies", "build-dependencies", "dev-dependencies"];
 
 struct Args {
@@ -497,10 +497,10 @@ fn input_files(root: &Path, args: &Args) -> Result<Vec<String>, String> {
 
 /// A CI trigger changes selection, not the measured owners or reverse-dependency closure.
 fn ci_trigger(file: &str) -> Option<String> {
-    const EXACT: [&str; 5] = [
-        "Cargo.toml", "Cargo.lock", ".rustfmt.toml", "rust-toolchain", "rust-toolchain.toml",
+    const EXACT: [&str; 4] = [
+        "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
     ];
-    const PREFIXES: [&str; 4] = ["pins/", ".cargo/", "library/", "vendor/"];
+    const PREFIXES: [&str; 4] = ["tools/pins/", ".cargo/", "library/", "vendor/"];
     if EXACT.contains(&file) || SELECTOR.contains(&file) {
         Some(format!("core/manifest file changed: {file}"))
     } else if PREFIXES.iter().any(|prefix| file.starts_with(prefix)) {
@@ -1151,7 +1151,7 @@ fn selftest() {
         affected_or_fail(&packages, &["tools/lint/cli/src/main.rs"], true).order == ["lint-cli"],
         "a member outside crates/",
     );
-    for file in ["Cargo.lock", ".rustfmt.toml", "pins/toolchain", ".cargo/config.toml"] {
+    for file in ["Cargo.lock", "tools/pins/toolchain", ".cargo/config.toml"] {
         let whole = affected_or_fail(&packages, &[file, "crates/lone/src/lib.rs"], true);
         expect(
             whole.all
@@ -2198,7 +2198,7 @@ pub(crate) mod converge {
         let queue = root.join(&options.queue);
         let tab = options.tab_out.as_ref().map(|p| root.join(p));
         let tasks = options.sync_tasks.then(|| {
-            options.file.as_deref().map_or_else(|| root.join("agents/tasks.json"), PathBuf::from)
+            options.file.as_deref().map_or_else(|| root.join(".agents/tasks.json"), PathBuf::from)
         });
         let mut destinations = BTreeSet::new();
         #[cfg(unix)]

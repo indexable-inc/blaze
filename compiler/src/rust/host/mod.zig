@@ -149,8 +149,6 @@ pub const Runner = struct {
     }
 
     pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S) !std.process.RunResult {
-        if (builtin.os.tag == .windows) return error.UnsupportedWindowsMacroInput;
-
         var dir = try std.Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
@@ -160,7 +158,9 @@ pub const Runner = struct {
     }
 
     fn spawn(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, timeout: std.Io.Timeout) !std.process.RunResult {
-        if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.HostConfinementUnavailable;
+        // windows_box.zig could hold them, but they also need tools, a macro library and their limits there.
+        if (builtin.os.tag == .windows) return error.UnsupportedHostProgram;
+        if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.HostConfinementUnavailable;
         self.diagnostic = "";
         self.asked = &.{};
         self.missing = &.{};
@@ -172,10 +172,9 @@ pub const Runner = struct {
             const real = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
             if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
-            if (i == 0 and builtin.os.tag != .windows) try args.append(a, try limits.text(a));
+            if (i == 0) try args.append(a, try limits.text(a));
         }
         if (self.program) |program| {
-            if (builtin.os.tag == .windows) return error.UnsupportedHostProgram;
             try args.append(a, "+exec");
             if (program.library) |path| {
                 self.diagnostic = path;
@@ -190,7 +189,6 @@ pub const Runner = struct {
             if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
         }
         if (std.mem.startsWith(u8, out, source) and std.fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
-        if (self.reads.len != 0 and builtin.os.tag == .windows) return error.UnsupportedWindowsDependencyGrant;
         for (self.reads) |path| {
             self.diagnostic = path;
             if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidDependencyGrant;
@@ -321,6 +319,7 @@ test {
 }
 test {
     if (builtin.os.tag == .linux) _ = @import("linux_worker.zig");
+    _ = @import("windows_box.zig");
 }
 
 pub const Cache = @import("cache.zig").Cache;

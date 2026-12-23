@@ -1,4 +1,4 @@
-//! `pins/base-tools.json`, form 1: the pinned base tool set of each platform (D192), read with
+//! `tools/pins/base-tools.json`, form 1: the pinned base tool set of each platform (D192), read with
 //! the tree's no_std pull reader ([`blaze_json::Reader`]) and written with its event writer.
 //!
 //! The schema (every key once, each required, nothing else; an unknown key is refused):
