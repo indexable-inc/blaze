@@ -492,7 +492,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             try w.writeAll("this crate needs the output of its build script, ");
             if (f.left.len == 0) try w.writeAll(if (@import("builtin").os.tag == .windows) "and no build script runs on Windows yet" else "and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
         },
-        .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
+        .names => |code| if (code.state() == .gap) try sentence(w, f) else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet defines it");
         },
@@ -550,6 +550,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
             .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
             .missing_library => return w.print("its build script makes this only with {s}, which is not on this machine", .{f.reason}),
+            .missing_env => return w.writeAll(f.reason),
             .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
         },
         .typed => |code| {

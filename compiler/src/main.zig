@@ -77,8 +77,8 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 
 const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
-const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
-const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
+const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
+const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]\n  --inventory emits JSON lines before and during execution, --list stops after discovery. Use name filters or --exact. Require finished.complete=true.";
 const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
@@ -113,6 +113,7 @@ const help = cells.help ++ protocol.help ++
     from_cargo_usage ++ "\n" ++
     merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
+    "  --explain FILE creates JSON Lines for a checker. --explain-only TEXT selects symbols containing TEXT.\n" ++
     "  With --opt speed, --profile-map FILE creates a symbol list. Replace each - with its sample count (0 cold, - unknown). Rebuild with --profile FILE.\n" ++
     "  Speed builds read matching bodies from DIR/.blaze-samples by default. Use --profile none to ignore it.\n" ++
     "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
@@ -187,7 +188,10 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
 
     if (eq(cmd, "build")) {
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
-        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: " ++ build_usage, .{});
+        const capture = args.len != 0 and eq(args[0], "--script-inputs");
+        var o = commands.BuildOptions.parse(args[@intFromBool(capture)..]) orelse return diagnose("usage: " ++ build_usage, .{});
+        var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
+        if (capture) o.script_inputs = &report;
         const status = try commands.buildRows(io, o, stderr, &rows);
         try rows.hint(stderr, json, ci);
         return status;
@@ -409,7 +413,8 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         const end = beforeArguments(args);
         var o = try commands.TestOptions.parse(a, args[0..end]) orelse return usageError(stderr, "usage: " ++ test_usage, .{});
         o.build.stays = state != null;
-        if (state != null) o.capture = stdout;
+        if (o.inventory or o.list) o.events = stdout;
+        if (state != null) o.capture = if (o.events != null) stderr else stdout;
         const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
         try rows.hint(stderr, json, ci);
         return status;

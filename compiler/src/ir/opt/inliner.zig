@@ -1,3 +1,4 @@
+const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -113,7 +114,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
     const eligible = try a.alloc(Replacement, funcs.len);
     defer a.free(eligible);
     for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
-    for (view.functions.items) |*caller| {
+    for (view.functions.items, 0..) |*caller, caller_id| {
         var shared = true;
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
@@ -139,9 +140,11 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 caller.insts = try caller.insts.clone(a);
                 shared = false;
             }
+            if (Trace.get(&view, caller_id)) |t| try t.insert(&view, id, site, f, site, site + 1, @intCast(site), eligible[id] != .forward);
             caller.insts.set(site, result);
         }
     }
+    try Trace.capture(&view, "inline");
     try nativeExpressions(a, &view);
     return view;
 }
@@ -377,6 +380,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         // Promote before classifying the remaining graphs, since a guard
         // changes both the block count and the caller instruction IDs.
         const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize);
+        if (Trace.get(module, i)) |t| try t.record(f, "devirt");
         if (modified) |mask| {
             mask[i] = promoted != 0;
             total += promoted;
@@ -385,7 +389,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             if (modified) |mask| mask[i] = true;
             total += 1;
         }
-        if (f.attrs.inlining != .never) graphs[i] = classify(f, i);
+        if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
     }
     const order = try CallOrder.init(scratch, module.functions.items, measured);
     var budget = @max(call_graph.growth_limit, order.size / 2);
@@ -430,10 +434,13 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 }
                 continue;
             }
-            if (graphs[target]) |g| if (g.call != NONE) {
-                stable = false;
-            };
-            const raw = module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
+            // A returned pair is copied by words at each return.
+            var copies: usize = 0;
+            if (graphs[target]) |g| {
+                if (g.call != NONE) stable = false;
+                copies = @as(usize, g.returns) * @as(usize, g.pair_words) * 2;
+            }
+            const raw = copies + module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
             const decision = why_inlined(.{
                 .caller = &module.functions.items[id],
                 .callee = &module.functions.items[target],
@@ -547,17 +554,20 @@ fn stageLeaf(plan: *Plan, f: *const ssa.Function, args: []const ValueId, local: 
     }
 }
 
-fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: []const ValueId, local: []ValueId, base: BlockId, result_type: ssa.IrType, scope: Scope) !ValueId {
+fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: []const ValueId, local: []ValueId, base: BlockId, result_type: ssa.IrType, pair_words: u8, scope: Scope) !ValueId {
     // Assign virtual IDs before cloning non-topological blocks and phis.
     const cont = base + @as(BlockId, @intCast(f.blocks.items.len));
+    const param_off: usize = @intFromBool(pair_words != 0);
     for (local[1..], 1..) |*v, k| {
         if (f.insts.items(.op)[k] == .param) {
-            v.* = try scope.argument(plan, f, k, args[f.insts.items(.aux)[k]]);
+            v.* = try scope.argument(plan, f, k, args[f.insts.items(.aux)[k] + param_off]);
         }
     }
     var next: ValueId = @intCast(plan.base + plan.code.items.len);
     for (local[1..], 1..) |*v, k| {
-        if (f.insts.items(.op)[k] == .param) continue;
+        const op = f.insts.items(.op)[k];
+        if (op == .param) continue;
+        if (pair_words != 0 and op == .ret) next += @as(ValueId, pair_words) * 2;
         v.* = next;
         next += 1;
     }
@@ -570,7 +580,14 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
             switch (clone.op) {
                 .param => continue,
                 .ret => {
-                    if (clone.lhs != NONE) {
+                    if (pair_words != 0) {
+                        const src = local[clone.lhs];
+                        for (0..pair_words) |w| {
+                            const off: u32 = @intCast(w * 8);
+                            const word = try plan.emit(.{ .op = .load64, .ty = .u64, .lhs = src, .rhs = off });
+                            _ = try plan.emit(.{ .op = .store64, .ty = .void, .lhs = args[0], .rhs = word, .aux = off });
+                        }
+                    } else if (clone.lhs != NONE) {
                         returns[n] = .{ .block = base + @as(u32, @intCast(k)), .value = local[clone.lhs] };
                         n += 1;
                     }
@@ -584,11 +601,35 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
         }
     }
     _ = try plan.emit(.{ .op = .block, .ty = .void, .aux = cont });
+    if (pair_words != 0) return args[0];
     if (n == 0) return NONE;
     if (n == 1) return returns[0].value;
     const start: u32 = @intCast(tables.phi_incomings.items.len);
     try tables.phi_incomings.appendSlice(plan.a, returns[0..n]);
     return plan.emit(.{ .op = .phi, .ty = result_type, .lhs = start, .rhs = n, .aux = cont });
+}
+
+// The trace snapshot owns the old call sites. Read the same final IDs as
+// other rewrite clients, including forwarded results and empty substitutions.
+fn tracePlan(t: *Trace, module: *const Module, plan: *const Plan, eligible: l1.DenseBitset, map: []const ValueId) !void {
+    const caller = t.states.getLast().f;
+    std.debug.assert(caller.insts.len == plan.base);
+    std.debug.assert(map.len == plan.base);
+    for (plan.edits.items, 0..) |edit, removed| {
+        const target = caller.insts.items(.aux)[edit.at];
+        const f = &module.functions.items[target];
+        // One slot removed per preceding site, including empty substitutions.
+        const start = edit.at - removed + (edit.first - plan.base);
+        const end = start + (edit.end - edit.first);
+        try t.insert(module, target, edit.at, f, start, end, map[edit.at], eligible.get(target) and !f.ret_type.isPair() and !borrows(f));
+    }
+}
+
+// A borrowed input becomes a copy with a scope of its own, so the inserted
+// code is no longer the callee's body line by line.
+fn borrows(f: *const ssa.Function) bool {
+    for (f.insts.items(.op), 0..) |op, i| if (op == .param and f.borrow(@intCast(i)) != null) return true;
+    return false;
 }
 
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
@@ -635,7 +676,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                 if (splits == 0) try tables.phi_incomings.appendSlice(scratch, caller.phi_incomings.items);
                 const base = block + splits;
                 splits += @intCast(f.blocks.items.len);
-                break :graph try stageGraph(&plan, &tables, f, args, local.items, base, caller.insts.items(.ty)[i], scope);
+                break :graph try stageGraph(&plan, &tables, f, args, local.items, base, caller.insts.items(.ty)[i], graphs[target].?.pair_words, scope);
             };
             try plan.replace(@intCast(i), value);
         }
@@ -644,7 +685,14 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
 
     // Finish all allocations before changing any owned column or side table.
     if (ownership == .borrowed) caller.* = try @import("../verify_packet.zig").cloneFunction(allocator, caller);
-    try plan.prepare(allocator, caller);
+    const trace = Trace.get(module, id);
+    if (trace) |t| {
+        try t.record(caller, "specialize");
+        // Only explanations need a destination for every original instruction.
+        for (0..plan.base) |i| _ = try plan.retain(@intCast(i));
+    }
+    const prepared = try plan.prepare(allocator, caller);
+    defer prepared.deinit();
     try caller.call_args.ensureTotalCapacity(allocator, tables.call_args.items.len);
     if (splits != 0) {
         const blocks = caller.blocks.items.len + splits;
@@ -667,9 +715,15 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     for (kept.items) |row| caller.insts.items(.lhs)[row.site] = row.start;
     caller.call_args.clearRetainingCapacity();
     caller.call_args.appendSliceAssumeCapacity(tables.call_args.items);
-    plan.apply(caller);
-    if (splits == 0) return;
+    const results = prepared.apply();
+    if (splits != 0) try rebuildBlocks(allocator, caller);
+    if (trace) |t| {
+        try tracePlan(t, module, &plan, eligible, results.values);
+        try t.mapped(caller, results.values, starts, "inline");
+    }
+}
 
+fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
     caller.blocks.clearRetainingCapacity();
     for (caller.insts.items(.op), 0..) |op, i| {
         if (op != .block) continue;
@@ -819,7 +873,16 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
         return true;
     }
     const graph = graphs[target] orelse return false;
-    return graph.call != id;
+    if (graph.call == id) return false;
+    const f = &funcs[target];
+    const ty = caller.insts.items(.ty)[site];
+    const args = caller.callArgsOf(site);
+    if (f.ret_type.isPair()) {
+        if (graph.pair_words == 0 or ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return false;
+        for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return false;
+        return true;
+    }
+    return !ty.isPair();
 }
 
 /// Removes the landing pad of each direct call whose callee has a body without calls: only a call
@@ -845,7 +908,11 @@ fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent
         cfg.dropPad(f, b.inst_end - 2);
         changed = true;
     }
-    if (changed) _ = try cfg.simplifyCfgWithScratch(a, f, scratch);
+    if (changed) {
+        const trace = Trace.get(module, id);
+        if (trace) |t| try t.record(f, "unwind");
+        _ = try cfg.simplifyTracked(a, f, scratch, trace);
+    }
     return changed;
 }
 
@@ -856,19 +923,33 @@ fn localStack(f: *ssa.Function) bool {
     var buffer = std.heap.FixedBufferAllocator.init(&storage);
     const a = buffer.allocator();
     const slots = l1.DenseBitset.init(a, f.insts.len) catch return false;
-    @import("store_forward.zig").EscapeScan.direct(f, slots);
+    if (f.ret_type.isPair()) {
+        @import("store_forward.zig").EscapeScan.directExceptRet(f, slots);
+    } else {
+        @import("store_forward.zig").EscapeScan.direct(f, slots);
+    }
     for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc and !slots.get(i)) return false;
     return true;
 }
 
-fn classify(f: *ssa.Function, id: usize) ?Graph {
+fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
     const blocks = f.blocks.items;
-    if (blocks.len == 0 or blocks.len > 12 or f.insts.len > max_graph_insts or blocks[0].inst_start != 0) return null;
+    const limit: usize = switch (f.attrs.inlining) {
+        .always => 512,
+        .hint => 320,
+        .auto, .never => max_graph_insts,
+    };
+    if (blocks.len == 0 or blocks.len > 24 or f.insts.len > limit or blocks[0].inst_start != 0) return null;
     var graph = Graph{};
     var indirect = false;
+    if (f.ret_type.isPair()) {
+        const bw = f.ret_type.byteWidth();
+        if (bw < 16 or bw > 32 or (bw & 7) != 0) return null;
+        graph.pair_words = bw / 8;
+    }
     var stack = false;
     for (f.insts.items(.op), 0..) |op, i| switch (op) {
-        .argument_area, .syscall, .vector, .memchr => return null,
+        .argument_area, .syscall => return null,
         .call_indirect => {
             if (indirect or graph.call != NONE) return null;
             indirect = true;
@@ -880,7 +961,10 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
         },
         .call => {
             const target = f.insts.items(.aux)[i];
-            if (indirect or target == NONE or graph.call != NONE or target == id or f.insts.len > 240) return null;
+            if (target == NONE or target == id) return null;
+            // Cold noreturn panic targets never return and cannot close an inlining cycle.
+            if (target < funcs.len and funcs[target].attrs.noreturn_) continue;
+            if (indirect or graph.call != NONE or f.insts.len > limit) return null;
             graph.call = target;
         },
         else => {},
@@ -889,8 +973,8 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
     if (stack and !localStack(f)) return null;
     // The fused entry cannot be a backedge target. Other cycles are safe
     // because relocation preassigns every value and block ID.
-    var seen: u16 = 1;
-    var pending: u16 = 1;
+    var seen: u32 = 1;
+    var pending: u32 = 1;
     var returns: usize = 0;
     while (pending != 0) {
         const b = blocks[@ctz(pending)];
@@ -899,6 +983,9 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
         var term = f.insts.get(b.inst_end - 1);
         switch (term.op.terminator() orelse return null) {
             .ret => {
+                if (graph.pair_words != 0) {
+                    if (term.lhs == NONE or !f.pairSlot(term.lhs, f.ret_type)) return null;
+                }
                 returns += 1;
                 if (returns > 16) return null;
                 continue;
@@ -908,16 +995,17 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
             .trap => continue,
             .unwind => return null,
         }
-        var targets: u16 = 0;
+        var targets: u32 = 0;
         for (term.targets()) |target| if (target) |t| {
             if (t.* == 0 or t.* >= blocks.len) return null;
-            targets |= @as(u16, 1) << @intCast(t.*);
+            targets |= @as(u32, 1) << @intCast(t.*);
         };
         pending |= targets & ~seen;
         seen |= targets;
     }
     // Without a return edge the caller's continuation has no replacement value.
     if (returns == 0 or @popCount(seen) != blocks.len) return null;
+    graph.returns = @intCast(returns);
     return graph;
 }
 
@@ -933,10 +1021,10 @@ test "inliner leaves a divergent callee without a return edge out of the caller"
     b.switchToBlock(repeat);
     try b.jump(repeat);
     var spin = try b.finish();
-    try std.testing.expect(classify(&spin, 0) == null);
+    try std.testing.expect(classify(&spin, 0, &.{}) == null);
     spin.insts.set(spin.blocks.items[repeat].inst_end - 1, .{ .op = .trap, .ty = .void });
     try @import("cfg.zig").rebuildPreds(arena.allocator(), &spin);
-    try std.testing.expect(classify(&spin, 0) == null);
+    try std.testing.expect(classify(&spin, 0, &.{}) == null);
 }
 
 test "inliner keeps an unwinding call with a trapping cleanup out of the caller" {
@@ -955,7 +1043,50 @@ test "inliner keeps an unwinding call with a trapping cleanup out of the caller"
     _ = try b.caught(.cleanup);
     try b.trap();
     var f = try b.finish();
-    try std.testing.expect(classify(&f, 0) == null);
+    try std.testing.expect(classify(&f, 0, &.{}) == null);
+}
+
+test "inliner inlines branching pair64 callee preserving aliasing and dissolves cleanly" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    // Callee: if x == 0 { return (0, 0) } else { return (1, x + 1) } via pair64
+    var callee_b = try ssa.SsaBuilder.init(a, "checked_next", &.{.u64}, .pair64);
+    defer callee_b.deinit();
+    const entry = try callee_b.createBlock();
+    const none_blk = try callee_b.createBlock();
+    const some_blk = try callee_b.createBlock();
+    callee_b.switchToBlock(entry);
+    const x = try callee_b.param(0);
+    const out = try callee_b.stackAlloc(16, 16);
+    const zero = try callee_b.constU64(0);
+    try callee_b.branch(try callee_b.cmp(.cmp_eq, x, zero), none_blk, some_blk);
+    callee_b.switchToBlock(none_blk);
+    try callee_b.store64(out, zero, 0);
+    try callee_b.store64(out, zero, 8);
+    try callee_b.ret(out);
+    callee_b.switchToBlock(some_blk);
+    try callee_b.store64(out, try callee_b.constU64(1), 0);
+    try callee_b.store64(out, try callee_b.add(x, try callee_b.constU64(1)), 8);
+    try callee_b.ret(out);
+    const callee_id = try m.addFunction(a, try callee_b.finish());
+
+    var caller_b = try ssa.SsaBuilder.init(a, "driver", &.{.u64}, .u64);
+    defer caller_b.deinit();
+    caller_b.switchToBlock(try caller_b.createBlock());
+    const arg = try caller_b.param(0);
+    const slot = try caller_b.stackAlloc(16, 16);
+    _ = try caller_b.call(callee_id, .pair64, &.{ slot, arg });
+    const tag = try caller_b.load64(slot, 0);
+    const val = try caller_b.load64(slot, 8);
+    try caller_b.ret(try caller_b.add(tag, val));
+    const caller_id = try m.addFunction(a, try caller_b.finish());
+
+    try std.testing.expectEqual(@as(u32, 1), try inlineSmallFunctions(a, &m, 64));
+    try @import("validate.zig").validateModule(a, &m);
+    for (m.functions.items[caller_id].insts.items(.op)) |op| {
+        try std.testing.expect(op != .call);
+    }
 }
 
 pub const BlockMap = struct {
@@ -1035,7 +1166,7 @@ test "inliner separates exclusive inputs only within the same call" {
     try std.testing.expectEqual(0, f.param_noalias_mask);
 }
 
-test "inliner keeps caller IDs through two graph splits without parameter copies" {
+test "explain inliner keeps caller IDs through two graph splits without parameter copies" {
     const a = std.testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
@@ -1066,6 +1197,10 @@ test "inliner keeps caller IDs through two graph splits without parameter copies
     b.switchToBlock(exit);
     try b.ret(try b.add(last, first));
     const caller = try m.addFunction(a, try b.finish());
+    var traces = [_]Trace{ .{ .enabled = false }, .{} };
+    defer traces[caller].arena.deinit();
+    m.traces = &traces;
+    try Trace.capture(&m, "input");
     try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     try @import("validate.zig").validateModule(a, &m);
     const f = &m.functions.items[caller];
@@ -1076,6 +1211,18 @@ test "inliner keeps caller IDs through two graph splits without parameter copies
     const incoming = f.phiArgsOf(result.lhs);
     try std.testing.expectEqual(42, f.constValueAt(incoming[0].value));
     try std.testing.expectEqual(result.rhs, f.insts.get(incoming[1].value).lhs);
+    const sites = traces[caller].sites.items;
+    try std.testing.expectEqual(2, sites.len);
+    const stage = traces[caller].states.items[1];
+    try std.testing.expectEqualSlices(u32, &.{ 0, 7 }, stage.blocks);
+    for (sites, [_]u32{ 3, 5 }, [_]u32{ result.rhs, result.lhs }) |site, old, new| {
+        try std.testing.expectEqual(callee, site.callee);
+        try std.testing.expectEqual(old, site.site);
+        try std.testing.expectEqual(new, site.result);
+        try std.testing.expectEqual(new, stage.remap[old]);
+        try std.testing.expectEqual(new + 1, site.end);
+        try std.testing.expectEqual(ssa.Op.cmp_ult, f.insts.get(site.start).op);
+    }
 }
 
 test "inliner maps two-word returns after argument side effects and keeps escaping slots local" {
@@ -1235,7 +1382,7 @@ test "inliner leaves an exhausted caller intact and still processes another call
     try @import("validate.zig").validateModule(a, &m);
 }
 
-test "inliner splices forward identity chains in place and drops only removed argument rows" {
+test "explain inliner splices forward identity chains in place and drops only removed argument rows" {
     const t = std.testing;
     const a = t.allocator;
     var m: Module = .{};
@@ -1268,6 +1415,10 @@ test "inliner splices forward identity chains in place and drops only removed ar
     const id = try m.addFunction(a, try b.finish());
     const f = &m.functions.items[id];
     const storage = f.insts.items(.op).ptr;
+    var traces = [_]Trace{ .{ .enabled = false }, .{ .enabled = false }, .{} };
+    defer traces[id].arena.deinit();
+    m.traces = &traces;
+    try Trace.capture(&m, "input");
     try t.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     try @import("validate.zig").validateModule(a, &m);
     try t.expect(f.insts.items(.op).ptr == storage);
@@ -1278,6 +1429,12 @@ test "inliner splices forward identity chains in place and drops only removed ar
     try t.expectEqual(args[0], f.call_args.items[2]);
     try t.expectEqual(ssa.Op.stack_alloc, f.insts.get(args[1]).op);
     try t.expectEqual(ssa.Op.param, f.insts.get(f.call_args.items[0]).op);
+    try t.expectEqual(2, traces[id].sites.items.len);
+    for (traces[id].sites.items, 0..) |site, removed| {
+        try t.expectEqual(site.site - removed, site.start);
+        try t.expectEqual(site.start, site.end);
+        try t.expectEqual(args[0], site.result);
+    }
     try t.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .copy));
 }
 

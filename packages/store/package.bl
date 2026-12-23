@@ -1,4 +1,1 @@
-Package {
-    summary: "Immutable values and directory trees with named roots and collection",
-    ..
-}
+summary: "Immutable values and directory trees with named roots and collection",

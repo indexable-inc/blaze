@@ -136,7 +136,11 @@ fn buildBlaze(b: *std.Build) void {
 
     const dev_tests = devTool(b, target, &.{ dev_step, try_step, score_step, user_step, check });
     check.dependOn(dev_tests);
-    check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
+    // Fail on stale manifests and import violations before typechecking large roots.
+    const structure = b.step("structure", "Check source lists and import layers without building the compiler");
+    const cli_check = b.addExecutable(.{ .name = "blaze", .root_module = main });
+    cli_check.step.dependOn(structure);
+    check.dependOn(&cli_check.step);
     // Converts Zig to Blaze: `-- convert src --out=DIR`, `-- count src`, `-- compare tools/to_blaze/cases --out=DIR --blaze=PROGRAM`.
     const to_blaze = b.createModule(.{ .root_source_file = b.path("tools/to_blaze/main.zig"), .target = target, .optimize = optimize });
     const converted = b.addRunArtifact(b.addExecutable(.{ .name = "to_blaze", .root_module = to_blaze }));
@@ -153,12 +157,12 @@ fn buildBlaze(b: *std.Build) void {
     const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
     layers.addDirectoryArg(b.path("src"));
     layers.has_side_effects = true;
-    check.dependOn(&layers.step);
+    structure.dependOn(&layers.step);
     check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "sources", .root_module = b.createModule(.{ .root_source_file = b.path("sources.zig"), .target = b.graph.host }) })).step);
     const lists = b.addRunArtifact(b.addExecutable(.{ .name = "lists", .root_module = b.createModule(.{ .root_source_file = b.path("lists.zig"), .target = b.graph.host }) }));
     lists.addDirectoryArg(b.path("src"));
     lists.has_side_effects = true;
-    check.dependOn(&lists.step);
+    structure.dependOn(&lists.step);
     // main runs the tests after the merge, so a change waits only for this.
     const quick = b.step("quick", "What a pull request must pass: format, layers and type checks for every system, no compiler test");
     quick.dependOn(check);
@@ -204,7 +208,9 @@ fn buildBlaze(b: *std.Build) void {
         });
         if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64)
             tests.addCSourceFile(.{ .file = b.path("src/rust/code/variadic_caller.c") });
-        check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
+        const suite_check = b.addTest(.{ .name = name, .root_module = tests });
+        suite_check.step.dependOn(structure);
+        check.dependOn(&suite_check.step);
         // Without a filter test_runner.zig leaves the hardware tests out.
         const correctness = comptime std.mem.eql(u8, step, "test");
         const selected: []const []const u8 = if (filters.len != 0 or correctness) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
@@ -228,8 +234,7 @@ fn buildBlaze(b: *std.Build) void {
         run_step.dependOn(&runner.step);
         // CI runs only this step.
         if (correctness and filters.len == 0) {
-            run_step.dependOn(&layers.step);
-            run_step.dependOn(&lists.step);
+            binary.step.dependOn(structure);
             run_step.dependOn(&talking.step);
             run_step.dependOn(dev_tests);
         }
