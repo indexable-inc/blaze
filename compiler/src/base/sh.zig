@@ -593,7 +593,7 @@ pub const Shell = struct {
         const options = for ([_]S{ "[", "echo", "expr", "false", "make", "printf", "test", "true" }) |name| {
             if (eql(p.name, name)) break false;
         } else true;
-        if (options and t.args.len == 1 and eql(t.args[0], "--version")) {
+        if (options and t.args.len == 1 and (eql(t.args[0], "--version") or eql(t.args[0], "--help"))) {
             t.say("illegal option -- -", .{});
             return 1;
         }

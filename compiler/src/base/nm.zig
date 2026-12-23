@@ -21,6 +21,11 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
         'U' => only = true,
         'j' => plain = true,
         'p' => sorted = false,
+        // Libtool looks for GNU here, which the nm of macOS says too.
+        'V' => {
+            try t.out.add(t.a, "nm of blaze, compatible with GNU nm\n");
+            return 0;
+        },
         // The form that it has anyway.
         'B' => {},
         else => return t.unsupported("the option -{c}", .{x}),

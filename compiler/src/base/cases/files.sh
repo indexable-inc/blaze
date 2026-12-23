@@ -20,3 +20,4 @@ date -u +%Y >/dev/null; echo end
 for x in cp mkdir sed; do $x --version >/dev/null 2>&1 || echo "$x has no version"; done; echo --version; test --version && echo a word
 nm -B /dev/null 2>/dev/null; echo $?; nm -p /dev/null 2>&1 | sed 's/.*error/error/;1q'
 ld -v >/dev/null 2>&1; echo $?
+nm -V | grep -c GNU; mkdir --help >/dev/null 2>&1 || echo no help
