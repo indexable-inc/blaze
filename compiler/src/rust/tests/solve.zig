@@ -2752,9 +2752,16 @@ test "rust.names found names leave scoped names and pattern bindings alone" {
     table.row("fn f()->u8{pick()}" ++ pair, error.NameFault);
     table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
+    table.row("fn f()->u8{pick()} mod a{fn pick()->u8{1}}", error.NameFault);
+    table.row("fn f()->u8{pick()} mod a{pub(crate) fn pick()->u8{1}}", null);
+    table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{#[deprecated] pub fn pick()->bool{true}}", null);
+    table.row("fn f()->u8{pick()} mod a{pub fn original()->u8{1}} mod b{#[doc(hidden)] pub use crate::a::original as pick;}", error.NameFault);
     table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}}", null);
     table.row("fn f()->u8{Map::new()} mod a{pub struct Map; impl Map{pub fn new()->u8{1}}}", null);
     table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}}", null);
+    table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}} mod b{pub macro number(){9u8}}", error.NameFault);
+    table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}} mod b{pub mod fs{}}", error.NameFault);
+    table.row("fn f()->u8{fs::read()} mod fs{} mod a{pub mod fs{pub fn read()->u8{1}}}", error.NameFault);
     const missing = "fn f()->u8{pick()} mod a{pub fn pick()->u8{1}}";
     table.row(missing, null);
     table.row("fn f()->u8{pikk()} mod a{pub fn pick()->u8{1}}", error.NameFault);
@@ -2772,6 +2779,7 @@ test "rust.names found methods require an applicable trait and yield to ordinary
     var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "struct X; #[lang=\"sized\"] trait Sized{}" };
     table.row(call ++ one, null);
     table.row(call ++ one ++ "mod b{pub trait Count{fn size(self)->bool;}}", null);
+    table.row(call ++ one ++ "mod b{pub use crate::a::Measure;}", null);
     table.row(call ++ one ++ other, .ambiguous_method);
     table.row(call ++ "use a::Measure;" ++ one ++ other, null);
     table.row(call ++ one ++ other ++ "impl X{fn size(self)->u8{0}}", null);

@@ -32,6 +32,54 @@ const Entry = struct {
     }
 };
 const Bucket = std.ArrayList(Entry);
+
+// A binding points at the definition, so its attributes do not include
+// attributes of the re-export. Read those separately, only on discovery.
+const Exports = struct {
+    const Key = struct { module: Def, name: Symbol, target: Def };
+    checked: Map(ids.Crate, void) = .empty,
+    excluded: Map(Key, void) = .empty,
+
+    fn inspect(self: *Exports, a: A, c: *const Crate, h: *const Crate) A.Error!void {
+        if ((try self.checked.getOrPut(a, h.options.id)).found_existing) return;
+        for (h.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .use) continue;
+            const d: Def = .{ .crate = h.table.root.crate, .index = @intCast(i) };
+            if (h.attrs(d).len == 0 or c.canFind(d)) continue;
+            const p = h.column(d, .place);
+            const t = h.ast(p.buffer);
+            if (t.tag(p.node) != .item_use) continue;
+            try self.hide(a, h, h.scope(d), .{ .buffer = p.buffer, .node = t.as(.item_use, p.node).tree });
+        }
+    }
+
+    fn hide(self: *Exports, a: A, h: *const Crate, module: Def, p: defs.Place) A.Error!void {
+        const t = h.ast(p.buffer);
+        const use = t.as(.use_tree, p.node);
+        for (t.list(use.children)) |child| try self.hide(a, h, module, .{ .buffer = p.buffer, .node = child });
+        const r = h.path(p) orelse return;
+        if (r.res != .def) return;
+        if (use.kind == .glob) {
+            for (h.table.names(r.res.def)) |key| {
+                const b = h.home(r.res.def).table.winner(key) orelse continue;
+                try self.excluded.put(a, .{ .module = module, .name = key.name, .target = b.def }, {});
+            }
+            return;
+        }
+        var name = h.column(r.res.def, .name);
+        if (use.rename.unwrap()) |tok| {
+            name = h.symbol(p, tok);
+        } else if (use.prefix != .none) {
+            const parts = t.list(t.as(.path, use.prefix).segments);
+            if (parts.len != 0) {
+                const last = h.symbol(p, t.token(parts[parts.len - 1]));
+                if (last != h.table.self_kw) name = last;
+            }
+        }
+        try self.excluded.put(a, .{ .module = module, .name = name, .target = r.res.def }, {});
+    }
+};
+
 const Index = struct {
     names: Map(Symbol, Bucket) = .empty,
     traits: Map(Def, Bucket) = .empty,
@@ -44,6 +92,9 @@ const Index = struct {
 
     fn build(c: *const Crate, a: A) !Index {
         var index: Index = .{};
+        var exports: Exports = .{};
+        defer exports.checked.deinit(a);
+        defer exports.excluded.deinit(a);
         var queue: Bucket = .empty;
         defer queue.deinit(a);
         const Seen = struct { module: Def, restriction: Def };
@@ -66,11 +117,18 @@ const Index = struct {
                 const restriction = if (parent.vis == .public) Def.none else parent.vis.restricted;
                 if ((try seen.getOrPut(a, .{ .module = module, .restriction = restriction })).found_existing) continue;
                 const h = c.home(module);
+                try exports.inspect(a, c, h);
                 for (h.table.names(module)) |key| {
                     const b = h.table.winner(key) orelse continue;
                     if (b.problem != null or b.primitive != null or b.def.isMade()) continue;
                     if (module.owner() != c.options.id and b.vis != .public) continue;
                     if (key.name == .empty or key.name == c.table.underscore) continue;
+                    if (std.mem.startsWith(u8, c.text(key.name), "_#")) continue;
+                    if (h.procedural and key.ns != .macros) continue;
+                    const kind = c.column(b.def, .kind);
+                    if (kind == .impl) continue;
+                    const target = if (kind == .constructor) c.column(b.def, .parent) else b.def;
+                    if (exports.excluded.contains(.{ .module = module, .name = key.name, .target = target })) continue;
                     if (!c.canFind(b.def)) continue;
                     const vis = if (c.table.wider(parent.vis, b.vis)) b.vis else if (c.table.wider(b.vis, parent.vis)) parent.vis else continue;
                     const entry: Entry = .{
@@ -79,7 +137,6 @@ const Index = struct {
                         .ns = key.ns,
                     };
                     try append(a, &index.names, key.name, entry);
-                    const kind = c.column(b.def, .kind);
                     if (kind == .module) try queue.append(a, entry);
                     if (kind == .trait) try append(a, &index.traits, b.def, entry);
                 }
