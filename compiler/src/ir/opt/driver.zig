@@ -78,6 +78,20 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
         _ = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
         slab.reset();
     }
+    const range = @import("range.zig");
+    var range_rounds: usize = 0;
+    while (range_rounds < 2) : (range_rounds += 1) {
+        const narrowed = try range.run(allocator, func, slab.allocator());
+        slab.reset();
+        if (!narrowed) break;
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+        slab.reset();
+        if (try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator())) {
+            slab.reset();
+            mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+            slab.reset();
+        }
+    }
     var changed = false;
     if (func.blocks.items.len >= 4) {
         changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator());
