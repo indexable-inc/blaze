@@ -428,6 +428,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
         for (tr.list(tr.as(.generics, gen).where_)) |n| {
             if (tr.tag(n) != .where_bound) continue;
             const b = tr.as(.where_bound, n);
+            if (b.each == .yes or tr.fieldBinder(b) != null) continue;
             // A macro's `$t:ty` arrives in parentheses.
             const bounded = unparen(tr, b.ty);
             if (tr.tag(bounded) != .ty_path) continue;

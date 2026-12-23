@@ -65,6 +65,29 @@ pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T
     return try @import("ops.zig").reference(c.ts, .prim(.str), .not);
 }
 
+// Each loop owns fresh parameters. Keep their bounds for deferred goals too.
+fn assumeFields(c: anytype, container: T, value: T) !void {
+    const env = try calls.environment(c);
+    var extra: std.ArrayList(ty.Arg) = .empty;
+    defer extra.deinit(c.a);
+    for (c.ts.items(env)) |fact| {
+        const k = c.ts.get(fact.term());
+        if (k != .each_field or c.ts.items(k.each_field.args)[0].term() != container) continue;
+        try extra.append(c.a, .of(.ty, try members.instance(c.ts, k.each_field, value)));
+    }
+    // Only the tail can be unsized, and then the container is unsized too.
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
+    inline for (.{ .sized, .meta_sized }) |lang| {
+        if (c.q.lang(lang)) |tr| {
+            const goal = try s.traitGoal(tr, try c.ts.list(&.{.of(.ty, container)}));
+            if ((try s.prove(goal)).status == .yes) {
+                try extra.append(c.a, .of(.ty, try s.traitGoal(tr, try c.ts.list(&.{.of(.ty, value)}))));
+            }
+        }
+    }
+    if (extra.items.len != 0) c.env = try solver.concat(c.ts, c.ts.items(env), extra.items);
+}
+
 pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
     if (c.nesting != 0 or c.lambda.scope != null) return error.GapMemberLoopScope;
@@ -122,6 +145,7 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (!variants and try members.reflectable(c.ts, c.q, container) == false) return c.fault(x.domain, .private, container, .err);
     const own = try members.params(c.ts, (try c.q.generics(c.b.owner)).count(), x.index);
     try c.table.loops.items.append(c.table.a, .{ .unroll = x, .origin = c.b.expr_origins[@backingInt(e)], .domain = domain, .active = active, .payload = payload, .key = own.key, .value = own.value });
+    if (!variants and !payload and (tag == .param or tag == .alias)) try assumeFields(c, container, own.value);
     try c.loops.append(c.a, .{ .label = e, .ty = .unit });
     try @import("pattern.zig").pattern(c, x.pat, if (payload) try @import("ops.zig").reference(c.ts, own.value, .not) else own.key, .move);
     _ = try c.expr(x.body, .unit);

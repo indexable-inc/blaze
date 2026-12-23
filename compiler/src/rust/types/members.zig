@@ -189,9 +189,12 @@ pub const Members = struct {
         };
     }
     pub fn fieldType(f: Members, ts: ty.Types, q: anytype, i: u32) !T {
+        return f.fieldTypeWithRegions(ts, q, i, .erase);
+    }
+    pub fn fieldTypeWithRegions(f: Members, ts: ty.Types, q: anytype, i: u32, comptime regions: enum { keep, erase }) !T {
         return switch (f.kind) {
             .tuple => |elems| ts.items(elems)[i].term(),
-            .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
+            .fields => |s| try (if (regions == .keep) fold.subst else fold.substErase)(ts, try q.typeOf(s.defs[i]), s.args),
             .variants => unreachable,
         };
     }
@@ -223,6 +226,42 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
         .param, .placeholder, .alias, .infer => return null,
         else => return false,
     }
+}
+
+const Each = @FieldType(ty.Kind, "each_field");
+
+pub fn instance(ts: ty.Types, p: Each, value: T) !T {
+    const args = try solver.concat(ts, &.{.of(.ty, value)}, ts.items(p.args)[1..]);
+    return ts.make(.{ .is_trait = .{ .trait = p.trait, .args = args, .regions = 0, .polarity = .positive, .constness = .not } });
+}
+
+pub const Failure = struct { name: ids.Symbol, ty: T, goal: T };
+
+/// Replay on a diagnostic probe because a cached rejection has no field index.
+pub fn checkFields(s: anytype, goal: T, failed: ?*?Failure) anyerror!solver.Result {
+    if (comptime !@hasField(@TypeOf(s.q.*), "db")) return error.MemberFacts;
+    const p = s.ts.get(goal).each_field;
+    var base = s.ts.items(p.args)[0].term();
+    const normal = try s.normalize(&base);
+    if (normal.status != .yes) return normal;
+    if (s.ts.tag(base) == .infer) return solver.ambiguous;
+    const visible = try reflectable(s.ts, s.q, base) orelse {
+        for (s.ts.items(s.env)) |fact| if (fact.term() == goal) return solver.yes;
+        return if (s.ts.flags(goal).has_infer) solver.ambiguous else solver.no(goal);
+    };
+    if (!visible) return solver.no(goal);
+    const fields = try Members.ofContainer(s.ts, s.q, base, false) orelse return solver.no(goal);
+    for (0..fields.count(s.ts)) |i| {
+        const value = try fields.fieldType(s.ts, s.q, @intCast(i));
+        const need = try instance(s.ts, p, value);
+        const result = try s.prove(need);
+        if (result.status == .yes) continue;
+        if (result.status == .no) {
+            if (failed) |out| out.* = .{ .name = try fields.name(s.q, @intCast(i)), .ty = value, .goal = need };
+        }
+        return result;
+    }
+    return solver.yes;
 }
 
 /// Proves a goal for each member in one table, so that a variable gets one

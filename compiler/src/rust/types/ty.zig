@@ -173,6 +173,8 @@ pub const Kind = union(enum(u8)) {
     outlives_ty: struct { regions: u32, ty: Ty, region: Region },
     const_has_type: struct { value: Const, ty: Ty },
     const_holds: struct { value: Const },
+    /// Argument zero is the container. Substitute each field type for it before trait selection.
+    each_field: struct { trait: Def, args: List },
     /// `Self` is left out of `args`.
     exists_trait: struct { trait: Def, args: List },
     exists_projection: struct { def: Def, args: List, term: Arg },
