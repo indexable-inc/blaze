@@ -28,8 +28,9 @@ This is a source and manifest inventory. A clean build with the old sources abse
   failing examples and their passing twins to native builds.
 - `compiler/sources.zig:213,221` embeds Rust files from `blaze-rows` in the native REPL.
   Keep these inputs for every source generation, including CI (`.github/workflows/ci.yml:77,106`).
-- `.github/workflows/site.yaml:11–13,53,58` builds the site Wasm and generator. Keep the
-  site crates and ECS, check the native target and package invocations, and retain the generator's
+- `.github/workflows/site.yaml:11–13,56,61` builds the site Wasm and generator. Keep the
+  site crates and ECS. Replace the standalone pin at line 52 once native builds support the Wasm
+  target and the generator runs with explicit output grants. Retain the generator's
   bstd dependency (`crates/blaze-site-gen/Cargo.toml:25`).
 - `.github/workflows/lean.yaml:45` hashes crate proofs. `tools/lean/lakefile.toml:18,24`
   imports proofs from core and bstd. Keep those trees. Move the cache paths and

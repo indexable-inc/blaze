@@ -147,7 +147,13 @@ install_files() {
     [ -x "$from/blaze" ] || fail "$asset has no blaze in it."
     # The program's file carries its version, so Activity Monitor, ps and crash reports show it.
     # A running blaze keeps its old file open until it exits.
-    mv -f "$from/blaze" "$bin/blaze-$version"
+    # Early releases already used the versioned name inside the archive.
+    program=$from/blaze
+    if [ -L "$program" ]; then
+        program=$from/blaze-$version
+        [ -x "$program" ] && [ ! -L "$program" ] || fail "$asset has no versioned program."
+    fi
+    mv -f "$program" "$bin/blaze-$version"
     ln -s "blaze-$version" "$tmp/link"
     mv -f "$tmp/link" "$bin/blaze"
     for old in "$bin"/blaze-[0-9]*; do
@@ -157,8 +163,8 @@ install_files() {
     for entry in "$from"/*; do
         if [ -f "$entry" ]; then
             mv -f "$entry" "$bin/"
-        elif [ -d "$entry" ]; then
-            into=$home/${entry##*/}
+        elif [ "$entry" = "$from/toolchain" ] && [ -d "$entry" ]; then
+            into=$home/toolchain
             mkdir -p "$into"
             for file in "$entry"/*; do
                 [ -e "$into/${file##*/}" ] || mv "$file" "$into/"

@@ -24,7 +24,8 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
 
 ## Build
 
-Run both commands from the repository root.
+The native compiler cannot emit WebAssembly yet. The site workflow uses the standalone
+ARM64 release `0.20261202.0`. With that release on PATH, run both commands from the repository root.
 
 ```sh
 blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/blaze_site.wasm

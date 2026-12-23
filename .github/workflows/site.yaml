@@ -46,7 +46,10 @@ jobs:
           test -z "$(find site -name '*.css' -not -path 'site/dist/*')"
           test -z "$(find site -name '*.html' -not -path 'site/dist/*')"
           test -z "$(find site -name '*.flecs')"
+      # The native compiler cannot emit wasm yet. Pin the standalone compiler that built this client.
       - uses: ./
+        with:
+          version: '0.20261202.0'
       - name: Build Blaze client WASM (`blaze-site-wasm`)
         run: |
           set -euo pipefail
