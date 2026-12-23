@@ -205,13 +205,15 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         if (i.items.len != 0) return q.fail(d, "E0749");
         return if (trait.flags.auto) @import("whole.zig").check(q, d, i);
     }
-    if (!trait.flags.unsafe_) {
+    // To copy an unsafe field is a promise about it.
+    const promises = trait.flags.unsafe_ or (q.langOf(tr.def) == .copy and q.types.tag(i.self) == .adt and (try q.adt(q.types.field(i.self, .adt, .def))).flags.unsafe_fields);
+    if (!promises) {
         const dangling = for (q.children(d)) |child| {
             if (hasAttribute(q, child, .may_dangle)) break true;
         } else false;
         if (unsafe_ != dangling) return q.fail(d, if (unsafe_) "E0199" else "E0569");
     }
-    if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
+    if (!unsafe_ and promises) return q.fail(d, "E0200");
     const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
     var projections: methods.MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
     defer projections.seen.deinit(a);
@@ -298,10 +300,12 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
             if (q.kind(d) == .enum_) try @import("discriminants.zig").check(q, d, try q.adt(d));
         },
         .type_alias => try unused.alias(q, d),
+        .fn_ => @import("entry.zig").handler(q, d) catch |err| return propagate(q, d, err),
         // A block without functions names a convention as well.
         .foreign_mod => _ = try @import("signature.zig").convention(q, d, true, q.node(d).item_foreign_mod.abi),
         else => {},
     }
     try @import("wf.zig").check(q, d);
+    @import("leaks.zig").check(q, d) catch |err| return propagate(q, d, err);
     @import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err);
 }

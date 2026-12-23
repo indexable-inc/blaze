@@ -751,6 +751,9 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
     try c.fault(p, switch (err) {
         error.Ambiguous => .ambiguous,
         error.NoRuleMatched => .no_rule_matched,
+        error.InvalidCfg => .malformed_attribute,
+        error.CfgArguments => .attribute_arguments,
+        error.CfgCount => .attribute_count,
         else => .gap,
     }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
 }
