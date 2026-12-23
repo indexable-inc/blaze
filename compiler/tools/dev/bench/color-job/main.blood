@@ -1,5 +1,5 @@
 /// The colours of a style sheet, one per line (`#rgb`, `#rrggbb`, `#rrggbbaa` or a name), each as `#rrggbbaa`.
-namespace app;
+namespace color_job;
 
 fn parse(text: [u8]) -> Option<u32> {
     match color.parse_hex(text) {

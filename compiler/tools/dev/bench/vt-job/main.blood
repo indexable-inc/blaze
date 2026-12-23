@@ -1,5 +1,5 @@
 /// A recorded terminal session played into a screen of 50 rows and 132 columns; its last screen as text.
-namespace app;
+namespace vt_job;
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {

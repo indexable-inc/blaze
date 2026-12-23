@@ -1,5 +1,5 @@
 /// RFC 3339 times, one per line, each written again in UTC.
-namespace app;
+namespace time_job;
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {

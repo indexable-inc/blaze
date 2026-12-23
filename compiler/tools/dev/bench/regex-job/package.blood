@@ -1,1 +1,1 @@
-Package { name: "app", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "regex" }] }
+Package { name: "regex_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "regex" }] }

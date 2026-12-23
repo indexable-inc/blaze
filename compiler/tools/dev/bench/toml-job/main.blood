@@ -1,5 +1,5 @@
 /// A TOML file as compact JSON, keys in the order of the file.
-namespace app;
+namespace toml_job;
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {

@@ -1,5 +1,5 @@
 /// Every match of one expression in a log, one per line: the failed requests with a query.
-namespace app;
+namespace regex_job;
 
 const PATTERN: str = "(GET|POST|PUT) /[a-z0-9/_-]+\\?[^ \"]+ HTTP/[12]\\.[01]\" (5[0-9][0-9]|429) [0-9]+"
 

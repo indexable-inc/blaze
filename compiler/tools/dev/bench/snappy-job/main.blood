@@ -1,5 +1,5 @@
 /// The content of a framed Snappy file: every chunk decoded, its CRC-32C checked.
-namespace app;
+namespace snappy_job;
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {

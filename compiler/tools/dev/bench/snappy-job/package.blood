@@ -1,1 +1,1 @@
-Package { name: "app", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "snappy" }] }
+Package { name: "snappy_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "snappy" }] }

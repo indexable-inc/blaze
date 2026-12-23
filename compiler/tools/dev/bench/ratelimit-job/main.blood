@@ -1,6 +1,6 @@
 /// An access log of `NANOSECONDS CLIENT` lines played through one limiter per client (5 requests a second, bursts of 10):
 /// `ok`, or the nanoseconds to wait, for each line.
-namespace app;
+namespace ratelimit_job;
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
@@ -17,7 +17,7 @@ pub fn main() -> u8 {
                 let cut: u64 = start
                 let now: u64 = std.bytes.parse_u64(bytes, 10u8, mut cut)?
                 if cut >= end || bytes[cut] != ' ' { return 1u8 }
-                let slot: u64 = limiters.ensure_str(text[cut + 1u64..end], fresh)
+                let slot: u64 = limiters.ensure_str(text[cut + 1u64..end], fresh.clone())
                 let all: [ratelimit.Limiter] = limiters.values_view_mut()
                 match all[slot].check(now) {
                     .Allowed => { out.push_str("ok\n") },

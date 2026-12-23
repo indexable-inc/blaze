@@ -1,5 +1,5 @@
 /// Every column of every batch of an Arrow file: its rows, its nulls and a sum over its values.
-namespace app;
+namespace arrow_job;
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {

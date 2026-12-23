@@ -1,1 +1,1 @@
-Package { name: "app", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "ansi" }] }
+Package { name: "ansi_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "ansi" }] }

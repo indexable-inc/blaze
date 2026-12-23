@@ -1,5 +1,5 @@
 /// The content of a Zstandard file: every block decoded, the checksum of the content checked.
-namespace app;
+namespace zstd_job;
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {

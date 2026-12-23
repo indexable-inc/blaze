@@ -26,8 +26,6 @@ const commands = .{
     .{ "land", @import("land.zig") },
     .{ "mains", @import("mains.zig") },
     .{ "mono-trees", @import("mono_trees.zig") },
-    .{ "optbench", @import("optbench.zig") },
-    .{ "pkgbench", @import("pkgbench.zig") },
     .{ "profile", @import("profile.zig") },
     .{ "jank", @import("jank.zig") },
     .{ "reach", @import("reach.zig") },
@@ -37,6 +35,7 @@ const commands = .{
     .{ "trim", @import("trim.zig") },
     .{ "two-modes", @import("two_modes.zig") },
     .{ "vendor", @import("vendor.zig") },
+    .{ "versus", @import("versus.zig") },
     .{ "zig", @import("slot.zig") },
     .{ "zig-fast", @import("zig_fast.zig") },
 };

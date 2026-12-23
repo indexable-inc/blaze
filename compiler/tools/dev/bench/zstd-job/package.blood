@@ -1,1 +1,1 @@
-Package { name: "app", src: ".", caps: [.Fs, .Env, .Stdio], deps: [] }
+Package { name: "zstd_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [] }
