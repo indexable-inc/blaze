@@ -186,6 +186,19 @@ const Emitter = struct {
                 try e.code.append(e.allocator, if (sub) enc.subsReg(lo, a, b) else enc.addsReg(lo, a, b));
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, lo);
 
+                // A final carry or high sum takes at most two more rows.
+                // Consume each complete middle limb at its original position,
+                // writing only the surviving sum and keeping carry in NZCV.
+                var p = i + 2;
+                while (last + 1 - p >= selection.limb_rows) : (p += selection.limb_rows) {
+                    const x = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[p]], SCR0);
+                    const y = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[rhss[p]], SCR1);
+                    const sum = locs[p + 2];
+                    const rd = dstRegOr(sum, SCR0);
+                    try e.code.append(e.allocator, enc.adcsReg(rd, x, y));
+                    if (sum.tag != .reg) try emitStoreToLoc(e.allocator, e.code, sum, rd);
+                }
+
                 const rx = if (inst.lhs != .zero) try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[inst.lhs.id()], SCR0) else XZR;
                 const ry = if (inst.rhs != .zero) try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[inst.rhs.id()], SCR1) else XZR;
                 const hi = dstRegOr(locs[last], SCR0);
