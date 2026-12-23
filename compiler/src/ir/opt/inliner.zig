@@ -177,6 +177,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         while (edges.next(false)) |site| {
             if (!canInline(id, funcs, site, leaves, graphs)) continue;
+            if (caller.attrs.cold) continue :callers;
             const f = &funcs[caller.insts.items(.aux)[site]];
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue :callers;
@@ -284,8 +285,8 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (f.attrs.inlining == .never) continue;
         const limit = switch (f.attrs.inlining) {
             .always => std.math.maxInt(usize),
-            .hint => max_insts *| 2,
-            .auto, .never => max_insts,
+            .hint => @max(max_graph_insts, max_insts *| 2),
+            .auto, .never => @max(max_insts, max_graph_insts),
         };
         var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= limit and f.insts.len >= 2;
         if (f.ret_type.isPair()) {
@@ -433,9 +434,18 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 stable = false;
             };
             const raw = module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
-            const charge = @max(1, raw);
-            if (charge > available or insts.len + added + raw > 8192) continue;
-            available -= charge;
+            const decision = why_inlined(.{
+                .caller = &module.functions.items[id],
+                .callee = &module.functions.items[target],
+                .site = i,
+                .uses = order.uses[target],
+                .limit = max_insts,
+                .available = available,
+                .raw = raw,
+                .room = 8192 - insts.len - added,
+            });
+            if (decision.reason != .accept) continue;
+            available -= @max(1, decision.cost);
             added += raw;
             try selected.append(scratch, @intCast(i));
         }
@@ -644,15 +654,116 @@ const Graph = call_graph.Graph;
 
 const max_graph_insts = 260;
 
-// Inclusive samples bound the share of sampled caller time spent in this
-// callee. Scale growth only with evidence on both sides of a direct call.
-fn fitsProfile(caller: *const ssa.Function, callee: *const ssa.Function) bool {
-    if (callee.attrs.inlining == .always) return true;
-    if (caller.attrs.cold or callee.attrs.cold) return false;
-    if (callee.attrs.inlining == .hint or callee.profile_count == 0 or callee.profile_count >= caller.profile_count) return true;
-    // Replacing a call by one operation costs no additional instruction.
-    const growth = callee.insts.len -| (@as(usize, callee.param_count) + 3);
-    return @as(u128, growth) * caller.profile_count <= @as(u128, max_graph_insts) * callee.profile_count;
+pub const Call = struct {
+    caller: *const ssa.Function,
+    site: usize,
+    callee: *const ssa.Function,
+    uses: u32,
+    limit: usize,
+    available: usize,
+    room: usize,
+    raw: usize,
+};
+
+pub const Decision = struct {
+    reason: enum { accept, cold, rare, cost, budget, capacity, indirect, forbidden } = .accept,
+    cost: usize,
+    limit: usize,
+    folded: usize = 0,
+    checks: usize = 0,
+    direct: usize = 0,
+    indirect: usize = 0,
+    uses: u32,
+    available: usize,
+    caller_samples: u64,
+    callee_samples: u64,
+};
+
+/// Price reachable operations after substitution. A lowered slice length is
+/// just another scalar argument. Only count a check when its outcome is known.
+fn estimate(c: Call, d: *Decision) void {
+    const f = c.callee;
+    if (f.insts.len > max_graph_insts or f.ret_type.isPair()) return;
+    const args = c.caller.callArgsOf(c.site);
+    var known: [max_graph_insts]?u64 = undefined;
+    @memset(known[0..f.insts.len], null);
+    var pending: u64 = 1;
+    var seen: u64 = 0;
+    d.cost = 0;
+    while (pending != 0) {
+        const index = @ctz(pending);
+        seen |= @as(u64, 1) << @intCast(index);
+        pending &= pending - 1;
+        const block = f.blocks.items[index];
+        for (block.inst_start + 1..block.inst_end) |i| {
+            var v = f.insts.get(i);
+            if (v.op == .param) {
+                if (v.aux < args.len) {
+                    const actual = c.caller.insts.get(args[v.aux]);
+                    if (actual.op == .const_u64) known[i] = actual.constVal();
+                }
+                continue;
+            }
+            if (v.op == .call_indirect) {
+                d.indirect += 1;
+                const ptr = f.insts.get(v.aux);
+                if (ptr.op == .param and ptr.aux < args.len and c.caller.insts.items(.op)[args[ptr.aux]] == .fn_ptr) d.direct += 1;
+            }
+            if (v.op == .const_u64) known[i] = v.constVal();
+            if (v.op == .copy) known[i] = known[v.lhs];
+            if (v.op.operands() == .pair and v.lhs < i and v.rhs < i and known[v.lhs] != null and known[v.rhs] != null and f.insts.items(.ty)[v.lhs] == .u64) {
+                known[i] = @import("const_fold.zig").foldBinop(v.op, known[v.lhs].?, known[v.rhs].?);
+                if (known[i] != null) {
+                    d.folded += 1;
+                    continue;
+                }
+            }
+            if (v.op == .branch and known[v.lhs] != null) {
+                d.checks += 1;
+                const dest = if (known[v.lhs].? != 0) v.rhs else v.aux;
+                pending |= (@as(u64, 1) << @intCast(dest)) & ~seen;
+                continue;
+            }
+            for (v.targets()) |target| if (target) |t| {
+                pending |= (@as(u64, 1) << @intCast(t.*)) & ~seen;
+            };
+            if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
+        }
+    }
+}
+
+/// The speed pass calls this after proving the body can be relocated.
+pub fn why_inlined(c: Call) Decision {
+    const f = c.callee;
+    var d = Decision{
+        .cost = c.raw,
+        .limit = c.limit,
+        .uses = c.uses,
+        .available = c.available,
+        .caller_samples = c.caller.profile_count,
+        .callee_samples = f.profile_count,
+    };
+    estimate(c, &d);
+    if (c.uses == 1) d.limit +|= c.limit / 2;
+    if (d.direct != 0 or d.checks != 0 or d.folded != 0) d.limit +|= c.limit / 2;
+    if (f.attrs.inlining == .hint) d.limit *|= 2;
+    if (f.attrs.inlining == .always) d.limit = std.math.maxInt(usize);
+    if (f.attrs.inlining == .never) {
+        d.reason = .forbidden;
+    } else if (d.indirect > d.direct) {
+        d.reason = .indirect;
+    } else if (c.raw > c.room) {
+        d.reason = .capacity;
+    } else if (@max(1, d.cost) > c.available) {
+        d.reason = .budget;
+    } else if (d.cost > d.limit) {
+        d.reason = .cost;
+    } else if (f.attrs.inlining != .always and (c.caller.attrs.cold or f.attrs.cold)) {
+        d.reason = .cold;
+    } else if (f.attrs.inlining == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
+        d.reason = .rare;
+    }
+    return d;
 }
 
 fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
@@ -664,7 +775,6 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
     if (caller.unwinds(site)) return false;
     if (leaves.get(target)) {
         const f = &funcs[target];
-        if (!fitsProfile(caller, f)) return false;
         const ty = caller.insts.items(.ty)[site];
         if (!f.ret_type.isPair()) return !ty.isPair();
         const args = caller.callArgsOf(site);
@@ -673,7 +783,7 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
         return true;
     }
     const graph = graphs[target] orelse return false;
-    return graph.call != id and fitsProfile(caller, &funcs[target]);
+    return graph.call != id;
 }
 
 /// Removes the landing pad of each direct call whose callee has a body without calls: only a call
@@ -717,11 +827,16 @@ fn localStack(f: *ssa.Function) bool {
 
 fn classify(f: *ssa.Function, id: usize) ?Graph {
     const blocks = f.blocks.items;
-    if (blocks.len < 2 or blocks.len > 12 or f.insts.len > max_graph_insts or blocks[0].inst_start != 0) return null;
+    if (blocks.len == 0 or blocks.len > 12 or f.insts.len > max_graph_insts or blocks[0].inst_start != 0) return null;
     var graph = Graph{};
+    var indirect = false;
     var stack = false;
     for (f.insts.items(.op), 0..) |op, i| switch (op) {
-        .argument_area, .syscall, .vector, .memchr, .call_indirect => return null,
+        .argument_area, .syscall, .vector, .memchr => return null,
+        .call_indirect => {
+            if (indirect or graph.call != NONE) return null;
+            indirect = true;
+        },
         .phi => if (i < blocks[0].inst_end) return null,
         .stack_alloc => {
             if (f.insts.items(.aux)[i] != ssa.NONE) return null;
@@ -729,11 +844,12 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
         },
         .call => {
             const target = f.insts.items(.aux)[i];
-            if (target == NONE or graph.call != NONE or target == id or f.insts.len > 240) return null;
+            if (indirect or target == NONE or graph.call != NONE or target == id or f.insts.len > 240) return null;
             graph.call = target;
         },
         else => {},
     };
+    if (blocks.len == 1 and !indirect) return null;
     if (stack and !localStack(f)) return null;
     // The fused entry cannot be a backedge target. Other cycles are safe
     // because relocation preassigns every value and block ID.
@@ -1087,4 +1203,38 @@ test "inliner splices forward identity chains in place and drops only removed ar
     try t.expectEqual(ssa.Op.stack_alloc, f.insts.get(args[1]).op);
     try t.expectEqual(ssa.Op.param, f.insts.get(f.call_args.items[0]).op);
     try t.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .copy));
+}
+
+test "inliner charges only the reachable arm of a known length check" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "checked", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const ok = try b.createBlock();
+    const slow = try b.createBlock();
+    b.switchToBlock(entry);
+    const len = try b.param(0);
+    const zero = try b.constU64(0);
+    try b.branch(try b.cmp(.cmp_ult, zero, len), ok, slow);
+    b.switchToBlock(ok);
+    try b.ret(len);
+    b.switchToBlock(slow);
+    try b.ret(try b.add(len, len));
+    const target = try m.addFunction(a, try b.finish());
+    var c = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer c.deinit();
+    c.switchToBlock(try c.createBlock());
+    const x = try c.call(target, .u64, &.{try c.param(0)});
+    const y = try c.call(target, .u64, &.{try c.constU64(8)});
+    try c.ret(try c.add(x, y));
+    _ = try m.addFunction(a, try c.finish());
+    var work = try call_graph.Work.init(a, 2);
+    work.program_remaining = 1;
+    try std.testing.expectEqual(1, try inlineActive(a, &m, 155, null, false, null, &work));
+    try std.testing.expectEqual(0, work.program_remaining.?);
+    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call));
+    try @import("validate.zig").validateModule(a, &m);
 }
