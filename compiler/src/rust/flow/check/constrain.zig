@@ -2564,7 +2564,7 @@ pub fn Constraints(comptime Q: type) type {
                 .list => |args| for (args) |arg| try s.implied(arg.term(), depth),
                 .tuple => |v| try s.implied(v.elems, depth),
                 .alias => |v| {
-                    if (!bound) for (try outlives.behind(s.ts, s.q, v)) |b| try s.promise(try s.land(b.subject, .unknown), try s.free(b.bound), 0);
+                    if (!bound) for (try outlives.behind(s.ts, s.q, v, .item)) |b| try s.promise(try s.land(b.subject, .unknown), try s.free(b.bound), 0);
                     try s.implied(v.args, depth);
                 },
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),

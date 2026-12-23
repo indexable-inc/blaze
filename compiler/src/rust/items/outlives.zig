@@ -148,6 +148,13 @@ fn Checker(comptime Q: type) type {
         /// `value` stands for `decl<args>`, so it needs what the trait promises about it.
         fn associated(c: *Self, decl: Def, args: Term, value: Term) anyerror!void {
             try c.written(value);
+            // The trait's `where` is not granted: whoever writes the impl repeats what does not hold without it.
+            for (try c.q.predicates(decl)) |p| {
+                if (!outlives.is(c.ts, p)) continue;
+                const x = try outlives.instance(c.ts, p, args);
+                if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+                try c.say(try c.holds(x.subject, x.bound, if (c.region(x.subject)) "E0478" else "E0477"));
+            }
             for (try c.q.itemBounds(decl)) |p| {
                 if (!outlives.is(c.ts, p)) continue;
                 const x = try outlives.instance(c.ts, p, args);
