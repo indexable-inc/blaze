@@ -714,7 +714,7 @@ pub fn For(comptime Isa: type) type {
 
         /// Reserved syscall numbers lower to instructions, not to a trap.
         fn inlineCall(c: *const Self, i: u32) bool {
-            return c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
+            return c.ops[i] == .vector or c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
         }
 
         fn addressed(c: *Self, s: Step, where: u28) Error!void {

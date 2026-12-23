@@ -1,13 +1,13 @@
-//! `#[bstd::test]`: a test names what it takes in its signature, as `main` does (D104,
+//! `#[blaze_runtime::test]`: a test names what it takes in its signature, as `main` does (D104,
 //! D109), and is run on the simulation under seeds, with the fault kinds its parameters can
 //! meet on (packages/runtime/bstd-sim-test.md). The simulated world is the default of a
-//! bstd test, as TigerBeetle's VOPR is of TigerBeetle's.
+//! runtime test, as TigerBeetle's VOPR is of TigerBeetle's.
 //!
 //! ```ignore
-//! #[bstd::test(data = files("ledger/head" => b"0\n"))]
+//! #[blaze_runtime::test(data = files("ledger/head" => b"0\n"))]
 //! fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
 //!
-//! #[bstd::test(without(Crashes))]          // a fault kind its folder meets, left out by name
+//! #[blaze_runtime::test(without(Crashes))]          // a fault kind its folder meets, left out by name
 //! fn a_report_is_rendered(cx: &Cx, out: Out, data: Dir<ReadWrite>) { .. }
 //! ```
 //!
@@ -45,7 +45,7 @@ use crate::{
     task::said,
 };
 
-/// `#[bstd::test]` with grants (D109): the test entry, its setup and its report.
+/// `#[blaze_runtime::test]` with grants (D109): the test entry, its setup and its report.
 pub(crate) mod granted;
 /// What makes one parameter of a test: a capability or a drawn value (D109).
 pub(crate) mod param;
@@ -91,7 +91,7 @@ where
         let cx = match self.io.cx(BUDGET, TASK_FRAME) {
             Ok(cx) => cx,
             // alloc: a failure's message.
-            Err(stopped) => return Ended::Panicked(format!("bstd::test: a start's root context: {stopped}")),
+            Err(stopped) => return Ended::Panicked(format!("runtime::test: a start's root context: {stopped}")),
         };
         // clone: the program's own handle to its world, as `main` is handed one.
         let io = self.io.clone();
@@ -121,7 +121,7 @@ where
     fn with_sim<T>(&mut self, f: impl FnOnce(&mut Sim) -> T) -> T {
         match self.io.with_sim(f) {
             Some(value) => value,
-            None => panic!("bstd::test requires a simulated world"),
+            None => panic!("blaze_runtime::test requires a simulated world"),
         }
     }
 }
@@ -149,7 +149,7 @@ fn listed(module: &str, test: &str) -> String {
 /// `OnDir { io, dir }`), under `seeds`, or under the seed or the count `given` in their place,
 /// as a value. `package` is the test's package and `module` and `test` its path
 /// (`module_path!()` and the function's name), for what a failure says and the line that
-/// replays it. Not a test's form (a `#[bstd::test]` names what it takes, D109); it goes when
+/// replays it. Not a test's form (a `#[blaze_runtime::test]` names what it takes, D109); it goes when
 /// its callers' stores take what they use (batch B1).
 pub fn seeded<P, R>(
     package: &str,
@@ -168,11 +168,11 @@ where
     seeds::run(seeds, given, name, |seed| Program { io: Io::sim(seed), program: &program })
 }
 
-/// The attribute of a simulation test (D109; [`granted`]'s doc): `#[bstd::test]` on a function
+/// The attribute of a simulation test (D109; [`granted`]'s doc): `#[blaze_runtime::test]` on a function
 /// that names what it takes after `cx`, as `main` does, returning `()` or a `Result`:
 ///
 /// ```ignore
-/// #[bstd::test(data = files("ledger/head" => b"0\n"))]
+/// #[blaze_runtime::test(data = files("ledger/head" => b"0\n"))]
 /// fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
 /// ```
 ///
@@ -199,11 +199,11 @@ macro_rules! test {
         $vis:vis fn $name:ident($cx:ident : $cxty:ty, $io:ident : Io $(, $($rest:tt)*)?) $(-> $returns:ty)? $body:block
     ) => {
         ::core::compile_error!(::core::concat!(
-            "bstd::test: `", ::core::stringify!($name), "` takes a whole `", ::core::stringify!($io), ": Io`, ",
+            "runtime::test: `", ::core::stringify!($name), "` takes a whole `", ::core::stringify!($io), ": Io`, ",
             "and a test cannot take a whole `Io` (D109): name what it uses after `cx`, each by its type, ",
             "e.g. `data: Dir<ReadWrite>, clock: Clock, out: Out, api: Net` ",
             "(a folder's files, an endpoint, the environment are set up in the attribute: ",
-            "`#[bstd::test(data = files(\"a\" => b\"..\"), api = connect(\"host:443\"))]`)"
+            "`#[blaze_runtime::test(data = files(\"a\" => b\"..\"), api = connect(\"host:443\"))]`)"
         ));
     };
     // A test that names its grants (D109).
@@ -292,7 +292,7 @@ macro_rules! test {
     };
     (@setup $s:expr ; $($other:tt)*) => {
         ::core::compile_error!(::core::concat!(
-            "bstd::test: an argument it does not take: `", ::core::stringify!($($other)*),
+            "runtime::test: an argument it does not take: `", ::core::stringify!($($other)*),
             "`; it takes `seed = N`, `without(IoFailures, Delays, Crashes)`, `real`, `cases = N`, `kept`, ",
             "`<dir> = files(\"path\" => b\"..\", ..)`, `<net> = connect(\"host:port\")` or `listen(..)`, ",
             "`env(NAME = \"value\", ..)`, `args(\"..\", ..)`, `input = b\"..\"`"

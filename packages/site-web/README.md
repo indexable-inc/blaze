@@ -6,7 +6,7 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
 ## Architecture
 
 - **`packages/site-gen`** (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`
-  library + `edition = "blaze-2026.11"` `bstd` CLI):
+  library + `edition = "blaze-2026.11"` `runtime` CLI):
   - Declares every page, RFC, nav group, citation (`RefEntry`), and film chapter in
     `packages/ecs` (`World`, non-fragmenting `Parent` hierarchy, `Page`/`Rfc` prefabs,
     and typed `Status`/`Cites`/`DependsOn`/`InGroup` relations).

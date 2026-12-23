@@ -42,7 +42,7 @@ pub struct PowerError {
 
 impl fmt::Display for PowerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::power {:?} of the machine: {}", self.op, self.kind)
+        write!(f, "blaze_runtime::power {:?} of the machine: {}", self.op, self.kind)
     }
 }
 
@@ -124,7 +124,7 @@ impl Awake {
     #[blaze::consumes]
     pub fn end(mut self, cx: &Cx) -> Result<(), PowerError> {
         self.unfinished.finished();
-        cx.event("bstd::power: hold on sleep ended");
+        cx.event("runtime::power: hold on sleep ended");
         match self.hold.release() {
             Some(()) => Ok(()),
             None => Err(PowerError { op: PowerOp::EndAwake, kind: Refused::NoProvider }),

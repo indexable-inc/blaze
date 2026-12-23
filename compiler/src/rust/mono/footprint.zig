@@ -423,6 +423,8 @@ const Graph = struct {
                     out.outside = "it calls the system";
                     continue;
                 },
+                .vector,
+                .v128,
                 .const_u64,
                 .param,
                 .add,

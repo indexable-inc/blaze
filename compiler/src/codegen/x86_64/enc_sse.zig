@@ -45,6 +45,32 @@ fn toInteger(c: anytype, unsigned: bool) !void {
     bind(c, done);
 }
 
+pub fn arithmetic(c: anytype, row: @import("../mfunc.zig").Inst) !void {
+    const b = c.b;
+    const a = c.a;
+    const single = row.fp.bank == .s;
+    try c.read(row.lhs.id(), .rax);
+    if (row.fp.op == .neg) {
+        try enc.movImmAuto(b, a, .r10, if (single) 1 << 31 else 1 << 63);
+        return enc.xorReg64(b, a, .rax, .r10);
+    }
+    try b.appendSlice(a, from_rax);
+    const opcode: u8 = switch (row.fp.op) {
+        .add => 0x58,
+        .sub => 0x5c,
+        .mul => 0x59,
+        .div => 0x5e,
+        .sqrt => 0x51,
+        .neg => unreachable,
+    };
+    if (row.rhs != .zero) {
+        try c.read(row.rhs.id(), .r10);
+        try b.appendSlice(a, from_r10);
+    }
+    try b.appendSlice(a, &.{ if (single) 0xf3 else 0xf2, 0x0f, opcode, if (row.rhs == .zero) 0xc0 else 0xc1 });
+    try b.appendSlice(a, to_rax);
+}
+
 pub fn emit(c: anytype, x: ssa.Inst) !void {
     const b = c.b;
     const a = c.a;
@@ -63,10 +89,6 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     }
     try c.read(x.lhs, .rax);
     switch (x.op) {
-        .fneg => {
-            try enc.movImmAuto(b, a, .r10, if (single) 1 << 31 else 1 << 63);
-            return enc.xorReg64(b, a, .rax, .r10);
-        },
         .reinterpret => {
             if (single or c.f.insts.items(.ty)[x.lhs] == .f32) try enc.movReg32(b, a, .rax, .rax);
             return;
@@ -102,25 +124,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     }
     try b.appendSlice(a, from_rax);
     switch (x.op) {
-        .fsqrt => return b.appendSlice(a, if (single) "\xf3\x0f\x51\xc0" ++ to_rax else "\xf2\x0f\x51\xc0" ++ to_rax),
         .f64_to_u64, .f64_to_i64 => return toInteger(c, x.op == .f64_to_u64),
-        else => {},
-    }
-    try c.read(x.rhs, .r10);
-    try b.appendSlice(a, from_r10);
-    switch (x.op) {
-        .fadd, .fsub, .fmul, .fdiv => {
-            const opcode: u8 = switch (x.op) {
-                .fadd => 0x58,
-                .fsub => 0x5c,
-                .fmul => 0x59,
-                .fdiv => 0x5e,
-                else => unreachable,
-            };
-            try b.appendSlice(a, &.{ if (single) 0xf3 else 0xf2, 0x0f, opcode, 0xc1 });
-            return b.appendSlice(a, to_rax);
-        },
-
         else => unreachable,
     }
 }

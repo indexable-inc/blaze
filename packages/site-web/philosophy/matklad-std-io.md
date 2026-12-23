@@ -19,7 +19,7 @@ too.
 
 Blaze takes the author's test for shared types: one type for each idea, in one place. A `Dir` or a
 `Clock` passes through nearly every interface, so by that test
-[capabilities](/packages/runtime/std.md#capabilities) belong in bstd.
+[capabilities](/packages/runtime/std.md#capabilities) belong in the runtime.
 
 Blaze goes the other way on IO. If each library brought its own way to reach the disk, a signature
 could not show what a function touches, and one simulation could not run the whole program.

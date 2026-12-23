@@ -1,6 +1,6 @@
 //! Cargo dependency retention and lossless manifest updates.
 
-use alloc::{borrow::ToOwned, collections::BTreeSet, format, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
 
 use blaze_own::Alloc;
 use blaze_toml::{Document, Item, Limits, Origin};
@@ -52,18 +52,11 @@ fn protected_in(root: Item<'_, '_, '_>, section: &str) -> BTreeSet<String> {
 
 /// Set the package's Blaze edition and rewrite dependencies using `blaze_toml::Document` spans.
 /// The document uses `alloc` for scratch storage only. Virtual workspaces stay unchanged.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single manifest transformation entry point covering normal deps, build deps, bstd features, and blaze C units"
-)]
 pub fn rewrite_manifest(
     src: &str,
     remove_deps: &[String],
     remove_build_deps: &[String],
-    add_bstd: bool,
-    bstd_path: Option<&str>,
-    bstd_features: &[String],
-    extra_blaze_crates: &[String],
+    dependencies: &BTreeMap<String, BTreeSet<String>>,
     blaze_c_section: Option<&str>,
     alloc: Alloc<'_>,
 ) -> String {
@@ -132,132 +125,112 @@ pub fn rewrite_manifest(
         return src.to_owned();
     };
 
-    let Ok((has_c, features)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
-        let features = doc.root().get("dependencies")
-            .and_then(|table| table.get("bstd").or_else(|| table.get("blaze-std")))
-            .map(|dep| {
-                let mut present = BTreeSet::new();
-                let array = dep.get("features").map(|items| {
-                    for item in items.children() {
-                        if let Some(name) = item.as_str() {
-                            present.insert(name.to_owned());
+    for (package, requested) in dependencies {
+        if requested.is_empty() { continue; }
+        let Ok(features) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
+            doc.root().get("dependencies")
+                .and_then(|table| table.get(package))
+                .map(|dep| {
+                    let mut present = BTreeSet::new();
+                    let array = dep.get("features").map(|items| {
+                        for item in items.children() {
+                            if let Some(name) = item.as_str() {
+                                present.insert(name.to_owned());
+                            }
                         }
+                        let valid = items.is_array() && items.origin() == blaze_toml::Origin::Value
+                            && items.children().all(|item| item.as_str().is_some());
+                        (valid, items.span(), items.is_empty())
+                    });
+                    let in_inline = dep.parent().is_some_and(|p| p.origin() == Origin::Inline);
+                    (dep.origin(), dep.span(), dep.is_empty(), in_inline, array, present)
+                })
+        }) else { return src.to_owned() };
+        // Add only missing features, retaining comments and the spelling of
+        // existing entries. Subtables can precede their parent's header.
+        if let Some((kind, range, empty, in_inline, array, present)) = features {
+            let missing: Vec<String> = requested.iter().map(String::as_str)
+                .filter(|name| !present.contains(*name))
+                .map(toml_string)
+                .collect();
+            if !missing.is_empty() {
+                let values = missing.join(", ");
+                if let Some((valid, span, empty)) = array {
+                    if !valid {
+                        return src.to_owned();
                     }
-                    let valid = items.is_array() && items.origin() == blaze_toml::Origin::Value
-                        && items.children().all(|item| item.as_str().is_some());
-                    (valid, items.span(), items.is_empty())
-                });
-                let in_inline = dep.parent().is_some_and(|p| p.origin() == Origin::Inline);
-                (dep.origin(), dep.span(), dep.is_empty(), in_inline, array, present)
-            });
-        let has_c = doc.root().get("package")
-            .and_then(|item| item.get("metadata"))
-            .and_then(|item| item.get("blaze"))
-            .and_then(|item| item.get("c"))
-            .is_some();
-        (has_c, features)
-    }) else {
-        return src.to_owned();
-    };
-
-    let requested: BTreeSet<&str> = bstd_features.iter().map(String::as_str).collect();
-    // Add only missing features, retaining comments and the spelling of
-    // existing entries. Subtables can precede their parent's header.
-    if let Some((kind, range, empty, in_inline, array, present)) = features {
-        let missing: Vec<String> = requested.iter().copied()
-            .filter(|name| add_bstd && !present.contains(*name))
-            .map(toml_string)
-            .collect();
-        if !missing.is_empty() {
-            let values = missing.join(", ");
-            if let Some((valid, span, empty)) = array {
-                if !valid {
-                    return src.to_owned();
-                }
-                let comma = if empty { "" } else { ", " };
-                let Some(pos) = after_open(&current, span, '[') else { return src.to_owned() };
-                current.insert_str(pos, &format!("{values}{comma}"));
-            } else {
-                let entry = format!("features = [{values}]");
-                match kind {
-                    Origin::Inline => {
-                        let comma = if empty { "" } else { ", " };
-                        let Some(pos) = after_open(&current, range, '{') else { return src.to_owned() };
-                        current.insert_str(pos, &format!("{entry}{comma}"));
+                    let comma = if empty { "" } else { ", " };
+                    let Some(pos) = after_open(&current, span, '[') else { return src.to_owned() };
+                    current.insert_str(pos, &format!("{values}{comma}"));
+                } else {
+                    let entry = format!("features = [{values}]");
+                    match kind {
+                        Origin::Inline => {
+                            let comma = if empty { "" } else { ", " };
+                            let Some(pos) = after_open(&current, range, '{') else { return src.to_owned() };
+                            current.insert_str(pos, &format!("{entry}{comma}"));
+                        }
+                        Origin::Header => {
+                            let Some(edit) = after_header(&current, range.end, &entry) else { return src.to_owned() };
+                            current.insert_str(edit.start, &edit.replacement);
+                        }
+                        Origin::Dotted if in_inline => {
+                            let Some(key) = current.get(range.clone()) else { return src.to_owned() };
+                            let addition = format!("{key}.{entry}, ");
+                            current.insert_str(range.start, &addition);
+                        }
+                        Origin::Dotted => {
+                            let Some(prefix) = current.get(..range.end) else { return src.to_owned() };
+                            let line = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
+                            let key = line.trim_start_matches('\u{feff}');
+                            let Some(pos) = range.end.checked_sub(key.len()) else { return src.to_owned() };
+                            let addition = format!("{key}.{entry}\n");
+                            current.insert_str(pos, &addition);
+                        }
+                        Origin::Value => {
+                            let Some(version) = current.get(range.clone()) else { return src.to_owned() };
+                            let spec = format!("{{ version = {version}, {entry} }}");
+                            current.replace_range(range, &spec);
+                        }
+                        Origin::Implicit => return src.to_owned(),
                     }
-                    Origin::Header => {
-                        let Some(edit) = after_header(&current, range.end, &entry) else { return src.to_owned() };
-                        current.insert_str(edit.start, &edit.replacement);
-                    }
-                    Origin::Dotted if in_inline => {
-                        let Some(key) = current.get(range.clone()) else { return src.to_owned() };
-                        let addition = format!("{key}.{entry}, ");
-                        current.insert_str(range.start, &addition);
-                    }
-                    Origin::Dotted => {
-                        let Some(prefix) = current.get(..range.end) else { return src.to_owned() };
-                        let line = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
-                        let key = line.trim_start_matches('\u{feff}');
-                        let Some(pos) = range.end.checked_sub(key.len()) else { return src.to_owned() };
-                        let addition = format!("{key}.{entry}\n");
-                        current.insert_str(pos, &addition);
-                    }
-                    Origin::Value => {
-                        let Some(version) = current.get(range.clone()) else { return src.to_owned() };
-                        let spec = format!("{{ version = {version}, {entry} }}");
-                        current.replace_range(range, &spec);
-                    }
-                    Origin::Implicit => return src.to_owned(),
                 }
             }
         }
     }
 
-    let Ok((origin, span, mut keys, bstd_key)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
-        // A workspace root can itself be a package. Inheritance uses the
-        // workspace dependency key, even when the library is named bstd.
-        let workspace = doc.root().get("workspace").and_then(|ws| ws.get("dependencies"));
-        let bstd_key = if bstd_path.is_none() && workspace.is_some_and(|deps| {
-            deps.get("blaze-std").is_some() && deps.get("bstd").is_none()
-        }) {
-            "blaze-std"
-        } else {
-            "bstd"
-        };
+    let Ok((origin, span, keys, has_c)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
+        let has_c = doc.root().get("package")
+            .and_then(|item| item.get("metadata"))
+            .and_then(|item| item.get("blaze"))
+            .and_then(|item| item.get("c"))
+            .is_some();
         if let Some(table) = doc.root().get("dependencies") {
             let keys: BTreeSet<String> = table.children().map(|item| item.key().to_owned()).collect();
-            (table.origin(), table.span(), keys, bstd_key)
+            (table.origin(), table.span(), keys, has_c)
         } else {
-            (Origin::Implicit, 0..0, BTreeSet::new(), bstd_key)
+            (Origin::Implicit, 0..0, BTreeSet::new(), has_c)
         }
     }) else {
         return src.to_owned();
     };
     let had_entries = !keys.is_empty();
     let mut additions = Vec::new();
-    if add_bstd && !keys.contains("blaze-std") && !keys.contains("bstd") {
-        keys.insert(bstd_key.to_owned());
-        let mut spec = match bstd_path {
-            Some(path) => format!("package = \"blaze-std\", path = {}", toml_string(path)),
-            None => "workspace = true".to_owned(),
-        };
+    for (extra, requested) in dependencies {
+        if keys.contains(extra) { continue; }
+        let mut spec = "workspace = true".to_owned();
         if !requested.is_empty() {
-            let features: Vec<String> = requested.into_iter().map(toml_string).collect();
+            let features: Vec<String> = requested.iter().map(|name| toml_string(name)).collect();
             spec.push_str(", features = [");
             spec.push_str(&features.join(", "));
             spec.push(']');
         }
-        additions.push(format!("{bstd_key} = {{ {spec} }}"));
-    }
-    for extra in extra_blaze_crates.iter().collect::<BTreeSet<_>>() {
-        if keys.insert(extra.clone()) {
-            let key = if !extra.is_empty() && extra.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
-                extra.clone()
-            } else {
-                toml_string(extra)
-            };
-            additions.push(format!("{key} = {{ workspace = true }}"));
-        }
+        let key = if !extra.is_empty() && extra.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            extra.clone()
+        } else {
+            toml_string(extra)
+        };
+        additions.push(format!("{key} = {{ {spec} }}"));
     }
     if !additions.is_empty() {
         match origin {

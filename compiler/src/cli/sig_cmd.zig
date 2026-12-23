@@ -308,13 +308,13 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         .{ .path = "double", .expected =
         \\src/parser.rs:7
         \\blaze  fn double(x: u32) -> u32 / {panic}
-        \\rust   pub fn double(x: u32) -> u32 // crate::parser::total
+        \\rust   pub fn double(x: u32) -> u32 // crate::parser::double
         \\
         },
         .{ .path = "next", .expected =
         \\src/parser.rs:8
         \\blaze  fn next(x: u32) -> u32 / {}
-        \\rust   pub fn next(x: u32) -> u32 // crate::parser::total
+        \\rust   pub fn next(x: u32) -> u32 // crate::parser::next
         \\
         },
     });
