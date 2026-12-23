@@ -94,27 +94,35 @@ fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain
     const carry = i + 1;
     const flag_op: Op = if (sub) .subs_b else .adds_c;
     if (ops[carry] == flag_op and lhss[carry] == lhss[i] and rhss[carry] == rhss[i]) {
-        var last = carry;
-        var x: ?ValueId = null;
-        var y: ?ValueId = null;
-        const next = carry + 1;
-        if (use_count[carry] == 1 and next < end and ops[next] == op) {
-            if (rhss[next] == carry or (!sub and lhss[next] == carry)) {
-                x = if (rhss[next] == carry) lhss[next] else rhss[next];
-                last = next;
-            } else if (use_count[next] == 1 and next + 1 < end and ops[next + 1] == op and
-                ((lhss[next + 1] == next and rhss[next + 1] == carry) or
-                    (!sub and lhss[next + 1] == carry and rhss[next + 1] == next)))
-            {
-                x = lhss[next];
-                y = rhss[next];
-                last = next + 1;
-            }
-        }
-
-        return .{ .x = x, .y = y, .last = last };
+        return high(func, use_count, carry, end, sub);
     }
     return null;
+}
+
+fn high(func: *const Function, use_count: []const u32, carry: u32, end: u32, sub: bool) Chain {
+    const ops = func.insts.items(.op);
+    const lhss = func.insts.items(.lhs);
+    const rhss = func.insts.items(.rhs);
+    const op: Op = if (sub) .sub else .add;
+    var last = carry;
+    var x: ?ValueId = null;
+    var y: ?ValueId = null;
+    const next = carry + 1;
+    if (use_count[carry] == 1 and next < end and ops[next] == op) {
+        if (rhss[next] == carry or (!sub and lhss[next] == carry)) {
+            x = if (rhss[next] == carry) lhss[next] else rhss[next];
+            last = next;
+        } else if (use_count[next] == 1 and next + 1 < end and ops[next + 1] == op and
+            ((lhss[next + 1] == next and rhss[next + 1] == carry) or
+                (!sub and lhss[next + 1] == carry and rhss[next + 1] == next)))
+        {
+            x = lhss[next];
+            y = rhss[next];
+            last = next + 1;
+        }
+    }
+
+    return .{ .x = x, .y = y, .last = last };
 }
 
 const mir = @import("../mfunc.zig");
