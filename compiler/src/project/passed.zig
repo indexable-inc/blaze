@@ -18,11 +18,24 @@ const Pass = struct { key: [32]u8, inputs: []const answers.Question };
 const Record = struct {
     /// Of the program that `tests` are in.
     program: Stamp = .{},
-    tests: []const Row = &.{},
+    tests: []Row = &.{},
     /// The newest come first.
     passed: []const Pass = &.{},
 
-    const Row = struct { path: S, key: [32]u8, fixed: bool, outside: ?S = null, group: ?u32 = null };
+    const Row = struct {
+        path: S,
+        key: [32]u8,
+        fixed: bool,
+        outside: ?S = null,
+        group: ?u32 = null,
+        watchdog: bool = false,
+
+        fn stalled(t: *Row) void {
+            t.fixed = false;
+            t.outside = "the fixed scheduler could not safely switch threads, so this test needs the system scheduler";
+            t.watchdog = true;
+        }
+    };
 
     /// By test, whether it and all of its group are in `these`.
     fn whole(r: Record, a: A, these: []const bool) ![]const bool {
@@ -58,9 +71,15 @@ fn write(a: A, io: Io, program: S, r: Record) !void {
 
 /// After a build wrote `program`.
 pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test) !void {
+    const old = try read(a, io, program);
+    var stalled: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
     const rows = try a.alloc(Record.Row, tests.len);
-    for (rows, tests) |*to, t| to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group };
-    try write(a, io, program, .{ .program = try stamp(io, program), .tests = rows, .passed = (try read(a, io, program)).passed });
+    for (rows, tests) |*to, t| {
+        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group };
+        if (t.fixed and stalled.contains(to.key)) to.stalled();
+    }
+    try write(a, io, program, .{ .program = try stamp(io, program), .tests = rows, .passed = old.passed });
 }
 
 /// The words after `--`, if a test does the same with them as without. Others may give two tests one thread or show what they print.
@@ -183,7 +202,7 @@ fn outside(a: A, io: Io, env: *const std.process.Environ.Map, goal: Goal) ![16]u
 pub const variable = "BLAZE_TESTS";
 
 /// Flags can disable learning without changing the world of a test.
-pub fn tell(a: A, io: Io, program: S, selection: ?Plan, folder: S) !void {
+pub fn tell(a: A, io: Io, program: S, selection: ?Plan, folder: S, retries: *const Retries) !void {
     const r = if (selection) |p| p.record else try read(a, io, program);
     if (!std.meta.eql(r.program, try stamp(io, program))) return error.MissingTestFootprint;
     var out: std.ArrayList(u8) = .empty;
@@ -191,7 +210,19 @@ pub fn tell(a: A, io: Io, program: S, selection: ?Plan, folder: S) !void {
     if (builtin.os.tag != .windows) for (r.tests) |t| if (t.fixed) try out.print(a, "{s}\n", .{t.path});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "fixed" }), .data = out.items });
     out.clearRetainingCapacity();
+    // A wait on shared memory (e.g. a static OnceLock) can otherwise need
+    // a wake from a different world. Include real tests in the same group.
+    var groups: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (r.tests) |t| if (t.fixed) if (t.group) |g| try groups.put(a, g, {});
+    for (r.tests) |t| if (t.group) |g| {
+        if (groups.contains(g)) try out.print(a, "{d} {s}\n", .{ g, t.path });
+    };
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "groups" }), .data = out.items });
+    out.clearRetainingCapacity();
     if (selection) |p| for (r.tests, p.leave) |t, leave| if (leave) try out.print(a, "{s}\n", .{t.path});
+    if (retries.done.count() != 0) for (r.tests) |t| {
+        if (retries.done.contains(t.path)) try out.print(a, "{s}\n", .{t.path});
+    };
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "leave" }), .data = out.items });
 }
 
@@ -202,13 +233,59 @@ pub fn forget(a: A, io: Io, program: S) !void {
     try write(a, io, program, r);
 }
 
-/// Keeps what passed, also where another test failed or ended the program.
-pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
+const Results = struct {
+    ok: std.StringHashMapUnmanaged(void) = .empty,
+    failed: bool = false,
+};
+
+fn results(a: A, io: Io, folder: S) !Results {
     const log = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "log" }), a, .limited(256 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
-    var ok: std.StringHashMapUnmanaged(void) = .empty;
+    var out: Results = .{};
     var lines = std.mem.splitScalar(u8, log, '\n');
     // Text without an end of line may be half a name.
-    while (lines.next()) |line| if (lines.index != null and std.mem.startsWith(u8, line, "ok ")) try ok.put(a, line["ok ".len..], {});
+    while (lines.next()) |line| if (lines.index != null) {
+        if (std.mem.startsWith(u8, line, "ok ")) try out.ok.put(a, line["ok ".len..], {});
+        if (std.mem.startsWith(u8, line, "failed")) out.failed = true;
+    };
+    return out;
+}
+
+pub const Retries = struct {
+    done: std.StringHashMapUnmanaged(void) = .empty,
+    remaining: ?usize = null,
+    failed: bool = false,
+
+    /// Only the watchdog writes this name and exits 86. Each retry removes one
+    /// fixed test. Its group cannot pass as a whole any more (Record.whole).
+    pub fn retry(self: *Retries, a: A, io: Io, program: S, selection: ?Plan, folder: S) !?S {
+        const name = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "retry" }), a, .limited(1 << 20)) catch |err| return if (err == error.FileNotFound) null else err;
+        const r = if (selection) |p| p.record else try read(a, io, program);
+        if (!std.meta.eql(r.program, try stamp(io, program))) return error.MissingTestFootprint;
+        const left = self.remaining orelse r.tests.len;
+        if (left == 0) return null;
+        for (r.tests, 0..) |*t, i| {
+            if (!t.fixed or !std.mem.eql(u8, t.path, name)) continue;
+            if (selection) |p| if (p.leave[i] or !p.takes[i]) return null;
+            const ran = try results(a, io, folder);
+            self.failed = self.failed or ran.failed;
+            // Do not repeat completed independent side effects. No interrupted
+            // attempt contributes a pass to the next invocation.
+            if (selection != null) for (r.tests) |other| {
+                if (!other.fixed and other.group == null and ran.ok.contains(other.path))
+                    try self.done.put(a, other.path, {});
+            };
+            t.stalled();
+            try write(a, io, program, r);
+            self.remaining = left - 1;
+            return name;
+        }
+        return null;
+    }
+};
+
+/// Keeps what passed, also where another test failed or ended the program.
+pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
+    const ok = (try results(a, io, folder)).ok;
     var passed: std.array_hash_map.Auto([32]u8, Pass) = .empty;
     var hashes: std.StringHashMapUnmanaged(Snapshot) = .empty;
     const fresh = try a.alloc([]const answers.Question, p.leave.len);
