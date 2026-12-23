@@ -62,6 +62,7 @@ where
     S::Disk: Storage,
 {
     type Row = Line;
+    fn previewable(self) -> bool { self.input.previewable() }
     type Entry = ();
     type Size = ();
     fn size(_: &Line) {}
@@ -100,6 +101,7 @@ pub struct Count {
 }
 
 impl<S: Source<Row = Line>, P: Checks<S>> Lines<S, P> {
+    pub fn query(self) -> &Query<S, P> { &self.0 }
     pub fn r#where<F: Fn(&Line) -> bool>(move self, move f: F) -> Lines<S, Then<P, F>> {
         Lines(self.0.r#where(move f), self.1)
     }

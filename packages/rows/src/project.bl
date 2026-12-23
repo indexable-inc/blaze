@@ -162,6 +162,7 @@ impl<'a, R: io::Read> Project<'a, R> {
 }
 
 impl<'a> Source for Packages<'a> {
+    fn previewable(self) -> bool { true }
     type Row = Package<'a>;
     type Entry = ();
     type Size = ();
@@ -193,6 +194,7 @@ impl Render for Package<'_> {
 }
 
 impl<'a> Source for Answer<'a> {
+    fn previewable(self) -> bool { true }
     type Row = Row<'a>;
 
     type Entry = ();

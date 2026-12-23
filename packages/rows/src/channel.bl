@@ -33,6 +33,7 @@ impl crate::ListingRow for ChannelInfo {
 }
 
 impl Source for Channels {
+    fn previewable(self) -> bool { true }
     type Row = ChannelInfo;
     type Entry = ();
     type Size = ();
