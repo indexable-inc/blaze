@@ -17,6 +17,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](edition.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
+| Inferred errors | `fn f() -> Result<T, _>` | names, items, body ([how](items/error_set.zig)) | [rust.ext_types a body says the errors of its function](tests/unions.zig), [rust.reuse a caller reads the errors that a body says and not the body](tests/reuse.zig) |
 | Member match and remainder | `match e { A { .. } => a, rest => b }` | body, flow (as for every enum, not yet when the payload moved out needs a drop) | [rust.ext_types member match reaches the held value](tests/flow/unions.zig) |
 | Pattern types | `T is 1..=3` | syntax, names, items (ranges) | [rust.items range pattern endpoints and alternatives](items/lower.zig) |
 | Variant refinement | `T is T::A` | pending | — |

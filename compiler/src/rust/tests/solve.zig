@@ -61,6 +61,9 @@ pub fn check(source: []const u8) !?typed.Code {
 pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep }, source))).code;
 }
+pub fn acrossIn(edition: Edition, dep: []const u8, source: []const u8) !?typed.Code {
+    return (try told(run(.body, .{ .dep = dep, .older = edition, .edition = edition }, source))).code;
+}
 /// The same where `dep` is a library as `alloc` is: a crate has it once it names it.
 pub fn beside(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep, .library = true }, source))).code;

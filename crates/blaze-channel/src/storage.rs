@@ -79,3 +79,32 @@ pub(crate) fn name(s: &str) -> Result<String> {
     }
     Ok(key)
 }
+
+impl Disk {
+    pub(crate) fn schemas(&self) -> Result<Vec<(String, String)>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut schemas = Vec::new();
+        for entry in entries {
+            let file = entry?.file_name();
+            let key = file.to_str().ok_or_else(crate::invalid)?;
+            if key.starts_with('.') || key.contains('-') || key.contains('_') { continue; }
+            if !key.bytes().all(|b| b.is_ascii_hexdigit()) || key.len() % 2 != 0 {
+                return Err(crate::invalid());
+            }
+            let mut decoded = String::new();
+            for i in (0..key.len()).step_by(2) {
+                let b = u8::from_str_radix(&key[i..i + 2], 16).map_err(|_| crate::invalid())?;
+                decoded.push(char::from(b));
+            }
+            check(&decoded)?;
+            if key.bytes().any(|b| b.is_ascii_uppercase()) { return Err(crate::invalid()); }
+            schemas.push((decoded, key.to_string()));
+        }
+        schemas.sort();
+        Ok(schemas)
+    }
+}
