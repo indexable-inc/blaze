@@ -343,19 +343,40 @@ pub fn merge(a: A, b: Piece, o: Piece, t: Piece) Error!Result {
     return .{ .text = c.out.items, .conflicts = c.problems.items };
 }
 
+fn preserved(expected: Piece, actual: Piece) bool {
+    if (!std.mem.startsWith(u8, actual.text, expected.text)) return false;
+    const extra = actual.text[expected.text.len..];
+    return extra.len == 0 or eq(extra, expected.terminator);
+}
+
 /// Check the independently parsed output at each changed scope. A missing
 /// name is legal only for a deletion or a rename. Never infer a deletion
 /// from an unrecognised or ambiguous list.
 pub fn covers(a: A, b: Piece, o: Piece, t: Piece, result: Piece, depth: usize) Error!bool {
-    if (simple(b.text, o.text, t.text)) |expected| return eq(expected, result.text) or
-        (std.mem.startsWith(u8, result.text, expected) and
-            (eq(result.text[expected.len..], ",") or eq(result.text[expected.len..], "\n")));
+    if (simple(b.text, o.text, t.text) != null) return preserved(if (eq(b.text, o.text)) t else o, result);
     if (depth >= 128) return false;
     if (!container(b) and !container(o) and !container(t)) return true;
     const base = try index(a, b.children) orelse return false;
     const ours = try index(a, o.children) orelse return false;
     const theirs = try index(a, t.children) orelse return false;
     const out = try index(a, result.children) orelse return false;
+    const left = try Alignment.init(a, b.children, o.children, ours);
+    const right = try Alignment.init(a, b.children, t.children, theirs);
+    for (b.children, 0..) |old, i| {
+        const x = left.at(i);
+        const y = right.at(i);
+        if (x == null or y == null) {
+            if (x) |p| if (!eq(p.text, old.text)) return false;
+            if (y) |p| if (!eq(p.text, old.text)) return false;
+            continue;
+        }
+        const renamed_left = !eq(old.key, x.?.key);
+        if (!renamed_left and eq(old.key, y.?.key)) continue;
+        const label = if (renamed_left) x.? else y.?;
+        var edit = if (renamed_left) y.? else x.?;
+        edit.text = try renamed(a, edit, label.name);
+        if (!preserved(edit, result.children[out.get(try identity(a, label)) orelse return false])) return false;
+    }
     for (o.children) |x| {
         const key = try identity(a, x);
         const old = base.get(key);
@@ -373,6 +394,12 @@ pub fn covers(a: A, b: Piece, o: Piece, t: Piece, result: Piece, depth: usize) E
     for (result.children) |z| {
         const key = try identity(a, z);
         if (!ours.contains(key) and !theirs.contains(key)) return false;
+        if (ours.get(key)) |i| {
+            if (left.by_side[i] == absent and !preserved(o.children[i], z)) return false;
+        }
+        if (theirs.get(key)) |i| {
+            if (right.by_side[i] == absent and !preserved(t.children[i], z)) return false;
+        }
     }
     return true;
 }
