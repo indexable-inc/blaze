@@ -84,9 +84,12 @@ const Reader = struct {
 
     fn read(a: A, file: []const u8) anyerror![]const u8 {
         const self = current orelse return error.NoSourceRoot;
+        return Io.Dir.cwd().readFileAlloc(self.io, try self.canonical(a, file), a, .limited(64 << 20));
+    }
+    fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
         const real = try Io.Dir.cwd().realPathFileAlloc(self.io, file, a);
         if (below(self.root, real) == null) return error.OutsideSourceRoot;
-        return Io.Dir.cwd().readFileAlloc(self.io, real, a, .limited(64 << 20));
+        return real;
     }
 };
 /// `Dir.child` takes a plain function.
