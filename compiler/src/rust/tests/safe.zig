@@ -143,12 +143,15 @@ test "rust.ext_safe a match on a finite enum names every variant" {
 }
 
 test "rust.ext_safe measured counts use the current length" {
+    const identity = "fn slot(xs: [u8], i: 0..xs.len()) -> 0..xs.len() { i } ";
     try each(.blaze2027, &.{
-        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> u8 { xs[i] }", null },
+        .{ identity ++ "fn f(xs: [u8], i: usize) -> u8 / {} { if i < xs.len() { xs[slot(xs, i)] } else { 0 } }", null },
+        .{ identity ++ "fn f(xs: [u8]) -> usize { slot(xs, 0) }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> u8 / {} { xs[i] }", null },
         .{ "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }", null },
         .{ "fn f(xs: &[u8]) -> 0..xs.len() { 0 }", "index_may_be_outside" },
         .{ "fn f(xs: &[u8], i: usize) -> usize { let j: 0..xs.len() = i; j }", "index_may_be_outside" },
-        .{ "fn f(xs: &[u8], i: usize) -> u8 { if xs.len() > 0 { xs[i % xs.len()] } else { 0 } }", null },
+        .{ "fn f(xs: &[u8], i: usize) -> u8 / {} { if xs.len() > 0 { xs[i % xs.len()] } else { 0 } }", null },
     });
 }
 
@@ -244,6 +247,8 @@ test "rust.ext_safe arithmetic that may overflow keeps its check unless the func
 test "rust.ext_safe only what is not proved keeps a check" {
     const body = " { let mut sum = 0; for i in 0..a.len() { sum += a[i]; } sum }";
     const counts = [_]struct { []const u8, Edition, Kept }{
+        // The parameter is guarded at entry. Neither use needs another check.
+        .{ "fn f(xs: [u8], i: 0..xs.len()) -> u8 { let j: 0..xs.len() = i; xs[j] }", .blaze2027, .{ .checks = 1 } },
         // The sum has one; the counter and the index have none.
         .{ next2027 ++ "fn f(a: [u32]) -> u32" ++ body, .blaze2027, .{ .checks = 1, .flags = 1 } },
         .{ "fn f(a: [u32]) -> u32 { let mut sum = 0; let mut i = 0; while i < a.len() { sum += a[i]; i += 1; } sum }", .blaze2027, .{ .checks = 1, .flags = 1 } },

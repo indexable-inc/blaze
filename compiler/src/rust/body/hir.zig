@@ -285,6 +285,10 @@ pub const Body = struct {
         }
     };
 
+    pub fn hasContracts(self: *const Body) bool {
+        return self.contracts.len != 0 or self.input_bounds.len != 0 or self.output_limit != .none;
+    }
+
     /// The pattern after `@`, except the `..` that binds the rest of a slice.
     pub fn nested(self: *const Body, p: Pat) ?Pat {
         const sub = self.pats[@backingInt(p)].bind.sub.unwrap() orelse return null;

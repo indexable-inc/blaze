@@ -83,6 +83,8 @@ fn Walk(comptime Q: type) type {
         now: State = undefined,
         point: u32 = 0,
         changed: bool = false,
+        slots: IdMap(ids.Def, []const @import("../contracts.zig").Slot) = .empty,
+        missing_input: bool = false,
         /// `tmp = &mut x` whose only use steps the range in `x`.
         steppers: IdMap(g.Local, u32) = .empty,
         /// How each node hangs below its parent.
@@ -155,6 +157,29 @@ fn Walk(comptime Q: type) type {
         fn stepCall(w: *W, op: g.Operand) bool {
             const f = w.callee(op) orelse return false;
             return w.langIs(f.def, .next) and f.args.len != 0 and w.rangeOver(f.args[0].term());
+        }
+
+        /// Check only direct functions with measured signatures. A method on a
+        /// trait may dispatch elsewhere, and a pointer has erased the signature.
+        fn measuredCalls(w: *W) !void {
+            if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return;
+            for (w.b.blocks) |block| {
+                if (block.terminator != .call) continue;
+                const f = w.callee(block.terminator.call.callee) orelse continue;
+                const d = f.def;
+                if (d.isMade() or d.crate != w.b.owner.crate or w.q.kind(d) != .fn_ or w.slots.contains(d)) continue;
+                const item = w.q.node(d);
+                if (item != .item_fn or item.item_fn.body == .none) continue;
+                const tree = &w.q.src(d, w.q.column(d, .place)).tree;
+                if (tree.measure(item.item_fn.ret) == null) {
+                    for (tree.list(item.item_fn.params)) |param| {
+                        if (tree.tag(param) == .param and tree.measure(tree.as(.param, param).ty) != null) break;
+                    } else continue;
+                }
+                w.q.read(d, .body);
+                const answer = try @import("../contracts.zig").ask(w.q, d);
+                try w.slots.put(w.a, d, answer.slots);
+            }
         }
 
         fn prepare(w: *W) !void {
@@ -563,10 +588,7 @@ fn Walk(comptime Q: type) type {
                         .neg => if (w.integer(t)) {
                             result = try w.arithmetic(.sub, try w.t.int(0), in, t);
                         },
-                        .ptr_metadata => {
-                            const k = w.t.get(in);
-                            result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(in), .lo = 0, .hi = primRange(.usize).?.hi });
-                        },
+                        .ptr_metadata => result = try w.length(in),
                     }
                 },
                 .discriminant => |of| {
@@ -665,7 +687,34 @@ fn Walk(comptime Q: type) type {
             if (lo <= hi) try w.t.bound(&w.now.facts, w.get(to), lo, hi);
         }
 
+        fn length(w: *W, pointer: Id) !Id {
+            const k = w.t.get(pointer);
+            if (k.kind == .fat) return @fromBackingInt(k.a);
+            return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = primRange(.usize).?.hi });
+        }
+
+        fn callBounds(w: *W, d: ids.Def, args: []const g.Operand) !?Id {
+            const slots = w.slots.get(d) orelse return null;
+            var output: ?Id = null;
+            for (slots) |slot| {
+                if (slot.slice >= args.len) continue;
+                const arg = args[slot.slice];
+                const ref = w.deref(try w.typeOf(arg)) orelse continue;
+                if (ref.unique or w.ts.tag(ref.ty) != .slice) continue;
+                const len = try w.length(try w.value(arg));
+                if (slot.input) |i| {
+                    if (i >= args.len or try w.typeOf(args[i]) != T.usize) continue;
+                    const index = try w.value(args[i]);
+                    w.t.ask();
+                    if (w.t.gap(&w.now.facts, index, len, terms.Terms.deep) >= 0) w.missing_input = true;
+                } else output = len;
+            }
+            return output;
+        }
+
         fn call(w: *W, c: @FieldType(g.Terminator, "call")) !void {
+            w.missing_input = false;
+            var output_limit: ?Id = null;
             var result: ?Id = null;
             const args = w.b.operands[c.args.start..][0..c.args.len];
             var bounds: []const Bound = &.{};
@@ -702,12 +751,11 @@ fn Walk(comptime Q: type) type {
                         }
                     }
                 } else if (w.langIs(f.def, .slice_len_fn) and args.len == 1) {
-                    const p = try w.value(args[0]);
-                    const k = w.t.get(p);
-                    result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(p), .lo = 0, .hi = primRange(.usize).?.hi });
+                    result = try w.length(try w.value(args[0]));
                     pure = true;
                 }
                 if (result == null and f.args.len == 0) bounds = try w.postconditions(f.def, c.dest);
+                if (w.slots.count() != 0) output_limit = try w.callBounds(f.def, args);
             }
             // Save values, never their places. The destination may itself be an argument.
             var inputs: [8]?Id = @splat(null);
@@ -718,6 +766,7 @@ fn Walk(comptime Q: type) type {
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;
             const id = result orelse {
+                if (output_limit) |len| if (w.nodes.items[to].ty == T.usize) try w.t.apart(&w.now.facts, w.get(to), len, -1);
                 if (bounds.len != 0) try w.returned(bounds, &inputs, to);
                 return;
             };
@@ -1013,14 +1062,17 @@ fn operation(message: @FieldType(@FieldType(g.Terminator, "assert"), "message"))
 /// `strict` tells which sources follow the rules of the blaze edition. With
 /// `panics` the function may panic, so what is not proved keeps its check.
 pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool) !Result {
-    for (b.blocks) |block| {
-        if (block.terminator == .assert) break;
-    } else return .{ .body = b.* };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
     var w: W = .{ .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
+    try w.measuredCalls();
+    if (w.slots.count() == 0) {
+        for (b.blocks) |block| {
+            if (block.terminator == .assert) break;
+        } else return .{ .body = b.* };
+    }
     try w.prepare();
     w.labels = try a.alloc(Step, w.nodes.items.len);
     var it = w.steps.iterator();
@@ -1043,6 +1095,11 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     const statements = try gpa.dupe(g.Statement, b.statements);
     for (blocks) |i| {
         const x = b.blocks[i].terminator;
+        if (x == .call and w.slots.count() != 0 and w.entry[i] != null) {
+            try w.walk(i);
+            if (w.missing_input and strict.at(b.blocks[i].origin))
+                return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
+        }
         if (x != .assert) continue;
         const holds: ?bool = if (w.entry[i] == null) true else blk: {
             try w.walk(i);

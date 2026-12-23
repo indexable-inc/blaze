@@ -66,7 +66,8 @@ pub fn bindingType(p: *P) E!t.Index {
     const start = try p.add(at, .{ .pat_lit = .{ .value = try expr.literal(p) } });
     _ = try p.expect(.dot_dot);
     const end = try expr.rhs(p, true, 14);
-    if (p.tree.tag(end) != .expr_method or p.tree.as(.expr_method, end).args.len != 0)
+    if (p.tree.tag(end) != .expr_method or p.tree.as(.expr_method, end).args.len != 0 or
+        p.tree.tag(p.tree.as(.expr_method, end).receiver) != .expr_path)
         return p.fail("write a measure with no arguments, as in 0..xs.len()");
     const pat = try p.add(at, .{ .pat_range = .{ .start = start, .end = end, .kind = .half_open } });
     return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });

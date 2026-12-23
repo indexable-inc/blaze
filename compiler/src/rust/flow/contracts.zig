@@ -20,7 +20,11 @@ const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const portable = @import("../types/portable.zig");
 const query = @import("../types/query.zig");
 
+/// Positions in the actual operand list, never local ids from the called body.
+pub const Slot = struct { input: ?u32, slice: u32 };
+
 pub const Answer = struct {
+    slots: []const Slot = &.{},
     findings: []const Finding = &.{},
     bounds: []const Bound = &.{},
 
@@ -67,9 +71,47 @@ fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     const cycles = q.cycles;
     out.findings = try searchFor(q.a, scratch, scope.ts, q, &body.h, &body.t, q.text(q.name(d)), null);
     out.bounds = try bounds(q.a, &body.h, &body.t, out.*);
+    out.slots = try slotContracts(q, scope.ts, &body.h, &body.t);
     const final = cycles == q.cycles;
     if (final) checked.body.leave(q.db, .contracts);
     return .{ .kind = .contracts, .body = out, .final = final };
+}
+
+fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, measure: Def) ?u32 {
+    const i = @backingInt(limit);
+    const call = b.exprs[i];
+    if (call != .method or t.resolution[i] != .item or t.resolution[i].item.def != measure) return null;
+    const r = @backingInt(call.method.receiver);
+    var receiver = b.exprs[r];
+    if (receiver == .unary and receiver.unary.op == .deref and t.resolution[r] == .builtin)
+        receiver = b.exprs[@backingInt(receiver.unary.value)];
+    if (receiver != .local) return null;
+    for (b.params, 0..) |pat, j| {
+        const p = b.pats[@backingInt(pat)];
+        if (p != .bind or p.bind.local != receiver.local or p.bind.mode.is_mut or p.bind.mode.by_ref or p.bind.sub != .none) continue;
+        const k = ts.get(t.pat_ty[@backingInt(pat)]);
+        if (k != .ref or k.ref.mutability != .not or ts.tag(k.ref.ty) != .slice) return null;
+        return @intCast(j);
+    }
+    return null;
+}
+
+fn slotContracts(q: *Worker, ts: ty.Types, b: *const h.Body, t: *const Typed) A.Error![]const Slot {
+    const measure = q.lang(.slice_len_fn) orelse return &.{};
+    var list: std.ArrayList(Slot) = .empty;
+    for (b.input_bounds) |condition| {
+        const slice = sliceParam(ts, b, t, condition.limit, measure) orelse continue;
+        for (b.params, 0..) |pat, i| {
+            if (pat != condition.pat or t.pat_ty[@backingInt(pat)] != ty.Term.usize) continue;
+            try list.append(q.a, .{ .input = @intCast(i), .slice = slice });
+            break;
+        }
+    }
+    if (b.output_limit.unwrap()) |limit| {
+        if (sliceParam(ts, b, t, limit, measure)) |slice|
+            try list.append(q.a, .{ .input = null, .slice = slice });
+    }
+    return list.items;
 }
 
 fn bounds(a: A, b: *const h.Body, t: *const Typed, answer: Answer) A.Error![]const Bound {
@@ -519,7 +561,7 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
             if (err == error.OutOfMemory) return error.OutOfMemory;
             continue;
         };
-        if (q.since(mark) != null or child.t.faults.len != 0 or child.h.contracts.len != 0) continue;
+        if (q.since(mark) != null or child.t.faults.len != 0 or child.h.hasContracts()) continue;
         const saved = try a.create(stored.Checked.Body);
         saved.* = child;
         calls[i] = saved;
