@@ -12,7 +12,7 @@ const budget = 256;
 const terms = @import("../flow/range/terms.zig");
 const stored = @import("stored.zig");
 
-const laws = @import("../../laws.zig");
+const laws = @import("../../base/laws.zig");
 
 pub const Finding = struct {
     index: u32,

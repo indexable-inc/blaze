@@ -138,7 +138,7 @@ const Builder = ssa.SsaBuilder;
 const Allocator = std.mem.Allocator;
 const Values = [96]u32;
 
-const Operation = @import("../../laws.zig").Operation;
+const Operation = @import("../../base/laws.zig").Operation;
 const Combine = enum {
     sum,
     product,

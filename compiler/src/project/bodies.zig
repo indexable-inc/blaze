@@ -25,7 +25,7 @@ const Blake3 = std.crypto.hash.Blake3;
 
 /// Read the same evidence after checking or restoring a body. Null means
 /// this definition supplied no law evidence, including an unsupported domain.
-pub fn law(q: *session.Database.Worker, d: Def) !?@import("../laws.zig").Evidence {
+pub fn law(q: *session.Database.Worker, d: Def) !?@import("../base/laws.zig").Evidence {
     const result = try checked.checked(q, d);
     switch (result.*) {
         .body => |*body| for (body.findings) |finding| {

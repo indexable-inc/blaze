@@ -158,7 +158,7 @@ comptime {
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
     _ = @import("ladder/together.zig");
-    _ = @import("laws.zig");
+    _ = @import("base/laws.zig");
     _ = @import("main.zig");
     _ = @import("merge/lines.zig");
     _ = @import("project/archives.zig");
