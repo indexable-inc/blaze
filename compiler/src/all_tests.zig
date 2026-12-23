@@ -276,6 +276,7 @@ comptime {
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
+    _ = @import("rust/reuse.zig");
     _ = @import("rust/rustc.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
