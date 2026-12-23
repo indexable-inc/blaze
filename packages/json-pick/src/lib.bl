@@ -8,12 +8,15 @@
 //! A picker only says that a text is no JSON. `json::Reader` over the same bytes says where and
 //! why, so the rules for messages stay in one place and the pass that keeps nothing stays short.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 use core::alloc::Allocator;
 
 use blaze_json::escape;
 use blaze_own::{String, Vec};
+
+#[cfg(test)]
+mod tests;
 
 /// The paths wanted, as a tree of keys. Each path has a slot, counted from 0 as they are added.
 pub type Paths<A: Allocator>(nodes: Vec<Node<A>, A>, slots: usize)
