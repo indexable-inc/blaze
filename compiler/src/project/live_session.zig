@@ -391,3 +391,21 @@ test "rust.live ask borrows the saved result after the cut and never injects a p
     try t.expect(std.mem.find(u8, src.text[start..], "__blaze_show(__blaze_report, &r7)") != null);
     try t.expect(src.result == null);
 }
+
+test "cell edition checks live templates, sample probes and embedded dependencies" {
+    const t = std.testing;
+    const base = try driver.Base.open(t.allocator, t.io, true);
+    defer base.close(t.allocator);
+    for (0..3) |i| {
+        var arena = Arena.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cli = i != 0;
+        const probe: ?u32 = if (i == 2) 1 else null;
+        const head = if (cli) try cliPrelude(a, .{ .path = &.{.{ .Item = 0 }} }, probe != null) else prelude;
+        const src = try source.body(a, &.{ "1u32", if (probe != null) "" else "r1 + 1" }, head, &.{}, cli, &.{}, probe);
+        const faults = try driver.build(&base.lib, a, t.allocator, t.io, src.text, null, "", "", cli, null);
+        for (faults) |fault| std.debug.print("{s}\n", .{fault.message});
+        try t.expectEqual(0, faults.len);
+    }
+}

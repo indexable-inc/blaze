@@ -164,9 +164,9 @@ test "rust.live a move survives and a refused or abandoned cell leaves no bindin
     var s = try Trial.init();
     defer s.deinit();
     try s.run("let original = String::from(\"once\");", null);
-    try s.run("let moved = original;", null);
+    try s.run("let moved = move original;", null);
     try s.refused("original.len()", 2, 3);
-    switch (try s.session.add("let hidden = moved;")) {
+    switch (try s.session.add("let hidden = move moved;")) {
         .ready => s.session.abandon(),
         .faults => return error.UnexpectedCellFault,
     }
@@ -209,14 +209,14 @@ test "rust.live drop each owned String once on overwrite and after a move" {
     var s = try Trial.init();
     defer s.deinit();
     try s.run("struct Counted<'a>(String, &'a std::cell::Cell<usize>);", null);
-    try s.run("impl Drop for Counted<'_> { fn drop(&mut self) { self.1.set(self.1.get() + self.0.len()); } }", null);
+    try s.run("impl Drop for Counted<'_> { fn drop(mut self) { self.1.set(self.1.get() + self.0.len()); } }", null);
     try s.run("let total = std::cell::Cell::new(0usize);", null);
     try s.run("let mut x = Counted(String::from(\"a\"), &total);", null);
     try s.run("if total.get() == 7 { drop(x); };", null);
     try s.run("total.get()", "0");
     try s.run("x = Counted(String::from(\"bc\"), &total);", null);
     try s.run("total.get()", "1");
-    try s.run("let y = x;", null);
+    try s.run("let y = move x;", null);
     try s.run("x = Counted(String::from(\"defg\"), &total);", null);
     try s.run("total.get()", "1");
     try s.run("drop(y);", null);
@@ -230,8 +230,8 @@ test "rust.live drop each owned String once on overwrite and after a move" {
 test "rust.live replacing a local impl keeps the first closure's method" {
     var s = try Trial.init();
     defer s.deinit();
-    try s.run("struct Score(i32); impl Score { fn value(&self) -> i32 { self.0 } }", null);
+    try s.run("struct Score(i32); impl Score { fn value(self) -> i32 { self.0 } }", null);
     try s.run("let prior = || Score(6).value();", null);
-    try s.run("impl Score { fn value(&self) -> i32 { 2 * self.0 } }", null);
+    try s.run("impl Score { fn value(self) -> i32 { 2 * self.0 } }", null);
     try s.run("(prior(), Score(6).value())", "(6, 12)");
 }

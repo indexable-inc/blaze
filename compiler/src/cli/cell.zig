@@ -530,3 +530,29 @@ test "replay announces itself once across processes and still answers behavior r
     try t.expectEqualStrings("", again.diagnostics_text);
     try t.expectEqualStrings(first.output, again.output);
 }
+
+/// Check the actual file tree with the ordinary package loader, including dependencies.
+pub fn checkTemplate(a: A, files: []const File) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |file| {
+        if (std.mem.endsWith(u8, file.path, "Cargo.toml")) {
+            try t.expect(std.mem.find(u8, file.text, "edition = \"" ++ generated_source.edition.name() ++ "\"") != null);
+        } else try t.expect(std.mem.endsWith(u8, file.path, ".bl"));
+        if (std.fs.path.dirname(file.path)) |dir| try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file.path, .data = file.text });
+    }
+    var log: Io.Writer.Allocating = .init(a);
+    const status = try commands.check(t.io, try tmp.dir.realPathFileAlloc(t.io, ".", a), .kept, &log.writer);
+    if (status != 0) std.debug.print("{s}", .{log.written()});
+    try t.expectEqual(0, status);
+}
+
+test "cell edition checks eval and project templates with embedded rows and channel" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try checkTemplate(a, &try generate(a, "let n = 2; n + 1"));
+    const request = (try project.parse(a, "project.check()")).?;
+    try checkTemplate(a, &try package(a, try request.expression(a), true));
+}

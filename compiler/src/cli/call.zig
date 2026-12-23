@@ -417,3 +417,28 @@ pub fn session(a: A, io: Io, request: cell.Cell, line: S) !cell.Result {
     }
     return invoke(a, io, request, target, choices.items, words.items[i..]);
 }
+
+test "cell edition checks a call with embedded arguments, session and view" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: W.Allocating = .init(a);
+    try source.writer.writeAll(features);
+    try generate(&source.writer, "total", &.{
+        .{ .name = "pair", .text = "Pair", .fields = &.{
+            .{ .name = "x", .text = "u32", .default = false },
+            .{ .name = "y", .text = "u32", .default = true },
+        } },
+        .{ .name = "scale", .text = "u32" },
+    }, false, 0);
+    const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
+    const target = [_]cell.File{
+        .{ .path = "numbers/Cargo.toml", .text = comptime generated.manifest("target") },
+        .{ .path = "numbers/src/lib.bl", .text =
+        \\#![feature(default_field_values)]
+        \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
+        \\pub fn total(pair: Pair, scale: u32) -> u32 { (pair.x + pair.y) * scale }
+        },
+    };
+    try cell.checkTemplate(a, &(files ++ target));
+}

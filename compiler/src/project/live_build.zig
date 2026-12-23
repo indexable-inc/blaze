@@ -158,9 +158,9 @@ pub const Repairs = struct {
     }
 };
 
-pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S, cli: bool, repairs: ?Repairs) ![]const Fault {
+pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, product: ?*mono.Product, dir: S, path: S, cli: bool, repairs: ?Repairs) ![]const Fault {
     if (source.len > 64 << 20) return error.SessionTooLarge;
-    if (executable.Target.host != .aarch64_macos) return error.GapModuleTarget;
+    if (product != null and executable.Target.host != .aarch64_macos) return error.GapModuleTarget;
     var front = try lib.program(a, backing);
     defer front.lane.deinit();
     var flags: std.ArrayList(S) = .empty;
@@ -220,6 +220,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
         }
         return errors;
     }
+    const out = product orelse return &.{};
     out.bytes = source.len;
     mono.fromDatabase(a, &db, root, null, out, null) catch |err| {
         const why = out.fault orelse return err;
