@@ -64,6 +64,12 @@ pub fn vectorHomes(a: Allocator, source: *const Function) !?Function {
 /// operand. Cross-block slots keep a dedicated register across backedges.
 /// Block-local slots can reuse a register after their last read.
 pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []const u32) ![]const u5 {
+    return neonSlotsFor(scratch, func, counts, false);
+}
+
+/// When `has_calls` is true, only block-local slots whose live range crosses no
+/// call, indirect call, syscall, or thread-local lookup may hold q16..q31.
+pub fn neonSlotsFor(scratch: std.mem.Allocator, func: *const Function, counts: []const u32, has_calls: bool) ![]const u5 {
     const ops = func.insts.items(.op);
     const aux = func.insts.items(.aux);
     const Slot = struct { uses: u32 = 0, first: u32 = NONE, last: u32 = 0, block: u32 = NONE, global: bool = false, defined: bool = false };
@@ -104,8 +110,19 @@ pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []co
     @memset(regs, 0);
     var end: [16]u32 = @splat(0);
     for ([_]bool{ true, false }) |global| {
+        if (has_calls and global) continue;
         for (slots, 0..) |s, v| {
             if (!s.defined or s.global != global or counts[v] != s.uses) continue;
+            if (has_calls) {
+                var clobbered = false;
+                for (ops[s.first .. s.last + 1]) |op| {
+                    if (op == .call or op == .call_indirect or op == .syscall or op == .thread_addr) {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                if (clobbered) continue;
+            }
             for (&end, 0..) |*until, r| {
                 if (until.* >= s.first) continue;
                 regs[v] = @intCast(16 + r);

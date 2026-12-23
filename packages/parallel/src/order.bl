@@ -8,7 +8,7 @@
 
 use std::num::NonZeroUsize;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
 use blaze_runtime::test::{CONTROL_SEEDS, root};
 use blaze_runtime::{Cx, task::Scope};
@@ -32,7 +32,7 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, items, grain }
 }
 
-fn run(plan: &Plan, join_in_run_order: bool) -> Result<(), String> {
+fn run(plan: &Plan, join_in_run_order: bool) -> Result<(), Broke> {
     let io = blaze_runtime::Io::sim(plan.seed);
     let cx = root(&io);
     let mut grain = Grain::new(NonZeroUsize::new(plan.grain).expect("a plan's grain is at least one"), SCRATCH);
@@ -42,10 +42,19 @@ fn run(plan: &Plan, join_in_run_order: bool) -> Result<(), String> {
     let found = parallel(plan, &cx, &scope, grain);
     let joined = scope.join(&cx);
     found?;
-    joined.map_err(|error| format!("the scope: {error}"))
+    joined.map_err(|error| Broke::Oracle(format!("the scope: {error}")))
 }
 
-fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(), String> {
+fn union_bits(left: u64, right: u64) -> u64 {
+    left | right
+}
+
+#[blaze::law]
+fn union_any_order(a: u64, b: u64, c: u64) -> bool {
+    union_bits(a, union_bits(b, c)) == union_bits(union_bits(c, a), b)
+}
+
+fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(), Broke> {
     let items = &plan.items[..];
     let joined = par::reduce(
         cx,
@@ -62,15 +71,35 @@ fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(),
             left
         },
     )
-    .map_err(|error| format!("reduce: {error}"))?;
+    .map_err(|error| Broke::Oracle(format!("reduce: {error}")))?;
     if joined != plan.items {
-        return Err(format!("reduce by concatenation gave {joined:?}, not the input in order"));
+        return Err(Broke::Oracle(format!("reduce by concatenation gave {joined:?}, not the input in order")));
+    }
+
+    // Even the control's completion-order join is valid for set union.
+    let union = par::reduce(
+        cx,
+        scope,
+        items,
+        grain,
+        || 0u64,
+        |mut bits, chunk: &[u64]| {
+            for &word in chunk {
+                bits = union_bits(bits, word);
+            }
+            bits
+        },
+        union_bits,
+    )
+    .map_err(|error| Broke::Oracle(format!("union: {error}")))?;
+    if union != items.iter().copied().fold(0u64, |bits, word| bits | word) {
+        return Err(Broke::Oracle(format!("parallel union gave {union}")));
     }
 
     let mut doubled = vec![0u64; items.len()];
-    par::map_into(cx, scope, items, &mut doubled, grain, |item| item * 2).map_err(|error| format!("map_into: {error}"))?;
+    par::map_into(cx, scope, items, &mut doubled, grain, |item| item * 2).map_err(|error| Broke::Oracle(format!("map_into: {error}")))?;
     if let Some(at) = (0..items.len()).find(|&at| doubled[at] != items[at] * 2) {
-        return Err(format!("map_into wrote {} at {at}, for item {}", doubled[at], items[at]));
+        return Err(Broke::Oracle(format!("map_into wrote {} at {at}, for item {}", doubled[at], items[at])));
     }
 
     let mut visits = vec![0u32; items.len()];
@@ -79,15 +108,15 @@ fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(),
             *visit += 1;
         }
     })
-    .map_err(|error| format!("for_each: {error}"))?;
+    .map_err(|error| Broke::Oracle(format!("for_each: {error}")))?;
     if let Some(at) = visits.iter().position(|&visit| visit != 1) {
-        return Err(format!("for_each visited index {at} {} times", visits[at]));
+        return Err(Broke::Oracle(format!("for_each visited index {at} {} times", visits[at])));
     }
 
     let mut short = vec![0u64; items.len() + 1];
     match par::map_into(cx, scope, items, &mut short, grain, |item| *item) {
         Err(ParError::Ragged { .. }) => Ok(()),
-        other => Err(format!("columns of {} and {} items were not refused: {other:?}", items.len(), short.len())),
+        other => Err(Broke::Oracle(format!("columns of {} and {} items were not refused: {other:?}", items.len(), short.len()))),
     }
 }
 
@@ -95,17 +124,13 @@ fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(),
 #[test]
 fn par_gives_the_sequential_result_in_every_order() {
     blaze_sim::check(Config::cases(200), |tape| {
-        let plan = plan(tape);
-        if let Err(why) = run(&plan, false) {
-            panic!("{why}\nreplay: plan {plan:?}");
-        }
+        blaze_sim::case(plan(tape), false, run)
     });
 }
 
 #[test]
 fn the_oracle_catches_a_reduce_that_joins_in_run_order() {
     blaze_sim::control(Config::cases(CONTROL_SEEDS), false, true, "", |tape, join_in_run_order| {
-        let plan = plan(tape);
-        run(&plan, join_in_run_order).map_err(|why| blaze_sim::Broke::Oracle(format!("{why}\nplan {plan:?}")))
+        blaze_sim::case(plan(tape), join_in_run_order, run)
     });
 }

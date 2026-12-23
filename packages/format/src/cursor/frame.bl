@@ -27,7 +27,6 @@ impl FrameSink for (&mut cap::Vec<u8>, Alloc<'_>) {
     }
 }
 
-#[cfg(any(test, feature = "std"))]
 impl FrameSink for std::vec::Vec<u8> {
     #[inline]
     fn reserve_frame(&mut self, additional: usize) {

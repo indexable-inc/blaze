@@ -5,7 +5,7 @@
 //!
 //! ```ignore
 //! #[blaze_entry::test(data = files("ledger/head" => b"0\n"))]
-//! fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
+//! fn the_ledger_keeps_what_it_committed(cx: &Cx) -> Result<(), FsError> using data: Dir<ReadWrite>, clock: Clock { .. }
 //!
 //! #[blaze_entry::test(without(Crashes))]          // a fault kind its folder meets, left out by name
 //! fn a_report_is_rendered(cx: &Cx, out: Out, data: Dir<ReadWrite>) { .. }
@@ -44,10 +44,37 @@ pub(crate) mod granted;
 /// What makes one parameter of a test: a capability or a drawn value (D109).
 pub(crate) mod param;
 /// The drawn half's runner: a case is a world seed and a tape (D109).
-#[cfg(any(test, feature = "sim-draws"))]
 pub(crate) mod drawn;
 
 use blaze_runtime::rt::BUDGET;
+
+/// A model that controls the crash points itself still gets an isolated
+/// disk. The tape supplies the seed and the upper bound on completion delay.
+pub fn disk(seed: u64, latency_us: Option<u64>) -> (Io, crate::fs::Fs) {
+    disk_of(Io::simulated(disk_world(seed, latency_us)))
+}
+
+/// [`disk`] with a safeguard of the runtime turned off.
+#[cfg(test)]
+pub(crate) fn planted_disk(seed: u64, latency_us: Option<u64>, plant: impl Copy + Send + Sync + 'static) -> (Io, crate::fs::Fs) {
+    disk_of(Io::planted(blaze_core::testing::os(), disk_world(seed, latency_us), plant))
+}
+
+fn disk_of(io: Io) -> (Io, crate::fs::Fs) {
+    let fs = crate::fs::Fs::need(&io).expect("the disk world offers its filesystem");
+    (io, fs)
+}
+
+/// Runtime controls plant a fault before the host starts.
+pub(crate) fn disk_world(seed: u64, latency_us: Option<u64>) -> blaze_runtime::io::SimWorld {
+    use blaze_runtime::io::{Limits, Offers, SimWorld};
+    let mut world = SimWorld::new(seed, Limits::USUAL);
+    world.offers = Offers { fs: true, ..Offers::NONE };
+    if let Some(us) = latency_us {
+        world.faults.max_latency = core::time::Duration::from_micros(us);
+    }
+    world
+}
 
 /// How a test's program ended, by what it returned.
 pub trait Outcome {
@@ -189,10 +216,29 @@ macro_rules! test {
             "`#[blaze_entry::test(data = files(\"a\" => b\"..\"), api = connect(\"host:443\"))]`)"
         ));
     };
+    // Bind grants in the capability scope as well as by name. Calls inside
+    // the body can then require them without taking explicit arguments.
+    attr($($arg:tt)*) (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(,)?) $(-> $out:ident $(<$($part:ty),+>)?)?
+        using $($param:ident : $ty:ty),+ $(,)? $body:block
+    ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)+)
+            $(-> $out $(<$($part),+>)?)? { with $($param = $param),+ { $body } }
+        }
+    };
     // A test that names its grants (D109).
     attr($($arg:tt)*) (
         $(#[$meta:meta])*
         $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)* $(,)?) $(-> $returns:ty)? $body:block
+    ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)*) $(-> $returns)? $body
+        }
+    };
+    (@granted ($($arg:tt)*) $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)*) $(-> $returns:ty)? $body:block
     ) => {
         // The attribute checked against the parameters as the crate compiles, in every build
         // (a `#[test]` function is compiled only under `--test`; this item always is).

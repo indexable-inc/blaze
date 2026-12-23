@@ -191,7 +191,6 @@ fn the_specs_order() {
     );
 }
 
-#[cfg(feature = "data")]
 #[test]
 fn versions_and_requirements_are_their_text_as_values() {
     use blaze_data::{Cursor, FromValue, Shape, ToValue, Value};

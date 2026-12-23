@@ -29,6 +29,35 @@ const Def = ids.Def;
 const A = std.mem.Allocator;
 const S = []const u8;
 
+pub const Claim = struct {
+    pub const Kind = enum { requires, ensures, law, no_overflow, no_panic, ends, no_allocation, touches_only, sound };
+    kind: Kind,
+    at: ?[2]u32 = null,
+    clause: ?u32 = null,
+    assumes: ?[]const u32 = null,
+    allowed: ?[]const S = null,
+    site: ?S = null,
+    declaration: ?S = null,
+    state: flows.contracts.Finding.State = .open,
+    rank: ?usize = null,
+    dependents: ?usize = null,
+    proof: ?S = null,
+    samples: ?u32 = null,
+    seed: ?u32 = null,
+    call: ?S = null,
+
+    fn decide(c: *Claim, f: flows.contracts.Finding, assumptions: []const u32) void {
+        c.state = f.state();
+        if (assumptions.len != 0) c.assumes = assumptions;
+        if (f.proof) |method| c.proof = @tagName(method);
+        if (c.state == .tested) {
+            c.samples = f.tried;
+            c.seed = f.seed;
+        }
+        if (c.state == .broken) c.call = f.call;
+    }
+};
+
 pub const Name = enum {
     type,
     move,
@@ -40,6 +69,7 @@ pub const Name = enum {
     blocks,
     reaches,
     lifetime,
+    named_arguments,
     /// The harness runs it. Only in a crate that has one.
     @"test",
 
@@ -91,6 +121,7 @@ const Row = union(enum) {
     uses: struct { owner: Item, hidden: bool, target: Def },
     word: struct { owner: Item, token: u32, means: Def, shorthand: bool },
     unread: struct { owner: Item, why: S },
+    automatic: struct { owner: Item, total: bool, allowed: []const S },
 };
 
 pub const Bodies = struct {
@@ -104,6 +135,7 @@ pub const Bodies = struct {
     effects: effects.Effects,
     calls: std.ArrayList(Call) = .empty,
     facts: std.ArrayList(Fact) = .empty,
+    claims: []std.ArrayList(Claim),
     keep: ?*Keep,
     /// Of what is read now.
     rows: std.ArrayList(Row) = .empty,
@@ -113,7 +145,7 @@ pub const Bodies = struct {
 
     /// Reads every body of the crate, one after the other, but for those that an earlier run says the same of. `a` keeps
     /// the facts.
-    pub fn of(a: A, backing: A, db: *Database, uses: *Uses, kept: ?*Keep) ![]Fact {
+    pub fn of(a: A, backing: A, db: *Database, uses: *Uses, kept: ?*Keep, claims: []std.ArrayList(Claim)) ![]Fact {
         const o = uses.o;
         const c = o.c;
         var q = db.worker(a, 0);
@@ -132,7 +164,7 @@ pub const Bodies = struct {
             k.walk.ts = ts;
             q.reads = k.reads;
         }
-        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = if (kept) |k| k.memo() else null } };
+        var b: Bodies = .{ .a = a, .claims = claims, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = if (kept) |k| k.memo() else null } };
         q.current = c.options.id;
         q.buildWholeIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -192,6 +224,10 @@ pub const Bodies = struct {
                     else => try b.unread(d, "head", @errorName(err)),
                 };
                 try b.hazard(owner, d);
+                if (b.q.kind(d) == .impl) b.implementation(scratch, owner, d) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => try b.unread(d, "laws", @errorName(err)),
+                };
             },
             .body => b.one(scratch, cache, d) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -206,6 +242,17 @@ pub const Bodies = struct {
         const o = b.o;
         for (rows) |*row| switch (row.*) {
             .fact => |x| {
+                // A call supplies the evidence, the declaration owns the lint.
+                if (x.name == .named_arguments) {
+                    const callee_index = o.index(x.value.item);
+                    const declaration = o.definitions[callee_index];
+                    if (!o.isSource(declaration.place.buffer)) continue;
+                    const token = declaration.extent.name.unwrap() orelse continue;
+                    const key = (@as(u128, callee_index) << 64) | @backingInt(Name.named_arguments);
+                    if ((try b.said.getOrPut(b.a, key)).found_existing) continue;
+                    try b.facts.append(b.a, .{ .owner = callee_index, .name = x.name, .at = b.bytes(callee_index, @backingInt(token) - declaration.extent.first), .value = "use named parameters", .why = "a call passes a boolean or repeated literal type", .turn = @intCast(b.facts.items.len) });
+                    continue;
+                }
                 const owner = @backingInt(x.owner);
                 const value_text = try b.shown(x.value);
                 const f: Fact = .{ .owner = owner, .name = x.name, .at = b.bytes(owner, x.token), .value = value_text, .why = try b.shown(x.why), .known = x.known, .turn = @intCast(b.facts.items.len) };
@@ -218,6 +265,18 @@ pub const Bodies = struct {
                     if ((try b.said.getOrPut(b.a, h.end())).found_existing) continue;
                 }
                 try b.facts.append(b.a, f);
+                if (f.name == .unsafe) try b.claims[owner].append(b.a, .{ .kind = .sound, .at = f.at, .site = f.value });
+            },
+            .automatic => |x| {
+                const list = &b.claims[@backingInt(x.owner)];
+                for ([_]Claim.Kind{ .no_overflow, .no_panic, .ends, .no_allocation, .touches_only }) |kind| {
+                    try list.append(b.a, .{
+                        .kind = kind,
+                        .allowed = if (kind == .touches_only) x.allowed else null,
+                        .state = if (x.total) .proven else .open,
+                        .proof = if (x.total) "total_scalar_term" else null,
+                    });
+                }
             },
             .call => |x| try b.calls.append(b.a, .{ .owner = @backingInt(x.owner), .at = b.bytes(@backingInt(x.owner), x.token), .node = if (x.node) |n| @backingInt(n) else null, .why = try b.shown(x.why) }),
             .uses => |x| try b.uses.add(@backingInt(x.owner), x.hidden, x.target),
@@ -273,6 +332,14 @@ pub const Bodies = struct {
         const owner = b.o.index(d);
         try b.words(&x.h, &x.t);
         try b.written(owner, &x.h, &x.t);
+        if (x.h.contracts.len != 0) try b.clauses(owner, &x.h);
+        if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) {
+            try b.rows.append(b.a, .{ .automatic = .{
+                .owner = @fromBackingInt(owner),
+                .total = try flows.contracts.totalScalar(scratch, &x.h, &x.t),
+                .allowed = try flows.allowance(b.a, q, d),
+            } });
+        }
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const parts = b.ts.items(b.ts.get((try q.signature(d)).sig).sig.tys);
@@ -291,6 +358,37 @@ pub const Bodies = struct {
         for (children.items) |*child| try b.graph(scratch, owner, env, child);
     }
 
+    fn implementation(b: *Bodies, scratch: A, owner: u32, d: Def) !void {
+        for (try flows.contracts.obligations(b.a, scratch, b.ts, b.q, d)) |o| {
+            b.loose = true;
+            var claim: Claim = .{ .kind = .law, .declaration = try b.o.names.get(o.declaration), .clause = o.finding.index };
+            claim.decide(o.finding, o.assumes);
+            try b.claims[owner].append(b.a, claim);
+        }
+    }
+
+    /// Only flow saves the evidence. A restored world must ask it again,
+    /// since a helper can change without changing this item's words.
+    fn clauses(b: *Bodies, owner: u32, h: *const hir.Body) !void {
+        b.loose = true;
+        const premises = try flows.contracts.premises(b.a, h);
+        const answer = try flows.contracts.ask(b.q, h.owner);
+        for (h.contracts, 0..) |c, i| {
+            const token = b.position(owner, c.origin.place.buffer, @backingInt(c.origin.token));
+            var claim: Claim = .{
+                .kind = if (c.law) .law else if (c.ensures) .ensures else .requires,
+                .at = b.bytes(owner, token),
+                .clause = @intCast(i),
+            };
+            for (answer.findings) |f| {
+                if (f.index != i) continue;
+                claim.decide(f, premises);
+                break;
+            }
+            try b.claims[owner].append(b.a, claim);
+        }
+    }
+
     /// The items that methods, operators and the ends of paths turned out to be.
     fn words(b: *Bodies, h: *const hir.Body, t: *const typed.Typed) !void {
         for (h.exprs, h.expr_origins, t.resolution, 0..) |*node, at, means, i| switch (node.*) {
@@ -307,7 +405,7 @@ pub const Bodies = struct {
                     try b.meant(at.place.buffer, @backingInt(tree.as(.expr_field, at.place.node).name), d, false);
             },
             .member => {},
-            .path => try b.word(at, .path, means),
+            .path => |p| if (!p.parameter_default) try b.word(at, .path, means),
             .struct_ => |x| {
                 try b.word(at, .path, means);
                 if (means != .item or means.item.def.isMade() or b.ts.flags(t.expr_ty[i]).has_err) continue;
@@ -397,6 +495,20 @@ pub const Bodies = struct {
         try b.say(owner, .unsafe, .{ .place = place, .token = token }, what);
     }
 
+    fn ambiguous(h: *const hir.Body, t: *const typed.Typed, args: hir.Range(hir.Expr)) bool {
+        const values = h.list(args);
+        for (values, 0..) |arg, i| {
+            const j = @backingInt(arg);
+            if (h.exprs[j] != .lit) continue;
+            if (h.exprs[j].lit == .bool) return true;
+            for (values[0..i]) |prior| {
+                const k = @backingInt(prior);
+                if (h.exprs[k] == .lit and t.expr_ty[k] == t.expr_ty[j]) return true;
+            }
+        }
+        return false;
+    }
+
     /// What the text of a body says or leaves out.
     fn written(b: *Bodies, owner: u32, h: *const hir.Body, t: *const typed.Typed) !void {
         const q = b.q;
@@ -412,6 +524,11 @@ pub const Bodies = struct {
             }
             if (means != .item or means.item.def.isMade()) continue;
             const d = means.item.def;
+            if (d.crate == h.owner.crate and h.editionAt(at).isBlaze() and (node.* == .call or node.* == .method)) {
+                const args = if (node.* == .call) node.call.args else node.method.args;
+                if ((q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and ambiguous(h, t, args))
+                    try b.fact(owner, .named_arguments, at, .{ .item = d });
+            }
             const parent = q.parent(d) orelse continue;
             if (q.kind(parent) == .foreign_mod) try b.fact(owner, .foreign, at, .{ .item = d });
         }

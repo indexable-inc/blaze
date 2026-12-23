@@ -44,19 +44,7 @@ pub struct Secret<'a> {
     bytes: Bytes<'a>,
 }
 
-/// Is a [`Secret`] reachable from the type? For an event or a log record:
-/// `const _: () = assert!(none::<Event, AnySecret>());`.
-pub struct AnySecret;
-
-impl blaze_reach::Question for AnySecret {
-    const ASK: blaze_reach::Ask = blaze_reach::Ask {
-        find: blaze_reach::Find::Type(blaze_reach::raw::id::<Secret>()),
-        through: blaze_reach::Through::Borrowed,
-        noun: "a secret",
-        unseen_refuses: true,
-        vouch: None,
-    };
-}
+impl blaze_secret::Sensitive for Secret<'_> {}
 
 impl Secret<'_> {
     /// The secret's bytes: every use of them is this call, by name.

@@ -8,6 +8,64 @@ use the same seed loop. Add full disks as a fault scoped to a directory.
 
 ## Replay
 
+For a provider trait with owned, repeatable questions and answers, use
+[the recorder](src/replay.bl). In a Blaze edition, bring
+`blaze_runtime::replay::{Boundary, Recorder, record}` into scope and put
+`#[blaze::intercept(Boundary)]` on the trait. The compiler
+[forwards each method](/compiler/design/effects.md#intercepting-trait-calls).
+Give each provider on a recorder a distinct stable name. For example, with
+a provider implementing `Gauge` and a shared allocator that lives for the
+program, the Blaze 2026.11 spelling is
+
+```rust
+#[blaze::intercept(Boundary)]
+trait Gauge { fn sample(&mut self, offset: i32) -> i32; }
+
+let session = Recorder::new(alloc)?;
+let mut gauge = session.wrap("intake", provider);
+with recorder = &session {
+    let run = record(|| gauge.sample(3));
+    let again = run.recording.play(|| gauge.sample(3));
+    let edit = again.recording.play(|| gauge.sample(4));
+    let difference = edit.recording.difference();
+}
+```
+
+Keep the returned recording after each play. `at(0)` inspects the first
+event. `play_until(n, body)` starts over and pauses before returning answer
+`n`, counting from zero. Use `record_test` to keep the prefix when the
+body panics. These stops require unwinding. A provider that panics before
+answering leaves an incomplete capture. Wrap the outermost providers only.
+Nested calls through the same recorder stop the run.
+
+To simulate a provider, make a `Script::new(alloc)`. For each expected
+question call `script.answer(source, method, arguments, answer)?`.
+Use the same source and qualified method as the event, and a tuple for
+the arguments. `script.finish().play(body)` checks these answers exactly
+as it checks a captured run. The wrapped provider is never consulted.
+
+Recordings stay in memory. A recording can move to a task with a fresh
+recorder and the same provider names. Each event lists its method, source
+and types. `storage_bytes()` counts direct storage, including spare
+capacity. Inspect `values::<Q, R>()` only when it is safe to show the
+contents. Implement `blaze_runtime::own::Sensitive` on types that must
+never be recorded. Untagged data, including bytes read from a file, can
+contain private information. Both the argument tuple and result need
+`StepCopy + Send + Sync + 'static`, and questions also need `Eq + Debug`.
+
+Only calls through wrappers on the active recorder are captured. A wrapper
+on another recorder still calls its provider. A cooperative scheduler can
+use `session.wrap("tasks", tape).turn(ready)`. This
+cannot reproduce arbitrary native thread interleavings or direct system
+calls. See [session warnings](/compiler/src/project/live-session.md).
+
+For a hosted program inspect [the host record](src/hosting.bl).
+`contents()` lists payload lengths without printing data. For each row of
+`exchanges()`, `layers::scope(&row.question)` identifies paths and
+`row.answer` contains the decoded completion, including bytes read.
+`observed_time()` spans the first and last monotonic readings. Hosted
+records have their own wire encoding. Treat saved copies as private.
+
 Pass the replay seed as a typed harness setting. Give the checker memory that
 survives simulated power loss so its expected result is independent of the disk
 being checked. Use this runner by default for Blaze edition tests.

@@ -128,6 +128,13 @@ fn inBounds(f: *const F, loop: Loop, index: u32, len: u32) bool {
     const other = if (x.lhs == loop.iv) x.rhs else if (x.rhs == loop.iv) x.lhs else return false;
     const offset = literal(f, other) orelse return false;
     const start = literal(f, loop.init) orelse return false;
+    // The last executed index can fall short of the bound by a whole
+    // stride. Compare before truncating so a wrapped address never wins.
+    if (loop.stride > 0) if (loop.trips(f)) |n| {
+        if (n == 0) return true;
+        const last = start + @as(i128, n - 1) * loop.stride;
+        if (literal(f, len)) |limit| return last + offset < limit;
+    };
     const bound = f.insts.get(loop.bound);
     if (bound.op != .bit_and or bound.ty != .u64 or !proves(f, loop, len)) return false;
     const mask = literal(f, bound.lhs) orelse literal(f, bound.rhs) orelse return false;
@@ -141,11 +148,15 @@ fn inBounds(f: *const F, loop: Loop, index: u32, len: u32) bool {
 }
 
 fn checkedTarget(f: *const F, loop: Loop, branch: ssa.Inst) ?u32 {
+    const root = @import("root");
+    if (@hasDecl(root, "keep_bounds") and root.keep_bounds) return null;
     if (branch.op != .branch or branch.aux == branch.rhs) return null;
     const test_op = f.insts.get(branch.lhs);
-    // i < bound implies i < MAX, so the unit increment cannot wrap.
-    if (loop.predicate == .cmp_ult and loop.stride == 1 and
-        test_op.op == .cmp_ult and test_op.lhs == loop.next and test_op.rhs == loop.iv) return branch.aux;
+    // Exact unsigned trips include the final update in the no-wrap proof.
+    if (test_op.op == .cmp_ult and test_op.lhs == loop.next and test_op.rhs == loop.iv and loop.stride > 0) {
+        if (loop.predicate == .cmp_ult and loop.stride == 1) return branch.aux;
+        if ((loop.predicate == .cmp_ult or loop.predicate == .cmp_ule or loop.predicate == .cmp_ne) and loop.trips(f) != null) return branch.aux;
+    }
     if (test_op.op == .cmp_ult and inBounds(f, loop, test_op.lhs, test_op.rhs)) return branch.rhs;
     if (test_op.op == .cmp_ule and inBounds(f, loop, test_op.rhs, test_op.lhs)) return branch.aux;
     return null;
@@ -269,7 +280,7 @@ test "SCEV exact trip counts reject wrap and skipped sentinels" {
 
 test "SCEV eliminates only implied checks and recurs a scaled offset" {
     const a = std.testing.allocator;
-    for ([_]u64{ 8, 9, 10 }) |len| {
+    for ([_]u64{ 8, 9, 10, 11 }) |len| {
         var b = try ssa.SsaBuilder.init(a, "scale", &.{.ptr}, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -289,7 +300,8 @@ test "SCEV eliminates only implied checks and recurs a scaled offset" {
         const i = try b.readVar(0, header);
         try b.branch(try b.cmp(.cmp_ult, i, limit), body, exit);
         b.switchToBlock(body);
-        try b.branch(try b.cmp(.cmp_ule, length, i), failed, latch);
+        const index = if (len < 10) i else try b.add(i, try b.constU64(2));
+        try b.branch(try b.cmp(.cmp_ule, length, index), failed, latch);
         b.switchToBlock(latch);
         try b.store64(ptr, try b.mul(i, try b.constU64(19)), 0);
         try b.writeVar(0, latch, try b.add(i, try b.constU64(1)));
@@ -305,14 +317,15 @@ test "SCEV eliminates only implied checks and recurs a scaled offset" {
         const expected = try execute(&f, 0, 0, &before);
         const loop = analyze(&f, header) orelse return error.ExpectedLoop;
         try std.testing.expectEqual(@as(?u64, 8), loop.trips(&f));
-        try std.testing.expectEqual(len >= 9, try run(a, &f, a));
+        const safe = len == 9 or len == 11;
+        try std.testing.expectEqual(safe, try run(a, &f, a));
         var after: [64]u64 = @splat(0);
         try std.testing.expectEqual(expected, try execute(&f, 0, 0, &after));
         try std.testing.expectEqualSlices(u64, &before, &after);
         try @import("validate.zig").validateFunc(a, &f, null);
-        try std.testing.expectEqual(@as(usize, if (len >= 9) 5 else 6), f.blocks.items.len);
+        try std.testing.expectEqual(@as(usize, if (safe) 5 else 6), f.blocks.items.len);
         const ops = f.insts.items(.op);
-        try std.testing.expectEqual(len < 9, std.mem.findScalar(ssa.Op, ops, .mul) != null);
+        try std.testing.expectEqual(!safe, std.mem.findScalar(ssa.Op, ops, .mul) != null);
     }
 }
 

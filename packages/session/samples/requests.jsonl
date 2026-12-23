@@ -2,3 +2,6 @@
 {"Sample":{"ask":{"depth":1,"items":2,"path":[{"Field":"parts"},{"Item":4}],"skip":1,"text":3},"cell":7}}
 {"Undo":{"cell":7}}
 {"Stop":{"cell":8}}
+{"Compile":{"function":{"digest":"source","path":"example::start"},"target":"aarch64-unknown-linux-gnu"}}
+{"Run":{"digest":"image"}}
+{"Export":{"digest":"image"}}

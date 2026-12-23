@@ -142,8 +142,47 @@ test "rust.ext_safe a match on a finite enum names every variant" {
     });
 }
 
+test "rust.ext_safe measured counts use the current length" {
+    const identity = "fn slot(xs: [u8], i: 0..xs.len()) -> 0..xs.len() { i } ";
+    try each(.blaze2027, &.{
+        .{ "fn f(xs: [u8], i: usize) -> u8 { xs[i] }", "index_may_be_outside" },
+        .{ "fn f(xs: [u8], i: usize) -> u8 / {panic} { xs[i] }", null },
+        .{ identity ++ "fn f(xs: [u8], i: usize) -> u8 / {} { if i < xs.len() { xs[slot(xs, i)] } else { 0 } }", null },
+        .{ identity ++ "fn f(xs: [u8]) -> usize { slot(xs, 0) }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> u8 / {} { xs[i] }", null },
+        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }", null },
+        .{ "fn f(xs: &[u8]) -> 0..xs.len() { 0 }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: usize) -> usize { let j: 0..xs.len() = i; j }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: usize) -> u8 / {} { if xs.len() > 0 { xs[i % xs.len()] } else { 0 } }", null },
+    });
+}
+
+test "rust.ext_safe slots follow the direction of a length requirement" {
+    const failed = "#[lang=\"panic\"] fn failed(_: &'static str) -> ! { loop {} } ";
+    const body = "fn f(xs: [u8], ys: [u8], i: 0..xs.len()) -> u8 / {} { ys[i] }";
+    try each(.blaze2027, &.{
+        .{ failed ++ "#[blaze::requires(xs.len() == ys.len())] " ++ body, null },
+        .{ failed ++ "#[blaze::requires(xs.len() <= ys.len())] " ++ body, null },
+        .{ failed ++ "#[blaze::requires(ys.len() <= xs.len())] " ++ body, "index_may_be_outside" },
+        .{ body, "index_may_be_outside" },
+    });
+}
+
+test "rust.ext_safe replacement and alias writes change the current length" {
+    const head = "fn f<'a>(xs: &'a [u8], ys: &'a [u8], i: 0..xs.len()) -> u8 / {} { let mut v = xs; ";
+    try each(.blaze2027, &.{
+        .{ head ++ "v = ys; v[i] }", "index_may_be_outside" },
+        .{ head ++ "let p = &mut v; *p = ys; v[i] }", "index_may_be_outside" },
+        .{ head ++ "if xs.len() <= ys.len() { v = ys; v[i] } else { 0 } }", null },
+        .{ head ++ "if ys.len() < xs.len() { v = ys; v[i] } else { 0 } }", "index_may_be_outside" },
+        .{ head ++ "v = ys; if i < v.len() { v[i] } else { 0 } }", null },
+    });
+}
+
 test "rust.ext_safe arithmetic and indexing are proved or refused" {
     const accepted = [_][]const u8{
+        "fn f(s: &[u8; 16], i: usize) -> u8 { s[(i & 15) ^ 9] }",
+        "fn f(x: u8, y: u8) -> u8 { ((x & 63) ^ (y & 127)) + 128 }",
         "fn f(a: u8, b: u8) -> u8 { if a < 100 && b < 100 { a + b } else { 0 } }",
         "fn f(a: usize, b: usize) -> usize { if b <= a { a - b } else { b - a } }",
         "fn f(a: u32, b: u32) -> u32 { if b == 0 { return 0; } a / b + 0 }",
@@ -165,6 +204,7 @@ test "rust.ext_safe arithmetic and indexing are proved or refused" {
         .{ "fn f(a: u32, b: u32) -> u32 { a / b }", "divisor_may_be_zero" },
         .{ "fn f(a: i32, b: i32) -> i32 { if b != 0 { a / b } else { 0 } }", "arithmetic_may_overflow" },
         .{ "fn f(s: &[u8], i: usize) -> u8 { s[i] }", "index_may_be_outside" },
+        .{ "fn f(s: &[u8; 15], i: usize) -> u8 { s[(i & 15) ^ 9] }", "index_may_be_outside" },
         .{ "fn f(s: &[u8], i: usize) -> u8 { if i <= s.len() { s[i] } else { 0 } }", "index_may_be_outside" },
         .{ "fn f(s: &[u8], mut i: usize) -> u8 { if i < s.len() { i += 1; s[i] } else { 0 } }", "index_may_be_outside" },
         .{ "fn f(s: &[u8]) -> u8 { let mut i = 0; let mut n = 0; while i < 10 { n = s[i]; i += 1; } n }", "index_may_be_outside" },
@@ -231,6 +271,8 @@ test "rust.ext_safe arithmetic that may overflow keeps its check unless the func
 test "rust.ext_safe only what is not proved keeps a check" {
     const body = " { let mut sum = 0; for i in 0..a.len() { sum += a[i]; } sum }";
     const counts = [_]struct { []const u8, Edition, Kept }{
+        // The parameter is guarded at entry. Neither use needs another check.
+        .{ "fn f(xs: [u8], i: 0..xs.len()) -> u8 { let j: 0..xs.len() = i; xs[j] }", .blaze2027, .{ .checks = 1 } },
         // The sum has one; the counter and the index have none.
         .{ next2027 ++ "fn f(a: [u32]) -> u32" ++ body, .blaze2027, .{ .checks = 1, .flags = 1 } },
         .{ "fn f(a: [u32]) -> u32 { let mut sum = 0; let mut i = 0; while i < a.len() { sum += a[i]; i += 1; } sum }", .blaze2027, .{ .checks = 1, .flags = 1 } },
@@ -623,4 +665,39 @@ test "rust.safety a function that became unsafe in 2024 is called as before by o
     try each(.rust2015, &older);
     try each(.rust2021, &older);
     try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
+}
+
+test "rust.contracts slot transfer requires a proved direction" {
+    const caller =
+        \\fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }
+        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    ;
+    try each(.blaze, &.{
+        .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { n }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out <= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
+    });
+}
+
+test "rust.contracts only a proved return bound removes caller arithmetic checks" {
+    const caller =
+        \\fn caller(n: u8) -> u8 { small(n) + 1 }
+        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    ;
+    try each(.blaze, &.{
+        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n % 10 }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n }", "arithmetic_may_overflow" },
+    });
+}
+
+test "rust.contracts a tested return bound leaves caller overflow possible" {
+    const caller =
+        \\fn caller(n: i32) -> i32 { small(n) + 1 }
+        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    ;
+    const callee = "fn small(n: i32) -> i32 { if n == 0 { 1 } else { 2 } }";
+    try each(.blaze, &.{
+        .{ caller ++ callee, "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 3)] " ++ callee, "arithmetic_may_overflow" },
+    });
 }

@@ -1,7 +1,7 @@
 //! A test's native world (`crate::test::native`, plan port27/bstd-capabilities.md P3): made with
 //! a test's root of real-OS authority, `blaze_core::testing::os()`, so a native test needs
 //! neither `Io::native` (which reaches the process's root itself and goes in batch B1) nor
-//! `Os::process()` (the program's entry's). Behind the `testing` feature (and runtime's own tests).
+//! `Os::process()` (the program's entry's).
 
 use core::{num::NonZeroU32, panic::AssertUnwindSafe, time::Duration};
 
