@@ -35,6 +35,16 @@ fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !voi
     try t.expectEqualSlices(u16, want, codes.items);
 }
 
+test "rust.mono a failed associated constant names the dependency and cause" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const found = try report(arena.allocator(), "", "struct Root; impl Root { const SCHEMA: u8 = 1 / 0; } const TABLE: u8 = Root::SCHEMA;");
+    try std.testing.expectEqual(1, found.faults.len);
+    const reason = found.faults[0].reason;
+    try std.testing.expect(std.mem.startsWith(u8, reason, "E0080 "));
+    try std.testing.expect(std.mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
+}
+
 test "rust.mono every constant and static has a value, used or not" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

@@ -436,13 +436,19 @@ pub const Queue = struct {
     }
 
     /// Why a constant or static has no value: `at` is the one that failed first.
-    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8 };
+    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
         const out = .{ self.out.fault, self.out.step, self.out.constant };
         self.out.fault = null;
         self.out.constant = .none;
         const mark = self.q.mark();
-        const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{ .err = err, .at = self.out.constant, .words = self.out.fault };
+        const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
+            .err = err,
+            .at = self.out.constant,
+            .words = self.out.fault,
+            // forget clears the worker's reason even when another lane already reported it.
+            .query = self.q.behind(err),
+        };
         self.q.forget(mark);
         self.out.fault, self.out.step, self.out.constant = out;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
