@@ -545,10 +545,22 @@ impl<A: Allocator> Regex<A> {
         max_steps: usize,
         alloc: S,
     ) -> Result<Option<Captures<S>>, RegexError> {
+        self.captures_from(text, 0, max_steps, alloc)
+    }
+
+    /// [`Regex::captures`] for the first match at or after byte `start`, which must be a character
+    /// boundary. Anchors still see the text before it, which a slice of `text` would hide.
+    pub fn captures_from<S: Allocator + Copy>(
+        &self,
+        text: &str,
+        start: usize,
+        max_steps: usize,
+        alloc: S,
+    ) -> Result<Option<Captures<S>>, RegexError> {
         let slots = self.nfa.num_slots();
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), slots, alloc)?;
         let mut remaining = max_steps;
-        if !self.nfa.search_from(text, 0, &mut vm, &mut remaining, max_steps)? {
+        if !self.nfa.search_from(text, start, &mut vm, &mut remaining, max_steps)? {
             return Ok(None);
         }
         vm.extract_groups(self.nfa.num_groups(), alloc).map(Some)
