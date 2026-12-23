@@ -365,6 +365,7 @@ comptime {
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
+    _ = @import("rust/tests/splice.zig");
     _ = @import("rust/tests/syntax/printer.zig");
     _ = @import("rust/tests/types/lifetimes.zig");
     _ = @import("rust/tests/types/outlives.zig");
