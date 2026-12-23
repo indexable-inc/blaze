@@ -335,9 +335,6 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
         \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,1); } }
         \\fn run(p:*mut i32){let mut h=H(p); let v=Value(D(p,2));
     ;
-    // A pattern that takes no part leaves the whole value, so its scope still ends it.
-    // The last number counts the contextual drops, which the audit cannot follow.
-    for ([_]struct { []const u8, i32, u32 }{ .{ "}", 12, 1 }, .{ "v.end(&mut h);}", 12, 0 }, .{ "let Value(_)=v; log(p,3);}", 312, 1 } }) |case| {
     // The context ends the value where the scope or a panic does. Ended by hand with no call before it, only the field is left.
     for ([_]struct { []const u8, i32, u32 }{
         .{ fixture ++ "}", 12, 1 },
@@ -347,7 +344,6 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        try unwind.run(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ fixture, case[0] }), case[1], false);
         errdefer std.debug.print("{s}\n", .{case[0]});
         try unwind.run(arena.allocator(), case[0], case[1], false);
         if (!unwind.no_runtime) try audit.expect(.{ .drop_with = case[2] });

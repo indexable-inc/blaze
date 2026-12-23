@@ -294,11 +294,11 @@ test "rust.ownership nested Vec uses the End provider at the brace, return and p
         \\impl<T> End for Vec<T> {
         \\    type With=*mut i32;
         \\    fn end(move self,move a:*mut i32)->Result<(),!>{
-        \\        {let item=unsafe(ptr){take(self.0)};}
+        \\        {let item=unsafe(contract){take(self.0)};}
         \\        record(a,1); Ok(())
         \\    }
         \\    fn abandon(move self,move a:*mut i32){
-        \\        {let item=unsafe(ptr){take(self.0)};}
+        \\        {let item=unsafe(contract){take(self.0)};}
         \\        record(a,2);
         \\    }
         \\}
@@ -307,7 +307,7 @@ test "rust.ownership nested Vec uses the End provider at the brace, return and p
         \\    let mut storage=(0usize,0usize,0usize);
         \\    let slot=&raw mut storage as *mut Vec<i32>;
         \\    let inner=Vec(&raw mut cell,1,1);
-        \\    unsafe(ptr){put(slot,move inner);}
+        \\    unsafe(contract){put(slot,move inner);}
         \\    let outer=Vec(slot,1,1);
         \\    if route==1 {return;}
         \\    if route==2 {raise()}
