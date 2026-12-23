@@ -230,6 +230,12 @@ pub const VectorOp = enum(u8) {
     vhigh_u16x8,
     vhigh_u32x4,
     vhigh_u64x2,
+    /// Unlike wrapping byte ADDV (.sum), these produce the exact scalar result.
+    vsum_u8x16,
+    vsum_u32x4,
+    vpopcnt128,
+    /// Per-byte bit population count (16 x u8 -> 16 x u8, values in 0..=8).
+    vcnt128,
 
     /// Register-only operations with two inputs and no destination read.
     pub fn packet(self: VectorOp) ?IrType {
@@ -240,19 +246,19 @@ pub const VectorOp = enum(u8) {
             .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vlow_u64x2, .vhigh_u64x2 => .u64x2,
             .vadd_f32x4, .vsub_f32x4, .vmul_f32x4, .vdiv_f32x4 => .f32x4,
             .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 => .f64x2,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .cas128 => null,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .cas128 => null,
         };
     }
     /// Both targets encode these as one instruction.
     pub fn lanewise(self: VectorOp) bool {
-        return @backingInt(self) >= @backingInt(VectorOp.vor128);
+        return @backingInt(self) >= @backingInt(VectorOp.vor128) and @backingInt(self) <= @backingInt(VectorOp.vhigh_u64x2);
     }
     /// Exchanging the two inputs changes the result.
     pub fn ordered(self: VectorOp) bool {
         return switch (self) {
             .tbl, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
             .vsub_f32x4, .vsub_f64x2, .vdiv_f32x4, .vdiv_f64x2, .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2, .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 => true,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128 => false,
             .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vor128, .vadd_u8x16, .vadd_u16x8, .vmul_u16x8, .veq_u8x16, .veq_u16x8, .veq_u32x4 => false,
             .vqadd_u8x16, .vqadd_u16x8, .vqadd_i8x16, .vqadd_i16x8, .vadd_f32x4, .vmul_f32x4, .vmul_f64x2 => false,
             // A private buffer and the shared address.
@@ -277,15 +283,15 @@ pub const VectorOp = enum(u8) {
         if (self.lanewise()) return true;
         return switch (self) {
             .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .cas128 => true,
-            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16 => false,
+            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128 => false,
             else => unreachable,
         };
     }
     pub fn vectorResult(self: VectorOp) bool {
         if (self.lanewise()) return true;
         return switch (self) {
-            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .cas128 => false,
-            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16 => true,
+            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .cas128 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128 => true,
             else => unreachable,
         };
     }

@@ -1,8 +1,0 @@
-edition: "2024",
-features: (
-    data: [],
-    roots: [],
-    radix: [],
-    rng: [],
-    meter: [],
-),

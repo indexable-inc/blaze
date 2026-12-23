@@ -14,6 +14,9 @@ pub const umaxv16B = Neon.umaxv16B;
 pub const umovW_B0 = Neon.umovW_B0;
 pub const umovX_D1 = Neon.umovX_D1;
 pub const rbit = Neon.rbit;
+pub inline fn rbitW(rd: u5, rn: u5) u32 {
+    return rbit(rd, rn) & 0x7FFF_FFFF;
+}
 pub const clz = Neon.clz;
 pub inline fn clzW(rd: u5, rn: u5) u32 {
     return clz(rd, rn) & 0x7FFF_FFFF;
@@ -212,6 +215,11 @@ pub inline fn subImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
     return 0xD100_0000 | sh | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
+pub inline fn addsImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
+    const sh: u32 = if (shift12) 1 << 22 else 0;
+    return 0xB100_0000 | sh | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
 pub inline fn subsImm(rd: u5, rn: u5, imm12: u12) u32 {
     return 0xF100_0000 | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
 }
@@ -334,6 +342,28 @@ pub inline fn fmovGprToHigh(vd: u5, rn: u5) u32 {
 }
 pub inline fn fmovHighToGpr(rd: u5, vn: u5) u32 {
     return 0x9EAE_0000 | (@as(u32, vn) << 5) | rd;
+}
+pub inline fn fmovDReg(vd: u5, vn: u5) u32 {
+    return 0x1E60_4000 | (@as(u32, vn) << 5) | vd;
+}
+pub inline fn fmovDImm(vd: u5, imm8: u8) u32 {
+    return 0x1E60_1000 | (@as(u32, imm8) << 13) | vd;
+}
+/// Encodes a representable IEEE-754 float bit pattern as AArch64's 8-bit FP immediate.
+/// Single precision requires zero upper bits so the 64-bit constant matches bit-for-bit.
+pub fn encodeFpImm8(val: u64, single: bool) ?u8 {
+    if (single) {
+        if (val >> 32 != 0) return null;
+        const bits: u32 = @truncate(val);
+        if (bits & 0x7_ffff != 0) return null;
+        const top = (bits >> 25) & 0x3f;
+        if (top != 0x1f and top != 0x20) return null;
+        return @intCast(((bits >> 24) & 0x80) | ((bits >> 23) & 0x40) | ((bits >> 19) & 0x3f));
+    }
+    if (val & 0xffff_ffff_ffff != 0) return null;
+    const top = (val >> 54) & 0x1ff;
+    if (top != 0x0ff and top != 0x100) return null;
+    return @intCast(((val >> 56) & 0x80) | ((val >> 55) & 0x40) | ((val >> 48) & 0x3f));
 }
 pub const Precision = enum(u2) { single = 0, double = 1, half = 3 };
 pub inline fn fcvt(vd: u5, to: Precision, vn: u5, from: Precision) u32 {

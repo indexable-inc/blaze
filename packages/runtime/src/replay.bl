@@ -1,0 +1,613 @@
+//! Local answer streams. Playback never consults the provider. Moving a
+//! recording to another task moves its storage, with no serialization or file.
+//! The stream covers only calls through this wrapper. A returned error from
+//! the provider is an answer too. A mismatch poisons the rest of the run.
+
+use core::{any::Any, cell::{Cell, RefCell}, fmt::Debug, panic::AssertUnwindSafe};
+use blaze_machine::StepCopy;
+use blaze_secret::AnySecret;
+use blaze_own::{AllocFailure, Box, Rc, SharedAlloc, Vec};
+use crate::{
+    own::{AnyCapability, none},
+};
+
+type Heap = SharedAlloc<'static>;
+
+/// A complete call. Inspect with Event::values.
+struct Answer<Q, R> {
+    question: Q,
+    result: R,
+}
+
+trait Erased: Send + Sync {
+    fn types(&self) -> (&'static str, &'static str);
+    fn question(&self) -> &dyn Debug;
+    fn values(&self) -> &dyn Any;
+}
+
+impl<Q: Debug + Send + Sync + 'static, R: Send + Sync + 'static> Erased for Answer<Q, R> {
+    fn types(&self) -> (&'static str, &'static str) {
+        (core::any::type_name::<Q>(), core::any::type_name::<R>())
+    }
+    fn question(&self) -> &dyn Debug { &self.question }
+    fn values(&self) -> &dyn Any { self }
+}
+
+pub struct Event {
+    pub source: &'static str,
+    pub method: &'static str,
+    data: Box<dyn Erased, Heap>,
+}
+
+// Session previews list what was captured. Inspecting values is explicit.
+impl Debug for Event {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Event")
+            .field("source", &self.source)
+            .field("method", &self.method)
+            .field("types", &self.types())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Event {
+    /// Question and answer types, without displaying either value.
+    pub fn types(&self) -> (&'static str, &'static str) { self.data.types() }
+
+    pub fn question(&self) -> &dyn Debug { self.data.question() }
+
+    /// R is the complete result, including the provider's error type.
+    pub fn values<Q: 'static, R: 'static>(&self) -> Option<(&Q, &R)> {
+        let row = self.data.values().downcast_ref::<Answer<Q, R>>()?;
+        Some((&row.question, &row.result))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Busy,
+    Paused { at: usize },
+    Different { at: usize },
+    Storage { at: usize },
+    Reentered { at: usize },
+    Unanswered { at: usize },
+}
+
+/// Both questions at the first difference. None denotes the end of a run.
+#[derive(Debug)]
+pub struct Difference<'a> {
+    pub at: usize,
+    pub recorded: Option<(&'static str, &'static str, &'a dyn Debug)>,
+    pub asked: Option<(&'static str, &'static str, &'a dyn Debug)>,
+}
+
+pub struct Recording {
+    events: Vec<Event, Heap>,
+    failed: Option<Stop>,
+    asked: Option<Event>,
+    incomplete: bool,
+}
+
+impl Debug for Recording {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Recording")
+            .field("local_answers", &self.events.len())
+            .field("first", &self.at(0))
+            .field("stopped", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Recording {
+    fn empty(alloc: Heap) -> Self {
+        Self { events: Vec::new_in(alloc), failed: None, asked: None, incomplete: false }
+    }
+
+    fn append<Q, R>(&mut self, source: &'static str, method: &'static str, question: Q, result: R) -> Result<(), Stop>
+    where
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
+    {
+        let () = const { assert!(none::<Q, AnySecret>()) };
+        let () = const { assert!(none::<R, AnySecret>()) };
+        let () = const { assert!(none::<Q, AnyCapability>()) };
+        let () = const { assert!(none::<R, AnyCapability>()) };
+        let at = self.events.len();
+        if let Ok(row) = Box::try_new_in(Answer { question, result }, *self.events.allocator()) {
+            if self.events.try_push(Event { source, method, data: row }).is_ok() {
+                self.failed = None;
+                self.incomplete = false;
+                return Ok(());
+            }
+        }
+        let stop = Stop::Storage { at };
+        self.failed = Some(stop);
+        self.incomplete = true;
+        Err(stop)
+    }
+
+    /// Direct storage in bytes, including unused event capacity. Excludes
+    /// allocator overhead and allocations owned by the values themselves.
+    pub fn storage_bytes(&self) -> usize {
+        let base = core::mem::size_of::<Self>()
+            .saturating_add(self.events.capacity().saturating_mul(core::mem::size_of::<Event>()));
+        self.events().iter().chain(self.asked.iter()).fold(base, |total, event| {
+            total.saturating_add(core::mem::size_of_val(&*event.data))
+        })
+    }
+
+    pub fn events(&self) -> &[Event] { self.events.as_slice() }
+    pub fn at(&self, n: usize) -> Option<&Event> { self.events().get(n) }
+    pub fn stopped(&self) -> Option<Stop> { self.failed }
+
+    pub fn difference(&self) -> Option<Difference<'_>> {
+        let Stop::Different { at } = self.failed? else { return None };
+        Some(Difference {
+            at,
+            recorded: self.at(at).map(|e| (e.source, e.method, e.question())),
+            asked: self.asked.as_ref().map(|e| (e.source, e.method, e.question())),
+        })
+    }
+
+    /// Reuse the same recording even after a divergent edit. An incomplete
+    /// capture cannot be used as a shorter, apparently successful run.
+    pub fn play<V>(self, body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
+        self.play_until(usize::MAX, body)
+    }
+
+    /// Run from the beginning, returning at most n answers. The next
+    /// question is checked before pausing. Replaying the whole recording
+    /// checks the end as well.
+    pub fn play_until<V>(mut self, n: usize, body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
+        if !self.incomplete {
+            self.failed = None;
+            self.asked = None;
+        }
+        Stream { recording: self, next: 0, limit: n }.run(recorder, Mode::Play, body)
+    }
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct Run<V> {
+    pub value: Result<V, Stop>,
+    pub recording: Recording,
+}
+
+/// Make up answers without running a provider. A script has the same
+/// question checks, storage limits and secret checks as a captured run.
+pub struct Script {
+    recording: Recording,
+}
+
+impl Script {
+    pub fn new(alloc: Heap) -> Self {
+        Self { recording: Recording::empty(alloc) }
+    }
+
+    /// Supply the whole argument tuple, even for a single argument.
+    pub fn answer<Q, R>(&mut self, source: &'static str, method: &'static str, question: Q, result: R) -> Result<(), Stop>
+    where
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
+    {
+        if let Some(stop) = self.recording.failed { return Err(stop) }
+        self.recording.append(source, method, question, result)
+    }
+
+    pub fn finish(self) -> Recording { self.recording }
+}
+
+/// Use #[blaze::intercept(Boundary)] on the provider trait. A single
+/// cursor orders shared and mutable calls on this task.
+pub struct Boundary<T> {
+    source: &'static str,
+    provider: RefCell<T>,
+    channel: Rc<Channel, Heap>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Idle, Capture, Play }
+
+struct Channel {
+    mode: Cell<Mode>,
+    stream: RefCell<Option<Stream>>,
+    reentered: Cell<bool>,
+}
+
+struct Stream {
+    recording: Recording,
+    next: usize,
+    limit: usize,
+}
+
+/// Give each provider a stable, distinct name across runs.
+pub struct Recorder {
+    channel: Rc<Channel, Heap>,
+}
+
+impl Recorder {
+    pub fn new(alloc: Heap) -> Result<Self, AllocFailure> {
+        let channel = Channel {
+            mode: Cell::new(Mode::Idle),
+            stream: RefCell::new(None),
+            reentered: Cell::new(false),
+        };
+        Ok(Self { channel: Rc::try_new_in(channel, alloc).map_err(|error| error.why)? })
+    }
+
+    pub fn wrap<T>(&self, source: &'static str, provider: T) -> Boundary<T> {
+        Boundary { source, provider: RefCell::new(provider), channel: self.channel.clone() }
+    }
+}
+
+pub fn record<V>(body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
+    let recording = Recording::empty(*Rc::allocator(&recorder.channel));
+    Stream { recording, next: 0, limit: usize::MAX }.run(recorder, Mode::Capture, body)
+}
+
+/// Preserve the answer prefix even when the test body panics. The panic
+/// belongs to the returned value and never enters the recording.
+pub fn record_test<V>(body: impl FnOnce() -> V) -> Run<Result<V, crate::test::Caught>>
+using recorder: &Recorder {
+    record(|| crate::test::catch(body))
+}
+
+// A zero-sized signal carries no program data. The actual error stays in
+// the stream, even if a callback catches the unwind.
+struct Interrupted;
+
+impl<T> Boundary<T> {
+    /// An infallible method has no value to return on divergence. Leave
+    /// the body at that call and deliver the typed stop at the run boundary.
+    pub fn intercept<Q, R>(
+        &self,
+        method: &'static str,
+        question: Q,
+        ask: impl FnOnce(&mut T, Q) -> R,
+    ) -> R
+    where
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
+    {
+        let mode = self.channel.mode.get();
+        if mode == Mode::Idle {
+            return ask(&mut *self.provider.borrow_mut(), question);
+        }
+        if self.channel.reentered.get() {
+            crate::rt::resume_unwind(alloc::boxed::Box::new(Interrupted))
+        }
+        match self.channel.stream.try_borrow_mut() {
+            Ok(mut current) => {
+                let stream = current.as_mut().expect("active recorder");
+                let mut provider = if mode == Mode::Capture { Some(self.provider.borrow_mut()) } else { None };
+                if let Ok(value) = stream.answer(provider.as_deref_mut(), self.source, method, question, ask, &self.channel.reentered) {
+                    return value;
+                }
+            }
+            Err(_) => self.channel.reentered.set(true),
+        }
+        crate::rt::resume_unwind(alloc::boxed::Box::new(Interrupted))
+    }
+}
+
+impl Stream {
+    fn run<V>(self, recorder: &Recorder, mode: Mode, body: impl FnOnce() -> V) -> Run<V> {
+        if let Some(stop) = self.recording.failed {
+            return Run { value: Err(stop), recording: self.recording };
+        }
+        let channel = &recorder.channel;
+        if channel.mode.get() != Mode::Idle {
+            return Run { value: Err(Stop::Busy), recording: self.recording };
+        }
+        channel.reentered.set(false);
+        channel.stream.replace(Some(self));
+        channel.mode.set(mode);
+        let ran = crate::rt::catch_unwind(AssertUnwindSafe(body));
+        channel.mode.set(Mode::Idle);
+        let stream = channel.stream.take().expect("active recorder");
+        let mut recording = stream.recording;
+        if channel.reentered.get() {
+            recording.failed = Some(Stop::Reentered { at: stream.next });
+            recording.incomplete = mode == Mode::Capture;
+        } else if recording.failed.is_none() && stream.next != recording.events.len() {
+            recording.failed = Some(Stop::Different { at: stream.next });
+        }
+        let value = match (ran, recording.failed) {
+            (Ok(value), None) => Ok(value),
+            (Ok(_), Some(stop)) => Err(stop),
+            (Err(payload), Some(stop)) if payload.is::<Interrupted>() => Err(stop),
+            (Err(payload), _) => crate::rt::resume_unwind(payload),
+        };
+        Run { value, recording }
+    }
+
+    fn answer<T, Q, R>(
+        &mut self,
+        provider: Option<&mut T>,
+        source: &'static str,
+        method: &'static str,
+        question: Q,
+        ask: impl FnOnce(&mut T, Q) -> R,
+        reentered: &Cell<bool>,
+    ) -> Result<R, Stop>
+    where
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
+    {
+        let log = &mut self.recording;
+        if let Some(stop) = log.failed { return Err(stop) }
+        let alloc = *log.events.allocator();
+        let at = self.next;
+        if let Some(provider) = provider {
+            // A caller may catch an unwind inside the body. Such a call
+            // cannot disappear and leave a usable recording of its suffix.
+            log.failed = Some(Stop::Unanswered { at });
+            log.incomplete = true;
+            let saved = question.copy_step();
+            let result = ask(provider, question);
+            if reentered.get() { return Err(Stop::Reentered { at }) }
+            log.append(source, method, saved, result.copy_step())?;
+            self.next += 1;
+            return Ok(result);
+        }
+        if let Some(event) = log.at(at) {
+            if event.source == source && event.method == method {
+                if let Some((expected, answer)) = event.values::<Q, R>() {
+                    if *expected == question {
+                        if at == self.limit {
+                            log.failed = Some(Stop::Paused { at });
+                            return Err(Stop::Paused { at });
+                        }
+                        self.next += 1;
+                        return Ok(answer.copy_step());
+                    }
+                }
+            }
+        }
+        let stop = match Box::try_new_in(Answer { question, result: () }, alloc) {
+            Ok(row) => {
+                log.asked = Some(Event { source, method, data: row });
+                Stop::Different { at }
+            }
+            Err(_) => Stop::Storage { at },
+        };
+        log.failed = Some(stop);
+        Err(stop)
+    }
+}
+
+/// One cooperative scheduler turn. Bit i means that task i can advance one
+/// step. Record even the empty set so a new runnable task at termination
+/// changes the question. The tape is only consulted during capture.
+impl Boundary<blaze_sim::Tape> {
+    pub fn turn(&self, ready: u64) -> Option<u32> {
+        self.intercept("scheduler::turn", (ready,), |tape, (mut tasks,)| {
+            if tasks == 0 { return None }
+            let index = tape.below(u64::from(tasks.count_ones()), "runnable task");
+            for _ in 0..index {
+                tasks &= tasks - 1;
+            }
+            Some(tasks.trailing_zeros())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Boundary, Stop, record};
+
+    struct Source(u32);
+
+    #[test]
+    fn measured_calls_return_rows_and_reuse_the_answers() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let input = session.wrap("input", Source(0));
+        let first = session.run(|| draw(&input, 9));
+        assert!(matches!(first.value, Ok(Ok(1))));
+        assert!(first.used.0.is_ok());
+        assert_eq!(first.did.events().len(), 1);
+        let again = session.replay(first.did, || draw(&input, 9));
+        assert!(matches!(again.value, Ok(Ok(1))));
+        assert_eq!(draw(&input, 9), Ok(2));
+        let changed = session.replay(again.did, || draw(&input, 4));
+        assert!(matches!(changed.value, Err(super::Failure::Stopped(Stop::Different { at: 0 }))));
+        let failed = super::run(|| panic!("measured panic"));
+        assert!(matches!(failed.value, Err(super::Failure::Panicked(p)) if p.message() == "measured panic"));
+    }
+
+    #[test]
+    fn interleaved_reads_lose_an_update_on_every_play() {
+        fn increment(s: &Boundary<blaze_sim::Tape>) -> u32 {
+            let mut ready = 3;
+            let mut saved = [None, None];
+            let mut counter = 0;
+            while let Some(task) = s.turn(ready) {
+                let slot = &mut saved[usize::try_from(task).unwrap()];
+                if let Some(before) = *slot {
+                    counter = before + 1;
+                    ready &= !(1 << task);
+                } else {
+                    *slot = Some(counter);
+                }
+            }
+            counter
+        }
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let serial = session.wrap("tasks", blaze_sim::Tape::calm());
+        let tasks = session.wrap("tasks", blaze_sim::Tape::replay(&[0, 1, 0, 0]));
+        with recorder = &session {
+            assert_eq!(record(|| increment(&serial)).value, Ok(2));
+            let race = record(|| increment(&tasks));
+            assert_eq!(race.value, Ok(1));
+            let again = race.recording.play(|| increment(&tasks));
+            assert_eq!(again.value, race.value);
+            let changed = again.recording.play(|| tasks.turn(5));
+            assert_eq!(changed.value, Err(Stop::Different { at: 0 }));
+        }
+    }
+
+    fn draw(source: &Boundary<Source>, limit: u32) -> Result<u32, Stop> {
+        source.intercept("Source::draw", (limit,), |s, (n,)| {
+            s.0 = s.0.wrapping_add(1);
+            Ok(s.0.min(n))
+        })
+    }
+
+    #[test]
+    fn made_up_answers_replay_without_advancing_the_provider() {
+        let alloc = blaze_own::testing::heap().shared();
+        let session = super::Recorder::new(alloc).unwrap();
+        let input = session.wrap("input", Source(0));
+        let mut script = super::Script::new(alloc);
+        script.answer("input", "Source::draw", (9u32,), Ok::<u32, Stop>(8)).unwrap();
+        let saved = script.finish();
+        with recorder = &session {
+            let simulated = saved.play(|| draw(&input, 9));
+            assert_eq!(simulated.value, Ok(Ok(8)));
+            let changed = simulated.recording.play(|| draw(&input, 8));
+            assert_eq!(changed.value, Err(Stop::Different { at: 0 }));
+        }
+        assert_eq!(draw(&input, 9), Ok(1));
+    }
+
+    #[test]
+    fn one_cursor_distinguishes_providers_and_never_reads_on_playback() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let left = session.wrap("left", Source(0));
+        let right = session.wrap("right", Source(10));
+        with recorder = &session {
+            let run = record(|| (draw(&left, 9), draw(&right, 9)));
+            assert!(run.recording.storage_bytes() >= 2 * core::mem::size_of::<super::Event>());
+            assert_eq!(run.recording.at(0).unwrap().types().0, core::any::type_name::<(u32,)>());
+            let again = run.recording.play(|| (draw(&left, 9), draw(&right, 9)));
+            assert_eq!(again.value, run.value);
+            let changed = again.recording.play(|| draw(&right, 9));
+            let diff = changed.recording.difference().unwrap();
+            assert_eq!(diff.recorded.unwrap().0, "left");
+            assert_eq!(diff.asked.unwrap().0, "right");
+        }
+        assert_eq!(draw(&left, 9), Ok(2));
+    }
+
+    #[test]
+    fn a_caught_nested_call_cannot_leave_a_replayable_suffix() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let outer = session.wrap("outer", Source(0));
+        let inner = session.wrap("inner", Source(1));
+        with recorder = &session {
+            let run = record(|| outer.intercept("nested", (), |_, ()| {
+                let _ = crate::test::catch(|| draw(&inner, 3));
+                0u32
+            }));
+            assert_eq!(run.value, Err(Stop::Reentered { at: 0 }));
+            assert!(run.recording.events().is_empty());
+            let again = run.recording.play(|| panic!("incomplete capture was played"));
+            assert_eq!(again.value, Err(Stop::Reentered { at: 0 }));
+        }
+    }
+
+    #[test]
+    fn a_failed_test_keeps_its_answers_and_can_stop_at_a_prefix() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let s = &session.wrap("input", Source(5));
+        with recorder = &session {
+            let failed = super::record_test(|| -> () {
+                assert_eq!(draw(s, 9), Ok(6));
+                assert_eq!(draw(s, 9), Ok(7));
+                panic!("after the second answer");
+            });
+            assert_eq!(failed.value.unwrap().unwrap_err().message(), "after the second answer");
+            let paused = failed.recording.play_until(1, || (draw(s, 9), draw(s, 9)));
+            assert_eq!(paused.value, Err(Stop::Paused { at: 1 }));
+            assert!(paused.recording.difference().is_none());
+            let again = paused.recording.play(|| (draw(s, 9), draw(s, 9)));
+            assert_eq!(again.value, Ok((Ok(6), Ok(7))));
+        }
+    }
+
+    #[test]
+    fn answers_survive_a_divergent_edit() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let s = &session.wrap("input", Source(5));
+        with recorder = &session {
+            let run = record(|| {
+                (draw(s, 9), draw(s, 9))
+            });
+            assert_eq!(run.value, Ok((Ok(6), Ok(7))));
+            let changed = run.recording.play(|| {
+                assert_eq!(draw(s, 9), Ok(6));
+                let _ = draw(s, 8);
+                panic!("continued after divergence");
+            });
+            let diff = changed.recording.difference().unwrap();
+            assert_eq!(diff.at, 1);
+            assert_eq!(format!("{:?}", diff.recorded.unwrap().2), "(9,)");
+            assert_eq!(format!("{:?}", diff.asked.unwrap().2), "(8,)");
+            let short = changed.recording.play(|| draw(s, 9));
+            assert_eq!(short.value, Err(Stop::Different { at: 1 }));
+            let again = short.recording.play(|| (draw(s, 9), draw(s, 9)));
+            assert_eq!(again.value, run.value);
+            let extra = again.recording.play(|| (draw(s, 9), draw(s, 9), draw(s, 9)));
+            assert_eq!(extra.value, Err(Stop::Different { at: 2 }));
+        }
+    }
+}
+
+/// In-process calls retain the caller's captures. Only calls on boundaries
+/// belonging to the active recorder appear in the returned recording.
+#[derive(Debug)]
+pub struct Report<V, D> {
+    pub value: Result<V, Failure>,
+    pub used: blaze_meter::Usage,
+    pub did: D,
+}
+
+pub enum Failure {
+    Panicked(crate::test::Caught),
+    Stopped(Stop),
+}
+
+impl Debug for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Panicked(panic) => f.debug_struct("Panicked")
+                .field("at", &panic.at())
+                .field("message", &panic.message())
+                .finish(),
+            Self::Stopped(stop) => Debug::fmt(stop, f),
+        }
+    }
+}
+
+/// Measure a synchronous call without allocating a recording. This includes
+/// panic handling. It neither installs providers nor confines the closure.
+pub fn run<V>(body: impl FnOnce() -> V) -> Report<V, &'static [Event]> {
+    let (value, used) = blaze_meter::measure(|| crate::test::catch(body));
+    Report { value: value.map_err(Failure::Panicked), used: blaze_meter::Usage(used), did: &[] }
+}
+
+fn measured<V>(call: impl FnOnce() -> Run<Result<V, crate::test::Caught>>) -> Report<V, Recording> {
+    let (ran, used) = blaze_meter::measure(call);
+    let value = match ran.value {
+        Ok(answer) => answer.map_err(Failure::Panicked),
+        Err(stop) => Err(Failure::Stopped(stop)),
+    };
+    Report { value, used: blaze_meter::Usage(used), did: ran.recording }
+}
+
+impl Recorder {
+    /// Measure capture including the cost of storing the answers.
+    pub fn run<V>(&self, body: impl FnOnce() -> V) -> Report<V, Recording> {
+        with recorder = self {
+            measured(|| record_test(body))
+        }
+    }
+
+    /// Measure playback with the same boundaries. No provider is consulted.
+    pub fn replay<V>(&self, did: Recording, body: impl FnOnce() -> V) -> Report<V, Recording> {
+        with recorder = self {
+            measured(|| did.play(|| crate::test::catch(body)))
+        }
+    }
+}

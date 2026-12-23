@@ -71,7 +71,7 @@ fn build(a: std.mem.Allocator, f: *const ssa.Function, size: u8) !ssa.Function {
     try b.store64(pair, payload, 8);
     try b.ret(pair);
     var out = try b.finish();
-    out.param_noalias_mask = f.param_noalias_mask;
+    out.inheritInputs(f);
     return out;
 }
 

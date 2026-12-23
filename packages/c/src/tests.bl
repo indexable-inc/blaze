@@ -73,7 +73,7 @@ const ABI: CAbi = CAbi {
     max_align: 8,
 };
 
-const TARGET: CTarget<'static> = CTarget { triple: "aarch64-apple-darwin", abi: ABI };
+const TARGET: CTarget<'static> = CTarget { triple: "aarch64-apple-darwin", abi: ABI, sdk: ContentId([2; 32]), macos_min: None };
 
 fn builder() -> DeclsBuilder<'static> {
     DeclsBuilder::new(DeclsOpts { abi: abi_row(&ABI), alloc: heap() })
@@ -1343,6 +1343,14 @@ fn the_grammar_normalizes() {
 }
 
 #[test]
+fn macro_pointer_depth_uses_the_last_mutability_bit() {
+    let r = request(r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut c_int);"#);
+    assert_eq!(r.macro_params.first().map(|p| (p.ty.depth, p.ty.muts)), Some((8, 128)));
+    let e = parse_error(r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut *mut c_int);"#);
+    assert_eq!((e.arg, e.fault), (Some(Arg::MacroFn), GrammarFault::Type));
+}
+
+#[test]
 fn grammar_errors_name_the_argument_and_range() {
     for path in ["C:", "c:local.h", "Z:/absolute.h"] {
         assert_eq!(RelPath::new(path), Err(PlaceError::Absolute));
@@ -1373,6 +1381,27 @@ fn grammar_errors_name_the_argument_and_range() {
 fn key(args: &'static str, toolchain: u8) -> RequestKey {
     let request = request(args);
     RequestKey::of(KeyInputs { request: &request, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([toolchain; 32]) })
+}
+
+#[test]
+fn header_arguments_preserve_order_and_validate_each_path() {
+    with alloc = heap() {
+        let direct = must_ok(Request::from_headers("m", "a.h", &["sys/b.h", "a.h"]), "headers");
+        let parsed = request(r#"mod m; header "a.h"; header "sys/b.h"; header "a.h";"#);
+        assert_eq!(direct.headers.as_slice(), parsed.headers.as_slice());
+        assert!(matches!(Request::from_headers("m", "a.h", &["/b.h"]), Err(PlaceError::Absolute)));
+    }
+}
+
+#[test]
+fn headers_and_deployment_change_the_request_before_any_read() {
+    let request = request(r#"mod m; header "unistd.h";"#);
+    let inputs = KeyInputs { request: &request, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([1; 32]) };
+    let base = RequestKey::of(inputs);
+    let changed = CTarget { sdk: ContentId([3; 32]), ..TARGET };
+    assert_ne!(base, RequestKey::of(KeyInputs { target: changed, ..inputs }));
+    let deployed = CTarget { macos_min: Some(130000), ..TARGET };
+    assert_ne!(base, RequestKey::of(KeyInputs { target: deployed, ..inputs }));
 }
 
 #[test]
@@ -1548,8 +1577,9 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
     let erased = Erased::new(&counting);
     let alloc = erased.handle();
     with alloc = alloc {
-        let text = r#"mod rocksdb; header "rocksdb/c.h"; include "vendor"; link "rocksdb";"#;
-        let request = must_ok(parse(&toks(text), offset(text.len())), "parse import request");
+        let mut request = must_ok(Request::from_headers("rocksdb", "rocksdb/c.h", &[]), "header");
+        request.include.push(must_ok(RelPath::new("vendor"), "include"));
+        request.link = Some("rocksdb");
         let run = |files: StdVec<(Root, &'static str, &'static [u8])>| {
             let front = ModelFrontEnd::new(&INCLUDES, rocksdb, alloc);
             let opts = ImportOpts {
@@ -1565,21 +1595,26 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
         };
         let files = || StdVec::from([(Root::Package, "rocksdb/c.h", &b"/* rocksdb */"[..]), (Root::Shelf, "stddef.h", &b"/* stddef */"[..])]);
         let done = must_ok(run(files()), "the import runs");
-        assert_has(done.rendered.rust.as_str(), "pub unsafe fn rocksdb_open(");
-        assert!(done.rendered.findings.is_empty());
+        let members = must_ok(done.members(), "typed import");
+        assert!(members.fns.iter().any(|f| members.name(f.name) == "rocksdb_open"));
+        assert!(members.typedefs.iter().any(|t| members.name(t.name) == "rocksdb_t"));
+        assert!(members.macros.iter().any(|m| members.name(m.name) == "ROCKSDB_MAJOR" && m.value == 10));
+        let rendered = must_ok(render(done.record.as_slice(), &request, None), "render separately");
+        assert_has(rendered.rust.as_str(), "pub unsafe fn rocksdb_open(");
+        assert!(rendered.findings.is_empty());
         // The read list: the root header, the miss in `vendor`, the shelf's header.
-        let reads: StdVec<(Root, &str, bool)> = done.imported.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
+        let reads: StdVec<(Root, &str, bool)> = done.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
         assert_eq!(reads, [(Root::Package, "rocksdb/c.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
         // The same files: the same key and record. Another header text, or the miss filled: another key.
         let again = must_ok(run(files()), "run import");
-        assert_eq!(again.imported.key, done.imported.key);
-        assert_eq!(again.imported.record.as_slice(), done.imported.record.as_slice());
+        assert_eq!(again.key, done.key);
+        assert_eq!(again.record.as_slice(), done.record.as_slice());
         let mut changed = files();
         changed[1].2 = &b"/* stddef, edited */"[..];
-        assert_ne!(must_ok(run(changed), "run import").imported.key, done.imported.key);
+        assert_ne!(must_ok(run(changed), "run import").key, done.key);
         let mut shadowed = files();
         shadowed.push((Root::Package, "vendor/stddef.h", &b"/* vendored */"[..]));
-        assert_ne!(must_ok(run(shadowed), "run import").imported.key, done.imported.key);
+        assert_ne!(must_ok(run(shadowed), "run import").key, done.key);
         // A root header no folder holds: the front end's typed error.
         let missing = run(StdVec::new());
         let error = missing.as_ref().err();

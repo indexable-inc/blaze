@@ -431,7 +431,7 @@ test "rust.session two scores are the same only when every row is" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Case = enum { nothing, cost, key, reason, count, missing };
+    const Case = enum { nothing, cost, key, reason, count, files, missing };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("{t}\n", .{case});
         var tables: [2]ledger.Table = @splat(.initFill(.empty));
@@ -439,6 +439,7 @@ test "rust.session two scores are the same only when every row is" {
             const is: Case = if (i == 0) .nothing else case;
             if (is == .missing) continue;
             var root: ledger.Root = .{ .dir = "/x", .peak = if (is == .cost) 1 else 2 };
+            root.cells.set(.lex, .{ .measured = true, .total = if (is == .files) 4 else 3 });
             root.cells.getPtr(.code).* = .{ .measured = true, .done = if (is == .count) 0 else 1, .total = 2, .ns = root.peak };
             try root.rows.ok.getPtr(.code).append(a, if (is == .key) 4 else 3);
             try root.rows.bad.append(a, .{ .key = 5, .rung = .code, .mark = .gap, .reason = if (is == .reason) "x" else "y" });

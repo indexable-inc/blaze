@@ -12,7 +12,7 @@
 //!   `QuantizedWeightTable`, with a separate CPU reference. The verified WGSL and MSL
 //!   shaders probe bindings and bounded loops only. Hardware synthesis is unsupported.
 //! - [`wav`]: pure `#![no_std]` deterministic `PCM16` and `IEEE Float32` RIFF/WAVE encoder and
-//!   header verifier over `blaze_runtime::audio::Pcm`.
+//!   header verifier over `blaze_audio::Pcm`.
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero external deps,
 //! explicit `Alloc` (zero stored allocators), 0 `core::fmt`, and 0 `as` casts.
@@ -38,7 +38,7 @@ pub mod wav;
 mod tests;
 
 use blaze_own::{Alloc, DropWith, LinearGuard};
-use blaze_runtime::audio::Pcm;
+use blaze_audio::Pcm;
 use blaze_gpu_device::GpuError;
 
 pub use frontend::{

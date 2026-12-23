@@ -1,0 +1,28 @@
+use std::time::{Duration, Instant};
+
+use blaze_core::wait::Deadline;
+use blaze_stop::Stopped;
+
+use super::{path, root};
+use blaze_clock::SleepError;
+
+#[test]
+fn a_queued_call_still_ends_at_its_deadline() {
+    let dir = blaze_core::temp::TempDir::for_test("runtime-deadline-");
+    let io = blaze_runtime::test::native(&dir).expect("native world");
+    let cx = root(&io);
+    // An inline call first, so the world is one whose file calls go inline where it can.
+    let fs = blaze_file_system::Fs::need(&io).expect("a native world offers its files");
+    fs.root().stat(&cx, &path("nothing-here")).expect("a stat of a missing name answers None");
+    let clock = blaze_clock::Clock::need(&io).expect("a native world offers its clock");
+    let short = cx.until(Deadline::after(io.now(), Duration::from_millis(50)));
+    let began = Instant::now();
+    let slept = clock.sleep(&short, Duration::from_secs(10));
+    let took = began.elapsed();
+    assert!(
+        matches!(slept, Err(SleepError::Stopped(Stopped::Deadline { .. }))),
+        "a 10 s timer under a 50 ms deadline: {slept:?}"
+    );
+    assert!(took < Duration::from_secs(5), "the deadline ended the wait only after {took:?}");
+    println!("a timer queued beside inline calls: stopped at its deadline after {} ms", took.as_millis());
+}

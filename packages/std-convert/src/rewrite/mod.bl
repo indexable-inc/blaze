@@ -10,7 +10,7 @@
 //!   (`String::new_in`, `format_in!`, `Map::new(MapOpts { .. })`) with automatic `alloc: blaze_own::Alloc<'_>`
 //!   parameter threading on non-trait functions.
 //! - Direct capability rewriting (`Instant::now()` -> `clock.now()`, `env::var("K")` ->
-//!   `env.get(&blaze_runtime::var!("K"))`) with automatic narrowed capability parameter threading.
+//!   `env.get(&blaze_env::var!("K"))`) with automatic narrowed capability parameter threading.
 //! - Automatic disambiguation of colliding state-machine names across files of one crate.
 //! - Graduation of eligible libraries to `#![no_std]` and `#![forbid(unsafe_code)]`.
 
@@ -474,8 +474,8 @@ fn collect_dependencies(code: &str, dependencies: &mut BTreeMap<String, BTreeSet
         }
         let features = dependencies.entry(ident.replacen('_', "-", 1)).or_default();
         match (ident, tokens.peek().copied()) {
-            ("blaze_runtime", Some("requests")) => { features.insert("requests".to_owned()); }
-            ("blaze_runtime", Some("test")) => { features.insert("testing".to_owned()); }
+            ("blaze_entry", Some("requests")) => { features.insert("requests".to_owned()); }
+            ("blaze_runtime" | "blaze_entry", Some("test")) => { features.insert("testing".to_owned()); }
             ("blaze_own", Some("Alloc")) => {
                 let mut tail = tokens.clone().skip_while(|s| matches!(*s, ":" | "::"));
                 if tail.next() == Some("global") {

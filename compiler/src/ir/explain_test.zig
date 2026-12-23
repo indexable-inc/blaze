@@ -336,7 +336,7 @@ fn home(row: V) Error!void {
 
 fn verify(a: A, row: V) !void {
     var c = Checker{ .a = a, .row = row };
-    try require(field(row, "version").integer == 1);
+    try require(field(row, "version").integer == 2);
     const x = field(row, "before");
     const y = field(row, "after");
     try c.graph(x);

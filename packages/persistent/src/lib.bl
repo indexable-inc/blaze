@@ -1,0 +1,255 @@
+//! Immutable AVL nodes live until their arena is reclaimed. Publishing a
+//! replacement root is the only mutation, after all allocations succeed.
+#![no_std]
+#![forbid(unsafe_code)]
+type Link<'a, K, V> = Option<&'a Node<'a, K, V>>;
+
+type Node<'a, K, V>(
+    pair: (K, V),
+    left: Link<'a, K, V>,
+    right: Link<'a, K, V>,
+    height: usize,
+    size: usize,
+)
+
+#[derive(Clone, Copy)]
+pub type Tree<'a, K, V>(
+    arena: own::Arena<'a>,
+    root: Link<'a, K, V>,
+)
+
+fn height<K,V>(root: Link<'_, K, V>) -> usize { root.map_or(0, |n| n.height) }
+fn size<K,V>(root: Link<'_, K, V>) -> usize { root.map_or(0, |n| n.size) }
+
+impl<'a, K: Copy + Ord, V: Copy> Tree<'a, K, V> {
+    pub fn new(arena: own::Arena<'a>) -> Self { Self { arena, root: None } }
+    pub fn arena(self) -> own::Arena<'a> { self.arena }
+    pub fn height(self) -> usize { height(self.root) }
+    pub fn len(self) -> usize { size(self.root) }
+    pub fn is_empty(self) -> bool { self.root.is_none() }
+
+    pub fn get(self, key: K) -> Option<V> {
+        let mut at = self.root;
+        while let Some(n) = at {
+            if key == n.pair.0 { return Some(n.pair.1); }
+            at = if key < n.pair.0 { n.left } else { n.right };
+        }
+        None
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = (K, V)> + 'a {
+        self.ranks(0, self.len())
+    }
+
+    fn rank(self, key: K, inclusive: bool) -> usize {
+        let mut at = self.root;
+        let mut count = 0;
+        while let Some(n) = at {
+            if n.pair.0 < key || (inclusive && n.pair.0 == key) {
+                count += size(n.left) + 1;
+                at = n.right;
+            } else { at = n.left; }
+        }
+        count
+    }
+
+    /// Both endpoints are included.
+    pub fn range(self, first: K, last: K) -> impl Iterator<Item=(K,V)> + 'a {
+        self.ranks(self.rank(first, false), self.rank(last, true))
+    }
+
+    fn ranks(self, start: usize, end: usize) -> impl Iterator<Item=(K,V)> + 'a {
+        let root = self.root;
+        (start..end).filter_map(move |mut rank| {
+            let mut at = root;
+            while let Some(n) = at {
+                let left = size(n.left);
+                if rank == left { return Some(n.pair); }
+                if rank < left {
+                    at = n.left;
+                } else {
+                    rank -= left + 1;
+                    at = n.right;
+                }
+            }
+            None
+        })
+    }
+
+    pub fn put(mut self, key: K, value: Option<V>) -> Result<(), own::AllocFailure> {
+        if value.is_none() && self.get(key).is_none() { return Ok(()); }
+        self.root = self.edit(self.root, key, value)?;
+        Ok(())
+    }
+
+    fn node(self, left: Link<'a,K,V>, pair: (K,V), right: Link<'a,K,V>)
+        -> Result<Link<'a,K,V>, own::AllocFailure>
+    {
+        // Each counted node occupies at least two words of addressable memory.
+        let node = Node {
+            pair, left, right,
+            height: 1 + height(left).max(height(right)),
+            size: 1 + size(left) + size(right),
+        };
+        Ok(Some(self.arena.try_put(move node).map_err(|error| error.why)?))
+    }
+
+    fn balance(self, left: Link<'a,K,V>, pair: (K,V), right: Link<'a,K,V>)
+        -> Result<Link<'a,K,V>, own::AllocFailure>
+    {
+        if let Some(l) = left {
+            if l.height > height(right) + 1 {
+                if let Some(m) = l.right {
+                    if m.height > height(l.left) {
+                        let a = self.node(l.left, l.pair, m.left)?;
+                        let b = self.node(m.right, pair, right)?;
+                        return self.node(a, m.pair, b);
+                    }
+                }
+                return self.node(l.left, l.pair, self.node(l.right, pair, right)?);
+            }
+        }
+        if let Some(r) = right {
+            if r.height > height(left) + 1 {
+                if let Some(m) = r.left {
+                    if m.height > height(r.right) {
+                        let a = self.node(left, pair, m.left)?;
+                        let b = self.node(m.right, r.pair, r.right)?;
+                        return self.node(a, m.pair, b);
+                    }
+                }
+                return self.node(self.node(left, pair, r.left)?, r.pair, r.right);
+            }
+        }
+        self.node(left, pair, right)
+    }
+
+    fn edit(self, root: Link<'a,K,V>, key: K, value: Option<V>)
+        -> Result<Link<'a,K,V>, own::AllocFailure>
+    {
+        let Some(n) = root else {
+            return match value {
+                Some(v) => self.node(None, (key, v), None),
+                None => Ok(None),
+            };
+        };
+        if key < n.pair.0 {
+            return self.balance(self.edit(n.left, key, value)?, n.pair, n.right);
+        }
+        if key > n.pair.0 {
+            return self.balance(n.left, n.pair, self.edit(n.right, key, value)?);
+        }
+        if let Some(v) = value { return self.node(n.left, (key, v), n.right); }
+        if n.left.is_none() { return Ok(n.right); }
+        let Some(first) = n.right else { return Ok(n.left); };
+        let mut next = first; while let Some(smaller) = next.left { next = smaller; }
+        self.balance(n.left, next.pair, self.edit(n.right, next.pair.0, None)?)
+    }
+}
+
+
+
+impl<'a,K: Ord + Copy,V: Copy> Tree<'a,K,V> {
+    pub fn insert(mut self, key: K, value: V) -> Result<(),own::AllocFailure> {
+        self.put(key, Some(value))
+    }
+
+    pub fn remove(mut self, key: K) -> Result<(),own::AllocFailure> {
+        self.put(key, None)
+    }
+
+    pub fn values(self) -> impl Iterator<Item=V> + 'a {
+        self.iter().map(|row| row.1)
+    }
+
+    pub fn contains(self, key: K) -> bool { self.get(key).is_some() }
+}
+
+pub type Change<K,V>(
+    pub key: K,
+    pub before: Option<V>,
+    pub after: Option<V>,
+)
+
+impl<'a,K: Ord + Copy,V: Copy + Eq> Tree<'a,K,V> {
+    // Both snapshots can have different shapes after a rotation. Find a
+    // shared subtree by its root key, then skip all of its ranks at once.
+    fn unshared(move self, move other: Self) -> impl Iterator<Item=(K,V)> + 'a {
+        let mut rank = 0;
+        core::iter::from_fn(move || {
+            while rank < self.len() {
+                let mut at = self.root;
+                let mut start = 0;
+                while let Some(node) = at {
+                    if rank == start {
+                        let mut candidate = other.root;
+                        while let Some(old) = candidate {
+                            if core::ptr::eq(node, old) {
+                                rank += node.size;
+                                break;
+                            }
+                            if old.pair.0 == node.pair.0 { break; }
+                            candidate = if node.pair.0 < old.pair.0 { old.left } else { old.right };
+                        }
+                        if rank != start { break; }
+                    }
+                    let pivot = start + size(node.left);
+                    if rank == pivot {
+                        rank += 1;
+                        return Some(node.pair);
+                    }
+                    if rank < pivot { at = node.left; }
+                    else { start = pivot + 1; at = node.right; }
+                }
+            }
+            None
+        })
+    }
+
+    pub fn changes(move self, move after: Self) -> impl Iterator<Item=Change<K,V>> + 'a {
+        let before = self;
+        let next = after;
+        let edits = next.unshared(before).filter_map(move |(key, value)| {
+            let old = before.get(key);
+            if old == Some(value) { None }
+            else { Some(Change { key, before: old, after: Some(value) }) }
+        });
+        edits.chain(before.unshared(next).filter_map(move |(key, value)| {
+            if next.contains(key) { None }
+            else { Some(Change { key, before: Some(value), after: None }) }
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub type Set<'a,K>(Tree<'a,K,()>)
+
+impl<'a,K: Copy + Ord> Set<'a,K> {
+    pub fn new(arena: own::Arena<'a>) -> Self { Self(Tree::new(arena)) }
+    pub fn insert(mut self, key: K) -> Result<(),own::AllocFailure> { self.0.insert(key, ()) }
+    pub fn remove(mut self, key: K) -> Result<(),own::AllocFailure> { self.0.remove(key) }
+    pub fn contains(self, key: K) -> bool { self.0.contains(key) }
+    pub fn len(self) -> usize { self.0.len() }
+    pub fn is_empty(self) -> bool { self.0.is_empty() }
+    pub fn iter(self) -> impl Iterator<Item=K> + 'a { self.0.iter().map(|row| row.0) }
+}
+
+#[derive(Clone, Copy)]
+pub type List<'a,V>(Tree<'a,usize,V>)
+
+impl<'a,V: Copy> List<'a,V> {
+    pub fn new(arena: own::Arena<'a>) -> Self { Self(Tree::new(arena)) }
+    pub fn push(mut self, value: V) -> Result<(),own::AllocFailure> {
+        self.0.insert(self.len(), value)
+    }
+    pub fn pop(mut self) -> Result<Option<V>,own::AllocFailure> {
+        let Some(last) = self.len().checked_sub(1) else { return Ok(None); };
+        let value = self.get(last);
+        self.0.remove(last)?;
+        Ok(value)
+    }
+    pub fn get(self, index: usize) -> Option<V> { self.0.get(index) }
+    pub fn len(self) -> usize { self.0.len() }
+    pub fn is_empty(self) -> bool { self.0.is_empty() }
+    pub fn iter(self) -> impl Iterator<Item=V> + 'a { self.0.values() }
+}

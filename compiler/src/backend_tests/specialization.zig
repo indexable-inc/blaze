@@ -35,15 +35,15 @@ test "neural backend SSA matrix multiply and elementwise CPU parity" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var b = try ir_ssa.SsaBuilder.init(a, "kernel", &.{ .u64, .u64 }, .u64);
+    var b = try ir_ssa.SsaBuilder.init(a, "kernel", &.{ .f64, .f64 }, .f64);
     defer b.deinit();
     const block = try b.createBlock();
     b.switchToBlock(block);
     try b.sealBlock(block);
     const x = try b.param(0);
     const y = try b.param(1);
-    const m = try b.call(7, .u64, &.{ x, y });
-    try b.ret(try b.fadd(m, try b.constU64(@bitCast(@as(f64, 1)))));
+    const m = try b.call(7, .f64, &.{ x, y });
+    try b.ret(try b.fadd(m, try b.constTyped(.f64, @bitCast(@as(f64, 1)))));
     var f = try b.finish();
     defer f.deinit(a);
     const bindings = [_]ane.mil.Binding{.{ .callee = 7, .op = .matmul }};

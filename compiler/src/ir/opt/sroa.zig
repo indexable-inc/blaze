@@ -68,7 +68,7 @@ fn smallConst(f: *Function, id: Id) bool {
     return f.insts.items(.op)[id] == .const_u64 and f.constValueAt(id) <= 255;
 }
 
-fn byteFacts(a: Allocator, f: *Function) !Bits {
+pub fn byteFacts(a: Allocator, f: *Function) !Bits {
     const bytes = try Bits.init(a, f.insts.len);
     for (f.insts.items(.op), 0..) |op, i| {
         const inst = f.insts.get(i);
@@ -141,9 +141,10 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
         }
     }
     if (plan.edits.items.len == 0) return memory.discard() or promoted;
-    try plan.prepare(a, f);
+    const prepared = try plan.prepare(a, f);
+    defer prepared.deinit();
     _ = memory.discard();
-    plan.apply(f);
+    _ = prepared.apply();
     return true;
 }
 
@@ -248,8 +249,7 @@ fn runSwarPacks(a: Allocator, f: *Function, scratch: Allocator) !bool {
         }
     }
     if (plan.edits.items.len == 0) return false;
-    try plan.prepare(a, f);
-    plan.apply(f);
+    _ = try plan.commit(a, f);
     return true;
 }
 
@@ -328,4 +328,115 @@ fn tryPackShrn4(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan) !b
     const low = try p.immediate(.bit_and, words[0], 0xffff_ffff);
     _ = try p.binary(.bit_or, low, try p.immediate(.shl, words[1], 32));
     return true;
+}
+
+/// Run after cached local rewrites, while direct callees still have their
+/// closed-program identities. Losing either identity disables the rewrite.
+pub fn promoteLocal(f: *Function, funcs: []const Function) void {
+    const ops = f.insts.items(.op);
+    if (std.mem.findScalar(ssa.Op, ops, .call) == null) return;
+    var budget: u32 = 2048;
+    // Without a recursion proof, require a leaf apart from runtime allocation.
+    for (ops, f.insts.items(.lhs), f.insts.items(.aux)) |op, size, target| {
+        if (op == .call_indirect or op == .syscall) return;
+        if (op == .call and (target >= funcs.len or funcs[target].heap == .ordinary)) return;
+        if (op == .stack_alloc) budget -|= size;
+    }
+    // Bound whole-body use scans even for allocation-heavy functions.
+    var fuel: u32 = 8;
+    for (f.blocks.items) |block| {
+        for (block.inst_start + 1..block.inst_end - 1) |i| {
+            if (ops[i] != .call) continue;
+            const buffer = Buffer.fromCall(f, funcs, i) orelse continue;
+            if (buffer.size > 512) continue;
+            const cost = (buffer.size + 15) & ~@as(u32, 15);
+            if (cost > budget) continue;
+            if (fuel == 0) return;
+            fuel -= 1;
+            const end = localEnd(f, funcs, @intCast(i), block.inst_end, buffer) orelse continue;
+            f.insts.set(i, .{ .op = .stack_alloc, .ty = .ptr, .lhs = buffer.size, .rhs = buffer.alignment });
+            f.insts.set(end, .{ .op = .nop, .ty = .void });
+            budget -= cost;
+        }
+    }
+}
+
+/// Literal extent of a fresh runtime allocation. The free has the same contract
+/// whether the buffer moves to the stack or stays on the heap.
+pub const Buffer = struct {
+    size: u32,
+    alignment: u32,
+
+    pub fn fromCall(f: *const Function, funcs: []const Function, i: usize) ?Buffer {
+        const call = f.insts.get(i);
+        if (call.op != .call or call.aux >= funcs.len or funcs[call.aux].heap != .allocate or call.rhs != 2) return null;
+        if (call.ty != .u64 and call.ty != .ptr) return null;
+        const args = f.callArgsOf(i);
+        const size = f.insts.get(args[0]);
+        const alignment = f.insts.get(args[1]);
+        if (size.op != .const_u64 or alignment.op != .const_u64) return null;
+        if (size.constVal() == 0 or size.constVal() > std.math.maxInt(u32)) return null;
+        if (alignment.constVal() == 0 or alignment.constVal() > 16) return null;
+        if (alignment.lhs & (alignment.lhs - 1) != 0) return null;
+        return .{ .size = size.lhs, .alignment = alignment.lhs };
+    }
+
+    pub fn releases(b: Buffer, f: *Function, funcs: []const Function, i: usize, ptr: Id) bool {
+        const x = f.insts.get(i);
+        if (x.op != .call or x.aux >= funcs.len or funcs[x.aux].heap != .release or x.ty != .void or x.rhs != 3) return false;
+        const args = f.callArgsOf(i);
+        return args[0] == ptr and isConst(f, args[1], b.size) and isConst(f, args[2], b.alignment);
+    }
+};
+
+/// Only direct in-object accesses in the allocating block, followed by a
+/// single matching free. In particular, observing the address disqualifies it.
+fn localEnd(f: *Function, funcs: []const Function, ptr: Id, stop: u32, buffer: Buffer) ?usize {
+    for (f.phi_incomings.items) |arg| if (arg.value == ptr) return null;
+    var end: ?usize = null;
+    for (f.insts.items(.op), 0..) |op, i| {
+        const x = f.insts.get(i);
+        const used = switch (op.operands()) {
+            .none => false,
+            .lhs => x.lhs == ptr,
+            .pair => x.lhs == ptr or x.rhs == ptr,
+            .triple => x.lhs == ptr or x.rhs == ptr or x.aux == ptr,
+            .arguments, .indirect => (op == .call_indirect and x.aux == ptr) or std.mem.findScalar(Id, f.callArgsOf(i), ptr) != null,
+        };
+        if (!used) continue;
+        if (i <= ptr or i >= stop or end != null) return null;
+        if (op == .call) {
+            if (!buffer.releases(f, funcs, i, ptr)) return null;
+            if (f.insts.items(.op)[i + 1] == .unwind) return null;
+            end = i;
+            continue;
+        }
+        const width = op.accessWidth();
+        if (width == 0 or x.lhs != ptr or (op.isStore() and x.rhs == ptr)) return null;
+        const offset = if (op.isStore()) x.aux else x.rhs;
+        if (@as(u64, offset) + width > buffer.size) return null;
+    }
+    return end;
+}
+
+test "only unobserved heap addresses become stack slots" {
+    const a = std.testing.allocator;
+    const funcs = [_]Function{ .{ .name = "get", .heap = .allocate }, .{ .name = "put", .heap = .release } };
+    for ([_]bool{ true, false }) |observe| {
+        var b = try ssa.SsaBuilder.init(a, "local", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const size = try b.constU64(8);
+        const ptr = try b.call(0, .u64, &.{ size, size });
+        try b.store8(ptr, size, 0);
+        const byte = try b.load8(ptr, 0);
+        _ = try b.call(1, .void, &.{ ptr, size, size });
+        try b.ret(if (observe) ptr else byte);
+        var f = try b.finish();
+        defer f.deinit(a);
+        promoteLocal(&f, &funcs);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(observe, std.mem.findScalar(ssa.Op, ops, .call) != null);
+        try std.testing.expectEqual(!observe, std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null);
+    }
 }

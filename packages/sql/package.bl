@@ -1,6 +1,0 @@
-edition: "2024",
-features: (
-    // `check_planted` and `infer::Plant`: planted bugs for the controls of tests in other crates.
-    plant: [],
-),
-test: ["plant"],

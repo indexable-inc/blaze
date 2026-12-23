@@ -1,6 +1,0 @@
-edition: "2024",
-features: (
-    // `ToValue`/`FromValue` for std's `String`, `Vec` and (unix) `PathBuf`, for callers that still
-    // hold std types.
-    std: [],
-),

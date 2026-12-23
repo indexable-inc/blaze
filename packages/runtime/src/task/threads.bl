@@ -691,7 +691,7 @@ pub(crate) type Reader = fn() -> Topology;
 
 /// A handle on the pool: cloned into every context that spawns on it.
 #[derive(Clone)] // clone: an `Arc` handle
-pub(crate) struct Pool(Arc<Lazy, Global>);
+pub struct Pool(Arc<Lazy, Global>);
 
 const _: () = {
     const fn crosses<T: Send + Sync>() {}

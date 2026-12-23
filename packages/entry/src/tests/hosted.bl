@@ -1,0 +1,76 @@
+//! The simulated providers, each once: a scripted value comes in through its capability and
+//! what the capability did is recorded on the simulated host. These are not properties, only
+//! that each capability's operations reach the host they are for; narrowing is
+//! [`super::narrows`]' and absence [`super::missing`]'s.
+
+use std::time::Duration;
+
+use super::{root, world};
+use blaze_stop::Stopped;
+use blaze_runtime::{Plant, hosted::Refused, io::Io};
+use blaze_output::term::{Color, Key, KeyEvent, Size, Style, Styled};
+
+fn sim() -> Io {
+    world(7, Plant::None)
+}
+
+#[test]
+fn scripts_are_shared_by_world_and_separated_by_type() {
+    #[derive(Default)]
+    struct First(u32);
+    #[derive(Default)]
+    struct Second(u32);
+
+    let io = sim();
+    let peer = io.clone();
+    io.script(|host| host.script::<First>().0 = 7).expect("simulation");
+    assert_eq!(peer.script(|host| host.script::<First>().0), Some(7));
+    assert_eq!(io.script(|host| host.script::<Second>().0), Some(0));
+    assert_eq!(sim().script(|host| host.script::<First>().0), Some(0));
+}
+
+#[test]
+fn the_terminal_is_sized_written_and_typed_at_and_raw_mode_ends() {
+    let io = sim();
+    let cx = root(&io);
+    let term = blaze_output::term::Term::need(&io).expect("the simulation has a terminal");
+    io.script(|host| {
+        let script = host.script::<blaze_output::term::SimTerm>();
+        script.size = Size { cols: 132, rows: 43 };
+        script.keys.push_back(KeyEvent::plain(Key::Char('q')));
+    });
+    assert_eq!(term.size(&cx).expect("its size"), Size { cols: 132, rows: 43 });
+    let bold = Style { color: Color::Red, bold: true };
+    term.write(&cx, &[Styled { text: "stop", style: bold }]).expect("a write");
+    assert_eq!(io.script(|host| host.script::<blaze_output::term::SimTerm>().written.clone()), Some(vec![("stop".to_owned(), bold)]));
+    // The guard is linear: what is done under it is checked after it is ended.
+    let raw = match term.raw(&cx) {
+        Ok(raw) => raw,
+        Err(error) => panic!("raw mode: {error}"),
+    };
+    let was_raw = io.script(|host| host.script::<blaze_output::term::SimTerm>().raw);
+    let twice = match term.raw(&cx) {
+        Ok(second) => {
+            let _ = second.end(&cx);
+            None
+        }
+        Err(error) => Some(error.kind),
+    };
+    let key = term.key(&cx);
+    let ended = raw.end(&cx);
+    assert_eq!(was_raw, Some(true));
+    assert_eq!(twice, Some(Refused::Host("the terminal is in raw mode already")));
+    assert_eq!(key.expect("the scripted key"), KeyEvent::plain(Key::Char('q')));
+    ended.expect("raw mode ends");
+    assert_eq!(io.script(|host| host.script::<blaze_output::term::SimTerm>().raw), Some(false));
+    // No key is scripted now: the wait ends at its deadline, in a span that names it.
+    let brief = cx.until(blaze_clock::Clock::need(&io).expect("a clock").after(Duration::from_millis(5)));
+    let stopped = term.key(&brief).expect_err("no key comes");
+    assert!(matches!(stopped.kind, Refused::Stopped(Stopped::Deadline { span: "blaze_output::term key", .. })), "{stopped}");
+}
+
+#[test]
+fn the_locale_is_the_hosts() {
+    let io = sim();
+    assert_eq!(io.need_locale().expect("a locale"), blaze_locale::Locale::simulated());
+}

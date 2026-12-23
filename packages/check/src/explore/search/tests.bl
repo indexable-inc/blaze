@@ -81,7 +81,7 @@ fn lost_update_found(plant: Plant) -> Result<(Searched, Searched, Searched), Str
 /// (a) Prints (counts to verify):
 /// `blaze-check preemption bound 0: 1 schedules, nothing found`
 /// `blaze-check preemption bound 1: <m> schedules, found at schedule <m>: thread 0 ... panicked: assertion `left == right` failed: a lost update ...`
-/// `blaze-check schedule v1 <trail>`
+/// `blaze-check schedule v2 <trail>`
 /// `blaze-check replay: 1 schedules, found at schedule 1: <the same what>`
 #[test]
 fn a_lost_update_needs_one_preemption_and_replays_from_its_line() {
@@ -91,7 +91,7 @@ fn a_lost_update_needs_one_preemption_and_replays_from_its_line() {
     let Some(found) = one.found.as_ref() else { panic!("bound 1 missed the lost update") };
     println!("{}", found.schedule);
     println!("{again}");
-    assert!(found.schedule.starts_with("blaze-check schedule v1 "), "{}", found.schedule);
+    assert!(found.schedule.starts_with("blaze-check schedule v2 "), "{}", found.schedule);
     assert!(found.report.ends_with(&found.schedule), "{}", found.report);
     assert!(none.executions < one.executions, "{none} / {one}");
     assert_eq!(again.executions, 1, "{again}");
@@ -190,10 +190,10 @@ fn priority_runs_follow_the_bound() {
 #[test]
 fn a_schedule_line_of_another_version_is_refused() {
     let builder = builder();
-    let Err(refused) = builder.replay_line("blaze-check schedule v2 0011", || ()) else {
+    let Err(refused) = builder.replay_line("blaze-check schedule v1 0011", || ()) else {
         panic!("accepted an invalid schedule line");
     };
-    assert_eq!(refused, Refused::ScheduleVersion { found: "v2".to_owned() });
+    assert_eq!(refused, Refused::ScheduleVersion { found: "v1".to_owned() });
     let Err(refused) = builder.replay_line("CHECK_REPLAY=0011", || ()) else {
         panic!("accepted an invalid schedule line");
     };
@@ -283,7 +283,7 @@ fn replay_cannot_raise_the_branch_budget() {
     let mut builder = builder();
     builder.max_branches = 0;
     assert!(matches!(
-        builder.replay_line("blaze-check schedule v1 .", || ()),
+        builder.replay_line("blaze-check schedule v2 .:0000", || ()),
         Err(Refused::BadSchedule { .. })
     ));
 }
@@ -317,7 +317,7 @@ fn replay_requires_a_recorded_branch_limit() {
     }
     // The terminal branch of an empty model consumes '.', leaving '!' unused.
     assert!(matches!(
-        builder.replay_line("blaze-check schedule v1 .!", || ()),
+        builder.replay_line("blaze-check schedule v2 .:0000!", || ()),
         Err(Refused::BadSchedule { .. })
     ));
 }
@@ -326,7 +326,7 @@ fn replay_requires_a_recorded_branch_limit() {
 fn replay_requires_exactly_the_recorded_branches() {
     let builder = builder();
     for trail in ["{27", "..", "1", "a", "@"] {
-        let line = format!("blaze-check schedule v1 {trail}");
+        let line = format!("blaze-check schedule v2 {trail}:");
         assert!(matches!(builder.replay_line(&line, || ()), Err(Refused::BadSchedule { .. })));
     }
     let panic_first = || -> () { panic!("before any switch") };
@@ -500,5 +500,29 @@ fn priority_drops_keep_demoting_past_the_thread_count() {
         let winner = path.branch_thread(marks).unwrap_or_else(|_| panic!("step {step}"));
         assert_ne!(winner, previous, "the priority drop at step {step} did not switch");
         previous = winner;
+    }
+}
+
+#[test]
+fn a_still_possible_answer_cannot_hide_a_changed_question() {
+    use crate::path::{Mark, Path, Stuck};
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Active;
+    marks[1] = Mark::Yield;
+    let mut original = model_ok(Path::replay("0b+", 3));
+    assert!(matches!(original.branch_thread(marks), Ok(Some(0))));
+    assert!(matches!(original.branch_load(3), Ok(1)));
+    assert!(matches!(original.branch_spurious(), Ok(true)));
+    let saved = original.trail();
+    assert_eq!(saved, "0b+:01020003");
+    let mut replay = model_ok(Path::replay(&saved, 3));
+    let mut changed = marks;
+    changed[1] = Mark::Skip;
+    assert!(matches!(replay.branch_thread(changed), Err(Stuck::BadReplay(0, _))));
+    let mut replay = model_ok(Path::replay(&saved, 3));
+    assert!(matches!(replay.branch_thread(marks), Ok(Some(0))));
+    assert!(matches!(replay.branch_load(4), Err(Stuck::BadReplay(1, _))));
+    for invalid in ["0:", "0:0101", "0:zzzz", "a:0001", "b:0001", "+:0000", "0:010000"] {
+        assert!(Path::replay(invalid, 3).is_err());
     }
 }

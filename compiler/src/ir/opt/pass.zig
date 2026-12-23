@@ -5,7 +5,6 @@ const l1 = @import("../../l1_frontier.zig");
 const IrType = ssa.IrType;
 const Inst = ssa.Inst;
 const Function = ssa.Function;
-const Module = ssa.Module;
 const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
@@ -26,17 +25,17 @@ const DevConst = @import("scalar.zig").DevConst;
 // ============================================================================
 
 const explain = @import("../explain.zig");
-pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, module_opt: ?*const Module, hot_cold_layout: bool, trace: ?*explain.Trace) !OptStats {
+pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool, trace: ?*explain.Trace) !OptStats {
     if (trace) |t| {
         try t.record(func, "untracked");
-        const stats = try run(level, allocator, func, scratch, module_opt, hot_cold_layout, t);
+        const stats = try run(level, allocator, func, scratch, callees, hot_cold_layout, t);
         try t.record(func, "untracked");
         return stats;
     }
-    return run(level, allocator, func, scratch, module_opt, hot_cold_layout, {});
+    return run(level, allocator, func, scratch, callees, hot_cold_layout, {});
 }
 
-fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, module_opt: ?*const Module, hot_cold_layout: bool, trace: anytype) !OptStats {
+fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool, trace: anytype) !OptStats {
     const tracing = @TypeOf(trace) != void;
     const release = level == .release;
     var stats: OptStats = .{};
@@ -85,7 +84,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         if (release) {
             if (op.isStore()) has_store = true;
             // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
+            if (op.isPureValue() or op == .call or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
         }
     }
     if (release) {
@@ -129,7 +128,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         EscapeScan.direct(func, local);
     }
     if (release and has_store) {
-        _ = @import("dse.zig").run(func, local);
+        _ = @import("dse.zig").run(func, local, callees);
         if (tracing) try trace.record(func, "dse");
     }
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
@@ -164,7 +163,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 },
                 .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
-                    stores.invalidate();
+                    if (op != .call or !ssa.Attributes.movable(callees, func, i)) stores.invalidate();
                 },
                 else => {},
             }
@@ -226,7 +225,10 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .fcmp_ne,
                 .fcmp_lt,
                 .fcmp_le,
-                => try scalar.binary(i, op, ty),
+                => {
+                    if (release and (op == .cmp_ult or op == .cmp_ule) and try scalar.guarded(i, block, dom.idom)) continue;
+                    try scalar.binary(i, op, ty);
+                },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
                 inline .select, .gep => |o| try scalar.ternary(i, o, ty),
                 .load8, .load16, .load32, .load64 => scalar.address(i, &rhss[i]),
@@ -234,24 +236,35 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     scalar.address(i, &auxs[i]);
                     rhss[i] = canonical[rhss[i]];
                 },
-                .atomic_load, .sfi_load8, .sfi_load64, .branch => {
-                    lhss[i] = canonical[lhss[i]];
-                },
-                .ret => {
-                    if (lhss[i] != NONE) lhss[i] = canonical[lhss[i]];
-                },
-                .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .sfi_store8, .sfi_store64 => {
-                    lhss[i] = canonical[lhss[i]];
-                    rhss[i] = canonical[rhss[i]];
-                },
-                .atomic_cas, .memchr => {
-                    lhss[i] = canonical[lhss[i]];
-                    rhss[i] = canonical[rhss[i]];
-                    auxs[i] = canonical[auxs[i]];
-                },
-                .call, .call_indirect, .syscall, .vector => {
-                    if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
-                    for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
+                .atomic_load,
+                .sfi_load8,
+                .sfi_load64,
+                .branch,
+                .ret,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                .sfi_store8,
+                .sfi_store64,
+                .atomic_cas,
+                .memchr,
+                .call,
+                .call_indirect,
+                .syscall,
+                .vector,
+                => {
+                    var inputs = func.operands(i);
+                    while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
+                    if (release and op == .call and ty != .void and ssa.Attributes.callOrder(callees, func, i) != .barrier) {
+                        // The hash only selects a candidate. Compare every argument in intern.
+                        var hash: u32 = 0;
+                        for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
+                        _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = hash, .rhs = rhss[i], .aux = auxs[i] });
+                    }
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             }
@@ -271,7 +284,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
 
     if (tracing) try log.finish(trace, func, hoisted_consts.items, canonical);
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
-    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, module_opt, if (release) dom else null, hot_cold_layout, &stats, if (tracing) trace else null);
+    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, callees, if (release) dom else null, hot_cold_layout, &stats, if (tracing) trace else null);
 
     stats.dce_removed = removed;
     return stats;

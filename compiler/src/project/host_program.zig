@@ -68,6 +68,8 @@ pub const Compiler = struct {
         front.* = try c.library.program(a, std.heap.smp_allocator);
         errdefer front.lane.deinit();
         _ = try files.build(plan, front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
+        // Never link or remember a refusal for a host program built from partial inputs.
+        if (macros.given) |given| try given.requireComplete();
         return .{ .plan = plan, .front = front };
     }
 

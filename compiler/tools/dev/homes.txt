@@ -19,6 +19,7 @@ binary records and checked cursors	packages/format-core	blaze_format_core
 blake3	packages/blake3	blaze_blake3::hash
 blaze home and checkout paths	packages/paths	blaze_paths
 bzip2 (decode)	packages/bzip2	blaze_bzip2::Decoder
+capability grants at startup	packages/entry	blaze_entry::grant::Grant
 capability trace recording and replay	packages/replay_trace	blaze_replay_trace
 cbor	packages/cbor	blaze_cbor
 checked values and wire reads	packages/safety	blaze_safety
@@ -27,7 +28,7 @@ closure code as text	packages/rows	compiler/src/rust/mono/quote.zig
 code that is loaded and replaced	packages/live	blaze_live::Code
 codemod (syntax-aware rust rewrites)	packages/codemod	blaze_codemod
 collection failure and leak checks	packages/collection-check	blaze_collection_check
-column dictionaries and delta coding	packages/column-codec	blaze_column_codec
+column buffers, dictionaries and random access encodings	packages/columns	blaze_columns
 compile-time reflection	packages/reflect	blaze_reflect
 cpu LIR optimization and verified rewrites	packages/lir	blaze_lir::simplify
 cpu instruction set capabilities	packages/cpu	blaze_cpu
@@ -87,6 +88,7 @@ stack and size class allocators	packages/alloc_stacks	blaze_alloc_stacks
 static sorted key search	packages/static-search	blaze_static_search
 string transformations	packages/strx	blaze_strx
 tar	packages/tar	blaze_tar
+task context and I/O driver	packages/runtime	blaze_runtime::Io
 text formatting (Show, Writes, debug)	packages/text	blaze_text
 text size and ranges	packages/text-size	blaze_text_size::TextRange
 timer wheel	packages/timer-wheel	blaze_timer_wheel

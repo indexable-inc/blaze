@@ -51,6 +51,11 @@ const FnCompiled = struct {
         unwind: ?saved.Frame,
         frame: u32,
         mask: u32,
+
+        pub fn rebind(x: Saved, f: *const ssa.Function) bool {
+            for (x.calls) |*p| if (!p.rebind(f)) return false;
+            return true;
+        }
     };
 
     pub fn save(r: *const FnCompiled, size: u32) Saved {
@@ -121,8 +126,9 @@ const CompileBatch = struct {
     fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *opt.chase.CoreScratch) void {
         if (batch.failures[id] != null) return;
         const f = &batch.module.functions.items[idx];
+        const trace = @import("../../ir/explain.zig").Trace.get(batch.module, idx);
         if (batch.pending) |dirty| {
-            if (dirty[idx]) opt.finish(batch.output.allocator(), @constCast(batch.module), idx, core) catch |err| {
+            if (dirty[idx]) opt.finish(batch.output.allocator(), f, core, trace) catch |err| {
                 batch.failures[id] = err;
                 return;
             };
@@ -141,9 +147,13 @@ const CompileBatch = struct {
             };
             if (found) return;
         }
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, @import("../../ir/explain.zig").Trace.get(batch.module, idx));
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, trace) catch |err| {
+            // A partial instruction stream cannot describe the callee's clobbers.
+            result.frame = err;
+            return;
+        };
         if (f.machine != null) return;
-        if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
+        if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = error.NoUnwindTables;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 
@@ -220,7 +230,7 @@ const CompileBatch = struct {
             opt.dispatch(pool, batch.module, order, batch, compile) catch return error.OutOfMemory;
         } else {
             var core: opt.chase.CoreScratch = undefined;
-            core.init(general);
+            core.init(batch.output.child);
             defer core.deinit();
             for (order, 0..) |i, k| {
                 if (k + 1 < order.len) opt.prefetch(&batch.module.functions.items[order[k + 1]]);
@@ -285,7 +295,8 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         const team = if (lease) |owned| owned.pool else null;
         const lanes = if (team) |pool| pool.threadCount() else 1;
         const workers = try scratch.alloc(std.heap.ArenaAllocator, lanes);
-        for (workers) |*arena| arena.* = .init(general);
+        // Only parallel workers require a thread-safe allocator.
+        for (workers) |*arena| arena.* = .init(if (team != null) general else allocator);
         defer for (workers) |*arena| arena.deinit();
         const failures = try scratch.alloc(?anyerror, lanes);
         @memset(failures, null);
@@ -406,11 +417,13 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     if (module.personality) |id| if (functions.len != 0) {
         if (id >= out.fn_byte_offsets.items.len) return error.InvalidFunctionReference;
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
-        out.unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
+        var unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
             error.InvalidLanding => error.WrongAllocation,
             else => |e| e,
         };
-        out.unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, out.unwind.entries);
+        // Error cleanup may only free entries owned by the output allocator.
+        unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, unwind.entries);
+        out.unwind = unwind;
         const at = out.words.items.len;
         try out.words.resize(allocator, at + bytes.items.len / 4);
         @memcpy(std.mem.sliceAsBytes(out.words.items[at..]), bytes.items);

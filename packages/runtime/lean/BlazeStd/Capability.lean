@@ -1,6 +1,6 @@
 /-!
 Capability monotonicity and bounded-channel invariants for `blaze-runtime`:
-- `blaze_runtime::fs::Dir<P, Scope>` (`Scope := Subtree | Flat | Leaf`): narrowing a directory capability
+- `blaze_file_system::Dir<P, Scope>` (`Scope := Subtree | Flat | Leaf`): narrowing a directory capability
   never grants access to paths previously disallowed, and `Flat` rejects nested paths.
 - `blaze_runtime::sync::Chan`: bounded FIFO channel push/pop preserve the fixed capacity bound and
   deliver messages in strict FIFO order.
@@ -8,15 +8,15 @@ Capability monotonicity and bounded-channel invariants for `blaze-runtime`:
 
 namespace BlazeStd.Capability
 
-/-! ### Directory capability scopes (`blaze_runtime::fs::Dir<P, Scope>`) -/
+/-! ### Directory capability scopes (`blaze_file_system::Dir<P, Scope>`) -/
 
-/-- Access permission parameter `P` of `blaze_runtime::fs::Dir<P, Scope>`. -/
+/-- Access permission parameter `P` of `blaze_file_system::Dir<P, Scope>`. -/
 inductive Perm where
   | ReadOnly
   | ReadWrite
   deriving DecidableEq, Repr
 
-/-- Path traversal scope parameter of `blaze_runtime::fs::Dir<P, Scope>`:
+/-- Path traversal scope parameter of `blaze_file_system::Dir<P, Scope>`:
     - `Subtree`: any non-empty relative path beneath the directory root,
     - `Flat`: direct child entries only (no nested subdirectories),
     - `Leaf`: narrowed to a leaf handle permitting no further relative path lookups. -/
@@ -31,7 +31,7 @@ structure RelPath where
   segments : List String
   deriving DecidableEq, Repr
 
-/-- Capability handle modeling `blaze_runtime::fs::Dir<P, Scope>`. -/
+/-- Capability handle modeling `blaze_file_system::Dir<P, Scope>`. -/
 structure Dir where
   perm : Perm
   scope : Scope

@@ -13,6 +13,15 @@ const library =
     \\pub fn twice(x: u32) -> Option<u32> { x.checked_mul(2) }
     \\#[test]
     \\fn doubles() { assert_eq!(twice(2), Some(4)); }
+    \\/// Any program with the usual rights, and not only a cell, must not see what the process that started it was given.
+    \\#[test] #[cfg(target_os = "macos")]
+    \\fn hides() {
+    \\    unsafe extern "C" { fn getppid() -> i32; fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }
+    \\    let mut bytes = vec![0u8; 1 << 20];
+    \\    let mut len = bytes.len();
+    \\    let status = unsafe { sysctl([1, 49, getppid()].as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) };
+    \\    assert_eq!(status, -1);
+    \\}
     \\#[test]
     \\fn fails() { println!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}"); assert_eq!(twice(2), None); }
     \\
@@ -189,6 +198,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try c.wants("project.check()", false, &.{"[]"});
     try c.wants("project.sig(\"twice\")", false, &.{"pub fn twice(x: u32) -> Option<u32>"});
     try c.wants("project.test(\"doubles\")", false, &.{"1 passed"});
+    if (builtin.os.tag == .macos) try c.wants("project.test(\"hides\")", false, &.{"1 passed"});
     // It prints a message of the protocol, which must stay text.
     try c.wants("project.test(\"fails\")", true, &.{ "\"jsonrpc\"", "test_failed", "assertion" });
 
@@ -271,12 +281,14 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const cwd = Io.Dir.cwd();
     const program = try cwd.realPathFileAlloc(io, args[1], a);
+    // Zig keeps it from one run to the next, and then its tests are skipped as unchanged.
+    try cwd.deleteTree(io, args[2]);
     try cwd.createDirPath(io, args[2]);
     const dir = try cwd.realPathFileAlloc(io, args[2], a);
     const root = try cwd.openDir(io, dir, .{});
     defer root.close(io);
     try root.createDirPath(io, "src");
-    try root.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"asked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" });
+    try root.writeFile(io, .{ .sub_path = "project.bl", .data = "name: \"asked\",\n" });
     try root.writeFile(io, .{ .sub_path = "src/lib.rs", .data = library });
 
     var env = try init.environ_map.clone(a);

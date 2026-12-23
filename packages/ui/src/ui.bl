@@ -847,14 +847,12 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     /// 4. Fall back seamlessly to full layout + retained extract on resize, dock change, or slab overflow.
     pub fn render_frame(
         &mut self,
-        width: f32,
-        height: f32,
-        dpr: f32,
-        time: f32,
+        input: crate::draw::ViewportInput,
         dock_bounds: Option<Rect>,
     ) -> Result<(), UiError>
     using alloc: Alloc<'a> {
-        let viewport = crate::draw::checked_viewport(width, height, dpr, time)?;
+        let time = input.time;
+        let viewport = crate::draw::checked_viewport(input)?;
         if dock_bounds.map_or(false, |bounds| !bounds.is_valid()) {
             return Err(UiError::InvalidEntity(self.root));
         }
@@ -884,7 +882,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             && self.dirty_layout_roots.is_empty()
             && self.dirty_paint.is_empty()
         {
-            self.draw.begin_incremental_frame(vp_key.0, vp_key.1, vp_key.2, time)?;
+            self.draw.begin_incremental_frame((width: vp_key.0, height: vp_key.1, dpr: vp_key.2, time:))?;
             self.last_stats = FrameStats {
                 full_layout: false,
                 full_extract: false,
@@ -900,7 +898,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
         // Fast path 1: Localized layout boundaries + in-place GPU slab patching!
         if !self.full_layout_dirty && !self.full_extract_dirty {
-            self.draw.begin_incremental_frame(vp_key.0, vp_key.1, vp_key.2, time)?;
+            self.draw.begin_incremental_frame((width: vp_key.0, height: vp_key.1, dpr: vp_key.2, time:))?;
             let mut layout_visited: u32 = 0;
 
             if !self.dirty_layout_roots.is_empty() {
@@ -996,7 +994,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         self.extract_epoch = self.extract_epoch.checked_add(1).ok_or(UiError::CapacityExceeded)?;
         let ep = self.extract_epoch;
         let vp = Rect::new(0.0, 0.0, vp_key.0, vp_key.1);
-        self.draw.begin_frame(vp.w, vp.h, vp_key.2, time)?;
+        self.draw.begin_frame((width: vp.w, height: vp.h, dpr: vp_key.2, time:))?;
         self.dirty_layout_roots.clear();
         self.dirty_paint.clear();
 
@@ -1122,8 +1120,8 @@ mod tests {
             assert_eq!(ui.set_theme(original.kind), Ok(()));
             assert_eq!(ui.theme, original);
             let previous = ui.last_vp;
-            assert!(ui.render_frame(40.0, 40.0, f32::INFINITY, 0.0, None).is_err());
-            assert!(ui.render_frame(f32::MAX, 40.0, 2.0, 0.0, None).is_err());
+            assert!(ui.render_frame((width: 40.0, height: 40.0, dpr: f32::INFINITY, time: 0.0), None).is_err());
+            assert!(ui.render_frame((width: f32::MAX, height: 40.0, dpr: 2.0, time: 0.0), None).is_err());
             assert_eq!(ui.last_vp, previous);
         }
     }

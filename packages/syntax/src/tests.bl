@@ -8,9 +8,9 @@ use std::{
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use ast::{HasModuleItem, HasName};
-use blaze_runtime::par;
+use blaze_parallel::par;
 use blaze_runtime::io::{Io, Limits, SimWorld};
-use blaze_runtime::par::Grain;
+use blaze_parallel::par::Grain;
 use blaze_snapshot::expect_file;
 use parser::Edition;
 use core::fmt::Write as _;
@@ -35,7 +35,7 @@ const GRAIN_ITEMS: NonZeroUsize = match NonZeroUsize::new(4) {
 const CHUNK_FRAME: usize = 1 << 16;
 
 /// `make` of every item, the items at once on a pool of [`WORKERS`] test workers
-/// (`blaze_runtime::par::map_into`): the results in the items' order. An item that panics fails the
+/// (`blaze_parallel::par::map_into`): the results in the items' order. An item that panics fails the
 /// loop, and this panics naming the chunk's failure.
 pub(crate) fn par_map<T: Sync, O: Send>(items: &[T], make: impl Fn(&T) -> O + Sync) -> Vec<O> {
     let io = Io::simulated(SimWorld::new(0, Limits::USUAL));

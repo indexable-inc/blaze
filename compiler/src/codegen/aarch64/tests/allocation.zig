@@ -348,3 +348,236 @@ test "native IPRA keeps the result of a call to a function that never returns" {
     var code = try compileModule(a, &module, .native, .native());
     code.deinit(a);
 }
+
+test "native regalloc hoists non-immediate loop constants into GP registers and keeps immediates remat" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "hoist", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const seed = try b.param(1);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const step = try b.constU64(0x4000000);
+    const mix = try b.constU64(0xa282_ead8_f0f0_f0f1);
+    try b.writeVar(0, entry, n);
+    try b.writeVar(1, entry, seed);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const acc1 = try b.add(acc, step);
+    const acc2 = try b.bitXor(acc1, mix);
+    const next = try b.sub(i, one);
+    try b.writeVar(0, loop, next);
+    try b.writeVar(1, loop, acc2);
+    try b.branch(try b.cmp(.cmp_ne, next, zero), loop, exit);
+    b.switchToBlock(exit);
+    try b.ret(acc2);
+    const func = try b.finish();
+    _ = try module.addFunction(a, func);
+    const f = &module.functions.items[0];
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = try regalloc.allocate(arena.allocator(), f, .native, &.{});
+    var seen_hoisted: usize = 0;
+    for (f.insts.items(.op), alloc.locs, 0..) |op, loc, idx| {
+        if (op != .const_u64) continue;
+        const val = f.constValueAt(@intCast(idx));
+        if (val == 0 or val == 1) {
+            try std.testing.expectEqual(.remat, loc.tag);
+        } else {
+            try std.testing.expectEqual(.reg, loc.tag);
+            seen_hoisted += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen_hoisted);
+
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    const words = image.words.items[0..image.code_words];
+    // Find the loop's backward branch; no MOVK may appear inside the loop body.
+    var back_pc: usize = 0;
+    var target_pc: usize = 0;
+    for (words, 0..) |w, pc| {
+        const delta: i32 = if (w >> 26 == 0b000101)
+            (@as(i32, @bitCast(w)) << 6) >> 6
+        else if (w & 0x7e00_0000 == 0x3400_0000 or w >> 24 == 0x54)
+            (@as(i32, @bitCast(w)) << 8) >> 13
+        else
+            continue;
+        if (delta < 0) {
+            back_pc = pc;
+            target_pc = @intCast(@as(i64, @intCast(pc)) + delta);
+            break;
+        }
+    }
+    try std.testing.expect(back_pc > target_pc);
+    for (words[target_pc..back_pc]) |w| {
+        try std.testing.expect(w & 0xff80_0000 != 0xf280_0000);
+    }
+}
+
+test "native regalloc evicts hoisted loop constants back to remat under pressure and never spills them" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    const params: [26]ssa.IrType = @splat(.u64);
+    var b = try ssa.SsaBuilder.init(a, "evict_const", &params, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    var vals: [26]ssa.ValueId = undefined;
+    for (&vals, 0..) |*v, idx| v.* = try b.param(@intCast(idx));
+    const c1 = try b.constU64(0x1234_5678_9abc_def1);
+    const c2 = try b.constU64(0xfedc_ba98_7654_3211);
+    const c3 = try b.constU64(0x3fff_ffff_d300_0001);
+    try b.writeVar(0, entry, vals[0]);
+    try b.writeVar(1, entry, vals[1]);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const cnt = try b.readVar(0, loop);
+    var acc = try b.readVar(1, loop);
+    for (vals[2..]) |v| acc = try b.add(acc, v);
+    acc = try b.bitXor(acc, c1);
+    acc = try b.add(acc, c2);
+    acc = try b.bitXor(acc, c3);
+    const next = try b.sub(cnt, try b.constU64(1));
+    try b.writeVar(0, loop, next);
+    try b.writeVar(1, loop, acc);
+    try b.branch(next, loop, exit);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    const func = try b.finish();
+    _ = try module.addFunction(a, func);
+    const f = &module.functions.items[0];
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = try regalloc.allocate(arena.allocator(), f, .native, &.{});
+    for (f.insts.items(.op), alloc.locs) |op, loc| {
+        if (op == .const_u64) try std.testing.expect(loc.tag != .spill);
+    }
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+}
+
+test "tail cycle changes arity, swaps possibly overlapping pointers and emits no calls" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const types = [_]ssa.IrType{ .u64, .ptr, .ptr, .u64 };
+    for (0..2) |id| {
+        var b = try ssa.SsaBuilder.init(a, "state", types[0 .. 3 + id], .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const step = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const p = try b.param(1);
+        const q = try b.param(2);
+        const delta = if (id == 0) try b.constU64(1) else try b.param(3);
+        try b.branch(n, step, done);
+        b.switchToBlock(step);
+        const sum = try b.add(try b.load64(p, 0), delta);
+        try b.store64(q, sum, 0);
+        const args = [_]ssa.ValueId{ try b.sub(n, try b.constU64(1)), q, p, sum };
+        const join = try b.createBlock();
+        try b.writeVar(0, step, try b.call(@intCast(1 - id), .u64, args[0 .. 4 - id]));
+        try b.jump(join);
+        b.switchToBlock(done);
+        try b.writeVar(0, done, try b.load64(p, 0));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var old = try compileModule(a, &m, .native, .native());
+    defer old.deinit(a);
+    const opt = @import("../../../ir/opt.zig");
+    _ = try opt.optimizeModule(a, &m);
+    try opt.validateModule(a, &m);
+    var new = try compileModule(a, &m, .native, .native());
+    defer new.deinit(a);
+    for (new.words.items) |word| try std.testing.expect(word & 0xfc00_0000 != 0x9400_0000);
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return;
+    var seed: u64 = 1;
+    for (0..40) |i| {
+        seed = seed *% 6364136223846793005 +% 1;
+        const n: u64 = if (i < 4) @intCast(i) else seed >> 56;
+        for (0..2) |offset| {
+            var x = [_]u64{ seed, ~seed };
+            var y = x;
+            const expected = try jit.runJitRaw(old.words.items, n, @intFromPtr(&x[0]), @intFromPtr(&x[offset]));
+            try std.testing.expectEqual(expected, try jit.runJitRaw(new.words.items, n, @intFromPtr(&y[0]), @intFromPtr(&y[offset])));
+            try std.testing.expectEqualSlices(u64, &x, &y);
+        }
+    }
+}
+
+test "dispatch on an incoming selector branches separately in both handlers" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "handlers", &.{ .ptr, .ptr, .ptr }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const counter = try b.param(0);
+    const src = try b.param(1);
+    const dst = try b.param(2);
+    try b.writeVar(0, entry, try b.load64(src, 0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    try b.branch(try b.readVar(0, head), left, right);
+    for ([_]ssa.BlockId{ left, right }, 1..) |arm, delta| {
+        const more = try b.createBlock();
+        b.switchToBlock(arm);
+        const n = try b.load64(counter, 0);
+        try b.branch(n, more, done);
+        b.switchToBlock(more);
+        try b.store64(counter, try b.sub(n, try b.constU64(1)), 0);
+        try b.store64(dst, try b.add(try b.load64(src, 0), try b.constU64(delta)), 0);
+        try b.writeVar(0, more, try b.load64(src, 0));
+        try b.jump(head);
+    }
+    b.switchToBlock(done);
+    try b.ret(try b.load64(dst, 0));
+    _ = try m.addFunction(a, try b.finish());
+    var old = try compileModule(a, &m, .native, .native());
+    defer old.deinit(a);
+    try std.testing.expect(try @import("../../../ir/opt/cfg.zig").distributeDispatch(a, &m.functions.items[0]));
+    try @import("../../../ir/opt.zig").validateModule(a, &m);
+    var new = try compileModule(a, &m, .native, .native());
+    defer new.deinit(a);
+    var sites: usize = 0;
+    for (new.words.items) |word| {
+        if (word & 0x7e00_0000 == 0x3400_0000 or word & 0xff00_0000 == 0x5400_0000) sites += 1;
+    }
+    try std.testing.expect(sites >= 5);
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return;
+    var seed: u64 = 1;
+    for (0..32) |i| {
+        seed = seed *% 6364136223846793005 +% 1;
+        for (1..3) |offset| {
+            var x = [_]u64{ if (i < 3) i else seed >> 56, if (i < 3) 0 else seed, ~seed };
+            var y = x;
+            const expected = try jit.runJitRaw(old.words.items, @intFromPtr(&x[0]), @intFromPtr(&x[1]), @intFromPtr(&x[offset]));
+            try std.testing.expectEqual(expected, try jit.runJitRaw(new.words.items, @intFromPtr(&y[0]), @intFromPtr(&y[1]), @intFromPtr(&y[offset])));
+            try std.testing.expectEqualSlices(u64, &x, &y);
+        }
+    }
+}

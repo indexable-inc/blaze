@@ -22,7 +22,10 @@ A rewrite is kept as long as a release from before it can be upgraded from. Rele
 
 ## Order
 
-1. Move every package here to `blaze-2027`. Delete `blaze-2026.11` from the compiler.
+1. Move every package here to `blaze-2027`. No package names an edition. `older` at the end of `project.bl` lists
+   those that are not moved, one name a line. The upgrade tool takes the name of a package out of that list in the
+   same commit as it changes the code, and never writes a `package.bl`. The list only shrinks. When it is empty,
+   delete the field from the compiler. Delete `blaze-2026.11` from the compiler.
 2. The rewrites and `project.upgrade`. The move from `blaze-2027` to no name is the first one.
 3. Remove the name: `.bl` is Blaze, and each `isBlaze` or `== .blaze2027` in the compiler becomes one question, "Rust or Blaze".
 4. The release line, and rule 7.

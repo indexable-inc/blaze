@@ -9,9 +9,19 @@ const W = std.Io.Writer;
 const Id = i64;
 
 pub const Explanation = struct {
+    pub const Span = ssa.DataSpan(S, "");
+    entry: ssa.FnId = 0,
+    spans: []const Span = &.{},
+    libraries: []const S = &.{},
+    functions_at: usize = 0,
+
     symbols: []const S = &.{},
     filter: S = "",
     bytes: S = "",
+
+    pub fn functions(ex: Explanation) S {
+        return ex.bytes[ex.functions_at..];
+    }
 };
 
 const Snapshot = struct {
@@ -176,7 +186,11 @@ pub const Trace = struct {
     }
 
     pub fn get(m: *const ssa.Module, i: usize) ?*Trace {
-        const t = &(m.traces orelse return null)[i];
+        return at(m.traces, i);
+    }
+
+    pub fn at(traces: ?[]Trace, i: usize) ?*Trace {
+        const t = &(traces orelse return null)[i];
         return if (t.enabled) t else null;
     }
 
@@ -392,15 +406,15 @@ const Calls = struct {
     }
 };
 
-pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, image: anytype) !void {
-    var out: W.Allocating = .init(a);
+pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, image: anytype) !void {
+    ex.functions_at = out.written().len;
     const w = &out.writer;
     for (m.functions.items, 0..) |*f, i| {
         const t = Trace.get(m, i) orelse continue;
         const states = t.states.items;
         const before = states[0];
         const after = Snapshot{ .base = -1, .f = f.*, .pass = "codegen" };
-        try w.print("{{\"version\":1,\"id\":{d},\"function\":", .{i});
+        try w.print("{{\"version\":2,\"id\":{d},\"function\":", .{i});
         try json(w, ex.symbols[i]);
         try w.print(",\"goal\":\"{s}\",\"target\":\"{s}\",\"params\":", .{ goal, target });
         try json(w, f.signature().params);

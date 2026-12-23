@@ -16,14 +16,13 @@ const Rows = @import("../project/rows.zig").Rows;
 const project = @import("repl_project.zig");
 const session = @import("repl_session.zig");
 pub const File = struct { path: S, text: S };
-const channel_manifest = 3 + sources.rows.len;
-const file_count = channel_manifest + 1 + sources.channel.len;
+const channel = 2 + sources.rows.len;
+const file_count = channel + sources.channel.len;
 const Files = [file_count]File;
 const generated_source = @import("../rust/live_source.zig");
 const prefix = generated_source.Start.eval(null);
 const query_prefix = generated_source.Start.eval(project.capacity);
 const suffix = "\n}) }\n";
-const manifest = generated_source.manifest;
 
 fn generate(a: A, expr: S) !Files {
     return package(a, expr, false);
@@ -32,14 +31,12 @@ fn generate(a: A, expr: S) !Files {
 fn package(a: A, expr: S, query: bool) !Files {
     const head = if (query) query_prefix else prefix;
     var files: Files = undefined;
-    files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
+    files[0] = .{ .path = "project.bl", .text = generated_source.project };
     files[1] = .{ .path = generated_source.main_file, .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
-    files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows") ++ "[dependencies]\nblaze-channel = { path = \"../blaze-channel\" }\n" };
-    for (sources.rows, files[3..channel_manifest]) |row, *file| {
+    for (sources.rows, files[2..channel]) |row, *file| {
         file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = row.text };
     }
-    files[channel_manifest] = .{ .path = "blaze-channel/Cargo.toml", .text = comptime manifest("blaze-channel") };
-    for (sources.channel, files[channel_manifest + 1 ..]) |source, *file| {
+    for (sources.channel, files[channel..]) |source, *file| {
         file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-channel/src/", source.name }), .text = source.text };
     }
     return files;
@@ -61,8 +58,9 @@ pub fn generatedFiles(a: A, files: []const File) ![]const S {
     return paths;
 }
 
-fn prepare(a: A, io: Io, expr: S, query: bool, rows: *Rows) !S {
-    const files = try package(a, expr, query);
+fn prepare(a: A, io: Io, expr: S, query: bool, rows: *Rows, deps: S) !S {
+    var files = try package(a, expr, query);
+    if (deps.len != 0) files[0].text = try std.mem.concat(a, u8, &.{ files[0].text, "uses: (\n", deps, "),\n" });
     if (files[1].text.len > 64 << 20) return error.SessionTooLarge;
     if (rows.replay) |*replay| replay.generated = try generatedFiles(a, files[2..]);
     return publish(a, io, &files, key(&files, sources.version));
@@ -138,22 +136,50 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     if (text.len > limit) return error.CellTooLarge;
     if (std.mem.cutPrefix(u8, text, "call ")) |line| {
         const result = try @import("call.zig").session(a, io, cell, line);
-        if (cell.batch) |batch| {
-            try batch.output(.Out, result.output);
-            if (result.status == 2) {
-                try batch.problem(result.diagnostics_text);
-                batch.ending = .Refused;
-            } else {
-                try batch.output(.Err, result.diagnostics_text);
-                if (result.report.len != 0) try batch.callValue(result.report);
-                if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = if (result.report.len == 0) "Call failed" else "Call returned an error" } };
-            }
-        }
-        return result;
+        return commandResult(cell, result);
     }
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
     const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
+    const imports = @import("import.zig");
+    if (cell.snapshot != null) {
+        if (try imports.declaration(a, input.text)) |binding| {
+            if (record.imports.len >= 256) return error.SessionTooLarge;
+            for (record.imports) |old| if (common.eq(old.alias, binding.alias))
+                return commandResult(cell, .{ .status = 2, .diagnostics_text = "Choose a fresh name for this import.\n" });
+            record.imports = try std.mem.concat(a, imports.Binding, &.{ record.imports, &.{binding} });
+            return commandResult(cell, .{ .status = 0, .snapshot = try record.save(a), .diagnostics_text = "" });
+        }
+        var log: Io.Writer.Allocating = .init(a);
+        const deps = imports.dependencies(a, io, input.text, record.imports, &log.writer) catch |failure| {
+            try log.writer.print("Cannot import source ({t}).\n", .{failure});
+            return commandResult(cell, .{ .status = 2, .diagnostics_text = log.written() });
+        };
+        if (deps) |entries| {
+            var isolated = cell;
+            isolated.options = .{ .build = .{}, .restricted = true, .input = "" };
+            var answer = try respond(Native{ .deps = entries }, a, io, isolated, &record, input);
+            answer.snapshot = try record.save(a);
+            return commandResult(cell, answer);
+        }
+    }
+    var hint: S = "";
+    const shadowed = if (cell.runtime) |runtime| if (runtime.active) |live| live.compiler.hasBinding(input.text) else false else false;
+    if (!shadowed and (record.declarations.len == 0 or std.mem.find(u8, input.text, "::") != null)) {
+        if (try @import("command_index.zig").plan(a, io, input.text)) |plan| switch (plan) {
+            .program => |m| {
+                var run = cell.options;
+                run.build.dir = m.dir;
+                run.build.stays = true;
+                run.restricted = true;
+                if (cell.interactive) run.input = "";
+                return commandResult(cell, try execute(a, io, cell, run, 0, &.{}));
+            },
+            .direct => |target| return commandResult(cell, try @import("call.zig").invoke(a, io, cell, target, &.{}, &.{})),
+            .dependencies => |deps| return commandResult(cell, try respond(Native{ .deps = deps }, a, io, cell, &record, input)),
+            .unknown => |suggestions| hint = suggestions,
+        };
+    }
     var active: ?*Active = null;
     var announce = false;
     if (cell.runtime) |runtime| {
@@ -177,6 +203,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         var request = cell;
         request.batch = cell.batch orelse &local;
         var result = try liveCell(a, io, request, live, &record, input);
+        if (result.status != 0 and hint.len != 0) try request.batch.?.problem(hint);
         if (cell.batch == null) result.events = try local.finish(clock, elapsed(io, started));
         return result;
     }
@@ -188,8 +215,24 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         try refuse(&log.writer, err);
         break :blk Result{ .status = 2, .diagnostics_text = log.written() };
     };
+    if (result.status != 0 and hint.len != 0) result.diagnostics_text = try std.mem.concat(a, u8, &.{ result.diagnostics_text, hint });
     if (announce) result.diagnostics_text = try std.mem.concat(a, u8, &.{ "Live session unavailable. Replaying items and literal bindings only.\n", result.diagnostics_text });
     if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
+    return result;
+}
+
+fn commandResult(cell: Cell, result: Result) !Result {
+    if (cell.batch) |batch| {
+        try batch.output(.Out, result.output);
+        if (result.status == 2) {
+            try batch.problem(result.diagnostics_text);
+            batch.ending = .Refused;
+        } else {
+            try batch.output(.Err, result.diagnostics_text);
+            if (result.report.len != 0) try batch.callValue(result.report);
+            if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = if (result.report.len == 0) "Call failed" else "Call returned an error" } };
+        }
+    }
     return result;
 }
 
@@ -200,7 +243,7 @@ fn elapsed(io: Io, started: Io.Timestamp) u64 {
 fn liveCell(a: A, io: Io, cell: Cell, live: *Active, record: *behavior.Record, input: behavior.Choice) !Result {
     defer live.abandon();
     const batch = cell.batch.?;
-    var result = respond(Native{ .active = live, .id = batch.id }, a, io, cell, record, input) catch |err| blk: {
+    var result = respond(Native{ .active = live, .id = batch.id, .audit_replay = batch.audit_replay }, a, io, cell, record, input) catch |err| blk: {
         try batch.failure(err);
         break :blk Result{ .status = 2, .diagnostics_text = "" };
     };
@@ -210,15 +253,18 @@ fn liveCell(a: A, io: Io, cell: Cell, live: *Active, record: *behavior.Record, i
 }
 
 const Native = struct {
+    deps: S = "",
     id: u32 = 0,
     active: ?*Active = null,
+    audit_replay: bool = false,
     fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
-        if (self.active) |live| return live.check(self.id, expr, rows);
-        options.build.dir = try prepare(a, io, expr, query, rows);
+        if (self.active) |live| return live.check(self.id, expr, rows, self.audit_replay);
+        options.build.dir = try prepare(a, io, expr, query, rows, self.deps);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
     fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, _: S, project_status: u8, _: usize) !Result {
         if (self.active) |live| {
+            try cell.batch.?.beforeRun(live.ready orelse return error.InvalidSession);
             const reply = try live.run(cell.seconds);
             try cell.batch.?.reply(reply, live.ready.?.type_name orelse "()", false);
             return .{ .status = if (reply.status == .ok) project_status else 1, .diagnostics_text = "" };
@@ -392,19 +438,14 @@ test "eval generates a blaze-2027 package and the complete path dependency" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const files = try generate(arena.allocator(), "1 +\n2 // end");
-    try t.expectEqualStrings("Cargo.toml", files[0].path);
-    try t.expect(std.mem.indexOf(u8, files[0].text, "edition = \"blaze-2027\"\n[dependencies]\nblaze-rows = { path = \"blaze-rows\" }") != null);
+    try t.expectEqualStrings("project.bl", files[0].path);
     try t.expectEqualStrings("src/main.bl", files[1].path);
     try t.expectEqualStrings("use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n1 +\n2 // end\n}) }\n", files[1].text);
-    try t.expectEqualStrings("blaze-rows/Cargo.toml", files[2].path);
-    try t.expect(std.mem.indexOf(u8, files[2].text, "name = \"blaze-rows\"") != null);
-    for (sources.rows, files[3..channel_manifest]) |row, file| {
+    for (sources.rows, files[2..channel]) |row, file| {
         try t.expectEqualStrings(try std.mem.concat(arena.allocator(), u8, &.{ "blaze-rows/src/", row.name }), file.path);
         try t.expectEqualStrings(row.text, file.text);
     }
-    try t.expect(std.mem.indexOf(u8, files[2].text, "../blaze-channel") != null);
-    try t.expectEqualStrings("blaze-channel/Cargo.toml", files[channel_manifest].path);
-    for (sources.channel, files[channel_manifest + 1 ..]) |source, file| {
+    for (sources.channel, files[channel..]) |source, file| {
         try t.expectEqualStrings(try std.mem.concat(arena.allocator(), u8, &.{ "blaze-channel/src/", source.name }), file.path);
         try t.expectEqualStrings(source.text, file.text);
     }
@@ -431,6 +472,7 @@ test "eval tries two imports together, never runs trials and keeps the original 
     defer arena.deinit();
     const a = arena.allocator();
     // Use the real diagnostic and trial paths with a self-contained crate.
+    // A cell finds a name that only one item has. The older form asks for its import.
     const Driver = struct {
         executions: usize = 0,
         searches: usize = 0,
@@ -441,8 +483,10 @@ test "eval tries two imports together, never runs trials and keeps the original 
         fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
-            const padding: [prefix.len]u8 = @splat(' ');
-            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = generated_source.edition });
+            // Only what stands after the first line is the person's.
+            var padding: [prefix.len]u8 = undefined;
+            for (prefix, &padding) |c, *x| x.* = if (c == '\n') c else ' ';
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .blaze });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
             try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);
@@ -540,23 +584,23 @@ test "replay announces itself once across processes and still answers behavior r
     try t.expectEqualStrings(first.output, again.output);
 }
 
-/// Check the actual file tree with the ordinary package loader, including dependencies.
-pub fn checkTemplate(a: A, files: []const File) !void {
+fn checkTemplate(a: A, files: []const File) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
+    try checkTemplateIn(a, tmp.dir, files);
+}
+
+/// Check the exact generated bytes with the ordinary package loader.
+pub fn checkTemplateIn(a: A, root: Io.Dir, files: []const File) !void {
+    const dir = try root.realPathFileAlloc(t.io, ".", a);
     for (files) |file| {
-        if (std.mem.endsWith(u8, file.path, "Cargo.toml")) {
-            const expected = comptime "edition = \"" ++ generated_source.edition.name() ++ "\"";
-            try t.expect(std.mem.find(u8, file.text, expected) != null);
-        } else {
-            try t.expect(std.mem.endsWith(u8, file.path, ".bl"));
-            try generated_source.expectTemplate(a, file.path, file.text);
-        }
-        if (std.fs.path.dirname(file.path)) |dir| try tmp.dir.createDirPath(t.io, dir);
-        try tmp.dir.writeFile(t.io, .{ .sub_path = file.path, .data = file.text });
+        try t.expect(std.mem.endsWith(u8, file.path, ".bl"));
+        const project_file = common.eq(file.path, "project.bl");
+        if (!project_file) try generated_source.expectTemplate(a, file.path, file.text);
+        if (std.fs.path.dirname(file.path)) |folder| try root.createDirPath(t.io, folder);
+        try root.writeFile(t.io, .{ .sub_path = file.path, .data = file.text });
     }
     var log: Io.Writer.Allocating = .init(a);
-    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var driver = try commands.Persistent.init(t.io);
     defer driver.deinit();
     try driver.loadTestLibrary(dir);

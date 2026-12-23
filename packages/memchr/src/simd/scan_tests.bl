@@ -1,3 +1,5 @@
+use alloc::{vec, vec::Vec};
+
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::simd::{

@@ -175,7 +175,7 @@ using alloc: Alloc<'a> {
         let kind = world.get::<WidgetKind>(entity)?.copied().unwrap_or(WidgetKind::Container);
         let (r_slack, g_slack) = entity_slack(kind);
         if r_slack > 0 || g_slack > 0 {
-            draw.reserve_slack(cr.layer, r_slack, g_slack)?;
+            draw.reserve_slack(cr.layer, (rects: r_slack, glyphs: g_slack))?;
         }
 
         world.set_copy(
@@ -230,7 +230,7 @@ using alloc: Alloc<'a> {
 
     scratch.advance_ratio = draw.advance_ratio;
     let [width, height] = draw.viewport.size;
-    scratch.begin_frame(width, height, draw.viewport.dpr, time)?;
+    scratch.begin_frame((width:, height:, dpr: draw.viewport.dpr, time:))?;
     if !cr.rect.is_empty() {
         // Retained clip IDs refer to the live frame. Lend its table in O(1)
         // and restore both buffers before propagating an extraction error.

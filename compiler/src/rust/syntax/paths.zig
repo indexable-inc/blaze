@@ -77,6 +77,13 @@ pub fn captured(p: *P, ahead: u32) bool {
     return lt(p.peek(ahead)) and p.tokens.origin != .file and p.tokens.origin.at(p.pos + ahead).arguments;
 }
 
+// After a where bound these parentheses introduce the product fields.
+fn productFields(p: *P) bool {
+    if (p.tag() != .l_paren or p.tokens.editionAt(p.pos) != .blaze2027) return false;
+    return p.namedElement(1) or p.peek(1) == .kw_pub or p.peek(1) == .doc_outer or
+        p.peek(1) == .pound or (p.peek(1) == .kw_unsafe and p.peek(3) == .colon);
+}
+
 fn segments(p: *P, mode: Mode) E!void {
     while (true) {
         const name = try segmentName(p);
@@ -90,7 +97,7 @@ fn segments(p: *P, mode: Mode) E!void {
                 } else if (p.tag() == .l_paren) {
                     // `Name(field: T)` ends the path before the group. A later macro
                     // arm can match the two separately. `Fn(m::T)` stays one path.
-                    if (fish or !p.identAt(1) or p.peek(2) != .colon) args = try parens(p);
+                    if (fish or (!productFields(p) and (!p.identAt(1) or p.peek(2) != .colon))) args = try parens(p);
                 }
             }
         }
@@ -166,6 +173,7 @@ fn typeOrConst(p: *P) E!t.Index {
     // A captured expression or type keeps its group; its first token tells them apart.
     var i: u32 = 0;
     while (p.peek(i) == .open_none) i += 1;
+    if (types.countRange(p, i)) return types.ty(p);
     if (p.peek(i) == .l_brace and p.tokens.editionAt(p.pos + i).isBlaze() and p.identAt(i + 1) and p.peek(i + 2) == .colon) return types.ty(p);
     return switch (p.peek(i)) {
         .minus, .l_brace => constArgument(p),
@@ -296,6 +304,7 @@ pub fn singleBound(p: *P) E!t.Index {
     } else flags.is_const = p.eat(.kw_const);
     flags.maybe = p.eat(.question);
     flags.negative = p.eat(.bang);
+    if (p.tag() == .kw_async) try p.rustWaiting("use an ordinary closure for work that may wait");
     flags.is_async = p.eat(.kw_async);
     if (bind.len == 0 and p.tag() == .kw_for) bind = try binder(p);
     const trait = try path(p, .ty);
@@ -307,12 +316,16 @@ pub fn atUsing(p: *P) bool {
     return p.tokens.extensions and p.word("using") and (p.peek(1) == .kw_mut or p.peek(2) == .colon);
 }
 
-pub fn whereClause(p: *P) E!t.List {
+pub fn whereClause(p: *P, trailing: bool) E!t.List {
     if (!p.eat(.kw_where)) return .{};
     const mark = p.mark();
     while (true) {
         const tag = p.tag();
-        if (tag == .eq or tag == .l_brace or tag == .semi or tag == .eof or tag == .slash or atUsing(p)) break;
+        if (tag == .eq or tag == .l_brace or tag == .semi or tag == .eof or tag == .slash or atUsing(p) or productFields(p)) break;
+        // A tuple product can end with a trailing comma on its last bound.
+        if (trailing and p.mark() != mark and
+            (tag == .r_brace or tag == .doc_outer or tag == .pound or
+                (tag != .kw_const and !(tag == .kw_fn and p.peek(1) == .l_paren) and @import("items.zig").starts(p)))) break;
         const at = p.at();
         if (tag == .kw_const and p.tokens.editionAt(p.pos).isBlaze()) {
             _ = p.bump();

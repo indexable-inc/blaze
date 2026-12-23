@@ -123,9 +123,9 @@ impl fmt::Display for OutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let stream = self.stream.name();
         match &self.why {
-            OutWhy::Stopped(stopped) => write!(f, "blaze_runtime::out write to {stream}: {stopped}"),
-            OutWhy::Host(said) => write!(f, "blaze_runtime::out write to {stream}: the host refused: {said}"),
-            OutWhy::Sink(said) => write!(f, "blaze_runtime::out write to {stream}: {said}"),
+            OutWhy::Stopped(stopped) => write!(f, "blaze_output::out write to {stream}: {stopped}"),
+            OutWhy::Host(said) => write!(f, "blaze_output::out write to {stream}: the host refused: {said}"),
+            OutWhy::Sink(said) => write!(f, "blaze_output::out write to {stream}: {said}"),
         }
     }
 }

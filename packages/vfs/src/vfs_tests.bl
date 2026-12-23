@@ -1,15 +1,16 @@
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::time::Duration;
 
 use super::{
     FileKind, FileSystem, FsError, MAX_NAME_LEN, MAX_PATH_LEN, MemFs, OsFs, OverlayFs,
     ReadOnlyFileSystem, ReadOnlyFs, SubtreeFs, VfsPath, VfsPathBuf, VfsPathError,
 };
 use crate::block_fs::BlockFs;
-use blaze_runtime::io::Io;
-use blaze_runtime::mem::TASK_FRAME;
+use blaze_file_system::Fs;
+use blaze_runtime::Cx;
 use blaze_storage::{SimBlockVol, TimeTravelVolume};
+
+blaze_sim::trace_failures!();
 
 fn p(raw: &str) -> VfsPath<'_> {
     VfsPath::parse(raw).expect("valid test VfsPath")
@@ -310,44 +311,50 @@ fn read_only_fs_refuses_all_mutations() {
     assert_eq!(ro.sync(), Err(FsError::ReadOnly));
 }
 
-#[test]
-fn conformance_os_fs_native_temp_dir() {
-    let dir = std::env::temp_dir().join(std::format!(
-        "bstd-vfs-osfs-conformance-{}",
-        std::process::id()
-    ));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("clean stale OsFs test temp dir");
-    }
-    std::fs::create_dir_all(&dir).expect("create OsFs test temp dir");
+#[blaze_entry::test(real)]
+fn conformance_os_fs_native_temp_dir(cx: &Cx) using fs: Fs {
+    run_vfs_conformance(&mut OsFs::new(fs.root(), cx.span("conformance")));
+}
 
-    let io = blaze_runtime::test::native(&dir).expect("native world over temp dir");
-    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
-    let fs_cap = blaze_runtime::fs::Fs::need(&io).expect("native fs capability");
-    let mut os_fs = OsFs::new(fs_cap.root(), cx);
+type SmokeError = blaze_sim::Report<FsError>;
 
-    run_vfs_conformance(&mut os_fs);
+fn missing_file() -> Result<(), SmokeError> {
+    let missing: Result<(), FsError> = Err(FsError::NotFound);
+    missing?;
+    Ok(())
+}
 
-    drop((os_fs, fs_cap, io));
-    std::fs::remove_dir_all(&dir).expect("clean up OsFs test temp dir");
+fn read_missing_file() -> Result<(), SmokeError> {
+    missing_file()?;
+    Ok(())
 }
 
 #[test]
-fn os_fs_smoke_over_sim_io() {
-    let io = Io::sim(77);
-    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).expect("sim root cx");
-    let fs_cap = blaze_runtime::fs::Fs::need(&io).expect("sim fs capability");
-    let mut os_fs = OsFs::new(fs_cap.root(), cx);
+fn a_report_keeps_the_cause_and_the_path_out() {
+    let report = read_missing_file().expect_err("missing file");
+    assert_eq!(report.cause, FsError::NotFound);
+    let text = report.to_string();
+    let first = text.find("at missing_file (").expect("inner frame");
+    let second = text.find("at read_missing_file (").expect("outer frame");
+    assert!(first < second);
+    assert!(text[first..second].contains("vfs_tests.bl:"));
+    assert!(text[second..].contains("vfs_tests.bl:"));
+}
 
-    // Focused `OsFs` smoke over deterministic `Io::sim` (full POSIX conformance including
-    // directory rename runs in `conformance_os_fs_native_temp_dir`).
-    os_fs.create_dir_all(p("sim/dir")).expect("sim create_dir_all");
-    os_fs.write_all(p("sim/dir/hello.txt"), b"sim-world").expect("sim write_all");
-    assert_eq!(os_fs.read_all(p("sim/dir/hello.txt")).expect("sim read_all"), b"sim-world");
-    os_fs.rename(p("sim/dir/hello.txt"), p("sim/dir/moved.txt")).expect("sim file rename");
-    assert_eq!(os_fs.read_all(p("sim/dir/moved.txt")).expect("sim read moved"), b"sim-world");
-    os_fs.remove_file(p("sim/dir/moved.txt")).expect("sim remove");
-    os_fs.sync().expect("sim sync");
+// Exercise file rename on a clean disk. The native case covers directory rename.
+#[blaze_entry::test(without(Crashes, IoFailures, Delays))]
+fn os_fs_smoke_over_sim_io(cx: &Cx) -> Result<(), SmokeError> using fs: Fs {
+    let mut os_fs = OsFs::new(fs.root(), cx.span("smoke"));
+    let hello = p("sim/dir/hello.txt");
+    let moved = p("sim/dir/moved.txt");
+    os_fs.create_dir_all(p("sim/dir"))?;
+    os_fs.write_all(hello, b"sim-world")?;
+    assert_eq!(os_fs.read_all(hello)?, b"sim-world");
+    os_fs.rename(hello, moved)?;
+    assert_eq!(os_fs.read_all(moved)?, b"sim-world");
+    os_fs.remove_file(moved)?;
+    os_fs.sync()?;
+    Ok(())
 }
 
 #[test]
