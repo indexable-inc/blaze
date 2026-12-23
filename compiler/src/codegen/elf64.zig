@@ -39,7 +39,10 @@ pub const LinkInput = struct {
     functions: []const Function = &.{},
     /// `.eh_frame` ends `rodata`.
     unwind: Tables = .{},
+    /// Loaded before the C library's, as a linker orders `-lNAME` before `-lc`. An import `name!symbol` needs its row.
+    needed: []const Needed = &.{},
 };
+pub const Needed = @import("common.zig").Needed;
 /// A name in the symbol table for a part of the code.
 pub const Function = struct { name: []const u8, at: u32, len: u32 };
 
@@ -534,6 +537,15 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     var versions: usize = 0;
     if (linked) {
         try strings.append(a, 0);
+        // The loader binds a name to the first library in this order that has it: the symbols carry no library.
+        for (input.needed, 0..) |n, i| {
+            for (input.needed[0..i]) |old| {
+                if (std.mem.eql(u8, old.soname, n.soname)) break;
+            } else {
+                try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
+                try strings.print(a, "{s}\x00", .{n.soname});
+            }
+        }
         for (libraries) |library| {
             for (input.extern_syms) |s| {
                 if (!library.has((try ssa.Import.parse(s)).name)) continue;
@@ -544,7 +556,9 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         }
         for (symbols, 0..) |*slot, i| {
             const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
-            if (import.library != null) return error.UnsupportedLibrary;
+            if (import.library) |name| for (input.needed) |n| {
+                if (std.mem.eql(u8, n.name, name)) break;
+            } else return error.UnsupportedLibrary;
             if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
             slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak, .version = glibc.row(machine == .aarch64, import.name) };
             try strings.print(a, "{s}\x00", .{import.name});
@@ -879,6 +893,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 .data_pointers = c.data_pointers,
                 .threads = c.threads,
                 .thread_patches = threads.items,
+                .needed = c.needed,
             });
         },
     }

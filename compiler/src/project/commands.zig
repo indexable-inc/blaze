@@ -1415,7 +1415,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     }
     var q = db.worker(a, 0);
     if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
-    const external = linked.archives.len != 0 or linked.libraries.count() != 0;
+    const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     const early = dest != null and place != null and !external and policy == null and root.harness != Def.none;
     if (early) if (place.?.kept.proof) |proof| {
@@ -1447,13 +1447,13 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         return null;
     }
     if (policy) |limits| {
-        if (linked.archives.len != 0 or linked.libraries.count() != 0) {
+        if (linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0) {
             try w.writeAll("--caps cannot check linked native libraries. No program was run.\n");
             return null;
         }
         if (!try limits.check(a, &product, w)) return null;
     }
-    if (try mono.unlinked(&product.module)) |import| {
+    if (try archives.unresolved(a, io, &product.module, linked, target.convention())) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
@@ -1483,6 +1483,10 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
+    }
+    switch (image) {
+        inline .x86_64_linux, .aarch64_linux => |*machine| machine.needed = linked.needed.items,
+        .aarch64_macos, .x86_64_windows => {},
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;

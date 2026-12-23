@@ -198,6 +198,7 @@ comptime {
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
+    _ = @import("project/sonames.zig");
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("project/wrappers.zig");

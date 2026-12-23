@@ -7,6 +7,8 @@ const FnId = ssa.FnId;
 
 /// A slot in the initialized globals that holds an address in the image, in the globals or in an import.
 pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32, external: ssa.ImportAddress } };
+/// A shared library of Linux that a script or `#[link]` names: `name` as they spell it, `soname` as the loader finds it.
+pub const Needed = struct { name: []const u8, soname: []const u8 };
 pub const Part = ssa.Machine.Ref.Part;
 pub const GlobalPatch = struct {
     word_idx: u32,

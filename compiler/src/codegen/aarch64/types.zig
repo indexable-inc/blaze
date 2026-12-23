@@ -97,6 +97,8 @@ pub const CompiledModule = struct {
     names: []const []const u8 = &.{},
     /// Paths of what the image loads besides what its imports name. Only a macOS image has them. The caller keeps them.
     libraries: []const []const u8 = &.{},
+    /// The libraries of Linux that the image loads besides the C library's. The caller keeps them.
+    needed: []const common.Needed = &.{},
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
     threads: ssa.Threads = .{},
