@@ -1345,10 +1345,8 @@ impl Root {
     /// The root made the process's for good, at an address that never changes: for an entry
     /// point that still demands `Alloc<'static>` or `SharedAlloc<'static>` (the list in the
     /// lane's report; each is to take a lifetime instead). Its value is moved into its own
-    /// next large block, and its pages are never given back: deliberately, as the name says,
-    /// and counted by the heap ratchet's `leak` column (scripts/src/bin/ambient/heap.rs) so it
-    /// can be driven to zero. Written `Root::leak(root)`, never as a method, so the ratchet reads
-    /// every call. Errs when the reservation cannot hold the root itself.
+    /// next large block, and its pages are never given back.
+    /// Errs when the reservation cannot hold the root itself.
     pub fn leak(mut this: Root) -> Result<&'static Root, MemError> {
         let tag = this.region.tag();
         let total_reserved = this.total_reserved();

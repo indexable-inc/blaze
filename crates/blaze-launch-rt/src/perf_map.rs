@@ -549,7 +549,7 @@ mod tests {
             0x180,
             1,
             4096,
-            "blaze_scripts::ratchets",
+            "example_tools::ratchets",
         );
         let e2 = PerfMapEntry::new(
             0x70_02aa_9000,
@@ -570,10 +570,10 @@ mod tests {
         let len1 = format_perf_map_line(&e1, &mut line_buf).expect("format e1");
         assert_eq!(
             &line_buf[..len1],
-            b"7002aa7800 180 blaze_scripts::ratchets\n"
+            b"7002aa7800 180 example_tools::ratchets\n"
         );
         let parsed1 = parse_perf_map_line(&line_buf[..len1]).expect("parse e1");
-        assert_eq!(parsed1, (0x70_02aa_7800, 0x180, "blaze_scripts::ratchets"));
+        assert_eq!(parsed1, (0x70_02aa_7800, 0x180, "example_tools::ratchets"));
 
         let len_dirty = format_perf_map_line(&dirty, &mut line_buf).expect("format dirty");
         assert_eq!(
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(meta.pc_end, e1.pc_start + e1.size);
         assert_eq!(meta.frame_bytes, 4096);
         assert_eq!(meta.tier, 1);
-        assert_eq!(meta.symbol_str(), "blaze_scripts::ratchets");
+        assert_eq!(meta.symbol_str(), "example_tools::ratchets");
     }
 
     /// Verifies GDB/LLDB ELF64 symbol object generation for `__jit_debug_descriptor` batches

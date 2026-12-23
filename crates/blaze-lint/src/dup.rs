@@ -472,7 +472,6 @@ fn fingerprint_file_into(
 /// across a slice of [`FnFingerprint`]s, returning findings sorted by wasted tokens descending.
 pub fn find_duplicates<'a>(fingerprints: &[FnFingerprint], alloc: Alloc<'a>) -> LintOutput<'a, Vec<DuplicateFinding>> {
     with alloc = alloc {
-        // scripts/dups returns this buffer directly to its caller.
         let mut out = LintOutput::keep(Vec::new(), alloc);
         find_duplicates_into(fingerprints, |finding| out.columns_mut().push(finding));
         out.columns_mut().sort_unstable_by(|a, b| {

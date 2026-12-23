@@ -5,9 +5,9 @@ description: Docs, scripts, agent instructions, tool output, diagnostics, progre
 
 # Docs and scripts
 
-- Give each doc [front matter](../../../scripts/src/bin/docs.rs). A partial or unwired plan needs existing `built` paths, and `## Today` or `## Where it stands` among its first two second-level headings. Keep dated events in records when you fix links.
-- Run `blaze run -q -p scripts --bin docs -- check`. If the index is stale, run `blaze run -q -p scripts --bin docs -- write`, review the [index](../../../docs/README.md) and the [exceptions](../../../tools/ratchets/plan-frontmatter.txt), then check again.
-- `zig build check` runs `dev rules`, which rejects a new Python or shell file ([what to write instead](../../../AGENTS.md#evolve)). The existing `scripts/src/bin/` take one object through [script input](../../../crates/blaze-script/src/input.rs): inline, by path or from stdin (`-`). Reject unknown, missing and mistyped fields by name.
+- Give each doc [front matter](../../../tools/dev/doc_index.zig). A partial or unwired plan needs existing `built` paths, and `## Today` or `## Where it stands` among its first two second-level headings. Keep dated events in records when you fix links.
+- Run `dev docs check`. If the index is stale, run `dev docs write`, review the [index](../../../docs/README.md) and the [exceptions](../../../tools/ratchets/plan-frontmatter.txt), then check again.
+- `zig build check` runs `dev rules`, which rejects a new Python or shell file ([what to write instead](../../../AGENTS.md#evolve)).
 
 ## Agent instructions
 

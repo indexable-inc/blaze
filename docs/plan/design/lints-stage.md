@@ -114,7 +114,7 @@ binding), and the token rules would cost what typing costs.
 
 `#[allow(blaze::rule)]` and `#[expect(..)]` are tokens of the unit or of an ancestor's text, so the
 task reads them with no read list: an ancestor's are in the scope the parent's pass gives, which is
-in the key. The one `expect` read today is allocs.rs's, of `blaze::implicit_allocator`.
+in the key.
 
 ## Printing
 

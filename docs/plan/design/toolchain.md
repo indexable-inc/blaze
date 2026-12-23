@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`, cut by scripts/release/src/bin/toolchain_cut.rs. blaze reads them from a per-user read-only shelf, `<home>/.blaze/toolchain/`, verified when opened (crates/blaze-cli-source/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix."
+summary: "How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`. blaze reads them from a per-user read-only shelf, `<home>/.blaze/toolchain/`, verified when opened (crates/blaze-cli-source/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix."
 ---
 # The toolchain as records
 
@@ -28,12 +28,8 @@ from is this page; what they are given to is blaze-unit-graph's.
   prebuilt std is one configuration), with the target's cfg atoms as the pinned nightly prints
   them (`ToolchainView::cfg`; a reader needs no rustc answers of its own). Its footer is the BLAKE3 of its bytes: the **toolchain
   id**. Two cuts of one tree write equal bytes (rule 25).
-- **Made by a tool** with one typed JSON input (scripts.md, tier 0's input form):
-  `toolchain_cut {"tree": .., "targets": [..], "registry": .., "shelf": .., "write_pin": true}`
-  (scripts/release/src/bin/toolchain_cut.rs)
-  cuts the packs, writes the manifest, places them on the shelf, and writes the id as 64 hex
-  digits to `crates/blaze-toolchain/PINNED` (data, not Rust). `"check"` instead recomputes the
-  id and fails when `PINNED` differs: the gate's row.
+- **Making the shelf** involved packing the sources, writing the manifest and saving its id as
+  64 hex digits in `crates/blaze-toolchain/PINNED`.
 - **The binary knows its toolchain by that id**: `blaze_toolchain::PINNED` is `PINNED`'s bytes
   read at compile time, to know which manifest to open. The id is in exactly one key: that of
   the record saying which crates and packs make the sysroot of a unit graph (the units record),
@@ -104,4 +100,4 @@ its line.
 
 ## Install
 
-`toolchain_cut` writes `PINNED` and fills the shelf. A removed shelf file is reported by name.
+A removed shelf file is reported by name.

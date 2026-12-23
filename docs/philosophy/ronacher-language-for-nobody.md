@@ -2,12 +2,14 @@
 status: record
 summary: "Languages and compilers built by agents for agents may end with no people behind them."
 date: 2026-12-23
+---
+<!--
 url: https://lucumr.pocoo.org/2026/12/13/a-language-for-nobody/
 author: Armin Ronacher
 year: 2026
 principles: [1, 2, 9]
 stance: disagree
----
+-->
 # A Language For Nobody
 
 Agents now produce Rust compilers and whole languages by copying a reference until the tests agree.

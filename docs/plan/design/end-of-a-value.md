@@ -1,0 +1,75 @@
+---
+status: plan
+summary: "How a value ends in blaze-2027: one trait for plain drops, cleanup that can fail, that needs something handed in, or that waits. A success ends a value and reports its error, a failure abandons it."
+date: 2026-12-23
+---
+# How a value ends
+
+`Drop` cannot say that it failed. A file whose last write is lost at `close` looks like a success, in Rust and here. Three
+additions work around `Drop` today: [`drop_with`](drop-with.md) hands something in, [`linear`](linear.md) forces a call by hand,
+and a cleanup that waits has no form at all. One trait replaces them, and `Drop`, in `blaze-2027`.
+
+```rust
+trait End {
+    type Error = !;
+    type With = ();
+    /// The work succeeded. Finish, and say if that failed.
+    fn end(move self, with: Self::With) -> Result<(), Self::Error>;
+    /// The work failed. Let go. This cannot fail.
+    fn abandon(move self, with: Self::With);
+}
+```
+
+| Today | As `End` |
+|---|---|
+| `Drop` | both do the same, `Error = !`. A type writes one function |
+| `drop_with` | `With` is what has to be handed in |
+| a file being written, a stream that compresses | `Error = io::Error` |
+| a cleanup that waits | `end` waits. The effect row says so, as for any call |
+| commit or roll back | no `End`: the type is `linear`, because the program has to decide |
+
+## What the program looks like
+
+```rust
+fn save(dir: Dir, text: str) -> Result<(), _> {
+    let mut f = dir.create("notes.txt")?;
+    f.write(text)?;
+}
+```
+
+If all went well, `f` ends at the closing brace, and an error of its close is the error of `save`. If `write` failed, `f` is abandoned and the
+caller gets the error of `write`.
+
+## Rules
+
+1. **A success ends, a failure abandons.** The end of a scope, `break`, `continue`, an overwrite and `return` of a success call `end`, in reverse order of
+   declaration. An exit with an error, and a panic, call `abandon`. The trait `Try` says which one a returned value is, so it works for a user's type.
+2. **The error joins the errors of the function.** With `Result<T, _>` it is added to the set. A written set has to contain it. A function that cannot return it does
+   not compile, and the fix is offered: change the return type, or handle `f.end()`.
+3. **The first error wins.** After it, all other values are abandoned. Nothing is lost silently: `abandon` that has something to report hands it to the trace of the first error.
+4. **The result is made first.** In `return Ok(v)`, `v` is computed, then the values end. If one fails, `v` is abandoned.
+5. **It can be called.** `f.end()?` ends it early. The compiler then does nothing at the brace.
+6. **Containers pass it on.** The `End` of a `Vec<T>`, tuple or struct ends each part and has their errors. All parts are ended or abandoned, whatever fails.
+7. **Shared values cannot fail.** The last owner of an `Rc` is not known where the code is written, so an error would arrive somewhere unrelated. `Rc<T>` and a
+   static need `T: End<Error = !>`. A type parameter means that too, unless it says otherwise.
+8. **It is not hidden from who asks.** The brace has no mark in the file. `blaze sig`, the effect row and the REPL show which values end there and with which errors.
+
+A file that is only read has nothing to lose at its close. It has a type of its own with `Error = !`.
+A close without an error does not mean that the bytes are on the disk. That is `sync`, and stays a call.
+
+## What the optimizer gets
+
+A type with `Error = !` costs what `Drop` costs. For the others the exit is one more `?`. `end` and `abandon` are known apart at compile time, so
+neither tests a flag for "did it fail", as a `Drop` with a `committed` field does. A test on the emitted code compares both with the version written by hand.
+
+## Rust
+
+Rust editions keep `Drop`. A type with `Drop` has `End` with `Error = !`. A type with only `End` is seen from Rust with a `Drop` that abandons: Rust
+code that wants the error calls `end`.
+
+## Order
+
+1. The trait, rules 1 and 5 for `Error = !`, and `Drop` through it. No program changes.
+2. Errors, rules 2 to 4, on a type that the test declares.
+3. Containers and shared values. Files of bstd.
+4. `With`, then remove `drop_with`. `end` that waits.

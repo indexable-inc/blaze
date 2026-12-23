@@ -1,8 +1,6 @@
-//! Shared repository script support (docs/plan/design/scripts.md, "Tier 0").
-//! The pinned release builds this crate, its dependencies and the scripts in `scripts/`.
+//! Shared repository script support.
 //!
-//! - [`input`]: a script's one typed input (AGENTS.md rule scripts-take-typed-input), with the
-//!   refusals `tools/typed-input` gave, word for word.
+//! - [`input`]: typed JSON input.
 //! - [`json`]: JSON read and written by blaze-json over blaze-data's value, and the [`json!`]
 //!   macro.
 //! - [`pyjson`]: JSON written as Python's `json.dumps` writes it, so a generated file comes out
@@ -11,7 +9,7 @@
 //!   shown, or captured with a deadline.
 //! - [`child`]: a program run with its whole environment given and its outputs to files, under
 //!   a deadline that kills its process group, the kernel's peak memory and CPU time with its
-//!   status (`in_process` times with it, `smoke` checks with it).
+//!   status.
 //! - [`pyfmt`]: `{x:g}`, `{x!r}` and `{x}` of a value, as an f-string writes them.
 //! - [`pystr`]: Python's `splitlines` and whitespace, where Rust's `lines` and `trim` differ.
 //! - [`regex`]: patterns, a Pike VM linear in the text, with the `regex` crate's interface.
@@ -24,7 +22,7 @@
 //! - [`engine`], [`report`]: harness/v2's `engine.py` and `report.py`, the blaze under test and
 //!   a run's result.
 //! - [`toml`]: TOML read by blaze-toml and lowered to blaze-data's `Value`.
-//! - [`ratchet`]: what a per-crate ratchet of scripts/ shares: Rust read as text, test code,
+//! - [`ratchet`]: per-crate analysis of Rust text, test code,
 //!   the walk of crates/, the list and the base.
 //! - [`finding`]: the record a ratchet's `findings` command prints.
 //!

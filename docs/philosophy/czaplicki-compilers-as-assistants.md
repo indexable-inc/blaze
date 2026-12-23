@@ -2,12 +2,14 @@
 status: record
 summary: "An error message should show only what matters and suggest the likely repair."
 date: 2026-12-23
+---
+<!--
 url: https://elm-lang.org/news/compilers-as-assistants
 author: Evan Czaplicki
 year: 2015
 principles: [3, 7, 9]
 stance: partly
----
+-->
 # Compilers as Assistants
 
 A compiler should help its user understand, rather than only refuse. Elm shows just the part of two

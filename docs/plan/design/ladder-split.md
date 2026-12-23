@@ -105,9 +105,8 @@ No proposed name collides with `ls crates` (V). `blaze-check` exists and is the 
 
 ## 4. Order and waves
 
-**Serialising shared files.** One coordinator lane owns `$L/lib.rs`, `crates/blaze-ladder/Cargo.toml`, the root `Cargo.toml` and `tools/ratchets/*.txt`; no move lane edits them. Each lane hands over the `mod` lines to drop, dependencies to add and ratchet rows to split, and the coordinator applies one piece at a time at admission. Three things to carry over on every new crate:
+**Serialising shared files.** One coordinator lane owns `$L/lib.rs`, `crates/blaze-ladder/Cargo.toml` and the root `Cargo.toml`; no move lane edits them. Each lane hands over the `mod` lines to drop, and dependencies to add, and the coordinator applies one piece at a time at admission. Two things to carry over on every new crate:
 - the root `Cargo.toml` `opt-level = 2` line, without which front2 tests run 120 to 600 s (comment at `:356`, V);
-- the per-crate ratchet rows, split so their sums do not rise (`stops` 1301, `casts` 1372, `std-alloc` 1493, `alloc-sites`, `sans-io`, `reached.txt:68`, `orphans.txt:10-13`);
 - callers' paths ported in the same change (rule 24), not left behind re-exports.
 
 **Wave 1** (after the current lanes release their files; lanes share no file):

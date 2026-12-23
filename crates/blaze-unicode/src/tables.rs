@@ -1,12 +1,11 @@
 //! blaze-unicode's tables; do not edit. Each set is a sorted list of disjoint inclusive ranges
 //! of code points, each valued table a sorted list of disjoint `(first, last, value)` ranges
-//! whose code points outside every range have the default its reader names. The generator is
-//! scripts/src/bin/unicode_tables.rs, over the Unicode Character Database. This first version
+//! whose code points outside every range have the default its reader names. This first version
 //! was read from the generated tables of the crates it replaces, in the cargo registry (read
 //! only): unicode-ident 1.0.24 src/tables.rs, unicode-properties 0.1.4 src/tables.rs and
 //! unicode-normalization 0.1.25 src/tables.rs (Unicode 17.0.0), unicode-width 0.2.3
 //! src/gen/tables.rs (Unicode 18.0.0), unicode-segmentation 1.12.0 src/tables.rs (Unicode
-//! 16.0.0); the generator run over UCD 17.0.0 replaces it.
+//! 16.0.0).
 
 pub(crate) const UNICODE_VERSION: (u8, u8, u8) = (17, 0, 0);
 

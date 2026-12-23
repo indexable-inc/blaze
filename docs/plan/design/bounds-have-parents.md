@@ -93,7 +93,7 @@ kinds, tests exempt:
    of bstd), never a bare length.
 Not yet read: `RootOpts { reserve: .. }` literals and a spawn's scratch (`may_overlap`).
 Deny for opted-in crates (`#![deny(blaze::freestanding_bound)]`: blaze-mem, blaze-own); elsewhere
-a per-crate count that only falls (`tools/ratchets/freestanding-bound.txt`, shaped as casts.txt).
+a per-crate count that only falls (`tools/ratchets/freestanding-bound.txt`).
 
 ## Built (2026-11-27, uncompiled)
 
