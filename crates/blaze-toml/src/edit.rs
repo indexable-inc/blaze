@@ -188,10 +188,8 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         }
         let erased = Erased::new(&self.alloc);
         let scratch = erased.handle();
-        with alloc = scratch {
-            let text = self.text_of(value, span.start, scratch)?;
-            Self::splice(&mut self.splices, scratch, span.start, span.end, text, None)
-        }
+        let text = self.text_of(value, span.start, scratch)?;
+        Self::splice(&mut self.splices, scratch, span.start, span.end, text, None)
     }
 
     /// `key = value` in `table`: the old value replaced if there is one, else a new entry by

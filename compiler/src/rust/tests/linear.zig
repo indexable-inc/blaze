@@ -345,3 +345,16 @@ test "rust.ext_effects glue cannot settle an ambiguous context" {
         .{ "GapTeardownContext", value ++ "fn call() {}", "let mut g=Heap(0); let mut h=Heap(0); let v=Guard(1); call(); v.end(&mut h); 0" },
     }, false);
 }
+
+test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind context" {
+    const setup = contexts ++
+        \\impl Duplicable for Heap {}
+        \\impl With<Heap> for Token { fn end(self, _h: Heap) { consume(self); } }
+        \\fn call() {}
+    ;
+    try run(&.{
+        .{ null, setup, "let rollback = &Heap(0); let alloc = *rollback; let t = open(); call(); t.end(alloc); 0" },
+        .{ "GapTeardownContext", setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 1 });
+}

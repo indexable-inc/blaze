@@ -943,3 +943,12 @@ fn number_budget_stops_before_malformed_tail() {
     }
     assert!(read(b"1e+2", limits, heap()).is_ok());
 }
+
+#[test]
+fn unfinished_table_releases_parser_storage() {
+    let counting = blaze_own::testing::Counting::new(heap());
+    let owner = blaze_own::Erased::new(&counting);
+    assert!(read(b"{items: [[sku qty]; [A1", Limits::SHIPPED, owner.handle()).is_err());
+    assert!(counting.allocations() > 0);
+    counting.check().unwrap();
+}

@@ -542,3 +542,27 @@ fn dictionary_rehash_preserves_existing_keys_and_skips_nulls() {
     let read = read_stream(bytes.as_slice(), alloc).unwrap();
     assert_rows(&read.batches[0], &batch);
 }
+
+#[test]
+fn dictionary_buffers_end_with_the_writer_and_reader() {
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
+    let alloc = &counting;
+    {
+        let fields = [Field::new("name", Type::One(Scalar::Dict), false)];
+        let mut values = Texts::new_in(alloc);
+        values.push("one");
+        let column = Column::dict([Some(0)], values, alloc).unwrap();
+        let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), alloc), Vec::from_iter_in([column], alloc)).unwrap();
+        let bytes = stream(&fields, &[], &[batch], alloc).unwrap();
+        let live = counting.live();
+        {
+            let mut reader = StreamReader::new(alloc);
+            let mut batches = Vec::new_in(alloc);
+            reader.read(bytes.as_slice(), &mut batches).unwrap();
+            assert!(reader.fields().is_none());
+            assert_eq!(batches.len(), 1);
+        }
+        assert_eq!(counting.live(), live);
+    }
+    counting.check().unwrap();
+}
