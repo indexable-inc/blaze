@@ -62,10 +62,13 @@ Use `i32`, `u32`, `i64`, `u64`, `f32` or `f64` for arguments and results. JavaSc
 result as unsigned. Integer arithmetic uses release overflow rules.
 
 This target accepts one self-contained source file with scalar operations, direct calls,
-branches and loops. When a function loads or stores integers through an address, the module
-exports a growable `memory` starting at 64 KiB. Addresses outside Wasm32 or the current
-memory trap. Stack allocations that survive optimization, host imports, packages and WASI
-are unsupported.
+branches and loops. Host imports, packages, thread-local storage, function pointers and
+WASI are unsupported.
+
+Functions that use memory share a growable `memory` export. Use its first 64 KiB for host
+buffers. Blaze reserves the rest of the initial memory for stack frames, constants and
+globals. The stack has a 1 MiB limit when present. Stack exhaustion and accesses outside
+Wasm32 or the current memory trap. A new call starts with a fresh stack after a trap.
 
 ## Run a program from GitHub
 

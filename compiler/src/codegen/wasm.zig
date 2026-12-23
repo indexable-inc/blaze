@@ -81,10 +81,15 @@ pub const Signature = struct {
     result: ssa.IrType,
     signed_mask: u64 = 0,
 
-    fn encode(s: Signature, out: *Writer) !void {
+    fn internal(f: *const ssa.Function) Signature {
+        return .{ .params = f.signature().params, .result = f.ret_type };
+    }
+
+    fn encode(s: Signature, out: *Writer, stack: bool) !void {
         try out.byte(0x60);
-        try out.uleb(try size(s.params.len));
+        try out.uleb(try size(s.params.len + @intFromBool(stack)));
         for (s.params) |p| try out.byte(try valueType(p));
+        if (stack) try out.byte(0x7e);
         try out.byte(@intFromBool(s.result != .void));
         if (s.result != .void) try out.byte(try valueType(s.result));
     }
@@ -106,7 +111,7 @@ pub const Signature = struct {
         return wrap;
     }
 
-    fn wrapper(s: Signature, out: *Writer, id: u32, f: *const ssa.Function) !void {
+    fn wrapper(s: Signature, out: *Writer, id: u32, f: *const ssa.Function, stack: bool) !void {
         try out.byte(0); // no locals
         for (s.params, 0..) |p, i| {
             try out.byte(0x20); // local.get
@@ -114,12 +119,91 @@ pub const Signature = struct {
             if (p == f.param_types[i]) continue;
             if (p.isFloat()) try out.reinterpret(p, f.param_types[i]) else try out.byte(if (s.signed(i)) 0xac else 0xad);
         }
+        if (stack) {
+            try out.byte(0x42);
+            try out.sleb(Layout.page);
+        }
         try out.byte(0x10); // call
         try out.uleb(id);
         if (s.result != f.ret_type) {
             if (s.result.isFloat()) try out.reinterpret(f.ret_type, s.result) else try out.byte(0xa7);
         }
         try out.byte(0x0b);
+    }
+};
+
+/// Page zero remains available for host buffers. The internal ABI passes
+/// each frame base by value, so traps cannot leak stack space across calls.
+pub const Layout = struct {
+    pub const page = 65536;
+    pub const stack_limit = page + 1024 * 1024;
+    pages: u32 = 0,
+    stack_align: u32 = 0,
+    rodata: u32 = 0,
+    globals: u32 = 0,
+
+    pub fn stack(l: Layout) bool {
+        return l.stack_align != 0;
+    }
+
+    fn plan(m: *const ssa.Module) !Layout {
+        if (m.vtable_entries.items.len != 0 or m.threads.size != 0 or m.sections.items.len != 0) return error.UnsupportedWasmData;
+        if (!ssa.Module.validGlobalAlignment(m.globals_alignment) or m.rodata_alignment == 0 or
+            !std.math.isPowerOfTwo(m.rodata_alignment) or m.rodata_alignment > page) return error.InvalidWasmAlignment;
+        var l: Layout = .{};
+        var memory = m.rodata.items.len != 0 or m.globals.items.len != 0;
+        for (m.functions.items) |*f| {
+            if (f.machine != null) return error.UnsupportedWasmFunction;
+            if (f.param_count > f.param_types.len) return error.InvalidWasmSignature;
+            for (f.insts.items(.op), f.insts.items(.rhs)) |op, rhs| {
+                if (op == .stack_alloc) {
+                    if (rhs == 0 or !std.math.isPowerOfTwo(rhs) or rhs > page) return error.InvalidWasmAlignment;
+                    l.stack_align = @max(l.stack_align, rhs);
+                }
+                memory = memory or op.accessWidth() != 0 or op == .global_addr or op == .str_ptr;
+            }
+        }
+        l.rodata = if (l.stack()) stack_limit else page;
+        const end = @as(u64, l.rodata) + try size(m.rodata.items.len);
+        l.globals = try size(std.mem.alignForward(u64, end, m.globals_alignment));
+        const limit = @as(u64, l.globals) + try size(m.globals.items.len);
+        if (limit > 1 << 32) return error.WasmTooLarge;
+        if (memory or l.stack()) l.pages = @intCast((limit + page - 1) / page);
+        return l;
+    }
+
+    pub fn address(base: u32, bytes: []const u8, offset: u32, len: u32) !u32 {
+        if (offset > bytes.len or len > bytes.len - offset) return error.InvalidDataPointer;
+        return std.math.add(u32, base, offset) catch error.InvalidDataPointer;
+    }
+
+    fn segment(w: *Writer, base: u32, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        try w.slice(&.{ 0, 0x41 }); // active segment, i32.const
+        try w.sleb(@as(i32, @bitCast(base)));
+        try w.byte(0x0b);
+        try w.vector(bytes);
+    }
+
+    fn data(l: Layout, w: *Writer, m: *const ssa.Module) !void {
+        const ro = m.rodata.items;
+        const rw = m.globals.items;
+        try w.uleb(@as(u32, @intFromBool(ro.len != 0)) + @intFromBool(rw.len != 0));
+        try segment(w, l.rodata, ro);
+        try segment(w, l.globals, rw);
+        // Relocate the emitted copy. The same module may be emitted again.
+        const start = w.bytes.items.len - rw.len;
+        var next: usize = 0;
+        for (m.data_pointers.items) |p| {
+            if (p.at < next or p.at % 8 != 0 or @as(usize, p.at) + 8 > rw.len) return error.InvalidDataPointer;
+            const value = switch (p.target) {
+                .rodata => |offset| try address(l.rodata, ro, offset, 0),
+                .global => |offset| try address(l.globals, rw, offset, 0),
+                .external, .function => return error.UnsupportedWasmData,
+            };
+            std.mem.writeInt(u64, w.bytes.items[start + p.at ..][0..8], value, .little);
+            next = @as(usize, p.at) + 8;
+        }
     }
 };
 
@@ -133,19 +217,11 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
     if (signatures.len != 0 and signatures.len != exports.len) return error.InvalidWasmSignature;
     if (module.extern_syms.items.len != 0) return error.UnresolvedWasmExternal;
     var count = try size(functions.len);
-    var memory = false;
-    for (functions) |*f| {
-        if (f.machine != null) return error.UnsupportedWasmFunction;
-        if (f.param_count > f.param_types.len) return error.InvalidWasmSignature;
-        if (!memory) for (f.insts.items(.op)) |op| {
-            if (op.accessWidth() != 0) {
-                memory = true;
-                break;
-            }
-        };
-    }
+    const layout = try Layout.plan(module);
+    const memory = layout.pages != 0;
 
-    var wrappers: std.ArrayList(u32) = .empty;
+    const Wrapper = struct { id: u32, sig: Signature };
+    var wrappers: std.ArrayList(Wrapper) = .empty;
     defer wrappers.deinit(a);
     var names: std.StringHashMapUnmanaged(void) = .empty;
     defer names.deinit(a);
@@ -162,8 +238,9 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
         if ((try names.getOrPut(a, name)).found_existing) return error.DuplicateWasmExport;
         try table.vector(name);
         try table.byte(0); // function
-        if (signatures.len != 0 and try signatures[i].needsWrapper(&functions[i])) {
-            try wrappers.append(a, @intCast(i));
+        const sig = if (signatures.len == 0) Signature.internal(&functions[i]) else signatures[i];
+        if (try sig.needsWrapper(&functions[i]) or layout.stack()) {
+            try wrappers.append(a, .{ .id = @intCast(i), .sig = sig });
             try table.uleb(count);
             count = std.math.add(u32, count, 1) catch return error.WasmTooLarge;
         } else try table.uleb(@intCast(i));
@@ -176,17 +253,15 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
     try out.slice("\x00asm\x01\x00\x00\x00");
     // One type per function keeps the two index spaces identical.
     try payload.uleb(count);
-    for (functions) |*f| {
-        const sig: Signature = .{ .params = f.signature().params, .result = f.ret_type };
-        try sig.encode(&payload);
-    }
-    for (wrappers.items) |id| try signatures[id].encode(&payload);
+    for (functions) |*f| try Signature.internal(f).encode(&payload, layout.stack());
+    for (wrappers.items) |wrap| try wrap.sig.encode(&payload, false);
     try out.section(1, &payload);
     try payload.uleb(count);
     for (0..count) |i| try payload.uleb(@intCast(i));
     try out.section(3, &payload);
     if (memory) {
-        try payload.slice(&.{ 1, 0, 1 }); // one growable memory, initially 64 KiB
+        try payload.slice(&.{ 1, 0 });
+        try payload.uleb(layout.pages);
         try out.section(5, &payload);
     }
     try out.section(7, &table);
@@ -196,15 +271,19 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
     try payload.uleb(count);
     for (functions) |*f| {
         body.bytes.clearRetainingCapacity();
-        try @import("wasm_body.zig").write(a, &body, module, f);
+        try @import("wasm_body.zig").write(a, &body, module, f, layout);
         try payload.vector(body.bytes.items);
     }
-    for (wrappers.items) |id| {
+    for (wrappers.items) |wrap| {
         body.bytes.clearRetainingCapacity();
-        try signatures[id].wrapper(&body, id, &functions[id]);
+        try wrap.sig.wrapper(&body, wrap.id, &functions[wrap.id], layout.stack());
         try payload.vector(body.bytes.items);
     }
     try out.section(10, &payload);
+    if (module.globals.items.len != 0 or module.rodata.items.len != 0 or module.data_pointers.items.len != 0) {
+        try layout.data(&payload, module);
+        try out.section(11, &payload);
+    }
     return out.bytes.toOwnedSlice(a);
 }
 
@@ -319,4 +398,64 @@ test "wasm memory guards wide addresses and reserves the export only for memory 
     try std.testing.expectEqual(2, std.mem.count(u8, bytes, "\x56\x04\x40\x00\x0b"));
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x33\x01\x03") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
+}
+
+test "wasm nested frames pass the next aligned base privately and check exhaustion" {
+    const a = std.testing.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var outer = try ssa.SsaBuilder.init(a, "outer", &.{}, .u64);
+    defer outer.deinit();
+    outer.switchToBlock(try outer.createBlock());
+    const slot = try outer.stackAlloc(8, 8);
+    try outer.store64(slot, try outer.constU64(40), 0);
+    const result = try outer.call(1, .u64, &.{});
+    try outer.ret(try outer.add(try outer.load64(slot, 0), result));
+    _ = try m.addFunction(a, try outer.finish());
+    var inner = try ssa.SsaBuilder.init(a, "inner", &.{}, .u64);
+    defer inner.deinit();
+    inner.switchToBlock(try inner.createBlock());
+    const local = try inner.stackAlloc(8, 32);
+    try inner.store64(local, try inner.constU64(2), 0);
+    try inner.ret(try inner.load64(local, 0));
+    _ = try m.addFunction(a, try inner.finish());
+    const bytes = try emit(a, &m, &.{"outer"});
+    defer a.free(bytes);
+    // 8-byte caller plus alignment padding before the call to inner.
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x20\x00\x42\x20\x7c\x10\x01") != null);
+    // The export wrapper takes no stack argument and starts at 65536.
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "\x00\x42\x80\x80\x04\x10\x00\x0b"));
+    const f = &m.functions.items[1];
+    const id = std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?;
+    f.insts.items(.lhs)[id] = Layout.stack_limit - Layout.page + 1;
+    try std.testing.expectError(error.WasmFrameTooLarge, emit(a, &m, &.{"outer"}));
+    f.insts.items(.rhs)[id] = 0;
+    try std.testing.expectError(error.InvalidWasmAlignment, emit(a, &m, &.{"outer"}));
+}
+
+test "wasm data segments relocate static addresses without mutating the module" {
+    const a = std.testing.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const offset = try m.addRodata(a, "hi");
+    const slot = try m.addGlobal(a, &@as([16]u8, @splat(0)), 16);
+    try m.addDataPointer(a, .{ .at = slot, .target = .{ .rodata = offset + 1 } });
+    try m.addDataPointer(a, .{ .at = slot + 8, .target = .{ .global = slot } });
+    var b = try ssa.SsaBuilder.init(a, "read", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const chars = try b.strPtr(offset, 2);
+    const address = try b.load64(try b.globalAddr(slot), 0);
+    try b.ret(try b.add(try b.load8(chars, 0), try b.load8(address, 0)));
+    _ = try m.addFunction(a, try b.finish());
+    const bytes = try emit(a, &m, &.{"read"});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x00\x41\x80\x80\x04\x0b\x02hi") != null);
+    try std.testing.expectEqual(Layout.page + 1, std.mem.readInt(u64, bytes[bytes.len - 16 ..][0..8], .little));
+    try std.testing.expectEqual(Layout.page + 16 + slot, std.mem.readInt(u64, bytes[bytes.len - 8 ..][0..8], .little));
+    try std.testing.expect(std.mem.allEqual(u8, m.globals.items, 0));
+    m.data_pointers.items[0].target = .{ .rodata = 3 };
+    try std.testing.expectError(error.InvalidDataPointer, emit(a, &m, &.{"read"}));
+    m.data_pointers.items[0].target = .{ .function = 0 };
+    try std.testing.expectError(error.UnsupportedWasmData, emit(a, &m, &.{"read"}));
 }
