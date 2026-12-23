@@ -769,8 +769,10 @@ test "rust.facts an edited body with calls of procedural macros says the same as
         .{ "{ 3 }", "{ made!(X); let m::build!(y) = 3; let z: m::build!(u8) = y; z }", true },
         // It says no.
         .{ "{ 3 }", "{ m::broken!{} }", true },
-        // An item that a macro replaces, and a derive.
-        .{ "{ 3 }", "{ #[m::wrap] struct A; 3 }", false },
+        // An item that a macro replaces.
+        .{ "{ 3 }", "{ #[m::wrap] struct A; 3 }", true },
+        // A derive, also in front of the macro that replaces the item: the crate has lists of these.
+        .{ "{ 3 }", "{ #[derive(m::Show)] #[m::wrap] struct A; 3 }", false },
         .{ "{ 3 }", "{ #[derive(m::Show)] struct A; 3 }", false },
         .{ "{ 3 }", "{ m::build!{ #[derive(m::Show)] struct A; } 3 }", false },
     }) |case| {

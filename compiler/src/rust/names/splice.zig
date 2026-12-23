@@ -376,8 +376,8 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     }
     try c.endImports();
     var named = c.table.named.keyIterator();
-    // The impls of a crate count once a path names it.
-    while (named.next()) |root| if (!c.loads(root.owner())) return error.NotSpliced;
+    // The impls of a crate count once a path names it. One with procedural macros gives nothing but those.
+    while (named.next()) |root| if (!c.loads(root.owner()) and !c.home(root.*).procedural) return error.NotSpliced;
     for (added.items) |d| if (c.row(d).kind == .module) try c.scoped(d);
     try nested.appendSlice(keep, added.items);
     if (added.items.len != 0 or gone.items.len != 0) try relink(keep, a, c, added.items, gone.items);

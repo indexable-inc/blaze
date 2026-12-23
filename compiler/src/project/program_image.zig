@@ -397,7 +397,7 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
         .{ .lib = same ++ " pub fn new()->i32 {part::inner()}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "struct In; 3}", .edited = null },
         .{ .lib = head ++ "One(1)" ++ tail ++ "3", .edited = null },
-        .{ .edited = null },
+        .{ .edited = 1 },
     };
     var steps: [rows.len]Step = undefined;
     for (&steps, rows) |*to, x| to.* = .{ .lib = x.lib, .part = x.part, .main = x.main, .edited = x.edited };
@@ -635,10 +635,10 @@ test "rust.reuse types, traits and impls in an edited body count everywhere" {
         .{ .lib = comptime blk: {
             @setEvalBranchQuota(20_000);
             break :blk std.fmt.comptimePrint("{s}{s}1}}\npub fn asks()->i32 {{1}}\npub fn last()->i32 {{3}}\npub fn hides()->impl part::Of {{struct Own; impl part::Of for Own {{fn of(&self)->i32 {{1}}}} Own}}\npub fn user()->i32 {{part::All::all(&hides())}}", .{ head, body });
-        }, .part = part, .edited = null, .faults = false },
+        }, .part = part, .edited = 3, .faults = false },
         // A method in one of them is edited by itself, and a new function has types but no impls.
-        .{ .lib = at("struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1", "1", "3"), .part = part, .edited = 3, .faults = false },
-        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 4, .faults = false },
+        .{ .lib = at("struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1", "1", "3"), .part = part, .edited = 2, .faults = false },
+        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 3, .faults = false },
         .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1}", .part = part, .edited = null, .faults = false },
     });
 }
