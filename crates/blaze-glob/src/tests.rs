@@ -388,6 +388,29 @@ fn a_walk_is_glob_s() {
 }
 
 #[test]
+fn glob_edges_distinguish_component_and_block_boundaries() {
+    let storage = Erased::new(Root::default());
+    let a = storage.handle();
+    let path = WalkPath { text: cap::String::new(), drive_len: 0, id: 0, edges: Some(cap::BTreeMap::new()) };
+    let mut path = LinearGuard::new(path, move |p| p.drop_with(a));
+    with alloc = a {
+        let root = path.prefix();
+        path.descend(root, "abcdefghijklmnop").unwrap();
+        let parent = path.prefix();
+        path.descend(parent, "q").unwrap();
+        let two = path.id;
+        path.descend(root, "abcdefghijklmnopq").unwrap();
+        assert_ne!(two, path.id);
+        path.descend(root, "abcdefghijklmnoé").unwrap();
+        let unicode = path.id;
+        path.descend(root, "abcdefghijklmnoê").unwrap();
+        assert_ne!(unicode, path.id);
+        path.descend(root, "abcdefghijklmnoé").unwrap();
+        assert_eq!(unicode, path.id);
+    };
+}
+
+#[test]
 fn separated_globstars_expand_each_directory_once_per_position() {
     let tree = Mem::of(&[
         "/a/", "/a/a/", "/a/a/a/", "/a/a/a/b/", "/a/a/a/b/b/",
