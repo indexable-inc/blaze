@@ -1,7 +1,7 @@
 //! Only real control flow counts, including unwinding and coroutine cancellation.
 const std = @import("std");
-const g = @import("../../flow/graph.zig");
-const ty = @import("../../types/ty.zig");
+const g = @import("graph.zig");
+const ty = @import("../types/ty.zig");
 
 pub fn global(op: g.Operand) bool {
     return op == .constant and op.constant.value == .static;
@@ -65,7 +65,7 @@ pub fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {
     };
 }
 
-pub const Filter = @import("../../map.zig").Map(@import("../../body/hir.zig").Origin, void);
+pub const Filter = @import("../map.zig").Map(@import("../body/hir.zig").Origin, void);
 
 fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
     const r = block.statements;

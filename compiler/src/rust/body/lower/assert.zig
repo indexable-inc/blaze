@@ -27,7 +27,7 @@ pub fn body(b: anytype, arg: I, target: ids.Def) Error!h.Expr {
     }
     if (!check) return b.expr(arg);
     if (failed == ids.Def.none) return error.MissingDefinition;
-    const source = @import("../../world/extent.zig").expressionText(b.a, tree, b.names.view(b.buffer), arg) catch |err| {
+    const source = @import("../../names/extent.zig").expressionText(b.a, tree, b.names.view(b.buffer), arg) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.ExpressionSyntax;
     };

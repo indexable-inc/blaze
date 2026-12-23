@@ -2806,6 +2806,8 @@ test "rust.body anonymous parameters are independent and inferred at the call" {
     cases.in.implied_by = "Pool";
     cases.row("fn f(){let _=make::<u8>();} fn make<A>()->Pool<u8,A>{loop{}}", .unsatisfied_bound);
     try cases.end();
+}
+
 test "rust.names found names leave scoped names and pattern bindings alone" {
     var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = " #[lang=\"sized\"] trait Sized{}" };
     table.row("fn f()->u8{let n=3u8;n} mod a{pub const n:bool=true;}", null);
@@ -2915,6 +2917,8 @@ test "rust.names found names consider std and direct dependencies together" {
         try std.testing.expectEqual(@as(usize, @intFromBool(case.missing or case.paths.len != 0)), root.faults().len);
         try std.testing.expectEqual(case.searched, root.discovery.?.index != null);
         for (case.paths) |path| try std.testing.expect(std.mem.indexOf(u8, root.faults()[0].text, path) != null);
+}
+
 test "rust.names the writer's edition and resolved crate decide which macros may run" {
     const t = std.testing;
     const Fake = @import("../names/proc.zig").Fake;

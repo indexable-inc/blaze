@@ -114,6 +114,8 @@ test "rust.reuse changing a declared bound rechecks just the headers that inheri
     const again: Run = try .of(a, start ++ "B" ++ rest, try first.left(a, &.{}));
     try t.expectEqual(0, again.status);
     try t.expectEqualStrings("named unnamed", again.bodies);
+}
+
 test "rust.reuse Blaze checks a found name again when a second item appears and disappears" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

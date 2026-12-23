@@ -17,7 +17,7 @@ pub fn evaluate(q: *Worker, owner: ids.Def, function: T, result: T, value: @impo
     const place = q.column(owner, .place);
     const body = switch (value) {
         .scalar => |scalar| try call.body(a, queue.ts, owner, result, scalar, .{ .place = place, .token = q.src(owner, place).tree.token(place.node) }),
-        .list => |list| try @import("../flow/build/mod.zig").constantList(a, queue.ts, q, list.h, list.t, list.i, call),
+        .list => |list| try @import("../flow/stored.zig").constantList(a, queue.ts, q, @ptrCast(@alignCast(list.h)), @ptrCast(@alignCast(list.t)), list.i, call),
     };
     const stored = try Stored.of(a, a, a, body, &.{});
     const prior = .{ queue.out.fault, queue.out.flow_site, queue.out.step, queue.out.constant };

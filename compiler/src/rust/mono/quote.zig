@@ -12,7 +12,7 @@ const stored = @import("../body/stored.zig");
 
 const effect = @import("../effect.zig");
 const effects = @import("effects/reach.zig");
-const Filter = @import("effects/flow.zig").Filter;
+const Filter = @import("../flow/effects.zig").Filter;
 
 pub const Call = struct { def: Def, args: T, resolution: typed.Resolution, path: []const u8 };
 const Quote = struct { text: []const u8, entries: []const Call = &.{} };
@@ -39,7 +39,7 @@ pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
         if (tree.tag(body) != .lit) return error.InvalidIntrinsic;
         return builtin.decode(queue.scratch, view, @backingInt(tree.token(body)));
     }
-    return @import("../world/extent.zig").expressionText(queue.scratch, tree, view, body);
+    return @import("../names/extent.zig").expressionText(queue.scratch, tree, view, body);
 }
 
 pub fn calls(queue: *Queue, t: T) anyerror![]const Call {

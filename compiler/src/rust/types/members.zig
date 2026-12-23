@@ -252,7 +252,7 @@ pub fn checkFields(s: anytype, goal: T, failed: ?*?Failure) anyerror!solver.Resu
     const normal = try s.normalize(&base);
     if (normal.status != .yes) return normal;
     if (s.ts.tag(base) == .infer) return solver.ambiguous;
-    const visible = try reflectable(s.ts, s.q, base) orelse {
+    const visible = try reflectable(s.ts, s.q, base, null) orelse {
         for (s.ts.items(s.env)) |fact| if (fact.term() == goal) return solver.yes;
         return if (s.ts.flags(goal).has_infer) solver.ambiguous else solver.no(goal);
     };

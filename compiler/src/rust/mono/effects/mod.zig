@@ -32,7 +32,7 @@ const Sink = struct {
                 if (rule == .code_run) self.bits |= try @import("reach.zig").instanceRow(queue, f.def, f.args);
             }
         }
-        try @import("flow.zig").scan(self.a, work.body.?, self);
+        try @import("../../flow/effects.zig").scan(self.a, work.body.?, self);
         const hooks = work.assertions orelse return;
         var it = hooks.valueIterator();
         while (it.next()) |key| {

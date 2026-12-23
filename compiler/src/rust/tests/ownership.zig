@@ -735,6 +735,8 @@ test "rust.ownership a match arm can take the same lock again" {
         \\    }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 37);
+}
+
 test "rust.ownership text keeps typed holes and a constant template without allocation" {
     const lib = base ++
         \\pub mod pre { pub mod rust_2024 {} }
@@ -796,6 +798,8 @@ test "rust.ownership a code argument runs once and exposes its expression" {
         \\
     ++ entry;
     try programs.expectAcross(lib, src, .{ .rust2024, .blaze2027 }, 37);
+}
+
 test "rust.ownership omitted exits call the user's Try implementation" {
     var rows: programs.Rows = .{};
     const check =

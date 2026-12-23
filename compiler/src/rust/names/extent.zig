@@ -1,7 +1,7 @@
 //! Which tokens an item takes in its buffer. A tree node knows only its first one.
 const std = @import("std");
 const tree = @import("../syntax/tree.zig");
-const tt = @import("../names/tt.zig");
+const tt = @import("tt.zig");
 const parse = @import("../syntax/parse.zig");
 const A = std.mem.Allocator;
 

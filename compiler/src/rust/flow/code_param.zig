@@ -7,7 +7,7 @@ const g = @import("graph.zig");
 const ty = @import("../types/ty.zig");
 const Map = @import("../map.zig").Map;
 const order = @import("order.zig");
-const effects = @import("../mono/effects/flow.zig");
+const effects = @import("effects.zig");
 const Fault = @import("fault.zig").Fault;
 
 fn writes(b: *const g.Body, place: g.Place) bool {

@@ -1085,7 +1085,7 @@ pub fn Context(comptime Q: type) type {
             const i = @backingInt(e);
             if (c.success_body == null or !@import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[i]))) return false;
             const output = try c.table.resolve(c.output);
-            if (output == .unit) return false;
+            if (output == ty.Term.unit) return false;
             const flags = c.ts.flags(output);
             if (flags.has_param or flags.has_infer or flags.has_placeholder or flags.has_err) return false;
             const tr = c.q.lang(.Try) orelse return false;

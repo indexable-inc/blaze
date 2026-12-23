@@ -25,7 +25,8 @@ fn marked(q: anytype, d: Def) bool {
 
 pub const Input = union(enum) {
     scalar: @import("../types/query.zig").Literal,
-    list: struct { h: *const @import("../body/hir.zig").Body, t: *const @import("../body/typed.zig").Typed, i: usize },
+    /// The list `i` in a body and its types: a `hir.Body` and a `typed.Typed`, which are above this part.
+    list: struct { h: *const anyopaque, t: *const anyopaque, i: usize },
 };
 
 pub const Kind = enum { text, list, number };
@@ -81,7 +82,7 @@ fn validate(q: anytype, d: Def) Error!Constructor {
     if (param == .array) {
         const len = q.types.get(param.array.len);
         if (g.own.len != 1 or g.own[0].sort != .const_ or len != .ct_param or len.ct_param.index != g.start or
-            try q.typeOf(g.own[0].def) != .usize) return q.fail(d, signature);
+            try q.typeOf(g.own[0].def) != ty.Ty.prim(.usize)) return q.fail(d, signature);
         return .{ .owner = k.adt.def, .kind = .list };
     }
     if (g.own.len != 0) return q.fail(d, signature);
