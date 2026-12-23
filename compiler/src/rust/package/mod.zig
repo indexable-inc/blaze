@@ -136,7 +136,7 @@ fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
     return .{ .roots = roots, .dir = dir, .patches = &.{}, .profile = try ws.profileOf(a, c.io, dir) };
 }
 
-fn readLock(a: A, io: std.Io, dir: S) !Lock {
+pub fn readLock(a: A, io: std.Io, dir: S) !Lock {
     const file = try std.fs.path.join(a, &.{ dir, "Cargo.lock" });
     const src = std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(32 << 20)) catch |err| switch (err) {
         error.FileNotFound => return .{},
