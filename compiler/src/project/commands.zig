@@ -119,6 +119,10 @@ const Records = struct {
         const several = for (chosen.items) |i| {
             if (!std.mem.eql(u8, units[i].package.dir, first)) break true;
         } else false;
+        if (x.o.reached and chosen.items.len > 1 and !several and x.o.tests) {
+            try w.writeAll("--graphs --reached needs one test target. Select it with --bin NAME.\n");
+            return null;
+        }
         if (several and x.o.graphs) {
             try w.writeAll("the lines of --graphs do not say which crate they are of; name the directory of one member\n");
             return null;
@@ -453,6 +457,8 @@ pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,
     graphs: bool = false,
+    /// Follow references to bodies outside the selected crate.
+    reached: bool = false,
     /// Beside the default ones.
     features: []const S = &.{},
     all_features: bool = false,
@@ -468,6 +474,8 @@ pub const WorldOptions = struct {
             const arg = args[i];
             if (std.mem.eql(u8, arg, "--graphs")) {
                 o.graphs = true;
+            } else if (std.mem.eql(u8, arg, "--reached")) {
+                o.reached = true;
             } else if (std.mem.eql(u8, arg, "--tests")) {
                 o.tests = true;
             } else if (std.mem.eql(u8, arg, "--all-features")) {
@@ -488,7 +496,7 @@ pub const WorldOptions = struct {
             }
         }
         o.features = features.items;
-        return if (o.dir.len == 0) null else o;
+        return if (o.dir.len == 0 or (o.reached and !o.graphs)) null else o;
     }
 };
 
@@ -497,10 +505,10 @@ test "project.commands what blaze world is asked" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--graphs", "--bin", "p", "--features", "c" })).?;
-    try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .features = &.{ "a", "b", "c" } }, o);
+    const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--reached", "--graphs", "--bin", "p", "--features", "c" })).?;
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .reached = true, .features = &.{ "a", "b", "c" } }, o);
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true, .tests = true }, (try WorldOptions.parse(a, &.{ "--all-features", "--tests", "x" })).?);
-    for ([_][]const S{ &.{}, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
+    for ([_][]const S{ &.{}, &.{ "x", "--reached" }, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
 }
 
 /// One crate of a package, or of each member of a workspace, as records for a database, see `rust/world/`. All of it is written even where something is wrong
@@ -522,7 +530,7 @@ pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
     for (asking.units, 0..) |i, n| {
         const unit = l.package.plan.units[i];
         if (o.graphs) {
-            try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[i].?, l.db, out);
+            try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[i].?, l.db, if (o.reached) w else null, out);
             continue;
         }
         const records = try asking.asked[n].made;
@@ -1664,4 +1672,92 @@ test "rust.session a program that needs a system library that is not here is ref
     out.clearRetainingCapacity();
     try report.without(&out.writer, try names.without(a, &.{root}));
     try t.expectEqualStrings("checked without x >= 2 (for `x_sys`), y (for `x_sys`): not on this machine, so their versions and link lines are not known, and no program can be built\n", out.written());
+}
+
+test "rust.world reached bodies through library and path calls" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\nbridge={path='../bridge'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    // Only the caller can see both the generic function and the impls for X and Y.
+    try tmp.dir.createDirPath(t.io, "bridge/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bridge/Cargo.toml", .data = "[package]\nname='bridge'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bridge/src/lib.rs", .data =
+        \\pub fn equal<T: PartialEq>(a: &T, b: &T) -> bool { a.eq(b) }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
+        \\pub fn same(x: u8) -> u8 { x }
+        \\pub fn mapped(x: Option<u8>) -> Option<u8> { x.map(|v| dep::same(v)) }
+        \\pub fn pos(xs: &[u8]) -> Option<usize> { xs.iter().position(|v| *v == 1) }
+        \\pub fn each(xs: &[u8]) { for (i, x) in xs.iter().enumerate() { let _ = (i,x); } }
+        \\pub fn own(a: dep::X, b: dep::X) -> bool { bridge::equal(&a, &b) }
+        \\pub fn other(a: dep::Y, b: dep::Y) -> bool { bridge::equal(&a, &b) }
+        \\pub fn promoted() -> &'static u8 { &dep::TWO }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data =
+        \\pub struct X(pub u8);
+        \\impl Drop for X { fn drop(&mut self) { self.0 = 0; } }
+        \\impl PartialEq for X { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+        \\pub fn same(v: u8) -> u8 { v + ONE }
+        \\pub const ONE: u8 = 1;
+        \\pub struct Y(pub u8);
+        \\impl PartialEq for Y { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+        \\pub const TWO: u8 = 2;
+        \\pub fn unused() {}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const lease = try pool.acquirePool(t.io, 2);
+    defer lease.release();
+    const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
+    // CI supplies rust-src on Linux. Other hosts can use the command's pinned copy.
+    const source = if (named) |dir| try Io.Dir.cwd().realPathFileAlloc(t.io, dir, a) else blk: {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        const dir = try session.pinned(a);
+        Io.Dir.cwd().access(t.io, dir, .{}) catch |err| {
+            if (err == error.FileNotFound and builtin.os.tag != .linux) return error.SkipZigTest;
+            return err;
+        };
+        break :blk dir;
+    };
+    var lib = try Library.open(a, general, t.io, source, .to(checked.triple()), null, lease.pool);
+    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+    defer lib.close();
+    var errors = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{errors.written()});
+    var asking: Records = .{ .o = &.{ .dir = root, .graphs = true, .reached = true } };
+    const l = try load(a, t.io, &lib, root, checked, lease.pool, &errors.writer, .{ .from = .fresh, .depth = .flow, .goal = .main, .records = &asking });
+    try report.flat(a, &errors.writer, l.dir, l.report);
+    try t.expectEqual(0, l.report.status());
+    try t.expectEqual(1, asking.units.len);
+    const c = l.package.plan.built[asking.units[0]].?;
+    var first: ?S = null;
+    for (0..2) |_| {
+        var output = Io.Writer.Allocating.init(a);
+        try @import("../rust/world/graphs.zig").Graphs.write(a, c, l.db, &errors.writer, &output.writer);
+        if (first) |bytes| try t.expectEqualStrings(bytes, output.written());
+        first = output.written();
+    }
+    var seen: std.StringHashMapUnmanaged(bool) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, first.?, '\n');
+    while (lines.next()) |line| {
+        const row = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        const key = row.keys()[0];
+        const name = row.values()[0].string;
+        if (std.mem.eql(u8, name, "dep::X")) try t.expectEqualStrings("dep::<impl Drop for X>::drop", row.get("destructor").?.string);
+        const entry = try seen.getOrPut(a, name);
+        try t.expect(!entry.found_existing);
+        entry.value_ptr.* = row.contains("graph");
+        if (std.mem.eql(u8, key, "body")) try t.expect(entry.value_ptr.* or row.contains("why"));
+    }
+    try t.expect(!seen.contains("dep::unused"));
+    for ([_]S{ "crate::same", "dep::same", "dep::ONE", "dep::TWO", "dep::<impl PartialEq for Y>::eq", "bridge::equal", "dep::<impl Drop for X>::drop", "dep::<impl PartialEq for X>::eq", "core::option::<impl Option<T>>::map", "core::slice::iter::<impl Iterator for Iter<'a, T>>::position", "core::iter::adapters::enumerate::<impl Iterator for Enumerate<I>>::next", "core::slice::iter::<impl Iterator for Iter<'a, T>>::next" }) |name| {
+        errdefer std.debug.print("missing graph for {s}\n", .{name});
+        try t.expect(seen.get(name) orelse false);
+    }
 }
