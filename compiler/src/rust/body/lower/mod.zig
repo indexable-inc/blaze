@@ -62,6 +62,9 @@ pub const Choices = struct {
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
     widen: IdMap(Place, void) = .empty,
+    update_fields: IdMap(Place, ids.Symbol) = .empty,
+    rest_fields: IdMap(Place, ids.Symbol) = .empty,
+    methods: IdMap(Place, ids.Def) = .empty,
 };
 
 pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*Choices) Error!h.Body {
@@ -498,26 +501,90 @@ fn Builder(comptime Names: type) type {
             }
             return .{ .start = start, .len = @intCast(nodes.len) };
         }
+        const Member = struct {
+            name: []const u8,
+            child: u32,
+            written: usize,
+
+            fn before(_: void, left: @This(), right: @This()) bool {
+                return std.mem.lessThan(u8, left.name, right.name);
+            }
+        };
         // Children are indexed in layout order. A second row gives their
         // positions in source order so evaluating a literal preserves effects.
-        fn namedTuple(b: *B, comptime T: type, nodes: []const I, context: if (T == P) Pattern else void) Error!h.Range(T) {
-            const Entry = struct {
-                name: []const u8,
-                child: u32,
-                written: usize,
-
-                fn before(_: void, left: @This(), right: @This()) bool {
-                    return std.mem.lessThan(u8, left.name, right.name);
-                }
-            };
-            const entries = try b.a.alloc(Entry, nodes.len);
+        fn namedTuple(b: *B, comptime T: type, nodes: []const I, context: if (T == P) Pattern else void, rest: I) Error!h.Range(T) {
+            var labels: []const u8 = "";
+            if (T == P and rest != .none) {
+                const choices = b.choices orelse return error.PatternSyntax;
+                const slot = try choices.rest_fields.getOrPut(b.a, b.placeOf(rest));
+                if (!slot.found_existing) slot.value_ptr.* = .empty;
+                if (slot.value_ptr.* != .empty) labels = b.symbols.get(slot.value_ptr.*);
+            }
+            const entries = try b.a.alloc(Member, nodes.len + std.mem.count(u8, labels, ","));
             defer b.a.free(entries);
-            for (nodes, entries, 0..) |n, *entry, i| {
+            for (nodes, entries[0..nodes.len], 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
                 const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
                 entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };
             }
-            std.mem.sort(Entry, entries, {}, Entry.before);
+            var len = nodes.len;
+            if (T == P and labels.len != 0) {
+                var names = std.mem.tokenizeScalar(u8, labels, ',');
+                while (names.next()) |name| {
+                    for (entries[0..nodes.len]) |entry| {
+                        if (std.mem.eql(u8, entry.name, name)) break;
+                    } else {
+                        entries[len] = .{ .name = name, .child = @backingInt(try b.pushPat(rest, .wild)), .written = len };
+                        len += 1;
+                    }
+                }
+            }
+            return b.layoutTuple(T, entries[0..len]);
+        }
+        // Bind the written values before the base. Each inherited field
+        // projects from the same temporary, even if the base is a call.
+        fn recordUpdate(b: *B, i: I, x: @FieldType(t.Node, "expr_struct")) Error!h.Node {
+            const choices = b.choices orelse return error.ExpressionSyntax;
+            const names = choices.update_fields.get(b.placeOf(i)) orelse
+                return .{ .block = .{ .record_update = true, .stmts = .{}, .tail = .none, .labelled = false, .is_unsafe = false } };
+            const labels = b.symbols.get(names);
+            const given = try b.active(x.fields);
+            const entries = try b.a.alloc(Member, given.len + std.mem.count(u8, labels, ","));
+            defer b.a.free(entries);
+            const count: u32 = @intCast(given.len + 1);
+            const start = try reserve(h.Stmt, b.a, &b.stmts, count);
+            var base: h.Local = undefined;
+            for (0..count) |j| {
+                const last = j == given.len;
+                const at = if (last) x.base else b.tree().as(.expr_struct_field, given[j]).value;
+                const init = try b.expr(at);
+                const local = try b.addLocal(at, .empty, .temp);
+                const pattern = try b.pushPat(at, .{ .bind = .{ .local = local, .mode = .{}, .sub = .none } });
+                b.stmts.items[start + j] = .{ .let = .{ .pat = pattern, .ty = .none, .init = .of(init), .else_ = .none } };
+                if (last) {
+                    base = local;
+                } else {
+                    const label_id = b.text(b.tree().as(.expr_struct_field, given[j]).name);
+                    entries[j] = .{ .name = b.symbols.get(label_id), .child = @backingInt(try b.push(at, .{ .local = local })), .written = j };
+                }
+            }
+            var len = given.len;
+            var fields = std.mem.tokenizeScalar(u8, labels, ',');
+            while (fields.next()) |name| {
+                for (entries[0..given.len]) |entry| {
+                    if (std.mem.eql(u8, name, entry.name)) break;
+                } else {
+                    const value = try b.push(x.base, .{ .local = base });
+                    const field = try b.push(i, .{ .field = .{ .value = value, .name = try b.symbols.intern(name) } });
+                    entries[len] = .{ .name = name, .child = @backingInt(field), .written = len };
+                    len += 1;
+                }
+            }
+            const tail = try b.push(i, .{ .tuple = try b.layoutTuple(E, entries[0..len]) });
+            return .{ .block = .{ .record_update = true, .stmts = .{ .start = start, .len = count }, .tail = .of(tail), .labelled = false, .is_unsafe = false } };
+        }
+        fn layoutTuple(b: *B, comptime T: type, entries: []Member) Error!h.Range(T) {
+            std.mem.sort(Member, entries, {}, Member.before);
             const len: u32 = @intCast(entries.len);
             const start = try reserve(u32, b.a, &b.words, len);
             const order = if (T == E) try reserve(u32, b.a, &b.words, len) else 0;
@@ -590,8 +657,7 @@ fn Builder(comptime Names: type) type {
                 .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, context) } },
                 .pat_struct => |x| blk: {
                     if (x.path == .none) {
-                        if (x.rest == .yes) return error.PatternSyntax;
-                        break :blk .{ .tuple = try b.namedTuple(P, try b.active(x.fields), context) };
+                        break :blk .{ .tuple = try b.namedTuple(P, try b.active(x.fields), context, if (x.rest == .yes) i else .none) };
                     }
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
@@ -738,6 +804,9 @@ fn Builder(comptime Names: type) type {
             const mode = b.callMode(i, callee);
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
                 const late = @import("../../names/late.zig");
+                if (b.source().tokens.editionAt(@backingInt(b.tree().token(i))).isBlaze()) if (late.functionTarget(b.names, b.placeOf(x.callee))) |target| {
+                    if (try b.recordArguments(i, x.args, target, mode, 0)) |args| return args;
+                };
                 if (late.codeTarget(b.names, b.placeOf(x.callee))) |target| {
                     const nodes = try b.active(x.args);
                     const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
@@ -750,6 +819,114 @@ fn Builder(comptime Names: type) type {
             }
             return b.sequence(E, x.args, mode);
         }
+        fn methodArguments(b: *B, i: I, list: t.List) Error!h.Range(E) {
+            const mode = b.implicitMode(i);
+            if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
+                if (b.choices) |choices| if (choices.methods.get(b.placeOf(i))) |target| {
+                    if (try b.recordArguments(i, list, target, mode, 1)) |args| return args;
+                };
+            }
+            return b.sequence(E, list, mode);
+        }
+
+        // Only a resolved declaration can supply defaults. In particular,
+        // a function pointer with the same signature has no defaults.
+        fn recordArguments(b: *B, i: I, list: t.List, target: ids.Def, mode: t.Mode, receiver: u32) Error!?h.Range(E) {
+            const home = b.names.home(target);
+            const site = home.column(target, .place);
+            const tr = home.ast(site.buffer);
+            if (tr.tag(site.node) != .item_fn) return null;
+            const f = tr.as(.item_fn, site.node);
+            if (f.flags.is_extern or f.flags.variadic or f.params.len == 0) return null;
+            if (list.len >= f.params.len) {
+                for (b.tree().list(list)) |arg| {
+                    if (b.tree().tag(arg) == .expr_struct) break;
+                } else return null;
+            }
+            const all = try defs.active(b.a, home, site.buffer, tr.list(f.params));
+            const visible = all.len - tr.hidden(f, all);
+            if (receiver >= visible) return null;
+            const params = all[receiver..visible];
+            const nodes = try b.active(list);
+            if (nodes.len > params.len) return null;
+            var found = false;
+            for (params, 0..) |param, pos| {
+                const row = recordFields(home, site, param);
+                if (pos >= nodes.len) {
+                    if (row == null) return null;
+                    found = true;
+                } else if (row != null and b.tree().tag(nodes[pos]) == .expr_struct) found = true;
+            }
+            if (!found) return null;
+            const start = try reserve(u32, b.a, &b.words, @intCast(params.len));
+            for (params, 0..) |param, pos| {
+                const arg = if (pos < nodes.len) nodes[pos] else I.none;
+                const row = recordFields(home, site, param);
+                const value = if (f.flags.code_params and @import("../../names/late.zig").quotes(b.names, target, pos + receiver))
+                    try b.codeClosure(arg, target)
+                else if (row != null and (arg == .none or (b.tree().tag(arg) == .expr_struct and b.tree().as(.expr_struct, arg).path == .none)))
+                    try b.filledRecord(i, arg, row.?.home, row.?.site, row.?.fields)
+                else
+                    try b.passed(arg, mode, false);
+                b.words.items[start + pos] = @backingInt(value);
+            }
+            return .{ .start = start, .len = @intCast(params.len) };
+        }
+        const Crate = @import("../../names/crate.zig").Crate;
+        const RecordFields = struct { home: *const Crate, site: Place, fields: []const I };
+        fn recordFields(home: *const Crate, site: Place, param: I) ?RecordFields {
+            const tr = home.ast(site.buffer);
+            if (tr.tag(param) != .param) return null;
+            const ty = tr.as(.param, param).ty;
+            if (ty == .none) return null;
+            if (tr.tag(ty) == .ty_record)
+                return .{ .home = home, .site = site, .fields = tr.list(tr.as(.ty_record, ty).elems) };
+            if (tr.tag(ty) != .ty_path) return null;
+            const resolved = home.path(.{ .buffer = site.buffer, .node = tr.as(.ty_path, ty).path }) orelse return null;
+            if (resolved.unresolved != 0 or resolved.res != .def) return null;
+            const alias = resolved.res.def;
+            if (home.column(alias, .kind) != .type_alias) return null;
+            const place = home.column(alias, .place);
+            const source_crate = home.home(alias);
+            const tree_ = source_crate.ast(place.buffer);
+            if (tree_.tag(place.node) != .item_type) return null;
+            const item = tree_.as(.item_type, place.node);
+            if (item.ty == .none or tree_.tag(item.ty) != .ty_record) return null;
+            if (item.generics != .none and tree_.as(.generics, item.generics).params.len != 0) return null;
+            return .{ .home = source_crate, .site = place, .fields = tree_.list(tree_.as(.ty_record, item.ty).elems) };
+        }
+        fn filledRecord(b: *B, call_site: I, arg: I, home: anytype, site: Place, fields: []const I) Error!E {
+            const at = if (arg == .none) call_site else arg;
+            const given: []const I = if (arg == .none) &.{} else blk: {
+                const x = b.tree().as(.expr_struct, arg);
+                if (x.base != .none) return b.passed(arg, b.implicitMode(call_site), false);
+                break :blk try b.active(x.fields);
+            };
+            const entries = try b.a.alloc(Member, given.len + fields.len);
+            defer b.a.free(entries);
+            for (given, 0..) |node, j| {
+                const member = b.tree().as(.expr_struct_field, node);
+                const child_id = try b.expr(member.value);
+                entries[j] = .{ .name = b.symbols.get(b.text(member.name)), .child = @backingInt(child_id), .written = j };
+            }
+            var len = given.len;
+            const tr = home.ast(site.buffer);
+            defaults: for (fields) |field| {
+                const default = tr.as(.field, field).default;
+                if (default == .none) continue;
+                const field_label = home.symbol(site, tr.token(field));
+                for (given) |node| if (b.text(b.tree().as(.expr_struct_field, node).name) == field_label) continue :defaults;
+                const def = home.owners.get(.{ .buffer = site.buffer, .node = default }) orelse return error.MissingDefinition;
+                const p = try b.pathStore(.{ .base = .{ .res = .{ .def = def } }, .args = &.{}, .rest = &.{}, .parameter_default = true });
+                const child_id = try b.push(at, .{ .path = p });
+                entries[len] = .{ .name = b.symbols.get(field_label), .child = @backingInt(child_id), .written = len };
+                len += 1;
+            }
+            const value = try b.push(at, .{ .tuple = try b.layoutTuple(E, entries[0..len]) });
+            if (b.modes(call_site)) try b.passes.append(b.a, .{ .expr = value, .kind = .argument });
+            return value;
+        }
+
         /// `f(v, 0)` where the callee's crate says that the 0 is `f::<0>(v)`.
         fn legacyCall(b: *B, i: I, x: @FieldType(t.Node, "expr_call")) Error!?E {
             var buf: [16]u8 = undefined;
@@ -884,7 +1061,7 @@ fn Builder(comptime Names: type) type {
                     const callee = try b.expr(x.callee);
                     return b.call(i, .{ .call = .{ .callee = callee, .args = try b.callArguments(i, x, callee) } });
                 },
-                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, b.implicitMode(i)) } }),
+                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.methodArguments(i, x.args) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
@@ -929,8 +1106,8 @@ fn Builder(comptime Names: type) type {
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
                     if (x.path == .none) {
-                        if (x.rest == .yes or x.base != .none) return error.ExpressionSyntax;
-                        break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}) };
+                        if (x.base != .none) break :blk try b.recordUpdate(i, x);
+                        break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}, .none) };
                     }
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldInit, b.a, &b.fields, @intCast(enabled.len));

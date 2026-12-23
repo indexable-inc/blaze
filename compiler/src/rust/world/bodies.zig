@@ -40,6 +40,7 @@ pub const Name = enum {
     blocks,
     reaches,
     lifetime,
+    named_arguments,
     /// The harness runs it. Only in a crate that has one.
     @"test",
 
@@ -206,6 +207,17 @@ pub const Bodies = struct {
         const o = b.o;
         for (rows) |*row| switch (row.*) {
             .fact => |x| {
+                // A call supplies the evidence, the declaration owns the lint.
+                if (x.name == .named_arguments) {
+                    const callee_index = o.index(x.value.item);
+                    const declaration = o.definitions[callee_index];
+                    if (!o.isSource(declaration.place.buffer)) continue;
+                    const token = declaration.extent.name.unwrap() orelse continue;
+                    const key = (@as(u128, callee_index) << 64) | @backingInt(Name.named_arguments);
+                    if ((try b.said.getOrPut(b.a, key)).found_existing) continue;
+                    try b.facts.append(b.a, .{ .owner = callee_index, .name = x.name, .at = b.bytes(callee_index, @backingInt(token) - declaration.extent.first), .value = "use named parameters", .why = "a call passes a boolean or repeated literal type", .turn = @intCast(b.facts.items.len) });
+                    continue;
+                }
                 const owner = @backingInt(x.owner);
                 const value_text = try b.shown(x.value);
                 const f: Fact = .{ .owner = owner, .name = x.name, .at = b.bytes(owner, x.token), .value = value_text, .why = try b.shown(x.why), .known = x.known, .turn = @intCast(b.facts.items.len) };
@@ -307,7 +319,7 @@ pub const Bodies = struct {
                     try b.meant(at.place.buffer, @backingInt(tree.as(.expr_field, at.place.node).name), d, false);
             },
             .member => {},
-            .path => try b.word(at, .path, means),
+            .path => |p| if (!p.parameter_default) try b.word(at, .path, means),
             .struct_ => |x| {
                 try b.word(at, .path, means);
                 if (means != .item or means.item.def.isMade() or b.ts.flags(t.expr_ty[i]).has_err) continue;
@@ -397,6 +409,20 @@ pub const Bodies = struct {
         try b.say(owner, .unsafe, .{ .place = place, .token = token }, what);
     }
 
+    fn ambiguous(h: *const hir.Body, t: *const typed.Typed, args: hir.Range(hir.Expr)) bool {
+        const values = h.list(args);
+        for (values, 0..) |arg, i| {
+            const j = @backingInt(arg);
+            if (h.exprs[j] != .lit) continue;
+            if (h.exprs[j].lit == .bool) return true;
+            for (values[0..i]) |prior| {
+                const k = @backingInt(prior);
+                if (h.exprs[k] == .lit and t.expr_ty[k] == t.expr_ty[j]) return true;
+            }
+        }
+        return false;
+    }
+
     /// What the text of a body says or leaves out.
     fn written(b: *Bodies, owner: u32, h: *const hir.Body, t: *const typed.Typed) !void {
         const q = b.q;
@@ -412,6 +438,11 @@ pub const Bodies = struct {
             }
             if (means != .item or means.item.def.isMade()) continue;
             const d = means.item.def;
+            if (d.crate == h.owner.crate and h.editionAt(at).isBlaze() and (node.* == .call or node.* == .method)) {
+                const args = if (node.* == .call) node.call.args else node.method.args;
+                if ((q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and ambiguous(h, t, args))
+                    try b.fact(owner, .named_arguments, at, .{ .item = d });
+            }
             const parent = q.parent(d) orelse continue;
             if (q.kind(parent) == .foreign_mod) try b.fact(owner, .foreign, at, .{ .item = d });
         }

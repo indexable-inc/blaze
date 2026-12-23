@@ -160,7 +160,9 @@ fn prefix(p: *P, r: bool) E!I {
             return p.add(at, .{ .expr_paren = .{ .value = value } });
         },
         .l_brace => {
-            if (p.tokens.editionAt(p.pos).isBlaze() and p.identAt(1) and (p.peek(2) == .colon or p.peek(2) == .comma)) return record(p, at, .none);
+            if (p.tokens.editionAt(p.pos).isBlaze() and
+                ((p.identAt(1) and (p.peek(2) == .colon or p.peek(2) == .comma)) or
+                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) return record(p, at, .none);
             return @import("stmts.zig").block(p, .plain, .none);
         },
         .kw_if, .kw_let, .kw_match, .kw_while, .kw_for, .kw_loop, .lifetime, .kw_break, .kw_continue, .kw_return, .kw_move, .kw_static, .kw_async, .kw_gen, .kw_try, .kw_unsafe, .kw_const, .pipe, .pipe_pipe => return control.atom(p, r),

@@ -46,7 +46,7 @@ const Region = struct {
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
 /// Lowering must enter the same children that resolution creates.
-pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+pub fn functionTarget(c: *const Crate, callee: Place) ?ids.Def {
     const t = c.ast(callee.buffer);
     var n = callee.node;
     while (t.tag(n) == .expr_paren) n = t.as(.expr_paren, n).value;
@@ -56,6 +56,11 @@ pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
     const target = resolved.res.def;
     const kind = c.column(target, .kind);
     if (kind != .fn_ and kind != .assoc_fn) return null;
+    return target;
+}
+
+pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+    const target = functionTarget(c, callee) orelse return null;
     const p = c.column(target, .place);
     const tr = c.home(target).ast(p.buffer);
     if (tr.tag(p.node) != .item_fn or !tr.as(.item_fn, p.node).flags.code_params) return null;
@@ -867,7 +872,12 @@ pub const Walk = struct {
                 // `[T; _]` has no expression that could be a body.
                 if (t.tag(p.len) != .expr_infer) try w.constant(p.len, .array_length);
             },
-            inline .ty_record, .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
+            .ty_record => |p| for (0..p.elems.len) |i| {
+                const field = w.ast().as(.field, w.ast().list(p.elems)[i]);
+                try w.visit(field.ty);
+                try w.constant(field.default, .record_default);
+            },
+            inline .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer w.restore(checkpoint);

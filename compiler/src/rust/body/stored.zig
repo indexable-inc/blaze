@@ -151,7 +151,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
+    pub const Fault = struct { origin: hir.Origin, record_hint: Str = "", code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -346,6 +346,74 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
     };
 }
 
+// One insertion, deletion, substitution or adjacent transposition.
+fn nearName(a: Str, b: Str) bool {
+    if (a.len > b.len) return nearName(b, a);
+    if (b.len - a.len > 1) return false;
+    var i: usize = 0;
+    while (i < a.len and a[i] == b[i]) i += 1;
+    if (a.len != b.len) return std.mem.eql(u8, a[i..], b[i + 1 ..]);
+    if (i == a.len) return false;
+    return std.mem.eql(u8, a[i + 1 ..], b[i + 1 ..]) or
+        (i + 1 < a.len and a[i] == b[i + 1] and a[i + 1] == b[i] and std.mem.eql(u8, a[i + 2 ..], b[i + 2 ..]));
+}
+
+fn recordHint(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
+    if (f.code != .mismatched_types or ts.tag(f.a) != .tuple or ts.tag(f.b) != .tuple) return "";
+    const actual = ts.get(f.a).tuple.names;
+    const wanted = ts.get(f.b).tuple.names;
+    if (actual == .empty or wanted == .empty or actual == wanted) return "";
+    return fieldDifference(q.a, q.text(actual), q.text(wanted));
+}
+
+fn fieldDifference(a: A, actual: Str, wanted: Str) A.Error!Str {
+    var out: std.ArrayList(u8) = .empty;
+    var missing = false;
+    var want = std.mem.tokenizeScalar(u8, wanted, ',');
+    while (want.next()) |name| {
+        var have = std.mem.tokenizeScalar(u8, actual, ',');
+        while (have.next()) |given| {
+            if (std.mem.eql(u8, given, name)) break;
+        } else {
+            try out.appendSlice(a, if (missing) ", " else "missing fields ");
+            try out.appendSlice(a, name);
+            missing = true;
+        }
+    }
+    var have = std.mem.tokenizeScalar(u8, actual, ',');
+    var unknown = false;
+    while (have.next()) |given| {
+        var options = std.mem.tokenizeScalar(u8, wanted, ',');
+        var near: ?Str = null;
+        while (options.next()) |name| {
+            if (std.mem.eql(u8, given, name)) break;
+            if (near == null and nearName(given, name)) near = name;
+        } else {
+            if (out.items.len != 0) try out.appendSlice(a, ". ");
+            try out.appendSlice(a, "unknown field ");
+            try out.appendSlice(a, given);
+            if (near) |name| {
+                try out.appendSlice(a, ", did you mean ");
+                try out.appendSlice(a, name);
+                try out.append(a, '?');
+            }
+            unknown = true;
+        }
+    }
+    if (unknown) {
+        try out.appendSlice(a, " Available fields are ");
+        try out.appendSlice(a, wanted[1..]);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "record field errors list omissions and suggest a transposition" {
+    const a = std.testing.allocator;
+    const msg = try fieldDifference(a, ",widht", ",height,width");
+    defer a.free(msg);
+    try std.testing.expectEqualStrings("missing fields height, width. unknown field widht, did you mean width? Available fields are height,width", msg);
+}
+
 fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
     if (f.code == .sealed_field) return q.text(f.name);
     const shown = try text(q, ts, f.a);
@@ -363,6 +431,7 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
         .origin = f.origin,
         .code = f.code,
         .left = try leftText(q, ts, f),
+        .record_hint = try recordHint(q, ts, f),
         .implied_by = f.implied_by,
         .right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b),
         .name = f.name,
