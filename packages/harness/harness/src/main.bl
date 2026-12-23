@@ -128,7 +128,7 @@ fn cli() -> Result<()> {
             Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => client::run(Some((kind.to_string(), tail(2).to_vec())), a),
             Some(_) | None => client::run(None, a),
         },
-        Some("daemon") => blaze_tasks::scope::wait_future(daemon::run(blaze_own::Heap::process())),
+        Some("daemon") => daemon::run(blaze_own::Heap::process()),
         Some("ls") => {
             let all = args.get(1).is_some_and(|a| a == "--all" || a == "-a");
             let sessions = client::Ctl::connect(a)?.list(all, false)?;

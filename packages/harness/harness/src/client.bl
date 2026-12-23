@@ -66,13 +66,13 @@ impl Ctl {
 
 /// One message to the daemon, its bytes in `a`.
 pub fn send<W: blaze_tasks::io::AsyncWrite>(w: &mut W, m: &Up, a: H) -> Result<()> {
-    wait(frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a))??;
+    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a)?;
     Ok(())
 }
 
 /// The daemon's next message (a T_CBOR frame), read into `a`.
 pub fn recv<R: blaze_tasks::io::AsyncRead>(r: &mut R, a: H) -> Result<Down> {
-    message(wait(frame_io::read(r, a))??, a)
+    message(frame_io::read(r, a)?, a)
 }
 
 fn message(frame: Option<(u8, frame_io::Payload)>, a: H) -> Result<Down> {
@@ -117,8 +117,9 @@ impl core::error::Error for NoHello {}
 /// [`HELLO_WAIT`] ([`NoHello`] past it). The messages are held in `a`.
 pub fn hello(s: &mut UnixStream, a: H) -> Result<()> {
     send(s, &Up::Hello { schema: harness_proto::SCHEMA }, a)?;
-    let answer = match wait(blaze_tasks::time::timeout(HELLO_WAIT, frame_io::read(s, a)))? {
-        Ok(answer) => message(answer?, a)?,
+    let answer = match frame_io::read_until(s, a, Some(std::time::Instant::now() + HELLO_WAIT)) {
+        Ok(answer) => message(answer, a)?,
+        Err(e) if e.kind() != std::io::ErrorKind::TimedOut => return Err(e.into()),
         Err(_) => return Err(NoHello { pid: Some(s.peer_pid().context("read daemon peer credentials")?), sock: paths::sock() }.into()),
     };
     match answer {
@@ -157,7 +158,7 @@ pub fn stop(a: H) -> Result<()> {
         Ok(()) => {
             // Shutdown exits without a reply. Only a clean frame boundary counts as EOF.
             send(&mut s, &Up::Req(Request::Shutdown), a)?;
-            return match wait(frame_io::read(&mut s, a))?? {
+            return match frame_io::read(&mut s, a)? {
                 None => Ok(()),
                 Some((T_CBOR, payload)) => match decode_down(payload.as_slice(), a)? {
                     Down::Error { error } => Err(Error::msg(format!("shutting down harnessd: {error}"))),
@@ -364,9 +365,9 @@ fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     // Frames arrive through a channel so the selection below stays cancel-safe.
     // A frame can be MAX_FRAME bytes. Backpressure the socket behind slow stdout.
     let (tx, mut frames) = mpsc::channel(1);
-    let pump = blaze_tasks::spawn(async move {
-        while let Ok(slot) = tx.reserve().await {
-            match frame_io::read(&mut r, a).await {
+    let pump = blaze_tasks::task::call(move || {
+        while let Ok(Ok(slot)) = wait(tx.reserve()) {
+            match frame_io::read(&mut r, a) {
                 Ok(Some(f)) => slot.send(Ok(f)),
                 Ok(None) => break,
                 Err(e) => {
@@ -400,12 +401,12 @@ fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
                 if let Some(pos) = k.iter().position(|&b| b == DETACH) {
                     if pos > 0 {
                         let input = k.get(..pos).ok_or_else(|| Error::msg(format!("invalid terminal detach position {pos}")))?;
-                        wait(frame_io::write(&mut w, T_DATA, input, a))??;
+                        frame_io::write(&mut w, T_DATA, input, a)?;
                     }
                     send(&mut w, &Up::Detach, a)?;
                     return Ok(AttachEnd::Detached);
                 }
-                wait(frame_io::write(&mut w, T_DATA, &k, a))??;
+                frame_io::write(&mut w, T_DATA, &k, a)?;
             }
             Second(Second(_)) => {
                 let blaze_sys::WindowSize { cols, rows } = blaze_sys::tty::get_winsize(ui.terminal)?;
