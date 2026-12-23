@@ -360,8 +360,12 @@ pub fn shards(a: A, io: Io, corpus: S, range: @import("score.zig").Ranks, whole:
             return 1;
         }
     }
+    if (next != packages.len) {
+        try w.print("missing shards from rank {d} through {d}\n", .{ range.first + next, range.first + packages.len - 1 });
+        return 1;
+    }
     try w.print("same: {d} of {d} ranks verified across {d} shards\n", .{ next, packages.len, files.len });
-    return @intFromBool(next != packages.len);
+    return 0;
 }
 
 fn equal(w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !bool {
