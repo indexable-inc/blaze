@@ -36,6 +36,12 @@
 //! the conformance suite (`block/tests.bl`), with blaze-core's own plant of a tear below the
 //! atomic unit.
 
+impl From<FactsError> for BlockKind {
+    fn from(error: FactsError) -> Self {
+        Self::Facts(error)
+    }
+}
+
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
