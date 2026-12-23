@@ -5,9 +5,9 @@
 
 use core::{any::Any, cell::{Cell, RefCell}, fmt::Debug, panic::AssertUnwindSafe};
 use blaze_machine::StepCopy;
+use blaze_secret::AnySecret;
 use blaze_own::{AllocFailure, Box, Rc, SharedAlloc, Vec};
 use crate::{
-    keys::AnySecret,
     own::{AnyCapability, none},
 };
 
@@ -381,7 +381,7 @@ impl Stream {
 /// One cooperative scheduler turn. Bit i means that task i can advance one
 /// step. Record even the empty set so a new runnable task at termination
 /// changes the question. The tape is only consulted during capture.
-#[cfg(any(test, feature = "sim-draws"))]
+#[cfg(any(test, feature = "testing"))]
 impl Boundary<blaze_sim::Tape> {
     pub fn turn(&self, ready: u64) -> Option<u32> {
         self.intercept("scheduler::turn", (ready,), |tape, (mut tasks,)| {

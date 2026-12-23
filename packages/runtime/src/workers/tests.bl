@@ -269,8 +269,8 @@ fn a_driver_lends_its_core_the_workers_buffer() {
 fn a_simulated_worlds_wait_charges_the_worker_it_returns_on() {
     let io = Io::simulated(SimWorld::new(3, IoLimits::USUAL));
     let cx = io.cx(Duration::MAX, crate::mem::TASK_FRAME).expect("a root");
-    let clock = crate::clock::Clock::of(&io).expect("the simulated world's clock");
-    clock.sleep(&cx, Duration::from_millis(5)).expect("the sleep");
+    let done = io.call(&cx, |tag| blaze_core::Effect::Timer { after: Duration::from_millis(5), tag });
+    assert!(matches!(done, Ok(blaze_core::Done::Fired)));
     let (count, longest) = cx.on_worker(|w| (w.meter().waits().total().0, w.meter().waits().longest()));
     assert!(count >= 1, "the sleep's wait was charged to no worker");
     let longest = longest.expect("a row for the sleep's wait");

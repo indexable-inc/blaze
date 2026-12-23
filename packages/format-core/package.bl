@@ -1,4 +1,3 @@
-edition: "2024",
 features: (
     // `alloc`'s `Vec<u8, A>` as a writer's buffer, in an allocator the caller names, and the
     // deprecated global-heap item callers not yet ported use (`Aligned`). `Writer` has no default
