@@ -129,7 +129,7 @@ mod tests {
             self.failed.encode(mut out);
         }
         fn decode(input: &mut &[u8]) -> Option<Self> {
-            Some(Self { target: String::decode(mut input)?, failed: bool::decode(input)? })
+            Some(Self { target: String::decode(mut input)?, failed: bool::decode(mut input)? })
         }
     }
 
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(c.rows().where(.failed).take(1).run().unwrap().len(), 1);
         let miss = Cell::new(false);
         let delayed = Delayed(Disk::new(path.clone(), false), &miss);
-        let d = Channel::<Build, _>::open(delayed, "builds").unwrap();
+        let d = Channel::<Build, _>::open(move delayed, "builds").unwrap();
         miss.set(true);
         assert_eq!(d.watch().take(1).count().unwrap(), 1);
         std::fs::remove_dir_all(move path).unwrap();
