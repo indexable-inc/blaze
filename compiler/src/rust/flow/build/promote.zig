@@ -265,6 +265,7 @@ fn Search(comptime S: type) type {
             const ts = w.solver.ts;
             const next = depth + 1;
             const res = w.t.resolution[i];
+            if (res == .item and res.item.runtime_literal) return false;
             if (w.annotated.contains(e)) w.named = true;
             return switch (w.h.exprs[i]) {
                 .lit, .const_block, .offset_of => true,
@@ -532,6 +533,8 @@ pub const Promotions = struct {
         if (b.raw) return null;
         if (s.facts.promoted.whole.get(b.value)) |r| return r;
         const i = @backingInt(b.value);
+        const res = s.t.resolution[i];
+        if (res == .item and res.item.runtime_literal) return null;
         return if (b.mutability == .not and s.h.exprs[i] == .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) .{} else null;
     }
 

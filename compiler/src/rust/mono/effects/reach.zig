@@ -608,7 +608,10 @@ const One = struct {
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
-            inline .call, .tail_call => |x| try calls.invoke(body, x.callee),
+            inline .call, .tail_call => |x| {
+                if (@hasField(@TypeOf(x), "allocates") and x.allocates) o.rows.yes |= bit(.allocates);
+                try calls.invoke(body, x.callee);
+            },
             .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {

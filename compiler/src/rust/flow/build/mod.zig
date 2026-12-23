@@ -739,7 +739,7 @@ const Builder = struct {
         if (s.adjustments(e).len == 0) {
             // It is passed where it stands. An instance may well know its size.
             if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
-            if (s.h.exprs[i] == .lit) return s.literal(i, t, s.h.exprs[i].lit);
+            if (s.h.exprs[i] == .lit and !(s.t.resolution[i] == .item and s.t.resolution[i].item.runtime_literal)) return s.literal(i, t, s.h.exprs[i].lit);
             // A shuffle takes its lane numbers from the operand itself, a block or a named constant.
             if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } };
@@ -825,7 +825,7 @@ const Builder = struct {
         const diverges = s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def);
         const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .allocates = item.runtime_literal, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
         s.start(next);
     }
     /// `e` names a place that holds a `t`.
@@ -881,12 +881,40 @@ const Builder = struct {
         }
         s.wrote(d);
     }
+    fn ownedLiteral(s: *Builder, i: usize, d: P) anyerror!void {
+        const o = s.h.expr_origins[i];
+        const node = s.h.exprs[i];
+        const args = s.ts.items(s.t.resolution[i].item.args);
+        var operands: [2]g.Operand = undefined;
+        if (node == .repeat) {
+            operands[0] = try s.queued(node.repeat.value);
+            operands[1] = s.inlineConstant(.usize, node.repeat.len);
+        } else {
+            const input = args[1].term();
+            if (node == .lit) {
+                operands[0] = .{ .constant = .{ .ty = input, .value = .{ .bytes = .{ .text = node.lit.str, .kind = .str } } } };
+            } else {
+                const input_place = try s.unsettled(input, o);
+                const fields = try nominal.operands(s, node.array, null);
+                try s.assign(input_place, .{ .aggregate = .{ .kind = .{ .array = s.ts.get(input).array.elem }, .fields = fields } }, o);
+                try s.settle(input_place.local, o);
+                try s.taken(input_place.local);
+                operands[0] = .{ .move = input_place };
+            }
+        }
+        const count: u32 = if (node == .repeat) 2 else 1;
+        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        try s.operands.appendSlice(s.a, operands[0..count]);
+        try s.dispatch(i, d, .{ .start = at, .len = count });
+    }
+
     fn make(s: *Builder, e: E, d: P) anyerror!void {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const t = s.t.expr_ty[i];
         const r = s.t.resolution[i];
         const mark = s.active.items.len;
+        if (r == .item and r.item.runtime_literal) return s.ownedLiteral(i, d);
         if (s.facts.constructors.count() != 0 and try nominal.construct(s, i, d)) return;
         switch (s.h.exprs[i]) {
             .lit => |v| try s.assign(d, .{ .use = try s.literal(i, t, v) }, o),

@@ -8,6 +8,7 @@ const Symbols = @import("../symbols.zig").Symbols;
 pub const query = @import("../types/query.zig");
 const idx = @import("index.zig");
 const Def = ids.Def;
+const LiteralItem = enum { Vec, from_fn, vec_from_elem };
 const State = @import("../state.zig").State;
 const Lock = @import("../../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
@@ -38,7 +39,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "literal_items", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked" },
         };
         comptime {
             keeps.names(DB);
@@ -80,6 +81,7 @@ pub fn Database(comptime Names: type) type {
         /// How often each body was checked, for tests.
         checks: if (@import("builtin").is_test) []std.atomic.Value(u32) else void,
         places: IdMap(struct { crate: u32, place: defs.Place }, Def) = .empty,
+        literal_items: std.EnumArray(LiteralItem, ?Def) = .initFill(null),
         langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
         reverse: IdMap(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
@@ -195,6 +197,7 @@ pub fn Database(comptime Names: type) type {
                 }
                 @memcpy(db.definitions[0..b.definitions.len], b.definitions);
             }
+            var seen_literals: std.EnumSet(LiteralItem) = .empty;
             for (crates, counts, 0..) |cr, n, i| {
                 if (@hasField(Names, "obligations") and cr.obligations) db.obligations = true;
                 if (@hasField(Names, "quotes") and cr.quotes) db.quotes = true;
@@ -209,6 +212,12 @@ pub fn Database(comptime Names: type) type {
                     // The future of an `async fn` has the place of the function, which comes first.
                     if (r.kind != .constructor) _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = r.place }, d);
                 };
+                for (cr.diagnosticItems()) |entry| {
+                    const key = std.meta.stringToEnum(LiteralItem, symbols.get(entry.name)) orelse continue;
+                    // Ambiguous diagnostic items cannot select a constructor.
+                    db.literal_items.set(key, if (seen_literals.contains(key)) null else entry.def);
+                    seen_literals.insert(key);
+                }
                 for (cr.langItems()) |entry| {
                     const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
                     // A foreign declaration requires this hook. Only its provider defines it.

@@ -80,6 +80,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
     if (filter) |f| if (!f.contains(block.origin)) return;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
+            if (@hasField(@TypeOf(c), "allocates") and c.allocates) sink.seed(.alloc);
             if (globals(b, c.args)) sink.seed(.state);
             try sink.invoke(b, c.callee);
         },
