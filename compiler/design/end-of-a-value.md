@@ -52,6 +52,29 @@ caller gets the error of `write`.
 A file that is only read has nothing to lose at its close. It has a type of its own with `Error = !`.
 A close without an error does not mean that the bytes are on the disk. That is `sync`, and stays a call.
 
+## Cleanup that no value owns
+
+First look for the value. A temporary file belongs to a `TempDir`, a lock to its guard: the type says once how it ends, and no caller can
+forget it. A guard type written for one place, with a clone of what it needs, is the sign that there is no such value. For that there is `defer`.
+
+```rust
+fn ask(term: mut Terminal) -> Result<Key, _> {
+    let before = term.mode();
+    term.set(Mode.raw)?;
+    defer term.set(before)?;
+    term.key()?
+}
+```
+
+1. **It runs where the block ends**, on every way out, in reverse order together with the values of the block.
+2. **It uses what it names only when it runs.** Nothing is captured or cloned, and `term` stays free to change until then. To move away a value that a `defer`
+   needs is an error at the move, and names the `defer`.
+3. **Its error counts**, as in rules 2 and 3 above: after a success it is the error of the function, after a failure the first error stays and has this one attached.
+4. **It cannot leave.** `return`, and a `break` or `continue` to the outside, are refused in it.
+5. **There is no `errdefer`.** What has to be undone only after a failure is a value that can be abandoned.
+
+The compiler puts the code at each exit, so it costs what the version written by hand costs.
+
 ## What the optimizer gets
 
 A type with `Error = !` costs what `Drop` costs. For the others the exit is one more `?`. `end` and `abandon` are known apart at compile time, so
@@ -68,6 +91,8 @@ code that wants the error calls `end`.
 2. Errors, rules 2 to 4, on a type that the test declares.
 3. Containers and shared values. Files of `runtime`.
 4. `With`, then remove `drop_with`. `end` that waits.
+
+`defer` waits for none of these: its rules 1, 2 and 4 work with `Drop` alone. Rule 3 comes with step 2.
 
 ## Reviewing the package migration
 

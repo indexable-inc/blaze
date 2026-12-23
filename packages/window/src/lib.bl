@@ -1,11 +1,18 @@
 //! Windows (packages/runtime/std.md, "The rest of the set", `Window`): a surface to draw
 //! on and the input sent to it. Narrowed to one window by [`Window::only`], which never
-//! widens. Input to *other* applications' windows is [`crate::automation::Automation`].
+//! widens. Input to *other* applications' windows is [`blaze_automation::Automation`].
 //!
 //! Kept minimal: a window's surface size and its event stream. Drawing is `Gpu`'s.
 //!
 //! **Provider.** The simulation only ([`SimWindows`]): blaze-core has no
 //! effect for a window system.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(custom_inner_attributes, register_tool)]
+#![register_tool(blaze)]
+extern crate alloc;
 
 use alloc::{collections::VecDeque, vec::Vec};
 use core::fmt;
@@ -41,7 +48,7 @@ pub struct SimWindow {
     pub surface: Surface,
     /// The events it will be sent, in order.
     pub events: VecDeque<WindowEvent>,
-    /// What a capture of it gives ([`crate::device::Screen`]).
+    /// What a capture of it gives ([`blaze_device::Screen`]).
     pub pixels: Vec<u8>,
 }
 
@@ -62,13 +69,13 @@ pub struct WindowError {
 
 impl fmt::Display for WindowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blaze_entry::window {:?} of window {}: {}", self.op, self.window.0, self.kind)
+        write!(f, "blaze_window {:?} of window {}: {}", self.op, self.window.0, self.kind)
     }
 }
 
 impl core::error::Error for WindowError {}
 
-/// The program's windows: from [`crate::window::Window::of`].
+/// The program's windows: from [`crate::Window::of`].
 #[derive(Clone)]
 pub struct Window {
     io: Io,
@@ -107,7 +114,7 @@ impl Window {
         if !self.allowed.allows(&window) {
             return Err(refuse(Refused::NotAllowed));
         }
-        hosted::wait(&self.io, cx, "blaze_entry::window event", |host| {
+        hosted::wait(&self.io, cx, "blaze_window event", |host| {
             match host.script::<SimWindows>().windows.iter_mut().find(|it| it.id == window) {
                 Some(found) => found.events.pop_front().map(Ok),
                 None => Some(Err(Refused::NotFound)),
@@ -140,3 +147,6 @@ impl Window {
 pub struct SimWindows {
     pub windows: Vec<SimWindow>,
 }
+
+#[cfg(test)]
+mod tests;

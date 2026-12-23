@@ -40,9 +40,9 @@ impl fmt::Display for LocalError {
         let (op, pair, moved) = (self.op, self.pair, self.moved);
         match &self.kind {
             LocalKind::Closed => {
-                write!(f, "blaze_entry::net::local {op:?} on pair {pair}: the other end was finished ({moved} bytes moved)")
+                write!(f, "blaze_net::local {op:?} on pair {pair}: the other end was finished ({moved} bytes moved)")
             }
-            LocalKind::Stopped(stopped) => write!(f, "blaze_entry::net::local {op:?} on pair {pair}: {stopped} ({moved} bytes moved)"),
+            LocalKind::Stopped(stopped) => write!(f, "blaze_net::local {op:?} on pair {pair}: {stopped} ({moved} bytes moved)"),
         }
     }
 }
@@ -166,7 +166,7 @@ impl End {
         let name = self.half.link.name;
         let refuse = |kind, moved| LocalError { op: LocalOp::Write, pair: name, kind, moved };
         cx.bound().check().map_err(|stopped| refuse(LocalKind::Stopped(stopped), 0))?;
-        let cx = cx.span("blaze_entry::net::local write_all: room in the pipe");
+        let cx = cx.span("blaze_net::local write_all: room in the pipe");
         #[cfg(test)]
         let drops = self.drops;
         #[cfg(not(test))]
@@ -205,7 +205,7 @@ impl End {
         }
         // Room is made before the pipe's lock is taken: nothing allocates under it.
         into.try_reserve(most).map_err(refuse)?;
-        let cx = cx.span("blaze_entry::net::local read: bytes in the pipe");
+        let cx = cx.span("blaze_net::local read: bytes in the pipe");
         let waited = cx.wait_for(None, || {
             let mut pipe = self.half.inward().lock();
             let take = most.min(pipe.bytes.len());

@@ -3,10 +3,10 @@ use blaze_runtime::Io;
 
 #[test]
 fn cancelled_close_submits_one_cleanup_per_socket() {
-    use crate::net::{Addr, DgramOptions, HostPort};
+    use crate::{Addr, DgramOptions, HostPort};
     let io = Io::sim(7);
     let cx = io.cx(core::time::Duration::from_secs(10), blaze_runtime::mem::TASK_FRAME).expect("root");
-    let net = crate::net::Net::need(&io).expect("net");
+    let net = crate::Net::need(&io).expect("net");
     let hp = HostPort::parse("127.0.0.1:7100").expect("address");
     let udp = net.bind_datagrams(&cx, &hp, &DgramOptions::default()).expect("udp");
     let addr = Addr::Tcp(hp);

@@ -225,7 +225,7 @@ impl TryFrom<&str> for ModuleName {
     fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
 }
 
-/// An application another one drives: what `blaze_entry::automation::Automation` takes.
+/// An application another one drives: what `blaze_automation::Automation` takes.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AppName(Arc<str>);
 
