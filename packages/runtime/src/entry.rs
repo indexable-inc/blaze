@@ -303,7 +303,7 @@ fn flush_errors_preserve_exit_codes_and_separate_only_nonempty_diagnostics() {
 }
 
 /// The process's `main` of a `#[bstd::main]` program (the run spec read from file descriptor 3).
-pub use crate::rt::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_with};
+pub use crate::rt::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_call, launch_with};
 /// The root a program's entry takes, once, in its `fn main`, and hands down to
 /// [`launch_with`] / [`run_with`]: the authority to touch the real OS (D102;
 /// port27/bstd-capabilities.md P3). Named here so the `main!` macro's expansion reaches it as

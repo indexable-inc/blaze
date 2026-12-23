@@ -1,15 +1,15 @@
 # Replacing Harness SQLite storage
 
-Keep rusqlite until the following contracts have replacements. [Kv](../../bstd/src/kv.rs)
-publishes one key at a time and [rows](../../rows/src/storage.rs) publishes complete
+Keep rusqlite until the following contracts have replacements. [Kv](/packages/bstd/src/kv.rs)
+publishes one key at a time and [rows](/packages/rows/src/storage.rs) publishes complete
 files. Neither alone commits a row, its unique keys and its search postings together.
-[Search](../../search/src/lib.rs) uses different normalization, BM25F and rank
+[Search](/packages/search/src/lib.rs) uses different normalization, BM25F and rank
 fusion. Reproducing FTS5 snippets and reading SQLite would still be necessary.
 A replacement currently adds code even if all relational queries become row filters.
 
 ## Rows and transactions
 
-* [Daemon](../harness/src/db.rs) uses WAL, NORMAL sync, a five-second busy
+* [Daemon](/packages/harness/harness/src/db.rs) uses WAL, NORMAL sync, a five-second busy
   timeout and one mutex-protected connection. Key objects by id, streams by
   (object, stream). Store the original nullable columns including JSON args and
   meta. On object conflict keep kind, parent, cwd and args, retain name and
@@ -85,6 +85,6 @@ A replacement currently adds code even if all relational queries become row filt
    an ongoing external input. Support live read-only no-follow access, schema
    discovery via table_info(threads), required id/title, nonempty name over
    title and optional cwd, model, reasoning_effort and updated_at_ms.
-   [Blaze SQLite](../../sqlite/src/lib.rs) needs that reader, bounded snapshot
+   [Blaze SQLite](/packages/sqlite/src/lib.rs) needs that reader, bounded snapshot
    import and database image tests. Keep its connection on its owning thread.
    Remove rusqlite only after these readers and the parity tests are in place.

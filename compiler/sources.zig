@@ -224,6 +224,7 @@ pub fn main(init: std.process.Init) !u8 {
     try embedCrate(a, init.io, &text, args[1], "session", &.{ "live.rs", "describe.rs", "sample.rs" });
     try embedCrate(a, init.io, &text, args[1], "rows", &.{ "lib.rs", "code.rs", "query.rs", "files.rs", "project.rs", "plan.rs", "explain.rs", "storage.rs", "lines.rs", "edit.rs", "channel.rs" });
     try embedCrate(a, init.io, &text, args[1], "channel", &.{ "lib.rs", "codec.rs", "storage.rs", "frame.rs" });
+    try embedCrate(a, init.io, &text, args[1], "view", &.{"call.rs"});
     var bad = false;
     for (entries) |e| {
         const d = try digest(&tree, e) orelse {
