@@ -469,6 +469,45 @@ test "rust.code a program links what it needs of an archive" {
     }
 }
 
+// A program of this system that calls the thread-locals of C in `archive_threads.c`, each way that a compiler reaches one.
+test "rust.code every thread of a program has its own thread-locals of an archive" {
+    const t = std.testing;
+    const builtin = @import("builtin");
+    const Target = @import("../../codegen/executable.zig").Target;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    for ([_]struct { Target, []const u8, bool }{
+        .{ .aarch64_macos, @embedFile("aarch64-macos-threads.a"), builtin.os.tag == .macos and builtin.cpu.arch == .aarch64 },
+        .{ .aarch64_linux, @embedFile("aarch64-linux-gnu-threads.a"), builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 },
+        .{ .x86_64_linux, @embedFile("x86_64-linux-gnu-threads.a"), builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 },
+    }) |case| {
+        const target, const archive, const here = case;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .target = target.convention(), .cfg = &.{.{ .key = "target_os", .value = if (target == .aarch64_macos) "macos" else "linux" }}, .archives = &.{.{ .name = "given", .bytes = archive }} };
+        errdefer std.debug.print("{t}: {?s}\n", .{ target, out.fault });
+        try compile.single(a, start ++
+            \\#[link(name="given", kind="static")] unsafe extern "C" { fn threads() -> i32; fn threads_wide() -> i32; }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+            \\    let (plain, wide) = unsafe { (threads(), threads_wide()) };
+            \\    if plain != 37 { plain } else if wide != 37 { 10 + wide } else { 37 }
+            \\}
+        , null, &out);
+        try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const file = try std.fs.path.join(a, &.{ home, "program" });
+        var hits: usize = 0;
+        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, target, &out.module, &hits);
+        // Every system writes each image. Only its own can run it.
+        try image.write(a, t.io, file, out.entry, "program");
+        if (!here) continue;
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        try t.expectEqual(std.process.Child.Term{ .exited = 37 }, got.term);
+    }
+}
+
 test "rust.code the entry of a program for Linux calls the constructors of an archive" {
     const t = std.testing;
     const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];

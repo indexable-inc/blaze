@@ -39,6 +39,8 @@ pub const Section = struct {
         /// Addresses of functions to call before `main`, one after the other.
         start,
         zero,
+        /// Mach-O's three words for each thread-local: the loader's function, a key of the loader, where its first bytes are.
+        descriptors,
         /// For debuggers and unwinders. A C function has no landing pad, and a panic that meets one without a row
         /// in the unwind table ends the process, as it does at any `extern "C"` function.
         ignored,
@@ -95,6 +97,18 @@ pub const Relocation = struct {
         tlsgd,
         tlsld,
         dtpoff32,
+        /// Halves of the address of a Mach-O descriptor. The second instruction loads from a slot, which no program needs.
+        thread_page,
+        thread_low,
+        /// On arm64 a program knows the distance from the thread pointer, so the instructions that look for it give it.
+        /// Bits 16 to 31 of the distance, in place of an `adrp`, and bits 0 to 15, in place of a load through its register.
+        distance_upper,
+        distance_lower,
+        /// Bits 12 to 23 in an addition, and bits 0 to 11 in an addition, load or store.
+        distance_high,
+        distance_low,
+        /// What is left of a call that would have looked for it.
+        nothing,
         /// The distance from another place, in so many bytes.
         difference: struct { from: Target, width: u8 },
     };
@@ -181,8 +195,10 @@ const mach = struct {
                 // Apple's runtime for Objective-C would have to find them.
                 if ((is(u8, s.segment, "__DATA") or is(u8, s.segment, "__DATA_CONST")) and !std.mem.startsWith(u8, s.name, "__objc_")) return .data;
             },
-            1 => return .zero,
+            1, 0x12 => return .zero,
             9 => return .start,
+            0x11 => return .data,
+            0x13 => return .descriptors,
             else => {},
         };
         return r.refuse(error.GapObjectSection, "{s},{s} of kind {x}", .{ s.segment, s.name, s.flags & 0xFF });
@@ -248,7 +264,10 @@ fn macho(r: Reader, whole: bool) Error!Object {
     const sections = try r.a.alloc(Section, if (whole) found.items.len else 0);
     for (sections, found.items[0..sections.len]) |*to, s| {
         const kind = try mach.kind(r, s);
-        to.* = .{ .name = s.name, .kind = kind, .size = s.size, .alignment = if (kind == .ignored) 1 else try alignment(s.shift), .address = s.address };
+        to.* = .{ .name = s.name, .kind = kind, .size = s.size, .alignment = if (kind == .ignored) 1 else try alignment(s.shift), .address = s.address, .tls = switch (s.flags & 0xFF) {
+            0x11, 0x12 => kind != .ignored,
+            else => false,
+        } };
         if (kind == .ignored) continue;
         if (kind != .zero) to.bytes = try r.span(s.offset, s.size);
     }
@@ -316,6 +335,8 @@ fn machoRelocations(r: Reader, sections: []const Section, symbols: []const Symbo
             4 => .low,
             5 => .slot_page,
             6 => .slot_low,
+            8 => .thread_page,
+            9 => .thread_low,
             else => return r.refuse(error.GapObjectRelocation, "kind {d} in {s}", .{ kind, home.name }),
         };
         if (kind != 0 and width != 4) return error.InvalidObject;
@@ -366,7 +387,7 @@ fn elf(r: Reader, whole: bool) Error!Object {
             const value = try r.int(u64, at + 8);
             const name = try r.text(texts, try r.int(u32, at));
             const bind = info >> 4;
-            if ((machine != .x86_64 and info & 0xF == 6) or info & 0xF == 10) return r.refuse(error.GapObjectSymbol, "{s}, which is {s}", .{ name, if (info & 0xF == 6) "one for each thread" else "chosen at run time" });
+            if (info & 0xF == 10) return r.refuse(error.GapObjectSymbol, "{s}, which is chosen at run time", .{name});
             s.* = .{ .name = name, .global = bind != 0, .weak = bind == 2, .place = switch (home) {
                 0 => .{ .undefined = .{ .weak = bind == 2 } },
                 0xFFF1 => .{ .absolute = value },
@@ -383,7 +404,7 @@ fn elf(r: Reader, whole: bool) Error!Object {
     for (sections, heads[0..sections.len]) |*to, h| {
         const name = try r.text(names, h.name);
         // Not in memory: names, symbols, relocations, debug data. The rest of what is there is by its flags.
-        const kind: Section.Kind = if (h.flags & 2 == 0 or std.mem.eql(u8, name, ".eh_frame")) .ignored else if ((machine != .x86_64 and h.flags & 0x400 != 0) or std.mem.startsWith(u8, name, ".gcc_except_table"))
+        const kind: Section.Kind = if (h.flags & 2 == 0 or std.mem.eql(u8, name, ".eh_frame")) .ignored else if (std.mem.startsWith(u8, name, ".gcc_except_table"))
             return r.refuse(error.GapObjectSection, "{s}", .{name})
         else switch (h.kind) {
             1 => if (h.flags & 4 != 0) .code else if (h.flags & 1 != 0) .data else .constant,
@@ -476,6 +497,12 @@ fn elfKind(machine: Machine, number: u32) ?Relocation.Kind {
             282, 283 => .branch,
             311 => .slot_page,
             312 => .slot_low,
+            // For a variable of any image, by a function of the loader's; for one that came with the program; for our own.
+            562, 541 => .distance_upper,
+            563, 542 => .distance_lower,
+            564, 569 => .nothing,
+            549 => .distance_high,
+            550, 551, 553, 555, 557, 559, 571 => .distance_low,
             else => null,
         },
     };
