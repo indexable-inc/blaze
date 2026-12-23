@@ -31,6 +31,13 @@ pub struct Event {
     data: Box<dyn Erased, Heap>,
 }
 
+// Session previews list what was captured. Inspecting values is explicit.
+impl Debug for Event {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Event").field("method", &self.method).finish_non_exhaustive()
+    }
+}
+
 impl Event {
     pub fn question(&self) -> &dyn Debug { self.data.question() }
 
@@ -43,6 +50,7 @@ impl Event {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
+    Paused { at: usize },
     Different { at: usize },
     Storage { at: usize },
     Reentered { at: usize },
@@ -64,6 +72,16 @@ pub struct Recording {
     incomplete: bool,
 }
 
+impl Debug for Recording {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Recording")
+            .field("local_answers", &self.events.len())
+            .field("first", &self.at(0))
+            .field("stopped", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Recording {
     pub fn events(&self) -> &[Event] { self.events.as_slice() }
     pub fn at(&self, n: usize) -> Option<&Event> { self.events().get(n) }
@@ -80,15 +98,24 @@ impl Recording {
 
     /// Reuse the same recording even after a divergent edit. An incomplete
     /// capture cannot be used as a shorter, apparently successful run.
-    pub fn play<T, V>(mut self, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+    pub fn play<T, V>(self, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+        self.play_until(usize::MAX, body)
+    }
+
+    /// Run from the beginning, returning at most n answers. The next
+    /// question is checked before pausing. Replaying the whole recording
+    /// checks the end as well.
+    pub fn play_until<T, V>(mut self, n: usize, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
         if !self.incomplete {
             self.failed = None;
             self.asked = None;
         }
-        Stream { provider: None, recording: self, next: 0 }.run(body)
+        Stream { provider: None, recording: self, next: 0, limit: n }.run(body)
     }
 }
 
+#[derive(Debug)]
+#[must_use]
 pub struct Run<V> {
     pub value: Result<V, Stop>,
     pub recording: Recording,
@@ -105,6 +132,7 @@ struct Stream<T> {
     provider: Option<T>,
     recording: Recording,
     next: usize,
+    limit: usize,
 }
 
 pub fn record<T, V>(alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
@@ -114,7 +142,16 @@ pub fn record<T, V>(alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>
         asked: None,
         incomplete: false,
     };
-    Stream { provider: Some(provider), recording, next: 0 }.run(body)
+    Stream { provider: Some(provider), recording, next: 0, limit: usize::MAX }.run(body)
+}
+
+/// Preserve the answer prefix even when the test body panics. The panic
+/// belongs to the returned value and never enters the recording.
+#[cfg(any(test, feature = "testing"))]
+pub fn record_test<T, V>(
+    alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>) -> V,
+) -> Run<Result<V, crate::test::Caught>> {
+    record(alloc, provider, |wrapped| crate::test::catch(|| body(wrapped)))
 }
 
 // A zero-sized signal carries no program data. The actual error stays in
@@ -210,6 +247,10 @@ impl<T> Stream<T> {
             if event.method == method {
                 if let Some((expected, answer)) = event.values::<Q, R>() {
                     if *expected == question {
+                        if at == self.limit {
+                            log.failed = Some(Stop::Paused { at });
+                            return Err(Stop::Paused { at });
+                        }
                         self.next += 1;
                         return Ok(answer.copy_step());
                     }
@@ -285,6 +326,21 @@ mod tests {
             s.0 = s.0.wrapping_add(1);
             Ok(s.0.min(n))
         })
+    }
+
+    #[test]
+    fn a_failed_test_keeps_its_answers_and_can_stop_at_a_prefix() {
+        let failed = super::record_test(blaze_own::testing::heap().shared(), Source(5), |s| -> () {
+            assert_eq!(draw(s, 9), Ok(6));
+            assert_eq!(draw(s, 9), Ok(7));
+            panic!("after the second answer");
+        });
+        assert_eq!(failed.value.unwrap().unwrap_err().message(), "after the second answer");
+        let paused = failed.recording.play_until(1, |s| (draw(s, 9), draw(s, 9)));
+        assert_eq!(paused.value, Err(Stop::Paused { at: 1 }));
+        assert!(paused.recording.difference().is_none());
+        let again = paused.recording.play(|s| (draw(s, 9), draw(s, 9)));
+        assert_eq!(again.value, Ok((Ok(6), Ok(7))));
     }
 
     #[test]
