@@ -1029,6 +1029,24 @@ pub const guard = imports ++
     \\
 ;
 
+test "rust.ownership Rust drops an End-only payload by abandoning it" {
+    const library = ending ++
+        \\pub struct Token(pub *mut i32);
+        \\impl End for Token {
+        \\    type Error=i32;
+        \\    fn end(self)->Result<(),i32>{record(self.0,1); Err(1)}
+        \\    fn abandon(self){record(self.0,2);}
+        \\}
+    ;
+    try programs.expectAcross(library, imports ++
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    { let token=Some(Token(&raw mut n)); }
+        \\    n
+        \\}
+    ++ entry, .{ .rust2024, .rust2024 }, 2);
+}
+
 test "rust.ownership End runs once on each exit and the first error wins" {
     const start = guard ++ "fn work(move p:*mut i32,move take:bool)->Result<(),i32>{";
     const finish = "} fn f()->i32{let mut n=0; let p=&raw mut n; ";

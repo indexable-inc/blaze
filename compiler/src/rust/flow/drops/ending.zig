@@ -43,7 +43,7 @@ fn returning(a: std.mem.Allocator, b: *const g.Body) ![]bool {
 pub fn lower(s: anytype, b: *const g.Body) !void {
     const count = b.blocks.len;
     const output = b.locals[0].ty;
-    const carrier = try carriers.collect(try s.solving(), output);
+    const carrier = if (s.facts.end_mode == .finish) try carriers.collect(try s.solving(), output) else null;
     const ready = if (carrier != null) try returning(s.a, b) else null;
     var copies: Copies = .{};
     // All abandon calls must be in place before copying a cleanup chain.
@@ -56,8 +56,8 @@ pub fn lower(s: anytype, b: *const g.Body) !void {
         s.origin = block.origin;
         // The implementation itself discharges self.
         const receiver = s.b.owner == s.facts.end_receiver and @backingInt(d.place.local) == 1 and d.place.path.len == 0;
-        const replacement: g.Terminator = if (receiver) .{ .goto = d.target } else if (cleanup)
-            try invoke(s, item.abandon, d, try s.fresh(.unit), d.target, d.unwind, true)
+        const replacement: g.Terminator = if (receiver) .{ .goto = d.target } else if (cleanup or s.facts.end_mode == .abandon)
+            try invoke(s, item.abandon, d, try s.fresh(.unit), d.target, d.unwind, cleanup)
         else
             try normal(s, &copies, item, d, output, if (ready != null and ready.?[i]) carrier else null);
         s.blocks.items[i].terminator = replacement;

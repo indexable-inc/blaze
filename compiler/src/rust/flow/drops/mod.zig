@@ -859,8 +859,9 @@ fn Pass(comptime Q: type) type {
             const start = s.cursor();
             const t = try g.placeType(s.ts, s.locals.items, s.b.projections, place);
             const item = s.facts.endings.get(t);
-            const callee = if (item != null and cleanup) item.?.abandon else c.callee;
-            const result = if (item != null and !cleanup) item.?.result else ty.Ty.unit;
+            const abandoning = cleanup or s.facts.end_mode == .abandon;
+            const callee = if (item != null and abandoning) item.?.abandon else c.callee;
+            const result = if (item != null and !abandoning) item.?.result else ty.Ty.unit;
             const context = try s.contextOperand(c);
             const at: u32 = @intCast(s.operands.items.len);
             try s.operands.appendSlice(s.a, &.{ .{ .move = place }, context });

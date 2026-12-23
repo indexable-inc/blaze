@@ -50,7 +50,7 @@ pub const Facts = struct {
     endings: IdMap(ty.Ty, Ending) = .empty,
     end_parts: @import("../../types/ending.zig").Parts = .{},
     end_receiver: ids.Def = ids.Def.none,
-    blaze_end: bool = false,
+    end_mode: enum { ordinary, finish, abandon } = .ordinary,
     destructors: Destructors = .empty,
     /// Subset of .drop whose only observable work is freeing storage.
     frees_only: Destructors = .empty,
@@ -452,7 +452,7 @@ pub const Facts = struct {
         if (depth >= 64) return null;
         const ts = solver.ts;
         if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
-            if (f.blaze_end and !f.missing_index) {
+            if (f.end_mode != .ordinary and !f.missing_index) {
                 const row = try f.end_parts.get(solver, v, depth);
                 if (row.direct) {
                     try f.endValue(solver, v, row.errors[0]);
@@ -607,8 +607,19 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
     var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
-    if (h.edition == .blaze2027) if (q.lang(.end)) |tr| {
-        facts.blaze_end = true;
+    if (q.db.indexed) if (q.lang(.end)) |tr| {
+        // A Rust crate seeing only the blanket End for Drop keeps the
+        // ordinary cached path. An End-only owner needs abandon at every exit.
+        if (h.edition == .blaze2027) {
+            facts.end_mode = .finish;
+        } else {
+            var impls = q.implsOf(if (part == .whole) h.owner.owner() else null, tr, .any);
+            while (impls.next()) |d| {
+                if (ts.tag((try q.impl(d)).self) != .adt) continue;
+                facts.end_mode = .abandon;
+                break;
+            }
+        }
         if (q.parent(h.owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |implemented| if (implemented.def == tr) {
             facts.end_receiver = h.owner;
         };
@@ -652,7 +663,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     }
     // A returned carrier can come straight from another call. Its success
     // payload may have no expression of its own in this body.
-    if (facts.endings.count() != 0) {
+    if (facts.end_mode == .finish and facts.endings.count() != 0) {
         if (try @import("../try_exit.zig").collect(&solver, output)) |tr| {
             _ = try facts.classify(&solver, tr.success, 0);
         }
