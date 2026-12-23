@@ -1808,8 +1808,12 @@ mod tests {
     /// A request that panics fails alone: its client gets an error frame naming the panic, and the next request on the
     /// same connection (and on a new one) is answered. Remove the cause (no planted panic) and the first answer is a
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
-    #[tokio::test]
-    async fn a_panicking_request_fails_only_itself() -> Result<()> {
+    #[test]
+    fn a_panicking_request_fails_only_itself() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(check_request_isolation())
+    }
+
+    async fn check_request_isolation() -> Result<()> {
         let d = Arc::new(Daemon {
             heap: blaze_own::testing::heap(),
             sessions: Mutex::new(BTreeMap::new()),
