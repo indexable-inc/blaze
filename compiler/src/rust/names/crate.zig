@@ -1070,7 +1070,7 @@ pub fn build(a: A, o: Options) !Crate {
                 try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
                 const parent = lib.column(prelude_def, .parent);
-                const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
+                const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", if (o.edition == .blaze) "2024" else o.edition.name() }));
                 if (lib.lookup(parent, .types, edition)) |r| {
                     if (r != .def) return error.InvalidPrelude;
                     c.table.prelude = r.def;
@@ -1328,7 +1328,7 @@ test "rust.names no_implicit_prelude leaves the crates and the compiler's macros
             if (!std.mem.eql(u8, file, "provider")) return text;
             return
             \\#![no_core] pub struct X; #[rustc_builtin_macro] pub macro line(){} #[macro_export] macro_rules! own { () => { 1 } }
-            \\pub mod pre { pub mod rust_2015 { pub use crate::{X, line}; } pub mod rust_2021 { pub use crate::{X, line}; } }
+            \\pub mod pre { pub mod rust_2015 { pub use crate::{X, line}; } pub mod rust_2021 { pub use crate::{X, line}; } pub mod rust_2024 { pub use crate::{X, line}; } }
             \\#[prelude_import] use crate::pre::rust_2021::*;
             ;
         }
@@ -1343,7 +1343,7 @@ test "rust.names no_implicit_prelude leaves the crates and the compiler's macros
         .{ inside ++ "const A: ::provider::X = line!(); } } const B: X = own!();", 0, 0 },
         .{ inside ++ "const A: X = line!(); } }", 1, 1 },
         .{ inside ++ "fn f() { own!() } } }", 1, 1 },
-    }) |row| inline for (.{ ids.Edition.rust2021, ids.Edition.rust2015 }, .{ row[1], row[2] }) |edition, faults| {
+    }) |row| inline for (.{ ids.Edition.rust2021, ids.Edition.rust2015, ids.Edition.blaze }, .{ row[1], row[2], row[1] }) |edition, faults| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
