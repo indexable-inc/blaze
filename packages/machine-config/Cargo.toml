@@ -1,0 +1,8 @@
+[package]
+name = "blaze-machine-config"
+version.workspace = true
+edition = "blaze-2027"
+publish = false
+
+[dependencies]
+blaze-fixed.workspace = true
