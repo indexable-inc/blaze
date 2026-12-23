@@ -377,7 +377,7 @@ const tree = @import("../../syntax/tree.zig");
 const parser = @import("../../syntax/parse.zig");
 pub const Offset = struct { ty: Place, fields: []const ids.Symbol };
 
-fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
+pub fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     const tags = try a.dupe(tokens.Tag, v.tokens.tags[start .. end + 1]);
     const words = try a.alloc(ids.Symbol, tags.len);
     v.tokens.text.copy(words, start);

@@ -53,6 +53,9 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
     let duplicated = [init, waiting, waiting];
     let ambiguous = MachineGraph { states: &duplicated, ..graph };
     assert!(!lasso.verify(&ambiguous, &unfair_spec));
+    let repeated = [init, waiting, waiting, init];
+    let two_duplicates = MachineGraph { states: &repeated, ..graph };
+    assert_eq!(verify_buchi_liveness(&two_duplicates, &unfair_spec), Err(BuchiError::DuplicateStateId(INIT)));
     let invalid_spec = LivenessSpec::new(&REQ, &[StateId(99)]);
     assert!(!lasso.verify(&graph, &invalid_spec));
 

@@ -21,6 +21,7 @@ pub(crate) struct Stack<S: Allocator> {
 }
 
 impl<S: Allocator> Drop for Stack<S> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.spill, Vec::new()).drop_with_fn(&self.storage, drop);
     }

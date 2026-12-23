@@ -636,6 +636,18 @@ fn Walk(comptime Q: type) type {
                     result = try w.value(args[0]);
                 } else if (w.langIs(f.def, .range_inclusive_new) and args.len == 2 and w.integer(try w.typeOf(args[0]))) {
                     result = try w.t.truth(.closed, try w.value(args[0]), try w.value(args[1]));
+                } else if (w.langIs(f.def, .from) and args.len == 1) {
+                    // Only primitive, lossless conversions preserve the mathematical value.
+                    const src = try w.typeOf(args[0]);
+                    const dst = try w.typeOf(.{ .copy = c.dest });
+                    if (w.integer(src) and w.integer(dst)) {
+                        const input = w.typeRange(src);
+                        const output = w.typeRange(dst);
+                        if (input.lo >= output.lo and input.hi <= output.hi) {
+                            result = try w.value(args[0]);
+                            pure = true;
+                        }
+                    }
                 } else if (w.langIs(f.def, .slice_len_fn) and args.len == 1) {
                     const p = try w.value(args[0]);
                     const k = w.t.get(p);

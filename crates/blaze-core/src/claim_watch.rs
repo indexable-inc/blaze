@@ -122,6 +122,7 @@ pub struct ClaimWatch<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for ClaimWatch<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.live, cap::Vec::new()).drop_with(self.alloc.handle());
         replace_linear(&mut self.index, cap::Vec::new()).drop_with(self.alloc.handle());

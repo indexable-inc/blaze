@@ -193,6 +193,8 @@ pub const Pool = struct {
     linked: std.ArrayList(ImageId) = .empty,
     locations: IdMap(Site, ImageId) = .empty,
     functions: IdMap(ty.Ty, ImageId) = .empty,
+    /// Function images whose placement requires a proof in the instance graph.
+    pure: IdMap(ImageId, void) = .empty,
     vtables: IdMap(u32, ImageId) = .empty,
     /// Functions that placed images point at and that need code. The instance queue empties it.
     wanted: std.ArrayList(ty.Ty) = .empty,
@@ -258,6 +260,7 @@ pub const Pool = struct {
         pool.trees.deinit(pool.allocator);
         pool.linked.deinit(pool.allocator);
         pool.functions.deinit(pool.allocator);
+        pool.pure.deinit(pool.allocator);
         pool.vtables.deinit(pool.allocator);
         pool.wanted.deinit(pool.allocator);
         pool.merged.deinit(pool.allocator);
@@ -293,6 +296,11 @@ pub const Pool = struct {
         if (pool.functions.get(function)) |known| return known;
         const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .is = .{ .function = function } });
         try pool.functions.put(pool.allocator, function, id);
+        return id;
+    }
+    pub fn pureCode(pool: *Pool, function: ty.Ty) !ImageId {
+        const id = try pool.code(function);
+        try pool.pure.put(pool.allocator, id, {});
         return id;
     }
     pub fn vtable(pool: *Pool, table: virtual.View) !ImageId {
@@ -734,12 +742,10 @@ pub const Loaded = struct {
 
     /// Keep an allocation, and everything it points at, after the evaluation ends.
     pub fn capture(state: *Loaded, frame: *eval.Frame, pool: *Pool, id: u32) anyerror!ImageId {
+        // A previously loaded address can have acquired a pure coercion since.
+        if (frame.functions.by_address.get(id)) |function|
+            return if (frame.functions.pure.contains(id)) pool.pureCode(function) else pool.code(function);
         if (state.sources.get(id)) |known| return known;
-        if (frame.functions.by_address.get(id)) |function| {
-            const image = try pool.code(function);
-            try state.sources.put(frame.a, id, image);
-            return image;
-        }
         if (frame.vtables.tables.get(id)) |view| {
             const image = try pool.vtable(view);
             try state.sources.put(frame.a, id, image);

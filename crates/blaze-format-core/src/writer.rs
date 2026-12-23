@@ -376,6 +376,7 @@ impl<A: Allocator + Clone> Clone for AlignedIn<A> {
 }
 
 impl<A: Allocator> Drop for AlignedIn<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Erased forwards to the same owned allocator used at construction.
         let erased = Erased::new(&self.alloc);

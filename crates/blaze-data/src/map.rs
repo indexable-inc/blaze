@@ -35,6 +35,7 @@ pub struct Map<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Map<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Release the index before an entry's destructor can unwind.
         replace_linear(&mut self.order, Vec::new()).drop_with_fn(&self.storage, drop);

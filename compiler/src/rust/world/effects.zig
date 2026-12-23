@@ -486,6 +486,17 @@ const One = struct {
             try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, c.args), o.env)));
         }
 
+        /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
+        pub fn invoke(c: Calls, body: *const g.Body, op: g.Operand) !void {
+            const ts = c.one.e.ts;
+            const t = try g.operandType(ts, body.locals, body.projections, op);
+            if (ts.tag(t) == .fn_ptr and ts.field(ts.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
+            try c.call(op);
+        }
+
+        /// The build holds a function to the type it becomes. To become a pointer has no effect.
+        pub fn reify(_: Calls, _: *const g.Body, _: @FieldType(g.Rvalue, "cast")) !void {}
+
         pub fn drop(c: Calls, body: *const g.Body, x: @FieldType(g.Terminator, "drop")) !void {
             const o = c.one;
             const t = try o.instance(try g.placeType(o.e.ts, body.locals, body.projections, x.place), c.args);
@@ -500,7 +511,7 @@ const One = struct {
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
-            inline .call, .tail_call => |x| try calls.call(x.callee),
+            inline .call, .tail_call => |x| try calls.invoke(body, x.callee),
             .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
@@ -528,7 +539,7 @@ const One = struct {
 
     fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
         switch (rule) {
-            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way => {},
+            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .reflection, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way, .va_arg => {},
             .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
                 if (o.e.signature) |bits| bits.* |= row.bit(.state);
             },

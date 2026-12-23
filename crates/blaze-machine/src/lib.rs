@@ -620,10 +620,10 @@ impl DriveBudget {
                 *steps += 1;
             }
             Self::Cleanup { original, left } => {
-                if left.max_steps == 0 || left.max_ns == 0 {
+                if left.max_ns == 0 {
                     return Err(DriveError::Stopped(*original));
                 }
-                left.max_steps -= 1;
+                left.max_steps = left.max_steps.checked_sub(1).ok_or(DriveError::Stopped(*original))?;
             }
         }
         Ok(())
@@ -1097,4 +1097,15 @@ fn must_some<T>(option: Option<T>) -> T {
         Some(value) => value,
         None => panic!("expected Some, got None"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn last_cleanup_step_is_charged_once() {
+    let grace = GraceBudget { max_steps: 1, max_ns: 1 };
+    let original = Stopped::cancelled(grace);
+    let mut budget = DriveBudget::Cleanup { original, left: grace };
+    let opts = DriveOpts { max_steps: 0 };
+    assert_eq!(budget.charge::<(), ()>(opts), Ok(()));
+    assert_eq!(budget.charge::<(), ()>(opts), Err(DriveError::Stopped(original)));
 }

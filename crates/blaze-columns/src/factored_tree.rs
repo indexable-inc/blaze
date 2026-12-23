@@ -118,7 +118,7 @@ pub fn variant_name<E: core::reflect::Enum>(tag: u8) -> Option<&'static str> {
     None
 }
 
-fn encode<E, C: FactoredColumns<N>, const N: usize>(
+fn encode<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>(
     value: &E,
     tree: &mut FactoredTree<E, C, N>,
 ) -> Result<(), TreeError> using alloc: Alloc<'_> {
@@ -130,7 +130,7 @@ fn encode<E, C: FactoredColumns<N>, const N: usize>(
         let branch = tree.skips.len();
         let positions = tree.positions;
         let mut shape = Shape::EMPTY;
-        tree.tags.try_push(tag).map_err(|err| err.why)?;
+        if let Err(err) = tree.tags.try_push(tag) { return Err(TreeError::Alloc(err.why)) }
         inline for field in payload {
             field.encode_scalar(tree, &mut shape)?;
         }
@@ -141,7 +141,7 @@ fn encode<E, C: FactoredColumns<N>, const N: usize>(
             for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
                 *total = total.saturating_add(count);
             }
-            tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }).map_err(|err| err.why)?;
+            if let Err(err) = tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }) { return Err(TreeError::Alloc(err.why)) }
             inline for field in payload {
                 field.encode_child(tree)?;
             }
@@ -215,7 +215,10 @@ impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
 
     /// Append a root, consuming the old tree so a partial subtree cannot escape on error.
     #[blaze::consumes]
-    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError> using alloc: Alloc<'_> {
+    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError> using alloc: Alloc<'_>
+    where
+        E: core::reflect::Enum,
+    {
         let mut tree = LinearGuard::new(self, move |t| t.drop_with(alloc));
         let start = tree.wide_skips.len();
         encode(value, &mut *tree)?;
@@ -445,7 +448,7 @@ impl<'a, E, C: FactoredColumns<N>, const N: usize> FactoredCursor<'a, E, C, N> {
     }
 }
 
-impl<E, C: FactoredColumns<N>, const N: usize> FactoredField<E, C, N>
+impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize> FactoredField<E, C, N>
     for RecursiveChild<'_, E>
 {
     fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_> {
@@ -468,7 +471,7 @@ where
     fn encode_child(&self, _: &mut FactoredTree<E, C, N>) -> Result<(), TreeError> using alloc: Alloc<'_> { Ok(()) }
 }
 
-impl<E, C: FactoredColumns<N>, const N: usize>
+impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>
     FactoredField<E, C, N> for Box<E>
 {
     fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_> {

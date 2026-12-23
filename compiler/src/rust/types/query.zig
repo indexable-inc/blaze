@@ -306,6 +306,7 @@ pub const LangItem = enum {
     meta_sized,
     pointee_sized,
     unsize,
+    try_as_dyn,
     copy,
     clone,
     sync,
@@ -449,6 +450,7 @@ pub const LangItem = enum {
     global_alloc_ty,
     non_null,
     slice_len_fn,
+    from,
     const_param_ty,
     pin,
     va_list,
@@ -463,6 +465,8 @@ pub const LangItem = enum {
     blaze_variant,
     blaze_variant_of,
     blaze_variant_representing_type,
+    va_arg_safe,
+    blaze_unit_enum,
 };
 
 /// What evaluating a constant in a type gives.

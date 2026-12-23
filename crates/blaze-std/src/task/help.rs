@@ -446,14 +446,13 @@ impl Live {
         let Ok(ring) = EndRing::try_new_in(capacity, alloc.clone()) else {
             return Err(no_room);
         };
-        let mut open = Vec::new_in(alloc.clone());
-        if open.try_reserve(cap_usize).is_err() {
+        let Ok(inline) = Vec::try_with_capacity_in(cap_usize, alloc.clone()) else {
             return Err(no_room);
-        }
-        let mut inline = Vec::new_in(alloc);
-        if inline.try_reserve(cap_usize).is_err() {
+        };
+        // Once we own task slots, the only exit hands them to the batch.
+        let Ok(open) = Vec::try_with_capacity_in(cap_usize, alloc) else {
             return Err(no_room);
-        }
+        };
         Ok(Batch { live: self, parent: PhantomData, open, inline, next: 0, ring })
     }
 
@@ -552,8 +551,7 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
             (Here::Outside, None) | (Here::Worker(_), _) => None,
         };
         let left = next.widen_to::<usize>();
-        let mut run = Run { live, cx, open, left, inline, read: 0, seat, each, ring };
-        drive(&mut run, HelpPlant::None);
+        Run { live, cx, open, left, inline, read: 0, seat, each, ring }.join();
     }
 }
 
@@ -575,6 +573,12 @@ struct Run<'r, 's, T, A: Allocator, F> {
 }
 
 impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, T, A, F> {
+    // drive returns only at left == 0. Only deliver decrements it, after taking the task.
+    #[blaze::consumes]
+    fn join(mut self) {
+        drive(&mut self, HelpPlant::None);
+    }
+
     /// Hands on task `index`'s outcome: it ended.
     fn deliver(&mut self, index: u32) {
         let scope = self.live.cx.name();

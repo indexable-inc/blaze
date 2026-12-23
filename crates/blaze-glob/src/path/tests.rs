@@ -142,6 +142,15 @@ fn hyphen_before_named_class_is_literal() {
 }
 
 #[test]
+fn retry_after_multibyte_segments_and_escaped_class_items() {
+    let pattern = pat(r"**/α*\β[\]Ω[:digit:]]/**");
+    assert!(pattern.matches("αβλ/é/αβ🦀β]/x"));
+    assert!(pattern.matches("αβ7/x"));
+    assert!(!pattern.matches("αβΩ"));
+    assert_eq!(PathPattern::new(r"é[\Ω\/]"), Err(PathPatternError::SlashInToken { at: 7 }));
+}
+
+#[test]
 fn segment_boundaries_are_lexical() {
     for (pattern, path, want) in [
         ("a/b", "/a/b", false),
