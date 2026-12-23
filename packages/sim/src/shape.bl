@@ -178,6 +178,7 @@ pub(crate) struct Shaping {
 
 #[cfg(feature = "edge-first")]
 impl Drop for Shaping {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = crate::root_alloc();
         replace_linear(&mut self.taken, CapVec::new()).drop_with(alloc);

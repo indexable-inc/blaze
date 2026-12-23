@@ -22,6 +22,7 @@ impl Payload {
 }
 
 impl Drop for Payload {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc.local());
     }

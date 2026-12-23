@@ -44,6 +44,7 @@ pub struct EntityGraph<A: Allocator + Clone> {
 }
 
 impl<A: Allocator + Clone> Drop for EntityGraph<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(&self.alloc);
         replace_linear(&mut self.authority, cap::Vec::new()).drop_with(storage.handle());

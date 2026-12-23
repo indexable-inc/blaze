@@ -225,6 +225,7 @@ impl fmt::Write for CapStrWriter<'_> {
 
 #[cfg(any(test, feature = "cert"))]
 impl Drop for CapStrWriter<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.0, cap::String::new()).drop_with(self.1);
     }

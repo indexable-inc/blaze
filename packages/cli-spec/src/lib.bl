@@ -198,6 +198,7 @@ impl PartialEq for CliSpec<'_> {
 impl Eq for CliSpec<'_> {}
 
 impl Drop for CliSpec<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.command, String::new()).drop_with(self.alloc);
         replace_linear(&mut self.flags, Vec::new()).drop_with_alloc_elems(self.alloc);
