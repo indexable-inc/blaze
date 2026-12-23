@@ -1529,10 +1529,13 @@ pub fn Solver(comptime Q: type) type {
         /// Commits to the only impl that can still apply to an undecided goal.
         /// Its header fixes variables now; its conditions become goals.
         pub fn expand(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            return s.tryExpansion(input, goals, expandOnly);
+        }
+        fn tryExpansion(s: *Self, input: Term, goals: *std.ArrayList(Term), comptime attempt: anytype) anyerror!?Expansion {
             // A goal that stays undecided must not leave bindings: they would wake it forever.
             const before = s.table.snapshot();
             const had = goals.items.len;
-            const found = s.expandOnly(try s.table.resolve(input), goals) catch |err| {
+            const found = attempt(s, try s.table.resolve(input), goals) catch |err| {
                 s.table.rollback(before);
                 return err;
             };
@@ -1548,21 +1551,9 @@ pub fn Solver(comptime Q: type) type {
         /// one about their values: more than one impl may fit it, while the parts still have one answer.
         /// False when nothing in it waits.
         pub fn split(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!bool {
-            const before = s.table.snapshot();
-            const had = goals.items.len;
-            const parted = s.splitOnly(try s.table.resolve(input), goals) catch |err| {
-                s.table.rollback(before);
-                return err;
-            };
-            if (parted) {
-                s.table.commit(before);
-            } else {
-                s.table.rollback(before);
-                goals.shrinkRetainingCapacity(had);
-            }
-            return parted;
+            return try s.tryExpansion(input, goals, splitOnly) != null;
         }
-        fn splitOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!bool {
+        fn splitOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             var kind = s.ts.get(written);
             const had = goals.items.len;
             switch (kind) {
@@ -1570,18 +1561,18 @@ pub fn Solver(comptime Q: type) type {
                     // A variable can stand for no lifetime of the goal's binder. `for<'a> F: FnMut<(&'a P::Output,)>`
                     // still gives up `P::Output`.
                     const escaping: relate.Escaping = if (p.regions != 0) .keep else .refuse;
-                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, escaping) orelse return false;
+                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, escaping) orelse return null;
                     // `<T as Tr>::X == <(?A, ?B) as Tr>::X`, where T's bound gives no value.
                     if (@hasField(@TypeOf(p.*), "term")) if (s.ts.flags(p.term.term()).has_alias) {
-                        const value = try s.spread(try s.ts.list(&.{p.term}), goals, escaping) orelse return false;
+                        const value = try s.spread(try s.ts.list(&.{p.term}), goals, escaping) orelse return null;
                         p.term = s.ts.items(value)[0];
                     };
                 },
-                else => return false,
+                else => return null,
             }
-            if (goals.items.len == had) return false;
+            if (goals.items.len == had) return null;
             try goals.append(s.table.a, try s.ts.make(kind));
-            return true;
+            return .{};
         }
         /// Answers the projection `g`, whose value is `value`, for the type `expected`. Where an associated type there waits
         /// for a variable, the rest is compared first: in `Result<<?R as Role>::Final, Error<?R>>` it says what R is.
