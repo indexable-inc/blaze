@@ -28,7 +28,7 @@ const Wanted = union(enum) {
     demanded: @FieldType(Need, "demanded"),
     address: @FieldType(Need, "address"),
     bounds,
-    machine: struct { code: S, alignment: u32, frame: u32, signature: T },
+    machine: struct { code: S, alignment: u32, frame: u32, signature: ty.FnShape },
     table: @FieldType(Need, "table"),
     routine: @FieldType(Need, "routine"),
     static: @FieldType(Need, "static"),

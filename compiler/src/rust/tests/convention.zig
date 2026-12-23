@@ -540,7 +540,7 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
     var module: ssa.Module = .{};
     const caller = try module.addFunction(a, try lower.lowerWith(a, ts, &built.caller, opts));
     const callee = try module.addFunction(a, try lower.lowerWith(a, ts, &built.callee, exported));
-    var forward = try @import("../mono/dispatch.zig").thunk(a, ts, built.sig, 0, opts);
+    var forward = try @import("../mono/dispatch.zig").thunk(a, ts, try .ofSig(ts, built.sig), 0, opts);
     // The linker's part: the foreign symbol is a function of this test.
     for (forward.insts.items(.op), forward.insts.items(.lhs), forward.insts.items(.rhs)) |*op, *lo, *hi| if (op.* == .extern_addr) {
         op.* = .const_u64;

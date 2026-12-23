@@ -92,7 +92,7 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     const abi: @import("../ids.zig").Symbol = @fromBackingInt(1);
     const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, .prim(.u64)), .of(.ty, .prim(.u64)) }), .flags = .{ .variadic = true }, .abi = abi } });
     var instances: @import("abi.zig").Instances = .{};
-    try instances.put(a, item, .{ .id = id, .signature = sig });
+    try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
     var bodies: lower.evaluator.Bodies = .{};
     try bodies.put(a, item, &body);
     const wrap = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .target = target, .c_abi = .only(abi, "C") }));

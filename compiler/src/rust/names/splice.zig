@@ -302,7 +302,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return error.NotSpliced;
         for (edits) |x| if (x.new == null and x.of.def == Def.none) {
             const again = try @import("../syntax/parse.zig").parseFull(a, &new.tokens);
-            if (again.tree.errors.items.len != 0) return error.NotSpliced;
+            if (again.tree.faults().len != 0) return error.NotSpliced;
             break;
         };
         for (edits) |x| if (x.new) |f| {
@@ -616,7 +616,8 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
     const to = &c.buffers.items[@backingInt(old.buffer)];
     to.tokens.tags = tags;
     to.tokens.text = .{ .all = words };
-    const near = try @TypeOf(at).of(keep, starts);
+    const near = try keep.create(@TypeOf(at.*));
+    near.* = try .of(keep, starts);
     to.tokens.starts = near;
     var near_mates: @import("../../store/sparse.zig").Sparse(u16).Builder = try .init(keep, total, pairs.items.len);
     const mates: tt.View.Mates = try .of(keep, &near_mates, pairs.items);
@@ -628,16 +629,13 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
 fn parse(keep: A, a: A, c: *Crate, file: File, start: u32, end: u32, comptime what: enum { body, function }) !tree.Index {
     const buffer = &c.buffers.items[@backingInt(file.buffer)];
     const first = buffer.tree.len();
-    const lists = buffer.tree.lists;
-    // The parser adds to it, and what it leaves behind is its own.
-    buffer.tree.lists = try lists.clone(keep);
     const Parser = @import("../syntax/parse.zig").Parser;
-    var state: Parser = .{ .a = keep, .tokens = &buffer.tokens, .tree = buffer.tree, .pos = start, .current = buffer.tokens.tags[start], .full = true };
+    var state: Parser = .{ .a = keep, .tokens = &buffer.tokens, .tree = try buffer.tree.fork(keep), .pos = start, .current = buffer.tokens.tags[start], .full = true };
     const node = (switch (what) {
         .body => @import("../syntax/stmts.zig").block(&state, .plain, .none),
         .function => read(&state),
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.NotSpliced;
-    if (state.pos != end + 1 or state.tree.errors.items.len != 0) return error.NotSpliced;
+    if (state.pos != end + 1 or state.tree.faults().len != 0) return error.NotSpliced;
     buffer.tree = state.tree;
     for (first..buffer.tree.len()) |i| {
         const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
@@ -669,11 +667,11 @@ fn add(keep: A, a: A, c: *Crate, file: File, slot: Slot, start: u32, end: u32, a
 /// Parses the body whose tokens start at `start` and gives it to its function.
 fn replace(keep: A, a: A, c: *Crate, b: ids.Buffer, f: Body, start: u32, src: Str, added: *std.ArrayList(Def)) !Splice {
     const body = try parse(keep, a, c, .{ .buffer = b, .src = src }, start, c.view(b).mate(start), .body);
-    const buffer = &c.buffers.items[@backingInt(b)];
-    const moved = try keep.alloc(tree.Tree.Body, buffer.tree.bodies.len + 1);
-    @memcpy(moved[0 .. moved.len - 1], buffer.tree.bodies);
+    const grown = c.buffers.items[@backingInt(b)].tree.grown.?;
+    const moved = try keep.alloc(tree.Tree.Body, grown.bodies.len + 1);
+    @memcpy(moved[0 .. moved.len - 1], grown.bodies);
     moved[moved.len - 1] = .{ .function = f.node, .body = body };
-    buffer.tree.bodies = moved;
+    grown.bodies = moved;
 
     var nested: std.ArrayList(Def) = .empty;
     try within(a, c, f.def, false, &nested);

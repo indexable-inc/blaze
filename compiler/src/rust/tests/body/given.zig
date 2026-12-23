@@ -83,6 +83,6 @@ test "rust.ext_types using and with are refused by name where they have no meani
     }) |case| {
         const tokens = try @import("../../syntax/source.zig").lex(a, &symbols, case[0], .rust2024);
         const tree = (try @import("../../syntax/parse.zig").parseFull(a, &tokens)).tree;
-        try std.testing.expectEqualStrings(case[1], if (tree.errors.items.len == 0) "accepted" else tree.errors.items[0].message);
+        try std.testing.expectEqualStrings(case[1], if (tree.faults().len == 0) "accepted" else tree.faults()[0].message);
     }
 }

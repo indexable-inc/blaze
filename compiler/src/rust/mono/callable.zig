@@ -12,12 +12,15 @@ const Stored = @import("../flow/stored.zig").Stored;
 const T = ty.Ty;
 
 /// A body that has no item of its own, and its type.
-pub const Made = struct { body: *const Stored, signature: T };
+pub const Made = struct { body: *const Stored, signature: ty.FnShape };
 
 /// `body` as a function of its own under `key`.
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
-    stored.* = try .of(queue.a, queue.a, queue.scratch, body, &.{});
+    // Only its own job opens it, but in a constant every call does, and a record lane leaves nothing.
+    const passing = if (queue.program == null and queue.asks == null) if (queue.q.db.passing) |p| if (p.last()) p.until.readers.memory.of(.instance) else null else null else null;
+    stored.* = try .of(queue.a, passing orelse queue.a, queue.scratch, body, &.{});
+    stored.passed = passing != null;
     try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &stored.head, T.no_args, flags) });
     queue.origins.made.made(queue.q.reads, key);
 }
@@ -266,11 +269,11 @@ const Builder = struct {
     }
 };
 
-fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !T {
+fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !ty.FnShape {
     const parts = try queue.scratch.alloc(ty.Arg, b.args + 1);
     for (parts[0..b.args], b.locals[1..][0..b.args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, args));
     parts[b.args] = .of(.ty, try queue.represent(b.locals[0].ty, args));
-    return queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty } });
+    return .of(queue.ts, .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty });
 }
 
 /// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.

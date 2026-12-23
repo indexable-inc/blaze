@@ -305,7 +305,7 @@ pub const Gate = struct {
         if (seg.len > 1) {
             const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], path.start);
             if (parent) |r| if (r.unresolved == 0 and r.res == .def and c.column(r.res.def, .kind) == .module and r.res.def != g.scope) {
-                return c.inactive.put(c.a, p, {});
+                return c.inactive.put(c.work, p, {});
             };
         }
         try c.fault(g.attr, .gap, "cfg_accessible: indeterminate path");
@@ -546,7 +546,7 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     const layout = layoutConstructor(c, true) catch |err| return c.fault(p, .gap, @errorName(err));
     const methods = allocatorMethods(c.home(layout.make)) catch |err| return c.fault(p, .gap, @errorName(err));
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(c.a, "const _:()={");
+    try out.appendSlice(c.work, "const _:()={");
     const abi = std.EnumArray(Operation, struct { Str, Str }).init(.{
         .allocate = .{ "__rust_alloc", "rustc_allocator" },
         .release = .{ "__rust_dealloc", "rustc_deallocator" },
@@ -556,19 +556,19 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     for (std.enums.values(Operation)) |op| {
         const entry = abi.get(op);
         const ptr = op == .release or op == .resize;
-        try out.print(c.a, "#[rustc_std_internal_symbol] #[{s}] unsafe fn {s}(", .{ entry[1], entry[0] });
-        if (ptr) try out.appendSlice(c.a, "ptr:*mut u8,");
-        try out.appendSlice(c.a, "size:usize,align:__Alignment");
-        if (op == .resize) try out.appendSlice(c.a, ",new_size:usize");
-        try out.appendSlice(c.a, if (op == .release) ")->(){" else ")->*mut u8{");
-        try out.print(c.a, "__Interface::r#{s}(&__static,", .{c.text(c.column(methods.get(op), .name))});
-        if (ptr) try out.appendSlice(c.a, "ptr,");
-        try out.appendSlice(c.a, "__layout(size,align)");
-        if (op == .resize) try out.appendSlice(c.a, ",new_size");
-        try out.appendSlice(c.a, ")}");
+        try out.print(c.work, "#[rustc_std_internal_symbol] #[{s}] unsafe fn {s}(", .{ entry[1], entry[0] });
+        if (ptr) try out.appendSlice(c.work, "ptr:*mut u8,");
+        try out.appendSlice(c.work, "size:usize,align:__Alignment");
+        if (op == .resize) try out.appendSlice(c.work, ",new_size:usize");
+        try out.appendSlice(c.work, if (op == .release) ")->(){" else ")->*mut u8{");
+        try out.print(c.work, "__Interface::r#{s}(&__static,", .{c.text(c.column(methods.get(op), .name))});
+        if (ptr) try out.appendSlice(c.work, "ptr,");
+        try out.appendSlice(c.work, "__layout(size,align)");
+        if (op == .resize) try out.appendSlice(c.work, ",new_size");
+        try out.appendSlice(c.work, ")}");
     }
-    try out.appendSlice(c.a, "};");
-    const tokens = try @import("../builtin.zig").generated(c.a, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), out.items);
+    try out.appendSlice(c.work, "};");
+    const tokens = try @import("../builtin.zig").generated(c.work, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), out.items);
     const receiver = try c.intern("__static");
     const make = try c.intern("__layout");
     const alignment = try c.intern("__Alignment");
@@ -598,7 +598,7 @@ pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
         \\    }
         \\};
     ;
-    const tokens = try @import("../builtin.zig").generated(c.a, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), source);
+    const tokens = try @import("../builtin.zig").generated(c.work, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), source);
     const handler = try c.intern("__handler");
     const layout = try c.intern("__layout");
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));

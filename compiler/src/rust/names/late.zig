@@ -469,7 +469,7 @@ pub const Walk = struct {
     fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
         if (l.len == 0) return true;
         if (try @import("attrs.zig").read(w.c, p, l) != null) return true;
-        try w.c.inactive.put(w.c.a, p, {});
+        try w.c.inactive.put(w.c.work, p, {});
         return false;
     }
 
@@ -614,7 +614,7 @@ pub const Walk = struct {
         switch (node) {
             inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
             .expr_attrs => |x| {
-                const attrs = try @import("attrs.zig").read(w.c, w.at, x.attrs) orelse return w.c.inactive.put(w.c.a, w.at, {});
+                const attrs = try @import("attrs.zig").read(w.c, w.at, x.attrs) orelse return w.c.inactive.put(w.c.work, w.at, {});
                 if (t.tag(x.value) == .expr_closure) w.attrs = attrs.places;
             },
             else => {},

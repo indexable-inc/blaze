@@ -24,7 +24,7 @@ const Integer = lower.Integer;
 pub const Instance = struct {
     /// A function of the module, or with `symbol` a position in the list of foreign functions.
     id: ssa.FnId,
-    signature: ty.Sig,
+    signature: ty.FnShape,
     how: How = .plain,
 
     comptime {

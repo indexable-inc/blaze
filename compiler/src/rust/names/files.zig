@@ -31,7 +31,7 @@ pub fn parse(keep: A, texts: A, scratch: *Scratch, symbols: *tt.Symbols, src: St
         else => return err,
     };
     const made = try @import("../syntax/parse.zig").parseFull(scratch.allocator(), &view.tokens);
-    if (made.tree.errors.items.len != 0) return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse made.tree.errors.items[0]);
+    if (made.tree.faults().len != 0) return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse made.tree.faults()[0]);
     try spell(scratch.allocator(), &made.tree, &view.tokens, symbols, src, 0, 0);
     view.tokens = try view.tokens.keep(keep);
     return .{ .view = view, .src = src, .tree = try made.tree.exact(keep, @import("attrs.zig").conditional(&made.tree, view)), .node = made.node };
@@ -40,7 +40,7 @@ pub fn parse(keep: A, texts: A, scratch: *Scratch, symbols: *tt.Symbols, src: St
 fn lose(keep: A, tokens: *const Tokens, symbols: *tt.Symbols, src: Str, why: tree.Error) !Parsed {
     var t: tree.Tree = .{};
     const root = try t.add(keep, @fromBackingInt(0), .{ .root = .{ .attrs = .{}, .items = .{} } });
-    try t.errors.append(keep, why);
+    try (try t.more(keep)).errors.append(keep, why);
     return .{ .view = .{ .tokens = try tokens.keep(keep), .symbols = symbols, .buffer = @fromBackingInt(0), .mates = .{} }, .src = src, .tree = t, .node = root, .lost = true };
 }
 
@@ -159,8 +159,9 @@ pub const Files = struct {
         if (found.items.len == 0) return;
         q.mutex.lockUncancelable(parking);
         defer q.mutex.unlock(parking);
+        const texts = f.texts.allocator();
         for (found.items) |file| {
-            const slot = try f.ahead.getOrPut(f.a, try key(f.a, file.dir, file.name, file.path));
+            const slot = try f.ahead.getOrPut(texts, try key(texts, file.dir, file.name, file.path));
             if (slot.found_existing) continue;
             slot.value_ptr.* = file;
             try q.files.append(q.a, file);
@@ -194,7 +195,7 @@ pub const Files = struct {
                     const tags = p.view.tokens.tags;
                     if (end != args + 2 or tags[args] != .eq) continue :next;
                     if (tags[args + 1] != .str_lit and tags[args + 1] != .raw_str_lit) continue :next;
-                    path = @import("../syntax/lexer.zig").unescapeStringLit(f.a, p.view.word(args + 1), @fromBackingInt(@backingInt(tags[args + 1]))) catch |err| switch (err) {
+                    path = @import("../syntax/lexer.zig").unescapeStringLit(f.texts.allocator(), p.view.word(args + 1), @fromBackingInt(@backingInt(tags[args + 1]))) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.InvalidLiteral => continue :next,
                     };
@@ -202,7 +203,7 @@ pub const Files = struct {
             }
             const name = p.view.word(@backingInt(x.name));
             if (x.inline_ == .inline_) {
-                const child = dir.child(f.a, f.a, name, path, true, f.read) catch |err| switch (err) {
+                const child = dir.child(f.a, f.texts.allocator(), name, path, true, f.read) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };
@@ -286,7 +287,7 @@ test "rust.names a file without a tree says at which token it broke" {
         .{ "fn a() { 1 + ; }", 13, "expected identifier" },
     }) |case| {
         const made = try parse(a, a, &scratch, syms, case[0], .rust2021);
-        const why = made.tree.errors.items[0];
+        const why = made.tree.faults()[0];
         try t.expect(made.lost);
         try t.expectEqual(case[1], made.view.tokens.starts.?.at(@backingInt(why.token)));
         try t.expectEqualStrings(case[2], why.message);

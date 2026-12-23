@@ -846,7 +846,7 @@ pub const Crate = struct {
         // Fragment parsing leaves nested functions as outlines. Complete their
         // bodies in the same tree so every place keeps its buffer and index.
         if (kind == .stmts or kind == .whole_expr or kind == .called_expr or kind == .whole_ty or kind == .whole_pat) {
-            for (0..parsed.tree.rows.len) |i| {
+            for (0..parsed.tree.len()) |i| {
                 const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
                 if (parsed.tree.tag(n) != .lazy_body) continue;
                 const range = parsed.tree.as(.lazy_body, n).body;
@@ -855,14 +855,15 @@ pub const Crate = struct {
                 const body = @import("../syntax/stmts.zig").block(&state, .plain, .none) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Syntax => {
-                        try state.tree.errors.append(a, .{ .token = state.at(), .message = state.message });
+                        try (try state.tree.more(a)).errors.append(a, .{ .token = state.at(), .message = state.message });
                         parsed.tree = state.tree;
                         continue;
                     },
                 };
                 if (state.pos != @backingInt(range.end)) return error.InvalidBodyRange;
-                state.tree.rows.set(i, state.tree.rows.get(@backingInt(body)));
-                state.tree.rows.len -= 1;
+                const rows = &state.tree.grown.?.rows;
+                rows.set(i, rows.get(@backingInt(body)));
+                rows.len -= 1;
                 parsed.tree = state.tree;
             }
         }
@@ -882,7 +883,7 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         c.lost = c.lost or parsed.lost;
-        for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
+        for (kept.faults()) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) {
             try c.outputs.put(c.work, from.call, p);
             try c.called.put(c.a, from.call, {});
@@ -917,8 +918,12 @@ pub const Crate = struct {
                 const to = &mates[@backingInt(place.buffer)];
                 if (to.near.groups == 0) to.* = try c.mates.items[@backingInt(place.buffer)].copy(c.a);
             };
+        } else for (mates, c.buffers.items) |*to, *from| {
+            // That of a file lies there already.
+            if (from.from == .call) to.* = try to.copy(c.a);
         }
         c.mates = .fromOwnedSlice(mates);
+        try c.inactive.settle(c.a, c.options.again);
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
@@ -1038,7 +1043,7 @@ pub fn build(a: A, o: Options) !Crate {
     const node = c.ast(p.buffer).as(.root, p.node);
     // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
     const on = try attrs_mod.read(&c, p, node.attrs);
-    if (on == null) try c.inactive.put(a, p, {});
+    if (on == null) try c.inactive.put(work, p, {});
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});

@@ -349,7 +349,7 @@ pub const Sections = struct {
         for (image.pointers) |p| {
             const key = queue.pool.image(p.target).function() orelse return error.GapLinkSection;
             const instance = queue.ids.get(key) orelse return error.GapInstance;
-            const sig = queue.ts.get(instance.signature).sig;
+            const sig = instance.signature.get(queue.ts);
             if (sig.flags.variadic or queue.ts.items(sig.tys).len - 1 > arguments) return error.GapLinkSection;
         }
         return image.pointers;
@@ -372,14 +372,14 @@ pub const Sections = struct {
         const all = [arguments]ssa.ValueId{ argc, argv, environment };
         for (self.starts) |s| if (s.spec == .stop) for (try self.functions(queue, s.def)) |p| {
             const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
-            if (queue.ts.items(queue.ts.get(instance.signature).sig.tys).len != 1) return error.GapLinkSection;
+            if (instance.signature.items(queue.ts).len != 1) return error.GapLinkSection;
             const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
             const none = try b.constU64(0);
             _ = try b.callIndirect(register, .u64, &.{ try b.fnPtr(try instance.pointer()), none, none });
         };
         for (self.starts) |s| if (s.spec == .start) for (try self.functions(queue, s.def)) |p| {
             const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
-            const count = queue.ts.items(queue.ts.get(instance.signature).sig.tys).len - 1;
+            const count = instance.signature.items(queue.ts).len - 1;
             // Windows passes none.
             if (count != 0 and try Os.of(queue.q.db.crates[s.def.crate]) == .windows) return error.GapLinkSection;
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);

@@ -234,7 +234,7 @@ pub const Natives = struct {
 
         var link: Link = .{ .n = n, .code = code, .anchor = undefined };
         const machine = try queue.a.create(ssa.Machine);
-        const signature = try queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(&.{.of(.ty, .unit)}), .flags = .{}, .abi = .empty } });
+        const signature: @import("../types/ty.zig").FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
         machine.* = .{ .code = &.{}, .alignment = page, .refs = &.{}, .frame = 0 };
         const id = queue.ids.get(try assembly.register(queue, machine, signature, 1)).?.id;
         // Data names the code by an import that the code defines.
