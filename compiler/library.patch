@@ -4,7 +4,7 @@ index 0000000000000000000000000000000000000000..8783c3dcbe45f3cc83a2abe8669423b0
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+559e780f6bd4db030264aed367780a0b3ca772816247f1a6d73be2d3e7453762
++6cfcf3a01c55d7b48e89c14cdb47b90b01c6e4007148245d336cc03a3b57ba44
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -2546,6 +2546,19 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      fn is_suffix_of<'a>(self, haystack: &'a str) -> bool
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
+diff --git a/core/src/ub_checks.rs b/core/src/ub_checks.rs
+index f25781ea8ce5aef2c332b19246c1b5c7e041b2c6..459e193a9aad2601f00d86a47acc8314ff85e090 100644
+--- a/core/src/ub_checks.rs
++++ b/core/src/ub_checks.rs
+@@ -64,6 +64,8 @@ macro_rules! assert_unsafe_precondition {
+             #[rustc_no_mir_inline]
+             #[inline]
+             #[rustc_nounwind]
++            // It ends the program because of a bug in unsafe code. That is no outcome that a caller can plan for.
++            #[blaze::nopanic(trusted = "it fails only where unsafe code has a bug")]
+             #[track_caller]
+             const fn precondition_check($($name:$ty),*) {
+                 if !$e {
 diff --git a/std/src/alloc.rs b/std/src/alloc.rs
 index 1878ea3e320441b1a8ae61010d57af616ad3ebb0..b02c7143271403ec7b2993a7927155058254711e 100644
 --- a/std/src/alloc.rs
