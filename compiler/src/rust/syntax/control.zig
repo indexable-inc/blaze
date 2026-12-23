@@ -85,16 +85,12 @@ fn withExpr(p: *P) E!t.Index {
     while (true) {
         const start = p.at();
         const mutable = p.eat(.kw_mut);
-        if (mutable or p.ident() and p.peek(1) == .eq) {
-            const name = try p.name();
-            const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
-            _ = try p.expect(.eq);
-            const value = try expr.condition(p);
-            try p.push(try p.add(start, .{ .stmt_let = .{ .attrs = .{}, .pat = pat, .ty = .none, .init = value, .else_ = .none } }));
-        } else {
-            if (!p.tokens.editionAt(@backingInt(start)).isBlaze()) return p.fail("choosing an impl by scope needs the blaze edition; write `T via W`");
-            try p.push(try paths.path(p, .expr));
-        }
+        if (!mutable and p.peek(1) != .eq) return p.fail("use a wrapper type to choose an impl");
+        const name = try p.name();
+        const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
+        _ = try p.expect(.eq);
+        const value = try expr.condition(p);
+        try p.push(try p.add(start, .{ .stmt_let = .{ .attrs = .{}, .pat = pat, .ty = .none, .init = value, .else_ = .none } }));
         if (!p.eat(.comma) or p.tag() == .l_brace) break;
     }
     const entries = try p.finish(mark);

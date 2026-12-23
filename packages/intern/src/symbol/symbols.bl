@@ -921,7 +921,4 @@ define_symbols! {
     // `blaze::unreachable!()`, the builtin macro `core::blaze::unreachable`
     // (compiler/design/proved-unreachable.md).
     blaze_unreachable,
-    // `#![blaze::handles]` (compiler/design/edition.md, change 1): the lang item nightly's
-    // `core::clone::Share` carries, by which the copy of a handle finds it.
-    blaze_handle,
 }

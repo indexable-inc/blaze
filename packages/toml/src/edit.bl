@@ -477,12 +477,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             let mut ranges = LinearGuard::new(Vec::new(), |v| v.drop_with(scratch));
             loop {
                 let row = nodes.get(widen(at)).ok_or_else(invalid)?;
-                let (kind, origin) = (*row.kind, *row.origin);
+                let (kind, origin) = (row.kind, row.origin);
                 let span = row.span.range();
                 match origin {
                     Origin::Header if kind == Kind::Table => {
                         let start = line_start(bytes, span.start).ok_or_else(invalid)?;
-                        ranges.try_push((start, widen(low(*row.payload))))
+                        ranges.try_push((start, widen(low(row.payload))))
                             .map_err(|err| EditError { at: start, what: EditWhat::Alloc(err.why) })?;
                     }
                     // A key/value starts its line (TOML puts each on its own line), after blanks;
@@ -497,7 +497,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 // Headers and key/values sit under tables and arrays of tables made by headers or
                 // keys, never under a value or an inline table.
                 let into = matches!(kind, Kind::Table | Kind::Array) && !matches!(origin, Origin::Value | Origin::Inline);
-                let first = *row.first_child;
+                let first = row.first_child;
                 if into && first != NONE {
                     at = first;
                     continue;
@@ -522,12 +522,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                         return Ok(());
                     }
                     let row = nodes.get(widen(at)).ok_or_else(invalid)?;
-                    let next = *row.next_sibling;
+                    let next = row.next_sibling;
                     if next != NONE {
                         at = next;
                         break;
                     }
-                    at = *row.parent;
+                    at = row.parent;
                 }
             }
         }

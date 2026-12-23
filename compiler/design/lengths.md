@@ -15,7 +15,7 @@ serves every length.
 1. **The first use names the length, each further use is a promise.** It means
    `requires(a.len() == b.len())`, which the [range proof](numbers.md) knows.
    In the body `n` is an ordinary number.
-2. **The caller proves it.** Two columns of one [`Soa`](columns.md), a list and
+2. **The caller proves it.** Two columns of one [`Soa`](tables.md), a list and
    what was mapped from it, and a test `if a.len() == b.len()` do. If nothing
    does, the call is an error that names both lengths.
 3. **A name with a definition keeps it.** `[u8; BLOCK]` is an array of `BLOCK`

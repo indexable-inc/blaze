@@ -7,7 +7,6 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const match = @import("../../types/match.zig");
-const scope = @import("scope.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
@@ -15,7 +14,7 @@ const Expr = hir.Expr;
 const calls = @import("calls.zig");
 /// `self` is the parameter or object whose bound names the trait: only that type has the method, not a `Box` of it.
 pub const Candidate = struct { parent: Def, item: Def, is_trait: bool, self: ?T = null };
-const Match = struct { args: T, sig: T, receiver: ?T = null };
+const Match = struct { args: T, sig: T };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     var met: Met = .{};
@@ -37,7 +36,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             c.pending.shrinkRetainingCapacity(n);
         }
     }
-    var args = try calls.openArgs(c, cand.item, met.found());
+    const args = try calls.openArgs(c, cand.item, met.found());
 
     var sig: T = .err;
     const written = if (met.whole) target else if (dot and !commit)
@@ -53,20 +52,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     const goal = c.pending.items.len;
     if (cand.self) |self| if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return null;
     if (!met.whole and !try eq(&c.table, target, required)) return null;
-    var receiver: ?T = null;
-    if (commit) {
-        const wrapped = try scope.arguments(c, at, if (cand.is_trait) cand.parent else null, cand.parent, cand.item, args);
-        if (c.ts.flags(wrapped).has_via and wrapped != try c.table.resolve(args)) {
-            args = wrapped;
-            if (dot) {
-                sig = try calls.signature(c, cand.item, args);
-                receiver = c.ts.items(c.ts.field(sig, .sig, .tys))[0].term();
-            }
-        }
-    }
     if (cand.is_trait) {
-        const scoped = if (commit) null else try scope.mayApply(c, try traitGoal(c, cand.parent, args));
-        if (scoped) |holds| return if (holds) .{ .args = .no_args, .sig = .err } else null;
         if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
         try traitBound(c, at, cand.parent, args);
     }
@@ -102,7 +88,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         }
     }
     accept = commit;
-    return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
+    return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
 }
 
 /// A method's declared receiver against the one that is tried, without making a term or a variable.
@@ -123,8 +109,7 @@ const Met = struct {
         if (tys.len < 2) return error.MissingReceiver;
         m.pattern = tys[0].term();
         const n = (try c.q.generics(item)).count();
-        // Only unification knows what a scoped impl stands for.
-        if (n > m.bound.len or c.ts.flags(target).has_via) return true;
+        if (n > m.bound.len) return true;
         m.len = n;
         const bound = m.bound[0..n];
         @memset(bound, null);
@@ -151,7 +136,6 @@ fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
 
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../types/query.zig").SelfKey;
-    if (c.ts.tag(self) == .via) return true;
     const key = Key.of(c.ts, self);
     if (key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
     if (key == .any) {

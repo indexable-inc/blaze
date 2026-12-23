@@ -20,7 +20,9 @@ fn build(a: std.mem.Allocator, source: S) !Outcome {
     var out: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
     var session = try @import("../session.zig").Session.init(a, &.{});
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
-    const c = try rust.compile.add(&session, try std.mem.concat(a, u8, &.{ header, source }), &out, if (std.mem.find(u8, source, "/ {") != null) .blaze2027 else .rust2024, &.{});
+    const edition: rust.ids.Edition = if (std.mem.find(u8, source, "/ {") != null) .blaze2027 else .rust2024;
+    const text = try @import("../syntax/spelled.zig").spelled(a, edition, try std.mem.concat(a, u8, &.{ header, source }));
+    const c = try rust.compile.add(&session, text, &out, edition, &.{});
     var entry: Def = .none;
     for (c.rows.items(.kind), 0..) |kind, i| {
         const d = try Def.init(c.options.id, @intCast(i));
@@ -40,9 +42,9 @@ test "rust.module the description has the compiler, the entry and every field wi
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const made = try build(arena.allocator(),
-        \\pub enum Kind { Still, Moving(u16) = 7 }
-        \\#[repr(C)] pub struct World { ticks: u64, kind: Kind, at: [Point; 2] }
-        \\#[repr(C)] pub struct Point { x: f32, y: f32 }
+        \\pub type Kind { Still | Moving(u16) = 7 }
+        \\#[repr(C)] pub type World(ticks: u64, kind: Kind, at: [Point; 2])
+        \\#[repr(C)] pub type Point(x: f32, y: f32)
         \\#[blaze::module] pub fn step(world: &mut World, by: i8) -> bool / {} { true }
     );
     try t.expectEqual(null, made.failed);
@@ -64,7 +66,7 @@ test "rust.module the description has the compiler, the entry and every field wi
 }
 
 test "rust.module a type that could keep a pointer into the module is refused with its field" {
-    const world = "pub struct World<'a> { ticks: u64, inner: Inner<'a> } pub struct Inner<'a> { field: FIELD, more: Marks<&'a u8> } #[blaze::module] pub fn step(world: &mut World<'_>) / {} {}";
+    const world = "pub type World<'a>(ticks: u64, inner: Inner<'a>) pub type Inner<'a>(field: FIELD, more: Marks<&'a u8>) #[blaze::module] pub fn step(world: &mut World<'_>) / {} {}";
     for ([_]struct { S, S }{
         .{ "&'static str", "step's argument 1.inner.field is `&str`, and a module cannot share that: the borrow can outlive the module. Own the value instead" },
         .{ "&'a str", "step's argument 1.inner.field is `&str`, and a module cannot share that: the module could leave a pointer to its own constants there" },
@@ -85,12 +87,12 @@ test "rust.module a type that could keep a pointer into the module is refused wi
 test "rust.module what the entry gives back or can write holds no borrow, and what it only reads may" {
     for ([_]struct { S, ?S }{
         .{ "#[blaze::module] pub fn step(name: &str) / {} {}", null },
-        .{ "pub struct Look<'a> { name: &'a str } #[blaze::module] pub fn step(look: Look<'_>, at: &Look<'_>) / {} {}", null },
+        .{ "pub type Look<'a>(name: &'a str) #[blaze::module] pub fn step(look: Look<'_>, at: &Look<'_>) / {} {}", null },
         // The type says `'a`, and the constant that it points to is the module's own.
         .{ "#[blaze::module] pub fn step(name: &mut &str) / {} { *name = \"text\"; }", "the module could leave a pointer to its own constants there" },
         .{ "#[blaze::module] pub fn step(n: &u8) -> &str / {} { \"text\" }", "step's result is " },
         .{ "#[blaze::module] pub fn step(name: &Cell<&str>) / {} {}", "step's argument 1.value is " },
-        .{ "pub enum Said<'a> { No, Yes(&'a str) } #[blaze::module] pub fn step(n: &u8) -> Said<'_> / {} { Said::No }", "step's result::Yes.0 is " },
+        .{ "pub type Said<'a> { No | Yes(&'a str) } #[blaze::module] pub fn step(n: &u8) -> Said<'_> / {} { Said::No }", "step's result::Yes.0 is " },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();

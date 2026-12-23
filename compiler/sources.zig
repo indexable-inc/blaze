@@ -251,7 +251,7 @@ pub fn main(init: std.process.Init) !u8 {
     const packages = try std.fs.path.resolve(a, &.{ args[1], "../../packages" });
     try @import("catalog.zig").emit(a, init.io, packages, &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
-    try embedCrate(a, init.io, &text, packages, "session", &.{ "live.bl", "describe.bl", "sample.bl", "report.bl", "arguments.bl" });
+    try embedCrate(a, init.io, &text, packages, "session", &.{ "live.bl", "rows.bl", "describe.bl", "sample.bl", "report.bl", "arguments.bl" });
     try embedCrate(a, init.io, &text, packages, "rows", null);
     try embedCrate(a, init.io, &text, packages, "channel", null);
     try embedCrate(a, init.io, &text, packages, "view", &.{"call.bl"});
