@@ -18,6 +18,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
 | Score the front end over real crates | `zig build ladder -- <dir> --rung=<rung>` |
+| Time a [one-function edit](#one-edit-through-changed-output) | `BLAZE_JOBS=1 zig build ladder -- --edit-output BLAZE NEW_DIR` |
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
@@ -36,6 +37,57 @@ the key causes a mismatch.
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
 with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
 `src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
+
+## One edit through changed output
+
+From `compiler/`, build a trusted compiler and run the fixed fixture in a new directory.
+
+```sh
+git rev-parse HEAD
+zig build user ladder-dev
+work=$(mktemp -d)
+BLAZE_JOBS=1 zig-out/bin/blaze-ladder-dev --edit-output "$PWD/zig-out/bin/blaze-user" "$work/project"
+```
+
+The [benchmark](src/ladder/commands.zig) writes a two-function Rust program that prints
+`answer()`. After checking the initial result of 1000, it runs 11 pairs. Each pair runs
+the same source, then changes only the number in `answer` and requires the next number
+on stdout. A failed process or stale output invalidates the run. No corpus code runs.
+
+Each sample includes starting `blaze run`, compilation or lookup, running the program
+and collecting output through process exit. Edit samples also include rewriting the
+file. The directory starts empty. The normal compiler store and OS file cache persist.
+The first invocation is reported separately. These are single-user wall times. They
+do not measure cache hit rates or predict savings across agents.
+
+### Measurement on Apple silicon
+
+On 2026-12-23, Apple M5 Max (18 cores), macOS 27.2.1, one requested worker, normal
+store, other builds active. The focused driver called the same benchmark at the
+ladder's scheduling priority. Values are milliseconds, with 11 samples per row.
+
+| Compiler | Input | Minimum | Median | Maximum |
+|---|---|---:|---:|---:|
+| [Development build](https://github.com/indexable-inc/blaze/commit/8e57673c313b809f20aed16ed2fcf31873ffe0c1) | Unchanged | 18.645 | 25.047 | 207.977 |
+| Development build | Changed | 115.443 | 140.170 | 344.163 |
+| [0.20261222.2](https://github.com/indexable-inc/blaze/commit/383e7f5fbb64feb04d624d967d9d57f57949ca17) | Unchanged | 24.356 | 38.516 | 74.930 |
+| 0.20261222.2 | Changed | 150.280 | 192.211 | 242.927 |
+
+The initial invocations took 2553.690 ms for the development build and 163.200 ms
+for the release. Run-to-run variance and different cache histories make these
+examples unsuitable for claiming a speedup. The command prints each sample in
+run order, in microseconds.
+
+To repeat a recorded measurement, keep the ladder from this checkout. Pass the
+installed 0.20261222.2 binary for the release. For the development build run:
+
+```sh
+work=$(mktemp -d)
+git worktree add --detach "$work/source" 8e57673c313b809f20aed16ed2fcf31873ffe0c1
+(cd "$work/source/compiler" && zig build user)
+BLAZE_JOBS=1 zig-out/bin/blaze-ladder-dev --edit-output "$work/source/compiler/zig-out/bin/blaze-user" "$work/project"
+git worktree remove "$work/source"
+```
 
 ## How source becomes a program
 
