@@ -3,12 +3,12 @@
 //! The code of `blaze build` builds the package, and rustc builds the same units, called directly.
 const std = @import("std");
 const commands = @import("../project/commands.zig");
-const confined = @import("../project/confined.zig");
+pub const confined = @import("../project/confined.zig");
 const Library = @import("../project/library.zig").Library;
 const snapshot = @import("../rust/host/cache.zig").snapshot;
 const Where = @import("../project/report.zig").Where;
 const paths = @import("../rust/paths.zig");
-const rustc = @import("../rust/rustc.zig");
+pub const rustc = @import("../rust/rustc.zig");
 const Unit = @import("../rust/package/mod.zig").Unit;
 const Plan = @import("../rust/session.zig").Plan;
 const Panic = @import("../rust/package/cfg.zig").Panic;
