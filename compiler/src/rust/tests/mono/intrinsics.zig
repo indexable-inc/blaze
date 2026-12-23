@@ -507,6 +507,26 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
     }
 }
 
+test "rust.code blaze_code_of in an associated constant sees each closure instance" {
+    try @import("../programs.zig").expectProgram(@import("../quote.zig").header,
+        \\trait Plan { const TEXT: &'static str; }
+        \\impl<F> Plan for F {
+        \\    const TEXT: &'static str = plan(blaze_code_of::<F>());
+        \\}
+        \\const fn plan(s: &'static str) -> &'static str {
+        \\    let text: Text = unsafe { transmute(&*s) };
+        \\    if text.len > 6 && unsafe { (*text.at)[6] == b'2' } { s } else { "" }
+        \\}
+        \\fn read<F: Plan>(_: &F) -> &'static str { F::TEXT }
+        \\fn generic<T>(x: T) -> &'static str { read(&move |r: bool| x) }
+        \\fn f() -> i32 {
+        \\    if !same(generic(7i32), r#"(code 2 1 (capture 0 0 val "i32"))"#) { return 1; }
+        \\    if !same(generic(true), r#"(code 2 1 (capture 0 0 val "bool"))"#) { return 2; }
+        \\    37
+        \\}
+    , 37);
+}
+
 test "rust.code reflected kinds carry dynamic predicate identities" {
     try @import("../programs.zig").expectSource(reflective ++
         \\struct Trait { ty: Id, auto: bool }
