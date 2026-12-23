@@ -417,3 +417,75 @@ impl Store<'_> {
         Ok(())
     }
 }
+
+impl Store<'_> {
+    /// Find literal occurrences in reachable file payloads, including
+    /// files holding a larger text. Do not return any matching plaintext.
+    pub fn containing(self, needle: &[u8], move mut emit: impl FnMut(Digest) -> Result<(), Error>) -> Result<(), Error> {
+        if needle.is_empty() { return Err(Error::Name); }
+        let mut seen = blaze_hash::HashSet::new_in(self.cx.frame());
+        if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
+            for i in 0..roots.len() {
+                let name = roots.name(i);
+                if name.starts_with('.') { continue; }
+                let head = self.root(name)?.ok_or(Error::Corrupt)?;
+                self.send(head, |id: Digest, bytes: &[u8]| {
+                    if seen.contains(&id) { return Ok(()); }
+                    seen.try_reserve(1).map_err(|_| Error::Scratch)?;
+                    seen.insert(id);
+                    if let Some(file) = bytes.strip_prefix(&[0]) {
+                        if file.windows(needle.len()).any(|part| part == needle) { emit(id)?; }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove entire matching payloads. Supply a schema-compatible
+    /// replacement. No receipt is final until the second scan succeeds.
+    pub fn redact(self, needle: &[u8], replacement: &[u8], move mut emit: impl FnMut(Absence)) -> Result<(), Error> {
+        if needle.is_empty() || replacement.windows(needle.len()).any(|part| part == needle) {
+            return Err(Error::Name);
+        }
+        let mut found = blaze_own::Vec::new_in(self.cx.frame());
+        self.containing(needle, |id| found.try_push(id).map_err(|_| Error::Scratch))?;
+        for id in found.as_slice() {
+            emit(self.forget(*id, replacement)?);
+        }
+        // A retry may see no rooted matches but still have orphaned data.
+        self.collect()?;
+        self.containing(needle, |_| Err(Error::Corrupt))
+    }
+}
+
+pub struct Replica<'a> {
+    pub name: &'a str,
+    pub reachable: Option<&'a Store<'a>>,
+}
+
+pub enum Coverage {
+    Verified,
+    Unreachable,
+    Failed(Error),
+}
+
+/// The inventory is supplied by the owner. Report even failed and
+/// disconnected copies, and continue with every remaining store.
+pub fn redact_all(
+    replicas: &[Replica<'_>], needle: &[u8], replacement: &[u8],
+    move mut removed: impl FnMut(&str, Absence),
+    move mut report: impl FnMut(&str, Coverage),
+) {
+    for replica in replicas {
+        let status = match replica.reachable {
+            None => Coverage::Unreachable,
+            Some(store) => match store.redact(needle, replacement, |proof| removed(replica.name, proof)) {
+                Ok(()) => Coverage::Verified,
+                Err(error) => Coverage::Failed(error),
+            },
+        };
+        report(replica.name, status);
+    }
+}
