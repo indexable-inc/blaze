@@ -198,6 +198,7 @@ only in one variant; nightly's `Field::Base` of the same FRT stays `T`.
 | `EXPR.[EXPR]` | A place: the field `f` names of the place `EXPR` (auto-deref'd to `B`, with `f: F` and `F: Field<B>`). Its type is `<F as core::field::Field>::Type`. Reading, borrowing, assigning and moving (out of an owned base, as a named field) follow the named field's rules. |
 | `if const { COND } { .. } else { .. }` | Existing syntax: an inline const as the condition. Inside an `inline for` body it is evaluated per copy and the dead arm is pruned before codegen, so the dead arm's constants are never evaluated. Both arms are type-checked (once, generically). |
 | `where for<F: Field<T>> F::Type: Hash + Eq` | "For every field `F` of `T`, its type is `Hash` and `Eq`." Splits into one clause per bound, sharing the binder, as `T: A + B` splits. |
+| `where each T: Hash + Eq` | Blaze shorthand for the preceding function bound. In an inline loop, `fields_of(value)` borrows the value once and follows references to the container. |
 | `where for<V: Variant<T>, F: Field<V::View>> F::Type: Debug` | Every field of every variant. |
 
 None of these parse as valid Rust today (`inline for` and `.[` are syntax errors; rustc refuses
@@ -246,6 +247,12 @@ per-instance failures are those Rust already has: a panicking `const { .. }` eva
 copy, and a recursion limit.
 
 ### The solver: field-binder clauses
+
+The native implementation awaits a compiler run. It covers one field binder on a function and positive trait bounds.
+It keeps a separate predicate for each trait so a bound on the fields never proves the trait for the container.
+The loop's field type inherits the matching predicates and is sized when the container is sized. Only the last field
+can be unsized. A generic caller can pass on the same predicate. A concrete caller must expose the fields and satisfy
+the trait for each field. Filters, variant binders and associated type constraints remain outside this subset.
 
 The former reference solver represented a field-binder clause as a
 `Binder<ClauseKind>` with a `BoundVariableKind::Reflected(ReflectedVar { kind, domain, container })`
