@@ -155,6 +155,68 @@ test "rust.code fills, overlapping copies and volatile accesses" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code whole array copies preserve every byte" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = core ++
+        \\#[lang="copy"] trait Copy {}
+        \\impl Copy for [u8; 1027] {}
+        \\#[repr(C)] pub struct Buffers { dst:[u8;1027], src:[u8;1027] }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(_:i32, p:*mut Buffers) -> i32 {
+        \\    unsafe {
+        \\        (*p).dst = (*p).src;
+        \\        (*p).dst = (*p).dst;
+        \\    }
+        \\    37
+        \\}
+    ;
+    var out: @import("../../mono/mod.zig").Product = .{};
+    try @import("../../compile.zig").single(a, src, null, &out);
+    const f = out.module.functions.items[out.entry];
+    // One word-copy loop, no intermediate array copy or self-assignment.
+    try t.expectEqual(1, std.mem.countScalar(@import("../../../ir/ssa/mod.zig").Op, f.insts.items(.op), .store64));
+    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    defer image.deinit();
+    const Buffers = extern struct { dst: [1027]u8, src: [1027]u8 };
+    const run = try image.getFn(*const fn (i32, *Buffers) callconv(.c) i32, out.entry);
+    var buffers: Buffers = .{ .dst = @splat(0), .src = undefined };
+    for (&buffers.src, 0..) |*byte, i| byte.* = @truncate(i * 37);
+    try t.expectEqual(37, run(0, &buffers));
+    try t.expectEqualSlices(u8, &buffers.src, &buffers.dst);
+}
+
+test "rust.code array assignment snapshots possibly overlapping pointees" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = core ++
+        \\#[lang="copy"] trait Copy {}
+        \\impl Copy for [u8; 17] {}
+        \\#[repr(C)] pub struct Pair { dst:*mut [u8;17], src:*const [u8;17] }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(_:i32, p:*mut Pair) -> i32 {
+        \\    unsafe { *(*p).dst = *(*p).src; }
+        \\    37
+        \\}
+    ;
+    var out: @import("../../mono/mod.zig").Product = .{};
+    try @import("../../compile.zig").single(a, src, null, &out);
+    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    defer image.deinit();
+    const Pair = extern struct { dst: *[17]u8, src: *const [17]u8 };
+    const run = try image.getFn(*const fn (i32, *Pair) callconv(.c) i32, out.entry);
+    for ([_]usize{ 0, 1, 8, 16, 17 }) |off| {
+        var bytes: [34]u8 = undefined;
+        for (&bytes, 0..) |*byte, i| byte.* = @intCast(i);
+        const before = bytes;
+        var pair: Pair = .{ .dst = bytes[off..][0..17], .src = bytes[0..17] };
+        try t.expectEqual(37, run(0, &pair));
+        try t.expectEqualSlices(u8, before[0..17], pair.dst);
+    }
+}
+
 const reflective =
     \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
     \\#[lang="panic_nounwind"] const fn quiet(s:&'static str)->!{unsafe{unreachable()}}
@@ -443,6 +505,26 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
         const source = try std.mem.concat(a, u8, &.{ core, other, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{", case[1], "} 0}" });
         try std.testing.expectError(case[0], @import("../../compile.zig").single(a, source, null, &product));
     }
+}
+
+test "rust.code blaze_code_of in an associated constant sees each closure instance" {
+    try @import("../programs.zig").expectProgram(@import("../quote.zig").header,
+        \\trait Plan { const TEXT: &'static str; }
+        \\impl<F> Plan for F {
+        \\    const TEXT: &'static str = plan(blaze_code_of::<F>());
+        \\}
+        \\const fn plan(s: &'static str) -> &'static str {
+        \\    let text: Text = unsafe { transmute(&*s) };
+        \\    if text.len > 6 && unsafe { (*text.at)[6] == b'2' } { s } else { "" }
+        \\}
+        \\fn read<F: Plan>(_: &F) -> &'static str { F::TEXT }
+        \\fn generic<T>(x: T) -> &'static str { read(&move |r: bool| x) }
+        \\fn f() -> i32 {
+        \\    if !same(generic(7i32), r#"(code 2 1 (capture 0 0 val "i32"))"#) { return 1; }
+        \\    if !same(generic(true), r#"(code 2 1 (capture 0 0 val "bool"))"#) { return 2; }
+        \\    37
+        \\}
+    , 37);
 }
 
 test "rust.code reflected kinds carry dynamic predicate identities" {

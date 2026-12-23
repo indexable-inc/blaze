@@ -4,6 +4,10 @@ summary: "Proposed crate queries, build specifications, richer session values an
 ---
 # A typed project workspace
 
+This serves the first half of [the goal](../../philosophy.md#the-goal), fewer tokens until correct: an
+agent asks one typed question about many crates and gets rows back, so it need not search text. The cost
+is a query surface to learn and a session format to keep readable across versions.
+
 ## Today
 
 [The native REPL](../../repl.md) checks whole packages, keeps a restricted
@@ -31,6 +35,6 @@ versioned workspace-scoped snapshots. Mark live handles as ephemeral.
 Consider session listing, reset, close, an environment default and a private
 warm worker that can exit without losing committed state.
 
-Expose the same requests through MCP. Render aligned tables in a terminal
+Return typed rows from [`blaze mcp`](../../repl.md#give-it-to-an-agent) beside its text. Render aligned tables in a terminal
 and a compact schema followed by rows for agents. Give the test harness a
 typed channel for individual results, including failures before normal exit.

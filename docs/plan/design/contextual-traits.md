@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "The package graph records target editions. Named impls, explicit witnesses and scoped selection remain planned."
+summary: "The package graph records target editions. Named impls, `T via W` and scoped selection run in the native compiler; container conversion and impls that take a capability are planned."
 date: 2026-12-21
 phase: partial
 built: [compiler/src/rust/edition.zig, compiler/src/rust/package/units.zig]
@@ -8,11 +8,21 @@ built: [compiler/src/rust/edition.zig, compiler/src/rust/package/units.zig]
 
 # Editions and contextual traits
 
+This serves the first half of [the goal](../../philosophy.md#the-goal), fewer tokens until correct: a
+program picks another impl by name and needs no wrapper type. The choice is part of the type, so the
+optimizer sees which impl runs. The cost is one more kind of type, `T via W`, that models have not read.
+
 ## Today
 
 Each [compilation unit](../../../compiler/src/rust/package/units.zig) takes its
 [edition](../../../compiler/src/rust/edition.zig) from its target or package.
-The rules below describe the proposed language and its compatibility requirements.
+
+The native compiler has named impls, `T via W` and `with W { .. }`, with tests that run them. Supertraits
+of a named impl must be written out, and a trait object of a `T via W` is refused. `#[blaze::converts]`
+and `using` on impls are not built. [The extension table](../../../compiler/src/rust/extensions.md) has
+the stages and the tests.
+
+The rules below describe the whole proposed language and its compatibility requirements.
 
 ## What an edition may change
 

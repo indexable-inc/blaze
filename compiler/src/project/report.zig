@@ -335,6 +335,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .no_object => return w.print("`{s}` is not dyn compatible", .{l}),
                 .opaque_parameters => return w.writeAll("an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others"),
                 .literal_panic => return w.print("the literal constructor panicked with {s}", .{f.reason}),
+                .bad_code => return w.print("cannot run this quoted code ({s})", .{f.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
                 .added_auto_trait => return w.writeAll("a pointer cast cannot add an auto trait to a trait object"),
                 .thin_to_wide => return w.writeAll("a thin pointer cannot be cast to a wide one"),
@@ -431,6 +432,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
         .item => {
             const code = if (f.codes.len == 1) f.codes[0] else 0;
             // The evaluator says why after the number.
+            if (code == 38 and std.mem.eql(u8, f.reason, "E0038 callback")) return w.writeAll("a method compiled per callback cannot be called through `dyn`. Use a concrete receiver");
             if (code == 80 and f.reason.len > "E0080 ".len) return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
             return w.writeAll(rule(code));
         },

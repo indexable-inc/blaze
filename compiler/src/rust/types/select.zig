@@ -334,7 +334,7 @@ test "rust.types select method suffix, supertrait slots and transitive drop" {
     const param = try ts.make(.{ .param = .{ .index = 0, .name = .empty } });
     const self = try ts.list(&.{.of(.ty, param)});
     var supers: [2]Term = undefined;
-    for (&supers, 6..) |*p, i| p.* = try ts.make(.{ .is_trait = .{ .args = self, .trait = Def.fromRaw(@intCast(i)), .polarity = .positive, .constness = .not, .regions = 0 } });
+    for (&supers, 6..) |*p, i| p.* = try ts.traitGoal(Def.fromRaw(@intCast(i)), self);
     const prefix = try ts.list(&.{.of(.ty, .bool)});
     var s: Fixture = .{ .ts = ts, .table = .{ .a = t.allocator }, .q = .{ .supers = &supers, .ty_of = param }, .chosen = .{ .def = .none, .args = prefix } };
     const leaf = try ts.make(.{ .adt = .{ .def = Fixture.droppable, .args = prefix } });

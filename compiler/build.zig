@@ -114,6 +114,15 @@ fn buildBlaze(b: *std.Build) void {
     releasing.addPassthruArgs();
     b.step("release", "Make or test what a release holds").dependOn(&releasing.step);
 
+    // One conversation with the real program.
+    const talk = b.createModule(.{ .root_source_file = b.path("tools/mcp/main.zig"), .target = b.graph.host });
+    const talking = b.addRunArtifact(b.addExecutable(.{ .name = "mcp", .root_module = talk }));
+    talking.addArtifactArg(exe);
+    _ = talking.addOutputDirectoryArg("asked");
+    talking.has_side_effects = true;
+    b.step("test-mcp", "Talk to blaze mcp as an agent does").dependOn(&talking.step);
+    check.dependOn(&b.addExecutable(.{ .name = "mcp", .root_module = talk }).step);
+
     const dev_tests = devTool(b, target, &.{ dev_step, try_step, score_step, user_step, check });
     check.dependOn(dev_tests);
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
@@ -146,7 +155,7 @@ fn buildBlaze(b: *std.Build) void {
     quick.dependOn(dev_tests);
     const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
     gate.dependOn(quick);
-    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
+    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/mcp"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
@@ -210,6 +219,7 @@ fn buildBlaze(b: *std.Build) void {
         if (correctness and filters.len == 0) {
             run_step.dependOn(&layers.step);
             run_step.dependOn(&lists.step);
+            run_step.dependOn(&talking.step);
             run_step.dependOn(dev_tests);
         }
     }
@@ -220,6 +230,7 @@ fn buildBlaze(b: *std.Build) void {
 fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.Build.Step) *std.Build.Step {
     const root = b.path("../tools/dev/main.zig");
     const host = b.createModule(.{ .root_source_file = root, .target = b.graph.host, .optimize = .safe, .link_libc = true });
+    host.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }));
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -230,6 +241,7 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
+    there.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }));
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));
@@ -316,5 +328,6 @@ fn releaseTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Modul
     return b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = target, .optimize = .safe, .imports = &.{
         .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = target }) },
         .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = target }) },
+        .{ .name = "library.patch", .module = b.createModule(.{ .root_source_file = b.path("library.patch") }) },
     } });
 }

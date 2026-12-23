@@ -127,7 +127,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     const output = if (task != null) for (t.opaque_defs) |x| {
         if (ts.tag(x.ty) == .coroutine and ts.get(x.ty).coroutine.def == h.owner) break try walk.erased(x.ty);
     } else return error.GapClosureInfo else ty.Ty.unit;
-    const facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output);
+    const facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output, .whole);
     var out: std.ArrayList(Suspended) = .empty;
     for (try nested(a, ts, q, h, t, facts, task, output)) |c| if (c.record.coroutine != null) {
         var own = facts;
@@ -146,10 +146,9 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     const task = taskOf(h, t);
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
-    var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
+    var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output, part);
     facts.paid = paid;
     facts.thorough = thorough;
-    facts.part = part;
     const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },

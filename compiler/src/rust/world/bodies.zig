@@ -13,9 +13,9 @@ const hasBody = @import("../check.zig").hasBody;
 const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
 const reuse = @import("../reuse.zig");
-const effects = @import("effects.zig");
+const effects = @import("../mono/effects/reach.zig");
 const editions = @import("../body/written.zig");
-const Certain = @import("certain.zig").Certain;
+const Certain = @import("../mono/effects/certain.zig").Certain;
 const lifetimes = @import("lifetimes.zig");
 const symbols = @import("../mono/effects/symbols.zig");
 const glue = @import("../mono/glue.zig");
@@ -23,7 +23,7 @@ const id = @import("id.zig");
 const keep = @import("keep.zig");
 const Keep = keep.Keep;
 const Item = keep.Item;
-const Node = keep.Node;
+const Node = effects.Node;
 const Database = @import("../session.zig").Database;
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -132,7 +132,7 @@ pub const Bodies = struct {
             k.walk.ts = ts;
             q.reads = k.reads;
         }
-        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = kept } };
+        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = if (kept) |k| k.memo() else null } };
         q.current = c.options.id;
         q.buildWholeIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,

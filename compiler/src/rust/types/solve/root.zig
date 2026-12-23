@@ -430,7 +430,7 @@ pub fn Solver(comptime Q: type) type {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
         }
         pub fn traitGoal(s: *Self, tr: Def, args: Term) !Term {
-            return s.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+            return s.ts.traitGoal(tr, args);
         }
         pub fn object(s: *Self, t: Term, target: Term) anyerror!Result {
             return bounds.object(s, t, target);
@@ -1053,7 +1053,11 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalizeNamed(&normalized);
-                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and !s.table.intercrate) {
+                // For ordinary traits, refutes re-enters this solver with fresh variables for projections.
+                // The orphan check below still applies to the generalized goal and every nested obligation.
+                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and
+                    (!s.table.intercrate or (s.q.kind(kind.is_trait.trait) == .trait and s.q.langOf(kind.is_trait.trait) == null)))
+                {
                     const refuted = try s.refutes(kind.is_trait);
                     if (refuted.status == .no) return no(g);
                     // One that ran out says nothing. Were it ambiguous to the refutation that asks, that would try
@@ -1637,7 +1641,7 @@ pub fn Solver(comptime Q: type) type {
             const terms = s.ts.items(s.ts.get(try fold.open(s.ts, try s.asCompared(try fold.substErase(s.ts, signature.sig, args)), try s.ts.list(any))).sig.tys);
             if (terms.len == 0) return error.InvalidSignature;
             const callable = s.q.parent(p.def) orelse return error.MissingProjectionParent;
-            try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = 0, .constness = .not, .polarity = .positive } }));
+            try goals.append(s.table.a, try s.ts.traitGoal(callable, p.args));
             try goals.append(s.table.a, try s.ts.make(.{ .is_projection = .{
                 .regions = 0,
                 .def = s.q.lang(.future_output) orelse return error.MissingFutureOutput,
