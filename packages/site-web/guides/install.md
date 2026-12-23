@@ -4,6 +4,10 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
+This downloads and runs a shell script. It checks the archive checksum, installs under
+`~/.blaze` and updates your shell's `PATH`. To inspect the script first or check who
+published the archive, see [verification](#verify-a-release). On [Windows](#windows), use PowerShell.
+
 Run `blaze run` in a project, then follow the [usage guide](usage.md).
 
 ## What you need
@@ -68,7 +72,7 @@ The installer checks the release checksum before installing. It puts
 `blaze` in `~/.blaze/bin` and adds that folder to `PATH` in your login shell's startup file (zsh,
 bash, fish or nushell). Your first build also compiles the parts of the standard library it uses, which takes a few seconds, once.
 
-It asks nothing, and always installs the latest release. `blaze self update`, or running it again, updates blaze. To uninstall, delete `~/.blaze` and the
+It asks nothing and defaults to the latest release. `blaze self update`, or running it again, updates blaze. To uninstall, delete `~/.blaze` and the
 `PATH` line. Earlier releases may have left completions and manual pages outside that folder, including `blaze.fish`, `blaze.nu`,
 `_blaze` and `blaze` under `~/.config` and `~/.local/share`, `man1/blaze*.1`, and on a Mac with
 Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
@@ -77,6 +81,53 @@ Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 |---|---|
 | `--minimal` | leave `PATH` alone |
 | `--version 0.20261222.2` | that release instead of the latest |
+
+## Verify a release
+
+Use a copy of the installer you trust. A checksum checks the bytes. To authenticate
+the checksum list as well, install [GitHub CLI](https://cli.github.com/), sign in and set
+`BLAZE_VERIFY=1`. The installer requires an attestation from the Blaze release workflow
+on `main` on a GitHub-hosted runner. If verification fails, installation stops.
+
+```sh
+curl -fsSLo install.sh https://blaze-releases.ix.dev/install.sh
+less install.sh
+BLAZE_VERIFY=1 sh install.sh --minimal
+```
+
+On Windows, set `$env:BLAZE_VERIFY = '1'` before running your saved `install.ps1`.
+Set `$env:BLAZE_MINIMAL = '1'` to leave `PATH` alone.
+
+### Install offline
+
+On a trusted connected machine, start in an empty folder. Pick a release and the target
+of the offline machine. This example downloads the Apple silicon archive.
+
+```sh
+version=0.20261222.2
+target=aarch64-apple-darwin
+gh release download "v$version" -R indexable-inc/blaze \
+  -p SHA256SUMS -p "blaze-v$version-$target.tar.gz"
+gh attestation download SHA256SUMS -R indexable-inc/blaze
+mv sha256*.jsonl bundle.jsonl
+gh attestation trusted-root > trusted_root.jsonl
+```
+
+Transfer the files and a trusted installer. Protect the trusted root separately from
+untrusted downloads and [refresh it for each transfer](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline).
+On the offline machine, with GitHub CLI installed, run the saved installer from that folder.
+
+```sh
+BLAZE_VERSION=0.20261222.2 \
+BLAZE_ARCHIVE=blaze-v0.20261222.2-aarch64-apple-darwin.tar.gz \
+BLAZE_SHA256SUMS=SHA256SUMS BLAZE_BUNDLE=bundle.jsonl \
+BLAZE_TRUSTED_ROOT=trusted_root.jsonl sh install.sh --minimal
+```
+
+On Windows use the same five environment variables with a Windows release and its
+`x86_64-pc-windows-msvc` archive. Any local file option requires all four files and a version.
+Offline installation always verifies the signature and archive. It does not fetch missing files.
+Your first build can still need the standard library, Zig or project dependencies.
 
 ## In GitHub Actions
 

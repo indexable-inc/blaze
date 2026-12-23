@@ -6,8 +6,9 @@
 #
 #   --version V    this release and not the latest (or BLAZE_VERSION)
 #   --minimal      leave PATH alone (or BLAZE_MINIMAL=1)
-#   Offline: set BLAZE_VERSION, BLAZE_ARCHIVE (local file) and BLAZE_SHA256SUMS
-#   (a trusted local checksum list). The installer makes no network requests.
+#   BLAZE_VERIFY=1 verifies the release manifest with GitHub CLI.
+#   Offline: set BLAZE_VERSION, BLAZE_ARCHIVE, BLAZE_SHA256SUMS, BLAZE_BUNDLE
+#   and BLAZE_TRUSTED_ROOT. All four files must be local. Verification is mandatory.
 #
 # It needs curl and tar, resumes interrupted downloads and checks the complete archive before
 # unpacking. Everything goes in ~/.blaze. To uninstall, delete that folder.
@@ -43,10 +44,15 @@ main() {
             *) fail "unknown option $1" "Options: --version V, --minimal" ;;
         esac
     done
-    offline=${BLAZE_ARCHIVE+x}${BLAZE_SHA256SUMS+x}
+    verify=${BLAZE_VERIFY-0}
+    case "$verify" in 0|1) ;; *) fail "BLAZE_VERIFY must be 0 or 1" ;; esac
+    offline=${BLAZE_ARCHIVE+x}${BLAZE_SHA256SUMS+x}${BLAZE_BUNDLE+x}${BLAZE_TRUSTED_ROOT+x}
     if [ -n "$offline" ]; then
         [ -n "$version" ] && [ -n "${BLAZE_ARCHIVE:-}" ] && [ -n "${BLAZE_SHA256SUMS:-}" ] ||
             fail "offline installation needs BLAZE_VERSION, BLAZE_ARCHIVE and BLAZE_SHA256SUMS"
+        [ -f "${BLAZE_BUNDLE:-}" ] && [ -f "${BLAZE_TRUSTED_ROOT:-}" ] ||
+            fail "offline verification needs local BLAZE_BUNDLE and BLAZE_TRUSTED_ROOT files"
+        verify=1
     else
         case "$releases" in https://*) ;; *) fail "BLAZE_RELEASES must start with https://" ;; esac
         command -v curl >/dev/null 2>&1 || fail "installing blaze needs curl"
@@ -131,6 +137,18 @@ checksum() {
     ' "$1"
 }
 
+verify_manifest() {
+    command -v gh >/dev/null 2>&1 || fail "release verification needs GitHub CLI (gh)"
+    if [ -n "$offline" ]; then
+        set -- --bundle "$BLAZE_BUNDLE" --custom-trusted-root "$BLAZE_TRUSTED_ROOT"
+    fi
+    GH_HOST=github.com GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 \
+        gh attestation verify "$tmp/sums" -R indexable-inc/blaze \
+        --signer-workflow indexable-inc/blaze/.github/workflows/release.yaml \
+        --source-ref refs/heads/main --deny-self-hosted-runners --hostname github.com "$@" ||
+        fail "could not verify the release attestation for $version"
+}
+
 download() {
     folder=blaze-v$version-$target
     asset=$folder.tar.gz
@@ -139,20 +157,21 @@ download() {
         [ -f "$BLAZE_SHA256SUMS" ] || fail "missing offline checksums: $BLAZE_SHA256SUMS"
         [ -f "$BLAZE_ARCHIVE" ] || fail "missing offline archive: $BLAZE_ARCHIVE"
         cat < "$BLAZE_SHA256SUMS" > "$tmp/sums"
-    elif [ "$version" = "${pinned%%[!0-9.]*}" ]; then
+    elif [ "$verify" = 0 ] && [ "$version" = "${pinned%%[!0-9.]*}" ]; then
         printf '%s\n' "$pinned" > "$tmp/sums"
     else
         get "$base/SHA256SUMS" > "$tmp/sums" 2>"$tmp/error" ||
             fail "there is no blaze release $version, or the network failed." "$(cat "$tmp/error")"
     fi
+    [ "$verify" = 0 ] || verify_manifest
     want=$(checksum "$tmp/sums") || fail "invalid or duplicate checksum for $asset"
     [ -n "$want" ] || fail "blaze $version has no build for $target." "https://github.com/indexable-inc/blaze/releases"
+    if [ "$verify" = 1 ] && [ "$version" = "${pinned%%[!0-9.]*}" ]; then
+        printf '%s\n' "$pinned" > "$tmp/pinned"
+        pin=$(checksum "$tmp/pinned") || fail "invalid pin for $asset"
+        [ "$want" = "$pin" ] || fail "signed checksum differs from the installer pin for $asset"
+    fi
     if [ -n "$offline" ]; then
-        if [ "$version" = "${pinned%%[!0-9.]*}" ]; then
-            printf '%s\n' "$pinned" > "$tmp/pinned"
-            pin=$(checksum "$tmp/pinned") || fail "invalid pin for $asset"
-            [ "$want" = "$pin" ] || fail "offline checksum differs from the installer pin for $asset"
-        fi
         # Verify and unpack the same private copy.
         cat < "$BLAZE_ARCHIVE" > "$tmp/archive"
     else
