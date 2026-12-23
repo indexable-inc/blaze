@@ -126,15 +126,16 @@ impl<A: Allocator> Bytes<A> {
                 // One bit-packed run, one definition bit per row, padded to eight.
                 let bytes = size(values.len())?.div_ceil(8);
                 let run = (u64::from(bytes) << 1) | 1;
-                let width = (64 - run.leading_zeros()).div_ceil(7);
-                let header = usize::try_from(4 + bytes + width).map_err(|_| Error::TooLarge)?;
+                let width = 64u32.saturating_sub(run.leading_zeros()).div_ceil(7);
+                let levels = bytes.checked_add(width).ok_or(Error::TooLarge)?;
+                let header = usize::try_from(levels.checked_add(4).ok_or(Error::TooLarge)?).map_err(|_| Error::TooLarge)?;
                 size(values.iter().flatten().count().checked_mul(8).and_then(|n| n.checked_add(header)).ok_or(Error::TooLarge)?)?;
-                self.put(&(bytes + width).to_le_bytes())?;
+                self.put(&levels.to_le_bytes())?;
                 self.unsigned(run)?;
                 for chunk in values.chunks(8) {
                     let mut bits = 0u8;
                     for (bit, n) in chunk.iter().enumerate() {
-                        bits |= u8::from(n.is_some()) << bit;
+                        bits |= u8::from(n.is_some()).wrapping_shl(bit as u32); // bit < 8
                     }
                     self.put(&[bits])?;
                 }
@@ -224,7 +225,7 @@ impl<'a, A: Allocator + Copy> Writer<'a, A> {
             out.int(3)?; // RLE definition levels
             out.int(3)?; // RLE repetition levels
             out.put(&[0, 0])?;
-            let header = u64::from(size(out.0.len() - start)?);
+            let header = u64::from(size(out.0.len().saturating_sub(start))?);
             out.put(compressed.as_slice())?;
             let uncompressed = header + u64::from(plain);
             let stored = header + u64::from(packed);
@@ -237,11 +238,12 @@ impl<'a, A: Allocator + Copy> Writer<'a, A> {
         metadata.put(&[0])?;
         let total = self.total.checked_add(rows.into()).ok_or(Error::TooLarge)?;
         i64::try_from(total).map_err(|_| Error::TooLarge)?;
-        i32::try_from(self.count + 1).map_err(|_| Error::TooLarge)?;
+        let count = self.count.checked_add(1).ok_or(Error::TooLarge)?;
+        i32::try_from(count).map_err(|_| Error::TooLarge)?;
         self.groups.put(metadata.0.as_slice())?;
         self.offset = offset;
         self.total = total;
-        self.count += 1;
+        self.count = count;
         Ok(out.0)
     }
 
@@ -252,7 +254,7 @@ impl<'a, A: Allocator + Copy> Writer<'a, A> {
         let start = out.0.len();
         out.int(1)?; // FileMetaData.version
         let n = size(self.fields.len())?;
-        out.structs(n + 1)?;
+        out.structs(n.checked_add(1).ok_or(Error::TooLarge)?)?;
         out.put(&[0x48])?; // root SchemaElement.name
         out.name(self.table)?;
         out.int(n)?;
@@ -272,7 +274,7 @@ impl<'a, A: Allocator + Copy> Writer<'a, A> {
         out.structs(self.count)?;
         out.put(self.groups.0.as_slice())?;
         out.put(&[0])?;
-        let len = size(out.0.len() - start)?;
+        let len = size(out.0.len().saturating_sub(start))?;
         out.put(&len.to_le_bytes())?;
         out.put(b"PAR1")?;
         Ok(out.0)
