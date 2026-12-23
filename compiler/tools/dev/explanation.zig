@@ -57,8 +57,20 @@ const Flow = struct {
 };
 
 fn count(a: A, tmp: A, totals: *[3]Counts, line: S) !void {
-    const row = try std.json.parseFromSliceLeaky(Row, tmp, line, .{ .ignore_unknown_fields = true });
-    if (row.version != 1) return error.UnsupportedVersion;
+    // Module rows have no proof obligations. Classify by top-level key,
+    // never by a substring of a symbol or by catching a parse failure.
+    const value = try std.json.parseFromSliceLeaky(V, tmp, line, .{});
+    if (value != .object) return error.InvalidRow;
+    if (!value.object.contains("goal")) {
+        if (value.object.get("version")) |version| {
+            if (version != .integer or version.integer != 2) return error.UnsupportedVersion;
+            if (value.object.contains("revision")) return;
+        }
+        for ([_]S{ "global", "entry", "indirect", "import" }) |key| if (value.object.contains(key)) return;
+        return error.InvalidRow;
+    }
+    const row = try std.json.parseFromValueLeaky(Row, tmp, value, .{ .ignore_unknown_fields = true });
+    if (row.version != 1 and row.version != 2) return error.UnsupportedVersion;
     const c = &totals[@backingInt(row.goal)];
     c.functions += 1;
     var flow = Flow{ .a = tmp };
@@ -128,6 +140,9 @@ test "explanation follows unknowns across renumbering and dependencies" {
     defer arena.deinit();
     const a = arena.allocator();
     var totals: [3]Counts = @splat(.{});
+    try count(a, a, &totals, "{\"version\":2,\"revision\":\"abc\"}");
+    try count(a, a, &totals, "{\"global\":0,\"name\":\"goal\"}");
+    try std.testing.expectError(error.UnsupportedVersion, count(a, a, &totals, "{\"version\":3}"));
     try count(a, a, &totals,
         \\{"version":1,"goal":"build","equal":[[1,3,["unknown","memory"]],[3,-1,["same"]]],"after":[{"phis":[],"instructions":[[-1,"load","u64",[]],[-2,"const_u64","u64",[]],[-3,"add","u64",[-1,-2]]]}]}
     );
