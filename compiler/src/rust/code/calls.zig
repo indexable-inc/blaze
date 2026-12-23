@@ -225,13 +225,17 @@ fn constructor(c: *Context) !bool {
     return found;
 }
 
-pub fn parameters(c: *Context, plan: *const Plan, drops: ?*const @import("dispatch.zig").Table) !Entry {
+pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
     const direct = plan.indirect and plan.c == null and try constructor(c);
-    try places.reserve(c, c.b.allocator, drops, direct);
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
     if (first == 1) args[0] = try c.b.stackAlloc(plan.slot(), 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
+    if (opts.slots.len != 0) {
+        if (plan.hidden() or plan.count == 0 or plan.fixed == 0) return error.InvalidBody;
+        try places.bindSlots(c, args[0], opts.slots);
+    }
+    try places.reserve(c, c.b.allocator, opts.drops, direct);
     if (direct) c.homes.?[0].base = args[0];
     const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
