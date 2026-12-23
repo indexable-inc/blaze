@@ -61,7 +61,13 @@ pub const fn assert_declared<T: Declared>() {
 
 mod sealed {
     pub trait Sealed<S> {}
-    pub trait List<S> {}
+    pub struct Entry {
+        pub schema: crate::SchemaHash,
+        pub next: Option<&'static Entry>,
+    }
+    pub trait List<S> {
+        const HEAD: Option<&'static Entry>;
+    }
 }
 
 /// Whether a declaration is its type's, found by reflection: one answer per way it can fail.
@@ -113,6 +119,7 @@ pub struct Reflected<S>(core::marker::PhantomData<S>);
 
 impl<S: 'static> Reflected<S> {
     pub const COUNT: usize = TypeId::of::<S>().fields(0);
+    pub const SCHEMA_PARTS: usize = 2 + 3 * Self::COUNT;
 
     /// Use with `N = Self::COUNT` in a record's schema constants. A missing field
     /// must fail the declaration before its offset enters the schema.
@@ -177,6 +184,40 @@ pub unsafe trait Layout<S>: sealed::Sealed<S> {
 /// [`crate::record!`] spells. Offsets are not declared: they are read from the struct.
 pub struct Fields<L>(L);
 
+impl<L> Fields<L> {
+    /// Frame the name and version, then each field's name, byte offset and schema.
+    /// Pass `Reflected::<S>::SCHEMA_PARTS` for N so the array has exactly the required size.
+    pub const fn schema<S: Declared<Layout = Self>, const N: usize>(
+        name: &'static str,
+        version: u64,
+    ) -> SchemaHash
+    where
+        L: FieldList<S>,
+    {
+        use crate::Part;
+        let mut parts = const {
+            assert!(N == Reflected::<S>::SCHEMA_PARTS);
+            assert!(L::LEN == Reflected::<S>::COUNT);
+            let mut parts = [Part::U64(0); N];
+            let mut entry = <L as sealed::List<S>>::HEAD;
+            let mut i = 0;
+            while let Some(head) = entry {
+                let field = TypeId::of::<S>().field(0, i);
+                let at = 2 + 3 * i;
+                parts[at] = Part::Str(field.name());
+                parts[at + 1] = Part::U64(crate::derive_record::usize_to_u64(field.offset()));
+                parts[at + 2] = Part::Schema(head.schema);
+                entry = head.next;
+                i += 1;
+            }
+            parts
+        };
+        parts[0] = Part::Str(name);
+        parts[1] = Part::U64(version);
+        crate::schema_of(&parts)
+    }
+}
+
 /// A list of field types of the struct `S`, `(F, rest)` or `()`. Implemented only here.
 ///
 /// # Safety
@@ -200,7 +241,9 @@ pub unsafe trait FieldList<S>: sealed::List<S> {
     ) -> Result<(), ColumnError>;
 }
 
-impl<S> sealed::List<S> for () {}
+impl<S> sealed::List<S> for () {
+    const HEAD: Option<&'static sealed::Entry> = None;
+}
 
 // SAFETY: no types and nothing checked: the last 0 fields of any struct.
 unsafe impl<S> FieldList<S> for () {
@@ -224,7 +267,12 @@ unsafe impl<S> FieldList<S> for () {
     }
 }
 
-impl<S, F, R: FieldList<S>> sealed::List<S> for (F, R) {}
+impl<S, F: Record, R: FieldList<S>> sealed::List<S> for (F, R) {
+    const HEAD: Option<&'static sealed::Entry> = Some(&sealed::Entry {
+        schema: F::SCHEMA,
+        next: <R as sealed::List<S>>::HEAD,
+    });
+}
 
 /// Which of `S`'s fields a list entry is: the one `rest` fields before the end, as reflection
 /// numbers them (source order, which is the layout's for `#[repr(C)]`).
