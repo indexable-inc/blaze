@@ -14,10 +14,13 @@ dev pkgbench "$BLOOD_TREE/pkg" >coverage.tsv
 dev pkgbench --strict "$BLOOD_TREE/pkg" "$BLOOD" "$BLAZE" >results.tsv 2>run.log
 ```
 
+Each side has a driver in its own language: `NAME.blood` and `NAME.bl`. `dev pkgbench --ours "$BLAZE"` builds and
+checks ours alone, without Blood.
+
 Inventory stages the drivers from `packages/` (override with `BLAZE_PACKAGES`) without compiling.
 A fixture covers just its input and operation. Color compares six- and eight-digit CSS hex,
 including an invalid digit. Both sides sum packed big-endian RGBA values, counting rejection
-as zero. The Rust driver uses the parser from term-api and the decoder from hex.
+as zero. The Blaze driver uses the parser from term-api and the decoder from hex.
 
 Only verified pairs enter the TSV. Every process including warmup must return its fixture's
 expected answer. Each side gets six recorded runs with alternating start order.
