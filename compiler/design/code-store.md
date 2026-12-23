@@ -42,7 +42,7 @@ The store is the truth only when both ways have run over all of our history and 
 
 ## Steps
 
-1. A merge by definition as a merge driver for git. It helps today and proves the comparison.
+1. [A merge by definition](/compiler/design/merge-file.md) as a merge driver for git. It helps today and proves the comparison.
 2. The store, with transactions, branches and a simulated disk that stops at each write.
 3. Both ways to git, run over our history.
 4. The session writes to it: `edit`, `rename`, `branch`, `land`, `why`.

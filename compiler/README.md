@@ -191,3 +191,11 @@ program and matched the whole module, names, entry and executable before linking
 For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
 the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
 `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.
+### Audit subscript checks
+
+Set `BLAZE_COUNT_BOUNDS=1` on a fresh check to count builtin subscripts entering flow and
+how many disappear there. Counts include dependencies that run flow, exclude cached bodies,
+and count a body again if it is rebuilt. Discard totals from incomplete or failed checks.
+For a differential build use `zig build -Dkeep-bounds`. It keeps proven bounds assertions
+in flow and disables the dedicated SSA bounds folds. Other optimizations can still simplify
+branches. Compare emitted code separately. The two builds use distinct store keys.

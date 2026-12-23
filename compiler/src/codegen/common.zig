@@ -52,6 +52,14 @@ pub const Loc = struct {
 pub const CallPatch = struct {
     word_idx: u32,
     callee: FnId,
+    /// Machine input has no SSA site and never enters the native store.
+    site: ssa.ValueId = ssa.NONE,
+
+    pub fn rebind(p: *CallPatch, f: *const Function) bool {
+        if (p.site >= f.insts.len or f.insts.items(.op)[p.site] != .call) return false;
+        p.callee = f.insts.items(.aux)[p.site];
+        return true;
+    }
 };
 
 /// A call whose callee may unwind into this function, in code units (words on Arm, bytes on

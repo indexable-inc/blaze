@@ -1,5 +1,0 @@
-features: (
-    // `testing::stop`: a test's switch that turns every snapshot's readings off, to compare what a
-    // command stores with readings and without (rule 25). Turned on by dev-dependencies only.
-    testing: [],
-),

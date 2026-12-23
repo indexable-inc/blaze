@@ -42,6 +42,7 @@ comptime {
     _ = @import("cli/mcp.zig");
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
+    _ = @import("cli/pipe.zig");
     _ = @import("cli/removed.zig");
     _ = @import("cli/render.zig");
     _ = @import("cli/repl_cmd.zig");
@@ -109,6 +110,7 @@ comptime {
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
     _ = @import("ir/opt/autovec.zig");
+    _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/inliner.zig");
@@ -117,6 +119,7 @@ comptime {
     _ = @import("ir/opt/mem2reg.zig");
     _ = @import("ir/opt/pack.zig");
     _ = @import("ir/opt/periodic.zig");
+    _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/range.zig");
     _ = @import("ir/opt/reductions.zig");
