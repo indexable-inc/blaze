@@ -502,8 +502,9 @@ pub mod rows;
 
 #[cfg(test)]
 mod ordinary;
+#[cfg(test)]
 mod tree;
-pub use tree::{Tree as Map, Change, List, Set};
+pub use persistent::{Tree as Map, Change, List, Set};
 #[blaze::sans_io]
 mod world;
 pub use world::{World, Named, Preview, part};
