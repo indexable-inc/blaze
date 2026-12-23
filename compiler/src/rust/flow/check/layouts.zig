@@ -7,6 +7,7 @@ const types = @import("../../types/mod.zig");
 const layout = @import("../../layout/mod.zig");
 const recursion = @import("../../recursion.zig");
 const g = @import("../graph.zig");
+const intrinsic = @import("../../items/data.zig").intrinsic;
 const Fault = @import("../fault.zig").Fault;
 const T = ty.Term;
 
@@ -37,10 +38,6 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve
         if (!try l.same(args[0].term(), args[1].term())) return .{ .code = .sizes_differ, .origin = block.origin };
     }
     return null;
-}
-
-pub fn intrinsic(q: anytype, d: @import("../../ids.zig").Def, name: []const u8) bool {
-    return !d.isMade() and q.kind(d) == .fn_ and std.mem.eql(u8, q.text(q.name(d)), name) and @import("../../items/data.zig").hasAttribute(q, d, .rustc_intrinsic);
 }
 
 /// The least alignment that a type around the place promises for its fields, if one is packed.

@@ -486,21 +486,28 @@ test "rust.builtin nested offset fields and pattern types" {
 }
 
 /// A token's place in a file, by `Crate.whence`.
-pub const Position = struct { text: *const @import("../text.zig").Text, byte: u32 };
+pub const Position = struct { text: *const @import("../text.zig").Text, byte: u32, at: ids.Span };
 
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
     const w = try c.whence(buf, at);
     const starts = c.sources()[@backingInt(w.buffer)].tokens.starts orelse return error.MissingLocation;
     const text = c.texts.getPtr(w.buffer) orelse return error.MissingLocation;
     if (w.token >= starts.len() or starts.at(w.token) > text.len) return error.InvalidOffset;
-    return .{ .text = text, .byte = starts.at(w.token) };
+    return .{ .text = text, .byte = starts.at(w.token), .at = w };
 }
 
 pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
     const p = try position(c, buf, at);
     if (std.mem.eql(u8, name, "file")) return if (c.options.printed) |printed| printed.file(c.a, p.text.file) else p.text.file;
-    const where = p.text.place(p.byte);
-    return std.fmt.allocPrint(c.a, "{d}", .{if (std.mem.eql(u8, name, "line")) where.line else where.column});
+    const where = p.text.noted(p.byte);
+    const what: Crate.Line.What = if (std.mem.eql(u8, name, "line")) .line else .column;
+    const line: Crate.Line = .{ .token = p.at.token, .what = what, .is = switch (what) {
+        .line => where.line,
+        .column => where.column,
+    } };
+    const list = try c.lines.getOrPutValue(c.a, p.at.buffer, .empty);
+    try list.value_ptr.append(c.a, line);
+    return std.fmt.allocPrint(c.a, "{d}", .{line.is});
 }
 
 test "rust.builtin panic payloads obey the call edition and diagnostic identity" {

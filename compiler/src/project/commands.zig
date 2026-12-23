@@ -3,6 +3,8 @@ const std = @import("std");
 const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
+const rust_world = @import("../rust/world/mod.zig");
+const reuse = @import("../rust/reuse.zig");
 const files = @import("files.zig");
 const inputs = @import("inputs.zig");
 const pins = @import("../store/pins.zig");
@@ -13,6 +15,7 @@ const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const verdicts = @import("verdicts.zig");
+const instances = @import("instances.zig");
 const Settled = @import("settled.zig").Settled;
 const ProgramImage = @import("program_image.zig").Program;
 const library_names = @import("library_names.zig");
@@ -30,7 +33,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage, own: Own };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage, own: Own, judged: *const verdicts.Own };
 
 /// What the check of the crates that run here left, for a package for another system.
 const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
@@ -84,17 +87,63 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false };
+const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+
+/// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
+/// that.
+const Records = struct {
+    o: *const WorldOptions,
+    /// By unit. None after the reason was written.
+    units: []const usize = &.{},
+    asked: []rust_world.Asked = &.{},
+
+    fn choose(x: *Records, a: A, p: *const project.Package, dir: S, w: *Io.Writer) !?reuse.Also {
+        const units = p.plan.units;
+        var chosen: std.ArrayList(usize) = .empty;
+        const from: []const usize = if (x.o.tests) all: {
+            var some: std.ArrayList(usize) = .empty;
+            for (units, 0..) |u, i| if (u.harness) try some.append(a, i);
+            break :all some.items;
+        } else p.roots;
+        for (from) |i| if (x.o.bin) |name| {
+            if (std.mem.eql(u8, units[i].target.name, name)) try chosen.append(a, i);
+        } else try chosen.append(a, i);
+        if (chosen.items.len == 0) {
+            try w.print("this package has no {s} {s}\n", .{ if (x.o.tests) "tests of" else "program", x.o.bin orelse "or library" });
+            return null;
+        }
+        if (chosen.items.len != 1 and !x.o.tests) {
+            try w.writeAll("this package has no library and several programs; name one with --bin:");
+            for (p.roots) |root| try w.print(" {s}", .{units[root].target.name});
+            try w.writeByte('\n');
+            return null;
+        }
+        for (chosen.items) |i| if (p.plan.built[i] == null) {
+            try w.print("the crate {s} was not read\n", .{units[i].crate_name});
+            return null;
+        };
+        x.units = chosen.items;
+        if (x.o.graphs) return null;
+        x.asked = try a.alloc(rust_world.Asked, x.units.len);
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = general, .c = p.plan.built[i].?, .dir = dir, .read = files.again };
+        return .{ .of = x, .run = each };
+    }
+
+    fn each(of: *anyopaque, db: *session.Database, keeping: ?reuse.Keeping) A.Error!void {
+        const x: *Records = @ptrCast(@alignCast(of));
+        for (x.asked) |*one| try one.run(db, keeping);
+    }
+};
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
-    var cache = try project.registry(a, io);
+    var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = how.tests };
+    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = how.tests, .features = how.features, .all_features = how.all_features };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -110,9 +159,10 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
         // The index here may also be older than the lock file.
         error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
-            if (builtin.is_test) return err;
+            // A score asks for what was published by a day, and fetches nothing.
+            if (builtin.is_test or how.until != null) return err;
             try project.fetchMissing(a, io, dir, options, w);
-            cache = try project.registry(a, io);
+            cache = try project.registry(a, io, null);
             break :blk try .of(a, &cache, from, o);
         },
         else => return err,
@@ -193,7 +243,10 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const built = now();
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null);
+    const also = if (how.records) |x| try x.choose(a, &p, dir, w) else null;
+    const judged = try a.create(verdicts.Own);
+    judged.* = .{};
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
@@ -206,6 +259,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         .library = lib,
         .settling = settling,
         .own = own,
+        .judged = judged,
         .program = if (settling != null) above.program else null,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
@@ -234,7 +288,7 @@ fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.
     const db = try scratch.create(session.Database);
     db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
     var relief = if (lib) |l| if (l.dependencies) |*d| try d.relief(a, general) else null else null;
-    const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null);
+    const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null, null);
     if (found.status() != 0) try report.write(scratch, w, dir, name, found);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));
     for (stopped) |*at| at.file = try a.dupe(u8, at.file);
@@ -300,51 +354,89 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
 
+pub const WorldOptions = struct {
+    dir: S,
+    bin: ?S = null,
+    graphs: bool = false,
+    /// Beside the default ones.
+    features: []const S = &.{},
+    all_features: bool = false,
+    /// Each crate that `test` builds, one record after the other.
+    tests: bool = false,
+
+    /// Null for what the usage does not have.
+    pub fn parse(a: A, args: []const S) !?WorldOptions {
+        var o: WorldOptions = .{ .dir = "" };
+        var features: std.ArrayList(S) = .empty;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--graphs")) {
+                o.graphs = true;
+            } else if (std.mem.eql(u8, arg, "--tests")) {
+                o.tests = true;
+            } else if (std.mem.eql(u8, arg, "--all-features")) {
+                o.all_features = true;
+            } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
+                i += 1;
+                if (i == args.len or args[i].len == 0) return null;
+                if (std.mem.eql(u8, arg, "--bin")) {
+                    if (o.bin != null) return null;
+                    o.bin = args[i];
+                } else {
+                    var it = std.mem.tokenizeAny(u8, args[i], ", ");
+                    while (it.next()) |name| try features.append(a, name);
+                }
+            } else {
+                if (o.dir.len != 0 or arg.len == 0 or arg[0] == '-') return null;
+                o.dir = arg;
+            }
+        }
+        o.features = features.items;
+        return if (o.dir.len == 0) null else o;
+    }
+};
+
+test "project.commands what blaze world is asked" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--graphs", "--bin", "p", "--features", "c" })).?;
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .features = &.{ "a", "b", "c" } }, o);
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true, .tests = true }, (try WorldOptions.parse(a, &.{ "--all-features", "--tests", "x" })).?);
+    for ([_][]const S{ &.{}, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
+}
+
 /// One crate of a package as records for a database, see `rust/world/`. All of it is written even where something is wrong
-/// or was not checked; then the answer is that of `check`. `graphs`: its checked bodies in their place.
-pub fn world(io: Io, dir: S, bin: ?S, graphs: bool, out: *Io.Writer, w: *Io.Writer) !u8 {
+/// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
+pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
+    const dir = o.dir;
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main }) catch |err| {
+    var asking: Records = .{ .o = &o };
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
         try notDone(a, w, "read", dir, err);
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
-    var chosen: ?usize = null;
-    for (l.package.roots) |i| {
-        if (bin) |name| if (!std.mem.eql(u8, l.package.plan.units[i].target.name, name)) continue;
-        if (chosen != null) {
-            try w.writeAll("this package has no library and several programs; name one with --bin:");
-            for (l.package.roots) |x| try w.print(" {s}", .{l.package.plan.units[x].target.name});
-            try w.writeByte('\n');
+    if (asking.units.len == 0) return 2;
+    for (asking.units, 0..) |i, n| {
+        const unit = l.package.plan.units[i];
+        if (o.graphs) {
+            try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[i].?, l.db, out);
+            continue;
+        }
+        const records = try asking.asked[n].made;
+        if (try records.outline.broken()) |what| {
+            try w.print("blaze world is wrong here: {s}\n", .{what});
             return 2;
         }
-        chosen = i;
+        try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple(), .tests = if (o.tests) try testsOf(a, unit.target) else null }, out);
     }
-    const unit = l.package.plan.units[
-        chosen orelse {
-            try w.print("this package has no program {s}\n", .{bin orelse "or library"});
-            return 2;
-        }
-    ];
-    const crate = l.package.plan.built[chosen.?] orelse {
-        try w.print("the crate {s} was not read\n", .{unit.crate_name});
-        return 2;
-    };
-    if (graphs) {
-        try @import("../rust/world/graphs.zig").Graphs.write(a, crate, l.db, out);
-        try report.flat(a, w, l.dir, l.report);
-        return l.report.status();
-    }
-    const records = try @import("../rust/world/mod.zig").World.of(a, general, l.db, crate, l.dir, files.again);
-    if (try records.outline.broken()) |what| {
-        try w.print("blaze world is wrong here: {s}\n", .{what});
-        return 2;
-    }
-    try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple() }, out);
     try report.flat(a, w, l.dir, l.report);
     return l.report.status();
 }
@@ -359,6 +451,8 @@ pub const BuildOptions = struct {
     tests: bool = false,
     /// See `scripts.Command`.
     stored_macros: bool = false,
+    /// Resolves with what was published by then, and fetches nothing.
+    until: ?S = null,
     /// Builds each program whose crates are clean also when another has an error, for a score. The status stays.
     each: bool = false,
 
@@ -482,10 +576,10 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{t} {} {} {} {s}", .{ target, o.tests, o.stored_macros, o.each, o.bin orelse "" }) };
+    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{t} {} {} {} {s} {s}", .{ target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     const from: From = if (lib == null and o.output == null) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs };
         try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };
@@ -517,11 +611,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var status = l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
     var linked = false;
+    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged };
     for (bins.items) |i| {
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (o.tests) try testsOf(a, own) else own.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
+        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf) orelse {
             status = 2;
             continue;
         };
@@ -587,7 +682,7 @@ pub const Program = struct { image: executable.Image, product: mono.Product, low
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
-pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
+pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -603,10 +698,16 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
         return null;
     }
-    mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
+    const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    if (place) |p| product.kept = try p.kept.keeper();
+    const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
+    product.kept = null;
+    // The program is made in any case, so this only costs the next build time.
+    if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
+    if (refused) |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
-    };
+    }
     if (try mono.unlinked(&product.module)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
@@ -793,7 +894,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         if (std.mem.endsWith(u8, case[0], " ")) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/part.rs", .data = "{ }" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case[0] });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = case[1] });
-        var cache = try project.registry(a, t.io);
+        var cache = try project.registry(a, t.io, null);
         var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .backing = std.testing.allocator, .goal = .targets, .pool = lease.pool });
         defer p.release();
         var db = try p.front.queries(@intCast(lease.pool.threadCount()));
@@ -805,7 +906,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
-        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null)).status());
+        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null, null)).status());
     }
 }
 
@@ -1071,7 +1172,7 @@ test "rust.session a program that needs a system library that is not here is ref
     }
     var out = Io.Writer.Allocating.init(a);
     // It stops before the machine code, which `run` and scripts need as well.
-    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, null, &out.writer, null));
+    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, null, &out.writer, null, null));
     try t.expectEqualStrings("not built: `app`: `x_sys` links x >= 2, which is not on this machine\n", out.written());
     out.clearRetainingCapacity();
     try report.without(&out.writer, try names.without(a, &.{root}));

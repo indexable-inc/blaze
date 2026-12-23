@@ -85,7 +85,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: one heavy process per worker (build, tests or score), scores `--jobs=4` at most. `tools/bin/zig` queues builds; it and the tools wait for mains power and a third of memory spare (`dev mains`; call it before a built ladder; on battery use CI). Never wait idle on a build.
+- Mac: one heavy process per worker (build, tests or score), scores `--jobs=4` at most. `tools/bin/zig` queues builds; it and the tools wait for mains power and 24 GB of memory spare (`dev mains`; call it before a built ladder; on battery use CI). Never wait idle on a build.
 
 ## Code
 
