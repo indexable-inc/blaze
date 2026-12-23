@@ -6,7 +6,7 @@
 
 #[derive(Debug)]
 pub type Error {
-    Fs(entry::fs::FsError) |
+    Fs(blaze_file_system::FsError) |
     View(git_view::Error) |
     LocalEdit |
     Path |
@@ -207,7 +207,7 @@ pub fn restore<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_stor
     })
 }
 
-type Dir = entry::fs::Dir<entry::fs::ReadWrite>;
+type Dir = blaze_file_system::Dir<blaze_file_system::ReadWrite>;
 
 /// The caller serializes folder operations, including ancestor changes.
 /// Absent leaves become removals. Never infer a deletion from a read error.
@@ -232,17 +232,17 @@ fn observe<'a>(cx: &runtime::Cx, dir: &Dir, name: &path::Path)
     let Some(i) = entries.find(leaf) else { return Ok(None) };
     let mut data = cx.bytes();
     let mode = match entries.kind(i) {
-        entry::fs::EntryKind::File => {
+        blaze_file_system::EntryKind::File => {
             dir.read_all_confined(cx, name, &mut data).map_err(Error::Fs)?;
             if entries.executable(i) { 0o100755 } else { 0o100644 }
         }
-        entry::fs::EntryKind::Link => {
+        blaze_file_system::EntryKind::Link => {
             dir.read_link(cx, name, &mut data).map_err(Error::Fs)?;
             0o120000
         }
-        entry::fs::EntryKind::Gone => return Ok(None),
-        entry::fs::EntryKind::Dir | entry::fs::EntryKind::Other |
-        entry::fs::EntryKind::Unknown => return Err(Error::Mode),
+        blaze_file_system::EntryKind::Gone => return Ok(None),
+        blaze_file_system::EntryKind::Dir | blaze_file_system::EntryKind::Other |
+        blaze_file_system::EntryKind::Unknown => return Err(Error::Mode),
     };
     let mut path = git_view::Buffer::new_in(alloc);
     path.try_extend_from_slice(text.as_bytes()).map_err(|_| Error::Scratch)?;
@@ -308,7 +308,7 @@ pub fn follow<'a>(cx: &runtime::Cx, dir: &Dir, before: &git_view::State<'a>, aft
             None => dir.remove_synced(cx, &path).map_err(Error::Fs)?,
             Some(file) => {
                 let git_view::Content::Bytes(bytes) = &file.content else { return Err(Error::Mode) };
-                entry::fs::write_atomic(cx, dir, &path, bytes).map_err(Error::Fs)?;
+                blaze_file_system::write_atomic(cx, dir, &path, bytes).map_err(Error::Fs)?;
             }
         }
     }
@@ -346,7 +346,7 @@ pub fn round_trip<'a>(branch: &mut Branch<'_, '_>, name: &str,
 fn publish_and_reopen_root_commit() {
     let io = runtime::io::Io::sim(73);
     let cx = io.cx(core::time::Duration::MAX, 32 << 20).unwrap();
-    let parent = entry::fs::Fs::need(&io).unwrap()
+    let parent = blaze_file_system::Fs::need(&io).unwrap()
         .open_dir(&cx, &path::Path::new("data").unwrap()).unwrap();
     store::with_store(&cx, &parent, &path::Path::new("code").unwrap(), |db| {
         let grant = own::testing::heap().alloc();
