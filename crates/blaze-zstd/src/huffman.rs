@@ -280,7 +280,7 @@ impl HuffTable {
             sym_start.set_masked(w, s_off);
             sym_cursor.set_masked(w, s_off);
             let count = usize::from(rank_count.get_masked(w));
-            cursor = cursor.wrapping_add(count << (w - 1));
+            cursor = cursor.wrapping_add(count.checked_shl((w - 1).truncate_to::<u32>())?);
             s_off = s_off.wrapping_add(count);
         }
         rank_origin.set_masked(max_bits_usize + 1, cursor);
@@ -333,7 +333,7 @@ impl HuffTable {
                     continue;
                 }
                 let s0_list = sorted_slice.get(s0_start..s0_end)?;
-                let span0 = 1usize << (w0 - 1);
+                let span0 = 1usize.checked_shl((w0 - 1).truncate_to::<u32>())?;
                 let nb0_usize = max_bits_usize + 1 - w0;
                 let nb0 = nb0_usize.truncate_to::<u8>();
                 let min_w1 = nb0_usize + 1;
@@ -351,7 +351,7 @@ impl HuffTable {
                     continue;
                 }
 
-                let cut_j = rank_origin.get_masked(min_w1) >> nb0_usize;
+                let cut_j = rank_origin.get_masked(min_w1).checked_shr(u32::from(nb0))?;
                 let two_len = span0.checked_sub(cut_j)?;
 
                 if count0 == 1 {
@@ -372,7 +372,7 @@ impl HuffTable {
                         }
                         let nb1 = (max_bits_usize + 1 - w1).truncate_to::<u8>();
                         let nb1_shifted = u32::from(nb1) << 16;
-                        let rep = 1usize << (w1 - min_w1);
+                        let rep = 1usize.checked_shl((w1 - min_w1).truncate_to::<u32>())?;
                         let s1_list = sorted_slice.get(s1_start..s1_end)?;
                         for &s1 in s1_list {
                             let entry = HuffEntryX2(
@@ -401,7 +401,7 @@ impl HuffTable {
                     }
                     let nb1 = (max_bits_usize + 1 - w1).truncate_to::<u8>();
                     let nb1_shifted = u32::from(nb1) << 16;
-                    let rep = 1usize << (w1 - min_w1);
+                    let rep = 1usize.checked_shl((w1 - min_w1).truncate_to::<u32>())?;
                     let s1_list = sorted_slice.get(s1_start..s1_end)?;
                     for &s1 in s1_list {
                         let val = (u32::from(s1) << 8) | nb1_shifted;
@@ -883,22 +883,22 @@ fn build_huffman_weights(counts: &[u32; 256], weights: &mut [u8; 256]) -> Option
                     let ic = ns.get(*i_rd)?.count;
                     if lc <= ic {
                         let out = *l_idx;
-                        *l_idx += 1;
+                        *l_idx = out.saturating_add(1);
                         Some(out)
                     } else {
                         let out = *i_rd;
-                        *i_rd += 1;
+                        *i_rd = out.saturating_add(1);
                         Some(out)
                     }
                 }
                 (true, false) => {
                     let out = *l_idx;
-                    *l_idx += 1;
+                    *l_idx = out.saturating_add(1);
                     Some(out)
                 }
                 (false, true) => {
                     let out = *i_rd;
-                    *i_rd += 1;
+                    *i_rd = out.saturating_add(1);
                     Some(out)
                 }
                 (false, false) => None,
@@ -1447,7 +1447,8 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
         for w in 1..=max_bits_usize {
             rank_start.set_masked(w, cursor);
             let cnt = usize::from(rank_count.get_masked(w));
-            cursor = cursor.wrapping_add(cnt << (w - 1));
+            let slots = cnt.checked_shl((w - 1).truncate_to::<u32>()).ok_or(ZstdError::CorruptHuffman)?;
+            cursor = cursor.wrapping_add(slots);
         }
 
         for sym in 0..=max_sym {
@@ -1476,12 +1477,10 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
         if num_explicit <= 128 {
             let header_byte = (127usize + num_explicit).truncate_to::<u8>();
             payload.try_push(header_byte).map_err(|r| r.why)?;
-            let mut i: usize = 0;
-            while i < num_explicit {
+            for i in (0..num_explicit).step_by(2) {
                 let hi = explicit_slice.get(i).copied().unwrap_or(0);
-                let lo = explicit_slice.get(i + 1).copied().unwrap_or(0);
+                let lo = explicit_slice.get(i.saturating_add(1)).copied().unwrap_or(0);
                 payload.try_push((hi << 4) | (lo & 0x0F)).map_err(|r| r.why)?;
-                i += 2;
             }
         } else if !encode_fse_weights(explicit_slice, payload)? {
             return Ok(false);

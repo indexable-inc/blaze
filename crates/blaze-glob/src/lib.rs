@@ -618,7 +618,7 @@ pub fn glob_in<T: Tree>(
     let body = if drive_len == 0 { pattern } else { rest };
     Pattern::parse_in::<WalkError>(body, alloc).map_err(|error| match error {
         WalkError::Pattern(mut syntax) => {
-            syntax.pos += drive_len;
+            syntax.pos = syntax.pos.saturating_add(drive_len);
             WalkError::Pattern(syntax)
         }
         WalkError::Alloc(reason) => WalkError::Alloc(reason),

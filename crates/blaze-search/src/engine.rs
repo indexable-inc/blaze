@@ -945,7 +945,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let authority = if personalized { ranks.as_slice() } else { self.graph.authority.as_slice() };
         let owner = Erased::new(&self.index.alloc);
         BrandedAlloc::scope(&self.index.alloc, |cx| {
-            with alloc = owner.handle() { self.rank(query, authority, cx, output) }
+            with alloc = owner.handle() { self.rank(query, authority, cx, &output) }
         })
     }
 
@@ -954,7 +954,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         query: &SearchQuery<'_>,
         authority_slice: &[f32],
         cx: &BrandedAlloc<'_, &A>,
-        output: Alloc<'_>,
+        // By reference, so that only `alloc` can end the maps of this function.
+        output: &Alloc<'_>,
     ) -> SearchResponse using alloc: Alloc<'_> {
         let doc_count = self.index.docs.len();
         let single_branch = [QueryBranch::new(query.text, None, 1.0)];
@@ -984,7 +985,6 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             external_raw: 0.0,
             matched_term_ids: LinearGuard::new(BrandedVec::<u32>::new(), |v| v.drop_with(cx)),
         };
-        let scratch = alloc;
         let mut candidates = Map::<DocId, CandidateAcc<_>>::new();
 
         // Collect unique query signatures for Navboost lookup across main query + branches.
@@ -1010,14 +1010,18 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
             // Collect unique term IDs for this branch.
             branch_terms.clear();
-            for_each_token(branch.terms, |tok, _, _, _| with alloc = scratch {
-                if let Some(&tid) = self.index.terms.get(tok) {
-                    let previous = last_branch.insert(tid, branch_idx);
-                    if previous != Some(branch_idx) {
-                        branch_terms.push(cx, (tid, previous.is_none()));
+            {
+                // Only here, so that one binding can end the maps of this loop.
+                let scratch = alloc;
+                for_each_token(branch.terms, |tok, _, _, _| with alloc = scratch {
+                    if let Some(&tid) = self.index.terms.get(tok) {
+                        let previous = last_branch.insert(tid, branch_idx);
+                        if previous != Some(branch_idx) {
+                            branch_terms.push(cx, (tid, previous.is_none()));
+                        }
                     }
-                }
-            });
+                });
+            }
             if branch_terms.is_empty() {
                 continue;
             }
@@ -1153,7 +1157,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let mut script_counts = [0usize; 9];
         let mut ns_counts = Map::<&str, usize>::new();
 
-        with alloc = output {
+        with alloc = *output {
             let w = query.weights;
             let mut scored = cap::Vec::with_capacity(total_matched.min(MAX_INITIAL_ROWS));
 
@@ -1172,10 +1176,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 if let Some(c) = script_counts.get_mut(rec.script.index()) {
                     *c = c.saturating_add(1);
                 }
-                with alloc = scratch {
-                    let count = ns_counts.entry(rec.namespace.as_str()).or_insert(0);
-                    *count = count.saturating_add(1);
-                }
+                let count = ns_counts.entry(rec.namespace.as_str()).or_insert(0);
+                *count = count.saturating_add(1);
 
                 let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);
                 let raw_frecency =
@@ -1246,7 +1248,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
             // Truncating the backing vector alone would leak each discarded hit's strings.
             while scored.len() > query.limit {
-                scored.pop().drop_with(output);
+                scored.pop().drop_with(*output);
             }
 
             let top_kinds = build_enum_facets(

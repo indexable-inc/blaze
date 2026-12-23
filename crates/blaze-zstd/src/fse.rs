@@ -343,7 +343,7 @@ fn write_fse_header_inner(
         } else if prob > 0 {
             remaining -= prob;
         }
-        idx += 1;
+        idx = idx.saturating_add(1);
 
         while remaining < threshold && nb_bits > 1 {
             nb_bits -= 1;

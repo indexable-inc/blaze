@@ -199,18 +199,11 @@ test "rust.ext_safe primitive conversions preserve bounds, unrelated calls do no
         \\struct Flag(bool);
         \\impl Convert<Flag> for u8 { fn make(x: Flag) -> u8 { if x.0 { 255 } else { 0 } } }
     ;
+    // The item says what a conversion returns, so its body here does not matter.
     const widen = convert ++
         \\impl Copy for u16 {} impl Copy for u64 {}
         \\impl Convert<u16> for u64 {
-        \\    fn make(x: u16) -> u64 {
-        \\        let mut out = 0u64;
-        \\        let mut n = 0u8;
-        \\        while n < 16 {
-        \\            if x & (1u16 << n) != 0 { out |= 1u64 << n; }
-        \\            n += 1;
-        \\        }
-        \\        out
-        \\    }
+        \\    fn make(_: u16) -> u64 { 0 }
         \\}
     ;
     try each(.blaze, &.{

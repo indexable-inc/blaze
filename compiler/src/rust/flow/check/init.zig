@@ -465,7 +465,10 @@ const Analysis = struct {
                 // Before elaboration a drop of an uninitialized place is conditional.
                 const owed = self.plan.discard(self.states, v.place);
                 if (v.with) |with| if (owed != null) switch (with) {
-                    .ambiguous => self.owe(.linear_context),
+                    // Also where it unwinds: with no context chosen, the value would silently leak there.
+                    .ambiguous => if (self.fault == null) {
+                        self.fault = .{ .origin = self.origin, .code = .linear_context };
+                    },
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
                         if (self.divided(v.place)) self.moveFault(v.place, .moved, null);
