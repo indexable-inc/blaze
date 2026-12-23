@@ -1412,7 +1412,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     var image = try native.build(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline else => |*machine| machine.names = symbols,
+        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
