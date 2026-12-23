@@ -321,7 +321,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     if (queue.q.kind(d) == .static) {
         try queue.bind(d, depth);
         const image = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol);
-        if (image.external) |s| return .{ .external = s };
+        if (queue.pool.abroad(image)) |s| return .{ .external = s.symbol };
         const home = try image.placement();
         return .{ .data = .{ .offset = home.offset, .global = home.global } };
     }

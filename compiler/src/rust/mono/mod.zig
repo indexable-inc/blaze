@@ -521,7 +521,7 @@ pub const Queue = struct {
         if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writes);
         const shape = try self.layout.get(t);
         try self.pool.begin(d, shape.size, shape.alignment, writes);
-        self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
+        if (self.sections.reserved.get(d)) |room| try self.pool.rooms.put(self.a, self.pool.statics.get(d).?, room);
         try self.pool.end(d, self.run(body, T.no_args, depth + 1));
     }
 

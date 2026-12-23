@@ -275,9 +275,8 @@ pub const Sections = struct {
         // Its section has a fault.
         const home = self.pieces.get(x.data) orelse return;
         const id = try assembly.piece(queue, x.block, x.data, 1);
-        const image = &queue.pool.images.items[@backingInt(id)];
-        image.static = true;
-        image.reserved = home;
+        queue.pool.images.items[@backingInt(id)].static = true;
+        try queue.pool.rooms.put(queue.a, id, home);
         try queue.pool.place(id, false);
         try queue.placed(1);
     }
@@ -347,7 +346,7 @@ pub const Sections = struct {
         // Each word is one.
         if (image.pointers.len * 8 != image.bytes.len) return error.GapLinkSection;
         for (image.pointers) |p| {
-            const key = queue.pool.image(p.target).function orelse return error.GapLinkSection;
+            const key = queue.pool.image(p.target).function() orelse return error.GapLinkSection;
             const instance = queue.ids.get(key) orelse return error.GapInstance;
             const sig = queue.ts.get(instance.signature).sig;
             if (sig.flags.variadic or queue.ts.items(sig.tys).len - 1 > arguments) return error.GapLinkSection;
@@ -371,14 +370,14 @@ pub const Sections = struct {
         const environment = try b.add(argv, try b.shl(try b.add(argc, try b.constU64(1)), try b.constU64(3)));
         const all = [arguments]ssa.ValueId{ argc, argv, environment };
         for (self.starts) |s| if (s.spec == .stop) for (try self.functions(queue, s.def)) |p| {
-            const instance = queue.ids.get(queue.pool.image(p.target).function.?) orelse return error.GapInstance;
+            const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
             if (queue.ts.items(queue.ts.get(instance.signature).sig.tys).len != 1) return error.GapLinkSection;
             const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
             const none = try b.constU64(0);
             _ = try b.callIndirect(register, .u64, &.{ try b.fnPtr(try instance.pointer()), none, none });
         };
         for (self.starts) |s| if (s.spec == .start) for (try self.functions(queue, s.def)) |p| {
-            const instance = queue.ids.get(queue.pool.image(p.target).function.?) orelse return error.GapInstance;
+            const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
             const count = queue.ts.items(queue.ts.get(instance.signature).sig.tys).len - 1;
             // Windows passes none.
             if (count != 0 and try Os.of(queue.q.db.crates[s.def.crate]) == .windows) return error.GapLinkSection;
