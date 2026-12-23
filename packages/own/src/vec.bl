@@ -1142,43 +1142,33 @@ impl<T, A: Allocator> IntoIter<T, A> {
 }
 
 // Both iterators own the slots in remaining, but only IntoIter owns its buffer.
-macro_rules! impl_vec_iter {
-    ($iter:ty) => {
-        impl<T, A: Allocator> Iterator for $iter {
-            type Item = T;
+impl<T, A: Allocator> Iterator for IntoIter<T, A> {
+    type Item = T;
 
-            #[inline]
-            fn next(&mut self) -> Option<T> {
-                let slot = self.remaining.next()?;
-                // SAFETY: advancing the range gives exclusive ownership of this initialized slot.
-                Some(unsafe { ptr::read(self.base().add(slot)) })
-            }
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let slot = self.remaining.next()?;
+        // SAFETY: advancing the range gives exclusive ownership of this initialized slot.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.remaining.size_hint()
-            }
-        }
-
-        impl<T, A: Allocator> DoubleEndedIterator for $iter {
-            #[inline]
-            fn next_back(&mut self) -> Option<T> {
-                let slot = self.remaining.next_back()?;
-                // SAFETY: removing the last slot transfers its value exactly once.
-                Some(unsafe { ptr::read(self.base().add(slot)) })
-            }
-        }
-
-        impl<T, A: Allocator> ExactSizeIterator for $iter {}
-
-        // SAFETY: `size_hint` is the exact length of `remaining`, exactly the values `next` and `next_back` give.
-        unsafe impl<T, A: Allocator> TrustedLen for $iter {}
-
-        impl<T, A: Allocator> FusedIterator for $iter {}
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.remaining.size_hint() }
 }
 
-impl_vec_iter!(IntoIter<T, A>);
+impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let slot = self.remaining.next_back()?;
+        // SAFETY: removing the last slot transfers its value exactly once.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
+}
+
+impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {}
+impl<T, A: Allocator> FusedIterator for IntoIter<T, A> {}
+// SAFETY: each end yields exactly one value per remaining index.
+unsafe impl<T, A: Allocator> TrustedLen for IntoIter<T, A> {}
 
 impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1248,7 +1238,33 @@ impl<T, A: Allocator> Drain<'_, T, A> {
     }
 }
 
-impl_vec_iter!(Drain<'_, T, A>);
+impl<T, A: Allocator> Iterator for Drain<'_, T, A> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let slot = self.remaining.next()?;
+        // SAFETY: advancing the range gives exclusive ownership of this initialized slot.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.remaining.size_hint() }
+}
+
+impl<T, A: Allocator> DoubleEndedIterator for Drain<'_, T, A> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let slot = self.remaining.next_back()?;
+        // SAFETY: removing the last slot transfers its value exactly once.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
+}
+
+impl<T, A: Allocator> ExactSizeIterator for Drain<'_, T, A> {}
+impl<T, A: Allocator> FusedIterator for Drain<'_, T, A> {}
+// SAFETY: each end yields exactly one value per remaining index.
+unsafe impl<T, A: Allocator> TrustedLen for Drain<'_, T, A> {}
 
 impl<T, A: Allocator> Drop for Drain<'_, T, A> {
     fn drop(&mut self) {
