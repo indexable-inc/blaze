@@ -323,7 +323,7 @@ pub const Store = struct {
             .reads = reads.items,
             .published = published.items,
             .source = unit.package.dir,
-            .program = .{ .tools = tools },
+            .program = .{ .script = tools },
             // The sandbox lets the script start the shims in PATH, nothing else.
             .runtime = runtime,
         };

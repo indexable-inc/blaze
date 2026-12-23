@@ -568,7 +568,7 @@ const Run = struct {
         var reads: []const S = &.{};
         if (r.caller.output) |o| reads = try a.dupe(S, &.{o.out_dir});
         const packet = try batch.encode(a, requests, g.source, if (r.caller.output) |o| o.out_dir else null, reads, seen);
-        var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .limits = .macros, .reads = reads, .program = .{ .library = m.library } };
+        var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .reads = reads, .program = .{ .macro_library = m.library } };
         defer detail.* = runner.diagnostic;
         const ran = try runner.expand(a, works[0].home.program, g.source, out, try r.within(seen, works[0].wide, out), packet);
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
