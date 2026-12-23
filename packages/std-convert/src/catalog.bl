@@ -161,9 +161,9 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "rayon",
         rust_ident: "rayon",
         disposition: DepDisposition::DirectPackage,
-        target: "bstd::par",
-        summary: "Deterministic chunked data parallelism lives in `bstd::par::{for_each, map_into, reduce}`.",
-        // bstd::par has no parallel-iterator prelude.
+        target: "blaze_runtime::par",
+        summary: "Deterministic chunked data parallelism lives in `blaze_runtime::par::{for_each, map_into, reduce}`.",
+        // blaze_runtime::par has no parallel-iterator prelude.
         path_rewrites: &[],
     },
     CrateMapping {
@@ -489,16 +489,16 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "heed",
         rust_ident: "heed",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::kv::Kv (or sans-IO Store trait)",
-        summary: "LMDB wrapper: replace with `bstd::kv::Kv` / `blaze_format` (0 deps, crash-simulatable), isolate behind a sans-IO `KvStore` trait, or keep `heed`.",
+        target: "blaze_kv::Kv (or sans-IO Store trait)",
+        summary: "LMDB wrapper: replace with `blaze_kv::Kv` / `blaze_format` (0 deps, crash-simulatable), isolate behind a sans-IO `KvStore` trait, or keep `heed`.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "rusqlite",
         rust_ident: "rusqlite",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::kv::Kv / blaze_sql (or sans-IO Store trait)",
-        summary: "SQLite wrapper: replace with `bstd::kv::Kv` + `blaze-sql`, isolate behind a sans-IO trait, or keep `rusqlite`.",
+        target: "blaze_kv::Kv / blaze_sql (or sans-IO Store trait)",
+        summary: "SQLite wrapper: replace with `blaze_kv::Kv` + `blaze-sql`, isolate behind a sans-IO trait, or keep `rusqlite`.",
         path_rewrites: &[],
     },
     CrateMapping {

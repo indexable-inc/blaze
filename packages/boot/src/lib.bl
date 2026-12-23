@@ -26,7 +26,7 @@
 //!
 //! # OS Syscall Boundary (Rule 15)
 //!
-//! `bstd` never invokes raw `libc` or OS syscalls directly (`blaze-sys` owns all kernel FFI).
+//! The runtime never invokes raw `libc` or OS syscalls directly (`blaze-sys` owns all kernel FFI).
 //! This module is `#![blaze::sans_io]` with zero stored allocators and delegates concrete OS
 //! execution through [`BootDriver`], with [`SimBootDriver`] providing a zero-allocation
 //! deterministic implementation for simulation and unit tests.
@@ -344,61 +344,61 @@ impl fmt::Display for BootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             BootError::AlreadyMultiThreaded => f.write_str(
-                "bstd::boot: operation requires single-threaded Boot phase, but runtime has already started",
+                "boot: operation requires single-threaded Boot phase, but runtime has already started",
             ),
             BootError::DaemonAlreadySpawned => f.write_str(
-                "bstd::boot: detached daemon child was already spawned; launcher parent must exit",
+                "boot: detached daemon child was already spawned; launcher parent must exit",
             ),
             BootError::EmptyEnvKey => {
-                f.write_str("bstd::boot: environment variable name must not be empty")
+                f.write_str("boot: environment variable name must not be empty")
             }
             BootError::EqualsInEnvKey => {
-                f.write_str("bstd::boot: environment variable name must not contain `=`")
+                f.write_str("boot: environment variable name must not contain `=`")
             }
             BootError::NulInEnvKey => {
-                f.write_str("bstd::boot: environment variable name must not contain NUL (`\\0`)")
+                f.write_str("boot: environment variable name must not contain NUL (`\\0`)")
             }
             BootError::NulInEnvValue => {
-                f.write_str("bstd::boot: environment variable value must not contain NUL (`\\0`)")
+                f.write_str("boot: environment variable value must not contain NUL (`\\0`)")
             }
-            BootError::EmptyArgv0 => f.write_str("bstd::boot: daemon argv0 must not be empty"),
+            BootError::EmptyArgv0 => f.write_str("boot: daemon argv0 must not be empty"),
             BootError::NulInArgv0 => {
-                f.write_str("bstd::boot: daemon argv0 must not contain NUL (`\\0`)")
+                f.write_str("boot: daemon argv0 must not contain NUL (`\\0`)")
             }
-            BootError::EmptyChdir => f.write_str("bstd::boot: daemon chdir path must not be empty"),
+            BootError::EmptyChdir => f.write_str("boot: daemon chdir path must not be empty"),
             BootError::NulInChdir => {
-                f.write_str("bstd::boot: daemon chdir path must not contain NUL (`\\0`)")
+                f.write_str("boot: daemon chdir path must not contain NUL (`\\0`)")
             }
             BootError::EmptyRedirectPath => {
-                f.write_str("bstd::boot: StdioMode::RedirectFile path must not be empty")
+                f.write_str("boot: StdioMode::RedirectFile path must not be empty")
             }
             BootError::NulInRedirectPath => f.write_str(
-                "bstd::boot: StdioMode::RedirectFile path must not contain NUL (`\\0`)",
+                "boot: StdioMode::RedirectFile path must not contain NUL (`\\0`)",
             ),
             BootError::NulInExtraArg { index } => write!(
                 f,
-                "bstd::boot: daemon extra_args[{index}] must not contain NUL (`\\0`)"
+                "boot: daemon extra_args[{index}] must not contain NUL (`\\0`)"
             ),
             BootError::EmptyZygoteName => {
-                f.write_str("bstd::boot: zygote role name must not be empty")
+                f.write_str("boot: zygote role name must not be empty")
             }
             BootError::NulInZygoteName => {
-                f.write_str("bstd::boot: zygote role name must not contain NUL (`\\0`)")
+                f.write_str("boot: zygote role name must not contain NUL (`\\0`)")
             }
             BootError::EmptyZygoteControlPath => {
-                f.write_str("bstd::boot: zygote control path must not be empty")
+                f.write_str("boot: zygote control path must not be empty")
             }
             BootError::NulInZygoteControlPath => {
-                f.write_str("bstd::boot: zygote control path must not contain NUL (`\\0`)")
+                f.write_str("boot: zygote control path must not contain NUL (`\\0`)")
             }
             BootError::CapacityExceeded { limit } => {
-                write!(f, "bstd::boot: bounded driver capacity exceeded (limit {limit})")
+                write!(f, "boot: bounded driver capacity exceeded (limit {limit})")
             }
             BootError::Unsupported { op } => {
-                write!(f, "bstd::boot: driver does not support `{}`", op.says())
+                write!(f, "boot: driver does not support `{}`", op.says())
             }
             BootError::DriverFailed { op, errno } => {
-                write!(f, "bstd::boot: driver `{}` failed with errno {errno}", op.says())
+                write!(f, "boot: driver `{}` failed with errno {errno}", op.says())
             }
         }
     }

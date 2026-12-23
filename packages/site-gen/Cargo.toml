@@ -19,10 +19,11 @@ path = "src/main.bl"
 doctest = false
 
 [dependencies]
+blaze-runtime.workspace = true
+blaze-safety.workspace = true
 blaze-ecs.workspace = true
 blaze-own.workspace = true
 blaze-sha256.workspace = true
-blaze-std.workspace = true
 
 [lints]
 workspace = true

@@ -21,8 +21,8 @@
 //! joins the key of a run or a test result.
 //!
 //! **How it reaches a program** ([`delivery`], [`read_delivery`]): the parent writes
-//! `bstd spec\n` and the JSON to a pipe the child has as file descriptor 3, and closes it; the
-//! launcher `#[blaze_runtime::main]` makes reads it before `main` (see `crate::entry`). `bstd manifest\n`
+//! the runtime spec\n` and the JSON to a pipe the child has as file descriptor 3, and closes it; the
+//! launcher `#[blaze_runtime::main]` makes reads it before `main` (see `crate::entry`). The runtime manifest\n`
 //! there instead asks the program for its manifest and runs nothing.
 //!
 //! Every value is in the allocator its maker names (`A`): the launcher's is the process's

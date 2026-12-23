@@ -11,12 +11,13 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-ecs.workspace = true
+blaze-int.workspace = true
 blaze-cbor.workspace = true
 blaze-data.workspace = true
 blaze-hash.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
-blaze-std.workspace = true
 blaze-text.workspace = true
 
 [dev-dependencies]

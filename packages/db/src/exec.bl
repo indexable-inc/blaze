@@ -21,10 +21,10 @@ use blaze_sql::ast::{
 };
 use blaze_sql::desc::{Description, Returns, Storage, ValueRef};
 use blaze_sql::funcs;
-use bstd::map::HashMap;
-use bstd::safety::ScopeGuard;
-use bstd::set::HashSet;
-use bstd::storage::BlockDriver;
+use blaze_hash::HashMap;
+use blaze_safety::ScopeGuard;
+use blaze_hash::HashSet;
+use blaze_storage::BlockDriver;
 
 use crate::btree::{self, KeyBound};
 use crate::catalog::{Catalog, CatalogTable};

@@ -1,6 +1,6 @@
 ;; package-dropin-batteries: mechanical Stage-1 Bun-mode codemod for verified 1-to-1 drop-in
 ;; third-party crates, plus lint-only guidance for batteries whose API differs slightly
-;; (packages/bstd-convert/std-bstd-bridge.md).
+;; (packages/std-convert/bridge.md).
 ;;
 ;; Mechanical rewrites (exact signature-compatible exports verified in their packages):
 ;;   - `memchr::{memchr, memchr2, memchr3, memrchr, memrchr2, memrchr3, memchr_iter, Memchr}`
@@ -287,7 +287,7 @@
   (text-match root "^(glob|globset)$"))
 
 (lint package-battery-glob warning
-  "replace `{root}` with `bstd::glob` (`Pattern::new_in`, `GlobSet`)")
+  "replace `{root}` with `blaze_glob` (`Pattern::new_in`, `GlobSet`)")
 
 (rule (package-battery-blake3 root)
   (crate-root-ref root)

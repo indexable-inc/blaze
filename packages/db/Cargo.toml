@@ -14,10 +14,13 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-digest.workspace = true
+blaze-hash.workspace = true
+blaze-safety.workspace = true
+blaze-storage.workspace = true
 blaze-int.workspace = true
 blaze-own.workspace = true
 blaze-sql.workspace = true
-blaze-std.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

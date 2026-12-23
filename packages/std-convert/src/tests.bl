@@ -459,7 +459,7 @@ fn compile_and_run_generated(tag: &str, harness: &str) {
     let pid = std::process::id();
     let mut suffix = 0_u64;
     let tmp_dir = loop {
-        let path = root.join(format!("blaze_bstd_convert_{tag}_{pid}_{suffix}"));
+        let path = root.join(format!("blaze_std_convert_{tag}_{pid}_{suffix}"));
         match std::fs::create_dir(&path) {
             Ok(()) => break path,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,

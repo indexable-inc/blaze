@@ -1,4 +1,4 @@
-//! Structured decision & Q&A engine for `blaze-bstd-convert`.
+//! Structured decision & Q&A engine for `blaze-std-convert`.
 //!
 //! Wherever a conversion has a genuine architectural trade-off (replacing vs wrapping vs keeping a
 //! dependency, rewriting custom proc macros with `comptime`/`const` reflection, lifting imperative

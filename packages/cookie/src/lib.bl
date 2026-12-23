@@ -168,40 +168,40 @@ impl fmt::Display for CookieError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             CookieError::HeaderTooLarge => {
-                f.write_str("bstd::cookie: header exceeds configured byte limit")
+                f.write_str("cookie: header exceeds configured byte limit")
             }
             CookieError::TooManyCookies => {
-                f.write_str("bstd::cookie: cookie count exceeds configured limit")
+                f.write_str("cookie: cookie count exceeds configured limit")
             }
             CookieError::MissingEquals => {
-                f.write_str("bstd::cookie: cookie pair is missing `=` separator")
+                f.write_str("cookie: cookie pair is missing `=` separator")
             }
             CookieError::InvalidName => {
-                f.write_str("bstd::cookie: invalid cookie name (must be non-empty RFC 7230 token)")
+                f.write_str("cookie: invalid cookie name (must be non-empty RFC 7230 token)")
             }
             CookieError::InvalidValue => {
-                f.write_str("bstd::cookie: invalid cookie value (disallowed octets or unbalanced quotes)")
+                f.write_str("cookie: invalid cookie value (disallowed octets or unbalanced quotes)")
             }
             CookieError::InvalidAttribute => {
-                f.write_str("bstd::cookie: unrecognized or malformed Set-Cookie attribute")
+                f.write_str("cookie: unrecognized or malformed Set-Cookie attribute")
             }
             CookieError::InvalidMaxAge => {
-                f.write_str("bstd::cookie: invalid Max-Age attribute value")
+                f.write_str("cookie: invalid Max-Age attribute value")
             }
             CookieError::InvalidExpires => {
-                f.write_str("bstd::cookie: invalid Expires attribute (expected RFC 7231 IMF-fixdate)")
+                f.write_str("cookie: invalid Expires attribute (expected RFC 7231 IMF-fixdate)")
             }
             CookieError::InvalidSameSite => {
-                f.write_str("bstd::cookie: invalid SameSite attribute (expected Strict, Lax, or None)")
+                f.write_str("cookie: invalid SameSite attribute (expected Strict, Lax, or None)")
             }
             CookieError::InvalidDomain => {
-                f.write_str("bstd::cookie: invalid Domain attribute value")
+                f.write_str("cookie: invalid Domain attribute value")
             }
             CookieError::InvalidPath => {
-                f.write_str("bstd::cookie: invalid Path attribute value")
+                f.write_str("cookie: invalid Path attribute value")
             }
-            CookieError::Format => f.write_str("bstd::cookie: formatting into writer failed"),
-            CookieError::Alloc(err) => write!(f, "bstd::cookie: allocation failed ({err})"),
+            CookieError::Format => f.write_str("cookie: formatting into writer failed"),
+            CookieError::Alloc(err) => write!(f, "cookie: allocation failed ({err})"),
         }
     }
 }

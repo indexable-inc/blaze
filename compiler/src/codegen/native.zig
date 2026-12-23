@@ -33,10 +33,14 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     defer arena.deinit();
     const scratch = arena.allocator();
     const session = if (cache) |c| c.session else null;
+    var timer = @import("../accel/platform.zig").Timer.start();
     const module = try optimizeCached(scratch, a, input, goal, session);
+    timer.lap("native optimize");
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
     const store = if (saved_store) |*s| s else null;
+    timer.lap("native open");
+    defer timer.report("native generate");
     defer if (cache) |c| {
         c.hits.* = saved_store.?.pack.hits;
     };

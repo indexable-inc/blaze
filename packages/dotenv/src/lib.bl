@@ -138,7 +138,7 @@ pub enum DotenvWhy {
 
 impl fmt::Display for DotenvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::dotenv: line {} (byte {}): ", self.line, self.offset)?;
+        write!(f, "dotenv: line {} (byte {}): ", self.line, self.offset)?;
         match self.why {
             DotenvWhy::InputTooLarge { bytes, limit } => {
                 write!(f, "input size {bytes} bytes exceeds limit {limit}")

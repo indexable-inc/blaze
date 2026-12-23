@@ -146,7 +146,7 @@ pub const CLONE_NEWNET: c_int = 0x4000_0000;
 // is not offered on Linux: it is glibc's assembly around the system call, and the kernel's
 // `clone3` is the call (`crate::linux::clone3_process` for a fork that runs code before its
 // exec). Its caller, blaze-core/src/process/spawn.rs:492 (a `CLONE_VM | CLONE_VFORK` child),
-// needs `clone3` with `CLONE_VM` and a stack switch, which is bstd::rt's; see lane N5's report.
+// needs `clone3` with `CLONE_VM` and a stack switch, which is blaze_runtime::rt's; see lane N5's report.
 
 /// `unshare` and `process_vm_readv` by system call, typed; [`Namespaces`] the namespaces an
 /// unshare makes new (`CLONE_NEWUSER`, `CLONE_NEWNET`).

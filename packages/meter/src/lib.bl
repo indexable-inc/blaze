@@ -7,7 +7,7 @@
 //!   the global heap (blaze-mem `counted.rs`: allocations by size class, bytes, frees, freed
 //!   bytes), each frame tag's bytes and resets (blaze-mem `tag::task_ended`), pages mapped
 //!   (blaze-mem `tag::committed`), system calls by [`Call`] with their time (the memory layer's
-//!   in blaze-mem `syscalls::timed`; effects in bstd `io/fast.rs` `stamp` and `Io::call`; opens
+//!   in blaze-mem `syscalls::timed`; effects in the runtime `io/fast.rs` `stamp` and `Io::call`; opens
 //!   in blaze-core `descriptors.rs`), the store (blaze-cli `engine_records.rs` and
 //!   `engine_store.rs`), bytes hashed and digests made (blaze-ids), and lock waits and parks
 //!   (blaze-core `lock.rs` and `wait.rs`).
@@ -372,7 +372,7 @@ pub struct Overflow {
 }
 
 /// One worker's own counters (D171): the cells of [`Cells`] as a plain value that its owner
-/// adds to through `&mut`, held in the worker's cell (bstd's `Workers`) instead of a
+/// adds to through `&mut`, held in the worker's cell (the runtime's `Workers`) instead of a
 /// thread-local. Code that holds a context adds here (`cx.on_worker(|w| w.meter().call(..))`);
 /// code with none (the global allocator, the memory layer's own calls, blaze-core's lock and
 /// park waits, blaze-ids' hashing) still adds to the thread's cells, the one named
@@ -410,7 +410,7 @@ impl WaitRow {
     }
 }
 
-/// Where a stretch's waiting went (D171, waits that account themselves): every bstd wait, on
+/// Where a stretch's waiting went (D171, waits that account themselves): every runtime wait, on
 /// its way out, charges its time to the worker it is on, here, by what it waited on. A fixed
 /// table: the [`WAIT_ROWS`] names with the most time, and `other` for the rest. A new name
 /// when the table is full takes the row of the least time if it is already longer than that
@@ -660,7 +660,7 @@ pub struct LockRow {
 /// [`Count::LockWaits`]/[`Count::LockWaitNs`] (both are added by [`lock_waited`] from one
 /// number): the report checks it.
 ///
-/// Kept apart from [`Waited`] because a lock wait can sit inside a bstd wait (a world's lock
+/// Kept apart from [`Waited`] because a lock wait can sit inside a runtime wait (a world's lock
 /// taken inside `Cx::wait`): one table of both would count that time twice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Locks {
@@ -910,7 +910,7 @@ impl Tally {
 /// thread's lock-wait table ([`lock_waited`], blaze-core's contended acquire, which has no
 /// context and cannot be given one without a parameter on all its uncontended takes), and
 /// `doing`, the name of the task the thread runs now ([`set_doing`], one store at each pool
-/// task's start and end, by bstd), which a lock's holder leaves for its waiter at a release that
+/// task's start and end, by the runtime), which a lock's holder leaves for its waiter at a release that
 /// someone waited for. A lock wait blocks its thread (a fiber never parks inside one: rule 27),
 /// so the thread is the worker the task is on for the wait's whole length, and the thread's
 /// table is that worker's: a task's [`Meter::now_with`] reads the two together.

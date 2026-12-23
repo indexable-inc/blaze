@@ -36,4 +36,14 @@ A package is one idea that others can use. Unused code costs a program nothing, 
 - **Split by idea, not by size.** A part gets its own package when somebody can use it without the rest: the hex digits of `git`, the join of a query engine. Two halves that always change together stay one package.
 - **The core takes no side.** It does no input or output, takes its allocator, and knows nothing of its first user. The part that talks to files or the network is another package.
 - **One engine for one job.** If two packages solve the same problem, make one good enough for both and delete the other in the same change.
+- **A folder groups, a name identifies.** Packages move to `packages/AREA/NAME` ([areas](/packages/where-we-are-going.md#areas)). The name is unique in the whole repository and never contains the area. Code says `http`, never `net/http`, so a move breaks nobody.
 - **No `util`, `common` or `helpers`.** If you cannot name the idea, it is not a package yet.
+
+## Write or adopt, never depend
+
+Blaze is self-contained. For every crates.io dependency, tests included, take the first option that fits.
+
+1. Remove it if nothing needs it.
+2. Use an existing package and add what it lacks.
+3. Write the small part we need as a tested package in `packages/NAME`.
+4. Adopt larger work in `packages/NAME` with its licence and origin. Keep only what we use and maintain it here.

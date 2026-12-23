@@ -1,4 +1,4 @@
-//! Time-Travel Copy-on-Write Block Volume Primitive (`bstd::storage::time_travel`).
+//! Time-Travel Copy-on-Write Block Volume Primitive (`blaze_storage::time_travel`).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
 //! zero stored allocators, zero `core::fmt`, and zero `as` casts.
@@ -5654,7 +5654,7 @@ mod tests {
     #[test]
     fn sparse_8gib_radix128_and_block_io_driver_bridge() {
         // Prove NO 512-block cap: address full 3-level 8 GiB logical space (`2_097_152` blocks)
-        // over `BlockIoDriver<SimBlockIo>` (real `bstd::block::BlockIo` 512B-sector bridge!).
+        // over `BlockIoDriver<SimBlockIo>` (real `blaze_block::BlockIo` 512B-sector bridge!).
         let sim_io = SimBlockIo::new_4k(Blocks(128), 777, System).expect("sim_io");
         let drv = BlockIoDriver::from_ext(sim_io);
         let mut ttv = TimeTravelVolume::format(drv, MAX_LOGICAL_BLOCKS).expect("format 8 GiB logical");

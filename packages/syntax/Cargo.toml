@@ -13,6 +13,7 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
+blaze-int.workspace = true
 blaze-bytes.workspace = true
 blaze-hash.workspace = true
 blaze-ids.workspace = true
@@ -27,9 +28,8 @@ blaze-trace.workspace = true
 parser.workspace = true
 
 [dev-dependencies]
+blaze-runtime = { workspace = true, features = ["testing"] }
 blaze-alloc-count.workspace = true
-# The tests' parallel loops (`bstd::par` on `Io::with_test_workers`, src/tests.bl `par_map`).
-blaze-std = { workspace = true, features = ["testing"] }
 
 test-utils.workspace = true
 

@@ -17,7 +17,7 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::Alloc;
-use bstd::cli::Matches;
+use blaze_cli::Matches;
 
 use crate::{
     IoStreams,
