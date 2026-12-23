@@ -340,15 +340,18 @@ test "rust.reads without memory every frame still closes and nothing may be kept
             r.step(d, i);
             if (i % 3 == 0) _ = r.here();
         }
-        for (0..39) |i| r.touch(if (i % 3 == 0) r.close() else inner: {
-            r.open();
-            r.fact(d, .shell);
-            r.open();
-            r.step(d, i);
-            _ = r.close();
-            break :inner r.close();
-        });
-        _ = r.close();
+        for (0..40) |i| {
+            // Others open and close inside it first.
+            if (i % 3 != 0) {
+                r.open();
+                r.fact(d, .shell);
+                r.open();
+                r.step(d, i);
+                _ = r.close();
+                r.touch(r.close());
+            }
+            r.touch(r.close());
+        }
         r.finish();
         try t.expectEqual(0, r.pending.items.len);
         try t.expectEqual(failing.has_induced_failure, r.broken);
