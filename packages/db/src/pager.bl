@@ -636,6 +636,7 @@ pub struct PreparedPagerCommit<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for PreparedPagerCommit<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let heap = Erased::new(&self.alloc);
         with (alloc = heap.handle()) {
@@ -747,6 +748,7 @@ impl<A: Allocator + Copy> PagerBuffers<A> {
 }
 
 impl<A: Allocator + Copy> Drop for PagerBuffers<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let heap = Erased::new(self.alloc);
         with (alloc = heap.handle()) {

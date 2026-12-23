@@ -43,6 +43,7 @@ pub struct VirtualList<A: Allocator + Copy + 'static> {
 }
 
 impl<A: Allocator + Copy + 'static> Drop for VirtualList<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.rows.alloc);
         with alloc = storage.handle() {
@@ -74,6 +75,7 @@ struct RowStorage<A: Allocator + Copy> {
 const _: () = assert!(core::mem::size_of::<RowStorage<Alloc<'static>>>() == 80);
 
 impl<A: Allocator + Copy> Drop for RowStorage<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
