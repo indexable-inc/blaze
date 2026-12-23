@@ -70,7 +70,7 @@ fn analyze(f: *const ssa.Function, facts: []const Attrs, unknown: Attrs) Attrs {
     }
     for (ops, f.insts.items(.aux)) |op, target| switch (op) {
         .block, .branch, .jump, .ret, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep => {},
-        .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {},
+        .v128, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {},
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
         .call => {
             if (target >= facts.len) return unknown;
@@ -84,7 +84,7 @@ fn analyze(f: *const ssa.Function, facts: []const Attrs, unknown: Attrs) Attrs {
             out.pure = false;
             out.removable = false;
         },
-        .store8, .store16, .store32, .store64 => {
+        .vector, .store8, .store16, .store32, .store64 => {
             out.pure = false;
             out.readonly = false;
             out.removable = false;
