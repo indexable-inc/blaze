@@ -172,6 +172,10 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
             continue;
         }
         if (t.is("replace")) return error.DependencyReplace;
+        if (t.path.len == 3 and eq(t.path[0], "package") and eq(t.path[1], "metadata") and eq(t.path[2], "blaze")) {
+            if (t.field("build-reads")) |f| p.wanted_reads = f.array orelse return error.InvalidBuildReads;
+            continue;
+        }
         if (t.path.len == 0) continue;
         const is_target = eq(t.path[0], "target");
         const i: usize = if (is_target) 2 else 0;

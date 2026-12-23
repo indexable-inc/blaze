@@ -746,6 +746,24 @@ impl Drop for HandshakeMachine {
     }
 }
 
+/// Return the TLS 1.3 cipher suites permitted by `policy` in preference order.
+///
+/// Prefer `TLS_CHACHA20_POLY1305_SHA256` ahead of `TLS_AES_256_GCM_SHA384` while
+/// `blaze-pqc` uses software bitsliced AES-GCM without hardware AES-NI or PMULL.
+pub(crate) fn cipher_suites_for_policy(policy: TlsPolicy) -> &'static [CipherSuite] {
+    match policy {
+        TlsPolicy::PostQuantumRequired => &[
+            CipherSuite::TlsChacha20Poly1305Sha256,
+            CipherSuite::TlsAes256GcmSha384,
+        ],
+        TlsPolicy::HybridPostQuantumPreferred | TlsPolicy::ClassicalOnly => &[
+            CipherSuite::TlsChacha20Poly1305Sha256,
+            CipherSuite::TlsAes256GcmSha384,
+            CipherSuite::TlsAes128GcmSha256,
+        ],
+    }
+}
+
 impl HandshakeMachine {
     fn wipe_initial_hybrid_share(&mut self) {
         if let Some(share) = self.initial_hybrid_share.as_mut() {
@@ -847,17 +865,7 @@ impl HandshakeMachine {
     }
 
     fn cipher_suites_for_policy(&self) -> &'static [CipherSuite] {
-        match self.policy {
-            TlsPolicy::PostQuantumRequired => &[
-                CipherSuite::TlsAes256GcmSha384,
-                CipherSuite::TlsChacha20Poly1305Sha256,
-            ],
-            TlsPolicy::HybridPostQuantumPreferred | TlsPolicy::ClassicalOnly => &[
-                CipherSuite::TlsAes256GcmSha384,
-                CipherSuite::TlsChacha20Poly1305Sha256,
-                CipherSuite::TlsAes128GcmSha256,
-            ],
-        }
+        cipher_suites_for_policy(self.policy)
     }
 
     fn groups_for_policy(&self) -> &'static [NamedGroup] {

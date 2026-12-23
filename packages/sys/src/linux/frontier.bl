@@ -49,7 +49,7 @@ pub fn probe_sqe_filter() -> Result<(), Errno> {
         raw::syscall4(
             nr::IO_URING_REGISTER,
             super::fs::arg(ring.fd()),
-            IORING_REGISTER_BPF_FILTER,
+            raw::unsigned(IORING_REGISTER_BPF_FILTER),
             0,
             1,
         )

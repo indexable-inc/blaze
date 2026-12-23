@@ -483,6 +483,18 @@ enum Dependency {
     Header(Def),
 }
 
+struct ReadDeps<'storage> {
+    deps: OrderSet<Dependency>,
+    alloc: Alloc<'storage>,
+}
+
+impl Drop for ReadDeps<'_> {
+    #[blaze::consumes]
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.deps, OrderSet::new()).drop_with(self.alloc);
+    }
+}
+
 /// Integrated impl rows, materialized query buckets and reverse cached-goal
 /// reads. Mutating operations use the same storage allocator for the index's
 /// lifetime, and each guarded map value retains it for cleanup.
@@ -492,7 +504,7 @@ pub struct DbspImplIndex<'storage> {
     active_impls: Set<Def>,
     readers: OrderMap<Dependency, Guarded<'storage, OrderSet<u128>>>,
     trait_readers: OrderMap<TraitId, Guarded<'storage, OrderMap<u128, usize>>>,
-    reads: OrderMap<u128, Guarded<'storage, OrderSet<Dependency>>>,
+    reads: OrderMap<u128, ReadDeps<'storage>>,
 }
 
 impl<'storage> DbspImplIndex<'storage> {
@@ -547,14 +559,22 @@ impl<'storage> DbspImplIndex<'storage> {
     }
 
     fn record_read(&mut self, digest: u128, dep: Dependency) using alloc: Alloc<'storage> {
-        if update_bucket(&mut self.reads, digest, OrderSet::new, |deps| deps.insert(dep)) {
+        let inserted = if let Some(entry) = self.reads.get_mut(&digest) {
+            entry.deps.insert(dep)
+        } else {
+            let mut deps = OrderSet::new();
+            let inserted = deps.insert(dep);
+            drop(self.reads.insert(digest, ReadDeps { deps, alloc }));
+            inserted
+        };
+        if inserted {
             self.apply_read_delta(digest, dep, 1);
         }
     }
 
     pub fn retract_goal(&mut self, digest: u128) using alloc: Alloc<'storage> {
-        if let Some(deps) = self.reads.swap_remove(&digest) {
-            for &dep in deps.0.iter() {
+        if let Some(entry) = self.reads.swap_remove(&digest) {
+            for &dep in entry.deps.iter() {
                 self.apply_read_delta(digest, dep, -1);
             }
         }

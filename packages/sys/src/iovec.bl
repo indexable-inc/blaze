@@ -2,17 +2,17 @@
 /// Linux UIO_MAXIOV and Darwin IOV_MAX both cap a single vector call at
 /// 1024 entries. Check the full slice length before lowering to an ABI count.
 #[must_use]
-pub(super) struct IovecCount(u16);
+pub(crate) struct IovecCount(u16);
 
 impl IovecCount {
-    pub(super) fn checked(len: usize) -> Result<Self, crate::Errno> {
+    pub(crate) fn checked(len: usize) -> Result<Self, crate::Errno> {
         match u16::try_from(len) {
             Ok(n) if n <= 1024 => Ok(Self(n)),
             Ok(_) | Err(_) => Err(crate::Errno::Inval),
         }
     }
 
-    pub(super) fn get(self) -> u16 {
+    pub(crate) fn get(self) -> u16 {
         self.0
     }
 }
@@ -55,3 +55,14 @@ impl<'a> IoSliceMut<'a> {
         IoSliceMut { base: room.as_mut_ptr().cast::<u8>(), len: room.len(), bytes: core::marker::PhantomData }
     }
 }
+
+// 64-bit Unix `struct iovec`: `void *iov_base; size_t iov_len;`.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<IoSlice<'_>>() == 16);
+    assert!(core::mem::align_of::<IoSlice<'_>>() == 8);
+    assert!(core::mem::offset_of!(IoSlice<'_>, len) == 8);
+    assert!(core::mem::size_of::<IoSliceMut<'_>>() == 16);
+    assert!(core::mem::align_of::<IoSliceMut<'_>>() == 8);
+    assert!(core::mem::offset_of!(IoSliceMut<'_>, len) == 8);
+};
