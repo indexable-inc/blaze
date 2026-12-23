@@ -188,10 +188,10 @@ test "neural backend poly dedup pins observable function identities" {
     try equal(@as(u32, 1), addr.insts.items(.aux)[idx]);
 }
 
-test "poly dedup keeps distinct profile counts" {
+test "poly dedup body identity is stable while samples accumulate" {
     const poly = @import("../ir/opt/poly_dedup.zig");
     const f: ir_ssa.Function = .{ .name = "body", .profile_count = 1 };
     var hot = f;
     hot.profile_count = 1 + (@as(u64, 1) << 40);
-    try std.testing.expect(!std.mem.eql(u8, &poly.valId(&f), &poly.valId(&hot)));
+    try std.testing.expect(std.mem.eql(u8, &poly.valId(&f), &poly.valId(&hot)));
 }
