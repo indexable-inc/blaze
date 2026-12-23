@@ -8,7 +8,7 @@
 //! - Rule-74 private-field proof token [`VerifiedAarch64Blob`] constructible only by the verifier.
 //!
 //! `Basic`, `Slh` and `Strict` match the addressing rules of
-//! `lean/BlazeAarch64/BinaryVerifier.lean` bit-for-bit. They admit no extended
+//! `tools/lean/BlazeAarch64/BinaryVerifier.lean` bit-for-bit. They admit no extended
 //! register forms or LDUR/STUR. No policy permits LDUR/STUR on SP.
 //! `Uxtw4GiB` and narrow `AndMaskPht` accesses are tenant-only extensions for
 //! `blaze-emit`, outside Lean's soundness theorem. Metering has a separate specification.
@@ -1533,7 +1533,7 @@ mod tests {
         }
     }
 
-    // Minimal exact encoders mirroring `lean/BlazeAarch64/Encode.lean` for test fixtures.
+    // Minimal exact encoders mirroring `tools/lean/BlazeAarch64/Encode.lean` for test fixtures.
     fn enc_cmp_reg(rn: u8, rm: u8) -> u32 {
         0xEB00_0000 | (u32::from(rm & 31) << 16) | (u32::from(rn & 31) << 5) | u32::from(XZR_REG)
     }
@@ -2149,7 +2149,7 @@ mod tests {
         assert!(hc_proof.tenant_mem_count() == 0);
     }
 
-    /// The invariant (proved: lean/BlazeAarch64/BinaryVerifier.lean): `verifyAarch64Blob_sound` —
+    /// The invariant (proved: tools/lean/BlazeAarch64/BinaryVerifier.lean): `verifyAarch64Blob_sound` —
     /// across 256 deterministic seeds, valid SFI blobs pass under all policies, and EVERY SINGLE
     /// adversarial mutation (SVC, MRS, MSR SPSel, unmasked LDR/STR, unguarded BLR, BR, BL, non-LR RET,
     /// missing BTI c, missing MSR SSBS #0, missing CSDB, guard-interior branch, unmetered loop,

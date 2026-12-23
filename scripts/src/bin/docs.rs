@@ -24,16 +24,16 @@
 //!                                              (required non-empty for `partial`/`unwired`;
 //!                                              empty/absent for `unstarted`)
 //!     unbuilt: [crates/x, tools/y.txt]         a plan's alone: repo paths under `compiler/`, `crates/`,
-//!                                              `scripts/`, `tools/`, `pins/`, `library/`,
-//!                                              `agents/` still to be made
+//!                                              `scripts/`, `tools/`, `library/`,
+//!                                              `.agents/` still to be made
 //!     switches: [old/path -> new/path]         a plan's alone: active rows in `tools/switches.txt`
 //!
 //! `current` says how blaze is now and is kept true: its links and anchors resolve, the repository
 //! paths it names in backticks exist, and the BLAZE_* settings it names are in the code. The
 //! other way round, a BLAZE_* setting blaze's own code reads (`reads`: a `"BLAZE_X"` literal in a
-//! non-test source file under crates/ or harness/) is named by some doc under docs/. A `plan`
+//! non-test source file under crates/ or tools/harness/) is named by some doc under docs/. A `plan`
 //! is a design not (fully) built, dated: its links and anchors resolve, and every repo path under
-//! `compiler/`, `crates/`, `scripts/`, `tools/`, `pins/`, `library/`, `agents/` it names in backticks exists
+//! `compiler/`, `crates/`, `scripts/`, `tools/`, `library/`, `.agents/` it names in backticks exists
 //! or is listed under `unbuilt` (a listed path exempts the paths below it too). A listed `unbuilt`
 //! path that exists, or that the doc does not name, is refused; a listed `built` path that does
 //! not exist, or that the doc does not name, is refused. Plans with `phase: partial` or
@@ -87,11 +87,12 @@ const PHASES: [&str; 3] = ["unstarted", "partial", "unwired"];
 const FRONT_FIELDS: [&str; 8] =
     ["status", "summary", "date", "superseded_by", "unbuilt", "phase", "built", "switches"];
 /// Top-level directories whose paths a doc names in backticks; anything else in backticks is a
-/// command, a type or a relative path, not checked.
+/// command, a type or a relative path, not checked. The folders that moved below another one
+/// (harness, licenses, scripts-release, vendor) stay, so that a doc with an old path is still refused.
 const TREE: [&str; 11] =
     ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "licenses", "scripts", "scripts-release"];
 /// Top-level repo roots checked in a `plan` doc's body and valid in its `unbuilt` list.
-const PLAN_ROOTS: [&str; 8] = ["compiler", "crates", "scripts", "scripts-release", "tools", "pins", "library", "agents"];
+const PLAN_ROOTS: [&str; 6] = ["compiler", "crates", "scripts", "tools", "library", ".agents"];
 const PLAN_RATCHET: &str = "tools/ratchets/plan-frontmatter.txt";
 const SWITCHES_FILE: &str = "tools/switches.txt";
 /// Check docs/ links separately and skip upstream code, including the harness's vendored crates.
@@ -1246,12 +1247,12 @@ fn plan_ratchet_after(docs: &[Doc], listed: &[String]) -> String {
 }
 
 /// Whether `path` is a source file of blaze itself whose settings a person sets: under crates/
-/// or harness/, and not a test, a bench, an example, a build script or a frontend case (a
+/// or tools/harness/, and not a test, a bench, an example, a build script or a frontend case (a
 /// program blaze builds, whose variables are its own).
 fn own_source(path: &str) -> bool {
     const OUT: [&str; 4] = ["/tests/", "/benches/", "/examples/", "/cases/"];
     path.ends_with(".rs")
-        && (path.starts_with("crates/") || path.starts_with("harness/"))
+        && (path.starts_with("crates/") || path.starts_with("tools/harness/"))
         && !OUT.iter().any(|it| path.contains(it))
         && !path.ends_with("_tests.rs")
         && !path.ends_with("/tests.rs")
@@ -1485,11 +1486,11 @@ fn selftest(p: &Patterns) {
     );
     expect(
         own_source("crates/a/src/lib.rs")
-            && own_source("harness/x/src/main.rs")
+            && own_source("tools/harness/x/src/main.rs")
             && !own_source("crates/a/src/lib_tests.rs")
             && !own_source("crates/a/tests/t.rs")
             && !own_source("crates/a/build.rs")
-            && !own_source("harness/frontend/cases/c/main.rs")
+            && !own_source("tools/harness/frontend/cases/c/main.rs")
             && !own_source("scripts/src/bin/docs.rs"),
         "a setting is read by blaze's own non-test sources",
     );
@@ -1568,7 +1569,7 @@ fn selftest(p: &Patterns) {
                 }),
         "front matter is read, and the body's first line counted",
     );
-    // A crate path that is gone, in a current or a plan doc (agents/feature-requests.md,
+    // A crate path that is gone, in a current or a plan doc (.agents/feature-requests.md,
     // 2026-11-27: docs went on calling deleted crates built). The tree here has crates/a alone.
     let exists = |named: &str| named == "crates/a" || named.starts_with("crates/a/");
     let doc_of = |text: &str| {
@@ -1598,11 +1599,11 @@ fn selftest(p: &Patterns) {
         "a current doc's paths that are gone are refused, each by line",
     );
     let (doc, front) = doc_of(&format!(
-        "{plan}unbuilt: [crates/next, tools/later.txt, scripts/todo.rs, pins/p, library/l, agents/a/]\n---\n\
-         `crates/next/src/x.rs`, `tools/later.txt`, `scripts/todo.rs`, `pins/p`, `library/l`, `agents/a`\n"
+        "{plan}unbuilt: [crates/next, tools/later.txt, scripts/todo.rs, tools/pins/p, library/l, .agents/a/]\n---\n\
+         `crates/next/src/x.rs`, `tools/later.txt`, `scripts/todo.rs`, `tools/pins/p`, `library/l`, `.agents/a`\n"
     ));
     expect(
-        front.unbuilt == ["crates/next", "tools/later.txt", "scripts/todo.rs", "pins/p", "library/l", "agents/a"]
+        front.unbuilt == ["crates/next", "tools/later.txt", "scripts/todo.rs", "tools/pins/p", "library/l", ".agents/a"]
             && missing_paths(p, &doc, &front, &exists).is_empty(),
         "a path listed under `unbuilt` across any plan root, or below one, holds",
     );
@@ -1625,7 +1626,7 @@ fn selftest(p: &Patterns) {
             == [
                 "d.md: `unbuilt` is a list, `[crates/x, crates/y]`, not 'crates/x'",
                 "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
-                "d.md: `unbuilt` lists 'foo/y', which is not a repo path under `compiler/`, `crates/`, `scripts/`, `scripts-release/`, `tools/`, `pins/`, `library/`, `agents/`",
+                "d.md: `unbuilt` lists 'foo/y', which is not a repo path under `compiler/`, `crates/`, `scripts/`, `tools/`, `library/`, `.agents/`",
                 "d.md: `unbuilt` lists `crates/x` twice",
                 "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
             ],

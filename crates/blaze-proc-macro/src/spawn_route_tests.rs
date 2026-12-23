@@ -145,7 +145,7 @@ fn route_order_is_fixed() {
     }
 }
 
-/// The host the tests' scripts run on (`script` below), a platform of pins/base-tools.json.
+/// The host the tests' scripts run on (`script` below), a platform of tools/pins/base-tools.json.
 const HOST: &str = "aarch64-apple-darwin";
 
 /// Every name an arm of `route` answers is found: the shim asks `found` before it spawns, so a

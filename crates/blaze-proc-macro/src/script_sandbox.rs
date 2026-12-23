@@ -1459,7 +1459,7 @@ impl ScriptSandbox {
         let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
             Ok(frame) => frame,
             Err(e) => {
-                let why = format!("no frame to read pins/base-tools.json in: {e}");
+                let why = format!("no frame to read tools/pins/base-tools.json in: {e}");
                 let no_set = crate::spawn_route::NoToolSet { program: program.to_owned(), host: self.script.host.clone(), why };
                 return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoToolSet(no_set))));
             }
