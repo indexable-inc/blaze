@@ -104,7 +104,7 @@ fn shown(dir: &DirName) -> String {
 /// Every file a walk from the root entering `enter` (a folder's name) hands over, in its
 /// order, and the folders it asked the driver for, in order (every effect handed over must be
 /// an `Entries`).
-fn walk_files(io: &Io, top: &Dir<ReadWrite>, plant: WalkPlant, enter: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<String>), String> {
+fn walk_files(io: &Io, top: &Dir<ReadWrite>, plant: WalkPlant, enter: impl Fn(&str) -> bool) -> Result<(Vec<String>, Vec<String>), Broke> {
     let cx = root(io);
     let mut files = Vec::new();
     io.record();
@@ -119,30 +119,30 @@ fn walk_files(io: &Io, top: &Dir<ReadWrite>, plant: WalkPlant, enter: impl Fn(&s
         }
         Ok::<(), core::convert::Infallible>(())
     })
-    .map_err(|e| format!("the walk failed: {e:?}"))?;
+    .map_err(|e| Broke::Oracle(format!("the walk failed: {e:?}")))?;
     let mut asked = Vec::new();
     for effect in io.asked() {
         match effect {
             Effect::Entries { dir, .. } => asked.push(shown(&dir)),
-            other => return Err(format!("the walk handed the driver {other:?}, not a listing")),
+            other => return Err(Broke::Oracle(format!("the walk handed the driver {other:?}, not a listing"))),
         }
     }
     Ok((files, asked))
 }
 
 /// (i) and (ii) on one plan.
-fn run(plan: &Plan, plant: WalkPlant) -> Result<(), String> {
+fn run(plan: &Plan, plant: WalkPlant) -> Result<(), Broke> {
     let (io, top) = tree(plan.seed, &plan.files);
     // (i) Entering everything: the files published, in the stated order, as the reference.
     let (all, _) = walk_files(&io, &top, plant, |_| true)?;
     let mut published = plan.files.clone();
     stated_order(&mut published);
     if all != published {
-        return Err(format!("(i) the walk handed over {all:?}, the tree holds {published:?} (in the stated order)"));
+        return Err(Broke::Oracle(format!("(i) the walk handed over {all:?}, the tree holds {published:?} (in the stated order)")));
     }
     let by_entries = reference(&io, &top);
     if all != by_entries {
-        return Err(format!("(i) the walk handed over {all:?}, the reference over `entries` found {by_entries:?}"));
+        return Err(Broke::Oracle(format!("(i) the walk handed over {all:?}, the reference over `entries` found {by_entries:?}")));
     }
     // (ii) Declining `target`: one listing per folder not under one, in pre-order, nothing else.
     let (_, asked) = walk_files(&io, &top, plant, |name| name != "target")?;
@@ -159,7 +159,7 @@ fn run(plan: &Plan, plant: WalkPlant) -> Result<(), String> {
     folders.sort();
     let expected: Vec<String> = core::iter::once(".".to_owned()).chain(folders.iter().map(|it| it.join("/"))).collect();
     if asked != expected {
-        return Err(format!("(ii) the walk declining `target` asked for {asked:?}, the folders outside one are {expected:?}"));
+        return Err(Broke::Oracle(format!("(ii) the walk declining `target` asked for {asked:?}, the folders outside one are {expected:?}")));
     }
     Ok(())
 }
@@ -172,10 +172,7 @@ fn run(plan: &Plan, plant: WalkPlant) -> Result<(), String> {
 #[test]
 fn a_walk_hands_over_every_file_in_order_and_lists_nothing_declined() {
     blaze_sim::check(Config::cases(200), |tape| {
-        let plan = plan(tape);
-        if let Err(why) = run(&plan, WalkPlant::None) {
-            panic!("{why}\nreplay: plan {plan:?}");
-        }
+        blaze_sim::case(plan(tape), WalkPlant::None, run)
     });
 }
 
@@ -184,8 +181,7 @@ fn a_walk_hands_over_every_file_in_order_and_lists_nothing_declined() {
 #[test]
 fn the_oracle_catches_a_walk_that_enters_a_declined_folder() {
     blaze_sim::control(Config::cases(CONTROL_SEEDS), WalkPlant::None, WalkPlant::EntersDeclined, "", |tape, plant| {
-        let plan = plan(tape);
-        run(&plan, plant).map_err(|why| Broke::Oracle(format!("{why}\nplan {plan:?}")))
+        blaze_sim::case(plan(tape), plant, run)
     });
 }
 
