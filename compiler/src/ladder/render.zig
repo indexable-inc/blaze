@@ -833,6 +833,7 @@ pub const Render = struct {
             .angle_args => |x| {
                 try r.w("<");
                 try r.list(x.args, ", ");
+                try r.opt("; ", x.length);
                 try r.w(">");
             },
             .paren_args => |x| {
@@ -1222,6 +1223,7 @@ test "reduce.modes print full and lazy bodies with the same operators and parame
     try roundTrip(.blaze2027, .both, &.{
         "trait R { fn get(self); fn set(mut self); fn take(move self); fn edit(move mut self); fn typed(self: T); }",
         "fn choose<T>(#[a] mut a: T, b: T, move c: T, move mut d: T) -> &T from a, b.c where T: Tr using mut cap: &mut Log / {io} {}",
+        "fn squares(xs: [f32; n], ys: [f32; n]) -> Vec<f32; n> {}",
         "extern \"C\" fn read(&mut self, mut x: T); extern { fn take(self, mut x: T); }",
         "fn call() { f(move a + b, mut c[i], move || x); data.where(mut a, .size > 10k, move b); }",
         "fn head() { let x = move a; match mut x { _ => y, }; for i in move b {} while let Some(n) = mut v {} if let Some(z) = move c {} }",

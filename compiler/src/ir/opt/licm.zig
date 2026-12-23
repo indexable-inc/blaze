@@ -28,7 +28,11 @@ fn earlier(nums: []const u32, a: u32, b: u32) bool {
 fn stableInput(f: *const ssa.Function, load: ssa.Inst) bool {
     if (f.insts.items(.op)[load.lhs] != .param) return false;
     const proof = f.borrow(load.lhs) orelse return false;
-    return proof.frozen and @as(u64, load.rhs) + load.op.accessWidth() <= proof.bytes;
+    return proof.frozen and @as(u64, load.rhs) + load.op.accessWidth() <= proof.whole();
+}
+
+fn frozen(f: *const ssa.Function, load: ssa.Inst) bool {
+    return @import("memory_ssa.zig").Access.init(f, load.lhs, load.rhs, load.op.accessWidth()).frozen(f);
 }
 
 /// Scratch is reset by the caller between passes.
@@ -112,7 +116,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
-                        if (!stableInput(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
+                        if (!stableInput(func, inst) and (writes == null or !writes.?.unchanged(func, inst)) and !frozen(func, inst)) break :blk false;
                         if (b == mandatory) break :blk true;
                         // In-bounds loads from a function-local stack_alloc cannot trap on a zero-trip loop.
                         const ptr = inst.lhs;

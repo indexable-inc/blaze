@@ -173,7 +173,7 @@ pub const Node = union(enum(u8)) {
     /// or `$crate` as the one token `kw_crate` with the macro's context.
     segment: struct { args: Index },
     /// Children are types, `lifetime`, `arg_const` and `assoc_*` nodes in source order.
-    angle_args: struct { args: List },
+    angle_args: struct { args: List, length: Index = .none },
     /// `(A, B) -> C`
     paren_args: struct { inputs: List, output: Index },
     /// `(..)` return type notation.
@@ -433,6 +433,32 @@ pub const Tree = struct {
         }
         if (from.errors.items.len != 0) (try out.more(a)).errors = .fromOwnedSlice(try a.dupe(Error, from.errors.items));
         return out;
+    }
+
+    /// A length after the last type argument refines the result without
+    /// adding a generic argument to the type constructor.
+    pub fn resultLength(self: *const Tree, n: Index) ?Index {
+        if (n == .none or self.tag(n) != .ty_path) return self.lengthPath(n);
+        const path = self.as(.ty_path, n).path;
+        if (self.tag(path) != .path) return null;
+        const segments = self.list(self.as(.path, path).segments);
+        if (segments.len == 0) return null;
+        const args = self.as(.segment, segments[segments.len - 1]).args;
+        if (args == .none or self.tag(args) != .angle_args) return null;
+        return self.as(.angle_args, args).length.unwrap();
+    }
+
+    /// A candidate only. Resolution distinguishes a length binding from a constant.
+    pub fn lengthPath(self: *const Tree, n: Index) ?Index {
+        if (n == .none or self.tag(n) != .ty_array) return null;
+        const count_node = self.as(.ty_array, n).len;
+        if (self.tag(count_node) != .expr_path) return null;
+        const path = self.as(.expr_path, count_node).path;
+        if (self.tag(path) != .path) return null;
+        const p = self.as(.path, path);
+        if (p.global != .no or p.qself != .none or p.segments.len != 1) return null;
+        if (self.as(.segment, self.list(p.segments)[0]).args != .none) return null;
+        return path;
     }
 
     pub fn measure(self: *const Tree, n: Index) ?Index {

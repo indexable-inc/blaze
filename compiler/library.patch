@@ -92,6 +92,18 @@ index 227a8d935f7171fa91c9233518ff869aebfb17f4..a58b652e3feb4b8e790dfcf6a0b22676
  static STATIC_INNER_SLICE: SliceArcInnerForStatic = SliceArcInnerForStatic {
      inner: ArcInner {
          strong: atomic::AtomicUsize::new(1),
+diff --git a/alloc/src/slice.rs b/alloc/src/slice.rs
+index 5583fce0b944d91f60174d9d6cee356ca392b0b6..21bcb5bf04d62522fe22c0d0281fd8cd67598822 100644
+--- a/alloc/src/slice.rs
++++ b/alloc/src/slice.rs
+@@ -369,6 +369,7 @@ impl<T> [T] {
+     #[rustc_conversion_suggestion]
+     #[stable(feature = "rust1", since = "1.0.0")]
+     #[inline]
++    #[lang = "blaze_preserves_count"]
+     pub fn to_vec(&self) -> Vec<T>
+     where
+         T: Clone,
 diff --git a/alloc/src/string.rs b/alloc/src/string.rs
 index 56d260c871d33fd2fb5ee864d0ccf35fd79496e9..e33e23f6784b5021c755c72a12959896c52ac56b 100644
 --- a/alloc/src/string.rs
@@ -111,7 +123,7 @@ index 56d260c871d33fd2fb5ee864d0ccf35fd79496e9..e33e23f6784b5021c755c72a12959896
      ///
      /// Given that the `String` is empty, this will not allocate any initial
 diff --git a/alloc/src/vec/mod.rs b/alloc/src/vec/mod.rs
-index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c98fb23a6 100644
+index 03702b19f92c76eb222d1d4056941ffbfcc9958b..5dd38992d4917fc1ff09ee8392a569fdbe401ddb 100644
 --- a/alloc/src/vec/mod.rs
 +++ b/alloc/src/vec/mod.rs
 @@ -449,6 +449,13 @@ pub struct Vec<T, #[stable(feature = "allocator_api", since = "1.100.0")] A: All
@@ -128,6 +140,14 @@ index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c
      /// Constructs a new, empty `Vec<T>`.
      ///
      /// The vector will not allocate until elements are pushed onto it.
+@@ -3881,6 +3888,7 @@ fn find_first_duplicate<T: PartialEq>(v: &[T], chunk_size: usize) -> Option<usiz
+ #[cfg(not(no_global_oom_handling))]
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[rustc_diagnostic_item = "vec_from_elem"]
++#[lang = "blaze_counted"]
+ pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
+     <T as SpecFromElem>::from_elem(elem, n, Global)
+ }
 diff --git a/backtrace/src/symbolize/demangle.rs b/backtrace/src/symbolize/demangle.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e563d5ce206a1f3a7e8d4e390a4a11ec1a998a7c
