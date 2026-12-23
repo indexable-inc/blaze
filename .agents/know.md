@@ -73,6 +73,14 @@ holds: library/std/src/sys/provider/caps.rs has `pub trait HostHooks`
 `std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
 Look at the first before adding a seam to the second.
 
+## A package program can run in a test world
+about: compiler/library.patch, compiler/src/project/passed.zig, compiler/src/project/answers.zig, compiler/src/rust/mono/footprint.zig
+holds: compiler/src/project/commands.zig has `tests run again when a package program`
+The harness snapshots the build's `CARGO_BIN_EXE_*` paths. In std, `sys/world/child.rs` sends each start its own seed,
+the parent's clock and private directory. A missing completion discards the pass. Question `p` checks the executable
+bytes and permissions. The child's `.passed` records whether `main` can observe anything else. Check that file and
+the harness's shared groups before assuming that every successful start can be skipped.
+
 ## Editing library/ means regenerating its digest
 about: library
 holds: library/DIGEST

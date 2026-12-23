@@ -2092,6 +2092,46 @@ test "rust.check tests run again when a package program or its input changes" {
         try t.expect(std.mem.endsWith(u8, try trial.outcomes(made, "answer-", 1), "-two"));
         try trial.runs(made, &.{"shell"});
     }
+    // Each side writes more than a pipe holds before reading anything.
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\use std::io::{self, Read, Write};
+        \\fn main() {
+        \\    io::stdout().write_all(&vec![1; 500000]).unwrap();
+        \\    io::stderr().write_all(&vec![2; 500000]).unwrap();
+        \\    let mut buf = Vec::new();
+        \\    io::stdin().read_to_end(&mut buf).unwrap();
+        \\    io::stdout().write_all(&buf).unwrap();
+        \\}
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/tests/start.rs", .data =
+        \\use std::process::{Child, Command, Stdio};
+        \\fn start() -> Child {
+        \\    Command::new(env!("CARGO_BIN_EXE_app")).stdin(Stdio::piped())
+        \\        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        \\}
+        \\#[test] fn full() {
+        \\    use std::io::Write;
+        \\    let mut child = start();
+        \\    let mut input = child.stdin.take().unwrap();
+        \\    let writer = std::thread::spawn(move || input.write_all(&vec![3; 500000]).unwrap());
+        \\    let out = child.wait_with_output().unwrap();
+        \\    writer.join().unwrap();
+        \\    assert!(out.status.success());
+        \\    assert_eq!(out.stdout.len(), 1000000);
+        \\    assert_eq!(out.stderr.len(), 500000);
+        \\    assert!(out.stdout[500000..].iter().all(|b| *b == 3));
+        \\}
+        \\#[test] fn killed() {
+        \\    let mut child = start();
+        \\    child.kill().unwrap();
+        \\    assert!(!child.wait().unwrap().success());
+        \\}
+    });
+    const pipes = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, pipes.status);
+    for ((try trial.selection(pipes)).record.tests) |row| try t.expect(row.fixed);
+    try t.expectEqual(0, try runMade(a, t.io, pipes, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(pipes, &.{"full killed"});
 }
 
 test "rust.check tests run again after a bare atomic spin loses the fixed world" {
