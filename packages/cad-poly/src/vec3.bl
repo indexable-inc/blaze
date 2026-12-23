@@ -45,7 +45,7 @@ pub(crate) fn item<T: Copy>(slice: &[T], index: usize) -> Result<T, PolyError> {
 
 /// Push into a `CompactVec` returning `AllocFailure` on refusal.
 #[inline]
-pub(crate) fn push_cap<T: Copy>(v: &mut CompactVec<T>, x: T) -> Result<(), AllocFailure>
+pub(crate) fn push_cap<T: Copy>(v: &mut CompactVec<T>, move x: T) -> Result<(), AllocFailure>
 using alloc: Alloc<'_>
 {
     match v.try_push(x) {
@@ -62,13 +62,13 @@ pub(crate) fn plus_zero(x: f64) -> f64 {
 
 /// Canonical positive zero for a 3D point.
 #[inline]
-pub(crate) fn plus_zero_p3(p: [f64; 3]) -> [f64; 3] {
+pub(crate) fn plus_zero_p3(move p: [f64; 3]) -> [f64; 3] {
     p.map(plus_zero)
 }
 
 /// Deterministic total ordering on `[f64; 3]` (lexicographic IEEE `totalOrder`).
 #[inline]
-pub(crate) fn total_cmp_p3(a: [f64; 3], b: [f64; 3]) -> Ordering {
+pub(crate) fn total_cmp_p3(move a: [f64; 3], move b: [f64; 3]) -> Ordering {
     let [ax, ay, az] = plus_zero_p3(a);
     let [bx, by, bz] = plus_zero_p3(b);
     ax.total_cmp(&bx)
@@ -77,33 +77,33 @@ pub(crate) fn total_cmp_p3(a: [f64; 3], b: [f64; 3]) -> Ordering {
 }
 
 #[inline]
-pub(crate) fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn add(move a: [f64; 3], move b: [f64; 3]) -> [f64; 3] {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
     [ax + bx, ay + by, az + bz]
 }
 
 #[inline]
-pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn sub(move a: [f64; 3], move b: [f64; 3]) -> [f64; 3] {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
     [ax - bx, ay - by, az - bz]
 }
 
 #[inline]
-pub(crate) fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+pub(crate) fn scale(move a: [f64; 3], s: f64) -> [f64; 3] {
     a.map(|v| v * s)
 }
 
 #[inline]
-pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn dot(move a: [f64; 3], move b: [f64; 3]) -> f64 {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
     ax * bx + ay * by + az * bz
 }
 
 #[inline]
-pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn cross(move a: [f64; 3], move b: [f64; 3]) -> [f64; 3] {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
     [
@@ -114,12 +114,12 @@ pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-pub(crate) fn len_sq(a: [f64; 3]) -> f64 {
+pub(crate) fn len_sq(move a: [f64; 3]) -> f64 {
     dot(a, a)
 }
 
 #[inline]
-pub(crate) fn len(a: [f64; 3]) -> f64 {
+pub(crate) fn len(move a: [f64; 3]) -> f64 {
     let squared = len_sq(a);
     if squared.is_normal() || !is_finite_p3(a) {
         return sqrt(squared);
@@ -134,12 +134,12 @@ pub(crate) fn len(a: [f64; 3]) -> f64 {
 }
 
 #[inline]
-pub(crate) fn dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn dist_sq(move a: [f64; 3], move b: [f64; 3]) -> f64 {
     len_sq(sub(a, b))
 }
 
 #[inline]
-pub(crate) fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+pub(crate) fn lerp(move a: [f64; 3], move b: [f64; 3], t: f64) -> [f64; 3] {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
     [
@@ -150,7 +150,7 @@ pub(crate) fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
 }
 
 #[inline]
-pub(crate) fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn unit(move a: [f64; 3]) -> Option<[f64; 3]> {
     let squared = len_sq(a);
     if squared.is_normal() {
         return Some(scale(a, 1.0 / sqrt(squared)));
@@ -169,13 +169,13 @@ pub(crate) fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 }
 
 #[inline]
-pub(crate) fn is_finite_p3(p: [f64; 3]) -> bool {
+pub(crate) fn is_finite_p3(move p: [f64; 3]) -> bool {
     p.into_iter().all(f64::is_finite)
 }
 
 /// Newell's method for an n-gon's area-weighted normal vector (twice the area vector).
 pub(crate) fn polygon_area_vec(verts: &[[f64; 3]], face: &[u32]) -> [f64; 3] {
-    let &[first, _, _, ..] = face else {
+    let [first, _, _, ..] = face else {
         return [0.0; 3];
     };
     // Translate before accumulating products so a distant origin cannot
@@ -251,7 +251,7 @@ pub(crate) fn polygon_centroid(verts: &[[f64; 3]], face: &[u32]) -> [f64; 3] {
 
 /// Right-handed orthonormal basis `(u, v)` in the plane perpendicular to unit normal `n`,
 /// such that `cross(u, v) == n`.
-pub(crate) fn plane_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn plane_basis(move n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let [nx, _, _] = n;
     let helper = if abs(nx) < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     // The helper's absolute dot with the unit normal is at most 0.9,
@@ -264,7 +264,7 @@ pub(crate) fn plane_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 
 /// 2D cross product `(b - a) x (c - a)`.
 #[inline]
-pub(crate) fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+pub(crate) fn cross2(move a: [f64; 2], move b: [f64; 2], move c: [f64; 2]) -> f64 {
     let [ax, ay] = a;
     let [bx, by] = b;
     let [cx, cy] = c;
@@ -273,7 +273,7 @@ pub(crate) fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 
 /// Twice the signed area of a 2D polygon (positive for CCW, negative for CW).
 pub(crate) fn signed_area2(pts: &[[f64; 2]]) -> f64 {
-    let &[origin, _, _, ..] = pts else {
+    let [origin, _, _, ..] = pts else {
         return 0.0;
     };
     let mut sum = 0.0;
@@ -285,13 +285,13 @@ pub(crate) fn signed_area2(pts: &[[f64; 2]]) -> f64 {
 
 /// Point-in-triangle test in 2D (inclusive of edges, assuming CCW triangle `a, b, c`).
 #[inline]
-pub(crate) fn point_in_tri2(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+pub(crate) fn point_in_tri2(move p: [f64; 2], move a: [f64; 2], move b: [f64; 2], move c: [f64; 2]) -> bool {
     let eps = -1e-12;
     cross2(a, b, p) >= eps && cross2(b, c, p) >= eps && cross2(c, a, p) >= eps
 }
 
 /// Both ray tests bracket y, bounding the ratio even on subnormal spans.
-fn crossing_x(a: [f64; 2], b: [f64; 2], y: f64) -> Option<f64> {
+fn crossing_x(move a: [f64; 2], move b: [f64; 2], y: f64) -> Option<f64> {
     let [ax, ay] = a;
     let [bx, by] = b;
     let dy = by - ay;
@@ -307,10 +307,11 @@ fn crossing_x(a: [f64; 2], b: [f64; 2], y: f64) -> Option<f64> {
 }
 
 /// Point-in-polygon test in 2D via ray-crossing parity.
-pub(crate) fn point_in_poly2(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
-    let &[_, _, .., mut prev] = poly else {
+pub(crate) fn point_in_poly2(move p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let [_, _, .., last] = poly else {
         return false;
     };
+    let mut prev = last;
     let [x, y] = p;
     let mut inside = false;
     for &current in poly {
@@ -335,7 +336,7 @@ fn ear_clip_2d(
     pts2: &[[f64; 2]],
     ring_ids: &[u32],
     out: &mut CompactVec<[u32; 3]>,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<(), PolyError> {
     if pts2.len() != ring_ids.len() || ring_ids.len() < 3 {
         return Err(PolyError::DegenerateFace);
@@ -345,11 +346,11 @@ fn ear_clip_2d(
     }
     // Keep coordinates and IDs together as cuts move the remaining vertices.
     #[derive(Clone, Copy)]
-    struct Ear {
+    type Ear(
         p: [f64; 2],
         id: u32,
         blockers: Option<usize>,
-    }
+    )
     with alloc = alloc {
         let mut active: CompactVec<Ear> = CompactVec::try_with_capacity(ring_ids.len())?;
         let result = (|| -> Result<(), PolyError> {
@@ -410,7 +411,7 @@ fn ear_clip_2d(
                     }
                 }
                 let (cut, prev, triangle) = best.ok_or(PolyError::DegenerateFace)?;
-                push_cap(out, triangle)?;
+                push_cap(mut out, triangle)?;
                 for pos in [prev, (cut + 1) % m] {
                     active.as_mut_slice().get_mut(pos).ok_or(PolyError::DegenerateFace)?.blockers = None;
                 }
@@ -424,7 +425,7 @@ fn ear_clip_2d(
             if !area.is_finite() || area <= 0.0 {
                 return Err(PolyError::DegenerateFace);
             }
-            push_cap(out, [a.id, b.id, c.id])?;
+            push_cap(mut out, [a.id, b.id, c.id])?;
             Ok(())
         })();
         active.free();
@@ -502,7 +503,7 @@ pub(crate) fn triangulate_polygon_with_holes(
     holes_local: &[&[usize]],
     local_to_global: &[u32],
     out: &mut CompactVec<[u32; 3]>,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<(), PolyError> {
     let (_, triangles) = polygon_size(outer_local.len(), holes_local)?;
     let ring_len = triangles + 2;
@@ -562,7 +563,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                 push_cap(&mut ring_pts2, item(all_pts2, loc)?)?;
                 push_cap(&mut ring_global, item(local_to_global, loc)?)?;
             }
-            ear_clip_2d(ring_pts2.as_slice(), ring_global.as_slice(), out, alloc)
+            ear_clip_2d(ring_pts2.as_slice(), ring_global.as_slice(), mut out, alloc)
         })();
         ring_pts2.free();
         ring_global.free();
@@ -578,7 +579,7 @@ pub(crate) fn triangulate_face_3d(
     verts: &[[f64; 3]],
     face: &[u32],
     out: &mut CompactVec<[u32; 3]>,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<(), PolyError> {
     let n = face.len();
     if n < 3 {
@@ -591,9 +592,9 @@ pub(crate) fn triangulate_face_3d(
         return Err(PolyError::InvalidVertexIndex);
     }
     let normal = polygon_normal(verts, face).ok_or(PolyError::DegenerateFace)?;
-    if let &[a, b, c] = face {
+    if let [a, b, c] = face {
         with alloc = alloc {
-            push_cap(out, [a, b, c])?;
+            push_cap(mut out, [a, b, c])?;
         }
         return Ok(());
     }
@@ -606,7 +607,7 @@ pub(crate) fn triangulate_face_3d(
                 let rel = sub(item(verts, idx(id))?, origin);
                 push_cap(&mut pts2, [dot(rel, u), dot(rel, v)])?;
             }
-            ear_clip_2d(pts2.as_slice(), face, out, alloc)
+            ear_clip_2d(pts2.as_slice(), face, mut out, alloc)
         })();
         pts2.free();
         result

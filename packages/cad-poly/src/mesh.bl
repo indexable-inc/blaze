@@ -29,11 +29,11 @@ pub(crate) const MAX_MESH_ITEMS: usize = 1 << 22;
 
 /// Persistent topological face lineage identifier preserved across modeling ops.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LineageId(pub u64);
+pub type LineageId(pub u64)
 
 /// Semantic face tag for declarative selection and downstream material/feature routing.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FaceTag(pub u32);
+pub type FaceTag(pub u32)
 
 impl FaceTag {
     pub const NONE: FaceTag = FaceTag(0);
@@ -49,24 +49,24 @@ impl FaceTag {
 
 /// Identifier of the modeling operation that created or last modified a face.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OpId(pub u32);
+pub type OpId(pub u32)
 
 /// Material slot identifier attached to each polyhedral face.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MatId(pub u16);
+pub type MatId(pub u16)
 
 /// Per-face topological lineage and semantic metadata.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct FaceMeta {
+pub type FaceMeta(
     pub lineage: LineageId,
     pub tag: FaceTag,
     pub op: OpId,
     pub mat: MatId,
-}
+)
 
 /// Directed half-edge belonging to a single n-gon face.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct HalfEdge {
+pub type HalfEdge(
     /// Start vertex index of this half-edge along the face's CCW boundary.
     pub origin: u32,
     /// End vertex index of this half-edge along the face's CCW boundary.
@@ -79,10 +79,10 @@ pub struct HalfEdge {
     pub edge: u32,
     /// `true` iff `origin < target` (canonical forward orientation).
     pub forward: bool,
-}
+)
 
 impl HalfEdge {
-    fn matches(&self, mesh: &PolyMesh) -> bool {
+    fn matches(self, mesh: &PolyMesh) -> bool {
         if self.face >= mesh.face_count() {
             return false;
         }
@@ -92,31 +92,31 @@ impl HalfEdge {
             && face.get(slot + 1).or_else(|| face.first()) == Some(&self.target)
     }
 
-    fn endpoints(&self) -> (u32, u32) {
+    fn endpoints(self) -> (u32, u32) {
         (self.origin.min(self.target), self.origin.max(self.target))
     }
 }
 
 /// Undirected edge uniting all coincident half-edges between `v0 < v1`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PolyEdge {
+pub type PolyEdge(
     pub v0: u32,
     pub v1: u32,
     pub half_start: u32,
     pub half_count: u32,
-}
+)
 
 /// Deterministic on-demand half-edge / edge adjacency built in O(E log E) by sorting.
 #[blaze::linear]
-pub struct EdgeAdjacency {
+pub type EdgeAdjacency(
     edges: CompactVec<PolyEdge>,
     halves: CompactVec<HalfEdge>,
-}
+)
 
 impl EdgeAdjacency {
     // Mesh and adjacency can be passed independently. Every original face slot
     // occurs exactly once, so matching all slots and the total proves coverage.
-    pub(crate) fn validate_for(&self, mesh: &PolyMesh) -> Result<(), PolyError> {
+    pub(crate) fn validate_for(self, mesh: &PolyMesh) -> Result<(), PolyError> {
         if self.halves.len() != mesh.face_verts.len() || !self.all_halves().iter().all(|h| h.matches(mesh)) {
             return Err(PolyError::InvalidParameter);
         }
@@ -125,19 +125,19 @@ impl EdgeAdjacency {
 
     /// Number of unique undirected edges.
     #[inline]
-    pub fn edge_count(&self) -> u32 {
+    pub fn edge_count(self) -> u32 {
         u32_len(self.edges.len())
     }
 
     /// All undirected edges in canonical `(v0, v1)` order.
     #[inline]
-    pub fn edges(&self) -> &[PolyEdge] {
+    pub fn edges(self) -> &[PolyEdge] {
         self.edges.as_slice()
     }
 
     /// Returns an empty edge with invalid vertex IDs for an unknown index.
     #[inline]
-    pub fn edge(&self, e: u32) -> PolyEdge {
+    pub fn edge(self, e: u32) -> PolyEdge {
         self.edges().get(idx(e)).copied().unwrap_or(PolyEdge {
             v0: u32::MAX,
             v1: u32::MAX,
@@ -148,7 +148,7 @@ impl EdgeAdjacency {
 
     /// All half-edges incident to undirected edge `e`, or an empty slice for an unknown edge.
     #[inline]
-    pub fn edge_halves(&self, e: u32) -> &[HalfEdge] {
+    pub fn edge_halves(self, e: u32) -> &[HalfEdge] {
         let Some(edge) = self.edges().get(idx(e)) else {
             return &[];
         };
@@ -162,12 +162,12 @@ impl EdgeAdjacency {
 
     /// All half-edges across the entire mesh (grouped by undirected edge).
     #[inline]
-    pub fn all_halves(&self) -> &[HalfEdge] {
+    pub fn all_halves(self) -> &[HalfEdge] {
         self.halves.as_slice()
     }
 
     /// Binary search for the canonical undirected edge connecting `a` and `b`.
-    pub fn find_edge(&self, a: u32, b: u32) -> Option<u32> {
+    pub fn find_edge(self, a: u32, b: u32) -> Option<u32> {
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         match self.edges.as_slice().binary_search_by(|e| e.v0.cmp(&lo).then_with(|| e.v1.cmp(&hi))) {
             Ok(pos) => Some(u32_len(pos)),
@@ -177,14 +177,14 @@ impl EdgeAdjacency {
 
     /// Whether edge `e` has only one incident face (open boundary edge).
     #[inline]
-    pub fn is_boundary(&self, e: u32) -> bool {
+    pub fn is_boundary(self, e: u32) -> bool {
         self.edge_halves(e).len() == 1
     }
 
     /// Dihedral angle (radians, in `[0, pi]`) between the outward unit normals of the two
     /// faces incident to a manifold edge `e`. Returns `None` if `e` is not manifold (`half_count != 2`)
     /// or either face has degenerate normal.
-    pub fn dihedral_angle_rad(&self, mesh: &PolyMesh, e: u32) -> Option<f64> {
+    pub fn dihedral_angle_rad(self, mesh: &PolyMesh, e: u32) -> Option<f64> {
         if e >= self.edge_count() {
             return None;
         }
@@ -206,8 +206,8 @@ impl EdgeAdjacency {
 
 impl<'a> DropWith<Alloc<'a>> for EdgeAdjacency {
     #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { edges, halves } = self;
+    fn drop_with(move self, move alloc: Alloc<'a>) {
+        let Self { edges, halves } = move self;
         edges.drop_with(alloc);
         halves.drop_with(alloc);
     }
@@ -215,7 +215,7 @@ impl<'a> DropWith<Alloc<'a>> for EdgeAdjacency {
 
 /// Exact topological and geometric invariants of a [`PolyMesh`].
 #[derive(Clone, Copy, PartialEq)]
-pub struct PolyInvariants {
+pub type PolyInvariants(
     pub vertex_count: u32,
     pub edge_count: u32,
     pub face_count: u32,
@@ -231,12 +231,12 @@ pub struct PolyInvariants {
     pub genus: Option<i64>,
     pub signed_volume: f64,
     pub surface_area: f64,
-}
+)
 
 impl PolyInvariants {
     /// Exact polyhedral volume, or zero for a caller-supplied nonfinite value.
     #[inline]
-    pub fn volume(&self) -> Volume {
+    pub fn volume(self) -> Volume {
         if self.signed_volume.is_finite() {
             Volume::m3(self.signed_volume)
         } else {
@@ -246,7 +246,7 @@ impl PolyInvariants {
 
     /// Exact surface area, or zero for a caller-supplied nonfinite value.
     #[inline]
-    pub fn area(&self) -> Area {
+    pub fn area(self) -> Area {
         if self.surface_area.is_finite() {
             Area::m2(self.surface_area)
         } else {
@@ -257,16 +257,16 @@ impl PolyInvariants {
 
 /// Owned triangle-soup buffers bridging directly into [`blaze_cad_mesh::Soup`].
 #[blaze::linear]
-pub struct SoupBuffers {
+pub type SoupBuffers(
     corners: CompactVec<[[f32; 3]; 3]>,
     parts: CompactVec<PartId>,
     roles: CompactVec<MaterialRole>,
-}
+)
 
 impl SoupBuffers {
     /// Borrow as a [`blaze_cad_mesh::Soup`] with zero copies.
     #[inline]
-    pub fn as_soup(&self) -> Soup<'_> {
+    pub fn as_soup(self) -> Soup<'_> {
         Soup {
             corners: self.corners.as_slice(),
             parts: self.parts.as_slice(),
@@ -276,15 +276,15 @@ impl SoupBuffers {
 
     /// Number of triangles in this soup.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.corners.len()
     }
 }
 
 impl<'a> DropWith<Alloc<'a>> for SoupBuffers {
     #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { corners, parts, roles } = self;
+    fn drop_with(move self, move alloc: Alloc<'a>) {
+        let Self { corners, parts, roles } = move self;
         corners.drop_with(alloc);
         parts.drop_with(alloc);
         roles.drop_with(alloc);
@@ -293,14 +293,14 @@ impl<'a> DropWith<Alloc<'a>> for SoupBuffers {
 
 /// `f64` N-Gon polyhedral B-Rep mesh with persistent topological lineage and zero stored allocators.
 #[blaze::linear]
-pub struct PolyMesh {
+pub type PolyMesh(
     vertices: CompactVec<[f64; 3]>,
     face_verts: CompactVec<u32>,
     face_ends: CompactVec<u32>,
     face_meta: CompactVec<FaceMeta>,
     next_lineage: u64,
     next_op: u32,
-}
+)
 
 impl PolyMesh {
     /// Creates an empty [`PolyMesh`] with zero allocations.
@@ -317,7 +317,7 @@ impl PolyMesh {
     }
 
     /// Deep-clones this mesh into `alloc`.
-    pub fn clone_in(&self, alloc: Alloc<'_>) -> Result<Self, PolyError> {
+    pub fn clone_in(self, move alloc: Alloc<'_>) -> Result<Self, PolyError> {
         with alloc = alloc {
             let vertices = CompactVec::try_from_slice(self.vertices.as_slice())?;
             let face_verts = match CompactVec::try_from_slice(self.face_verts.as_slice()) {
@@ -356,33 +356,33 @@ impl PolyMesh {
     }
 
     #[inline]
-    pub fn vertex_count(&self) -> u32 {
+    pub fn vertex_count(self) -> u32 {
         u32_len(self.vertices.len())
     }
 
     #[inline]
-    pub fn face_count(&self) -> u32 {
+    pub fn face_count(self) -> u32 {
         u32_len(self.face_ends.len())
     }
 
     #[inline]
-    pub fn vertices(&self) -> &[[f64; 3]] {
+    pub fn vertices(self) -> &[[f64; 3]] {
         self.vertices.as_slice()
     }
 
     /// Returns the origin for an unknown vertex. Use `vertices().get(...)` to detect missing IDs.
     #[inline]
-    pub fn vertex(&self, v: u32) -> [f64; 3] {
+    pub fn vertex(self, v: u32) -> [f64; 3] {
         self.vertices().get(idx(v)).copied().unwrap_or([0.0; 3])
     }
 
-    pub(crate) fn triangle_points(&self, ids: [u32; 3]) -> Result<[[f64; 3]; 3], PolyError> {
+    pub(crate) fn triangle_points(self, move ids: [u32; 3]) -> Result<[[f64; 3]; 3], PolyError> {
         let point = |v| self.vertices().get(idx(v)).copied().ok_or(PolyError::InvalidVertexIndex);
         let [a, b, c] = ids;
         Ok([point(a)?, point(b)?, point(c)?])
     }
 
-    fn face_range(&self, f: u32) -> Option<core::ops::Range<u32>> {
+    fn face_range(self, f: u32) -> Option<core::ops::Range<u32>> {
         let ends = self.face_ends.as_slice();
         let end = *ends.get(idx(f))?;
         let start = if f == 0 { 0 } else { *ends.get(idx(f - 1))? };
@@ -391,7 +391,7 @@ impl PolyMesh {
 
     /// Returns the face's vertex IDs, or an empty slice for an unknown face.
     #[inline]
-    pub fn face_vertices(&self, f: u32) -> &[u32] {
+    pub fn face_vertices(self, f: u32) -> &[u32] {
         self.face_range(f)
             .and_then(|range| self.face_verts.as_slice().get(idx(range.start)..idx(range.end)))
             .unwrap_or(&[])
@@ -399,7 +399,7 @@ impl PolyMesh {
 
     /// Returns untagged metadata with zero IDs for an unknown face.
     #[inline]
-    pub fn face_meta(&self, f: u32) -> FaceMeta {
+    pub fn face_meta(self, f: u32) -> FaceMeta {
         self.face_metas().get(idx(f)).copied().unwrap_or(FaceMeta {
             lineage: LineageId(0),
             tag: FaceTag::NONE,
@@ -409,29 +409,29 @@ impl PolyMesh {
     }
 
     #[inline]
-    pub fn face_metas(&self) -> &[FaceMeta] {
+    pub fn face_metas(self) -> &[FaceMeta] {
         self.face_meta.as_slice()
     }
 
     #[inline]
-    pub fn next_lineage_counter(&self) -> u64 {
+    pub fn next_lineage_counter(self) -> u64 {
         self.next_lineage
     }
 
     #[inline]
-    pub fn next_op_counter(&self) -> u32 {
+    pub fn next_op_counter(self) -> u32 {
         self.next_op
     }
 
     #[inline]
-    pub(crate) fn set_counters(&mut self, next_lineage: u64, next_op: u32) {
+    pub(crate) fn set_counters(mut self, next_lineage: u64, next_op: u32) {
         self.next_lineage = next_lineage;
         self.next_op = next_op;
     }
 
     /// Allocates the next deterministic [`LineageId`].
     #[inline]
-    pub fn alloc_lineage(&mut self) -> Result<LineageId, PolyError> {
+    pub fn alloc_lineage(mut self) -> Result<LineageId, PolyError> {
         let id = LineageId(self.next_lineage);
         self.next_lineage = self.next_lineage.checked_add(1).ok_or(PolyError::LineageExhausted)?;
         Ok(id)
@@ -439,14 +439,14 @@ impl PolyMesh {
 
     /// Allocates the next deterministic [`OpId`].
     #[inline]
-    pub fn alloc_op(&mut self) -> Result<OpId, PolyError> {
+    pub fn alloc_op(mut self) -> Result<OpId, PolyError> {
         let id = OpId(self.next_op);
         self.next_op = self.next_op.checked_add(1).ok_or(PolyError::OperationExhausted)?;
         Ok(id)
     }
 
     /// Appends a vertex and returns its index.
-    pub fn add_vertex(&mut self, p: [f64; 3], alloc: Alloc<'_>) -> Result<u32, PolyError> {
+    pub fn add_vertex(mut self, move p: [f64; 3], move alloc: Alloc<'_>) -> Result<u32, PolyError> {
         if !is_finite_p3(p) {
             return Err(PolyError::NonFiniteCoordinate);
         }
@@ -461,7 +461,7 @@ impl PolyMesh {
     }
 
     /// Appends an n-gon face (`verts.len() >= 3`) with its topological metadata.
-    pub fn add_face(&mut self, verts: &[u32], meta: FaceMeta, alloc: Alloc<'_>) -> Result<u32, PolyError> {
+    pub fn add_face(mut self, verts: &[u32], move meta: FaceMeta, move alloc: Alloc<'_>) -> Result<u32, PolyError> {
         if verts.len() < 3 {
             return Err(PolyError::DegenerateFace);
         }
@@ -502,7 +502,7 @@ impl PolyMesh {
 
     /// Unit outward normal of face `f` via Newell's method.
     #[inline]
-    pub fn face_normal(&self, f: u32) -> Option<[f64; 3]> {
+    pub fn face_normal(self, f: u32) -> Option<[f64; 3]> {
         if f >= self.face_count() {
             return None;
         }
@@ -511,12 +511,12 @@ impl PolyMesh {
 
     /// Centroid of face `f`, or the origin for an empty or unknown face.
     #[inline]
-    pub fn face_centroid(&self, f: u32) -> [f64; 3] {
+    pub fn face_centroid(self, f: u32) -> [f64; 3] {
         polygon_centroid(self.vertices.as_slice(), self.face_vertices(f))
     }
 
     /// Axis-aligned bounding box `(min, max)` of all vertices, or `None` if empty.
-    pub fn aabb(&self) -> Option<([f64; 3], [f64; 3])> {
+    pub fn aabb(self) -> Option<([f64; 3], [f64; 3])> {
         let (&first, rest) = self.vertices().split_first()?;
         let mut lo = first;
         let mut hi = first;
@@ -530,7 +530,7 @@ impl PolyMesh {
     }
 
     /// Returns a translated copy of this mesh (preserving all topology, lineage, tags, and op IDs).
-    pub fn translated(&self, delta: [f64; 3], alloc: Alloc<'_>) -> Result<Self, PolyError> {
+    pub fn translated(self, move delta: [f64; 3], move alloc: Alloc<'_>) -> Result<Self, PolyError> {
         if !is_finite_p3(delta) {
             return Err(PolyError::NonFiniteCoordinate);
         }
@@ -548,13 +548,13 @@ impl PolyMesh {
 
     /// Canonical BLAKE3 digest over all vertex coordinates (normalized positive zero), face
     /// index lists, and persistent lineage/tag/op/mat metadata — bit-for-bit identical across runs.
-    pub fn canonical_digest(&self) -> [u8; 32] {
+    pub fn canonical_digest(self) -> [u8; 32] {
         let mut h = Hasher::new();
         h.update(b"blaze-cad-poly.mesh.v1");
         h.update(&self.vertex_count().to_le_bytes());
         h.update(&self.face_count().to_le_bytes());
         for &p in self.vertices.as_slice() {
-            for c in p {
+            for c in move p {
                 h.update(&plus_zero(c).to_bits().to_le_bytes());
             }
         }
@@ -574,14 +574,14 @@ impl PolyMesh {
     }
 
     /// Builds deterministic on-demand half-edge / undirected edge adjacency in O(E log E).
-    pub fn build_adjacency(&self, alloc: Alloc<'_>) -> Result<EdgeAdjacency, PolyError> {
+    pub fn build_adjacency(self, move alloc: Alloc<'_>) -> Result<EdgeAdjacency, PolyError> {
         let total_corners = self.face_verts.len();
         with alloc = alloc {
             let mut halves: CompactVec<HalfEdge> = CompactVec::try_with_capacity(total_corners)?;
             for f in 0..self.face_count() {
                 let fv = self.face_vertices(f);
                 let targets = fv.iter().cycle().skip(1);
-                for (slot, (&a, &b)) in fv.iter().zip(targets).enumerate() {
+                for (slot, (&a, &b)) in fv.iter().zip(move targets).enumerate() {
                     if a == b {
                         halves.free();
                         return Err(PolyError::DegenerateFace);
@@ -644,7 +644,7 @@ impl PolyMesh {
     }
 
     /// Computes exact topological and geometric [`PolyInvariants`].
-    pub fn invariants(&self, scratch: Alloc<'_>) -> Result<PolyInvariants, PolyError> {
+    pub fn invariants(self, move scratch: Alloc<'_>) -> Result<PolyInvariants, PolyError> {
         let adj = self.build_adjacency(scratch)?;
         let res = self.invariants_with_adjacency(&adj, scratch);
         adj.drop_with(scratch);
@@ -652,7 +652,7 @@ impl PolyMesh {
     }
 
     /// Computes exact [`PolyInvariants`] reusing an already-built [`EdgeAdjacency`].
-    pub fn invariants_with_adjacency(&self, adj: &EdgeAdjacency, scratch: Alloc<'_>) -> Result<PolyInvariants, PolyError> {
+    pub fn invariants_with_adjacency(self, adj: &EdgeAdjacency, move scratch: Alloc<'_>) -> Result<PolyInvariants, PolyError> {
         adj.validate_for(self)?;
         let vc = self.vertex_count();
         let fc = self.face_count();
@@ -841,7 +841,7 @@ impl PolyMesh {
 
     /// Losslessly triangulates every n-gon face into owned [`SoupBuffers`] ready for
     /// [`blaze_cad_mesh::Soup`].
-    pub fn to_soup_buffers(&self, alloc: Alloc<'_>, scratch: Alloc<'_>) -> Result<SoupBuffers, PolyError> {
+    pub fn to_soup_buffers(self, move alloc: Alloc<'_>, move scratch: Alloc<'_>) -> Result<SoupBuffers, PolyError> {
         let fc = self.face_count();
         if self.face_metas().len() != idx(fc) {
             return Err(PolyError::InvalidParameter);
@@ -882,13 +882,13 @@ impl PolyMesh {
                     push_cap(&mut soup.roles, MaterialRole(u32::from(meta.mat.0)))?;
                 }
             }
-            Ok(LinearGuard::dismiss(soup))
+            Ok(LinearGuard::dismiss(move soup))
         }
     }
 
     /// Triangulates and welds into a [`blaze_cad_mesh::Welded`] mesh via [`blaze_cad_mesh::Soup`].
-    pub fn to_welded_mesh<'a>(&self, alloc: Alloc<'a>, scratch: Alloc<'_>) -> Result<Welded<'a>, PolyError> {
-        let buffers = self.to_soup_buffers(scratch, scratch)?;
+    pub fn to_welded_mesh<'a>(self, move alloc: Alloc<'a>, move scratch: Alloc<'_>) -> Result<Welded<'a>, PolyError> {
+        let buffers = crate::guard(self.to_soup_buffers(scratch, scratch)?, scratch);
         let res = weld(
             buffers.as_soup(),
             WeldOpts {
@@ -898,9 +898,8 @@ impl PolyMesh {
                 scratch,
             },
         );
-        buffers.drop_with(scratch);
-        match res {
-            Ok(welded) => Ok(welded),
+        match move res {
+            Ok(welded) => Ok(move welded),
             Err(e) => Err(PolyError::Weld(e)),
         }
     }
@@ -908,7 +907,7 @@ impl PolyMesh {
     /// Triangulates, welds via [`blaze_cad_mesh::Soup`], and runs [`blaze_cad_mesh::check`] to
     /// prove closure, manifoldness, orientation, and positive volume, returning the verified
     /// [`blaze_cad_mesh::Mesh`] and its [`Proof`].
-    pub fn to_verified_mesh<'a>(&self, alloc: Alloc<'a>, scratch: Alloc<'_>) -> Result<(Mesh<'a>, Proof), PolyError> {
+    pub fn to_verified_mesh<'a>(self, move alloc: Alloc<'a>, move scratch: Alloc<'_>) -> Result<(Mesh<'a>, Proof), PolyError> {
         let welded = self.to_welded_mesh(alloc, scratch)?;
         // Soup welding keeps only one copy of coincident triangles, even across
         // material roles. A proof of the repaired shell would hide that loss.
@@ -931,8 +930,8 @@ impl PolyMesh {
 
 impl<'a> DropWith<Alloc<'a>> for PolyMesh {
     #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { vertices, face_verts, face_ends, face_meta, .. } = self;
+    fn drop_with(move self, move alloc: Alloc<'a>) {
+        let Self { vertices, face_verts, face_ends, face_meta, .. } = move self;
         vertices.drop_with(alloc);
         face_verts.drop_with(alloc);
         face_ends.drop_with(alloc);
@@ -941,7 +940,7 @@ impl<'a> DropWith<Alloc<'a>> for PolyMesh {
 }
 
 /// Iterative union-find root lookup with path halving.
-pub(crate) fn dsu_find(parent: &mut [u32], mut x: u32) -> Result<u32, PolyError> {
+pub(crate) fn dsu_find(parent: &mut [u32], move mut x: u32) -> Result<u32, PolyError> {
     // Only roots are linked, so a path visits at most parent.len() nodes.
     for _ in 0..parent.len() {
         let p = item(parent, idx(x))?;
@@ -957,8 +956,8 @@ pub(crate) fn dsu_find(parent: &mut [u32], mut x: u32) -> Result<u32, PolyError>
 
 /// Returns true precisely when two components were merged.
 fn dsu_join(parent: &mut [u32], a: u32, b: u32) -> Result<bool, PolyError> {
-    let ra = dsu_find(parent, a)?;
-    let rb = dsu_find(parent, b)?;
+    let ra = dsu_find(mut parent, a)?;
+    let rb = dsu_find(mut parent, b)?;
     if ra == rb {
         return Ok(false);
     }
@@ -972,7 +971,7 @@ fn dsu_join(parent: &mut [u32], a: u32, b: u32) -> Result<bool, PolyError> {
 
 /// Creates an exact-plane axis-aligned box centered at the origin with dimensions `(sx, sy, sz)`.
 /// Produces 8 vertices and 6 exact quad faces with outward CCW winding and semantic tags.
-pub fn box_poly(sx: Length, sy: Length, sz: Length, alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn box_poly(move sx: Length, move sy: Length, move sz: Length, move alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
     if !sx.is_positive() || !sy.is_positive() || !sz.is_positive() {
         return Err(PolyError::InvalidParameter);
     }
@@ -993,7 +992,7 @@ pub fn box_poly(sx: Length, sy: Length, sz: Length, alloc: Alloc<'_>) -> Result<
         [hx, hy, hz],    // 6
         [-hx, hy, hz],   // 7
     ];
-    for p in pts {
+    for p in move pts {
         mesh.add_vertex(p, alloc)?;
     }
 
@@ -1005,7 +1004,7 @@ pub fn box_poly(sx: Length, sy: Length, sz: Length, alloc: Alloc<'_>) -> Result<
         ([2, 3, 7, 6], FaceTag::SIDE),   // +Y
         ([3, 0, 4, 7], FaceTag::SIDE),   // -X
     ];
-    for (verts, tag) in faces {
+    for (verts, tag) in move faces {
         let lineage = mesh.alloc_lineage()?;
         let meta = FaceMeta {
             lineage,
@@ -1015,11 +1014,11 @@ pub fn box_poly(sx: Length, sy: Length, sz: Length, alloc: Alloc<'_>) -> Result<
         };
         mesh.add_face(&verts, meta, alloc)?;
     }
-    Ok(LinearGuard::dismiss(mesh))
+    Ok(LinearGuard::dismiss(move mesh))
 }
 
 impl PolyMesh {
-    fn add_caps(&mut self, bottom: &[u32], top: &[u32], op: OpId, alloc: Alloc<'_>) -> Result<(), PolyError> {
+    fn add_caps(mut self, bottom: &[u32], top: &[u32], move op: OpId, move alloc: Alloc<'_>) -> Result<(), PolyError> {
         let bot = FaceMeta { lineage: self.alloc_lineage()?, tag: FaceTag::BOTTOM, op, mat: MatId(0) };
         let upper = FaceMeta { lineage: self.alloc_lineage()?, tag: FaceTag::TOP, op, mat: MatId(0) };
         self.add_face(bottom, bot, alloc)?;
@@ -1027,7 +1026,7 @@ impl PolyMesh {
         Ok(())
     }
 
-    fn add_regular_ring(&mut self, radius: f64, z: f64, sides: u32, alloc: Alloc<'_>) -> Result<(), PolyError> {
+    fn add_regular_ring(mut self, radius: f64, z: f64, sides: u32, move alloc: Alloc<'_>) -> Result<(), PolyError> {
         let tau = 2.0 * core::f64::consts::PI;
         for i in 0..sides {
             let ang = tau * f64::from(i) / f64::from(sides);
@@ -1036,7 +1035,7 @@ impl PolyMesh {
         Ok(())
     }
 
-    fn add_regular_walls(&mut self, sides: u32, apex: Option<u32>, op: OpId, alloc: Alloc<'_>) -> Result<(), PolyError> {
+    fn add_regular_walls(mut self, sides: u32, move apex: Option<u32>, move op: OpId, move alloc: Alloc<'_>) -> Result<(), PolyError> {
         for k in 0..sides {
             let next = (k + 1) % sides;
             let meta = FaceMeta { lineage: self.alloc_lineage()?, tag: FaceTag::SIDE, op, mat: MatId(0) };
@@ -1051,7 +1050,7 @@ impl PolyMesh {
 
 /// Creates a regular `sides`-sided prism centered at the origin with circumradius `radius`
 /// and total height `height` (`sides >= 3`). Top and bottom are true `sides`-gons.
-pub fn prism_poly(radius: Length, height: Length, sides: u32, alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn prism_poly(move radius: Length, move height: Length, sides: u32, move alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
     if !radius.is_positive() || !height.is_positive() || sides < 3 || idx(sides) > MAX_RING_VERTICES {
         return Err(PolyError::InvalidParameter);
     }
@@ -1078,23 +1077,23 @@ pub fn prism_poly(radius: Length, height: Length, sides: u32, alloc: Alloc<'_>) 
         result?;
         mesh.add_regular_walls(sides, None, op, alloc)?;
     }
-    Ok(LinearGuard::dismiss(mesh))
+    Ok(LinearGuard::dismiss(move mesh))
 }
 
 /// Creates a cylinder centered at the origin with `radius`, `height`, and `segments >= 3`.
 #[inline]
-pub fn cylinder_poly(radius: Length, height: Length, segments: u32, alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn cylinder_poly(move radius: Length, move height: Length, segments: u32, move alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
     prism_poly(radius, height, segments, alloc)
 }
 
 /// Creates a cone (`top_radius == Length::ZERO`) or frustum (`top_radius > 0`) centered in Z
 /// over `[-height/2, +height/2]` with `segments >= 3`.
 pub fn cone_poly(
-    bottom_radius: Length,
-    top_radius: Length,
-    height: Length,
+    move bottom_radius: Length,
+    move top_radius: Length,
+    move height: Length,
     segments: u32,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !bottom_radius.is_positive() || top_radius.as_nm() < 0 || !height.is_positive() || segments < 3 {
         return Err(PolyError::InvalidParameter);
@@ -1137,7 +1136,7 @@ pub fn cone_poly(
         mesh.add_regular_walls(segments, apex, op, alloc)
     });
     result?;
-    Ok(LinearGuard::dismiss(mesh))
+    Ok(LinearGuard::dismiss(move mesh))
 }
 
 /// Extrudes a 2D simple polygon `outer` with zero or more interior `holes` along Z over
@@ -1150,8 +1149,8 @@ pub fn cone_poly(
 pub fn extrude_polygon_2d(
     outer: &[[f64; 2]],
     holes: &[&[[f64; 2]]],
-    height: Length,
-    alloc: Alloc<'_>,
+    move height: Length,
+    move alloc: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !height.is_positive() {
         return Err(PolyError::InvalidParameter);
@@ -1293,5 +1292,5 @@ pub fn extrude_polygon_2d(
         top_ids.free();
         result?;
     }
-    Ok(LinearGuard::dismiss(mesh))
+    Ok(LinearGuard::dismiss(move mesh))
 }

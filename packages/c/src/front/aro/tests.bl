@@ -1,7 +1,6 @@
 //! Unit tests, zero-stored-allocator layout proofs, leak-checked `Counting::assert_empty()`
 //! runs, and `blaze-sim` property tests for `front::aro`.
 
-#![blaze::limit(io)]
 
 use core::mem::size_of;
 
@@ -109,7 +108,7 @@ fn render_tokens(pp: &Preprocessor) -> CompactString using alloc: Alloc<'_> {
 
 fn push_u64_decimal(
     out: &mut CompactString,
-    mut v: u64,
+    move mut v: u64,
 ) using alloc: Alloc<'_> {
     if v == 0 {
         out.push('0');

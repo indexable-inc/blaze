@@ -13,7 +13,6 @@
 //! stack tracking, and deterministic target predefined macros derived solely from
 //! `CTarget` / `CAbi` / `CDialect` (fixed `__DATE__` / `__TIME__` / `__TIMESTAMP__`, zero clock).
 
-#![blaze::limit(io)]
 
 use core::fmt;
 use core::num::NonZeroU32;
@@ -69,19 +68,19 @@ const MAX_HIDE_SYMBOLS: usize = 4 * MAX_EXPANDED_TOKENS;
 
 /// Interned symbol handle (`4 B`, `Copy`). [`Sym::NONE`] denotes no symbol.
 #[derive(PartialOrd, Ord)]
-pub struct Sym(pub u32);
+pub type Sym(pub u32)
 
 impl Sym {
     pub const NONE: Sym = Sym(NONE);
 
     #[inline]
-    pub const fn is_none(self) -> bool {
+    pub const fn is_none(move self) -> bool {
         self.0 == NONE
     }
 }
 
 /// Interned Prosser hide-set handle (`4 B`, `Copy`). [`HideSetId::EMPTY`] is the empty set.
-pub struct HideSetId(pub u32);
+pub type HideSetId(pub u32)
 
 impl HideSetId {
     pub const EMPTY: HideSetId = HideSetId(0);
@@ -89,13 +88,13 @@ impl HideSetId {
 
 /// Zero-stored-allocator string interner (`48 B`: 3 `CompactVec`s, open-addressed FNV-1a table).
 #[blaze::linear]
-pub struct Interner {
+pub type Interner(
     bytes: CompactVec<u8>,
     /// `(start, len)` in `bytes` for each [`Sym`].
     spans: CompactVec<(u32, u32)>,
     /// Open-addressed power-of-two bucket table storing `sym_id + 1` (`0` = empty).
     buckets: CompactVec<u32>,
-}
+)
 
 /// Preserve the entire u32 range for compact lengths, including the last offset.
 fn compact_len(len: usize, what: &'static str) -> Result<u32, AllocFailure> {
@@ -118,19 +117,19 @@ impl Interner {
 
     /// Number of distinct interned symbols.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.spans.len()
     }
 
     /// True if empty.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.spans.is_empty()
     }
 
     /// Returns the raw bytes for `sym` (empty slice if invalid or [`Sym::NONE`]).
     #[inline]
-    pub fn get_bytes(&self, sym: Sym) -> &[u8] {
+    pub fn get_bytes(self, move sym: Sym) -> &[u8] {
         if sym.is_none() {
             return b"";
         }
@@ -144,12 +143,12 @@ impl Interner {
 
     /// Returns the UTF-8 string for `sym` if valid UTF-8.
     #[inline]
-    pub fn get_str(&self, sym: Sym) -> Option<&str> {
+    pub fn get_str(self, move sym: Sym) -> Option<&str> {
         core::str::from_utf8(self.get_bytes(sym)).ok()
     }
 
     /// Looks up `text` without allocating.
-    pub fn lookup(&self, text: &[u8]) -> Option<Sym> {
+    pub fn lookup(self, text: &[u8]) -> Option<Sym> {
         let cap = self.buckets.len();
         if cap == 0 {
             return None;
@@ -171,7 +170,7 @@ impl Interner {
     }
 
     /// Interns `text`, returning its stable [`Sym`].
-    pub fn intern(&mut self, text: &[u8]) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
+    pub fn intern(mut self, text: &[u8]) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
         if let Some(existing) = self.lookup(text) {
             return Ok(existing);
         }
@@ -229,7 +228,7 @@ impl Interner {
         Err(full)
     }
 
-    fn rehash(&mut self, new_cap: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn rehash(mut self, new_cap: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let symbols = compact_len(self.spans.len(), "Interner symbols")?;
         let mut next = LinearGuard::new(
             CompactVec::try_from_elem(0u32, new_cap)?,
@@ -247,7 +246,7 @@ impl Interner {
 
     /// Releases all backing buffers back to `alloc`.
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(move self) using alloc: Alloc<'_> {
         self.bytes.free();
         self.spans.free();
         self.buckets.free();
@@ -257,50 +256,50 @@ impl Interner {
 impl<'a> DropWith<Alloc<'a>> for Interner {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
+    fn drop_with(move self, move cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
 }
 
 /// A preprocessed output token (`20 B`, `Copy`).
-pub struct PpToken {
+pub type PpToken(
     pub span: Span,
     pub sym: Sym,
     pub kind: TokenKind,
     pub flags: TokenFlags,
-}
+)
 
 impl PpToken {
     #[inline]
-    pub const fn new(kind: TokenKind, span: Span, sym: Sym, flags: TokenFlags) -> PpToken {
+    pub const fn new(move kind: TokenKind, move span: Span, move sym: Sym, move flags: TokenFlags) -> PpToken {
         PpToken { span, sym, kind, flags }
     }
 }
 
 /// Token during macro expansion, carrying its Prosser hide-set handle (`24 B`, `Copy`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct ExpToken {
+type ExpToken(
     tok: PpToken,
     hide: HideSetId,
-}
+)
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<ExpToken>() == 24);
 
 /// Pool of sorted Prosser hide sets with **zero stored allocators** (`32 B`).
 #[blaze::linear]
-struct HideSetPool {
+type HideSetPool(
     elems: CompactVec<Sym>,
     /// Index 0 is reserved for [`HideSetId::EMPTY`]; entry `k` (1-based) is `(start, len)` in `elems`.
     ranges: CompactVec<(u32, u32)>,
-}
+)
 
 impl HideSetPool {
     const fn new() -> HideSetPool {
         HideSetPool { elems: CompactVec::new(), ranges: CompactVec::new() }
     }
 
-    fn slice(&self, id: HideSetId) -> &[Sym] {
+    fn slice(self, move id: HideSetId) -> &[Sym] {
         if id.0 == 0 {
             return &[];
         }
@@ -312,15 +311,15 @@ impl HideSetPool {
         self.elems.as_slice().get(s..e).unwrap_or(&[])
     }
 
-    fn contains(&self, id: HideSetId, sym: Sym) -> bool {
+    fn contains(self, move id: HideSetId, move sym: Sym) -> bool {
         self.slice(id).binary_search(&sym).is_ok()
     }
 
     fn insert(
-        &mut self,
-        id: HideSetId,
-        sym: Sym,
-        span: Span,
+        mut self,
+        move id: HideSetId,
+        move sym: Sym,
+        move span: Span,
     ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         if self.contains(id, sym) {
             return Ok(id);
@@ -350,10 +349,10 @@ impl HideSetPool {
     }
 
     fn union(
-        &mut self,
-        a: HideSetId,
-        b: HideSetId,
-        span: Span,
+        mut self,
+        move a: HideSetId,
+        move b: HideSetId,
+        move span: Span,
     ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         if a.0 == 0 {
             return Ok(b);
@@ -411,10 +410,10 @@ impl HideSetPool {
     }
 
     fn intersect(
-        &mut self,
-        a: HideSetId,
-        b: HideSetId,
-        span: Span,
+        mut self,
+        move a: HideSetId,
+        move b: HideSetId,
+        move span: Span,
     ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         if a.0 == 0 || b.0 == 0 {
             return Ok(HideSetId::EMPTY);
@@ -453,7 +452,7 @@ impl HideSetPool {
     }
 
     #[blaze::consumes]
-    fn free(self) using alloc: Alloc<'_> {
+    fn free(move self) using alloc: Alloc<'_> {
         self.elems.free();
         self.ranges.free();
     }
@@ -461,48 +460,48 @@ impl HideSetPool {
 
 /// Kind of macro definition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MacroKind {
-    Object,
-    Function {
+pub type MacroKind {
+    Object |
+    Function(
         params_start: u32,
         params_len: u32,
         /// Named variadic parameter symbol (GNU `args...`) or `__VA_ARGS__` if variadic.
         variadic: Option<Sym>,
-    },
+    ) |
     /// Builtin dynamic macro (`__LINE__`, `__FILE__`, `__COUNTER__`, `__INCLUDE_LEVEL__`).
-    Builtin(BuiltinMacro),
+    Builtin(BuiltinMacro)
 }
 
 /// Dynamically evaluated predefined C macros.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BuiltinMacro {
-    Line,
-    File,
-    Counter,
-    IncludeLevel,
-    Date,
-    Time,
-    Timestamp,
+pub type BuiltinMacro {
+    Line |
+    File |
+    Counter |
+    IncludeLevel |
+    Date |
+    Time |
+    Timestamp
 }
 
 /// One macro entry stored flat in [`MacroTable`].
-pub struct MacroDef {
+pub type MacroDef(
     pub name: Sym,
     pub span: Span,
     pub kind: MacroKind,
     pub body_start: u32,
     pub body_len: u32,
-}
+)
 
 /// Flat CSR macro table indexed directly by [`Sym`] (`64 B`, zero stored allocators).
 #[blaze::linear]
-pub struct MacroTable {
+pub type MacroTable(
     defs: CompactVec<MacroDef>,
     params: CompactVec<Sym>,
     body: CompactVec<PpToken>,
     /// Direct map `sym.0 -> index into defs` (or [`NONE`] if undefined).
     by_sym: CompactVec<u32>,
-}
+)
 
 impl MacroTable {
     #[inline]
@@ -516,7 +515,7 @@ impl MacroTable {
     }
 
     #[inline]
-    pub fn get(&self, sym: Sym) -> Option<&MacroDef> {
+    pub fn get(self, move sym: Sym) -> Option<&MacroDef> {
         if sym.is_none() {
             return None;
         }
@@ -528,12 +527,12 @@ impl MacroTable {
     }
 
     #[inline]
-    pub fn is_defined(&self, sym: Sym) -> bool {
+    pub fn is_defined(self, move sym: Sym) -> bool {
         self.get(sym).is_some()
     }
 
     #[inline]
-    pub fn params_of(&self, def: &MacroDef) -> &[Sym] {
+    pub fn params_of(self, def: &MacroDef) -> &[Sym] {
         match def.kind {
             MacroKind::Function { params_start, params_len, .. } => {
                 let s = at(params_start);
@@ -545,19 +544,19 @@ impl MacroTable {
     }
 
     #[inline]
-    pub fn body_of(&self, def: &MacroDef) -> &[PpToken] {
+    pub fn body_of(self, def: &MacroDef) -> &[PpToken] {
         let s = at(def.body_start);
         let e = s.saturating_add(at(def.body_len));
         self.body.as_slice().get(s..e).unwrap_or(&[])
     }
 
     pub fn define(
-        &mut self,
-        name: Sym,
-        span: Span,
+        mut self,
+        move name: Sym,
+        move span: Span,
         is_fn: bool,
         params: &[Sym],
-        variadic: Option<Sym>,
+        move variadic: Option<Sym>,
         body: &[PpToken],
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         // CompactVec stores u32 lengths. Check the borrowed slices before appending.
@@ -588,9 +587,9 @@ impl MacroTable {
     }
 
     pub fn define_builtin(
-        &mut self,
-        name: Sym,
-        builtin: BuiltinMacro,
+        mut self,
+        move name: Sym,
+        move builtin: BuiltinMacro,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let def_idx = compact_len(self.defs.len(), "macro definitions")?;
         self.defs
@@ -607,7 +606,7 @@ impl MacroTable {
         self.set_slot(name, def_idx)
     }
 
-    pub fn undef(&mut self, name: Sym) {
+    pub fn undef(mut self, move name: Sym) {
         if name.is_none() {
             return;
         }
@@ -617,8 +616,8 @@ impl MacroTable {
     }
 
     fn set_slot(
-        &mut self,
-        name: Sym,
+        mut self,
+        move name: Sym,
         idx: u32,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         if name.is_none() {
@@ -642,7 +641,7 @@ impl MacroTable {
     }
 
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(move self) using alloc: Alloc<'_> {
         self.defs.free();
         self.params.free();
         self.body.free();
@@ -653,96 +652,96 @@ impl MacroTable {
 impl<'a> DropWith<Alloc<'a>> for MacroTable {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
+    fn drop_with(move self, move cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
 }
 
 /// A `#pragma pack` alignment change recorded at a specific output token index.
-pub struct PackEvent {
+pub type PackEvent(
     /// Index into [`Preprocessor::tokens`] where this pack alignment took effect.
     pub token_index: u32,
     /// Active maximum field alignment in bytes (`None` restores natural ABI alignment).
     pub pack: Option<u32>,
-}
+)
 
 /// One saved entry on the `#pragma pack(push/pop)` stack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct PackEntry {
+type PackEntry(
     id: Sym,
     pack: Option<NonZeroU32>,
-}
+)
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<PackEntry>() == 8);
 
 /// Non-fatal preprocessor diagnostic (e.g. `#warning`).
-pub struct PpWarning {
+pub type PpWarning(
     pub span: Span,
     pub message: Sym,
-}
+)
 
 /// Typed preprocessor error (Rule 3 & Rule 19: never silently ignore).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PpError {
-    Alloc(AllocFailure),
-    Source(SourceError),
-    Path(PlaceError),
-    DirectoryOffset { offset: usize, cause: core::num::TryFromIntError },
-    UnsupportedAbi,
-    OutOfState { state: FrontState },
-    NoRootHeader,
-    UnexpectedFileNumber { expected: FileNo, got: FileNo },
-    UnexpectedFilePlace { file: FileNo },
-    IncludeNotFound { span: Span },
-    IncludeDepthExceeded { span: Span },
-    InputLimitExceeded { span: Span },
-    ExpansionLimitExceeded { span: Span },
-    CondDepthExceeded { span: Span },
-    ExprDepthExceeded { span: Span },
-    UnterminatedConditional { span: Span },
-    UnterminatedToken { span: Span },
-    UnexpectedDirective { span: Span },
-    MalformedDirective { span: Span },
-    DivideByZero { span: Span },
-    InvalidExpr { span: Span },
-    MacroArgCountMismatch { span: Span, expected: u32, got: u32 },
-    UnterminatedMacroInvocation { span: Span },
-    ErrorDirective { span: Span, message: Sym },
-    PackStackOverflow { span: Span },
-    InvalidPackAlignment { span: Span, value: u64 },
+pub type PpError {
+    Alloc(AllocFailure) |
+    Source(SourceError) |
+    Path(PlaceError) |
+    DirectoryOffset( offset: usize, cause: core::num::TryFromIntError ) |
+    UnsupportedAbi |
+    OutOfState( state: FrontState ) |
+    NoRootHeader |
+    UnexpectedFileNumber( expected: FileNo, got: FileNo ) |
+    UnexpectedFilePlace( file: FileNo ) |
+    IncludeNotFound( span: Span ) |
+    IncludeDepthExceeded( span: Span ) |
+    InputLimitExceeded( span: Span ) |
+    ExpansionLimitExceeded( span: Span ) |
+    CondDepthExceeded( span: Span ) |
+    ExprDepthExceeded( span: Span ) |
+    UnterminatedConditional( span: Span ) |
+    UnterminatedToken( span: Span ) |
+    UnexpectedDirective( span: Span ) |
+    MalformedDirective( span: Span ) |
+    DivideByZero( span: Span ) |
+    InvalidExpr( span: Span ) |
+    MacroArgCountMismatch( span: Span, expected: u32, got: u32 ) |
+    UnterminatedMacroInvocation( span: Span ) |
+    ErrorDirective( span: Span, message: Sym ) |
+    PackStackOverflow( span: Span ) |
+    InvalidPackAlignment( span: Span, value: u64 )
 }
 
 impl From<AllocFailure> for PpError {
     #[inline]
-    fn from(err: AllocFailure) -> PpError {
+    fn from(move err: AllocFailure) -> PpError {
         PpError::Alloc(err)
     }
 }
 
 impl<T: Copy> From<Refused<T>> for PpError {
     #[inline]
-    fn from(err: Refused<T>) -> PpError {
+    fn from(move err: Refused<T>) -> PpError {
         PpError::Alloc(err.why)
     }
 }
 
 impl From<SourceError> for PpError {
     #[inline]
-    fn from(err: SourceError) -> PpError {
+    fn from(move err: SourceError) -> PpError {
         PpError::Source(err)
     }
 }
 
 impl From<PlaceError> for PpError {
     #[inline]
-    fn from(err: PlaceError) -> PpError {
+    fn from(move err: PlaceError) -> PpError {
         PpError::Path(err)
     }
 }
 
 impl fmt::Display for PpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PpError::Alloc(e) => write!(f, "preprocessor allocation failed: {e}"),
             PpError::Source(e) => write!(f, "source error: {e}"),
@@ -788,59 +787,59 @@ impl fmt::Display for PpError {
 
 /// Input stepped into [`Preprocessor::step`].
 #[derive(Clone, Copy, Debug)]
-pub enum PpInput<'e> {
+pub type PpInput<'e> {
     /// Start preprocessing a [`Request`] for `target`, `dialect`, and `lang`.
-    Begin { request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect, lang: Lang },
+    Begin( request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect, lang: Lang ) |
     /// Answer to the pending read effect: the file's place and raw bytes.
-    File { file: FileNo, place: Place<'e>, text: &'e [u8] },
+    File( file: FileNo, place: Place<'e>, text: &'e [u8] ) |
     /// Answer to the pending read effect: no search directory contained the file.
-    Missing,
+    Missing |
     /// Step forward without I/O.
-    Tick,
+    Tick
 }
 
 /// Zero-allocation borrowed view of a pending `#include` / `__has_include` read request.
 #[derive(Clone, Copy, Debug)]
-pub struct PendingRead<'m> {
+pub type PendingRead<'m>(
     name: RelPath<'m>,
     dirs_text: &'m str,
     dirs: &'m [SearchDir],
     is_has_include: bool,
-}
+)
 
 impl<'m> PendingRead<'m> {
     /// Included header relative path.
     #[inline]
-    pub const fn name(&self) -> RelPath<'m> {
+    pub const fn name(self) -> RelPath<'m> {
         self.name
     }
 
     /// Number of search directories in priority order.
     #[inline]
-    pub const fn len(&self) -> usize {
+    pub const fn len(self) -> usize {
         self.dirs.len()
     }
 
     /// True if there are no search directories.
     #[inline]
-    pub const fn is_empty(&self) -> bool {
+    pub const fn is_empty(self) -> bool {
         self.dirs.is_empty()
     }
 
     /// True if this read was triggered by `__has_include` / `__has_include_next` (so `Missing` is non-fatal).
     #[inline]
-    pub const fn is_has_include(&self) -> bool {
+    pub const fn is_has_include(self) -> bool {
         self.is_has_include
     }
 
     /// Returns the `k`-th search directory in order.
-    pub fn dir(&self, k: usize) -> Option<Dir<'m>> {
+    pub fn dir(self, k: usize) -> Option<Dir<'m>> {
         self.dirs.get(k)?.dir(self.dirs_text)
     }
 
     /// Populates `out` and yields a [`crate::FrontEffect::Read`] borrowing `self` and `out`.
     pub fn to_front_effect<'b>(
-        &self,
+        self,
         out: &'m mut SearchList<'b>,
     ) -> Result<FrontEffect<'m>, PlaceError> {
         out.clear();
@@ -855,22 +854,22 @@ impl<'m> PendingRead<'m> {
 
 /// What triggered a pending read effect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PendingKind {
-    RootHeader { index: u32 },
-    Include { span: Span, angled: bool, is_next: bool, key: ContentId },
-    HasInclude { key: ContentId, resume_offset: u32 },
+type PendingKind {
+    RootHeader( index: u32 ) |
+    Include( span: Span, angled: bool, is_next: bool, key: ContentId ) |
+    HasInclude( key: ContentId, resume_offset: u32 )
 }
 
 /// Pending read buffer stored inside [`Preprocessor`] with zero stored allocators.
 #[blaze::linear]
-struct PendingInclude {
+type PendingInclude(
     /// Counts successful replies across searches, including probes and skipped files.
     next_file: FileNo,
     kind: PendingKind,
     name: CompactString,
     dirs_text: CompactString,
     dirs: CompactVec<SearchDir>,
-}
+)
 
 impl PendingInclude {
     const fn new() -> PendingInclude {
@@ -883,13 +882,13 @@ impl PendingInclude {
         }
     }
 
-    fn clear(&mut self) {
+    fn clear(mut self) {
         self.name.clear();
         self.dirs_text.clear();
         self.dirs.clear();
     }
 
-    fn push_dir(&mut self, dir: Dir<'_>) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn push_dir(mut self, move dir: Dir<'_>) -> Result<(), PpError> using alloc: Alloc<'_> {
         let directory_offset = |offset: usize| {
             u32::try_from(offset).map_err(|cause| PpError::DirectoryOffset { offset, cause })
         };
@@ -902,7 +901,7 @@ impl PendingInclude {
         Ok(())
     }
 
-    fn as_pending_read(&self) -> Result<PendingRead<'_>, PlaceError> {
+    fn as_pending_read(self) -> Result<PendingRead<'_>, PlaceError> {
         let name = RelPath::new(self.name.as_str())?;
         Ok(PendingRead {
             name,
@@ -913,13 +912,13 @@ impl PendingInclude {
     }
 
     /// Finds which search directory slot produced `place`.
-    fn match_dir_slot(&self, place: Place<'_>) -> Result<Option<usize>, PlaceError> {
+    fn match_dir_slot(self, move place: Place<'_>) -> Result<Option<usize>, PlaceError> {
         let read = self.as_pending_read()?;
         Ok((0..read.len()).find(|&i| read.dir(i).is_some_and(|dir| dir.contains(read.name(), place))))
     }
 
     #[blaze::consumes]
-    fn free(self) using alloc: Alloc<'_> {
+    fn free(move self) using alloc: Alloc<'_> {
         self.name.free();
         self.dirs_text.free();
         self.dirs.free();
@@ -929,11 +928,11 @@ impl PendingInclude {
 /// Only Waiting can select a later branch. Skipped covers both an inactive
 /// parent and a chain that already selected an earlier branch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CondBranch {
-    Waiting,
-    Active,
-    Skipped,
-    Else { active: bool },
+type CondBranch {
+    Waiting |
+    Active |
+    Skipped |
+    Else( active: bool )
 }
 
 impl CondBranch {
@@ -943,15 +942,15 @@ impl CondBranch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct CondFrame {
+type CondFrame(
     // The include frame supplies the header for this logical range.
     open_start: u32,
     open_end: u32,
     branch: CondBranch,
-}
+)
 
 impl CondFrame {
-    fn active(&self) -> bool {
+    fn active(self) -> bool {
         matches!(self.branch, CondBranch::Active | CondBranch::Else { active: true })
     }
 }
@@ -961,22 +960,22 @@ const _: () = assert!(core::mem::size_of::<CondFrame>() == 12);
 
 /// Include-guard state machine tracked per open file frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum GuardDetect {
+type GuardDetect {
     /// Before any non-directive token or directive: looking for `#ifndef G` or `#if !defined(G)`.
-    Initial,
+    Initial |
     /// Saw opening `#ifndef G` at `cond_depth == 0`; expecting `#define G` before other content.
-    SawIfndef { guard: Sym },
+    SawIfndef( guard: Sym ) |
     /// Saw `#define G`; valid so far until matching `#endif`.
-    Active { guard: Sym },
+    Active( guard: Sym ) |
     /// Matched `#endif`; valid if EOF arrives with no trailing tokens.
-    Closed { guard: Sym },
+    Closed( guard: Sym ) |
     /// File does not follow the classic include-guard pattern.
-    Invalid,
+    Invalid
 }
 
 /// One active file on the include stack. The source map owns its path.
 #[derive(Clone, Copy)]
-struct IncludeFrame {
+type IncludeFrame(
     header: HeaderId,
     /// Prefix length avoids rescanning the filename on every quoted include.
     dir_len: u32,
@@ -995,13 +994,13 @@ struct IncludeFrame {
     guard: GuardDetect,
     path_digest: ContentId,
     at_line_start: bool,
-}
+)
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<IncludeFrame>() == 76);
 
 impl IncludeFrame {
-    fn directory<'a>(&self, sources: &'a SourceMap, state: FrontState) -> Result<(Root, &'a str), PpError> {
+    fn directory<'a>(self, sources: &'a SourceMap, move state: FrontState) -> Result<(Root, &'a str), PpError> {
         let missing = PpError::OutOfState { state };
         let file = sources.get(self.header).ok_or(missing)?;
         let dir = file.path().get(..at(self.dir_len)).ok_or(missing)?;
@@ -1011,50 +1010,50 @@ impl IncludeFrame {
 
 /// Cached include-guard association for a header (`path_digest -> guard_macro`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct IncludeGuardEntry {
+type IncludeGuardEntry(
     path_digest: ContentId,
     guard: Sym,
-}
+)
 
 /// Cached include resolution `(lookup_key -> resolved_path_digest)` so `#pragma once` and
 /// active include guards skip redundant file reads deterministically.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct ResolvedInclude {
+type ResolvedInclude(
     key: ContentId,
     path_digest: ContentId,
-}
+)
 
 /// Cached `__has_include` probe `(lookup_key -> present)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct HasIncludeEntry {
+type HasIncludeEntry(
     key: ContentId,
     present: bool,
-}
+)
 
 /// Flat list of strings with zero stored allocators (`32 B`).
 #[blaze::linear]
-struct StringList {
+type StringList(
     bytes: CompactString,
     ranges: CompactVec<(u32, u32)>,
-}
+)
 
 impl StringList {
     const fn new() -> StringList {
         StringList { bytes: CompactString::new(), ranges: CompactVec::new() }
     }
 
-    fn len(&self) -> usize {
+    fn len(self) -> usize {
         self.ranges.len()
     }
 
-    fn get(&self, idx: usize) -> Option<&str> {
+    fn get(self, idx: usize) -> Option<&str> {
         let &(start, len) = self.ranges.get(idx)?;
         let s = at(start);
         let e = s.saturating_add(at(len));
         self.bytes.as_str().get(s..e)
     }
 
-    fn push(&mut self, text: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn push(mut self, text: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let start = compact_len(self.bytes.len(), "header path")?;
         let Ok(len) = u32::try_from(text.len()) else {
             return Err(AllocFailure::CapacityOverflow {
@@ -1066,17 +1065,17 @@ impl StringList {
     }
 
     #[blaze::consumes]
-    fn free(self) using alloc: Alloc<'_> {
+    fn free(move self) using alloc: Alloc<'_> {
         self.bytes.free();
         self.ranges.free();
     }
 }
 
 /// 64-bit signed/unsigned `#if` constant expression value.
-pub struct PpValue {
+pub type PpValue(
     pub bits: u64,
     pub unsigned: bool,
-}
+)
 
 impl PpValue {
     #[inline]
@@ -1090,7 +1089,7 @@ impl PpValue {
     }
 
     #[inline]
-    pub const fn is_truthy(self) -> bool {
+    pub const fn is_truthy(move self) -> bool {
         self.bits != 0
     }
 }
@@ -1100,7 +1099,7 @@ impl PpValue {
 /// Drive via [`Preprocessor::step`] + [`Preprocessor::pending_read`] / [`PendingRead::to_front_effect`],
 /// and release all memory with [`Preprocessor::free`] or [`DropWith::drop_with`].
 #[blaze::linear]
-pub struct Preprocessor {
+pub type Preprocessor(
     state: FrontState,
     pub(super) dialect: CDialect,
     pub(super) lang: Lang,
@@ -1154,7 +1153,7 @@ pub struct Preprocessor {
     pending: PendingInclude,
     output: CompactVec<PpToken>,
     warnings: CompactVec<PpWarning>,
-}
+)
 
 impl Preprocessor {
     /// Creates a new idle preprocessor in [`FrontState::Begin`] with zero allocations.
@@ -1211,70 +1210,70 @@ impl Preprocessor {
 
     /// Current state of the sans-IO state machine.
     #[inline]
-    pub const fn state(&self) -> FrontState {
+    pub const fn state(self) -> FrontState {
         self.state
     }
 
     /// Active `#pragma pack` alignment (`None` = natural target ABI alignment).
     #[inline]
-    pub const fn current_pack(&self) -> Option<u32> {
+    pub const fn current_pack(self) -> Option<u32> {
         self.current_pack
     }
 
     /// All `#pragma pack` transitions indexed by output token position.
     #[inline]
-    pub fn pack_events(&self) -> &[PackEvent] {
+    pub fn pack_events(self) -> &[PackEvent] {
         self.pack_events.as_slice()
     }
 
     /// Preprocessed output token stream.
     #[inline]
-    pub fn tokens(&self) -> &[PpToken] {
+    pub fn tokens(self) -> &[PpToken] {
         self.output.as_slice()
     }
 
-    pub(super) fn keyword(&self, token: PpToken) -> Option<Keyword> {
+    pub(super) fn keyword(self, move token: PpToken) -> Option<Keyword> {
         if token.kind != TokenKind::Ident {
             return None;
         }
         Keyword::from_bytes(self.interner.get_bytes(token.sym), self.dialect, self.lang)
     }
 
-    pub(super) fn integer_literal(&self, token: PpToken) -> Option<IntegerLiteral> {
+    pub(super) fn integer_literal(self, move token: PpToken) -> Option<IntegerLiteral> {
         dialect_integer(self.interner.get_bytes(token.sym), self.dialect, self.lang)
     }
 
-    pub(super) fn char_literal(&self, token: PpToken) -> Option<i64> {
+    pub(super) fn char_literal(self, move token: PpToken) -> Option<i64> {
         parse_target_char_literal(self.interner.get_bytes(token.sym), self.char_signed, self.wchar_kind)
     }
 
     /// Recorded `#warning` diagnostics.
     #[inline]
-    pub fn warnings(&self) -> &[PpWarning] {
+    pub fn warnings(self) -> &[PpWarning] {
         self.warnings.as_slice()
     }
 
     /// Loaded source files and line/splice maps.
     #[inline]
-    pub const fn sources(&self) -> &SourceMap {
+    pub const fn sources(self) -> &SourceMap {
         &self.sources
     }
 
     /// Interner holding all identifier and literal spellings.
     #[inline]
-    pub const fn interner(&self) -> &Interner {
+    pub const fn interner(self) -> &Interner {
         &self.interner
     }
 
     /// Active macro table (for inspecting macro definitions in PR 2 / tests).
     #[inline]
-    pub const fn macros(&self) -> &MacroTable {
+    pub const fn macros(self) -> &MacroTable {
         &self.macros
     }
 
     /// Returns the text spelling of a preprocessed token.
     #[inline]
-    pub fn token_text(&self, tok: PpToken) -> &str {
+    pub fn token_text(self, move tok: PpToken) -> &str {
         if !tok.sym.is_none() {
             self.interner.get_str(tok.sym).unwrap_or("")
         } else {
@@ -1284,7 +1283,7 @@ impl Preprocessor {
 
     /// Returns the pending include read request when in [`FrontState::Reading`].
     #[inline]
-    pub fn pending_read(&self) -> Option<PendingRead<'_>> {
+    pub fn pending_read(self) -> Option<PendingRead<'_>> {
         if self.state != FrontState::Reading {
             return None;
         }
@@ -1296,7 +1295,7 @@ impl Preprocessor {
 
     /// Populates `search_buf` and returns [`crate::FrontEffect::Read`] when [`FrontState::Reading`].
     pub fn next_front_effect<'a, 'b>(
-        &'a self,
+        self,
         search_buf: &'a mut SearchList<'b>,
     ) -> Option<Result<FrontEffect<'a>, PlaceError>> {
         if self.state != FrontState::Reading {
@@ -1311,11 +1310,11 @@ impl Preprocessor {
     /// Convenience entrypoint for preprocessing a single in-memory source buffer with zero includes
     /// (ideal for unit/property tests and standalone snippets).
     pub fn preprocess_buffer(
-        &mut self,
-        target: CTarget<'_>,
-        dialect: CDialect,
-        lang: Lang,
-        filename: RelPath<'_>,
+        mut self,
+        move target: CTarget<'_>,
+        move dialect: CDialect,
+        move lang: Lang,
+        move filename: RelPath<'_>,
         source: &[u8],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         if self.state != FrontState::Begin {
@@ -1343,8 +1342,8 @@ impl Preprocessor {
 
     /// Steps the sans-IO state machine with `input`.
     pub fn step(
-        &mut self,
-        input: PpInput<'_>,
+        mut self,
+        move input: PpInput<'_>,
     ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         let res = self.step_inner(input);
         if res.is_err() {
@@ -1355,8 +1354,8 @@ impl Preprocessor {
     }
 
     fn step_inner(
-        &mut self,
-        input: PpInput<'_>,
+        mut self,
+        move input: PpInput<'_>,
     ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         match (self.state, input) {
             (FrontState::Begin, PpInput::Begin { request, target, dialect, lang }) => {
@@ -1471,10 +1470,10 @@ impl Preprocessor {
     }
 
     fn init_common(
-        &mut self,
-        target: CTarget<'_>,
-        dialect: CDialect,
-        lang: Lang,
+        mut self,
+        move target: CTarget<'_>,
+        move dialect: CDialect,
+        move lang: Lang,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.char_signed = target.abi.char_signed;
         let model = target.abi.data_model().ok_or(PpError::UnsupportedAbi)?;
@@ -1501,16 +1500,16 @@ impl Preprocessor {
         self.install_predefined_macros(target, model, dialect, lang)
     }
 
-    fn gnu_extensions(&self) -> bool {
+    fn gnu_extensions(self) -> bool {
         matches!(self.dialect, CDialect::Gnu11 | CDialect::Gnu17 | CDialect::Gnu23)
     }
 
     fn install_predefined_macros(
-        &mut self,
-        target: CTarget<'_>,
-        model: CDataModel,
-        dialect: CDialect,
-        lang: Lang,
+        mut self,
+        move target: CTarget<'_>,
+        move model: CDataModel,
+        move dialect: CDialect,
+        move lang: Lang,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         // Dynamic built-in macros (deterministic; zero host clock).
         let builtins: [(&[u8], BuiltinMacro); 7] = [
@@ -1706,7 +1705,7 @@ impl Preprocessor {
     }
 
     fn apply_request_defines(
-        &mut self,
+        mut self,
         request: &Request<'_>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let mut buf = LinearGuard::new(
@@ -1736,7 +1735,7 @@ impl Preprocessor {
     }
 
     fn define_u64(
-        &mut self,
+        mut self,
         name: &str,
         val: u64,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
@@ -1746,7 +1745,7 @@ impl Preprocessor {
     }
 
     fn define_simple_text(
-        &mut self,
+        mut self,
         name: &str,
         body_text: &str,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
@@ -1781,11 +1780,11 @@ impl Preprocessor {
     }
 
     fn push_frame(
-        &mut self,
-        header: HeaderId,
-        path_digest: ContentId,
-        parent_dir: Option<RelPath<'_>>,
-        search_slot: Option<u32>,
+        mut self,
+        move header: HeaderId,
+        move path_digest: ContentId,
+        move parent_dir: Option<RelPath<'_>>,
+        move search_slot: Option<u32>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let dir_len = compact_len(parent_dir.map_or(0, |p| p.as_str().len()), "include directory")?;
         let cond_base = compact_len(self.cond_stack.len(), "conditional stack")?;
@@ -1806,7 +1805,7 @@ impl Preprocessor {
 
     /// Runs the preprocessor loop until either an external read effect is needed
     /// ([`FrontState::Reading`]) or all root headers are finished ([`FrontState::Done`]).
-    fn run_until_wait(&mut self) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn run_until_wait(mut self) -> Result<(), PpError> using alloc: Alloc<'_> {
         loop {
             if self.frames.is_empty() {
                 if at(self.next_root_header) < self.root_headers.len() {
@@ -1844,7 +1843,7 @@ impl Preprocessor {
         }
     }
 
-    fn request_root_header(&mut self, index: u32) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn request_root_header(mut self, index: u32) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.reads_left = self.reads_left.checked_sub(1).ok_or(SourceError::TooManyFiles)?;
         self.pending.clear();
         let name = self.root_headers.get(at(index)).ok_or(PlaceError::Empty)?;
@@ -1857,28 +1856,28 @@ impl Preprocessor {
 
     /// Feature-test operators have special operand expansion rules but are
     /// visible to both defined(...) and the conditional directives.
-    fn is_defined(&self, sym: Sym) -> bool {
+    fn is_defined(self, move sym: Sym) -> bool {
         self.macros.is_defined(sym) || [
             self.sym_has_include, self.sym_has_include_next, self.sym_has_builtin,
             self.sym_has_attribute, self.sym_has_feature, self.sym_has_extension,
         ].contains(&sym)
     }
 
-    fn is_active_branch(&self) -> bool {
+    fn is_active_branch(self) -> bool {
         self.cond_stack.last().map_or(true, CondFrame::active)
     }
 
-    fn current_frame_mut(&mut self) -> Option<&mut IncludeFrame> {
+    fn current_frame_mut(mut self) -> Option<&mut IncludeFrame> {
         let index = self.frames.len().checked_sub(1)?;
         self.frames.get_mut_at(index)
     }
 
-    fn current_file_cond_depth(&self) -> usize {
+    fn current_file_cond_depth(self) -> usize {
         let base = self.frames.last().map_or(0, |f| f.cond_base);
         self.cond_stack.len().saturating_sub(at(base))
     }
 
-    fn process_current_frame(&mut self) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
+    fn process_current_frame(mut self) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         loop {
             let (header, start_pos, at_line_start) = {
                 let f = self.frames.last().ok_or(PpError::OutOfState { state: self.state })?;
@@ -1967,8 +1966,8 @@ impl Preprocessor {
 
     /// Reads the rest of the current logical line (up to `Newline` or `Eof`) into `out`.
     fn read_directive_line(
-        &mut self,
-        header: HeaderId,
+        mut self,
+        move header: HeaderId,
         out: &mut CompactVec<PpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         loop {
@@ -1999,9 +1998,9 @@ impl Preprocessor {
     }
 
     fn handle_directive(
-        &mut self,
-        header: HeaderId,
-        hash_rt: RawToken,
+        mut self,
+        move header: HeaderId,
+        move hash_rt: RawToken,
         line_start_offset: u32,
         rest: &mut CompactVec<PpToken>,
     ) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
@@ -2310,7 +2309,7 @@ impl Preprocessor {
         }
     }
 
-    fn detect_if_not_defined_guard(&self, toks: &[PpToken]) -> Option<Sym> {
+    fn detect_if_not_defined_guard(self, toks: &[PpToken]) -> Option<Sym> {
         // Matches `!defined NAME` or `!defined(NAME)`.
         let [bang, defined, args @ ..] = toks else { return None };
         let name = if let [name] = args {
@@ -2329,8 +2328,8 @@ impl Preprocessor {
     }
 
     fn handle_define(
-        &mut self,
-        hash_span: Span,
+        mut self,
+        move hash_span: Span,
         line: &mut [PpToken],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let Some(&name_tok) = line.first() else {
@@ -2466,9 +2465,9 @@ impl Preprocessor {
     }
 
     fn handle_include(
-        &mut self,
-        header: HeaderId,
-        hash_span: Span,
+        mut self,
+        move header: HeaderId,
+        move hash_span: Span,
         is_next: bool,
         rest: &mut CompactVec<PpToken>,
     ) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
@@ -2551,11 +2550,11 @@ impl Preprocessor {
     }
 
     fn prepare_include_search(
-        &mut self,
-        path: RelPath<'_>,
+        mut self,
+        move path: RelPath<'_>,
         angled: bool,
         is_next: bool,
-        kind: PendingKind,
+        move kind: PendingKind,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.reads_left = self.reads_left.checked_sub(1).ok_or(SourceError::TooManyFiles)?;
         let name = path.as_str();
@@ -2594,7 +2593,7 @@ impl Preprocessor {
     }
 
     fn compute_frame_search_slot(
-        &self,
+        self,
         angled: bool,
         is_next: bool,
         slot: usize,
@@ -2623,7 +2622,7 @@ impl Preprocessor {
         Ok(Some(index))
     }
 
-    fn include_lookup_key(&self, path: RelPath<'_>, angled: bool, is_next: bool) -> Result<ContentId, PpError> {
+    fn include_lookup_key(self, move path: RelPath<'_>, angled: bool, is_next: bool) -> Result<ContentId, PpError> {
         let mut h = blaze_ids::Hasher::new("blaze-c-front include key");
         h.update(&[u8::from(angled), u8::from(is_next)]);
         if let Some(f) = self.frames.last() {
@@ -2645,7 +2644,7 @@ impl Preprocessor {
         Ok(h.finish())
     }
 
-    fn is_skipped_by_once_or_guard(&self, digest: ContentId) -> bool {
+    fn is_skipped_by_once_or_guard(self, move digest: ContentId) -> bool {
         if self.pragma_once.as_slice().contains(&digest) {
             return true;
         }
@@ -2658,9 +2657,9 @@ impl Preprocessor {
     }
 
     fn record_include_guard(
-        &mut self,
-        digest: ContentId,
-        guard: Sym,
+        mut self,
+        move digest: ContentId,
+        move guard: Sym,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         for entry in self.include_guards.as_mut_slice() {
             if entry.path_digest == digest {
@@ -2673,7 +2672,7 @@ impl Preprocessor {
             .map_err(|r| r.why)
     }
 
-    fn lookup_resolved_include(&self, key: ContentId) -> Option<ContentId> {
+    fn lookup_resolved_include(self, move key: ContentId) -> Option<ContentId> {
         for entry in self.resolved_includes.as_slice() {
             if entry.key == key {
                 return Some(entry.path_digest);
@@ -2683,9 +2682,9 @@ impl Preprocessor {
     }
 
     fn record_resolved_include(
-        &mut self,
-        key: ContentId,
-        path_digest: ContentId,
+        mut self,
+        move key: ContentId,
+        move path_digest: ContentId,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         for entry in self.resolved_includes.as_mut_slice() {
             if entry.key == key {
@@ -2698,7 +2697,7 @@ impl Preprocessor {
             .map_err(|r| r.why)
     }
 
-    fn lookup_has_include(&self, key: ContentId) -> Option<bool> {
+    fn lookup_has_include(self, move key: ContentId) -> Option<bool> {
         for entry in self.has_include_cache.as_slice() {
             if entry.key == key {
                 return Some(entry.present);
@@ -2708,8 +2707,8 @@ impl Preprocessor {
     }
 
     fn record_has_include(
-        &mut self,
-        key: ContentId,
+        mut self,
+        move key: ContentId,
         present: bool,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         for entry in self.has_include_cache.as_mut_slice() {
@@ -2724,8 +2723,8 @@ impl Preprocessor {
     }
 
     fn handle_pragma(
-        &mut self,
-        hash_span: Span,
+        mut self,
+        move hash_span: Span,
         tokens: &[PpToken],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let Some((&first, rest)) = tokens.split_first() else {
@@ -2755,8 +2754,8 @@ impl Preprocessor {
     /// - `#pragma pack(push)` / `push, n` / `push, id` / `push, id, n`
     /// - `#pragma pack(pop)` / `pop, n` / `pop, id` / `pop, id, n`
     fn handle_pragma_pack(
-        &mut self,
-        span: Span,
+        mut self,
+        move span: Span,
         tokens: &[PpToken],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let [open, inner @ .., close] = tokens else {
@@ -2847,7 +2846,7 @@ impl Preprocessor {
         Ok(())
     }
 
-    fn parse_pack_num(&self, tok: PpToken) -> Result<Option<u32>, PpError> {
+    fn parse_pack_num(self, move tok: PpToken) -> Result<Option<u32>, PpError> {
         let Some(literal) = self.integer_literal(tok) else {
             return Err(PpError::MalformedDirective { span: tok.span });
         };
@@ -2861,7 +2860,7 @@ impl Preprocessor {
         Ok(Some(alignment))
     }
 
-    fn set_pack(&mut self, pack: Option<u32>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn set_pack(mut self, move pack: Option<u32>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let token_index = compact_len(self.output.len(), "pragma pack token index")?;
         self.current_pack = pack;
         if let Some(last) = self.pack_events.last_mut().filter(|last| {
@@ -2882,9 +2881,9 @@ impl Preprocessor {
     /// Expands a top-level macro token into the output, pulling additional tokens from the active
     /// source file if a function-like macro invocation spans across lines.
     fn expand_top_level(
-        &mut self,
-        header: HeaderId,
-        span: Span,
+        mut self,
+        move header: HeaderId,
+        move span: Span,
         stream: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.expand_loop(header, stream, true, 0)?;
@@ -2899,21 +2898,21 @@ impl Preprocessor {
 
     /// Expands a self-contained token list (e.g., `#if` expression or computed `#include`).
     fn expand_token_list(
-        &mut self,
-        header: HeaderId,
+        mut self,
+        move header: HeaderId,
         stream: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.expand_loop(header, stream, false, 0)
     }
 
-    fn charge(left: &mut usize, amount: usize, span: Span) -> Result<(), PpError> {
+    fn charge(left: &mut usize, amount: usize, move span: Span) -> Result<(), PpError> {
         *left = left.checked_sub(amount).ok_or(PpError::ExpansionLimitExceeded { span })?;
         Ok(())
     }
 
     fn expand_loop(
-        &mut self,
-        header: HeaderId,
+        mut self,
+        move header: HeaderId,
         stream: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
         depth: usize,
@@ -3065,10 +3064,10 @@ impl Preprocessor {
     }
 
     fn expand_builtin_macro(
-        &mut self,
-        b: BuiltinMacro,
-        span: Span,
-        orig_flags: TokenFlags,
+        mut self,
+        move b: BuiltinMacro,
+        move span: Span,
+        move orig_flags: TokenFlags,
     ) -> Result<PpToken, PpError> using alloc: Alloc<'_> {
         let flags = orig_flags.with(TokenFlags::EXPANDED).without(TokenFlags::START_OF_LINE);
         match b {
@@ -3139,8 +3138,8 @@ impl Preprocessor {
     }
 
     fn ensure_next_is_lparen(
-        &mut self,
-        header: HeaderId,
+        mut self,
+        move header: HeaderId,
         pending: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
     ) -> Result<bool, PpError> using alloc: Alloc<'_> {
@@ -3177,8 +3176,8 @@ impl Preprocessor {
     }
 
     fn pull_next_exp_token(
-        &mut self,
-        header: HeaderId,
+        mut self,
+        move header: HeaderId,
         pending: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
     ) -> Result<Option<ExpToken>, PpError> using alloc: Alloc<'_> {
@@ -3219,9 +3218,9 @@ impl Preprocessor {
     }
 
     fn collect_macro_args(
-        &mut self,
-        header: HeaderId,
-        call_span: Span,
+        mut self,
+        move header: HeaderId,
+        move call_span: Span,
         pending: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
         arg_tokens: &mut CompactVec<ExpToken>,
@@ -3267,11 +3266,11 @@ impl Preprocessor {
     }
 
     fn substitute_object_body(
-        &mut self,
+        mut self,
         def: &MacroDef,
-        call_span: Span,
-        call_flags: TokenFlags,
-        hide: HideSetId,
+        move call_span: Span,
+        move call_flags: TokenFlags,
+        move hide: HideSetId,
         out: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let invalid = || PpError::MalformedDirective { span: call_span };
@@ -3312,15 +3311,15 @@ impl Preprocessor {
 
     // function macro substitution inputs and scratch buffers
     fn substitute_fn_body(
-        &mut self,
-        header: HeaderId,
+        mut self,
+        move header: HeaderId,
         def: &MacroDef,
         params_start: u32,
         params_len: u32,
-        variadic: Option<Sym>,
-        call_span: Span,
-        call_flags: TokenFlags,
-        hide: HideSetId,
+        move variadic: Option<Sym>,
+        move call_span: Span,
+        move call_flags: TokenFlags,
+        move hide: HideSetId,
         arg_tokens: &[ExpToken],
         arg_ranges: &[(u32, u32)],
         prescan_depth: usize,
@@ -3644,10 +3643,10 @@ impl Preprocessor {
     }
 
     fn paste_tokens(
-        &mut self,
-        lhs: ExpToken,
-        rhs: ExpToken,
-        span: Span,
+        mut self,
+        move lhs: ExpToken,
+        move rhs: ExpToken,
+        move span: Span,
     ) -> Result<ExpToken, PpError> using alloc: Alloc<'_> {
         let size = self.token_text(lhs.tok).len().saturating_add(self.token_text(rhs.tok).len());
         Self::charge(&mut self.spelling_left, size, span)?;
@@ -3677,9 +3676,9 @@ impl Preprocessor {
 
     /// Implements C11 §6.10.3.2 stringification (`#param`) into a `StrLit` symbol.
     fn stringify_exp_slice(
-        &mut self,
+        mut self,
         slice: &[ExpToken],
-        span: Span,
+        move span: Span,
     ) -> Result<Sym, PpError> using alloc: Alloc<'_> {
         Self::charge(&mut self.spelling_left, 2, span)?;
         let mut s = LinearGuard::new(
@@ -3709,7 +3708,7 @@ impl Preprocessor {
 
     /// Joins raw directive tokens into an unquoted message symbol (for `#error` / `#warning`).
     fn stringify_raw_slice(
-        &mut self,
+        mut self,
         slice: &[PpToken],
     ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
         let mut s = LinearGuard::new(
@@ -3726,7 +3725,7 @@ impl Preprocessor {
     }
 
     fn extract_header_from_expanded(
-        &self,
+        self,
         toks: &[ExpToken],
         out: &mut CompactString,
     ) -> Result<Option<bool>, AllocFailure> using alloc: Alloc<'_> {
@@ -3764,9 +3763,9 @@ impl Preprocessor {
     // -----------------------------------------------------------------------------------------
 
     fn eval_if_tokens(
-        &mut self,
-        header: HeaderId,
-        hash_span: Span,
+        mut self,
+        move header: HeaderId,
+        move hash_span: Span,
         raw_tokens: &[PpToken],
         line_start_offset: u32,
     ) -> Result<IfEvalOutcome, PpError> using alloc: Alloc<'_> {
@@ -3971,9 +3970,9 @@ impl Preprocessor {
     }
 
     fn materialize_raw_token(
-        &mut self,
-        header: HeaderId,
-        rt: RawToken,
+        mut self,
+        move header: HeaderId,
+        move rt: RawToken,
     ) -> Result<PpToken, PpError> using alloc: Alloc<'_> {
         let span = self.sources.map_span(header, rt.start, rt.end());
         self.input_tokens_left = self.input_tokens_left.checked_sub(1)
@@ -3991,9 +3990,9 @@ impl Preprocessor {
     }
 
     fn intern_raw_token(
-        &mut self,
+        mut self,
         src: &[u8],
-        rt: RawToken,
+        move rt: RawToken,
     ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
         if rt.kind.punct_str().is_some() {
             Ok(Sym::NONE)
@@ -4004,7 +4003,7 @@ impl Preprocessor {
 
     /// Releases every buffer owned by this preprocessor back to `alloc`.
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(move self) using alloc: Alloc<'_> {
         self.frames.free();
         self.cond_stack.free();
         self.pack_stack.free();
@@ -4028,43 +4027,43 @@ impl Preprocessor {
 impl<'a> DropWith<Alloc<'a>> for Preprocessor {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
+    fn drop_with(move self, move cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FrameStep {
-    Continue,
-    YieldRead,
-    FinishedFrame,
+type FrameStep {
+    Continue |
+    YieldRead |
+    FinishedFrame
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DirKind {
-    If,
-    Ifdef,
-    Ifndef,
-    Elif,
-    Elifdef,
-    Elifndef,
-    Else,
-    Endif,
-    Include,
-    IncludeNext,
-    Define,
-    Undef,
-    Pragma,
-    Error,
-    Warning,
-    Line,
-    Unknown,
+type DirKind {
+    If |
+    Ifdef |
+    Ifndef |
+    Elif |
+    Elifdef |
+    Elifndef |
+    Else |
+    Endif |
+    Include |
+    IncludeNext |
+    Define |
+    Undef |
+    Pragma |
+    Error |
+    Warning |
+    Line |
+    Unknown
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ParamRef {
-    Positional(u32),
-    Variadic,
+type ParamRef {
+    Positional(u32) |
+    Variadic
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
@@ -4074,25 +4073,25 @@ const _: () = assert!(core::mem::size_of::<ParamRef>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<(u32, u32)>>() == 12);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SubItem {
-    Tok(ExpToken),
-    PasteOp,
-    Placemaker,
+type SubItem {
+    Tok(ExpToken) |
+    PasteOp |
+    Placemaker
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum IfEvalOutcome {
-    Value(PpValue),
-    NeedRead,
+type IfEvalOutcome {
+    Value(PpValue) |
+    NeedRead
 }
 
 /// Depth-bounded (`<= MAX_EXPR_DEPTH`) 64-bit C11/C23 `#if` constant-expression evaluator.
-struct ExprEval<'a> {
+type ExprEval<'a>(
     pp: &'a Preprocessor,
     toks: &'a [PpToken],
     fallback_span: Span,
     depth: u8,
-}
+)
 
 // Allow one extra level for the failing depth check.
 const _: () = assert!(MAX_EXPR_DEPTH < 255);
@@ -4102,12 +4101,12 @@ const _: () = assert!(core::mem::size_of::<ExprEval<'_>>() == 40);
 
 impl<'a> ExprEval<'a> {
     #[inline]
-    fn peek(&self) -> Option<PpToken> {
+    fn peek(self) -> Option<PpToken> {
         self.toks.first().copied()
     }
 
     #[inline]
-    fn bump(&mut self) -> Result<PpToken, PpError> {
+    fn bump(mut self) -> Result<PpToken, PpError> {
         let (&token, rest) = self.toks.split_first()
             .ok_or(PpError::InvalidExpr { span: self.fallback_span })?;
         self.toks = rest;
@@ -4115,11 +4114,11 @@ impl<'a> ExprEval<'a> {
     }
 
     #[inline]
-    fn cur_span(&self) -> Span {
+    fn cur_span(self) -> Span {
         self.peek().map_or(self.fallback_span, |t| t.span)
     }
 
-    fn eval_comma(&mut self, dead: bool) -> Result<PpValue, PpError> {
+    fn eval_comma(mut self, dead: bool) -> Result<PpValue, PpError> {
         let mut val = self.eval_ternary(dead)?;
         while self.peek().map(|t| t.kind) == Some(TokenKind::Comma) {
             // C permits the comma operator in a constant expression only in
@@ -4133,7 +4132,7 @@ impl<'a> ExprEval<'a> {
         Ok(val)
     }
 
-    fn eval_ternary(&mut self, dead: bool) -> Result<PpValue, PpError> {
+    fn eval_ternary(mut self, dead: bool) -> Result<PpValue, PpError> {
         let cond = self.eval_binary(super::parser::CONDITIONAL, dead)?;
         if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
             self.bump()?;
@@ -4160,7 +4159,7 @@ impl<'a> ExprEval<'a> {
     }
 
     /// Same-precedence chains iterate. Higher precedence recurses under the shared depth limit.
-    fn eval_binary(&mut self, min_prec: u8, dead: bool) -> Result<PpValue, PpError> {
+    fn eval_binary(mut self, min_prec: u8, dead: bool) -> Result<PpValue, PpError> {
         let mut lhs = self.eval_unary(dead)?;
         while let Some(op_tok) = self.peek() {
             let Some((op, prec)) = super::parser::infix(op_tok.kind) else {
@@ -4184,7 +4183,7 @@ impl<'a> ExprEval<'a> {
         Ok(lhs)
     }
 
-    fn eval_unary(&mut self, dead: bool) -> Result<PpValue, PpError> {
+    fn eval_unary(mut self, dead: bool) -> Result<PpValue, PpError> {
         // Collect consecutive unary ops iteratively so long chains `!!!!x` never recurse.
         let start = self.toks;
         while let Some(t) = self.peek() {
@@ -4211,7 +4210,7 @@ impl<'a> ExprEval<'a> {
         Ok(val)
     }
 
-    fn eval_primary(&mut self, dead: bool) -> Result<PpValue, PpError> {
+    fn eval_primary(mut self, dead: bool) -> Result<PpValue, PpError> {
         let t = self.bump()?;
         match t.kind {
             TokenKind::LParen => {
@@ -4276,7 +4275,7 @@ impl<'a> ExprEval<'a> {
 }
 
 /// Read the operand following `defined` before or after expansion.
-fn defined_operand(mut tokens: impl Iterator<Item = PpToken>, span: Span) -> Result<(Sym, usize), PpError> {
+fn defined_operand(move mut tokens: impl Iterator<Item = PpToken>, move span: Span) -> Result<(Sym, usize), PpError> {
     let invalid = || PpError::InvalidExpr { span };
     let first = tokens.next().ok_or_else(invalid)?;
     if first.kind == TokenKind::Ident {
@@ -4292,10 +4291,10 @@ fn defined_operand(mut tokens: impl Iterator<Item = PpToken>, span: Span) -> Res
 }
 
 fn apply_binop(
-    op: BinaryOp,
-    span: Span,
-    a: PpValue,
-    b: PpValue,
+    move op: BinaryOp,
+    move span: Span,
+    move a: PpValue,
+    move b: PpValue,
     dead: bool,
 ) -> Result<PpValue, PpError> {
     use BinaryOp as B;
@@ -4366,8 +4365,8 @@ fn resume_lexer<'src>(
     src: &'src [u8],
     pos: u32,
     at_line_start: bool,
-    dialect: CDialect,
-    lang: Lang,
+    move dialect: CDialect,
+    move lang: Lang,
 ) -> Result<Lexer<'src>, PpError> {
     Lexer::resume(src, pos, at_line_start, dialect, lang)
         .ok_or(PpError::MalformedDirective { span: Span::SYNTHETIC })
@@ -4428,7 +4427,7 @@ fn normalize_include_name<'a>(
 }
 
 /// Formats `val` in base-10 ASCII into `buf` without allocation.
-fn format_u64_ascii(mut val: u64, buf: &mut [u8; 24]) -> Result<&str, PpError> {
+fn format_u64_ascii(move mut val: u64, buf: &mut [u8; 24]) -> Result<&str, PpError> {
     let mut remaining = buf.as_mut_slice();
     loop {
         let (digit, rest) = remaining.split_last_mut()

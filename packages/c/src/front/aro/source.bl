@@ -6,7 +6,6 @@
 //! line-start index so every logical offset maps back to its exact raw byte offset and 1-based
 //! physical `(line, col)` in `O(log N)` (`O(1)` when a file has no splices).
 
-#![blaze::limit(io)]
 
 use core::fmt;
 
@@ -24,11 +23,11 @@ pub const MAX_SOURCE_BYTES: u32 = NONE - 1;
 /// Mirrors [`crate::Origin`]: stores no line or column numbers, only the header id and raw
 /// byte range `[at, at + len)`.
 #[derive(PartialOrd, Ord)]
-pub struct Span {
+pub type Span(
     pub header: HeaderId,
     pub at: u32,
     pub len: u32,
-}
+)
 
 impl Span {
     /// Sentinel span for compiler-synthesized tokens (predefined macros, `-D` defines).
@@ -36,31 +35,31 @@ impl Span {
 
     /// Creates a span in `header` covering `[at, at + len)`.
     #[inline]
-    pub const fn new(header: HeaderId, at: u32, len: u32) -> Span {
+    pub const fn new(move header: HeaderId, at: u32, len: u32) -> Span {
         Span { header, at, len }
     }
 
     /// True if this span belongs to a compiler-synthesized buffer rather than a source header.
     #[inline]
-    pub const fn is_synthetic(self) -> bool {
+    pub const fn is_synthetic(move self) -> bool {
         self.header.0 == NONE
     }
 
     /// Exclusive raw byte end offset (saturating at `u32::MAX`).
     #[inline]
-    pub const fn end(self) -> u32 {
+    pub const fn end(move self) -> u32 {
         self.at.saturating_add(self.len)
     }
 
     /// Converts to [`crate::Origin`].
     #[inline]
-    pub const fn to_origin(self) -> Origin {
+    pub const fn to_origin(move self) -> Origin {
         Origin { header: self.header, at: self.at, len: self.len }
     }
 
     /// Item-relative `(at, len)` relative to `decl_start` (Rule 71).
     #[inline]
-    pub const fn relative_to(self, decl_start: u32) -> (u32, u32) {
+    pub const fn relative_to(move self, decl_start: u32) -> (u32, u32) {
         (self.at.saturating_sub(decl_start), self.len)
     }
 
@@ -68,7 +67,7 @@ impl Span {
     ///
     /// If the headers differ or either is synthetic, prefers `self` when non-synthetic else `other`.
     #[inline]
-    pub const fn merge(self, other: Span) -> Span {
+    pub const fn merge(move self, move other: Span) -> Span {
         if self.is_synthetic() {
             return other;
         }
@@ -85,28 +84,28 @@ impl Span {
 
 /// Errors produced when adding or splicing files in [`SourceMap`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SourceError {
-    Alloc(AllocFailure),
-    FileTooLarge { len: usize },
-    TooManyFiles,
+pub type SourceError {
+    Alloc(AllocFailure) |
+    FileTooLarge( len: usize ) |
+    TooManyFiles
 }
 
 impl From<AllocFailure> for SourceError {
     #[inline]
-    fn from(err: AllocFailure) -> SourceError {
+    fn from(move err: AllocFailure) -> SourceError {
         SourceError::Alloc(err)
     }
 }
 
 impl<T: Copy> From<Refused<T>> for SourceError {
     #[inline]
-    fn from(err: Refused<T>) -> SourceError {
+    fn from(move err: Refused<T>) -> SourceError {
         SourceError::Alloc(err.why)
     }
 }
 
 impl fmt::Display for SourceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SourceError::Alloc(e) => write!(f, "source map allocation failed: {e}"),
             SourceError::FileTooLarge { len } => {
@@ -121,16 +120,16 @@ impl fmt::Display for SourceError {
 ///
 /// For any logical offset `pos >= logical_pos` (and before the next entry), the raw offset in
 /// the original file is `pos + cumulative_removed`.
-pub struct SpliceEntry {
+pub type SpliceEntry(
     pub logical_pos: u32,
     pub cumulative_removed: u32,
-}
+)
 
 /// One loaded source file (or synthetic macro buffer) after Phase 1–2 normalization.
 ///
 /// Stores **zero** allocators; free via [`SourceFile::free`] or [`DropWith::drop_with`].
 #[blaze::linear]
-pub struct SourceFile {
+pub type SourceFile(
     header: HeaderId,
     root: Root,
     synthetic: bool,
@@ -140,66 +139,66 @@ pub struct SourceFile {
     spliced: CompactVec<u8>,
     splices: CompactVec<SpliceEntry>,
     raw_line_starts: CompactVec<u32>,
-}
+)
 
 impl SourceFile {
     /// Header identifier within the owning [`SourceMap`].
     #[inline]
-    pub const fn header(&self) -> HeaderId {
+    pub const fn header(self) -> HeaderId {
         self.header
     }
 
     /// Root (`Package` or `Shelf`) this file was loaded from.
     #[inline]
-    pub const fn root(&self) -> Root {
+    pub const fn root(self) -> Root {
         self.root
     }
 
     /// True if this file is a synthetic buffer (predefined macros or `-D` defines).
     #[inline]
-    pub const fn is_synthetic(&self) -> bool {
+    pub const fn is_synthetic(self) -> bool {
         self.synthetic
     }
 
     /// Relative path (or synthetic label such as `<predefined>`).
     #[inline]
-    pub fn path(&self) -> &str {
+    pub fn path(self) -> &str {
         self.path.as_str()
     }
 
     /// BLAKE3 digest of the raw, unspliced source bytes.
     #[inline]
-    pub const fn content_digest(&self) -> ContentId {
+    pub const fn content_digest(self) -> ContentId {
         self.content_digest
     }
 
     /// Length in bytes of the original raw source file.
     #[inline]
-    pub const fn raw_len(&self) -> u32 {
+    pub const fn raw_len(self) -> u32 {
         self.raw_len
     }
 
     /// Phase 1–2 normalized and line-spliced bytes ready for zero-copy lexing.
     #[inline]
-    pub fn spliced_bytes(&self) -> &[u8] {
+    pub fn spliced_bytes(self) -> &[u8] {
         self.spliced.as_slice()
     }
 
     /// Phase 1–2 splice/removal table.
     #[inline]
-    pub fn splices(&self) -> &[SpliceEntry] {
+    pub fn splices(self) -> &[SpliceEntry] {
         self.splices.as_slice()
     }
 
     /// Raw byte offsets of every physical line start (index 0 is always `0`).
     #[inline]
-    pub fn raw_line_starts(&self) -> &[u32] {
+    pub fn raw_line_starts(self) -> &[u32] {
         self.raw_line_starts.as_slice()
     }
 
     /// Maps a logical offset in [`Self::spliced_bytes`] back to its original raw byte offset.
     #[inline]
-    pub fn logical_to_raw(&self, logical: u32) -> u32 {
+    pub fn logical_to_raw(self, logical: u32) -> u32 {
         let splices = self.splices.as_slice();
         if splices.is_empty() {
             return logical;
@@ -214,7 +213,7 @@ impl SourceFile {
 
     /// Maps a logical byte range `[logical_start, logical_end)` to a raw [`Span`].
     #[inline]
-    pub fn span_of(&self, logical_start: u32, logical_end: u32) -> Span {
+    pub fn span_of(self, logical_start: u32, logical_end: u32) -> Span {
         if self.synthetic {
             return Span::SYNTHETIC;
         }
@@ -234,7 +233,7 @@ impl SourceFile {
     }
 
     /// Returns 1-based physical `(line, column)` for a raw byte offset in this file.
-    pub fn line_col(&self, raw_at: u32) -> (u32, u32) {
+    pub fn line_col(self, raw_at: u32) -> (u32, u32) {
         let starts = self.raw_line_starts.as_slice();
         let count = starts.partition_point(|&s| s <= raw_at);
         let Some(&line_start) = count.checked_sub(1).and_then(|i| starts.get(i)) else {
@@ -247,13 +246,13 @@ impl SourceFile {
 
     /// Returns 1-based physical line number for a logical byte offset (for `__LINE__`).
     #[inline]
-    pub fn logical_line(&self, logical_at: u32) -> u32 {
+    pub fn logical_line(self, logical_at: u32) -> u32 {
         self.line_col(self.logical_to_raw(logical_at)).0
     }
 
     /// Releases all buffers owned by this source file back to `alloc`.
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(move self) using alloc: Alloc<'_> {
         self.path.free();
         self.spliced.free();
         self.splices.free();
@@ -264,16 +263,16 @@ impl SourceFile {
 impl<'a> DropWith<Alloc<'a>> for SourceFile {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
+    fn drop_with(move self, move cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
 }
 
 /// Phase 1–2 source file registry with **zero stored allocators** (`16 B` header).
 #[blaze::linear]
-pub struct SourceMap {
+pub type SourceMap(
     files: CompactVec<SourceFile>,
-}
+)
 
 impl SourceMap {
     /// Creates an empty source map with zero allocations.
@@ -284,19 +283,19 @@ impl SourceMap {
 
     /// Number of registered files (including synthetic buffers).
     #[inline]
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.files.len()
     }
 
     /// True if no files are registered.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.files.is_empty()
     }
 
     /// Fetches a registered file by [`HeaderId`].
     #[inline]
-    pub fn get(&self, id: HeaderId) -> Option<&SourceFile> {
+    pub fn get(self, move id: HeaderId) -> Option<&SourceFile> {
         if id.0 == NONE {
             return None;
         }
@@ -305,9 +304,9 @@ impl SourceMap {
 
     /// Adds a real source file loaded from `(root, path)` and performs Phase 1–2 splicing.
     pub fn add_file(
-        &mut self,
-        root: Root,
-        path: RelPath<'_>,
+        mut self,
+        move root: Root,
+        move path: RelPath<'_>,
         raw: &[u8],
     ) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
         self.add_internal(root, path.as_str(), raw, false)
@@ -315,7 +314,7 @@ impl SourceMap {
 
     /// Adds a synthetic source buffer (e.g., `<predefined>` or `<command-line>`).
     pub fn add_synthetic(
-        &mut self,
+        mut self,
         label: &str,
         raw: &[u8],
     ) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
@@ -323,8 +322,8 @@ impl SourceMap {
     }
 
     fn add_internal(
-        &mut self,
-        root: Root,
+        mut self,
+        move root: Root,
         path_str: &str,
         raw: &[u8],
         synthetic: bool,
@@ -366,7 +365,7 @@ impl SourceMap {
 
     /// Maps a logical range inside `header` to an item-relative raw [`Span`].
     #[inline]
-    pub fn map_span(&self, header: HeaderId, logical_start: u32, logical_end: u32) -> Span {
+    pub fn map_span(self, move header: HeaderId, logical_start: u32, logical_end: u32) -> Span {
         match self.get(header) {
             Some(f) => f.span_of(logical_start, logical_end),
             None => Span::SYNTHETIC,
@@ -375,7 +374,7 @@ impl SourceMap {
 
     /// Returns 1-based physical `(line, col)` for a raw [`Span`].
     #[inline]
-    pub fn line_col(&self, span: Span) -> (u32, u32) {
+    pub fn line_col(self, move span: Span) -> (u32, u32) {
         match self.get(span.header) {
             Some(f) => f.line_col(span.at),
             None => (1, 1),
@@ -384,7 +383,7 @@ impl SourceMap {
 
     /// Frees every [`SourceFile`] and the backing vector back to `alloc`.
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(move self) using alloc: Alloc<'_> {
         self.files.drop_with_alloc_elems(alloc);
     }
 }
@@ -392,7 +391,7 @@ impl SourceMap {
 impl<'a> DropWith<Alloc<'a>> for SourceMap {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
+    fn drop_with(move self, move cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
 }
