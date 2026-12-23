@@ -134,6 +134,10 @@ test "rust.ext_effects pure pointers check targets and widen only to ordinary po
     const Outcome = enum { accepted, effect, mismatch };
     for ([_]struct { []const u8, Outcome }{
         .{ entry ++ "/ {} {apply(three)}", .accepted },
+        .{ "const P:pure fn()->i32=three; " ++ entry ++ "/ {} {apply(P)}", .accepted },
+        .{ "static P:pure fn()->i32=three; " ++ entry ++ "{apply(P)}", .accepted },
+        .{ "fn spin()->i32{loop{}} fn wrap()->i32{spin()} const P:pure fn()->i32=wrap; " ++ entry ++ "{apply(P)}", .effect },
+        .{ "fn spin()->i32{loop{}} static P:pure fn()->i32=spin; " ++ entry ++ "{apply(P)}", .effect },
         .{ entry ++ "/ {} {apply(||3)}", .accepted },
         .{ "pure fn id(x:&i32)->i32{*x} type P<T> = pure fn(&T)->T; " ++ entry ++ "/ {} {let p:P<i32> = id; p(&3)}", .accepted },
         .{ entry ++ "/ {} {let p:pure fn()->i32=three; let _q:fn()->i32=p; 3}", .accepted },

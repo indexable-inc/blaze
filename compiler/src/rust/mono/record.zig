@@ -608,6 +608,7 @@ const Writer = struct {
     foreign: IdMap(u32, u32) = .empty,
     keys: IdMap(T, void) = .empty,
     addresses: IdMap(T, void) = .empty,
+    pure_constants: std.ArrayList(T) = .empty,
     tables: IdMap(u32, u32) = .empty,
     /// Images that have a name of their own.
     named: IdMap(constants.ImageId, u32) = .empty,
@@ -665,7 +666,9 @@ const Writer = struct {
             const image = queue.pool.image(id);
             if (image.function()) |key| {
                 _ = try w.function(key);
+                // A scalar pointer becomes an SSA address, with no datum to replay.
                 try w.address(key);
+                if (queue.pool.pure.contains(id)) try w.pure_constants.append(w.a, key);
             } else if (queue.pool.view(image)) |view| {
                 try w.table(.{ .source = view.table.key.source, .interface = view.table.key.interface });
             } else if (queue.pool.owners.get(id)) |d| {
@@ -786,7 +789,7 @@ const Writer = struct {
                 else => unreachable,
             } });
         }
-        const own = try @import("effects/mod.zig").own(queue, id);
+        const own = try @import("effects/mod.zig").own(queue, id, w.pure_constants.items);
         return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = try w.targets(own.edges), .pure = try w.targets(own.pure), .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
     }
 };
