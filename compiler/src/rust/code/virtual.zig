@@ -314,8 +314,8 @@ pub const Loaded = struct {
         return found;
     }
     pub fn of(self: *const Loaded, meta: mem.Pointer) !View {
-        if (meta.offset != 0) return error.InvalidVtable;
-        return self.tables.get(meta.id) orelse error.InvalidVtable;
+        if (meta.offset != 0) return error.NotAVtable;
+        return self.tables.get(meta.id) orelse error.NotAVtable;
     }
     fn select(self: *Loaded, ts: ty.Types, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
         const v = try self.of(meta);

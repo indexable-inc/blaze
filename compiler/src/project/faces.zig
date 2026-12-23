@@ -1,0 +1,134 @@
+//! The macro crates of packages for another system, as `host.macros.face` writes them. A crate is read once with the
+//! library of this system, however many packages and lanes ask.
+const std = @import("std");
+const general = @import("../fast/general.zig").general;
+const session = @import("../rust/session.zig");
+const macros = @import("../rust/host/macros.zig");
+const files = @import("files.zig");
+const Library = @import("library.zig").Library;
+const project = @import("package.zig");
+const A = std.mem.Allocator;
+const S = []const u8;
+
+pub const Faces = struct {
+    io: std.Io,
+    /// The library's source, or null in tests that have none.
+    dir: ?S,
+    /// Holds outputs of the library's scripts.
+    home: ?S,
+    lock: std.Io.Mutex = .init,
+    memory: std.heap.ArenaAllocator = .init(general),
+    library: ?Library = null,
+    known: std.AutoHashMapUnmanaged(session.Key, S) = .empty,
+
+    pub fn deinit(f: *Faces) void {
+        if (f.library) |*l| l.front.lane.deinit();
+        f.memory.deinit();
+    }
+
+    /// By unit. The texts live as long as `f`.
+    pub fn of(f: *Faces, a: A, ready: *const project.Ready, o: project.Options) ![]const ?S {
+        const out = try a.alloc(?S, ready.plan.units.len);
+        @memset(out, null);
+        f.lock.lockUncancelable(f.io);
+        defer f.lock.unlock(f.io);
+        var missing: std.ArrayList(usize) = .empty;
+        for (try ready.plan.crossing(a, o.graph.target)) |i| {
+            out[i] = f.known.get(ready.keys[i]) orelse {
+                try missing.append(a, i);
+                continue;
+            };
+        }
+        if (missing.items.len == 0) return out;
+        const keep = f.memory.allocator();
+        const here = o.graph.host;
+        if (f.library == null) if (f.dir) |dir| {
+            f.library = try .open(keep, general, f.io, dir, .{ .host = here, .target = here }, f.home, o.pool);
+        };
+        var arena = std.heap.ArenaAllocator.init(general);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        // Nearly every macro crate writes its macros itself, and what it is made of can be large.
+        const alone = try scratch.dupe(@import("../rust/package/units.zig").Unit, ready.plan.units);
+        for (missing.items) |i| alone[i].dependencies = &.{};
+        var made: usize = 0;
+        for ([_]bool{ true, false }) |try_alone| {
+            if (missing.items.len == made) break;
+            const asked = missing.items[made..];
+            var plan = try session.Plan.init(scratch, if (try_alone) alone else ready.plan.units, asked);
+            plan.scripts = ready.plan.scripts;
+            plan.why = ready.plan.why;
+            plan.macros = ready.plan.macros;
+            plan.scoring = ready.plan.scoring;
+            var front = if (f.library) |*l| try l.program(scratch, general) else try session.Session.init(scratch, &.{});
+            defer front.lane.deinit();
+            _ = try files.build(&plan, &front, .{ .io = f.io, .roots = ready.sources }, o.pool);
+            for (asked, 0..) |i, n| {
+                const c = plan.built[i].?;
+                if (try_alone and !macros.complete(c)) continue;
+                const text = try macros.face(keep, c);
+                try f.known.put(keep, ready.keys[i], text);
+                out[i] = text;
+                std.mem.swap(usize, &asked[n], &missing.items[made]);
+                made += 1;
+            }
+        }
+        return out;
+    }
+};
+
+test "rust.check a package for another system has the macros of this one and nothing else of it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][3]S{
+        .{ "app", "[dependencies]\nmade={path='../made'}\nboth={path='../both'}\n", "use made::{Give, at}; use both::THERE; struct Give;" },
+        // The library of its dependency writes one of its macros.
+        .{ "made", "[lib]\nproc-macro=true\n[dependencies]\nboth={path='../both'}\n", "use both::HERE; both::made!(at); #[proc_macro_derive(Give, attributes(give))] pub fn give(i: u8) -> u8 { i }" },
+        .{ "both", "", "#[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro] pub fn $n(i: u8) -> u8 { i } } } #[cfg(target_os = \"macos\")] pub const HERE: u8 = 1; #[cfg(target_os = \"linux\")] pub const THERE: u8 = 1;" },
+    }) |crate| {
+        try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ crate[0], "src" }));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ crate[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='1.0.0'\nedition='2021'\n{s}", .{ crate[0], crate[1] }) });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ crate[0], "src", "lib.rs" }), .data = crate[2] });
+    }
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var cache: @import("../rust/package/mod.zig").Cache = .{ .a = a, .io = t.io, .src_dir = try std.fs.path.join(a, &.{ base, "src" }), .index_dir = try std.fs.path.join(a, &.{ base, "index" }) };
+    var faces: Faces = .{ .io = t.io, .dir = null, .home = null };
+    defer faces.deinit();
+    var o: project.Options = .{ .dir = try std.fs.path.join(a, &.{ base, "app" }), .backing = t.allocator, .roots = &.{base}, .goal = .main, .graph = .{ .host = "aarch64-apple-darwin", .target = "x86_64-unknown-linux-gnu", .use_lock = false }, .faces = &faces };
+    for (0..2) |_| {
+        var p = try project.Package.open(a, null, &cache, null, o);
+        defer p.release();
+        var seen: usize = 0;
+        for (p.plan.units, p.plan.built) |u, built| {
+            if (u.host and u.target.kind != .proc_macro) {
+                try t.expectEqual(null, built);
+                continue;
+            }
+            const c = built.?;
+            seen += 1;
+            if (u.target.kind == .proc_macro) try t.expectEqual(2, (try macros.registered(a, c)).len);
+            for (c.faults()) |f| std.debug.print("{s}: {t}: {s}\n", .{ u.crate_name, f.code, f.text });
+            // A derive and a type can have one name.
+            try t.expectEqual(0, c.faults().len);
+        }
+        try t.expectEqual(3, seen);
+        // The second package finds the text that the first one had made.
+        try t.expectEqual(1, faces.known.count());
+        // Whoever forgets the rule hears of it by name.
+        var plan = (try project.Ready.of(a, &cache, null, o)).plan;
+        var front = try session.Session.init(a, &.{});
+        front.triple = "x86_64-unknown-linux-gnu";
+        const previous = files.enter(.{ .io = t.io, .roots = &.{base} });
+        defer _ = files.enter(previous);
+        try t.expectError(error.UnitOfAnotherSystem, plan.next(&front, files.Reader.read));
+    }
+    o.faces = null;
+    try t.expectError(error.UnitOfAnotherSystem, project.Package.open(a, null, &cache, null, o));
+    o.faces = &faces;
+    o.dir = try std.fs.path.join(a, &.{ base, "made" });
+    try t.expectError(error.UnitOfAnotherSystem, project.Package.open(a, null, &cache, null, o));
+}

@@ -7,51 +7,7 @@ const Error = @import("../types/query.zig").Error;
 const State = @import("../state.zig").State;
 const Def = @import("../ids.zig").Def;
 const T = @import("../types/ty.zig").Term;
-
-/// What the program does wrong when its evaluation ends so. Null when the evaluator is at fault.
-fn code(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.ConstantCycle, error.Cycle, error.BodyNeedsItself => "E0391",
-        error.NonConstCall => "E0015",
-        error.ConstantPanics,
-        error.ConstantAborted,
-        error.AssertionFailed,
-        error.AssumptionViolated,
-        error.UnreachableExecuted,
-        error.DivisionByZero,
-        error.DivisionOverflow,
-        error.UncheckedOverflow,
-        error.OutOfBounds,
-        error.Uninitialized,
-        error.DanglingPointer,
-        error.ReadOnly,
-        error.PartialPointer,
-        error.UnknownAllocation,
-        error.PointerAsInteger,
-        error.Misaligned,
-        error.OverlappingCopy,
-        error.UnrelatedPointers,
-        error.InvalidPointerDistance,
-        error.EvalDepthLimit,
-        error.InvalidBool,
-        error.InvalidChar,
-        error.InvalidVariant,
-        error.InvalidReference,
-        error.MutableStaticInConstant,
-        error.ThreadLocalInConstant,
-        error.ForeignStaticInConstant,
-        => "E0080",
-        else => null,
-    };
-}
-
-/// Why there is no value, with the code of rustc where the program is at fault.
-pub fn words(a: std.mem.Allocator, err: anyerror, more: ?[]const u8) error{OutOfMemory}![]const u8 {
-    const reason = more orelse @errorName(err);
-    const number = code(err) orelse return reason;
-    // The words are those of a constant that this one uses.
-    return if (std.mem.startsWith(u8, reason, "E0")) reason else std.fmt.allocPrint(a, "{s} {s}", .{ number, reason });
-}
+const refusals = @import("refusals.zig");
 
 pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const kind = q.kind(d);
@@ -82,9 +38,9 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
         .const_, .static => if ((try q.generics(failure.at)).count() == 0) return,
         else => {},
     };
-    const text = try words(q.a, err, failure.words);
+    const text = try refusals.words(q.a, err, failure.words);
     // A fault of the evaluator is a gap: it says nothing about the program.
-    return q.report(d, if (code(err) == null) .gap else .wrong, text);
+    return q.report(d, if (refusals.program(err) == null) .gap else .wrong, text);
 }
 
 fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {

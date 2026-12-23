@@ -229,6 +229,20 @@ const Lately = struct {
     }
 };
 const Narrow = struct { key: Key, in_const: bool };
+const Pages = struct {
+    /// Has room for all that were made.
+    free: std.ArrayList([]u8) = .empty,
+    made: usize = 0,
+
+    fn take(self: *Pages, a: A) ![]u8 {
+        if (self.free.pop()) |known| return known;
+        try self.free.ensureTotalCapacity(a, self.made + 1);
+        const new = try a.alloc(u8, 512 << 10);
+        self.made += 1;
+        return new;
+    }
+};
+
 pub const Queue = struct {
     a: A,
     ts: tys.Types,
@@ -276,6 +290,7 @@ pub const Queue = struct {
     quieted: IdMap(Def, bool) = .empty,
     bodies: instancing.Bodies = .{},
     layout: layouts.Cache(*DB.Worker),
+    validity: code.validity.Known = .{},
 
     panic: @import("../package/cfg.zig").Panic = .abort,
     /// What becomes of the unwind edges of the body being prepared. `end`: no panic may leave it, and
@@ -288,9 +303,8 @@ pub const Queue = struct {
     /// the constants of all types, so a body is made and decoded once and not for each.
     called: code.evaluator.Bodies = .empty,
     known: ?code.evaluator.Known = null,
-    /// The first memory of an evaluation, by how many run around it, kept for the next one there.
-    pages: std.ArrayList([]u8) = .empty,
-    running: u32 = 0,
+    /// Of evaluations that ended, for the next ones. One runs inside another, so there are as many as were ever open at once.
+    pages: Pages = .{},
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
@@ -354,7 +368,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("judge.zig").words(self.scratch, err, self.out.fault)) } },
+            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("refusals.zig").words(self.scratch, err, self.out.fault)) } },
         };
         self.q.forget(mark);
         self.out.fault = fault;
@@ -410,6 +424,11 @@ pub const Queue = struct {
             if (p.queue.q.reads) |r| r.touch(.faulty);
             try p.queue.locations.at(p.queue, site, true);
             return p.queue.pool.locations.get(site).?;
+        }
+
+        fn frozen(context: *anyopaque, t: T) anyerror!bool {
+            const p: *Program = @ptrCast(@alignCast(context));
+            return p.queue.frozen(t);
         }
 
         fn load(context: *anyopaque, key: T) anyerror!*const Body {
@@ -476,19 +495,15 @@ pub const Queue = struct {
         const outer = self.scratch;
         defer self.scratch = outer;
         // Only the image outlives an evaluation. Most need little, and pages used before cost nothing to touch again.
-        if (self.running == self.pages.items.len) {
-            try self.pages.ensureUnusedCapacity(self.a, 1);
-            self.pages.appendAssumeCapacity(try self.a.alloc(u8, 512 << 10));
-        }
-        var first: std.heap.BufferFirstAllocator = .init(self.pages.items[self.running], self.q.query_scratch orelse self.a);
-        self.running += 1;
-        defer self.running -= 1;
+        const pages = try self.pages.take(self.a);
+        defer self.pages.free.appendAssumeCapacity(pages);
+        var first: std.heap.BufferFirstAllocator = .init(pages, self.q.query_scratch orelse self.a);
         var arena: std.heap.ArenaAllocator = .init(first.allocator());
         defer arena.deinit();
         self.scratch = arena.allocator();
         if (self.known == null) self.known = .{ .a = self.a };
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .tracked = Program.tracked, .located = Program.located }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -517,7 +532,15 @@ pub const Queue = struct {
         }
         const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
         const image = try self.run(generic, key.args, self.evaluating.count());
-        try self.pool.item(key, try self.represent(generic.head.locals[0].ty, key.args), image);
+        const t = try self.represent(generic.head.locals[0].ty, key.args);
+        try self.pool.item(key, t, try self.valid(image, t, .constant));
+    }
+
+    /// `image`, when it is a value of `t`.
+    fn valid(self: *Queue, image: code.constants.ImageId, t: T, owner: code.validity.Owner) anyerror!code.constants.ImageId {
+        const fault = try code.validity.check(self.scratch, &self.validity, &self.layout, &self.pool, image, t, owner) orelse return image;
+        self.out.fault = try std.fmt.allocPrint(self.a, "InvalidValue {s}: {s}", .{ try intrinsics.typeName(self, fault.t), fault.problem.text() });
+        return error.InvalidValue;
     }
 
     /// A temporary that outlives its body is a constant of that body.
@@ -549,7 +572,6 @@ pub const Queue = struct {
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
-        if (mutable and self.program != null) return error.MutableStaticInConstant;
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         if (node.item_static.value == .none) {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
@@ -581,11 +603,15 @@ pub const Queue = struct {
         const body = &(try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.head.locals[0].ty, T.no_args);
         const writes: code.constants.Image.Writes = if (mutable) .all else if (try self.frozen(t)) .none else .own;
-        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writes);
+        if (thread) return self.pool.threadLocal(d, t, try self.initial(body, t, depth, mutable), writes);
         const shape = try self.layout.get(t);
         try self.pool.begin(d, shape.size, shape.alignment, writes);
         self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
-        try self.pool.end(d, self.run(body, T.no_args, depth + 1));
+        try self.pool.end(d, self.initial(body, t, depth, mutable));
+    }
+
+    fn initial(self: *Queue, body: *const Stored, t: T, depth: u32, mutable: bool) anyerror!code.constants.ImageId {
+        return self.valid(try self.run(body, T.no_args, depth + 1), t, if (mutable) .static_mut else .static);
     }
 
     /// The static is not the symbol but a word that holds its address, or zero where no library has it.
@@ -1826,4 +1852,18 @@ test {
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");
     _ = @import("effects/mod.zig");
+}
+
+test "rust.mono evaluations inside each other share the pages of those that ended" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var pages: Pages = .{};
+    for (0..9) |_| {
+        const outer = try pages.take(arena.allocator());
+        for (0..9) |_| pages.free.appendAssumeCapacity(try pages.take(arena.allocator()));
+        pages.free.appendAssumeCapacity(outer);
+    }
+    try t.expectEqual(2, pages.made);
+    try t.expectEqual(2, pages.free.items.len);
 }

@@ -271,6 +271,7 @@ const Lane = struct {
     cache: ?graph.Cache = null,
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
+    faces: ?*Faces = null,
     unlocked: bool = false,
     target: S,
     /// Counts what the arenas hold, in a scoring worker.
@@ -387,7 +388,7 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options, which: Plans) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .faces = l.faces, .unless = l.unless });
         defer p.release();
         r.inputs = p.inputs;
         var lacks_libraries = Io.Writer.Allocating.init(keep);
@@ -680,6 +681,7 @@ const Batch = struct {
 const parts = @import("parts.zig");
 const stored = @import("stored.zig");
 const Budget = @import("../fast/budget.zig").Budget;
+const Faces = @import("../project/faces.zig").Faces;
 const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
 const files = @import("../project/files.zig");
@@ -955,7 +957,10 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io))) else null;
     defer if (shared) |*s| s.deinit();
     var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
+    var faces: Faces = .{ .io = io, .dir = if (base_library == null) null else try session_mod.pinned(a), .home = home };
+    defer faces.deinit();
     for (lanes, 0..) |*lane, i| {
+        lane.faces = &faces;
         lane.store = if (files_of) |*x| x else null;
         lane.unlocked = opts.unlocked or opts.stored != null;
         // One package runs on the calling thread, so it may use the pool itself.

@@ -55,13 +55,25 @@ fn place(b: *const g.Body, p: g.Place) bool {
     return true;
 }
 
+/// Whether what is read was written as what it is read as. A field of a union may hold less, or a pointer.
+fn whole(q: anytype, b: *const g.Body, p: g.Place) bool {
+    var t = b.locals[@backingInt(p.local)].ty;
+    for (b.projection(p)) |x| {
+        if (x == .field and q.types.tag(t) == .adt and (q.adt(q.types.get(t).adt.def) catch return false).kind == .union_) return false;
+        t = g.stepType(q.types, t, x) catch return false;
+    }
+    return true;
+}
+
 fn operand(q: anytype, b: *const g.Body, o: g.Operand) bool {
     const c = switch (o) {
-        .copy, .move => |p| return place(b, p),
+        .copy, .move => |p| return place(b, p) and whole(q, b, p),
         .constant => |c| c,
     };
     return switch (c.value) {
-        .zero_sized, .term, .static, .bytes => true,
+        .zero_sized, .term, .bytes => true,
+        // The check of a constant's value looks behind a reference to a static. That of a static's does not.
+        .static => q.kind(b.owner) == .static,
         .item => |x| if (x.promoted) |i|
             i < b.promoted.len and x.def == b.owner and sure(q, b.promoted[i])
         else

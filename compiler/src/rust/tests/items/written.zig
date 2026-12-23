@@ -48,6 +48,41 @@ test "rust.items a destructor that runs while compiling needs fields that end th
     }) |case| try expectItems(.rust2024, case[0] ++ defs, case[1]);
 }
 
+test "rust.items a destructor or a refused auto trait is for the whole type" {
+    const defs = lang ++ " #[lang=\"drop\"] trait Drop{fn drop(&mut self);} auto trait Au{} trait B{} trait P{type X;} ";
+    const body = "{fn drop(&mut self){}}";
+    inline for (.{
+        .{ "struct A<T>(T); impl<T> Drop for A<T>", null },
+        .{ "struct A<T>(T); impl Drop for A<u8>", "E0366" },
+        .{ "struct A<T,U>(T,U); impl<T> Drop for A<T,T>", "E0366" },
+        .{ "struct A<T,U>(T,U); impl<U,T> Drop for A<T,U>", null },
+        .{ "struct A<'a>(&'a u8); impl Drop for A<'static>", "E0366" },
+        .{ "struct A<'a>(&'a u8); impl Drop for A<'_>", null },
+        .{ "struct A<const N:usize>; impl Drop for A<3>", "E0366" },
+        .{ "struct A<T>(T); impl<T:B> Drop for A<T>", "E0367" },
+        .{ "struct A<T:B>(T); impl<X:B> Drop for A<X>", null },
+        .{ "trait C:B{} struct A<T:C>(T); impl<X:C+B> Drop for A<X>", null },
+        .{ "struct A<T:P>(T); impl<T:P<X=u8>> Drop for A<T>", "E0367" },
+        .{ "struct A<T:P<X=u8>>(T); impl<T:P<X=u8>> Drop for A<T>", null },
+        .{ "struct A<T:?Sized>(*const T); impl<T> Drop for A<T>", "E0367" },
+        .{ "struct A<'a,'b>(&'a u8,&'b u8); impl<'a,'b:'a> Drop for A<'a,'b>", "E0367" },
+        .{ "struct A<'a,'b:'a,'c:'b>(&'a u8,&'b u8,&'c u8); impl<'a,'b,'c:'a> Drop for A<'a,'b,'c>", null },
+        .{ "struct A<'a,T>(&'a T); impl<'b,U:'b> Drop for A<'b,U>", null },
+        .{ "struct A<'a,T>(&'a T); impl<'b,U:'static> Drop for A<'b,U>", "E0367" },
+        .{ "struct A<T>(T); impl<'r,T:'r> Drop for A<T>", null },
+        .{ "struct A(u8); impl Drop for &'static A", "E0120" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0] ++ body, case[1]);
+    inline for (.{
+        .{ "struct A<T>(T); impl<T> !Au for A<T>{}", null },
+        .{ "struct A<T>(T); impl<T:B> !Au for A<T>{}", "E0367" },
+        .{ "struct A<T,U>(T,U); impl<T> !Au for A<T,T>{}", "E0366" },
+        .{ "struct A<T>(T); impl !Au for A<u8>{}", "E0366" },
+        .{ "struct A<T>(T); impl !B for A<u8>{}", null },
+        .{ "struct A(u8); impl Copy for A{} impl Drop for A{fn drop(&mut self){}}", "E0184" },
+        .{ "struct A<T>(T); impl<T:Copy> Copy for A<T>{} impl<T> Drop for A<T>{fn drop(&mut self){}}", "E0184" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+}
+
 test "rust.items a Copy impl needs every field to be Copy" {
     const defs = lang ++ "struct N; ";
     inline for (.{
@@ -357,6 +392,39 @@ test "rust.items a const fn belongs in an inherent impl, not in a trait or its i
     }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
 }
 
+test "rust.items a constant parameter has a type that values of it can be compared in" {
+    const defs = lang ++ "#[lang=\"const_param_ty\"] trait P{} impl P for u8{} impl P for usize{} impl P for i32{} impl P for str{} impl<T:P+?Sized> P for &T{} impl<T:P,const N:usize> P for [T;N]{} impl<T:P> P for (T,u8){} struct D; struct E(u8); impl P for E{} ";
+    const plain = "a constant parameter of this type";
+    const some = "#![feature(adt_const_params)] ";
+    const all = "#![feature(adt_const_params,unsized_const_params)] ";
+    inline for (.{
+        .{ "", "type I=u8; struct A<const N:I,const B:bool,const C:char>; fn f<const N:i128>(){} trait T{fn m<const N:usize>();}", null },
+        .{ "", "struct A<const N:f32>;", plain },
+        .{ "", "fn f<const N:&'static str>(){}", plain },
+        .{ "", "struct A; impl A{fn f<const N:()>(){}}", plain },
+        .{ "", "trait T{fn m<const N:E>();}", plain },
+        .{ "", "type A<const N:f32>=u8;", plain },
+        .{ "", "trait T{type X;} impl T for u8{type X=u8;} struct A<const N:<u8 as T>::X>;", plain },
+        .{ some, "struct A<const N:E,const M:[u8;2],const K:(E,u8)>;", null },
+        .{ some, "struct A<const N:D>;", "E0741" },
+        .{ some, "struct A<const N:f32>;", "E0741" },
+        .{ some, "fn f<const N:&'static str>(){}", "E0658" },
+        .{ some, "fn f<const N:(&'static u8,u8)>(){}", "E0658" },
+        .{ all, "fn f<const N:&'static str,const M:(&'static u8,u8)>(){}", null },
+        .{ all, "fn f<const N:&'static D>(){}", "E0741" },
+        // Each field too, whatever the impl says.
+        .{ some, "struct F(u8,D); impl P for F{}", "E0204" },
+        .{ some, "struct F(&'static u8); impl P for F{}", "E0204" },
+        .{ all, "struct F(&'static u8); impl P for F{}", null },
+        .{ some, "struct F<T>(T); impl<T> P for F<T>{}", "E0204" },
+        .{ some, "struct F<T>(T); impl<T:P> P for F<T>{}", null },
+        // `Self` can hide a parameter.
+        .{ some, "impl E{fn f<const N:Self>(){}}", null },
+        .{ some, "struct F<T>(T); impl<T> F<T>{fn f<const N:Self>(){}}", "E0770" },
+        .{ "", "trait T{fn f<const N:i32>();} impl T for i32{fn f<const N:Self>(){}}", null },
+    }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
+}
+
 // Every row was run through rustc.
 test "rust.items a program needs a main that the runtime can call" {
     const defs = lang ++ "#[lang=\"termination\"] trait Te{} impl Te for (){} impl Te for !{} enum Rs<T,E>{A(T),B(E)} impl<T:Te,E:De> Te for Rs<T,E>{} trait De{} impl De for u8{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type O;} ";
@@ -398,37 +466,4 @@ test "rust.items a program needs a main that the runtime can call" {
         errdefer std.debug.print("{s}\n", .{row[0]});
         try expectVerdict(try source.itemsOfProgram(dep, row[0] ++ " " ++ defs), row[1]);
     }
-}
-
-test "rust.items a constant parameter has a type that values of it can be compared in" {
-    const defs = lang ++ "#[lang=\"const_param_ty\"] trait P{} impl P for u8{} impl P for usize{} impl P for i32{} impl P for str{} impl<T:P+?Sized> P for &T{} impl<T:P,const N:usize> P for [T;N]{} impl<T:P> P for (T,u8){} struct D; struct E(u8); impl P for E{} ";
-    const plain = "a constant parameter of this type";
-    const some = "#![feature(adt_const_params)] ";
-    const all = "#![feature(adt_const_params,unsized_const_params)] ";
-    inline for (.{
-        .{ "", "type I=u8; struct A<const N:I,const B:bool,const C:char>; fn f<const N:i128>(){} trait T{fn m<const N:usize>();}", null },
-        .{ "", "struct A<const N:f32>;", plain },
-        .{ "", "fn f<const N:&'static str>(){}", plain },
-        .{ "", "struct A; impl A{fn f<const N:()>(){}}", plain },
-        .{ "", "trait T{fn m<const N:E>();}", plain },
-        .{ "", "type A<const N:f32>=u8;", plain },
-        .{ "", "trait T{type X;} impl T for u8{type X=u8;} struct A<const N:<u8 as T>::X>;", plain },
-        .{ some, "struct A<const N:E,const M:[u8;2],const K:(E,u8)>;", null },
-        .{ some, "struct A<const N:D>;", "E0741" },
-        .{ some, "struct A<const N:f32>;", "E0741" },
-        .{ some, "fn f<const N:&'static str>(){}", "E0658" },
-        .{ some, "fn f<const N:(&'static u8,u8)>(){}", "E0658" },
-        .{ all, "fn f<const N:&'static str,const M:(&'static u8,u8)>(){}", null },
-        .{ all, "fn f<const N:&'static D>(){}", "E0741" },
-        // Each field too, whatever the impl says.
-        .{ some, "struct F(u8,D); impl P for F{}", "E0204" },
-        .{ some, "struct F(&'static u8); impl P for F{}", "E0204" },
-        .{ all, "struct F(&'static u8); impl P for F{}", null },
-        .{ some, "struct F<T>(T); impl<T> P for F<T>{}", "E0204" },
-        .{ some, "struct F<T>(T); impl<T:P> P for F<T>{}", null },
-        // `Self` can hide a parameter.
-        .{ some, "impl E{fn f<const N:Self>(){}}", null },
-        .{ some, "struct F<T>(T); impl<T> F<T>{fn f<const N:Self>(){}}", "E0770" },
-        .{ "", "trait T{fn f<const N:i32>();} impl T for i32{fn f<const N:Self>(){}}", null },
-    }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
 }

@@ -113,6 +113,7 @@ comptime {
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
+    _ = @import("project/faces.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
@@ -205,6 +206,7 @@ comptime {
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
+    _ = @import("rust/mono/mod.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/mono/sections.zig");
     _ = @import("rust/mono/symbols.zig");

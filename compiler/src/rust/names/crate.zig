@@ -59,6 +59,8 @@ pub const Options = struct {
     name: Str,
     id: ids.Crate,
     read: modules.Read,
+    /// The text of `file`, when nobody shall read it.
+    source: ?Str = null,
     edition: ids.Edition,
     /// It is to run, so it needs a `main`.
     program: bool = false,
@@ -944,7 +946,7 @@ pub fn build(a: A, o: Options) !Crate {
     }
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     defer files.over.store(true, .monotonic);
-    const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
+    const first = try files_mod.parse(a, c.scratch, o.symbols, o.source orelse try o.read(a, o.file), o.edition);
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);

@@ -788,13 +788,19 @@ pub fn Context(comptime Q: type) type {
                 .inline_for => |x| return comptime_check.loop(c, e, x),
                 .continue_ => return .never,
                 .return_ => |x| {
-                    if (c.nesting != 0 and c.lambda.scope == null) return error.ReturnFromConst;
+                    if (!c.inFunction()) return c.fault(e, .return_outside_function, .err, .err);
                     if (x == .none and !try types.relate.eq(&c.table, c.output, .unit)) return c.fault(e, .missing_return_value, .unit, c.output);
                     try c.exitValue(e, x, c.output);
                     return .never;
                 },
                 else => return ops.infer(c, e, expected),
             }
+        }
+        /// Whether the innermost body around an expression is a function's or a closure's.
+        pub fn inFunction(c: *const C) bool {
+            if (c.lambda.scope != null) return true;
+            const k = c.q.kind(c.b.owner);
+            return c.nesting == 0 and (k == .fn_ or k == .assoc_fn);
         }
         /// Whether nothing runs after `e`. An `if` whose both sides return has the type that was asked of it.
         fn ends(c: *C, e: E) bool {

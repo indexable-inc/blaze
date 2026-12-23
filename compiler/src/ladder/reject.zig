@@ -63,7 +63,10 @@ const decided = std.StaticStringMap(S).initComptime([_]struct { S, S }{
     .{ "dropck/dropck-only-error-async.rs", sound_drop },
     .{ "dropck/dropck-only-error-gat.rs", sound_drop },
     .{ "dropck/dropck-only-error-ambiguity.rs", sound_drop },
+    .{ "did_you_mean/recursion_limit.rs", twice_as_deep },
+    .{ "traits/closure-capture-overflow-no-query-cycle.rs", twice_as_deep },
 });
+const twice_as_deep = "the recorded E0275 is that of the old solver: the pinned rustc goes twice as deep as `recursion_limit` and only warns past it";
 const sound_drop = "sound: the bound that a drop needs is implied by the item or has two proofs, and only rustc's drop check cannot see it";
 /// More such programs, which no test of rustc's has. Each is also a row of the test named.
 const untested = [_]struct { program: S, reason: S, row: S }{

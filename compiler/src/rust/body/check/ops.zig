@@ -484,7 +484,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .use_temp => |child| return c.part(child, expected, try c.demand(expected)),
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, try c.demand(expected)),
-        .become_ => return error.TailCall,
+        .become_ => return if (c.inFunction()) error.TailCall else c.fault(e, .return_outside_function, .err, .err),
         .pin_mut => |child| {
             const d = c.q.lang(.pin) orelse return error.MissingPin;
             if ((try c.q.generics(d)).count() != 1) return error.PinParameters;

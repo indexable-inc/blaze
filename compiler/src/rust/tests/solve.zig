@@ -444,6 +444,14 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f(x:bool)->u8{if x{}}", .mismatched_types },
         .{ "fn f(x:bool){if x{1}}", .mismatched_types },
         .{ "fn f()->u8{return;}", .missing_return_value },
+        .{ "const O:()={return;};", .return_outside_function },
+        .{ "static O:u8={return 1};", .return_outside_function },
+        .{ "trait O{const U:usize=return;}", .return_outside_function },
+        .{ "fn f(){const{return}}", .return_outside_function },
+        .{ "fn f(){[();return];}", .return_outside_function },
+        .{ "fn f(){const{let c=||{return};}}", null },
+        .{ "const O:u8={let c=||{return 1};1};", null },
+        .{ "const O:u8={fn g()->u8{return 1} 1};", null },
         .{ "fn f(x:usize)->u8{match x{0..=9=>1,10.. =>2}}", null },
         .{ "fn f(x:usize)->u8{match x{0..=0xffff_ffff_ffff_ffff=>1}}", .non_exhaustive },
         .{ "fn f(x:isize)->u8{match x{..0=>1,0=>2,1.. =>3}}", null },
@@ -2487,4 +2495,9 @@ test "rust.types.solve a refutation that runs out takes steps in proportion to t
     const long = try tries("#![recursion_limit=\"64\"]" ++ source);
     try std.testing.expectEqual(short.goals, long.goals);
     try std.testing.expect(long.proofs < 6 * short.proofs);
+}
+
+test "rust.body a bound without variables that rests on itself is not taken apart" {
+    const decl = " #[lang=\"sized\"] trait Sized{} trait T<R>:Sized{type P:T<R,P=Self>;} trait I<L:T<R>,R>:T<R,P=<L::P as T<R>>::P>{} impl<L,R> I<L,R> for R where L:T<R>,R:T<R,P=<L::P as T<R>>::P>{} impl<L,R> T<R> for L where L:T<R>,R:I<L,R>{type P=R;} fn t<L:T<R>,R>(r:L)-><L::P as T<R>>::P{loop{}}";
+    try std.testing.expectEqual(.circular_bound, try check("fn f(){let s:u16=t::<_,u16>(1u8);}" ++ decl));
 }

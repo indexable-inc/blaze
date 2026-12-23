@@ -60,10 +60,13 @@ pub const limit: u64 = 2_000_000;
 pub const Known = struct {
     a: A,
     shapes: IdMap(ty.Ty, Shape) = .empty,
+    /// What `Source.frozen` said.
+    frozen: IdMap(ty.Ty, bool) = .empty,
     bodies: std.AutoHashMapUnmanaged(*const graph.Body, *Locals) = .empty,
 
     pub fn deinit(self: *Known) void {
         self.shapes.deinit(self.a);
+        self.frozen.deinit(self.a);
         var it = self.bodies.valueIterator();
         while (it.next()) |about| about.*.destroy(self.a);
         self.bodies.deinit(self.a);
@@ -176,6 +179,8 @@ pub const Source = struct {
     tracked: *const fn (*anyopaque, ids.Def) anyerror!bool,
     /// The library's record of a place.
     located: *const fn (*anyopaque, constants.Site) anyerror!constants.ImageId,
+    /// Whether a type has no interior mutability.
+    frozen: *const fn (*anyopaque, ty.Ty) anyerror!bool,
     context: *anyopaque,
     load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
 };
@@ -276,6 +281,15 @@ pub const Frame = struct {
         return rec;
     }
 
+    /// Without a source no type is known, and every pointer may write.
+    fn frozen(self: *Frame, t: ty.Ty) !bool {
+        const source = self.source orelse return false;
+        if (self.ts.tag(t) == .prim) return true;
+        if (self.known.frozen.get(t)) |known| return known;
+        const answer = try source.frozen(source.context, t);
+        try self.known.frozen.put(self.known.a, t, answer);
+        return answer;
+    }
     pub fn shape(self: *Frame, whole: ty.Ty) !Shape {
         if (Int.primitive(whole)) |int| return .{ .size = int.bytes, .alignment = int.bytes };
         if (self.known.shapes.get(whole)) |known| return known;
@@ -517,6 +531,11 @@ pub const Frame = struct {
     fn store(self: *Frame, dst: Slot, found: anyerror!u128) !void {
         return self.write(dst, found catch |err| return if (err == error.Uninitialized) self.mem.uninit(dst.address, (try self.shape(dst.t)).size) else err);
     }
+    /// Whether a copy of `p` may be one that only our bodies have: of a local, or of a half of a checked result.
+    /// Those may have no value. Every other read of a number is the program's. See `numbers.Register`.
+    pub fn ours(self: *const Frame, p: graph.Place) bool {
+        return p.path.len == 0 or (p.path.len == 1 and self.ts.tag(self.body.locals[@backingInt(p.local)].ty) == .tuple);
+    }
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
@@ -532,6 +551,7 @@ pub const Frame = struct {
                     if (!try interchangeable(self.ts, dst.t, src.t)) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
                     try self.charge(s.size);
+                    if (!self.ours(p) and self.ts.tag(dst.t) == .prim) try self.mem.numeric(src.address, s.size, src.by(s.alignment));
                     try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
                     if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
                 },
@@ -639,9 +659,10 @@ pub const Frame = struct {
                 };
                 try self.write(dst, bits);
             },
-            inline .ref, .raw_ref => |r| {
-                const src = try self.place(r.place);
+            inline .ref, .raw_ref => |r, tag| {
+                var src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
+                if (tag == .ref and r.kind == .shared and self.mem.writable(src.address)) src.address.shared = try self.frozen(src.t);
                 try self.mem.writePointer(dst.address, dst.by(8), src.address);
                 // A thin field inside a wide place takes no metadata with it.
                 switch (try slices.meta(self.ts, self.table, dst.t)) {
@@ -1044,7 +1065,10 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null, known: ?*Known = null };
+/// When the code runs, which decides what it may do with memory that the program can change: a constant does not even
+/// read it, and the initial value of a static reads it as it is before the program starts.
+pub const Stage = enum { running, static, constant };
+pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, stage: Stage = .running, drops: ?*const dispatch.Table = null, known: ?*Known = null };
 /// Call a function whose arguments and result are scalars.
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     return (try start(a, ts, body, args, bodies, fuel, opts, null)).bits;
@@ -1060,7 +1084,7 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     defer mem.deinit(a);
     var vtables: virtual.Loaded = .{ .registry = null };
     var functions: dispatch.Functions = .{};
-    var loaded: constants.Loaded = .{ .pool = pool };
+    var loaded: constants.Loaded = .{ .pool = pool, .stage = .constant };
     defer loaded.deinit(a);
     var fuel: u64 = std.math.maxInt(u64);
     var known: Known = .{ .a = a };
@@ -1125,7 +1149,7 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     defer vtables.deinit(a);
     var functions: dispatch.Functions = .{};
     defer functions.deinit(a);
-    var loaded: constants.Loaded = .{ .pool = opts.pool };
+    var loaded: constants.Loaded = .{ .pool = opts.pool, .stage = opts.stage };
     defer loaded.deinit(a);
     var remaining = fuel;
     var own: Known = .{ .a = a };

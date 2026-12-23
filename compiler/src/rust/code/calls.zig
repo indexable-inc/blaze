@@ -325,7 +325,7 @@ pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.
         else => return false,
     };
     if (ts.tag(item) != .fn_def) return false;
-    if (opts.intrinsics) |table| if (table.get(item)) |op| return op == .simple and op.simple == .caller_location;
+    if (opts.intrinsics) |table| if (table.native(item)) |op| return op == .simple and op.simple == .caller_location;
     if (opts.vtables) |reg| if (reg.methods.get(item)) |method| return method.location;
     return if (opts.instances) |table| if (table.get(item)) |instance| instance.location() else false else false;
 }
@@ -335,7 +335,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const dest = try c.slot(call.dest);
     const t = try c.operandType(call.callee);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
-    if (opts.intrinsics) |table| if (table.get(t)) |op| {
+    if (opts.intrinsics) |table| if (table.native(t)) |op| {
         if (c.ts.tag(t) != .fn_def) return error.GapCallee;
         try checkItem(call.callee);
         try intrinsics.emit(c, op, dest, operands);

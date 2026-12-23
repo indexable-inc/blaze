@@ -234,7 +234,8 @@ pub const Dispatch = struct {
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
         if (d.isMade()) return null;
-        return self.ruled(queue, d);
+        const found = try self.ruled(queue, d) orelse return null;
+        return if (found == .heap and queue.program == null) null else found;
     }
 
     fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {
