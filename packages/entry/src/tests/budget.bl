@@ -11,10 +11,10 @@ use std::net::SocketAddr;
 
 use blaze_sim::{Broke, Config, Tape};
 
-use super::{control_case, path, root, world};
+use super::{control_case, root, world};
 use blaze_int::Int;
 use blaze_runtime::{Cx, io::Io};
-use crate::{fs::Plant, fs::{Content, Dir, FsKind, ReadWrite, Unsynced}, net::{Addr, Conn, HostPort, Listener, NetKind}};
+use crate::{net::{Addr, Conn, HostPort, Listener, NetKind}};
 
 #[derive(Clone, Copy, Debug)]
 enum Flow {
@@ -169,111 +169,4 @@ fn a_net_never_passes_its_byte_limit() {
 #[test]
 fn the_oracle_catches_a_limit_checked_after_the_send() {
     control_case(crate::net::Plant::BudgetCheckedAfter, net_plan, net_run);
-}
-
-const FILES: [&str; 3] = ["a", "b", "sub/c"];
-
-#[derive(Clone, Copy, Debug)]
-enum Change {
-    /// The file made to hold this many bytes, all at once.
-    Write(usize, usize),
-    /// This many bytes appended to the file, if it is there.
-    Append(usize, usize),
-}
-
-#[derive(Debug)]
-struct QuotaPlan {
-    seed: u64,
-    quota: u64,
-    changes: Vec<Change>,
-}
-
-fn quota_plan(tape: &Tape) -> QuotaPlan {
-    let seed = tape.next_u64("sim seed");
-    let quota = tape.int_in(0..=200u64, "quota");
-    let changes = (0..tape.int_in(1..=24u64, "changes"))
-        .map(|_| match tape.coin("write") {
-            true => Change::Write(tape.int_in(0..=2usize, "file"), tape.int_in(0..=48usize, "len")),
-            false => Change::Append(tape.int_in(0..=2usize, "file"), tape.int_in(0..=48usize, "len")),
-        })
-        .collect();
-    QuotaPlan { seed, quota, changes }
-}
-
-/// `len` bytes appended to the file at `name` through `limited`: `None` when the file is not
-/// there, else how the append went.
-fn append(cx: &Cx, limited: &Dir<ReadWrite>, name: &str, len: usize) -> Result<Option<Result<(), crate::fs::FsError>>, Broke> {
-    // The file is linear: closed whatever its append did.
-    let file = match limited.open(cx, &path(name)) {
-        Ok(file) => file,
-        Err(error) if error.kind == FsKind::NotFound => return Ok(None),
-        Err(error) => return Err(Broke::Harness(error.to_string())),
-    };
-    let appended = file.append_unsynced(cx, &vec![7; len], Unsynced::No);
-    // Nothing here is read after a crash: closed unsynced, which cannot fail or wait.
-    match file.close_unsynced(Unsynced::No) {
-        Ok(_) => Ok(Some(appended)),
-        Err(error) => Err(Broke::Harness(format!("close: {error}"))),
-    }
-}
-
-fn quota_run(plan: &QuotaPlan, plant: Plant) -> Result<(), Broke> {
-    let io = world(plan.seed, plant);
-    let cx = root(&io);
-    let fs = crate::fs::Fs::need(&io)?;
-    let dir = fs.open_dir(&cx, &path("data"))?;
-    let limited = dir.quota(plan.quota);
-    let mut used: u64 = 0;
-    for (at, &change) in plan.changes.iter().enumerate() {
-        let (file, len, changed) = match change {
-            Change::Write(file, len) => (file, len, Some(limited.publish_unsynced(&cx, &path(FILES[file]), Content::bytes(&vec![3; len]), Unsynced::No).map(|_| ()))),
-            Change::Append(file, len) => (file, len, append(&cx, &limited, FILES[file], len)?),
-        };
-        let fits = used + len.widen_to::<u64>() <= plan.quota;
-        match (changed, fits) {
-            // An append to a file that is not there writes nothing and takes nothing.
-            (None, _) => {}
-            (Some(Ok(())), true) => used += len.widen_to::<u64>(),
-            (Some(Err(error)), false) if matches!(error.kind, FsKind::OverQuota(_)) => {}
-            (Some(changed), _) => {
-                return Err(Broke::Oracle(format!(
-                    "change {at}: {len} bytes to {} with {used} of the quota of {} used gave {changed:?}",
-                    FILES[file], plan.quota
-                )));
-            }
-        }
-        if limited.quota_left() != Some(plan.quota - used) {
-            return Err(Broke::Oracle(format!(
-                "change {at}: the directory says {:?} of its quota is left, and the model {}",
-                limited.quota_left(),
-                plan.quota - used
-            )));
-        }
-        // What is on the disk, read through the directory that has no quota.
-        let mut held: u64 = 0;
-        for name in FILES {
-            let meta = dir.stat(&cx, &path(name))?;
-            held += meta.map_or(0, |meta| meta.len);
-        }
-        if held > plan.quota {
-            return Err(Broke::Oracle(format!(
-                "change {at}: the files written through a directory with a quota of {} hold {held} bytes",
-                plan.quota
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The invariant: a `Dir` with a quota never passes it and spends it exactly. The lengths of
-/// the files on the simulated disk fit the quota; a write that does not fit is a typed `Over`
-/// and writes nothing.
-#[test]
-fn a_directory_never_passes_its_quota() {
-    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(quota_plan(tape), Plant::None, quota_run));
-}
-
-#[test]
-fn the_oracle_catches_a_quota_checked_after_the_write() {
-    control_case(Plant::BudgetCheckedAfter, quota_plan, quota_run);
 }

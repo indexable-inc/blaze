@@ -35,8 +35,10 @@ fn about(a: A, io: Io, dir: S) !graph.About {
     return graph.about(a, &cache, dir);
 }
 
-pub fn dependency(a: A, w: *W, alias: S, name: S, path: S) !void {
-    try w.print("{s} = {{ package = {s}, path = {s} }}\n", .{ alias, try std.json.Stringify.valueAlloc(a, name, .{}), try std.json.Stringify.valueAlloc(a, path, .{}) });
+/// A line of `uses` for the package in `dir`, which the code then calls `alias`.
+pub fn dependency(a: A, w: *W, alias: S, dir: S) !void {
+    const text = try std.mem.concat(a, u8, &.{ "path:", dir });
+    try w.print("    {s}: {s},\n", .{ alias, try std.json.Stringify.valueAlloc(a, text, .{}) });
 }
 
 const Runtime = struct {
@@ -176,7 +178,7 @@ pub const Problem = union(enum) {
 const Request = struct {
     io: Io,
     function: S,
-    cargo: *W,
+    uses: *W,
     source: *W,
     grant_count: usize,
     report: bool,
@@ -249,7 +251,7 @@ const Request = struct {
         }
         if (grants) {
             const rt = runtime.?;
-            try dependency(a, r.cargo, "runtime", rt.name, rt.dir);
+            try dependency(a, r.uses, "runtime", rt.dir);
             try r.source.print("extern crate runtime as {s};\n", .{rt.crate.options.name});
         }
         try generate(r.source, r.function, params, grants, r.grant_count, r.report);
@@ -346,15 +348,13 @@ pub fn entry(a: A, io: Io, base: S, function: commands.FunctionRef) !S {
 
 fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
     const dir = try directory(a, io, target);
-    const m = try about(a, io, dir);
-    var cargo: W.Allocating = .init(a);
+    var uses: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);
-    try cargo.writer.writeAll(call_manifest);
-    try dependency(a, &cargo.writer, "target", m.name, dir);
+    try dependency(a, &uses.writer, "target", dir);
     try source.writer.writeAll(features);
-    const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count, .report = report };
+    const request: Request = .{ .io = io, .function = target.function, .uses = &uses.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
-    const files = try package(a, cargo.written(), source.written());
+    const files = try package(a, try std.mem.concat(a, u8, &.{ generated.project, "uses: (\n", uses.written(), "),\n" }), source.written());
     rows.replay = .{ .expr = "", .earlier = 0, .generated = try cell.generatedFiles(a, &files) };
     var parts: [files.len * 2]S = undefined;
     for (files, 0..) |file, i| {
@@ -365,16 +365,14 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows
 }
 
 const features = "#![feature(default_field_values, specialization)]\n#![allow(unused, incomplete_features)]\n";
-const call_manifest = generated.manifest("blaze-call") ++ "[dependencies]\nblaze-session = { path = \"blaze-session\" }\n";
 
-fn package(a: A, cargo: S, source: S) ![5 + sources.session.len]cell.File {
-    var files: [5 + sources.session.len]cell.File = undefined;
-    files[0] = .{ .path = "Cargo.toml", .text = cargo };
+fn package(a: A, text: S, source: S) ![4 + sources.session.len]cell.File {
+    var files: [4 + sources.session.len]cell.File = undefined;
+    files[0] = .{ .path = "project.bl", .text = text };
     files[1] = .{ .path = generated.main_file, .text = source };
     files[2] = .{ .path = "src/arguments.bl", .text = @embedFile("arguments.bl") };
     files[3] = .{ .path = "src/view.bl", .text = sources.view[0].text };
-    files[4] = .{ .path = "blaze-session/Cargo.toml", .text = comptime generated.manifest("blaze-session") };
-    for (sources.session, files[5..]) |file, *dest| {
+    for (sources.session, files[4..]) |file, *dest| {
         const name = if (std.mem.eql(u8, file.name, "live.bl")) "lib.bl" else file.name;
         dest.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-session/src/", name }), .text = file.text };
     }
@@ -477,9 +475,8 @@ test "cell edition checks a call with embedded arguments, session and view" {
         } },
         .{ .name = "scale", .text = "u32", .mode = .change },
     }, false, 0, false);
-    const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
+    const files = try package(a, generated.project ++ "uses: (target: \"path:HERE/numbers\"),\n", source.written());
     const target = [_]cell.File{
-        .{ .path = "numbers/Cargo.toml", .text = comptime generated.manifest("target") },
         .{ .path = "numbers/src/lib.bl", .text =
         \\#![feature(default_field_values)]
         \\pub type Pair(pub x: u32, pub y: u32 = 4)

@@ -38,9 +38,16 @@ const Run = struct {
         return inEdition(a, src, before, .rust2024);
     }
     fn inEdition(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
-        return inspect(a, src, before, edition, null);
+        return query(a, src, before, edition, null);
+    }
+
+    fn query(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request) !Run {
+        return visitQuery(a, src, before, edition, request, null);
     }
     fn inspect(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, comptime visitor: anytype) !Run {
+        return visitQuery(a, src, before, edition, null, visitor);
+    }
+    fn visitQuery(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request, comptime visitor: anytype) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -48,16 +55,16 @@ const Run = struct {
         var s = try rustSession.init(mem, &.{});
         const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = edition, .cfg = .{ .flags = &.{"test"} } });
-        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition, @splat(7), visitor);
+        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition, @splat(7), request, visitor);
     }
-    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition, key: reuse.Key, comptime visitor: anytype) !Run {
+    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition, key: reuse.Key, request: ?world.fact.Request, comptime visitor: anytype) !Run {
         const c = roots[roots.len - 1].crate;
         // What a harness would run.
         const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
         for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
         @constCast(c).tests = tests;
         var db = try s.queries(1);
-        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
+        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read, .request = request };
         var past: reuse.Past = .{ .key = key, .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
         const found = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
@@ -78,7 +85,7 @@ const Run = struct {
         if (comptime @TypeOf(visitor) != @TypeOf(null)) try visitor(mem, &w);
         try std.testing.expectEqual(null, try w.outline.broken());
         var to: std.Io.Writer.Allocating = .init(a);
-        try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
+        if (request != null) try w.writeFacts(&to.writer) else try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
         const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
         @memcpy(left, past.left orelse past.bytes);
         var named_edits: usize = 0;
@@ -92,6 +99,25 @@ const Run = struct {
         return .{ .report = diagnostics.items, .asked = past.counts.asked, .text = to.written(), .named_edits = named_edits, .copies = groups.written(), .left = left, .made = w.made orelse @splat(0) };
     }
 };
+
+test "rust.world typed facts survive moving a definition and invalidate on type change" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: world.fact.Request = .{ .definition = "crate::f", .kind = .type };
+    const body = "fn f(x: u32) -> u32 { let y = x; y }";
+    const cold = try Run.query(a, header ++ body, &.{}, .rust2024, r);
+    try std.testing.expect(std.mem.indexOf(u8, cold.text, "u32") != null);
+    const warm = try Run.query(a, header ++ body, cold.left, .rust2024, r);
+    try std.testing.expectEqualStrings(cold.text, warm.text);
+    try std.testing.expectEqual(0, warm.made[1]);
+    const moved = try Run.query(a, header ++ "fn g() {} " ++ body, warm.left, .rust2024, r);
+    try std.testing.expectEqualStrings(cold.text, moved.text);
+    const fresh = try Run.query(a, header ++ "fn g() {} " ++ body, null, .rust2024, r);
+    try std.testing.expectEqualStrings(fresh.text, moved.text);
+    const changed = try Run.query(a, header ++ "fn f(x: u64) -> u64 { x }", moved.left, .rust2024, r);
+    try std.testing.expect(std.mem.indexOf(u8, changed.text, "u64") != null);
+}
 
 test "rust.world private rename covers calls and doc links and refuses capture" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1177,7 +1203,7 @@ const Project = struct {
         }
         var roots: [3]check.Root = undefined;
         for (&roots) |*root| root.* = .{ .crate = (try plan.next(s, read)).? };
-        return Run.finish(a, mem, s, &roots, before, .blaze, keys[1] ++ keys[2], null);
+        return Run.finish(a, mem, s, &roots, before, .blaze, keys[1] ++ keys[2], null, null);
     }
 };
 
@@ -1299,6 +1325,30 @@ test "rust.world naming parameters edits every call or none" {
     const src = header ++ "fn point(x:i32,y:i32){} fn run(){point(1,2);point(3,4);}";
     try std.testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
     try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
+}
+
+test "rust.world typed facts retain numeric ranges and a separate reason at each call" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++
+        \\fn add(a: i32, b: i32) -> i32 { a + b }
+        \\fn small(a: u32) -> u32 { a % 8 + 1 }
+        \\fn run(a: i32) -> i32 { add(add(a, 1), 2) }
+    ;
+    const checks = try Run.query(a, src, &.{}, .blaze2027, .{ .kind = .check });
+    try t.expect(std.mem.indexOf(u8, checks.text, "\"gone\"") != null);
+    try t.expect(std.mem.indexOf(u8, checks.text, "\"stays\"") != null);
+    const ranges = try Run.query(a, src, checks.left, .blaze2027, .{ .kind = .range, .definition = "crate::small" });
+    try t.expect(std.mem.indexOf(u8, ranges.text, "\"max\":7") != null);
+    const wanted: world.fact.Request = .{ .definition = "crate::run" };
+    const first = try Run.query(a, src, ranges.left, .blaze2027, wanted);
+    const again = try Run.query(a, src, first.left, .blaze2027, wanted);
+    try t.expectEqualStrings(first.text, again.text);
+    try t.expectEqual(2, std.mem.count(u8, again.text, "\"target\":{"));
+    try t.expectEqual(4, std.mem.count(u8, again.text, "\"argument\":{"));
+    try t.expectEqual(2, std.mem.count(u8, again.text, "\"because\":[{"));
 }
 
 test "rust.world claims name the premise and leave each unsafe site open" {

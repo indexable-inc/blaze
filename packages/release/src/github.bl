@@ -1,0 +1,98 @@
+//! A caller supplies a pinned Fulcio issuing certificate and trusted time.
+//! Never substitute an issuer or timestamp from the untrusted bundle.
+//! https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md
+type Cursor<'a> = blaze_tls::x509::DerCursor<'a>;
+type Error = crate::trust::Error;
+
+pub type Policy<'a>(
+    pub issuer: &'a [u8],
+    pub repository: &'a str,
+    pub workflow: &'a str,
+    pub commit: &'a str,
+    pub reference: &'a str,
+)
+
+fn identity(tbs: &[u8], policy: &Policy<'_>) -> Result<bool, blaze_tls::X509Error> {
+    let (mut cert, _) = Cursor::new(tbs).read_sequence()?;
+    // Version, serial, algorithm, issuer, validity, subject and public key.
+    // parse_certificate already checked each field and rejected duplicate OIDs.
+    for _ in 0..7 { let _ = cert.read_tlv()?; }
+    let (wrapper, _) = cert.expect_tag(0xa3)?;
+    cert.expect_empty()?;
+    let (mut list, _) = Cursor::new(wrapper).read_sequence()?;
+    let mut claims = 0u8;
+    while !list.is_empty() {
+        let (mut ext, _) = list.read_sequence()?;
+        let oid = ext.read_oid()?;
+        if ext.peek_tag() == Some(1) { let _ = ext.read_bool()?; }
+        let mut value = Cursor::new(ext.read_octet_string()?);
+        if oid == b"\x55\x1d\x25" {
+            let (mut usages, _) = value.read_sequence()?;
+            while !usages.is_empty() {
+                if usages.read_oid()? == b"\x2b\x06\x01\x05\x05\x07\x03\x03" { claims |= 1; }
+            }
+            continue;
+        }
+        let Some([field]) = oid.strip_prefix(b"\x2b\x06\x01\x04\x01\x83\xbf\x30\x01") else { continue };
+        if !matches!(*field, 8 | 9 | 12 | 13 | 14) { continue; }
+        let (text, _) = value.expect_tag(12)?;
+        value.expect_empty()?;
+        if *field == 8 && text == b"https://token.actions.githubusercontent.com" { claims |= 2; }
+        if *field == 9 {
+            let signer = text.strip_prefix(policy.repository.as_bytes())
+                .and_then(|s| s.strip_prefix(b"/"))
+                .and_then(|s| s.strip_prefix(policy.workflow.as_bytes()))
+                .and_then(|s| s.strip_prefix(b"@"));
+            if signer == Some(policy.reference.as_bytes()) { claims |= 4; }
+        }
+        if *field == 12 && text == policy.repository.as_bytes() { claims |= 8; }
+        if *field == 13 && text == policy.commit.as_bytes() { claims |= 16; }
+        if *field == 14 && text == policy.reference.as_bytes() { claims |= 32; }
+    }
+    Ok(claims == 63)
+}
+
+sealed type Snapshot(
+    root: crate::Digest,
+    signer: crate::Digest,
+)
+
+impl Policy<'_> {
+    /// A decoded DSSE envelope for the release root. For historical
+    /// releases require independently authenticated signing time.
+    pub fn verify(self, now: u64, certificate: &[u8], root: &[u8], payload: &[u8],
+        signature: &[u8], move alloc: own::Alloc<'_>) -> Result<Snapshot, Error>
+    {
+        let issuer = blaze_tls::x509::parse_trust_anchor(self.issuer).map_err(|_| Error::Certificate)?;
+        let leaf = blaze_tls::x509::parse_certificate(certificate).map_err(|_| Error::Certificate)?;
+        if issuer.subject_raw != leaf.issuer_raw || now < issuer.not_before || now > issuer.not_after
+            || now < leaf.not_before || now > leaf.not_after
+            || leaf.basic_constraints.is_some_and(|c| c.is_ca)
+            || !leaf.key_usage.is_some_and(|k| k.digital_signature && !k.key_cert_sign)
+        {
+            return Err(Error::Certificate);
+        }
+        blaze_tls::x509::verify_cert_signature(issuer.public_key, &leaf).map_err(|_| Error::Certificate)?;
+        if !identity(leaf.tbs_der, self).map_err(|_| Error::Certificate)? { return Err(Error::Workflow); }
+        let blaze_tls::x509::PublicKey::EcdsaP256(bytes) = leaf.public_key else { return Err(Error::Certificate); };
+        let pin = crate::trust::Pin {
+            key: bytes.try_into().map_err(|_| Error::Certificate)?,
+            repository: self.repository,
+            workflow: self.workflow,
+        };
+        let proof = pin.verify(blaze_blake3::hash(root), root, payload, signature, alloc)?;
+        Ok(Snapshot { root: proof.output, signer: blaze_sha256::digest(certificate) })
+    }
+}
+
+impl Snapshot {
+    /// Bind the native row to the signed root through every tree edge.
+    pub fn function(self, root: &[u8], target: &str, machine: &[u8], native: &[u8],
+        function: crate::race::Function) -> Result<crate::trust::Verified, Error>
+    {
+        let id = crate::index::machine(&self.root, root, target).map_err(|_| Error::Subject)?.ok_or(Error::Subject)?;
+        let index = crate::index::Index::open(&id, machine).map_err(|_| Error::Subject)?;
+        let output = index.compiled(native, function).map_err(|_| Error::Subject)?.ok_or(Error::Subject)?;
+        Ok(crate::trust::Verified { input: function.input, output, signer: self.signer })
+    }
+}

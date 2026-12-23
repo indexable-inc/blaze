@@ -3,7 +3,8 @@
 #![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{clock::Clock, grant::Many};
+use blaze_clock::Clock;
+use blaze_entry::grant::Many;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, clocks: Many<Clock>) {

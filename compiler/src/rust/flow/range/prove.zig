@@ -47,6 +47,16 @@ const Step = struct {
         }
     };
 };
+pub const Observations = struct {
+    const Origin = @FieldType(g.BlockInfo, "origin");
+    const Interval = struct { at: Origin, lo: i128, hi: i128 };
+    const Removed = struct { at: Origin, operation: []const u8, unreachable_path: bool };
+    want_checks: bool,
+    removed: std.ArrayList(Removed) = .empty,
+    want_ranges: bool,
+    ranges: std.ArrayList(Interval) = .empty,
+};
+
 const State = struct { cells: []Id, facts: terms.Facts };
 
 pub fn primRange(p: ty.Prim) ?struct { lo: i130, hi: i130 } {
@@ -82,6 +92,8 @@ fn Walk(comptime Q: type) type {
         ways: []u32 = &.{},
         now: State = undefined,
         point: u32 = 0,
+        observe: ?*Observations = null,
+        output: A,
         changed: bool = false,
         slots: IdMap(ids.Def, []const @import("../contracts.zig").Slot) = .empty,
         missing_input: bool = false,
@@ -613,7 +625,20 @@ fn Walk(comptime Q: type) type {
                 .repeat, .thread_local, .unchecked, .size_of, .align_of, .runtime_check => {},
             }
             const to = try w.overwrite(p) orelse return;
-            if (result) |id| w.set(to, id);
+            if (result) |id| {
+                w.set(to, id);
+                if (w.observe) |out| {
+                    if (w.integer(w.nodes.items[to].ty) and w.b.statement_origins.len != 0) {
+                        // A query has its own fuel. It cannot affect a proof.
+                        var reader = w.t;
+                        reader.ask();
+                        const r = reader.range(&w.now.facts, id, terms.Terms.deep);
+                        if (r.lo <= r.hi and r.lo >= std.math.minInt(i128) and r.hi <= std.math.maxInt(i128)) {
+                            try out.ranges.append(w.output, .{ .at = w.b.statement_origins[w.point - 1], .lo = @intCast(r.lo), .hi = @intCast(r.hi) });
+                        }
+                    }
+                }
+            }
             for (copies.items) |c| w.set(c.to, c.value);
         }
 
@@ -1054,12 +1079,13 @@ fn operation(message: @FieldType(@FieldType(g.Terminator, "assert"), "message"))
 
 /// `strict` tells which sources follow the rules of the blaze edition. With
 /// `panics` the function may panic, so what is not proved keeps its check.
-pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool) !Result {
+pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool, observations: ?*Observations) !Result {
+    const first = if (observations) |out| out.ranges.items.len else 0;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
-    var w: W = .{ .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
+    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
     try w.measuredCalls();
     if (w.slots.count() == 0) {
         for (b.blocks) |block| {
@@ -1078,12 +1104,18 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     while (true) : (rounds += 1) {
         // Widening ends every chain long before this.
         if (rounds == 64) return error.GapRangeProofRounds;
+        if (observations) |out| if (out.want_ranges) {
+            // Only the last, stable round describes all paths.
+            out.ranges.items.len = first;
+            w.observe = out;
+        };
         w.changed = false;
         const before = try a.dupe(Id, w.fixed);
         for (blocks) |i| if (w.entry[i] != null) try w.walk(i);
         w.changed = w.changed or !std.mem.eql(Id, before, w.fixed);
         if (!w.changed) break;
     }
+    w.observe = null;
     const out = try gpa.dupe(g.BlockInfo, b.blocks);
     const statements = try gpa.dupe(g.Statement, b.statements);
     for (blocks) |i| {
@@ -1104,6 +1136,13 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         if (holds == true) {
             const root = @import("root");
             if (@hasDecl(root, "keep_bounds") and root.keep_bounds and x.assert.message == .bounds) continue;
+            if (observations) |seen| if (seen.want_checks) {
+                try seen.removed.append(gpa, .{
+                    .at = b.blocks[i].origin,
+                    .operation = if (x.assert.message == .overflow) @tagName(x.assert.message.overflow) else @tagName(x.assert.message),
+                    .unreachable_path = w.entry[i] == null,
+                });
+            };
             out[i].terminator = .{ .goto = x.assert.target };
             uncheck(out, statements, i, x.assert);
             continue;
