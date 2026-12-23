@@ -180,10 +180,6 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try term(w, ts, q, x.ty, n);
             try w.print(" is {t}", .{x.kind});
         },
-        .via => |x| {
-            try term(w, ts, q, x.ty, n);
-            try w.print(" via {s}", .{q.text(q.name(x.witness))});
-        },
         .infer => |x| try w.writeAll(switch (x.kind) {
             .general => "?",
             .int => "?int",

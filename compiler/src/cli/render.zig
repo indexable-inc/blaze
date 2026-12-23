@@ -15,6 +15,21 @@ pub const Edits = struct {
     }
 };
 
+pub fn resultSample(result: engine.Result) ?e.Sample {
+    for (result.events) |event| if (event.what == .Value) return event.what.Value.sample;
+    return null;
+}
+
+// Keep the event encoding for byte arrays and variants without payloads.
+pub const JsonSample = struct {
+    data: e.Sample,
+    pub fn jsonStringify(self: JsonSample, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginWriteRaw();
+        e.write(writer.writer, self.data, false) catch return error.WriteFailed;
+        writer.endWriteRaw();
+    }
+};
+
 pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     if (!json) {
         try render(result, out, err, .terminal);
@@ -27,10 +42,11 @@ pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     try render(result, &output.writer, &diagnostics.writer, .json);
     try std.json.Stringify.value(.{
         .status = result.status,
+        .sample = if (resultSample(result)) |s| JsonSample{ .data = s } else null,
         .did = Edits{ .items = result.did },
         .output = try valid(&output),
         .diagnostics = try valid(&diagnostics),
-    }, .{}, out);
+    }, .{ .emit_null_optional_fields = false }, out);
     try out.writeByte('\n');
     return result.status;
 }
@@ -152,11 +168,11 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
                 } else if (mode == .model) {
                     var data = Writer.Allocating.init(std.heap.page_allocator);
                     defer data.deinit();
-                    try sample(&data.writer, v.sample, false);
+                    try value(&data.writer, v, null, "");
                     try lines.write(out, data.written());
                     try lines.finish(out);
                 } else {
-                    try sample(out, v.sample, false);
+                    try value(out, v, result.eval_skip, if (result.events[0].what == .Started) result.events[0].what.Started.source else "");
                     try out.writeByte('\n');
                 }
             },
@@ -179,6 +195,34 @@ fn place(w: *Writer, p: e.Place) !void {
     }
 }
 
+fn value(w: *Writer, v: e.Value, skip: ?u64, source: S) Writer.Error!void {
+    try sample(w, v.sample, false);
+    if (v.sample != .List) return;
+    const list = v.sample.List;
+    const total = list.len orelse return;
+    const next = (skip orelse 0) +| list.items.len;
+    if (total <= next) return;
+    try w.print("\nand {d} more: ", .{total - next});
+    if (skip == null) return w.print("page(&{s}, {d})", .{ v.name, next });
+    try w.print("blaze eval --skip {d} ", .{next});
+    if (source.len > 1024) return w.writeAll("-");
+    for (source) |c| if (std.ascii.isControl(c)) return w.writeAll("-");
+    try w.writeByte('\'');
+    for (source) |c| if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    try w.writeByte('\'');
+}
+
+test "page calls resume after the last item shown" {
+    const t = std.testing;
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    const v: e.Value = .{ .name = "r4", .ty = "List", .sample = .{ .List = .{ .items = &.{.{ .Number = "1" }}, .len = 4 } } };
+    try value(&out.writer, v, null, "");
+    try t.expectEqualStrings("[1]\nand 3 more: page(&r4, 1)", out.written());
+    try value(&out.writer, v, 2, "numbers()");
+    try t.expect(std.mem.endsWith(u8, out.written(), "[1]\nand 1 more: blaze eval --skip 3 'numbers()'"));
+}
+
 fn sample(w: *Writer, s: e.Sample, nested: bool) Writer.Error!void {
     switch (s) {
         .Unit => try w.writeAll("()"),
@@ -198,11 +242,11 @@ fn sample(w: *Writer, s: e.Sample, nested: bool) Writer.Error!void {
         .List => |l| {
             try w.writeByte('[');
             for (l.items, 0..) |item, i| {
-                if (i != 0) try w.writeAll(", ");
+                if (i != 0) try w.writeAll(if (!nested and item == .Record) ",\n " else ", ");
                 try sample(w, item, true);
             }
             if (l.len) |n| {
-                if (l.items.len < n) try w.print(" … ({d} total)", .{n});
+                if (nested and l.items.len < n) try w.print(" … ({d} total)", .{n});
             } else try w.writeAll(" …");
             try w.writeByte(']');
         },

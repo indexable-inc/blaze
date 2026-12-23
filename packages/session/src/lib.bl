@@ -3,7 +3,7 @@
 extern crate alloc;
 mod describe;
 mod owned;
-pub use describe::sample_list;
+pub use describe::{page, sample_list};
 mod wire;
 pub use wire::{Wire, WireError, decode, encode};
 mod event;
@@ -24,3 +24,5 @@ pub use session_store as code;
 
 #[cfg(test)]
 mod fixtures;
+
+mod rows;

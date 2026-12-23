@@ -6,7 +6,6 @@ const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const outlives = @import("../types/outlives.zig");
-const witness = @import("../types/witness.zig");
 const evidence = @import("outlives.zig");
 const overlap = @import("coherence.zig");
 const subtype = @import("subtype.zig");
@@ -119,13 +118,8 @@ fn Compare(comptime Q: type) type {
             const g = try q.generics(c.member);
             const own = q.types.items(try q.identity(c.member))[g.start..];
             const subst = try types.solve.concat(q.types, q.types.items(c.trait_args), own);
-            var given = tys[0];
+            const given = tys[0];
             var wanted = try types.fold.subst(q.types, tys[1], subst);
-            if (witness.named(q, c.projections.owner)) {
-                // Only what converts freely may differ from the trait's view, `Self via W`.
-                wanted = try witness.free(q.types, try c.projections.visit(wanted));
-                given = try witness.free(q.types, try c.projections.visit(given));
-            }
             if (given == wanted) return null;
             wanted = try c.projections.visit(wanted);
             if (given == wanted) return null;

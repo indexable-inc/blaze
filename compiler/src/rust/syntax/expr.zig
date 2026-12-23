@@ -81,6 +81,7 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
     lhs = try wrap(p, at, outer, try postfix(p, start, lhs));
     var last: u8 = 0;
     while (true) {
+        if (p.tag() == .pipe and p.peek(1) == .gt and p.tokens.touchesNext(p.pos)) return p.fail("use a method call instead of `|>`");
         const is_pattern = p.tag() == .ident and p.word("is") and modes(p);
         const o: Op = if (is_pattern) .{ .prec = comparison_prec } else if (atDefault(p)) .{ .prec = default_prec } else ops[@backingInt(p.tag())];
         if (o.prec == 0 or o.prec < m) return lhs;

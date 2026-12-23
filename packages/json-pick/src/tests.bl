@@ -1,0 +1,57 @@
+use blaze_own::{Alloc, Erased};
+
+use crate::{Picked, Picker, Paths};
+
+/// What stands at each of `paths` (`a.b`, or nothing for the whole value) in `text`, and where the value ends.
+fn pick(paths: [&str], text: &str, alloc: Alloc<'_>) -> (Option<usize>, std::vec::Vec<std::string::String>) {
+    let mut tree = Paths::new_in(alloc);
+    for &path in paths {
+        let keys: std::vec::Vec<&str> = path.split_terminator('.').collect();
+        tree.add(&keys);
+    }
+    let mut slots = [Picked::Missing; 8];
+    let slots = slots.get_mut(..tree.len()).unwrap();
+    let end = Picker::new_in(&tree, 4, alloc).pick(text, 0, mut slots);
+    let said = slots.iter().map(|slot| match slot {
+        Picked::Missing => "-".to_string(),
+        Picked::Found { text, plain } => format!("{text}{}", if plain { "" } else { "*" }),
+        Picked::Blocked { by, keys } => format!("{by} blocks at {keys}"),
+    });
+    (end, said.collect())
+}
+
+fn picks(paths: [&str], text: &str, want: [&str]) {
+    let heap = Erased::new(std::alloc::Global);
+    let (end, got) = pick(paths, text, heap.handle());
+    assert_eq!(got, want, "{text}");
+    assert_eq!(end, Some(text.trim_end().len()), "{text}");
+}
+
+#[test]
+fn values_come_out_as_they_are_spelled() {
+    picks(&["a", "b.c"], r#" { "x" : [1,{"a":2}] , "a" : 1.50e+3, "b":{"c":"q\n","d":null}} "#, &["1.50e+3", r#""q\n"*"#]);
+    picks(&["a"], "{\"a\":[1, {\"b\":[]}]}", &["[1, {\"b\":[]}]"]);
+    picks(&[""], " [true,false,null]", &["[true,false,null]"]);
+}
+
+#[test]
+fn the_last_of_two_equal_keys_counts() {
+    picks(&["a", "a.b"], r#"{"a":{"b":1},"a":{"c":2}}"#, &[r#"{"c":2}"#, "-"]);
+    picks(&["a"], r#"{"\u0061":1}"#, &["1"]);
+}
+
+#[test]
+fn a_value_that_has_no_keys_blocks_the_path() {
+    picks(&["a.b.c"], r#"{"a":{"b":7}}"#, &["7 blocks at 2"]);
+    picks(&["a.b"], r#"{"a":null}"#, &["-"]);
+    picks(&["a.b"], "[1]", &["[1] blocks at 0"]);
+}
+
+#[test]
+fn what_is_no_json_is_refused() {
+    let heap = Erased::new(std::alloc::Global);
+    for text in ["", "{", "[1,]", "{\"a\"}", "{\"a\":1,}", "01", "1.", "-", "+1", "tru", "\"a", "\"\n\"", "\"\\q\"", "[1}", "{\"a\":[}", "[[[[[1]]]]]", "\"\\ud800\""] {
+        let (end, _) = pick(&["a"], text, heap.handle());
+        assert_eq!(end, None, "{text}");
+    }
+}

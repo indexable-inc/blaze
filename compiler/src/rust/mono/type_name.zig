@@ -164,7 +164,7 @@ pub fn Printer(comptime Queue: type) type {
                     if (p.ts.tag(pred.term()) == .exists_trait) break p.ts.get(pred.term()).exists_trait.trait;
                 } else null,
                 inline .array, .slice => |x| p.characteristic(x.elem),
-                inline .ref, .ptr, .pattern, .via => |x| p.characteristic(x.ty),
+                inline .ref, .ptr, .pattern => |x| p.characteristic(x.ty),
                 .tuple => |x| for (p.ts.items(x.elems)) |e| {
                     if (try p.characteristic(e.term())) |d| break d;
                 } else null,
@@ -236,11 +236,6 @@ pub fn Printer(comptime Queue: type) type {
                     try w.writeAll("dyn ");
                     try p.object(p.ts.items(x.preds));
                     if (bound) try w.writeAll(" + '_)");
-                },
-                .via => |x| {
-                    try p.term(x.ty);
-                    try w.writeAll(" via ");
-                    try w.writeAll(q.text(q.name(x.witness)));
                 },
                 .param => try w.writeByte('_'),
                 .re_static, .re_erased, .re_param, .re_bound => try w.writeAll("'_"),

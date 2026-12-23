@@ -409,7 +409,7 @@ fn Builder(comptime Names: type) type {
                         }
                         break :blk .{ .ty = try b.tyNode(n) };
                     },
-                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_via, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
+                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
                     else => return error.GenericArguments,
                 };
             }
@@ -1082,16 +1082,9 @@ fn Builder(comptime Names: type) type {
         fn with(b: *B, i: I, x: @FieldType(t.Node, "expr_with")) Error!E {
             const tr = b.tree();
             const nodes = tr.list(x.entries);
-            const scope = try b.a.create(h.With);
-            const witnesses = try b.a.alloc(ids.Def, nodes.len);
             const values = try b.a.alloc(h.Local, nodes.len);
             const list = try b.a.alloc(h.Stmt, nodes.len);
-            var n: usize = 0;
-            for (nodes, 0..) |node, j| if (tr.tag(node) == .path) {
-                const r = try b.lookup(node);
-                if (r.unresolved != 0 or r.res != .def) return error.UnresolvedPath;
-                witnesses[j - n] = r.res.def;
-            } else {
+            for (nodes, 0..) |node, n| {
                 const s = tr.as(.stmt_let, node);
                 const init = try b.expr(s.init);
                 const pat_ = try b.pat(s.pat, .{});
@@ -1099,16 +1092,14 @@ fn Builder(comptime Names: type) type {
                 if (b.pats.items[@backingInt(pat_)] != .bind) return error.PatternSyntax;
                 values[n] = b.pats.items[@backingInt(pat_)].bind.local;
                 list[n] = .{ .let = .{ .pat = pat_, .ty = .none, .init = .of(init), .else_ = .none } };
-                n += 1;
-            };
+            }
             const outer = b.given;
-            if (n != 0) b.given = .{ .parent = if (outer) |*o| o else null, .values = values[0..n], .depth = if (outer) |o| o.depth + 1 else 0 };
+            b.given = .{ .parent = if (outer) |*o| o else null, .values = values, .depth = if (outer) |o| o.depth + 1 else 0 };
             const body = try b.expr(x.body);
             b.given = outer;
-            scope.* = .{ .witnesses = witnesses[0 .. nodes.len - n], .values = values[0..n] };
-            const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(n));
-            @memcpy(b.stmts.items[start..][0..n], list[0..n]);
-            return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(n) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = scope } });
+            const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(nodes.len));
+            @memcpy(b.stmts.items[start..][0..nodes.len], list);
+            return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(nodes.len) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = true } });
         }
         fn interpolation(b: *B, i: I, condition: bool) Error!E {
             const literal = b.placeOf(i);

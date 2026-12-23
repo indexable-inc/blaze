@@ -115,7 +115,7 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr, look: Look = .moves },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource, look: Look = .moves },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { record_update: bool = false, stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
+    block: struct { record_update: bool = false, stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: bool = false },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },
@@ -158,9 +158,6 @@ pub const Node = union(enum) {
 
 /// `value` is a `local` that only `check` can make part of `call`.
 pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
-
-/// What a `with` block puts in scope for its tail; its bindings are the statements before.
-pub const With = struct { witnesses: []const Def, values: []const Local };
 
 /// How a pattern takes the place it is matched with: apart, or by a shared or unique reference to each part that it names.
 pub const Look = enum { moves, looks, changes };

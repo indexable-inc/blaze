@@ -65,6 +65,7 @@ mod plant;
 #[cfg(not(blaze_stage0_rustc))]
 pub mod pointer;
 pub mod reflect;
+mod tell;
 mod traits;
 mod std_types;
 mod value;
@@ -110,6 +111,7 @@ pub use map::{Map, Taken};
 pub use plant::DataPlant;
 pub use path::{At, Cursor, Extra, Fields, Shape, ShapeError, Step, write_step};
 pub use reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
+pub use tell::{Sink, Tell};
 pub use traits::{FromValue, ToValue};
 pub use value::{Int, Kind, Value};
 pub use walk::{Build, Order, Visit, Walk};

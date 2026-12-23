@@ -123,7 +123,7 @@ fn expectSignature(edition: Edition, source: []const u8, expected: []const u8) !
     defer arena.deinit();
     const a = arena.allocator();
     const text = try std.mem.concat(a, u8, &.{ modesLang, "struct X; type Number=u32; trait Tr{} ", source, " type Expected=", expected, ";" });
-    var db = try ModesInput.database(a, edition, text);
+    var db = try ModesInput.database(a, edition, try @import("../../syntax/spelled.zig").spelled(a, edition, text));
     var q = db.worker(a, 0);
     errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
@@ -141,7 +141,7 @@ fn expectSignature(edition: Edition, source: []const u8, expected: []const u8) !
 }
 
 test "rust.items modes parameter and result signatures" {
-    const p = "struct P { text:&str } ";
+    const p = "type P(text:&str) ";
     for ([_][2][]const u8{
         .{ "fn f(a:X,mut b:X,move c:X,move mut d:X){}", "fn(&X,&mut X,X,X)" },
         .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:extern \"C\" fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,extern \"C\" fn(X))" },
@@ -149,7 +149,7 @@ test "rust.items modes parameter and result signatures" {
         .{ "fn f(a:Number, mut b:u8, c:(X,X)){}", "fn(&u32,&mut u8,&(X,X))" },
         .{ "fn f(a:str,b:[u8],c:dyn Tr){}", "fn(&str,&[u8],&dyn Tr)" },
         .{ "extern \"C\" fn f(x:X){}", "extern \"C\" fn(X)" },
-        .{ "struct Pin<T>(T); impl X{fn f(self:Pin<&mut Self>,x:X)->&X{loop{}}}", "for<'a,'b> fn(Pin<&'a mut X>,&'b X)->&'a X" },
+        .{ "type Pin<T>(T) impl X{fn f(self:Pin<&mut Self>,x:X)->&X{loop{}}}", "for<'a,'b> fn(Pin<&'a mut X>,&'b X)->&'a X" },
         .{ "impl X{fn f(self,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
         .{ "impl X{fn f(mut self,x:X)->&X from self{loop{}}}", "for<'a,'b> fn(&'a mut X,&'b X)->&'a X" },
         .{ "impl X{fn f(self,x:X)->&X from x{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'b X" },
@@ -159,7 +159,7 @@ test "rust.items modes parameter and result signatures" {
         .{ "fn f(a:X,b:X)->&X from a{loop{}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
         .{ "fn f(a:X,b:X,c:X)->&X from a,c{loop{}}", "for<'a,'b> fn(&'a X,&'b X,&'a X)->&'a X" },
         .{ p ++ "fn f(a:str,b:str)->P{loop{}}", "for<'a> fn(&'a str,&'a str)->P<'a>" },
-        .{ "struct D<'a>{s:&'a str} fn f(a:D<'_>)->&str from a.s{loop{}}", "for<'a,'b> fn(&'a D<'b>)->&'b str" },
+        .{ "type D<'a>(s:&'a str) fn f(a:D<'_>)->&str from a.s{loop{}}", "for<'a,'b> fn(&'a D<'b>)->&'b str" },
         .{ p ++ "fn f(a:P,b:&str)->&str{loop{}}", "for<'a,'b> fn(&'a P<'b>,&'a str)->&'a str" },
         .{ p ++ "fn f(move a:P<'_>,move b:P)->&str{loop{}}", "for<'a> fn(P<'a>,P<'a>)->&'a str" },
         .{ "fn f(move pair:(&str,u8),other:X)->&str from pair{loop{}}", "for<'a,'b> fn((&'a str,u8),&'b X)->&'a str" },
@@ -176,7 +176,7 @@ test "rust.items modes trait method agrees with a Rust trait and an opaque input
     defer arena.deinit();
     const a = arena.allocator();
     var db = try ModesInput.database(a, .blaze2027, modesLang ++
-        \\struct X;
+        \\type X()
         \\impl dep::Compare for X { fn cmp(self,other:Self)->u8{0} }
         \\trait Local { fn cmp(self,other:Self)->u8; }
         \\trait Tr{}
@@ -222,10 +222,10 @@ test "rust.items modes hidden region precedes type parameters and survives const
     defer arena.deinit();
     const a = arena.allocator();
     var db = try ModesInput.database(a, .blaze2027, modesLang ++
-        \\struct Parser { text:&str, tail:&str }
-        \\struct Wrapper(Parser<'_>);
-        \\struct P<T>{x:&T}
-        \\enum E { One(&str), Two(&str) }
+        \\type Parser(text:&str, tail:&str)
+        \\type Wrapper(Parser<'_>)
+        \\type P<T>(x:&T)
+        \\type E { One(&str) | Two(&str) }
         \\union U { text:&str }
         \\impl Parser { fn word(mut self)->&str from self.text {loop{}} }
         \\trait Tr {}
