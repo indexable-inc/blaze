@@ -9,6 +9,7 @@ const licm = @import("licm.zig");
 const sroa = @import("sroa.zig");
 const optimizePass = @import("pass.zig").optimizePass;
 const runs = @import("passes.zig").runs;
+const Before = @import("honest.zig").Before;
 
 pub const OptLevel = enum { dev, release };
 
@@ -76,9 +77,12 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (try passes.select()) try passes.narrow(5);
     const loops = try passes.loops();
     const cheaper = to.last and try passes.divisions();
+    passes.begin();
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
-    try passes.done("licm");
+    try passes.done("licm", moved);
+    passes.begin();
     const told = to.last and forget(func);
+    try passes.before.check(func, "forget", told);
     if (moved or loops or cheaper or told) try passes.scalar();
     return passes.stats;
 }
@@ -110,9 +114,15 @@ const Passes = struct {
     layout: bool,
     trace: ?*Trace,
     stats: OptStats = .{},
+    before: Before = undefined,
 
-    /// The worker's memory is free again.
-    fn done(p: *Passes, name: []const u8) !void {
+    fn begin(p: *Passes) void {
+        p.before = .of(p.func);
+    }
+
+    /// `changed` is what the pass says of itself. The worker's memory is free again.
+    fn done(p: *Passes, name: []const u8, changed: bool) !void {
+        try p.before.check(p.func, name, changed);
         if (p.trace) |t| try t.record(p.func, name);
         p.scratch.reset();
     }
@@ -124,13 +134,19 @@ const Passes = struct {
 
     fn blocks(p: *Passes) !bool {
         defer p.scratch.reset();
-        return cfg.simplify(p.allocator, p.func, p.scratch.allocator(), p.trace);
+        p.begin();
+        const changed = try cfg.simplify(p.allocator, p.func, p.scratch.allocator(), p.trace);
+        try p.before.check(p.func, "cfg", changed);
+        return changed;
     }
 
     fn slots(p: *Passes) !bool {
         defer p.scratch.reset();
         if (!runs(.slots)) return false;
-        return sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
+        p.begin();
+        const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
+        try p.before.check(p.func, "sroa", changed);
+        return changed;
     }
 
     fn hasSlots(p: *const Passes) bool {
@@ -139,17 +155,19 @@ const Passes = struct {
 
     /// Known kernels, then values, blocks and stack slots for the first time.
     fn straighten(p: *Passes) !void {
-        if (runs(.loop_kernels)) p.stats.strength_reduced += try @import("loop_egraph.zig").run(p.scratch.allocator(), p.func, p.callees);
-        try p.done("loop_egraph");
-        if (runs(.vector_maps)) _ = @import("autovec.zig").run(p.func);
-        try p.done("autovec");
+        p.begin();
+        const kernels = if (runs(.loop_kernels)) try @import("loop_egraph.zig").run(p.scratch.allocator(), p.func, p.callees) else 0;
+        try p.done("loop_egraph", kernels != 0);
+        p.stats.strength_reduced += kernels;
+        p.begin();
+        const mapped = runs(.vector_maps) and @import("autovec.zig").run(p.func);
+        try p.done("autovec", mapped);
         if (p.func.insts.len > 32768) {
             p.stats.merge(try optimizePass(.dev, p.allocator, p.func, p.scratch.allocator(), p.callees, false, p.trace));
             p.scratch.reset();
         }
         try p.scalar();
-        if (runs(.diamonds)) _ = try @import("fast_math.zig").selectDiamonds(p.allocator, p.func);
-        try p.done("fast_math");
+        _ = try p.diamonds();
         const joined = try p.blocks();
         // Seven shift/OR pairs plus a block and terminator need at least
         // 16 ops. Smaller bodies can only benefit from stack forwarding.
@@ -168,8 +186,9 @@ const Passes = struct {
         if (!runs(.facts)) return;
         var moved = false;
         for (0..limit) |_| {
+            p.begin();
             const changed = try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), false);
-            try p.done("flow");
+            try p.done("flow", changed);
             if (!changed) {
                 // Ways that no longer meet leave one load above the other, and then the same tests of both words.
                 if (!moved or !try p.loads()) return;
@@ -187,50 +206,59 @@ const Passes = struct {
     }
 
     fn loads(p: *Passes) !bool {
+        p.begin();
         const known = runs(.loads) and try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
-        try p.done("loads");
+        try p.done("loads", known);
         return known;
     }
 
-    fn select(p: *Passes) !bool {
+    fn diamonds(p: *Passes) !bool {
+        p.begin();
         const found = runs(.diamonds) and try @import("fast_math.zig").selectDiamonds(p.allocator, p.func);
-        try p.done("fast_math");
-        if (!found) return false;
+        try p.done("fast_math", found);
+        return found;
+    }
+
+    fn select(p: *Passes) !bool {
+        if (!try p.diamonds()) return false;
         _ = try p.blocks();
         try p.scalar();
         return true;
     }
 
     fn loops(p: *Passes) !bool {
-        var changed = runs(.private_layout) and try @import("private_layout.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("private_layout");
-        if (p.func.blocks.items.len < 4) return changed;
-        if (runs(.periodic) and try @import("periodic.zig").runWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees)) {
-            try p.done("periodic");
+        p.begin();
+        const laid = runs(.private_layout) and try @import("private_layout.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("private_layout", laid);
+        if (p.func.blocks.items.len < 4) return laid;
+        p.begin();
+        const repeated = runs(.periodic) and try @import("periodic.zig").runWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
+        try p.done("periodic", repeated);
+        if (repeated) {
             try p.scalar();
             _ = try p.select();
-            changed = true;
         }
-        p.scratch.reset();
-        changed = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator()) or changed;
-        try p.done("autovec");
-        if (runs(.joined_checks) and try @import("checked.zig").run(p.allocator, p.func, p.scratch.allocator())) {
-            try p.done("checked");
-            try p.scalar();
-            changed = true;
-        }
-        p.scratch.reset();
-        changed = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator()) or changed;
-        try p.done("scev");
-        return changed;
+        p.begin();
+        const unrolled = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator());
+        try p.done("autovec", unrolled);
+        p.begin();
+        const joined = runs(.joined_checks) and try @import("checked.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("checked", joined);
+        if (joined) try p.scalar();
+        p.begin();
+        const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("scev", evolved);
+        return laid or repeated or unrolled or joined or evolved;
     }
 
     fn divisions(p: *Passes) !bool {
         if (!runs(.divisions)) return false;
+        p.begin();
         const smaller = runs(.facts) and try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), true);
-        try p.done("flow");
+        try p.done("flow", smaller);
+        p.begin();
         const reduced = try @import("fast_math.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("fast_math");
+        try p.done("fast_math", reduced != 0);
         p.stats.strength_reduced += reduced;
         return smaller or reduced != 0;
     }
