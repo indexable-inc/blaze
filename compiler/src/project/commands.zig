@@ -993,8 +993,8 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
 }
 
 fn importSamples(a: A, io: Io, file: S, captured: S) !S {
-    const path = try std.mem.concat(a, u8, &.{ file, ".sample-map" });
-    const map = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(samples.max_bytes));
+    const map_file = try std.mem.concat(a, u8, &.{ file, ".sample-map" });
+    const map = try Io.Dir.cwd().readFileAlloc(io, map_file, a, .limited(samples.max_bytes));
     return @import("sample_report.zig").convert(a, map, captured);
 }
 
@@ -1217,8 +1217,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             },
         };
         for ([_]S{ "live-samples", "test-samples", "run-samples" }) |name| {
-            const path = try std.fs.path.join(a, &.{ o.dir, ".blaze", name });
-            const window = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(samples.max_bytes)) catch continue;
+            const sample_file = try std.fs.path.join(a, &.{ o.dir, ".blaze", name });
+            const window = Io.Dir.cwd().readFileAlloc(io, sample_file, a, .limited(samples.max_bytes)) catch continue;
             optimization.counts = if (optimization.counts) |manual| try std.mem.concat(a, u8, &.{ manual, "\n", window }) else window;
         }
         optimization.project_samples = optimization.counts != null;
