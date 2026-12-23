@@ -147,7 +147,7 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
         .direct => |callee| {
             const patch_idx: u32 = @intCast(self.code.items.len);
             try self.code.append(self.allocator, enc.NOP);
-            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
+            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee, .site = i });
         },
     }
     if (self.func.unwinds(i)) {

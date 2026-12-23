@@ -130,7 +130,7 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { trait_failure: ?[]const u8 = null, proven_law: bool = false, expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
+const In = struct { sampled_bound: bool = false, trait_failure: ?[]const u8 = null, proven_law: bool = false, expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
     const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;
@@ -210,13 +210,22 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const checked = try rust.body.stored.run(a, ts, &q, owner, &answers);
     const body = checked.h;
     const out = checked.t;
+    if (in.sampled_bound) {
+        const answer = try rust.flow.contracts.ask(&q, owner);
+        try std.testing.expectEqual(1, answer.findings.len);
+        const f = answer.findings[0];
+        try std.testing.expectEqual(.tested, f.state());
+        try std.testing.expectEqual(256, f.tried);
+        try std.testing.expect(!answer.proved(0));
+        try std.testing.expectEqual(0, answer.bounds.len);
+    }
     if (in.proven_law) {
-        const findings = (try @import("../flow/contracts.zig").ask(&q, owner)).findings;
+        const findings = (try rust.flow.contracts.ask(&q, owner)).findings;
         try std.testing.expectEqual(1, findings.len);
         try std.testing.expect(findings[0].law and findings[0].evidence().?.permitsRewrite());
     }
     if (in.expected_failure) |call| {
-        const findings = (try @import("../flow/contracts.zig").ask(&q, owner)).findings;
+        const findings = (try rust.flow.contracts.ask(&q, owner)).findings;
         try std.testing.expectEqual(1, findings.len);
         try std.testing.expectEqualStrings(call, findings[0].call);
     }
@@ -3090,6 +3099,21 @@ test "rust.flow Blaze calls a Rust async function or method for its output" {
         const result = try told(run(.flow, .{ .edition = .blaze2027, .dep = library }, source));
         try std.testing.expect(result.accepted);
     }
+}
+
+test "rust.calls labels must name the corresponding parameter" {
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "fn take(value: u8, r#for: u8) {} #[lang=\"sized\"] trait Sized {}" };
+    cases.row("fn f(){take(1, for: 2)}", null);
+    cases.row("fn f(){take(1, value: 2)}", error.DuplicateRecordField);
+    cases.row("fn f(){take(1, unknown: 2)}", error.UnknownParameter);
+    try cases.end();
+}
+
+test "rust.contracts a sampled scalar bound keeps the guard and exports no caller fact" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .sampled_bound = true },
+        \\#[blaze::ensures(|out| *out < 3)]
+        \\fn f(x: u32) -> u32 { if x == 0 { 1 } else { 2 } }
+    ));
 }
 
 test "rust.contracts search respects requirements and distinguishes a sample from a proof" {

@@ -481,6 +481,11 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         @memset(changes[before..module.functions.items.len], true);
     }
     // Charge stack space to the final caller, after all inlining.
-    for (module.functions.items) |*f| sroa.promoteLocal(f, module.functions.items);
+    for (module.functions.items, 0..) |*f, i| {
+        sroa.promoteLocal(f, module.functions.items);
+        var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer local.deinit();
+        if (try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
+    }
     return total;
 }
