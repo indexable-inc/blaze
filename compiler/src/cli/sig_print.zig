@@ -48,7 +48,8 @@ pub fn describe(a: A, dir: S, q: *Worker, d: Def) !Record {
     const fun = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
     const sig = if (fun) try q.signature(d) else null;
     var rust: W.Allocating = .init(a);
-    const p: Printer = .{ .q = q, .d = d, .w = &rust.writer, .names = try Names.init(a, q, g, if (sig) |s| s.regions else 0) };
+    var p: Printer = .{ .q = q, .d = d, .w = &rust.writer, .names = try Names.init(a, q, g, if (sig) |s| s.regions else 0) };
+    if (c.options.edition == .blaze2027) try p.qualify(a);
     var rec: Record = .{ .file = try paths.shown(a, dir, spot.file), .line = spot.line(), .rust = "" };
     if (sig) |s| {
         try p.function(s);
@@ -75,6 +76,7 @@ const Names = struct {
     outer: ?*const Names = null,
     failure: *?anyerror,
     opaque_depth: u32 = 0,
+    qualified: std.AutoHashMapUnmanaged(Def, ids.Symbol) = .empty,
 
     fn init(a: A, q: *Worker, g: *const query.Generics, late: u32) !Names {
         const early = try a.alloc(usize, g.count());
@@ -127,7 +129,7 @@ const Names = struct {
         return s.q.text(sym);
     }
     pub fn name(s: Names, d: Def) ids.Symbol {
-        return s.q.name(d);
+        return s.qualified.get(d) orelse s.q.name(d);
     }
     pub fn parent(s: Names, d: Def) ?Def {
         return s.q.parent(d);
@@ -164,6 +166,36 @@ const Printer = struct {
     d: Def,
     w: *W,
     names: Names,
+    tokens: std.AutoHashMapUnmanaged(u32, S) = .empty,
+
+    fn qualify(p: *Printer, a: A) !void {
+        const c = p.q.db.crates[p.d.crate];
+        const buffer = p.q.bufferOf(p.d);
+        var it = c.found_paths.iterator();
+        while (it.next()) |entry| {
+            const at = entry.key_ptr.*;
+            const owner = c.owners.get(at) orelse continue;
+            if (owner != p.d and p.q.parent(owner) != p.d) continue;
+            const t = c.ast(at.buffer);
+            if (t.tag(at.node) != .path) continue;
+            const segments = t.list(t.as(.path, at.node).segments);
+            const path = entry.value_ptr.*;
+            if (at.buffer == buffer) try p.tokens.put(a, @backingInt(t.token(segments[0])), path);
+            const r = c.path(at) orelse continue;
+            if (r.res != .def or segments.len <= r.unresolved) continue;
+            const rest = segments[1 .. segments.len - r.unresolved];
+            var full: W.Allocating = .init(a);
+            if (rest.len != 0) {
+                try full.writer.writeAll(path);
+                for (rest) |segment| try full.writer.print("::{s}", .{c.view(at.buffer).word(@backingInt(t.token(segment)))});
+            }
+            const spelling_ = if (rest.len == 0) path else full.written();
+            // Two spellings may have lowered to the same type.
+            const hit = try p.names.qualified.getOrPut(a, r.res.def);
+            if (!hit.found_existing or std.mem.lessThan(u8, spelling_, p.q.text(hit.value_ptr.*)))
+                hit.value_ptr.* = try p.q.symbol(spelling_);
+        }
+    }
 
     fn term(p: Printer, t: ty.Term) !void {
         show.write(p.w, p.q.types, p.names, t) catch |err| return p.names.failure.* orelse err;
@@ -176,6 +208,10 @@ const Printer = struct {
         for (start..end) |at| {
             const i: u32 = @intCast(at);
             if (i != start and !v.adjacent(i - 1)) try w.writeByte(' ');
+            if (d == p.d) if (p.tokens.get(i)) |path| {
+                try w.writeAll(path);
+                continue;
+            };
             if (v.tokens.tags[i] == .raw_ident) try w.writeAll("r#");
             try w.writeAll(v.word(i));
         }
