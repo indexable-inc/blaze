@@ -13,7 +13,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 - `compiler/` native Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
 - `crates/blaze-std` exports bstd from `crates/blaze-*`. Older Rust compiler in `crates/` ships releases and runs scripts.
-- `library/` vendored Rust std. Regenerate digest after edits.
+- We ship our own std. Native compiler: official Rust source + `compiler/library.patch` (lines added only). Older compiler: `library/`, a full copy; regenerate its digest after edits. Public API stays Rust's; what is inside is ours to change.
 
 ## Never
 
@@ -27,7 +27,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 - In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
 - `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
 - Mac `dev zig-fast` once, then `dev fast test FILTER...`. Elsewhere or aarch64 codegen use `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Ordinary PRs test Linux x64. Platform changes, main and manual runs test all four systems. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
+- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Ordinary PRs test Linux x64. Add `ci:windows`, `ci:macos`, `ci:linux-arm64` or `ci:all` for more. Platform changes, main and manual runs test all four systems. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
 
 ## Work
 
@@ -64,4 +64,5 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Reply
 
+A question → answer it in the first sentence, plainly (yes, no, the fact), then only what it needs. The user is right about the main point → say so first; do not open with an exception or a detail. No table, code or history unless asked or shorter than words. Explain by what the user sees, not by how it is built.
 Failures and unfinished first, then what changed and why. Never claim skipped work passed. 3–6 plain lines. Timings 🔅 warm / 🧊 cold + cores. No other emoji, hashes or internal names.
