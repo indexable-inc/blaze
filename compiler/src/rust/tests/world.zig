@@ -19,6 +19,7 @@ fn read(_: std.mem.Allocator, file: S) !S {
 /// One `blaze world`, with what it leaves for the next.
 const Run = struct {
     text: S,
+    named_edits: usize,
     left: []align(16) const u8,
     /// Bodies' heads, bodies and functions that were read.
     made: [3]usize,
@@ -54,7 +55,11 @@ const Run = struct {
         try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
         const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
         @memcpy(left, past.left orelse past.bytes);
-        return .{ .text = to.written(), .left = left, .made = w.made orelse @splat(0) };
+        var named_edits: usize = 0;
+        for (w.facts) |fact| if (fact.name == .named_arguments) {
+            if (try w.nameArguments(mem, fact.owner)) |fix| named_edits += fix.edits.len;
+        };
+        return .{ .text = to.written(), .named_edits = named_edits, .left = left, .made = w.made orelse @splat(0) };
     }
 };
 
@@ -1046,4 +1051,13 @@ test "rust.world ambiguous literals ask once at the function" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::point"), "named_arguments @point"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::flag"), "named_arguments @flag"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try r.facts(a, "crate::other"), "named_arguments"));
+}
+
+test "rust.world naming parameters edits every call or none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++ "fn point(x:i32,y:i32){} fn run(){point(1,2);point(3,4);}";
+    try std.testing.expectEqual(8, (try Run.inEdition(a, src, null, .blaze)).named_edits);
+    try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
 }
