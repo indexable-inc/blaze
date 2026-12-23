@@ -51,16 +51,16 @@ with blaze's error.
 
 ## What works today
 
-The installer gives `0.20261222.0`. On 22 December 2026 we installed it on clean machines and ran it:
+Every release is installed on clean machines and must pass this before the installer gives it to anyone:
 
 | | macOS, Apple silicon | Linux, ARM64 and x86-64 |
 |---|---|---|
 | a new program: `blaze check`, `run`, `build -o app` and `test` | passes | passes |
-| ripgrep 14.1.1: `blaze check` | passes | fails |
-| ripgrep 14.1.1: `blaze run` | passes | fails |
+| ripgrep 14.1.1: `blaze check`, `build` and `run` | passes | passes |
+| ripgrep 14.1.1: `blaze test`, its own tests | passes | passes |
 
-ripgrep fails on Linux because blaze does not run native build scripts there yet. Expect that of each project with a
-dependency that has such a script, `serde` for example. We did not run ripgrep's own tests with this release.
+On Linux, build scripts and procedural macros need Landlock 3, which came with Linux 6.2. On an older kernel blaze runs
+none of them and says so. A build script that starts a tool such as cmake or perl can still fail on every system.
 
 ## The installer
 
@@ -79,7 +79,7 @@ Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 | After `sh -s --` | |
 |---|---|
 | `--minimal` | only the programs: no `PATH` line, completions or manual |
-| `--version 0.20261222.0` | that release instead of the latest |
+| `--version 0.20261222.2` | that release instead of the latest |
 
 ## In GitHub Actions
 

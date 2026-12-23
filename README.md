@@ -37,7 +37,7 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This installs `0.20261222.0`, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
+This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
 
 ## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
 
@@ -49,11 +49,11 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it reuses unaffected checks and reruns only the tests that depend on what changed. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` runs every test each time for now. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
 
 `blaze build -o app` writes a runnable JIT executable.
 
-**What to expect from `0.20261222.0`.** It checks, runs, builds and tests small programs on macOS and on Linux. On macOS it also checks and runs ripgrep 14.1.1. On Linux it cannot yet check or run ripgrep, or any project with a build script that it must run as a native program. [What works today](docs/install.md#what-works-today) has the table.
+**What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
 
 ## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
 
@@ -91,8 +91,8 @@ Agents now write most code, so the whole stack should be built for them. Rust yo
 | Platform | Status | Target |
 | :--- | :--- | :--- |
 | macOS (Apple Silicon) | Released | `aarch64-apple-darwin` |
-| Linux ARM64 | Released, for programs without native build scripts; `blaze test` fails | `aarch64-unknown-linux-gnu` |
-| Linux x86-64 | No release yet | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | Released | `aarch64-unknown-linux-gnu` |
+| Linux x86-64 | Released | `x86_64-unknown-linux-gnu` |
 | Windows x86-64 | [No release yet](https://github.com/indexable-inc/blaze/issues/1389) | `x86_64-pc-windows-msvc` |
 
 <details>
@@ -104,7 +104,7 @@ Agents now write most code, so the whole stack should be built for them. Rust yo
 | **Frontend** | Clean-slate Rust frontend (parse, typeck, borrowck, lints) | `rustc` (pinned nightly) | `rustc` (stable & pinned nightly) |
 | **Codegen & Optimizer** | Custom LLVM-free LIR optimizer & native codegen (`aarch64`, `x86-64`) | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`); per-crate LLVM fallback | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`, `wasm32`); per-crate LLVM fallback |
 | **Execution & Linking** | Lazy JIT + PGO by default (no link step); optional AOT Mach-O / ELF / PE export | Mach-O / ELF `.o` objects linked via `rustc`'s linker | Mach-O / ELF / COFF / Wasm `.o` objects linked via `rustc`'s linker |
-| **Caching & Granularity** | Content-addressed **per-item** store shared across checkouts; reruns only affected checks & tests | Content-addressed **per-crate** store (APFS clones on macOS) + whole-build replay on clean git trees | Content-addressed **per-crate** store (CoW clones on APFS / reflink / ReFS) across checkouts |
+| **Caching & Granularity** | Content-addressed **per-item** store shared across checkouts; repeats only affected checks | Content-addressed **per-crate** store (APFS clones on macOS) + whole-build replay on clean git trees | Content-addressed **per-crate** store (CoW clones on APFS / reflink / ReFS) across checkouts |
 | **Targets & Scope** | macOS arm64 and Linux arm64; optional `bstd` & Rust extensions | macOS & Linux (`aarch64`, `x86-64`, glibc & musl) | macOS, Linux (glibc & musl), Apple mobile, Android, `wasm32`, experimental Windows x64; built-in Cargo workflow tools |
 
 </details>
