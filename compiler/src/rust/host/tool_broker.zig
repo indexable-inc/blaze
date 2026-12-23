@@ -479,7 +479,7 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "outside", error.NativeOutputOutsideOutDir, "t.o" },
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
-        .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -l" },
+        .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -S" },
         .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
         .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {

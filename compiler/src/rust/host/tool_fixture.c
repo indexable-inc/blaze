@@ -154,7 +154,7 @@ int main(int argc, char **argv) {
         if (cc((char *[]){"cc", "-O2", "-g", "-c", "t.c", "-o", a, NULL})) return 1;
         return cc((char *[]){"ar", "cq", b, a, NULL});
     }
-    if (!strcmp(what, "base-refuses")) return cc((char *[]){"sh", "-c", "if ls -l; then :; fi; echo went on", NULL});
+    if (!strcmp(what, "base-refuses")) return cc((char *[]){"sh", "-c", "if ls -S; then :; fi; echo went on", NULL});
     // What configure scripts do: a probe that compiles, runs and is read back, then a header, then make.
     if (!strcmp(what, "base")) return chdir(out) || configure() || cc((char *[]){"sh", "-c",
         "PATH=$0; export PATH\n"
