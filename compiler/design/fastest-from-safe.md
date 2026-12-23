@@ -18,7 +18,7 @@ instructions or a kind of processor, 92 of assembly and 2,405 orders to inline o
 | An index is checked although it cannot be wrong | both | an index belongs to its list, ranges in types, and checks that move out of the loop |
 | Lists with links both ways, graphs, trees with parents | language | links are indexes of a pool that nobody can mix up. No count, no check |
 | A check for overflow keeps a loop from becoming vectors | optimizer | a panic ends the task, so nobody sees which of two came first: check a whole block at its end |
-| Shuffles, masks, carry chains, multiplication without carry, AES | language | each instruction is a safe function with a meaning written in Blaze. The optimizer also finds it from the plain form |
+| Shuffles, masks, carry chains, multiplication without carry, AES | package and optimizer | each instruction is a safe function with a meaning written in Blaze. The optimizer also finds it from the plain form |
 | Vectors as wide as the machine that runs it | both | the width is no number in the source. One body, compiled for each machine, chosen once |
 | Loops that end early: search, parse, compare | both | reading ahead is allowed where it cannot fault, and a text says that some bytes after it may be read |
 | Interpreters and state machines | both | a call in last place never grows the stack, by promise, with the state in registers |
