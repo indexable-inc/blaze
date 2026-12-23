@@ -61,70 +61,11 @@ pub const CS_ALIGN: usize = 16;
 const DYLD_PATH = "/usr/lib/dyld";
 const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
 
-pub const Writer = struct {
-    buf: []u8,
-    pos: usize = 0,
+pub const Writer = parallel_macho.Writer;
+pub const alignUp32 = parallel_macho.alignUp32;
+pub const alignUp64Checked = parallel_macho.alignUp64Checked;
+pub const alignUp64 = parallel_macho.alignUp64;
 
-    pub inline fn u8Byte(self: *Writer, v: u8) void {
-        self.buf[self.pos] = v;
-        self.pos += 1;
-    }
-
-    pub inline fn u16Le(self: *Writer, v: u16) void {
-        std.mem.writeInt(u16, self.buf[self.pos..][0..2], v, .little);
-        self.pos += 2;
-    }
-
-    pub inline fn u32Le(self: *Writer, v: u32) void {
-        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
-        self.pos += 4;
-    }
-
-    pub inline fn u64Le(self: *Writer, v: u64) void {
-        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
-        self.pos += 8;
-    }
-
-    pub inline fn u32Be(self: *Writer, v: u32) void {
-        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .big);
-        self.pos += 4;
-    }
-
-    pub inline fn u64Be(self: *Writer, v: u64) void {
-        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .big);
-        self.pos += 8;
-    }
-
-    pub inline fn bytes(self: *Writer, data: []const u8) void {
-        @memcpy(self.buf[self.pos .. self.pos + data.len], data);
-        self.pos += data.len;
-    }
-
-    pub inline fn fixedName(self: *Writer, name: []const u8) void {
-        std.debug.assert(name.len <= 16);
-        @memcpy(self.buf[self.pos .. self.pos + name.len], name);
-        self.pos += 16;
-    }
-
-    pub inline fn paddedCString(self: *Writer, s: []const u8, total_len: usize) void {
-        std.debug.assert(s.len + 1 <= total_len);
-        @memcpy(self.buf[self.pos .. self.pos + s.len], s);
-        self.pos += total_len;
-    }
-};
-
-pub inline fn alignUp32(v: u32, a: u32) u32 {
-    return (v + a - 1) & ~(a - 1);
-}
-
-pub inline fn alignUp64Checked(v: u64, a: u64) ?u64 {
-    const padded = std.math.add(u64, v, a - 1) catch return null;
-    return padded & ~(a - 1);
-}
-
-pub inline fn alignUp64(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
-}
 // Calculate load command sizes deterministically (all 8-byte aligned).
 const seg_cmd_size: u32 = 72;
 const sect_size: u32 = 80;
@@ -944,4 +885,25 @@ test "rust.code an executable has the program's own segments and more headers th
             try t.expectEqual(std.process.Child.Term{ .exited = status }, result.term);
         }
     }
+}
+
+test "rust.code Mach-O writer preserves field padding and the last aligned offset" {
+    var buf: [26]u8 = @splat(0);
+    var w: Writer = .{ .buf = &buf };
+    w.fixedName("__TEXT");
+    w.paddedCString("dyld", alignUp32(5, 8));
+    w.u16Le(0x1234);
+    try std.testing.expectEqual(buf.len, w.pos);
+    var expected: [26]u8 = @splat(0);
+    @memcpy(expected[0..6], "__TEXT");
+    @memcpy(expected[16..20], "dyld");
+    @memcpy(expected[24..26], "\x34\x12");
+    try std.testing.expectEqualSlices(u8, &expected, &buf);
+
+    const last32 = std.math.maxInt(u32) - 7;
+    const last64 = std.math.maxInt(u64) - 7;
+    try std.testing.expectEqual(last32, alignUp32(last32, 8));
+    try std.testing.expectEqual(last64, alignUp64(last64, 8));
+    try std.testing.expectEqual(@as(?u64, last64), alignUp64Checked(last64, 8));
+    try std.testing.expectEqual(null, alignUp64Checked(last64 + 1, 8));
 }
