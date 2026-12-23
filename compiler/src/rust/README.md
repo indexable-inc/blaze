@@ -26,7 +26,7 @@ Stages, each one a rung of `zig build ladder`
 | flow | typed bodies to a control-flow graph; moves and borrows | `flow/` |
 | code | reachable instances to SSA in `ir/` | `mono/` |
 | run | tests pass; output equals rustc's | `ladder/` |
-| world | a crate to records of its definitions and inferred facts: `blaze world DIR` | `world/` |
+| world | a crate to records of its definitions and inferred facts: `blaze world DIR`; its checked bodies: `blaze world --graphs DIR` | `world/` |
 
 Order, lowest first; a part imports itself and the parts before it, and `zig build check` refuses the rest:
 base files, `syntax`, `package`, `names`, `types`, `layout`, `items`, `body`, `flow`, `code`, `mono`, `host`,
