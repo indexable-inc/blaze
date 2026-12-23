@@ -167,6 +167,7 @@ const Built = struct {
     dir: S = "",
     alone: bool = false,
     programs: @import("settled.zig").Programs = .{},
+    test_plan: ?session.Plan = null,
 };
 
 /// What `load` does beside loading.
@@ -356,6 +357,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
                     how.from.built.dir = dir;
                     how.from.built.alone = file != null;
                     how.from.built.programs = record.built;
+                    if (how.tests) how.from.built.test_plan = ready.plan;
                 }
                 return error.Unchanged;
             },
@@ -1032,28 +1034,44 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
-    var status: u8 = 0;
-    if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
-        if (rows) |result| try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
-        try w.print("not run: `{s}` has its own test harness\n", .{name});
-        status = 2;
-    };
     var with_rows = asked;
     with_rows.build = o;
-    const running = now();
-    const said = try runMade(a, io, made, with_rows, args, w);
-    if (timing()) std.debug.print("us lower {d} native {d} link and write {d} run {d}\n", .{ made.times.lower / 1000, made.times.native / 1000, made.times.write / 1000, (now() - running) / 1000 });
-    return if (status == 0) said else status;
+    return runMade(a, io, made, with_rows, args, w);
 }
 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
+    var status: u8 = 0;
+    if (made.plan) |plan| for (try ownHarnesses(a, plan.units, asked.build.dir)) |name| {
+        if (asked.build.rows) |result| try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
+        try w.print("not run: `{s}` has its own test harness\n", .{name});
+        status = 2;
+    };
+    const running = now();
+    var inventory: ?passed.Inventory = null;
+    if (asked.events) |out| {
+        inventory = passed.Inventory.open(a, io, made.programs, args, out, asked.list) catch |err| {
+            if (err != error.InventoryRequiresNameFilters) return err;
+            try w.writeAll("test inventory accepts only test names and --exact after --\n");
+            return 2;
+        };
+        inventory.?.complete = status == 0;
+    }
+    const said = if (asked.list) 0 else try runSuites(a, io, made, asked, args, w, if (inventory) |*inv| inv else null);
+    if (status == 0) status = said;
+    if (inventory) |*inv| try inv.finish(status, asked.list);
+    if (timing()) std.debug.print("us lower {d} native {d} link and write {d} run {d}\n", .{ made.times.lower / 1000, made.times.native / 1000, made.times.write / 1000, (now() - running) / 1000 });
+    return status;
+}
+
+fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer, inventory: ?*passed.Inventory) !u8 {
     if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
     var status: u8 = 0;
-    for (made.programs) |file| {
+    for (made.programs, 0..) |file, i| {
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
         const guard = try passed.lock(a, io, file);
         defer guard.close(io);
+        if (inventory) |inv| try inv.verify(io, file, i);
         var p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir, asked.build.goal);
         if (asked.why) if (p) |*x| {
             x.why = w;
@@ -1063,7 +1081,10 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         };
         if (p) |x| if (x.left != 0) {
             try w.print("{d} {s} not run in {s}: passed before, and nothing they use has changed (--rerun runs them)\n", .{ x.left, if (x.left == 1) "test" else "tests", std.fs.path.basename(file) });
-            if (x.rest == 0) continue;
+            if (x.rest == 0) {
+                if (inventory) |inv| try inv.report(a, io, file, i, p, null, 0);
+                continue;
+            }
         };
         try w.print("running {s}\n", .{file});
         try w.flush();
@@ -1074,6 +1095,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             try passed.tell(a, io, file, p, folder, &retries);
             const launch = now();
             var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            if (inventory != null and asked.capture == null and !asked.quiet) may.output = Io.File.stderr();
             const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
             if (asked.why) {
                 const why = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "outside" }), a, .limited(1 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
@@ -1092,6 +1114,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
                 try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
             };
             const verdict: u8 = if (retries.failed) 101 else said;
+            if (inventory) |inv| try inv.report(a, io, file, i, p, folder, verdict);
             if (verdict != 0) if (asked.build.rows) |result| try result.add(.{
                 .crate = std.fs.path.basename(file),
                 .file = file,
@@ -1128,6 +1151,9 @@ fn runCaptured(a: A, io: Io, may: *confined.May, folder: S, file: S, args: []con
 /// `blaze test`'s words before `--`: those of a build, and which tests run.
 pub const TestOptions = struct {
     capture: ?*Io.Writer = null,
+    inventory: bool = false,
+    list: bool = false,
+    events: ?*Io.Writer = null,
     build: BuildOptions = .{},
     /// Also those that passed and did not change.
     rerun: bool = false,
@@ -1141,18 +1167,42 @@ pub const TestOptions = struct {
         var o: TestOptions = .{};
         var rest: std.ArrayList(S) = .empty;
         for (args, 0..) |arg, i| {
-            const flag = if (std.mem.eql(u8, arg, "--rerun")) &o.rerun else if (std.mem.eql(u8, arg, "--why")) &o.why else {
+            const flag = if (std.mem.eql(u8, arg, "--rerun"))
+                &o.rerun
+            else if (std.mem.eql(u8, arg, "--why"))
+                &o.why
+            else if (std.mem.eql(u8, arg, "--inventory"))
+                &o.inventory
+            else if (std.mem.eql(u8, arg, "--list"))
+                &o.list
+            else {
                 try rest.append(a, arg);
                 continue;
             };
             if (flag.* or (i != 0 and std.mem.eql(u8, args[i - 1], "--opt"))) return null;
             flag.* = true;
         }
+        if (o.inventory and o.list) return null;
         o.build = BuildOptions.parse(rest.items) orelse return null;
         if (o.build.explain != null or o.build.profile != null or o.build.profile_map != null) return null;
         return o;
     }
 };
+
+test "rust.check test inventory stays out of the executable identity" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = (try TestOptions.parse(a, &.{ "app", "--bin", "unit" })).?;
+    for ([_]S{ "--inventory", "--list" }) |flag| {
+        const opt = (try TestOptions.parse(a, &.{ flag, "app", "--bin", "unit" })).?;
+        try t.expect(opt.inventory != opt.list);
+        try t.expectEqualDeep(plain.build, opt.build);
+        try t.expectEqual(null, try TestOptions.parse(a, &.{ flag, flag }));
+    }
+    try t.expectEqual(null, try TestOptions.parse(a, &.{ "--inventory", "--list" }));
+}
 
 pub const Made = struct {
     status: u8,
@@ -1201,7 +1251,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and o.profile_map == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
-        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
+        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules, .plan = built.test_plan };
         if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
         try notDone(a, w, "built", o.dir, err);
@@ -1316,7 +1366,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             try notDone(a, w, "write", file, err);
             return .{ .status = 2, .library = l.library };
         };
-        if (o.tests) try passed.note(a, io, out, p.tests);
+        if (o.tests) try passed.note(a, io, out, p.tests, if (at < asked) l.package.plan.built[i].?.cases else null);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
     }
@@ -2243,6 +2293,26 @@ test "rust.check a program that uses std runs" {
             if (answer == .gap) std.debug.print("a probe has no answer: {s}\n", .{answer.gap});
             try t.expectEqual(expected, std.meta.activeTag(answer));
         }
+    }
+}
+
+test "rust.check test inventory from a real harness matches a run and a rerun" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out: Io.Writer.Allocating = .init(a);
+    const made = try trial.build("#[test] fn one() {} #[test] #[ignore] fn later() { panic!() }", &out.writer);
+    for ([_]bool{ true, false, false }, [_]bool{ false, false, true }) |list, rerun| {
+        var events: Io.Writer.Allocating = .init(a);
+        errdefer std.debug.print("{s}", .{events.written()});
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .events = &events.writer, .list = list, .rerun = rerun }, &.{}, &out.writer));
+        try t.expectEqual(2, std.mem.count(u8, events.written(), "\"listed\""));
+        try t.expectEqual(@as(usize, if (list) 0 else 2), std.mem.count(u8, events.written(), "\"result\""));
+        try t.expect(std.mem.find(u8, events.written(), "\"complete\":true") != null);
     }
 }
 
