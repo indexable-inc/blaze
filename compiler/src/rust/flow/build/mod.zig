@@ -486,8 +486,12 @@ const Builder = struct {
             if (s.drops(l)) break true;
         } else false;
         std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
+        try s.endReordered(mark, mark + kept, drop, o);
+    }
+    /// Once survivors are below the temporaries, unwind must follow the same order.
+    pub fn endReordered(s: *Builder, mark: usize, survivors: usize, drop: bool, o: O) !void {
         if (drop) try s.rechain(mark, o);
-        try s.end(mark + kept, o);
+        try s.end(survivors, o);
     }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
