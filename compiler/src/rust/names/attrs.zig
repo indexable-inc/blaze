@@ -84,7 +84,10 @@ pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
     return out;
 }
 
+pub const Given = enum { Clone, Debug, PartialEq, Eq, Hash };
+
 pub const Attrs = struct {
+    no_given: std.EnumSet(Given) = .empty,
     transparency: ?Transparency = null,
     places: []const Place = &.{},
     /// Empty until the crate is complete.
@@ -348,6 +351,19 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
+        if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {
+            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or
+                (t.tag(place.node) != .item_struct and t.tag(place.node) != .item_enum))
+                return c.fault(at, .invalid_attribute, "#[blaze::no] requires a struct or enum");
+            const args = tags[start..end];
+            if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
+                return c.fault(at, .invalid_attribute, "expected one trait, as in #[blaze::no(Debug)]");
+            const trait = std.meta.stringToEnum(Given, v.word(start + 1)) orelse
+                return c.fault(at, .invalid_attribute, "#[blaze::no] expects Clone, Debug, PartialEq, Eq or Hash");
+            if (out.no_given.contains(trait)) return c.fault(at, .duplicate, @tagName(trait));
+            out.no_given.insert(trait);
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
         if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "tag") and v.tokens.editionAt(start).isBlaze()) {
             if (path.global != .no or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .variant)
                 return c.fault(at, .invalid_attribute, "#[blaze::tag] requires an enum variant");
