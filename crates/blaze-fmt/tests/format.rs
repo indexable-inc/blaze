@@ -185,7 +185,7 @@ fn what_rustc_rejects_is_refused() {
     assert!(refused);
 }
 
-/// blaze's own rustfmt.toml (`.rustfmt.toml` at the repository's root).
+/// The one layout of blaze's own code.
 const BLAZE_STYLE: &[&str] = &[
     "edition=2024",
     "style_edition=2024",

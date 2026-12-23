@@ -14,6 +14,8 @@ Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philos
 ## Audience
 
 All internal Markdown, memory, code, comments, tests and tools serve LLM maintainers. Minimize tokens to locate, change and verify.
+- **Highly opinionated.** Models write this code. One way to do each thing, one format, no style options or config files for taste. Choose the best default and delete the knob. Drop what only served human habit (editor and vendor folders, badges, alternative spellings). Keep a setting only when correct answers differ between users.
+- Agent files are vendor-neutral: `AGENTS.md` and `.agents/`. No folder for one vendor's agent.
 - One home per concept ([homes](tools/homes.txt) before adding), one unique searchable name. Comments only for why, invariants and traps.
 - Cut generic knowledge and repetition. Each instruction must change behavior. Checkable claims → `.agents/know.md` with checks. Tool output short, stable, complete, next command included.
 - Judge language, API and tool designs by the model that writes and reads them, in replies too. Typing comfort, looks and editor completion are no argument. Order: [what a model needs](docs/philosophy.md#10-design-the-language-for-models).
