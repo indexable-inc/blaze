@@ -165,3 +165,39 @@ test "rust.mono native program reads reject a reached edit and expose a missing 
     const missed: Built = try .build(a, lease.pool, inside, broken.left, false, .program_only);
     try t.expect(missed.held and !std.mem.eql(u8, broken.code, missed.code));
 }
+
+test "rust.mono native two programs share a new instance and save its original reads" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    text = program;
+    var s: Session = try .init(a, &.{});
+    const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+    var db = try s.queries(@intCast(pool.threadCount()));
+    var past: reuse.Past = .{ .key = @splat(7) };
+    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c, .known = false }}, .{ .pool = pool }, &past, .graph, null);
+    try t.expectEqual(0, found.status());
+    var shared: Kept.Shared = .{};
+    var last: Left = .{};
+    for (0..2) |i| {
+        const k = try Kept.open(a, t.allocator, &db, &past, @splat(9), &.{}, .{ .pool = pool });
+        defer k.close();
+        shared.join(k, .{ .panic = try c.options.cfg.panic(), .target = null, .code = true });
+        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = try k.keeper() };
+        try mono.fromDatabase(a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        try t.expect(k.used.items.len > 0);
+        for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+        past.facts = k.reuse.facts;
+        past.lanes = try k.finish(a);
+        if (i == 1) last.instances = try Built.aligned(a, (try k.save(a)).?);
+    }
+    const edited = try std.mem.replaceOwned(u8, a, program, "i32 = 3", "i32 = 4");
+    const after: Built = try .of(a, pool, edited, last, .asked);
+    const fresh: Built = try .of(a, pool, edited, .{}, .asked);
+    try t.expectEqualStrings("area", after.made);
+    try t.expectEqualSlices(u8, fresh.code, after.code);
+}

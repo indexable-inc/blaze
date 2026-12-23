@@ -91,6 +91,20 @@ pub const Kept = struct {
     /// Its receipt also depends on every instance unit in the same graph.
     program: ?reads.Ref = null,
     proof: ?reuse.Key = null,
+    shared: ?*Shared = null,
+
+    /// Global terms belong to this database. Only the completed program
+    /// publishes, so workers of the next one need no lock.
+    pub const Shared = struct {
+        options: ?record.Options = null,
+        entries: IdMap(T, record.Keeper.Found) = .empty,
+
+        pub fn join(s: *Shared, k: *Kept, options: record.Options) void {
+            if (s.options) |old| if (!std.meta.eql(old, options)) s.entries.clearRetainingCapacity();
+            s.options = options;
+            k.shared = s;
+        }
+    };
 
     const From = record.From;
     const Used = struct { name: u128, key: T, record: *const Record, from: From };
@@ -184,7 +198,7 @@ pub const Kept = struct {
     pub fn keeper(k: *Kept) !record.Keeper {
         const lanes = try k.a.alloc(*reads.Reads, k.sides.len);
         for (lanes, k.sides) |*to, *s| to.* = &s.reads;
-        return .{ .of = k, .lanes = lanes, .main = &k.main, .take = take, .begin = begin, .use = use };
+        return .{ .of = k, .first_lane = k.checked.len, .lanes = lanes, .main = &k.main, .take = take, .begin = begin, .use = use };
     }
 
     /// The numbers of the crates below stay as long as the key is the same.
@@ -224,8 +238,13 @@ pub const Kept = struct {
     fn take(of: *anyopaque, lane: usize, key: T) A.Error!?record.Keeper.Found {
         const k: *const Kept = @ptrCast(@alignCast(of));
         const side = &k.sides[lane];
+        const shared = if (k.shared) |s| s.entries.get(key) else null;
+        if (shared) |x| if (x.from == .made) return x;
         const file = k.file orelse return null;
         const i = k.rows.get(try side.name(key) orelse return null) orelse return null;
+        // A disk row is numbered in its own graph. Borrow only the decoded
+        // code, retaining this program's own validated reads.
+        if (shared) |x| return .{ .record = x.record, .from = .{ .held = i } };
         const row = file.find(i, .instance) orelse return null;
         const x = file.one(k.a, Written, row.rest) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
         const needs = try k.a.alloc(Need, x.needs.len);
@@ -354,7 +373,7 @@ pub const Kept = struct {
         const f = &k.reuse.facts;
         add(&h, f.names);
         for (k.db.crates[f.crates..]) |c| {
-            add(&h, c.sources().len);
+            add(&h, .{ c.options.printed, c.sources().len });
             for (c.sources(), 0..) |src, i| {
                 const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
                 add(&h, .{ i, text.file, text.lines, text.rest, text.len });
@@ -381,11 +400,14 @@ pub const Kept = struct {
             r.fact(d, .children);
             const c = k.db.crates[d.crate];
             const row = c.row(d);
+            if (row.kind == .opaque_type and row.parent != Def.none) r.fact(f.home(row.parent), .body);
             if (row.kind == .fn_ or row.kind == .assoc_fn) {
                 const p = row.place;
                 if (p.node != .none and c.ast(p.buffer).tag(p.node) == .item_fn) {
                     const fun = c.ast(p.buffer).as(.item_fn, p.node);
-                    if (!fun.flags.is_const and !fun.flags.is_async and !fun.flags.is_gen and
+                    // A method can inherit constness from a const trait impl.
+                    const method = row.kind == .assoc_fn and c.metadata.items[0].features.items.len != 0;
+                    if (!method and !fun.flags.is_const and !fun.flags.is_async and !fun.flags.is_gen and
                         !c.options.edition.isBlaze() and c.definesOpaque(p).len == 0 and
                         (fun.ret == .none or !c.ast(p.buffer).inferred(fun.ret))) continue;
                 }
@@ -398,6 +420,9 @@ pub const Kept = struct {
 
     /// Every lane has ended. Those whose answers the next program of this database finds.
     pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
+        if (k.shared) |s| for (k.used.items) |x| {
+            if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
+        };
         const lanes = try a.alloc(*const reads.Reads, k.checked.len + k.sides.len + 1);
         @memcpy(lanes[0..k.checked.len], k.checked);
         for (lanes[k.checked.len..][0..k.sides.len], k.sides) |*to, *s| {
@@ -416,8 +441,12 @@ pub const Kept = struct {
     pub fn save(k: *Kept, a: A) !?[]const S {
         const lanes = k.lanes.?;
         var made: usize = 0;
-        for (k.used.items) |x| made += @intFromBool(x.from == .made);
-        if (@import("../accel/platform.zig").timing()) std.debug.print("instances {d} made {d} lost {d}\n", .{ k.used.items.len, made, k.lost });
+        var shared: usize = 0;
+        for (k.used.items) |x| if (x.from == .made) {
+            made += 1;
+            shared += @intFromBool(x.from.made.lane < k.checked.len);
+        };
+        if (@import("../accel/platform.zig").timing()) std.debug.print("instances {d} made {d} shared {d} lost {d}\n", .{ k.used.items.len, made - shared, shared, k.lost });
         if (made <= k.lost + k.rows.count() / 8 and k.file != null and (k.program == null or k.proof != null)) return null;
         k.proof = null;
         var arena: std.heap.ArenaAllocator = .init(k.backing);
@@ -430,7 +459,7 @@ pub const Kept = struct {
             yes.* = try k.write(&w, @intCast(i), x);
             to.* = .{ .name = x.name, .from = switch (x.from) {
                 .held => |old| .{ .held = old },
-                .made => |m| .{ .made = .{ .lane = k.checked.len + m.lane, .ref = m.ref } },
+                .made => |m| .{ .made = .{ .lane = m.lane, .ref = m.ref } },
             } };
         }
         if (k.program) |ref| {
