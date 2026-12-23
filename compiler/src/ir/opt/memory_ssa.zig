@@ -1,4 +1,4 @@
-//! Sparse memory versions for private stack slots. Each byte is an alias
+//! Sparse memory versions for disjoint bases. Each byte is an alias
 //! class. A block entry is an implicit memory phi over predecessor exits.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
@@ -17,22 +17,22 @@ const Visit = struct { block: Id, seen: u64 = 0 };
 
 a: Allocator,
 f: *ssa.Function,
-local: Bits,
+tracked: Bits,
 words: std.AutoHashMapUnmanaged(Key, Word) = .empty,
 visits: []Visit,
 live: Bits,
 fuel: usize,
 epoch: u64 = 0,
 
-/// Caller proved every access direct and in bounds and the address unobserved.
-pub fn init(a: Allocator, f: *ssa.Function, local: Bits) !Memory {
+/// Caller proved direct, disjoint accesses and representable byte intervals.
+pub fn init(a: Allocator, f: *ssa.Function, tracked: Bits) !Memory {
     const visits = try a.alloc(Visit, f.blocks.items.len);
     errdefer a.free(visits);
     @memset(visits, .{ .block = undefined });
     var m: Memory = .{
         .a = a,
         .f = f,
-        .local = local,
+        .tracked = tracked,
         .visits = visits,
         .live = try Bits.init(a, f.insts.len),
         .fuel = 32 * (f.insts.len + f.block_preds.items.len),
@@ -42,7 +42,7 @@ pub fn init(a: Allocator, f: *ssa.Function, local: Bits) !Memory {
     if (f.block_preds.items.len != 0) {
         for (f.blocks.items, 0..) |blk, block| {
             for (blk.inst_start..blk.inst_end) |i| {
-                if (!f.insts.items(.op)[i].isStore() or !local.get(f.insts.items(.lhs)[i])) continue;
+                if (!f.insts.items(.op)[i].isStore() or !tracked.get(f.insts.items(.lhs)[i])) continue;
                 try m.record(@intCast(i), @intCast(block), true);
             }
         }
@@ -145,13 +145,15 @@ pub fn retain(m: *Memory, writers: [8]Id) void {
 
 pub fn discard(m: *Memory) bool {
     if (m.fuel == 0) return false;
-    return sweep(m.f, m.local, m.live);
+    return sweep(m.f, m.tracked, m.live);
 }
 
-pub fn sweep(f: *ssa.Function, local: Bits, live: ?Bits) bool {
+pub fn sweep(f: *ssa.Function, tracked: Bits, live: ?Bits) bool {
     var changed = false;
     for (f.insts.items(.op), f.insts.items(.lhs), 0..) |op, ptr, i| {
-        if (!op.isStore() or !local.get(ptr)) continue;
+        if (!op.isStore() or !tracked.get(ptr)) continue;
+        // An exclusive argument is still visible to the caller on exit.
+        if (f.insts.items(.op)[ptr] != .stack_alloc) continue;
         if (live) |bits| if (bits.get(i)) continue;
         f.insts.set(i, .{ .op = .nop, .ty = .void });
         changed = true;
