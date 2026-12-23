@@ -1182,4 +1182,24 @@ test "rust.ownership End after a wait can fail the async body" {
         \\    match move run(work(&raw mut n)) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 311);
+test "rust.ownership given operations use written field methods on the active variant" {
+    const library = base ++
+        \\#[blaze::given(duplicate)] pub trait Duplicate { fn duplicate(&self) -> Self; }
+        \\#[blaze::given(compare)] pub trait Same<R> { fn same(&self, rhs: &R) -> bool; }
+        \\pub struct Number(pub i32);
+        \\impl Duplicate for Number { fn duplicate(&self) -> Self { Number(self.0 + 1) } }
+        \\impl Same<Number> for Number { fn same(&self, rhs: &Number) -> bool { self.0 == rhs.0 } }
+    ;
+    try programs.expectAcross(library, imports ++
+        \\struct Pair<T> { first: T, second: T }
+        \\enum Event<T> { Empty, Data(Pair<T>) }
+        \\fn f() -> i32 {
+        \\    let before = Event::Data(Pair { first: Number(10), second: Number(25) });
+        \\    let after = before.duplicate();
+        \\    if after.same(before) { return -1; }
+        \\    if after.same(Event::Empty) { return -2; }
+        \\    if !after.same(Event::Data(Pair { first: Number(11), second: Number(26) })) { return -3; }
+        \\    match after { Event::Empty => 0, Event::Data(p) => p.first.0 + p.second.0 }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 37);
 }

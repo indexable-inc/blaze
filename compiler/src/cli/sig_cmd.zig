@@ -39,7 +39,7 @@ const Options = struct {
 
 pub fn run(a: A, io: std.Io, args: []const S, out: *W, err: *W) !u8 {
     if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
-        try out.writeAll(usage ++ "\nShow a function's signature and effects or a type's fields and layout.\nQuote paths with spaces, such as 'Clone for Parser'. A ? marks unknown effects.\n");
+        try out.writeAll(usage ++ "\nShow a function's signature and effects or a type's fields, layout and traits.\nQuote paths with spaces, such as 'Clone for Parser'. A ? marks unknown effects or an unresolved trait.\n");
         return 0;
     }
     const o = Options.parse(args) orelse {
@@ -84,7 +84,11 @@ const Request = struct {
         for (found, records) |d, *rec| {
             rec.* = try output.describe(a, dir, q, d);
             if (paths.get(d)) |path| rec.rust = try std.fmt.allocPrint(a, "{s} // {s}", .{ rec.rust, path });
-            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = if (rec.effects == null) rec.source orelse rec.rust else rec.rust });
+            if (r.rows) |rows| {
+                const signature = if (rec.effects == null) rec.source orelse rec.rust else rec.rust;
+                const message = if (rec.traits) |traits| try std.fmt.allocPrint(a, "{s}\ntraits {s}", .{ signature, traits }) else signature;
+                try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = message });
+            }
         }
         if (r.rows != null) return 0;
         std.mem.sort(Record, records, {}, Record.before);
@@ -291,7 +295,7 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         \\
         },
         .{ .path = "Parser", .json = true, .expected =
-        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { pub text: &'a str } // crate::parser::Parser","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
+        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { pub text: &'a str } // crate::parser::Parser","effects":null,"layout":"size 16, align 8","variance":"'a covariant","traits":null}]}
         \\
         },
         .{ .path = "total", .expected =
@@ -379,4 +383,44 @@ test "rust.sig selects a workspace binary alongside its library and reads a stan
     try t.expectEqual(0, try run(a, t.io, &.{ "main", single }, &out.writer, &err.writer));
     try t.expectEqualStrings("main.rs:1\nblaze  fn main() // effects: {}\nrust   fn main()\n", out.written());
     try t.expectEqualStrings("", err.written());
+}
+
+test "rust.sig 2027 explains written, blanket and field impls and asks for the same rhs" {
+    try packageGoldens("blaze-2027",
+        \\#![no_core]
+        \\#[blaze::given(format)] trait Show {}
+        \\#[blaze::given(compare)] trait Compare<R> {}
+        \\#[blaze::given(hash_fields)] trait Key {}
+        \\#[blaze::no(Show)]
+        \\pub struct Secret(u8);
+        \\impl Show for Secret {}
+        \\impl Compare<Secret> for Secret {}
+        \\impl<T: Show> Key for T {}
+        \\#[blaze::given(marker)] trait Label {}
+        \\impl Label for u8 {}
+    , "", &.{
+        .{ .path = "Secret", .expected =
+        \\src/lib.rs:6
+        \\rust   pub struct Secret(pub u8);
+        \\layout size 1, align 1
+        \\traits Show (impl), Compare (impl), Key (impl), Label (fields), no(Show)
+        \\
+        },
+    });
+}
+
+test "rust.sig 2021 keeps the Rust declaration" {
+    try packageGoldens("2021",
+        \\#![no_core]
+        \\#[blaze::given(format)] trait Show {}
+        \\pub struct Secret(u8);
+        \\impl Show for Secret {}
+    , "", &.{
+        .{ .path = "Secret", .expected =
+        \\src/lib.rs:3
+        \\rust   pub struct Secret(u8);
+        \\layout size 1, align 1
+        \\
+        },
+    });
 }

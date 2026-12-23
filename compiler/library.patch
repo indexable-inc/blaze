@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..e1451444c551bdc52b4684e7a4fa5fe740a50dc3
+index 0000000000000000000000000000000000000000..7370ccbfe2950c45c3cc35d0bd1d4a1c376055cd
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+0ac6d638fef112b897373db826daf6d700a55f034dc6c208506958f561fb7d87
++eb28cd12fe904e91c42968e344d5ec0456297f7ed84814b6e10094211d80f79a
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -88,7 +88,9 @@ diff --git a/alloc/src/string.rs b/alloc/src/string.rs
 index 56d260c871d33fd2fb5ee864d0ccf35fd79496e9..e33e23f6784b5021c755c72a12959896c52ac56b 100644
 --- a/alloc/src/string.rs
 +++ b/alloc/src/string.rs
-@@ -428,4 +428,11 @@
+@@ -426,6 +426,13 @@ enum FromUtf16ErrorKind {
+ }
+ 
  impl String {
 +    #[cfg(not(no_global_oom_handling))]
 +    #[blaze::literal]
@@ -104,7 +106,9 @@ diff --git a/alloc/src/vec/mod.rs b/alloc/src/vec/mod.rs
 index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c98fb23a6 100644
 --- a/alloc/src/vec/mod.rs
 +++ b/alloc/src/vec/mod.rs
-@@ -451,4 +451,11 @@
+@@ -449,6 +449,13 @@ pub struct Vec<T, #[stable(feature = "allocator_api", since = "1.100.0")] A: All
+ ////////////////////////////////////////////////////////////////////////////////
+ 
  impl<T> Vec<T> {
 +    #[cfg(not(no_global_oom_handling))]
 +    #[blaze::literal]
@@ -147,6 +151,38 @@ index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c398810413
 +pub macro contract_test($item:item) {
 +    /* compiler built-in */
 +}
+diff --git a/core/src/clone.rs b/core/src/clone.rs
+index 61528873a38c7e87c50e4b481ea1e12f22090df6..19e7af1277ccd42b1cfd57ecfaa5a4c7f7019d79 100644
+--- a/core/src/clone.rs
++++ b/core/src/clone.rs
+@@ -191,6 +191,7 @@ mod uninit;
+ #[rustc_diagnostic_item = "Clone"]
+ #[rustc_trivial_field_reads]
+ #[rustc_const_unstable(feature = "const_clone", issue = "142757")]
++#[blaze::given(duplicate)]
+ pub const trait Clone: Sized {
+     /// Returns a duplicate of the value.
+     ///
+diff --git a/core/src/cmp.rs b/core/src/cmp.rs
+index 83a2925678e19b991f5ea149e03e2b723d42707f..6374cda04a496394e720c7c11b563936c2c980cc 100644
+--- a/core/src/cmp.rs
++++ b/core/src/cmp.rs
+@@ -250,6 +250,7 @@ use crate::ops::ControlFlow;
+ )]
+ #[rustc_diagnostic_item = "PartialEq"]
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++#[blaze::given(compare)]
+ pub const trait PartialEq<Rhs: PointeeSized = Self>: PointeeSized {
+     /// Equality operator `==`.
+     ///
+@@ -350,6 +351,7 @@ pub macro PartialEq($item:item) {
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[rustc_diagnostic_item = "Eq"]
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++#[blaze::given(marker)]
+ pub const trait Eq: [const] PartialEq<Self> + PointeeSized {
+     // This method was used solely by `#[derive(Eq)]` to assert that every component of a
+     // type implements `Eq` itself.
 diff --git a/core/src/error_union.rs b/core/src/error_union.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..3b9ec1fdc4ef56766f578daa17822b560a891d21
@@ -378,6 +414,30 @@ index 0000000000000000000000000000000000000000..3b9ec1fdc4ef56766f578daa17822b56
 +        M11: T11, P11 @ ((((((((((((),),),),),),),),),),),);
 +    }
 +}
+diff --git a/core/src/fmt/mod.rs b/core/src/fmt/mod.rs
+index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b095020f964 100644
+--- a/core/src/fmt/mod.rs
++++ b/core/src/fmt/mod.rs
+@@ -1050,6 +1050,7 @@ impl Display for Arguments<'_> {
+ #[doc(alias = "{:?}")]
+ #[rustc_diagnostic_item = "Debug"]
+ #[rustc_trivial_field_reads]
++#[blaze::given(format)]
+ pub trait Debug: PointeeSized {
+     #[doc = include_str!("fmt_trait_method_doc.md")]
+     ///
+diff --git a/core/src/hash/mod.rs b/core/src/hash/mod.rs
+index dbec6035e521754a917c25ccd55ec61bfc3361ab..205a1e65ee562989b48396723a20c149f5841ade 100644
+--- a/core/src/hash/mod.rs
++++ b/core/src/hash/mod.rs
+@@ -182,6 +182,7 @@ mod sip;
+ /// [impl]: ../../std/primitive.str.html#impl-Hash-for-str
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[rustc_diagnostic_item = "Hash"]
++#[blaze::given(hash_fields)]
+ pub trait Hash: marker::PointeeSized {
+     /// Feeds this value into the given [`Hasher`].
+     ///
 diff --git a/core/src/hint.rs b/core/src/hint.rs
 index 247e1430de3ed8dbb84cc5852577574f0a30fb14..f526e62cabd160a530573ea40ad30f91b4dc7c3f 100644
 --- a/core/src/hint.rs
@@ -425,7 +485,7 @@ index dfaf59ae742de6269b462155a8dee140db227f33..9cef4554c55e747e0ddc549e1a59f019
      atomic::AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
  
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 4974f62f15bcd89e391716f51b1b256afb86cbeb..55ba7aaa3432cf364e3f0e58366fdd56f57db56e 100644
+index 4974f62f15bcd89e391716f51b1b256afb86cbeb..cc0da5ac3671a6299d87370ee8b1828885975bd7 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -63,6 +63,9 @@
@@ -1829,7 +1889,7 @@ diff --git a/core/src/ops/mod.rs b/core/src/ops/mod.rs
 index 9b5915a901aaabc8874079e6f905e27f54ea9c53..ee9422b1e2082398dd5f6a8d2252182410f43a69 100644
 --- a/core/src/ops/mod.rs
 +++ b/core/src/ops/mod.rs
-@@ -202,3 +202,33 @@
+@@ -202,3 +202,33 @@ pub use self::try_trait::{FromResidual, Try};
  pub use self::unsize::CoerceUnsized;
  #[unstable(feature = "dispatch_from_dyn", issue = "none")]
  pub use self::unsize::DispatchFromDyn;
@@ -2416,9 +2476,10 @@ index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4b
 +    pub(super) fn blaze_fn_info<F>() -> super::FnInfo;
 +}
 diff --git a/core/src/str/pattern.rs b/core/src/str/pattern.rs
+index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b5954598e9a7a7 100644
 --- a/core/src/str/pattern.rs
 +++ b/core/src/str/pattern.rs
-@@ -980,12 +980,18 @@
+@@ -980,12 +980,18 @@ impl<'b> Pattern for &'b str {
  
      /// Checks whether the pattern matches at the front of the haystack.
      #[inline]
@@ -2437,7 +2498,7 @@ diff --git a/core/src/str/pattern.rs b/core/src/str/pattern.rs
      fn is_contained_in(self, haystack: &str) -> bool {
          if self.is_empty() {
              return true;
-@@ -1027,6 +1033,9 @@
+@@ -1027,6 +1033,9 @@ impl<'b> Pattern for &'b str {
  
      /// Checks whether the pattern matches at the back of the haystack.
      #[inline]
@@ -4805,6 +4866,211 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b
          // https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html
          Instant { t: Timespec::now(Self::CLOCK_ID) }
      }
+diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..042d5a7ae01743cc57d897d78d22745fc7efe2fd
+--- /dev/null
++++ b/std/src/sys/world.rs
+@@ -0,0 +1,199 @@
++//! Inputs of one test. Only the harness installs a world, after the compiler has
++//! ruled out effects that could observe the difference between its clock and the OS.
++use crate::cell::RefCell;
++use crate::ffi::{OsStr, OsString};
++use crate::hash::{DefaultHasher, Hash, Hasher};
++use crate::sync::{Arc, Mutex};
++use crate::time::{Duration, Instant};
++use crate::io;
++
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
++pub(crate) mod schedule;
++
++type Environment = Vec<(OsString, OsString)>;
++
++pub(crate) struct World {
++    files: Mutex<Files>,
++    seed: Mutex<u64>,
++    schedule: schedule::Schedule,
++    env: Mutex<Environment>,
++}
++
++thread_local! {
++    static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
++}
++
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
++pub(crate) fn current() -> Option<Arc<World>> {
++    // std can also be called by a TLS destructor after this slot is gone.
++    CURRENT.try_with(|slot| slot.borrow().clone()).ok().flatten()
++}
++
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
++pub(crate) fn enter(world: Option<Arc<World>>) {
++    CURRENT.with(|slot| slot.replace(world));
++}
++
++#[doc(hidden)]
++#[unstable(feature = "blaze_test_world", issue = "none")]
++pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
++    let previous = current();
++    let test_is_fixed = test.is_some();
++    enter(test.map(|(name, env, folder)| {
++        let mut hash = DefaultHasher::new();
++        name.hash(&mut hash);
++        Arc::new(World {
++            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
++            seed: Mutex::new(hash.finish()),
++            schedule: schedule::Schedule::new(name, hash.finish(), folder),
++            env: Mutex::new(env.to_vec()),
++        })
++    }));
++    schedule::root(test_is_fixed);
++    let world = previous?;
++    if !world.schedule.finish() { return None; }
++    let mut files = world.files.lock().ok()?;
++    if files.made {
++        match crate::fs::remove_dir_all(&files.temp) {
++            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
++            _ => {}
++        }
++    }
++    files.log.take()
++}
++
++// SplitMix64. This stream is for repeatable tests only.
++fn next(seed: &mut u64) -> u64 {
++    *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
++    let x = (*seed ^ (*seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
++    let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
++    x ^ (x >> 31)
++}
++
++#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
++pub(crate) fn keys() -> Option<(u64, u64)> {
++    let world = current()?;
++    let mut seed = world.seed.lock().unwrap();
++    Some((next(&mut seed), next(&mut seed)))
++}
++
++pub(crate) fn fill_bytes(bytes: &mut [u8]) -> Option<()> {
++    let world = current()?;
++    let mut seed = world.seed.lock().unwrap();
++    for chunk in bytes.chunks_mut(8) {
++        chunk.copy_from_slice(&next(&mut seed).to_le_bytes()[..chunk.len()]);
++    }
++    Some(())
++}
++
++pub(crate) fn now() -> Option<Duration> { schedule::now() }
++
++pub(crate) fn sleep(dur: Duration) -> Option<()> { schedule::sleep(dur) }
++
++#[cfg(any(target_os = "linux", target_vendor = "apple"))]
++pub(crate) fn sleep_until(deadline: Instant) -> Option<()> {
++    let time = deadline.into_inner().into_timespec();
++    schedule::until(time.sub_timespec(&crate::sys::time::UNIX_EPOCH.t).unwrap_or_default())
++}
++
++pub(crate) fn env() -> Option<Environment> {
++    Some(current()?.env.lock().unwrap().clone())
++}
++
++pub(crate) fn getenv(key: &OsStr) -> Option<Option<OsString>> {
++    let world = current()?;
++    let vars = world.env.lock().unwrap();
++    Some(vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
++}
++
++pub(crate) fn change(key: &OsStr, value: Option<&OsStr>) -> Option<io::Result<()>> {
++    let world = current()?;
++    let bytes = key.as_encoded_bytes();
++    if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0)
++        || value.is_some_and(|v| v.as_encoded_bytes().contains(&0))
++    {
++        return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
++    }
++    let mut vars = world.env.lock().unwrap();
++    vars.retain(|(k, _)| k != key);
++    if let Some(v) = value {
++        vars.push((key.to_owned(), v.to_owned()));
++    }
++    Some(Ok(()))
++}
++
++use crate::path::{Component, Path, PathBuf};
++
++struct Files {
++    temp: PathBuf,
++    made: bool,
++    log: Option<Vec<u8>>,
++}
++
++pub(crate) fn temp_dir() -> Option<PathBuf> {
++    let world = current()?;
++    let mut files = world.files.lock().unwrap();
++    if !files.made {
++        let dir = files.temp.clone();
++        drop(files);
++        // Do not hold the hook lock across a call back into sys::fs.
++        let ok = crate::fs::create_dir(&dir).is_ok();
++        files = world.files.lock().unwrap();
++        files.made = ok;
++        if !ok { files.log = None; }
++    }
++    Some(files.temp.clone())
++}
++
++// Linking and renaming from outside invalidate the whole observation.
++pub(crate) fn private(path: &Path) -> bool {
++    let Some(world) = current() else { return false };
++    let files = world.files.lock().unwrap();
++    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
++}
++
++pub(crate) fn unsupported() {
++    if let Some(world) = current() {
++        world.files.lock().unwrap().log = None;
++    }
++}
++
++pub(crate) fn write(path: &Path) {
++    if !private(path) { unsupported(); }
++}
++
++pub(crate) fn cwd(result: &io::Result<PathBuf>) {
++    match result {
++        Ok(dir) => observe(b'w', dir, Ok(&[])),
++        Err(_) => unsupported(),
++    }
++}
++
++// Frame raw bytes so names can contain newlines. Only digests survive learning.
++pub(crate) fn observe(kind: u8, path: &Path, result: Result<&[u8], &io::Error>) {
++    let Some(world) = current() else { return };
++    if private(path) { return; }
++    let absolute = if path.is_absolute() {
++        path.to_owned()
++    } else if let Ok(dir) = crate::env::current_dir() {
++        dir.join(path)
++    } else {
++        return unsupported();
++    };
++    let (missing, bytes) = match result {
++        Ok(bytes) => (0, bytes),
++        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => (1, &[][..]),
++        Err(_) => return unsupported(),
++    };
++    let mut files = world.files.lock().unwrap();
++    let Some(log) = files.log.as_mut() else { return };
++    log.extend_from_slice(&[kind, missing]);
++    for field in [path.as_os_str().as_encoded_bytes(), absolute.as_os_str().as_encoded_bytes(), bytes] {
++        if field.len() > (32 << 20) || log.len() > (64 << 20) {
++            files.log = None;
++            return;
++        }
++        log.extend_from_slice(&(field.len() as u32).to_le_bytes());
++        log.extend_from_slice(field);
++    }
++}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4847674a5
@@ -5365,211 +5631,6 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +    return unsafe { crate::sys::c::GetCurrentThreadId() } as usize;
 +    #[cfg(not(windows))]
 +    return unsafe { libc::pthread_self() } as usize;
-+}
-diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..042d5a7ae01743cc57d897d78d22745fc7efe2fd
---- /dev/null
-+++ b/std/src/sys/world.rs
-@@ -0,0 +1,199 @@
-+//! Inputs of one test. Only the harness installs a world, after the compiler has
-+//! ruled out effects that could observe the difference between its clock and the OS.
-+use crate::cell::RefCell;
-+use crate::ffi::{OsStr, OsString};
-+use crate::hash::{DefaultHasher, Hash, Hasher};
-+use crate::sync::{Arc, Mutex};
-+use crate::time::{Duration, Instant};
-+use crate::io;
-+
-+#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
-+pub(crate) mod schedule;
-+
-+type Environment = Vec<(OsString, OsString)>;
-+
-+pub(crate) struct World {
-+    files: Mutex<Files>,
-+    seed: Mutex<u64>,
-+    schedule: schedule::Schedule,
-+    env: Mutex<Environment>,
-+}
-+
-+thread_local! {
-+    static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
-+}
-+
-+#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
-+pub(crate) fn current() -> Option<Arc<World>> {
-+    // std can also be called by a TLS destructor after this slot is gone.
-+    CURRENT.try_with(|slot| slot.borrow().clone()).ok().flatten()
-+}
-+
-+#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
-+pub(crate) fn enter(world: Option<Arc<World>>) {
-+    CURRENT.with(|slot| slot.replace(world));
-+}
-+
-+#[doc(hidden)]
-+#[unstable(feature = "blaze_test_world", issue = "none")]
-+pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
-+    let previous = current();
-+    let test_is_fixed = test.is_some();
-+    enter(test.map(|(name, env, folder)| {
-+        let mut hash = DefaultHasher::new();
-+        name.hash(&mut hash);
-+        Arc::new(World {
-+            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
-+            seed: Mutex::new(hash.finish()),
-+            schedule: schedule::Schedule::new(name, hash.finish(), folder),
-+            env: Mutex::new(env.to_vec()),
-+        })
-+    }));
-+    schedule::root(test_is_fixed);
-+    let world = previous?;
-+    if !world.schedule.finish() { return None; }
-+    let mut files = world.files.lock().ok()?;
-+    if files.made {
-+        match crate::fs::remove_dir_all(&files.temp) {
-+            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
-+            _ => {}
-+        }
-+    }
-+    files.log.take()
-+}
-+
-+// SplitMix64. This stream is for repeatable tests only.
-+fn next(seed: &mut u64) -> u64 {
-+    *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-+    let x = (*seed ^ (*seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-+    x ^ (x >> 31)
-+}
-+
-+#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
-+pub(crate) fn keys() -> Option<(u64, u64)> {
-+    let world = current()?;
-+    let mut seed = world.seed.lock().unwrap();
-+    Some((next(&mut seed), next(&mut seed)))
-+}
-+
-+pub(crate) fn fill_bytes(bytes: &mut [u8]) -> Option<()> {
-+    let world = current()?;
-+    let mut seed = world.seed.lock().unwrap();
-+    for chunk in bytes.chunks_mut(8) {
-+        chunk.copy_from_slice(&next(&mut seed).to_le_bytes()[..chunk.len()]);
-+    }
-+    Some(())
-+}
-+
-+pub(crate) fn now() -> Option<Duration> { schedule::now() }
-+
-+pub(crate) fn sleep(dur: Duration) -> Option<()> { schedule::sleep(dur) }
-+
-+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-+pub(crate) fn sleep_until(deadline: Instant) -> Option<()> {
-+    let time = deadline.into_inner().into_timespec();
-+    schedule::until(time.sub_timespec(&crate::sys::time::UNIX_EPOCH.t).unwrap_or_default())
-+}
-+
-+pub(crate) fn env() -> Option<Environment> {
-+    Some(current()?.env.lock().unwrap().clone())
-+}
-+
-+pub(crate) fn getenv(key: &OsStr) -> Option<Option<OsString>> {
-+    let world = current()?;
-+    let vars = world.env.lock().unwrap();
-+    Some(vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
-+}
-+
-+pub(crate) fn change(key: &OsStr, value: Option<&OsStr>) -> Option<io::Result<()>> {
-+    let world = current()?;
-+    let bytes = key.as_encoded_bytes();
-+    if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0)
-+        || value.is_some_and(|v| v.as_encoded_bytes().contains(&0))
-+    {
-+        return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
-+    }
-+    let mut vars = world.env.lock().unwrap();
-+    vars.retain(|(k, _)| k != key);
-+    if let Some(v) = value {
-+        vars.push((key.to_owned(), v.to_owned()));
-+    }
-+    Some(Ok(()))
-+}
-+
-+use crate::path::{Component, Path, PathBuf};
-+
-+struct Files {
-+    temp: PathBuf,
-+    made: bool,
-+    log: Option<Vec<u8>>,
-+}
-+
-+pub(crate) fn temp_dir() -> Option<PathBuf> {
-+    let world = current()?;
-+    let mut files = world.files.lock().unwrap();
-+    if !files.made {
-+        let dir = files.temp.clone();
-+        drop(files);
-+        // Do not hold the hook lock across a call back into sys::fs.
-+        let ok = crate::fs::create_dir(&dir).is_ok();
-+        files = world.files.lock().unwrap();
-+        files.made = ok;
-+        if !ok { files.log = None; }
-+    }
-+    Some(files.temp.clone())
-+}
-+
-+// Linking and renaming from outside invalidate the whole observation.
-+pub(crate) fn private(path: &Path) -> bool {
-+    let Some(world) = current() else { return false };
-+    let files = world.files.lock().unwrap();
-+    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
-+}
-+
-+pub(crate) fn unsupported() {
-+    if let Some(world) = current() {
-+        world.files.lock().unwrap().log = None;
-+    }
-+}
-+
-+pub(crate) fn write(path: &Path) {
-+    if !private(path) { unsupported(); }
-+}
-+
-+pub(crate) fn cwd(result: &io::Result<PathBuf>) {
-+    match result {
-+        Ok(dir) => observe(b'w', dir, Ok(&[])),
-+        Err(_) => unsupported(),
-+    }
-+}
-+
-+// Frame raw bytes so names can contain newlines. Only digests survive learning.
-+pub(crate) fn observe(kind: u8, path: &Path, result: Result<&[u8], &io::Error>) {
-+    let Some(world) = current() else { return };
-+    if private(path) { return; }
-+    let absolute = if path.is_absolute() {
-+        path.to_owned()
-+    } else if let Ok(dir) = crate::env::current_dir() {
-+        dir.join(path)
-+    } else {
-+        return unsupported();
-+    };
-+    let (missing, bytes) = match result {
-+        Ok(bytes) => (0, bytes),
-+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => (1, &[][..]),
-+        Err(_) => return unsupported(),
-+    };
-+    let mut files = world.files.lock().unwrap();
-+    let Some(log) = files.log.as_mut() else { return };
-+    log.extend_from_slice(&[kind, missing]);
-+    for field in [path.as_os_str().as_encoded_bytes(), absolute.as_os_str().as_encoded_bytes(), bytes] {
-+        if field.len() > (32 << 20) || log.len() > (64 << 20) {
-+            files.log = None;
-+            return;
-+        }
-+        log.extend_from_slice(&(field.len() as u32).to_le_bytes());
-+        log.extend_from_slice(field);
-+    }
 +}
 diff --git a/std/src/thread/current.rs b/std/src/thread/current.rs
 index 3512f04868303e188ed3994a69a29c79012953ee..73639bcc6365ce352936a29cd733c4f2f290956a 100644
