@@ -56,19 +56,16 @@ fn write_pixel_paths<'a>(out: &mut RenderBuffer<'a>, rows: &[&str], inks: &[(u8,
         out.push_str(cls);
         out.push_str("\" d=\"");
         for (y, row) in rows.iter().enumerate() {
-            let bytes = row.as_bytes();
-            let mut x = 0usize;
-            while let Some(&pixel) = bytes.get(x) {
-                if pixel != ch {
-                    x += 1;
-                    continue;
+            // A final blank pixel closes a run that reaches the right edge.
+            let mut start = None;
+            let pixels = row.bytes().map(|pixel| pixel == ch).chain(core::iter::once(false));
+            for (end, lit) in pixels.enumerate() {
+                if lit {
+                    start.get_or_insert(end);
+                } else if let Some(x) = start.take() {
+                    let w = end.abs_diff(x);
+                    format_into(out, format_args!("M{x} {y}h{w}v1h-{w}z"));
                 }
-                let mut w = 1usize;
-                while bytes.get(x + w) == Some(&ch) {
-                    w += 1;
-                }
-                format_into(out, format_args!("M{x} {y}h{w}v1h-{w}z"));
-                x += w;
             }
         }
         out.push_str("\"/>");
@@ -227,14 +224,14 @@ fn write_install_block<'a>(out: &mut RenderBuffer<'a>, served: Served, where_tag
 
 fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result<(), SiteGenError> {
     out.push_str("{\"chapters\":[");
-    let mut separator = "";
+    let mut chapter_separator = "";
     for &ch_ent in sw.world.parent_children_slice(sw.film_root) {
         let Some(ch) = sw.world.get::<FilmChapter>(ch_ent)? else { continue };
         if !ch.seconds.is_finite() {
             return Err(SiteGenError::InvalidData { what: "non-finite chapter duration" });
         }
-        out.push_str(separator);
-        separator = ",";
+        out.push_str(chapter_separator);
+        chapter_separator = ",";
         out.push_str("{\"id\":");
         push_json_str(out, ch.id);
         out.push_str(",\"title\":");
@@ -242,16 +239,14 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result
         out.push_str(",\"scene\":");
         push_json_str(out, ch.scene.as_str());
         format_into(out, format_args!(",\"seconds\":{},\"beats\":[", ch.seconds));
-        let mut bi = 0usize;
+        let mut separator = "";
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(beat) = sw.world.get::<FilmBeat>(kid)? {
                 if !beat.from.is_finite() || !beat.to.is_finite() {
                     return Err(SiteGenError::InvalidData { what: "non-finite beat time" });
                 }
-                if bi > 0 {
-                    out.push(',');
-                }
-                bi += 1;
+                out.push_str(separator);
+                separator = ",";
                 out.push_str("{\"text\":");
                 push_json_str(out, beat.text);
                 format_into(out, format_args!(",\"from\":{},\"to\":{}", beat.from, beat.to));
@@ -262,13 +257,11 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result
             }
         }
         out.push_str("],\"nums\":{");
-        let mut ni = 0usize;
+        separator = "";
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(num) = sw.world.get::<FilmNum>(kid)? {
-                if ni > 0 {
-                    out.push(',');
-                }
-                ni += 1;
+                out.push_str(separator);
+                separator = ",";
                 if !num.value.is_finite() {
                     return Err(SiteGenError::InvalidData { what: "non-finite film number" });
                 }
@@ -277,13 +270,11 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result
             }
         }
         out.push_str("},\"texts\":{");
-        let mut ti = 0usize;
+        separator = "";
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(txt) = sw.world.get::<FilmText>(kid)? {
-                if ti > 0 {
-                    out.push(',');
-                }
-                ti += 1;
+                out.push_str(separator);
+                separator = ",";
                 push_json_str(out, txt.key);
                 out.push(':');
                 push_json_str(out, txt.text);
