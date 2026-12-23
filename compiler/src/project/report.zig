@@ -160,7 +160,7 @@ fn attempt(a: A, dir: S, before: []const Line, target: *const Line, fix: *check.
     }
     fix.outcome = if (remains) .unchanged else if (after.open.len != 0 or result.status() == 2)
         .incomplete
-    else if (fix.first.len != 0) .then else .checks;
+    else if (fix.adds != 0) .then else .checks;
 }
 
 pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows) !void {

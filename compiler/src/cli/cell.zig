@@ -143,7 +143,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     }
     if (active) |live| {
         const clock = &cell.runtime.?.clock;
-        var local: Batch = .{ .a = a, .id = try std.math.add(u32, clock.cells, 1) };
+        var local: Batch = .{ .a = a, .id = if (cell.batch) |batch| batch.id else try std.math.add(u32, clock.cells, 1) };
         if (cell.batch == null) {
             clock.cells = local.id;
             try local.add(.{ .Started = .{ .by = "cli", .source = cell.text } });
@@ -256,7 +256,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
                 query.chain = plan.body[plan.skip..];
             } else plan.skip = plan.body.len;
             const value = if (answer_path) |path| try query.liveExpression(a, path) else try query.expression(a);
-            plan.start = if (answer_path != null) value.len - project.Request.live_suffix.len else query_prefix.len + before.len + value.len;
+            plan.start = if (answer_path != null) value.len else query_prefix.len + before.len + value.len;
             if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
             break :blk value;
         } else plan.body;
