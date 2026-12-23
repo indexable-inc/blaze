@@ -95,7 +95,7 @@ const Sink = struct {
                 if (self.types.tag(ends_.to) == .dynamic and self.types.tag(ends_.from) != .dynamic) try self.object(.{ .source = ends_.from, .interface = ends_.to });
             },
             // Bits that were no function before: nobody made this one.
-            .transmute => if (!flow.hides(self.types, from) and flow.hides(self.types, c.ty)) self.unknown(),
+            .transmute => if (flow.invents(self.types, from, c.ty)) self.unknown(),
             else => unreachable,
         }
     }

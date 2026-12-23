@@ -179,6 +179,9 @@ test "rust.ext_effects a call through a pointer is given, and whoever made the p
         .{ "struct Table { run:fn()->i32 } static T:Table=Table{run:reads}; " ++ entry ++ "/ {given,state} { (T.run)() }", .{ .fault = "Forbidden effect io in main -> reads -> read" } },
         // Nobody made this one.
         .{ "#[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {given,state} { let p:fn()->i32=unsafe(transmute) { transmute(3u64) }; p() }", .{ .fault = "Forbidden effect panic in main" } },
+        // The same pointer in another type leads to the function that it led to before.
+        .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {given} { let n:N<fn()->i32>=unsafe(transmute) { transmute(&raw const *&(three as fn()->i32)) }; 3 } fn three()->i32 {3}", .{ .row = 0 } },
+        .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {given} { let n:N<fn()->i32>=unsafe(transmute) { transmute(&raw const 3u64) }; 3 }", .{ .fault = "Forbidden effect panic in main" } },
         // The type of a pure pointer speaks of the whole instance.
         .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } impl Say for i32 { fn say()->i32 { 3 } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<i32>; p() }", .{ .row = 0 } },
         .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<Q>; p() }", .{ .fault = "Forbidden effect io in f -> say -> reads -> read" } },
