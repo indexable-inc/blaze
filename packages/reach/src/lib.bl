@@ -16,22 +16,6 @@
 #![cfg_attr(not(test), no_std)]
 #![expect(unsafe_code, reason = "trusted ownership assertions and counted shares")]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    const_cmp,
-    const_trait_impl,
-    core_intrinsics,
-    custom_inner_attributes,
-    generic_atomic,
-    marker_trait_attr,
-    register_tool,
-    rustc_attrs,
-    type_info
-)]
-#![register_tool(blaze)]
-#![allow(internal_features, reason = "type reflection and AtomicPrimitive")]
 #![expect(
     clippy::disallowed_types,
     reason = "how each of std's containers holds its contents is stated here once, for the \

@@ -7,7 +7,7 @@
 //! thread: [`Call::Thread`] is refused), so the protocol has one call in flight, which is why
 //! the host's machine has one `Answering` state and no table of calls.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// A list of words (arguments, `NAME=value` pairs, directory names), each ended by a NUL: no
 /// word of these kinds holds a NUL, so the form needs no lengths. Checked by [`Words::new`].

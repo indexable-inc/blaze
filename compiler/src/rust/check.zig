@@ -114,6 +114,7 @@ pub const Fault = struct {
     record_hint: S = "",
     through: S = "",
     look_param: bool = false,
+    limit: S = "",
     /// The arithmetic that `flow` is about.
     operation: ?@import("flow/fault.zig").Operation = null,
     /// The program is wrong, whatever blaze does not support yet.
@@ -517,6 +518,11 @@ const Lane = struct {
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,
+                .limit = if (f.code == .arithmetic_may_overflow or f.code == .divisor_may_be_zero or f.code == .index_may_be_outside) blk: {
+                    var text: std.ArrayList(u8) = .empty;
+                    try @import("items/effects.zig").describeLimit(&l.q, d, @import("effect.zig").bit(.panic), &text, l.keep);
+                    break :blk text.items;
+                } else "",
                 .related = if (f.related) |at| .{ .crate = c, .place = at.place, .token = @backingInt(at.token) } else null,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },

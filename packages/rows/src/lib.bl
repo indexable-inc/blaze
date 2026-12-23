@@ -1,6 +1,4 @@
 //! Rows filtered and sorted with closures whose code the library can read.
-#![feature(intrinsics, lang_items)]
-#![allow(internal_features)]
 
 pub mod channel;
 pub mod code;
@@ -9,6 +7,7 @@ pub mod files;
 pub mod plan;
 pub mod project;
 pub mod query;
+pub mod records;
 pub mod storage;
 pub mod lines;
 pub mod edit;
@@ -19,6 +18,7 @@ pub mod prelude {
     pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel, channel_shape, channels, row_type};
     pub use crate::edit::edit;
     pub use crate::lines::Line;
+    pub use crate::records::records;
     pub use crate::storage::{read, write};
     pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};

@@ -15,7 +15,7 @@
 //! - [`bake_sdf_mask_map`]: rasterizes the same `[AO, Curvature, Cavity, HeightOrThickness]`
 //!   channels at full texture resolution into an RGBA8 smart-material mask texture.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{Scratch, Tape, eval_grad, eval_point};
 use blaze_math::Vec3;

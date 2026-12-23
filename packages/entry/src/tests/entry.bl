@@ -100,7 +100,7 @@ fn exit_preserves_every_status_byte_without_writing() {
 
 #[test]
 fn grantless_main_passes_exit_through_launcher_and_hosted_finish() {
-    static MANIFEST: crate::grant::Manifest = crate::grant::Manifest::new(&[]);
+    static MANIFEST: blaze_grant::grant::Manifest = blaze_grant::grant::Manifest::new(&[]);
     fn rooted(_cx: &Cx) -> Exit {
         Exit(Status(u8::MAX))
     }

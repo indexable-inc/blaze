@@ -9,8 +9,6 @@
 //! - Native drivers document their unsafe FFI contracts at each call site.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
     reason = "thin macOS Apple Silicon Metal/ANE/IOSurface FFI driver; every unsafe block states the ObjC/ABI/pointer contract it relies on"

@@ -18,6 +18,15 @@ pub const Request = struct {
     argument: S,
     rename: ?commands.Rename = null,
     result: enum { rows, preview, write } = .rows,
+    terminal: enum { collect, count, explain } = .collect,
+
+    pub fn suffix(self: Request) S {
+        return switch (self.terminal) {
+            .collect => "\n.run()?",
+            .count => "\n?",
+            .explain => "",
+        };
+    }
 
     fn target(self: Request) S {
         return switch (self.call) {
@@ -37,7 +46,7 @@ pub const Request = struct {
             .build, .@"test" => if (self.argument.len == 0) "None" else try std.mem.concat(a, u8, &.{ "Some(", self.argument, ")" }),
         };
         const finish: S = switch (self.result) {
-            .rows => "\n.run()?",
+            .rows => self.suffix(),
             .preview => "",
             .write => ".write()?",
         };
@@ -56,6 +65,8 @@ pub const Request = struct {
     }
 
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
+        // The planner needs the source type alone. Never run a build or test to explain it.
+        if (self.terminal == .explain) return .{ .status = 0, .input = try encode(self, .{ .a = a }) };
         const result: commands.Command.Result = switch (self.call) {
             .commands => try commands.Command.execute(.{ .commands = .{ .filter = try commandFilter(a, self.chain), .collect = @import("call.zig").collect } }, io, w, .{ .a = a }),
             .sig => |path| blk: {
@@ -127,9 +138,15 @@ fn parseProject(a: A, text: S) !?Request {
     const call: Call = if (eq(name, "commands") and arg == null) .commands else if (eq(name, "check") and arg == null) .check else if (eq(name, "build")) .{ .build = arg } else if (eq(name, "test")) .{ .@"test" = arg } else if (eq(name, "sig")) .{ .sig = arg orelse return error.ExpectedSignaturePath } else return error.UnsupportedProjectCall;
     const starts = lexed.tokens.items(.start);
     var i = close + 1;
+    var request: Request = .{ .call = call, .argument = if (arg != null) lexed.slice(text, 4) else "", .chain = text[starts[i]..] };
     while (tags[i] != .eof) {
         if (tags.len - i < 5 or tags[i] != .dot or tags[i + 2] != .l_paren) return error.ExpectedProjectQuery;
         const method = lexed.slice(text, i + 1);
+        if (eq(method, "count") or eq(method, "explain")) {
+            if (tags.len - i != 5 or tags[i + 3] != .r_paren) return error.UnsupportedProjectQuery;
+            request.terminal = if (eq(method, "count")) .count else .explain;
+            break;
+        }
         if (!eq(method, "where") and !eq(method, "sort") and !eq(method, "take")) return error.UnsupportedProjectQuery;
         i += 3;
         var depth: usize = 1;
@@ -139,7 +156,19 @@ fn parseProject(a: A, text: S) !?Request {
             if (tags[i] == .r_paren) depth -= 1;
         }
     }
-    return .{ .call = call, .argument = if (arg != null) lexed.slice(text, 4) else "", .chain = text[starts[close + 1]..] };
+    return request;
+}
+
+test "project query terminals preserve the chain without collecting twice" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan = (try parse(a, "project.test().take(1).explain()")).?;
+    try std.testing.expect(std.mem.endsWith(u8, try plan.expression(a), ".take(1).explain()"));
+    const count = (try parse(a, "commands().count()")).?;
+    try std.testing.expect(std.mem.endsWith(u8, try count.expression(a), ".count()\n?"));
+    try std.testing.expectError(error.UnsupportedProjectQuery, parse(a, "commands().count(1)"));
+    try std.testing.expectError(error.UnsupportedProjectQuery, parse(a, "project.check().explain().write()"));
 }
 
 pub fn encode(request: Request, rows: Rows) !S {

@@ -6,7 +6,6 @@
 //! the shape of a hull's skeleton; the edit moves one frame by a millimetre.
 
 #![forbid(unsafe_code)]
-#![feature(default_field_values)]
 
 use std::time::{Duration, Instant};
 

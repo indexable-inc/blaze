@@ -6,7 +6,7 @@
 //! Purely deterministic, `#![no_std]`, zero `unsafe`, zero `core::fmt`, zero `as` integer casts,
 //! zero stored allocators, bounded loops (rules 11, 18, 25).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{Scratch, Tape, eval_grad};
 use blaze_math::{Aabb3, Vec3};

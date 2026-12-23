@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Signals by raw system call, with no C library: the kernel's `struct sigaction` and
 //! `rt_sigaction`, the restorer every handler blaze-sys installs returns through, the kernel's
 //! `stack_t` and `sigaltstack`, and `tgkill` (and `raise` made from it). These are what
@@ -158,6 +159,7 @@ const _: () = {
 #[unsafe(naked)]
 // SAFETY: installed only as the kernel's return trampoline. No prologue
 // changes rsp before rt_sigreturn consumes the handler's signal frame.
+#[blaze::may(panic, alloc)]
 pub(crate) unsafe extern "C" fn restore_rt() {
     core::arch::naked_asm!("mov rax, {number}", "syscall", number = const nr::RT_SIGRETURN);
 }
@@ -173,6 +175,7 @@ pub(crate) unsafe extern "C" fn restore_rt() {
 #[unsafe(naked)]
 // SAFETY: installed only as the kernel's return trampoline. No prologue
 // changes sp before rt_sigreturn consumes the handler's signal frame.
+#[blaze::may(panic, alloc)]
 pub(crate) unsafe extern "C" fn restore_rt() {
     core::arch::naked_asm!("mov x8, #{number}", "svc #0", number = const nr::RT_SIGRETURN);
 }
@@ -180,8 +183,6 @@ pub(crate) unsafe extern "C" fn restore_rt() {
 /// `rt_sigaction` with a null new action: `signal`'s action as the kernel holds it.
 /// [`Errno::Inval`] for a number that is no signal (0, above 64). Async-signal-safe.
 /// replaces libc::sigaction (a read: null `act`)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
     let mut old = SigAction::DEFAULT;
     // SAFETY: no new action (null); `old` is a live kernel `sigaction` the kernel writes and
@@ -203,8 +204,6 @@ pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
 /// arguments), lives as long as it may run, and is async-signal-safe; an `SA_ONSTACK` handler
 /// runs on the alternate stack of each thread that has one.
 /// replaces libc::sigaction (a write)
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller guarantees handler lifetime, ABI and signal safety.
 pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, Errno> {
     let mut new = *action;
@@ -229,8 +228,6 @@ pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, E
 /// `sigaltstack` with a null new stack: the calling thread's alternate stack ([`SS_DISABLE`]
 /// in its flags when it has none). Async-signal-safe.
 /// replaces libc::sigaltstack (a read: null `ss`)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn alt_stack() -> Result<Stack, Errno> {
     let mut current = Stack::DISABLED;
     // SAFETY: no new stack (null); `current` is a live `stack_t` the kernel writes.
@@ -247,8 +244,6 @@ pub fn alt_stack() -> Result<Stack, Errno> {
 /// `stack.ss_size` bytes from `stack.ss_sp` are writable memory nothing else uses, for as long
 /// as the thread has it as its alternate stack.
 /// replaces libc::sigaltstack (a write)
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: unless disabled, the caller reserves exclusive writable storage
 // for the whole time the kernel may use the alternate stack.
 pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
@@ -265,8 +260,6 @@ pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
 /// [`Errno::Srch`] where no such thread is in that group (a tid reused by another process
 /// is not signalled), [`Errno::Inval`] for a number that is no signal. Async-signal-safe.
 /// replaces libc::tgkill
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn tgkill(tgid: i32, tid: i32, signal: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
     raw::check(unsafe { raw::syscall3(nr::TGKILL, raw::signed(tgid), raw::signed(tid), raw::unsigned(signal)) })
@@ -279,8 +272,6 @@ pub fn tgkill(tgid: i32, tid: i32, signal: u32) -> Result<(), Errno> {
 /// between cannot make the child signal its parent's thread; the mask put back delivers it.
 /// [`Errno::Inval`] for a number that is no signal. Async-signal-safe.
 /// replaces libc::raise
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn raise(signal: u32) -> Result<(), Errno> {
     // Every bit: the kernel leaves `SIGKILL` and `SIGSTOP` out of any mask itself.
     let before = super::rt_sigprocmask(super::MaskHow::Block, SigSet(u64::MAX))?;
@@ -309,8 +300,6 @@ const SIGABRT: u32 = 6;
 /// last cannot fail. Async-signal-safe; safe between `fork` and `exec`.
 /// replaces libc::abort (Linux)
 /// replaces std::process::abort (blaze_sys::posix::signal::abort on both systems)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn abort() -> ! {
     let abrt = SigSet::EMPTY.with(SIGABRT);
     let raise_abrt = || {

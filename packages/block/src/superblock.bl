@@ -1,5 +1,5 @@
 //! 4 KiB-aligned 2-slot alternating superblock (`LBA 0` / `LBA 1`), `#![no_std]` and
-//! `#![blaze::sans_io]`.
+//! `#![blaze::limit(io)]`.
 //!
 //! # On-disk wire layout (4,096 bytes, little-endian)
 //!
@@ -29,7 +29,7 @@
 //! corrupt while `LBA 1` is empty), `open()` refuses loudly with [`BlockKind::NoHead`] and never
 //! silently starts empty (Rule 3 / Rule 26).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_core::planted::{NoPlant, Planted};
 
@@ -74,9 +74,7 @@ pub struct SuperblockState {
 impl SuperblockState {
     /// Active payload bytes (`0..header.payload_len`).
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn payload(&self) -> &[u8] {
         let len = idx(self.header.payload_len).min(SUPERBLOCK_MAX_PAYLOAD);
         self.payload.as_slice().get(..len).unwrap_or(&[])
@@ -84,8 +82,8 @@ impl SuperblockState {
 }
 
 /// Computes the domain-separated BLAKE3 digest over `slot[0..4064]`.
-#[blaze::noalloc(trusted = "BLAKE3 hashes in fixed stack state with zero heap allocation")]
-#[blaze::nopanic(trusted = "BLAKE3 update/finalize operates on bounded stack chunks and never panics")]
+#[blaze::limit(alloc, trusted = "BLAKE3 hashes in fixed stack state with zero heap allocation")]
+#[blaze::limit(panic, trusted = "BLAKE3 update/finalize operates on bounded stack chunks and never panics")]
 pub fn superblock_digest(slot_prefix: &[u8]) -> [u8; BLAKE3_LEN] {
     let mut hasher = Blake3::new();
     hasher.update(SUPERBLOCK_DOMAIN);
@@ -302,36 +300,28 @@ impl<P: Planted<StoragePlant>> AlternatingSuperblock<P> {
 
     /// Current durable generation (`0` on a fresh unopened device before the first commit).
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn generation(&self) -> u64 {
         self.state.header.generation
     }
 
     /// Whether the device has never been committed (generation 0).
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn is_fresh(&self) -> bool {
         self.state.header.generation == 0
     }
 
     /// Active superblock header.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn header(&self) -> SuperblockHeader {
         self.state.header
     }
 
     /// Active superblock payload bytes.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn payload(&self) -> &[u8] {
         self.state.payload()
     }

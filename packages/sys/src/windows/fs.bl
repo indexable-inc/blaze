@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Files, directories and names: `Win32::Storage::FileSystem`, declared from the Win32 API
 //! reference (fileapi.h, winbase.h, minwinbase.h, winnt.h) as windows-sys 0.61.2 has them.
 //!
@@ -294,6 +295,7 @@ pub struct BY_HANDLE_FILE_INFORMATION {
 }
 
 impl Default for BY_HANDLE_FILE_INFORMATION {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         BY_HANDLE_FILE_INFORMATION {
             dwFileAttributes: 0,
@@ -392,6 +394,7 @@ pub union FILE_ID_DESCRIPTOR_0 {
 }
 
 impl Default for FILE_ID_DESCRIPTOR_0 {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         // The widest member, so all 16 bytes are zero.
         FILE_ID_DESCRIPTOR_0 { ExtendedFileId: FILE_ID_128 { Identifier: [0; 16] } }
@@ -425,6 +428,7 @@ pub struct WIN32_FIND_DATAW {
 }
 
 impl Default for WIN32_FIND_DATAW {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         WIN32_FIND_DATAW {
             dwFileAttributes: 0,
@@ -832,8 +836,6 @@ pub struct WideCStr<'a>(&'a [u16]);
 
 impl<'a> WideCStr<'a> {
     /// The string, when `units` ends in a NUL and holds no other; `None` otherwise.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn new(units: &'a [u16]) -> Option<WideCStr<'a>> {
         let (last, text) = units.split_last()?;
         if *last != 0 || text.contains(&0) {
@@ -843,15 +845,11 @@ impl<'a> WideCStr<'a> {
     }
 
     /// The pointer a declaration takes.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn as_ptr(self) -> PCWSTR {
         self.0.as_ptr()
     }
 
     /// The units, the NUL included.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn units_with_nul(self) -> &'a [u16] {
         self.0
     }
@@ -859,8 +857,6 @@ impl<'a> WideCStr<'a> {
 
 /// `CreateFileW` with no security attributes and no template: the opened handle, which the
 /// caller closes (`foundation::CloseHandle`).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn create_file(
     path: WideCStr<'_>,
     access: u32,
@@ -878,8 +874,6 @@ pub fn create_file(
 
 /// `GetFileAttributesW`: the attributes of what `path` names (following no link but the last
 /// component's, as the call does).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_file_attributes(path: WideCStr<'_>) -> Result<FILE_FLAGS_AND_ATTRIBUTES, WinError> {
     // SAFETY: `path` is NUL-terminated within its slice; the call reads only it.
     let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
@@ -887,8 +881,6 @@ pub fn get_file_attributes(path: WideCStr<'_>) -> Result<FILE_FLAGS_AND_ATTRIBUT
 }
 
 /// `GetFileSizeEx`: the file's length in bytes.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_file_size(file: Handle) -> Result<u64, WinError> {
     let mut size = 0i64;
     // SAFETY: `size` is a live `i64` the call writes; a handle that is not an open file is the
@@ -930,8 +922,6 @@ unsafe impl FileInformation for FILE_ID_INFO {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileIdInfo;
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn information_size<T: FileInformation>() -> Result<u32, WinError> {
     let Ok(size) = u32::try_from(size_of::<T>()) else {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
@@ -940,8 +930,6 @@ fn information_size<T: FileInformation>() -> Result<u32, WinError> {
 }
 
 /// `GetFileInformationByHandleEx` for one fixed-size structure.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_file_information<T: FileInformation>(file: Handle) -> Result<T, WinError> {
     let size = information_size::<T>()?;
     let mut info = MaybeUninit::<T>::zeroed();
@@ -957,8 +945,6 @@ pub fn get_file_information<T: FileInformation>(file: Handle) -> Result<T, WinEr
 }
 
 /// `SetFileInformationByHandle` for one fixed-size structure.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn set_file_information<T: FileInformation>(file: Handle, info: &T) -> Result<(), WinError> {
     let size = information_size::<T>()?;
     // SAFETY: FileInformation matches the class to this fixed, pointer-free record.
@@ -976,8 +962,6 @@ pub fn set_file_information<T: FileInformation>(file: Handle, info: &T) -> Resul
 
 /// `MoveFileExW`: atomically replaces `to` with `from` (`MOVEFILE_REPLACE_EXISTING`, optionally
 /// with `MOVEFILE_WRITE_THROUGH`).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn move_file_replace(from: WideCStr<'_>, to: WideCStr<'_>, write_through: bool) -> Result<(), WinError> {
     let flags = if write_through {
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
@@ -989,24 +973,18 @@ pub fn move_file_replace(from: WideCStr<'_>, to: WideCStr<'_>, write_through: bo
 }
 
 /// `DeleteFileW`: unlinks the file at `path`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn delete_file(path: WideCStr<'_>) -> Result<(), WinError> {
     // SAFETY: `path` is NUL-terminated within its slice (`WideCStr`).
     unsafe { DeleteFileW(path.as_ptr()) }.ok()
 }
 
 /// `FlushFileBuffers`: flushes buffered writes on `file` to backing storage.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn flush_file_buffers(file: Handle) -> Result<(), WinError> {
     // SAFETY: `FlushFileBuffers` takes a handle and reads no caller memory.
     unsafe { FlushFileBuffers(file) }.ok()
 }
 
 /// `LockFileEx`: acquires a shared or exclusive byte-range lock on `file` at `[offset, offset + len)`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn lock_file_range(
     file: Handle,
     offset: u64,
@@ -1024,8 +1002,6 @@ pub fn lock_file_range(
     change_lock(file, offset, len, Some(flags))
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn change_lock(file: Handle, offset: u64, len: u64, lock: Option<LOCK_FILE_FLAGS>) -> Result<(), WinError> {
     // Duplicate the same file object so the handle cannot be recycled during a wait.
     let owned = super::foundation::duplicate_handle(file, false)?;
@@ -1049,9 +1025,7 @@ fn change_lock(file: Handle, offset: u64, len: u64, lock: Option<LOCK_FILE_FLAGS
     })
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn finish_lock<#[blaze::noalloc] #[blaze::nopanic] F: FnOnce() -> Result<(), WinError>>(
+fn finish_lock<#[blaze::limit(panic, alloc)] F: FnOnce() -> Result<(), WinError>>(
     result: Result<(), WinError>,
     wait: F,
 ) -> Result<(), WinError> {
@@ -1064,6 +1038,7 @@ fn finish_lock<#[blaze::noalloc] #[blaze::nopanic] F: FnOnce() -> Result<(), Win
 
 #[cfg(test)]
 #[test]
+#[blaze::may(panic, alloc)]
 fn pending_lock_waits_for_the_final_result_only() {
     let pending = WinError(super::foundation::ERROR_IO_PENDING);
     let conflict = WinError(super::foundation::ERROR_LOCK_VIOLATION);
@@ -1074,16 +1049,12 @@ fn pending_lock_waits_for_the_final_result_only() {
 }
 
 /// `UnlockFileEx`: releases a byte-range lock on `file` at `[offset, offset + len)`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn unlock_file_range(file: Handle, offset: u64, len: u64) -> Result<(), WinError> {
     change_lock(file, offset, len, None)
 }
 
 /// A raw handle may be asynchronous or be closed and recycled between the mode
 /// check and I/O. Keep a private duplicate of the same file object for both.
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn synchronous_file(file: Handle) -> Result<super::OwnedHandle, WinError> {
     const FILE_MODE_INFORMATION: i32 = 16;
     const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
@@ -1112,8 +1083,6 @@ fn synchronous_file(file: Handle) -> Result<super::OwnedHandle, WinError> {
 }
 
 /// Synchronous `ReadFile` into `dst` (at most `u32::MAX` bytes per call).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
     let owned = synchronous_file(file)?;
     let want = clamp_usize_to_u32(dst.len());
@@ -1128,8 +1097,6 @@ pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
 }
 
 /// Synchronous `WriteFile` from `src` (at most `u32::MAX` bytes per call).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
     let owned = synchronous_file(file)?;
     let want = clamp_usize_to_u32(src.len());
@@ -1147,8 +1114,6 @@ pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
 /// NUL-terminated) and returns the count of code units excluding the trailing NUL.
 ///
 /// Returns `Err(WinError(ERROR_INSUFFICIENT_BUFFER))` if `buf` is too small.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_temp_path(buf: &mut [u16]) -> Result<usize, WinError> {
     let cap = clamp_usize_to_u32(buf.len());
     // SAFETY: `buf` holds `cap` writable `u16` units.
@@ -1162,8 +1127,6 @@ pub fn get_temp_path(buf: &mut [u16]) -> Result<usize, WinError> {
     Ok(u32_to_usize(len))
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 const fn split_u64(v: u64) -> (u32, u32) {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
     (u32::from_le_bytes([b0, b1, b2, b3]), u32::from_le_bytes([b4, b5, b6, b7]))
@@ -1174,8 +1137,6 @@ const fn split_u64(v: u64) -> (u32, u32) {
 /// Rejects empty paths, embedded NULs, leading `\`/`/`, drive/stream colons (`:`), `..` parent
 /// traversals, and `.` or empty segments before calling the kernel. Forbid file-ID
 /// lookup and reparsing during traversal, and open the final link itself.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn open_beneath(
     dir: Handle,
     rel_utf16: &[u16],
@@ -1244,8 +1205,6 @@ pub fn open_beneath(
 }
 
 /// Positioned synchronous read (`ReadFile` with `OVERLAPPED` offset). Returns `Ok(0)` at EOF.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn read_at(file: Handle, offset: u64, dst: &mut [u8]) -> Result<usize, WinError> {
     if dst.is_empty() {
         return Ok(0);
@@ -1255,8 +1214,6 @@ pub fn read_at(file: Handle, offset: u64, dst: &mut [u8]) -> Result<usize, WinEr
 }
 
 /// Positioned synchronous write (`WriteFile` with `OVERLAPPED` offset).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn write_at(file: Handle, offset: u64, src: &[u8]) -> Result<usize, WinError> {
     if src.is_empty() {
         return Ok(0);
@@ -1277,8 +1234,6 @@ enum Transfer<'a> {
     Write(&'a [u8]),
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn private_event() -> Result<super::OwnedHandle, WinError> {
     // SAFETY: null name and attributes request a private event with default security.
     let event = unsafe {
@@ -1291,8 +1246,6 @@ fn private_event() -> Result<super::OwnedHandle, WinError> {
     Ok(unsafe { super::OwnedHandle::from_raw(event) })
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn private_operation(event: &super::OwnedHandle, offset: u64) -> OVERLAPPED {
     let (lo, hi) = split_u64(offset);
     // The low bit suppresses IOCP packets carrying the address of a stack request,
@@ -1306,14 +1259,10 @@ fn private_operation(event: &super::OwnedHandle, offset: u64) -> OVERLAPPED {
 }
 
 impl<'a> PositionedIo<'a> {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub(crate) fn new(file: &'a super::OwnedHandle) -> Result<Self, WinError> {
         Ok(Self { file, event: private_event()? })
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     fn transfer(&mut self, offset: u64, buffer: Transfer<'_>) -> Result<usize, WinError> {
         let mut operation = private_operation(&self.event, offset);
         let operation = core::ptr::addr_of_mut!(operation);
@@ -1346,8 +1295,6 @@ impl<'a> PositionedIo<'a> {
         checked_count(done, want)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub(crate) fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, WinError> {
         match self.transfer(offset, Transfer::Read(dst)) {
             Err(error) if error.code() == super::foundation::ERROR_HANDLE_EOF => Ok(0),
@@ -1355,8 +1302,6 @@ impl<'a> PositionedIo<'a> {
         }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub(crate) fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<usize, WinError> {
         self.transfer(offset, Transfer::Write(src))
     }
@@ -1364,8 +1309,6 @@ impl<'a> PositionedIo<'a> {
 
 /// `NtFlushBuffersFileEx(FLUSH_FLAGS_FILE_DATA_SYNC_ONLY)`: data-sync barrier ordering prior
 /// writes without flushing unrelated metadata.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn flush_data_sync(file: Handle) -> Result<(), WinError> {
     let mut iosb = super::foundation::IO_STATUS_BLOCK {
         Anonymous: super::foundation::IO_STATUS_BLOCK_0 { Status: super::foundation::STATUS_SUCCESS },
@@ -1386,8 +1329,6 @@ pub fn flush_data_sync(file: Handle) -> Result<(), WinError> {
 }
 
 /// `SetFileInformationByHandle(FileEndOfFileInfo)`: sets a file's logical byte length.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn set_end_of_file(file: Handle, len: u64) -> Result<(), WinError> {
     let eof = match i64::try_from(len) {
         Ok(v) => v,
@@ -1398,16 +1339,12 @@ pub fn set_end_of_file(file: Handle, len: u64) -> Result<(), WinError> {
 }
 
 /// `CreateDirectoryW`: creates a directory at `path` with default security attributes.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn create_directory(path: WideCStr<'_>) -> Result<(), WinError> {
     // SAFETY: `path` is NUL-terminated within its slice (`WideCStr`); null security attributes are default.
     super::foundation::check_bool(unsafe { CreateDirectoryW(path.as_ptr(), core::ptr::null()) })
 }
 
 /// `RemoveDirectoryW`: removes an empty directory at `path`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn remove_directory(path: WideCStr<'_>) -> Result<(), WinError> {
     // SAFETY: `path` is NUL-terminated within its slice (`WideCStr`).
     super::foundation::check_bool(unsafe { RemoveDirectoryW(path.as_ptr()) })
@@ -1415,8 +1352,6 @@ pub fn remove_directory(path: WideCStr<'_>) -> Result<(), WinError> {
 
 /// `SetFileInformationByHandle(FileDispositionInfoEx)`: marks an open handle (opened with `DELETE`)
 /// for POSIX-semantics unlink immediately on close.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn dispose_posix(file: Handle) -> Result<(), WinError> {
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
@@ -1428,8 +1363,6 @@ pub fn dispose_posix(file: Handle) -> Result<(), WinError> {
 ///
 /// Never falls back to copying bytes (Rule 3): on filesystems without block cloning (NTFS/FAT),
 /// Windows returns `ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` / `ERROR_NOT_SAME_DEVICE`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn duplicate_extents(
     source: Handle,
     target: Handle,
@@ -1479,8 +1412,6 @@ pub fn duplicate_extents(
 
 /// Opens the Windows null device (`NUL`) for reading (`writable = false`) or writing
 /// (`writable = true`), optionally inheritable by child processes.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn open_null_device(writable: bool, inheritable: bool) -> Result<super::OwnedHandle, WinError> {
     let nul_w: [u16; 4] = [u16::from(b'N'), u16::from(b'U'), u16::from(b'L'), 0];
     let sa_len = match u32::try_from(size_of::<SECURITY_ATTRIBUTES>()) {

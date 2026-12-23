@@ -1,4 +1,4 @@
-//! Zero-import, `#![no_std]`, `#![blaze::sans_io]` `wasm32-unknown-unknown` C-ABI wrapper over
+//! Zero-import, `#![no_std]`, `#![blaze::limit(io)]` `wasm32-unknown-unknown` C-ABI wrapper over
 //! [`blaze_ecs_explorer::ui::ExplorerApp`].
 //!
 //! All relational ECS state (`ChildOf` / `IsA` pairs, `GraphNode`, `SpatialBody`), compact
@@ -12,9 +12,7 @@
 //! Never write linear memory while a guest call is executing.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
@@ -293,7 +291,9 @@ impl Registry {
             return ptr::null_mut();
         }
         self.vacant = slot.next.take();
-        slot.live = Some(LinearGuard::dismiss(pending));
+        if let Some(old) = replace_linear(&mut slot.live, Some(LinearGuard::dismiss(pending))) {
+            Handle::release(old, capability);
+        }
         ptr::without_provenance_mut((usize::from(slot.generation) << 16) | index)
     }
 

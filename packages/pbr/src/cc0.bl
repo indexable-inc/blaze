@@ -4,7 +4,7 @@
 //! Works seamlessly with external CC0 PBR packs (AmbientCG, Poly Haven) loaded as RGBA8 images
 //! as well as built-in zero-dependency synthesized packs for `#![no_std]` builds and tests.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::{Vec3, cos, sin, sqrt};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
@@ -232,8 +232,11 @@ pub fn synthesize_cc0_pack<'a>(
     fn release(#[blaze::consumes] (maps, alloc): (PackTextures, Alloc<'_>)) {
         maps.drop_with(alloc);
     }
-    let empty = || OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() };
-    let maps = PackTextures { albedo: empty(), normal: empty(), orm: empty() };
+    let maps = PackTextures {
+        albedo: OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() },
+        normal: OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() },
+        orm: OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() },
+    };
     let mut pack = SynthesizedPack(LinearGuard::new((maps, alloc), release));
     let maps = &mut pack.0.0;
     with alloc = alloc {

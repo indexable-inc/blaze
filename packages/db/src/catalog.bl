@@ -5,7 +5,7 @@
 //! Supports authenticated page chains for large schemas and computes a canonical BLAKE3
 //! `schema_hash` recorded in the pager superblock.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::str;
@@ -75,6 +75,7 @@ pub struct CatalogTable<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for CatalogTable<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let heap = Erased::new(self.name.allocator());
         with (alloc = heap.handle()) { self.columns.clear_and_free(); }
@@ -141,6 +142,7 @@ pub struct Catalog<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Catalog<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let heap = Erased::new(&self.alloc);
         with (alloc = heap.handle()) {

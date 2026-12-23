@@ -11,7 +11,7 @@
 //! CRC-32 stays slicing-by-eight here: a vector CRC needs carry-less multiply or the CRC
 //! instructions (`core::arch`, rule 2), which is a measured step of its own.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::simd::{Simd, cmp::SimdPartialEq, num::SimdUint};
 

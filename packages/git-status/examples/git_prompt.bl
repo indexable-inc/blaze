@@ -2,7 +2,6 @@
 //!
 //! Run it from a Git repository root.
 
-#![feature(macro_attr)]
 #![forbid(unsafe_code)]
 
 use core::fmt::Write as _;

@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Pseudo-terminal (`openpty`), terminal window-size (`TIOCGWINSZ`/`TIOCSWINSZ`), and
 //! `termios` raw-mode guard primitives (Rule 87: all OS syscalls and kernel struct layouts live
 //! in `blaze-sys`).
@@ -51,6 +52,7 @@ pub enum TtyError {
 }
 
 impl fmt::Display for TtyError {
+    #[blaze::may(panic, alloc)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TtyError::Os { op, errno } => {
@@ -173,8 +175,6 @@ impl Termios {
         target_os = "windows",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn to_raw(self, mode: RawMode) -> Termios {
         #[cfg(target_os = "windows")]
         {
@@ -274,8 +274,6 @@ pub struct TermiosGuard {
 impl TermiosGuard {
     /// Saves `fd`'s current `termios` and applies raw mode (`mode`). Fails loudly if `fd` is not
     /// a TTY or the kernel refuses the ioctl.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn enter_raw(fd: Fd, mode: RawMode) -> Result<TermiosGuard, TtyError> {
         let saved = get_termios(fd)?;
         #[cfg(any(
@@ -300,23 +298,17 @@ impl TermiosGuard {
     }
 
     /// The descriptor guarded by this handle.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn fd(&self) -> Fd {
         self.fd
     }
 
     /// The saved original `termios` snapshot (for emergency / signal-handler restore paths).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn saved(&self) -> &Termios {
         &self.saved
     }
 
     /// Restores the saved settings immediately, retrying one interrupted ioctl.
     /// Subsequent calls and Drop are no-ops.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn restore(&mut self) -> Result<(), TtyError> {
         if self.restored {
             return Ok(());
@@ -330,6 +322,7 @@ impl TermiosGuard {
 }
 
 impl Drop for TermiosGuard {
+    #[blaze::may(panic, alloc)]
     fn drop(&mut self) {
         if let Err(_error) = self.restore() {
             // restore already retries EINTR. Only explicit restore can report a failure.
@@ -341,15 +334,11 @@ impl Drop for TermiosGuard {
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 )))]
-#[blaze::noalloc]
-#[blaze::nopanic]
 const fn unsupported(operation: &'static str) -> TtyError {
     TtyError::Unsupported(Unbuilt { operation, target: "non-unix" })
 }
 
 #[cfg(target_os = "windows")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn win_std_handle(fd: Fd) -> Result<crate::windows::Handle, TtyError> {
     let stream = match fd.raw() {
         0 => crate::windows::console::StdStream::Input,
@@ -366,8 +355,6 @@ fn win_std_handle(fd: Fd) -> Result<crate::windows::Handle, TtyError> {
 
 /// Reads the terminal window size of `fd` (`ioctl(TIOCGWINSZ)` on Unix,
 /// `GetConsoleScreenBufferInfo` on Windows).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_winsize(fd: Fd) -> Result<WindowSize, TtyError> {
     #[cfg(target_os = "macos")]
     {
@@ -404,8 +391,6 @@ pub fn get_winsize(fd: Fd) -> Result<WindowSize, TtyError> {
 
 /// Updates the terminal / PTY window size of `fd` (`ioctl(TIOCSWINSZ)`), causing the kernel to
 /// deliver `SIGWINCH` to the PTY's foreground process group when dimensions change.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
     #[cfg(target_os = "macos")]
     {
@@ -448,8 +433,6 @@ pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
 }
 
 /// Reads the current `termios` state of `fd`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
     #[cfg(target_os = "macos")]
     {
@@ -503,8 +486,6 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
 
 /// Applies `termios` immediately to `fd` (`TCSANOW` on Unix, `SetConsoleMode` on Windows).
 /// On macOS, warm `crate::macos::cold::ioctl()` before using this in a signal handler.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
     #[cfg(target_os = "macos")]
     {
@@ -551,8 +532,6 @@ pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
 
 /// Allocates a new master/slave pseudo-terminal pair with `O_CLOEXEC` on both ends,
 /// `O_NONBLOCK` on `master`, and `initial` window dimensions set via `TIOCSWINSZ`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
     #[cfg(target_os = "macos")]
     {
@@ -650,6 +629,7 @@ mod tests {
     use super::Termios;
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn darwin_termios_layout_and_ioctls_match_headers() {
         // sys/termios.h and sys/ioccom.h. The request encodes direction,
         // payload size, group and ordinal in that order.
@@ -676,6 +656,7 @@ mod tests {
         use crate::test_support::ok;
 
         #[test]
+        #[blaze::may(panic, alloc)]
         fn kind_process() {
             let initial = WindowSize { cols: 112, rows: 34 };
             let pty = ok(openpty(initial));
@@ -743,8 +724,6 @@ pub struct TerminalSession {
 
 #[cfg(target_os = "macos")]
 impl TerminalSession {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn prepare() -> Result<Self, Errno> {
         use crate::posix::thread::{getpid, proc_fd_list_capacity};
         let _ = crate::macos::cold::ioctl();
@@ -752,8 +731,6 @@ impl TerminalSession {
     }
 
     /// Number of proc_fdinfo records needed, with libproc's slack for concurrent opens.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn capacity(&self) -> usize {
         self.capacity
     }
@@ -761,8 +738,6 @@ impl TerminalSession {
     /// After fork with the slave on 0, 1 and 2. Keep the exec-error pipe usable
     /// until exec succeeds. List the child's own descriptors so opens by other
     /// threads between prepare and fork cannot slip through.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn enter(&self, scratch: &mut [crate::posix::thread::proc_fdinfo]) -> Result<(), Errno> {
         use crate::posix::{io, signal, thread};
         let pid = thread::new_session()?;

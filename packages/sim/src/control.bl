@@ -64,9 +64,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// The word a runner matches in the line `blaze-sim control <tag>: ..`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn tag(self) -> &'static str {
         match self {
             Refusal::Blocked => "blocked",
@@ -99,27 +97,21 @@ impl ControlsFailed {
     }
 
     /// How many plants the control judged.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn plants(&self) -> usize {
         self.plants
     }
 
     /// The refusal of the plant at `at` in `Plant::ALL`; `None` when it was caught (or past the
     /// plants judged).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn refusal(&self, at: usize) -> Option<Refusal> {
         if at < self.plants { self.refusals.get(at).copied().flatten() } else { None }
     }
 
     /// Every plant was blocked by the clean run: the test proved nothing about any plant, which
     /// is not the same as an oracle that missed one.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn blocked(&self) -> bool {
         self.plants > 0
             && self
@@ -186,17 +178,13 @@ impl<E> Debug for Expect<E> {
 
 impl<E> Expect<E> {
     /// The invariant named `name` that a broken value `E` trips when `holds` says so.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn new(name: &'static str, holds: fn(&E) -> bool) -> Expect<E> {
         Expect { name, holds }
     }
 
     /// The invariant's name.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn name(self) -> &'static str {
         self.name
     }

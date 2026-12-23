@@ -7,7 +7,7 @@
 //! CBOR want the sorted one (CBOR's by encoded key, which a writer derives from this one), TOML
 //! and a manifest built in code want insertion order.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::{fmt, mem, ops::ControlFlow};

@@ -703,12 +703,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 const o = f.operation.?;
                 const wider = if (o.widens()) ", use a wider type" else "";
                 if (code == .arithmetic_always_overflows) return w.print("this `{s}` always overflows, which is a panic: write {s}{s}, or correct the operands", .{ o.sign(), o.explicit(), wider });
-                return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
+                return w.print("this `{s}` may overflow, which is a panic, and this function must not panic{s}: write {s}{s}, or check the operands first", .{ o.sign(), f.limit, o.explicit(), wider });
             },
-            .divisor_may_be_zero => "this divisor may be zero",
+            .divisor_may_be_zero => return w.print("this divisor may be zero{s}", .{f.limit}),
             .index_may_be_outside => {
                 const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
-                return w.print("cannot prove `{s}`. Guard the access with `if {s} {{ … }}`", .{ guard, guard });
+                return w.print("cannot prove `{s}`{s}. Guard the access with `if {s} {{ … }}`", .{ guard, f.limit, guard });
             },
             .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",

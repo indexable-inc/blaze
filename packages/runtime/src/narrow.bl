@@ -14,17 +14,17 @@ pub enum Allowed<T> {
 
 impl<T: Clone + PartialEq> Allowed<T> {
     /// Nothing at all.
-    #[blaze::pure(trusted = "empty Arc<[T]> allocation never blocks, suspends, or mutates ambient state")]
-    #[blaze::nonblocking(trusted = "empty Arc<[T]> allocation never blocks")]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "empty Arc<[T]> allocation never blocks, suspends, or mutates ambient state")]
+    #[blaze::limit(block, trusted = "empty Arc<[T]> allocation never blocks")]
     pub fn nothing() -> Allowed<T> {
         // alloc: once per capability that reaches nothing, an empty list's count.
         Allowed::Only(Arc::from(Vec::new()))
     }
 
     /// Whether this set still includes the supplied key.
-    #[blaze::nopanic(trusted = "capability key PartialEq impls never panic")]
-    #[blaze::noalloc(trusted = "capability key PartialEq impls never allocate")]
-    #[blaze::nonblocking(trusted = "capability key PartialEq impls never block")]
+    #[blaze::limit(panic, trusted = "capability key PartialEq impls never panic")]
+    #[blaze::limit(alloc, trusted = "capability key PartialEq impls never allocate")]
+    #[blaze::limit(block, trusted = "capability key PartialEq impls never block")]
     pub fn allows(&self, thing: &T) -> bool {
         match self {
             Allowed::Any => true,
@@ -33,16 +33,14 @@ impl<T: Clone + PartialEq> Allowed<T> {
     }
 
     /// Whether it was never narrowed.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn whole(&self) -> bool {
         matches!(self, Allowed::Any)
     }
 
     /// Only those of `things` this allows already. Under [`Plant::OnlyWidens`] it is `things`
     /// as given, allowed before or not: the planted bug of the narrowing tests.
-    #[blaze::nonblocking(trusted = "capability key Clone impls and Arc<[T]> allocation never block")]
+    #[blaze::limit(block, trusted = "capability key Clone impls and Arc<[T]> allocation never block")]
     pub fn only(&self, things: &[T], plant: Plant) -> Allowed<T> {
         // alloc: once per narrowing, the things kept.
         let mut kept = Vec::new();
@@ -55,7 +53,7 @@ impl<T: Clone + PartialEq> Allowed<T> {
     }
 
     /// Only `thing`, if this allows it already.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn one(&self, thing: &T, plant: Plant) -> Allowed<T> {
         self.only(core::slice::from_ref(thing), plant)
     }

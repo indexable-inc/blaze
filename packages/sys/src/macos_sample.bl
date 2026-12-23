@@ -57,17 +57,13 @@ const KERN_FAILURE: i32 = 5;
 // SAFETY: mach/mach_port.h and mach/thread_act.h use 32-bit names, flavors,
 // word counts and return codes. The state parameter points to natural_t words.
 unsafe extern "C" {
-    #[blaze::noalloc(trusted = "Mach C syscall")]
-    #[blaze::nopanic(trusted = "Mach C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "Mach C syscall")]
     fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
-    #[blaze::noalloc(trusted = "Mach C syscall")]
-    #[blaze::nopanic(trusted = "Mach C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "Mach C syscall")]
     fn thread_suspend(target: u32) -> i32;
-    #[blaze::noalloc(trusted = "Mach C syscall")]
-    #[blaze::nopanic(trusted = "Mach C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "Mach C syscall")]
     fn thread_resume(target: u32) -> i32;
-    #[blaze::noalloc(trusted = "Mach C syscall")]
-    #[blaze::nopanic(trusted = "Mach C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "Mach C syscall")]
     fn thread_get_state(target: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
 }
 
@@ -87,8 +83,7 @@ impl Drop for Slot {
 /// slot drops, so the port's name stays this thread's: a dead thread's name is a dead name
 /// that `thread_suspend` refuses, never another thread) and its stack's exact top. `false`
 /// when the slot was entered already.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn enter(slot: &Slot) -> Result<bool, Kern> {
     if slot.entered() {
         return Ok(false);
@@ -129,8 +124,7 @@ pub enum Taken {
 /// entered a slot: stops it, reads its registers, walks its stack inside its recorded range, and
 /// lets it go. The worker's mark is read while it is stopped, so a parked worker is counted
 /// parked, never walked.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
     if !slot.entered() {
         return Ok(Taken::Skipped);
@@ -191,8 +185,7 @@ pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
 
 /// The main executable's slide (`_dyld_get_image_vmaddr_slide(0)`): what ASLR added to every
 /// address its symbol table names.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn main_image_slide() -> u64 {
     // SAFETY: index 0 is always loaded (the main executable); the call reads dyld's table.
     u64::from_ne_bytes(unsafe { _dyld_get_image_vmaddr_slide(0) }.to_ne_bytes())

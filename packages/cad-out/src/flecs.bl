@@ -13,7 +13,7 @@
 //! Output is 100% deterministic (rule 25): formatted through `blaze-text` with zero `Global`
 //! allocations and no `core::fmt`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
