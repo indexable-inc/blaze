@@ -10,11 +10,27 @@ const Front = @import("../rust/front.zig");
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const Team = @import("../fast/team.zig").Team;
 const os_fast = @import("../fast/os_fast.zig");
+const below = @import("../rust/paths.zig").below;
+
+/// A single invocation may share a directory of its workspace with the target compiler.
+pub const SharedSource = struct {
+    dir: S,
+
+    pub fn open(a: A, io: Io, workspace: S, given: S) !SharedSource {
+        const dir = try Io.Dir.cwd().openDir(io, given, .{});
+        defer dir.close(io);
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const real = buf[0..try dir.realPath(io, &buf)];
+        if (!std.mem.eql(u8, workspace, real) and below(workspace, real) == null) return error.SourceOutsideWorkspace;
+        return .{ .dir = try a.dupe(u8, real) };
+    }
+};
 
 pub const Reader = struct {
     io: Io,
     /// Directories that sources may lie in. Files that build scripts generated have one too.
     roots: []const S,
+    shared_source: ?SharedSource = null,
     transform: ?*const fn (A, S, S) anyerror!S = null,
     seen: ?*Seen = null,
     witness: ?*Witness = null,
@@ -24,8 +40,9 @@ pub const Reader = struct {
 
     pub fn contains(self: Reader, file: []const u8) bool {
         for (self.roots) |dir| {
-            if (@import("../rust/paths.zig").below(dir, file) != null) return true;
+            if (below(dir, file) != null) return true;
         }
+        if (self.shared_source) |root| return below(root.dir, file) != null;
         return false;
     }
 
@@ -71,7 +88,11 @@ pub const Reader = struct {
         // The system knows where an open file lies, which is far cheaper than following its path. A file with several
         // names can have one of the others there.
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        if (self.seen != null or !self.contains(buf[0..try it.realPath(self.io, &buf)])) {
+        const needs_handle = self.seen == null or self.shared_source != null;
+        const inside = !needs_handle or self.contains(buf[0..try it.realPath(self.io, &buf)]);
+        // A second lookup can follow a different symlink. For a shared tree the open handle must agree.
+        if (self.shared_source != null and !inside) return error.OutsideSourceRoot;
+        if (self.seen != null or !inside) {
             const real = try self.canonical(a, file);
             if (self.seen) |seen| if (@import("../rust/paths.zig").below(seen.dir, real) != null) {
                 try seen.lock.lock(self.io);
@@ -368,6 +389,29 @@ test "rust.names reads only below the given roots" {
     try t.expectEqualStrings("mod a;", try Reader.read(a, try path.join(a, &.{ base, "lib.rs" })));
     try t.expectError(error.OutsideSourceRoot, Reader.read(a, try path.join(a, &.{ base, "..", "outside" })));
     try t.expectError(error.FileNotFound, Reader.read(a, try path.join(a, &.{ base, "missing.rs" })));
+}
+
+test "rust.names source root refuses escapes through directory and file links" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "ws/shared");
+    try tmp.dir.createDirPath(t.io, "ws-other");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ws-other/value.rs", .data = "" });
+    const ws = try tmp.dir.realPathFileAlloc(t.io, "ws", a);
+    const outside = try tmp.dir.realPathFileAlloc(t.io, "ws-other", a);
+    try tmp.dir.symLink(t.io, outside, "ws/other", .{ .is_directory = true });
+    try t.expectError(error.SourceOutsideWorkspace, SharedSource.open(a, t.io, ws, try path.join(a, &.{ ws, "other" })));
+    const shared = try SharedSource.open(a, t.io, ws, try path.join(a, &.{ ws, "shared" }));
+    const reader: Reader = .{ .io = t.io, .roots = &.{}, .shared_source = shared };
+    const target = try path.join(a, &.{ outside, "value.rs" });
+    try tmp.dir.symLink(t.io, target, "ws/shared/value.rs", .{});
+    try t.expectError(error.OutsideSourceRoot, reader.bytes(a, target));
+    try t.expectError(error.OutsideSourceRoot, reader.bytes(a, try path.join(a, &.{ shared.dir, "value.rs" })));
 }
 
 test "rust.names a source is read again by any path that led to it" {

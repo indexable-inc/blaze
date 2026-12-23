@@ -45,13 +45,6 @@ fn beforeArguments(args: []const Bytes) usize {
     } else args.len;
 }
 
-fn checkOptions(args: []const Bytes) ?struct { of: Bytes, fresh: bool } {
-    const fresh = args.len != 0 and eq(args[0], "--fresh");
-    const rest = args[@intFromBool(fresh)..];
-    if (rest.len > 1 or (rest.len == 1 and std.mem.startsWith(u8, rest[0], "-"))) return null;
-    return .{ .of = if (rest.len == 0) "." else rest[0], .fresh = fresh };
-}
-
 fn catalogName(word: Bytes) bool {
     if (eq(word, ".") or eq(word, "..") or @import("rust/paths.zig").isSource(word)) return false;
     if (std.mem.findAny(u8, word, "/\\") != null) return false;
@@ -76,7 +69,8 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const opt_usage = " [--opt build|speed|size]";
+const check_usage = "blaze check [--fresh] [DIR | FILE.rs] [--source-root DIR]";
+const opt_usage = " [--source-root DIR] [--opt build|speed|size]";
 const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
 const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
@@ -108,7 +102,8 @@ fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
 const protocol = @import("cli/session.zig");
 const cells = @import("cli/session_cmd.zig");
 const help = cells.help ++ protocol.help ++
-    "blaze check [--fresh] [DIR | FILE.rs]\n" ++
+    check_usage ++ "\n" ++
+    "  --source-root DIR shares sources inside a local workspace for this invocation only. It grants no runtime access.\n" ++
     "blaze lock [DIR]\n" ++
     from_cargo_usage ++ "\n" ++
     merge_usage ++ "\n" ++
@@ -395,8 +390,8 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
     }
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "check")) {
-        const o = checkOptions(args) orelse return usageError(stderr, "usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
-        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, state != null);
+        const o = commands.checkOptions(args) orelse return usageError(stderr, "usage: " ++ check_usage, .{});
+        const status = try commands.checkRows(io, o.of, o.from, stderr, &rows, state != null);
         try rows.hint(stderr, json, ci);
         return status;
     }

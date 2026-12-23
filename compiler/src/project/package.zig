@@ -55,6 +55,7 @@ pub const Ready = struct {
     roots: []const usize,
     /// Where the sources may lie.
     sources: []const S,
+    shared_source: ?files.SharedSource = null,
     graph_ns: u64,
     graph_instructions: u64,
     inputs: u64,
@@ -129,7 +130,11 @@ pub const Ready = struct {
         var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
         if (lib == null) front.lane = .init(o.backing);
         errdefer front.lane.deinit();
-        const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
+        if (ready.shared_source != null) {
+            std.debug.assert(o.kept == null and o.program == null);
+            std.debug.assert(o.held == null and witness == null);
+        }
+        const reader: files.Reader = .{ .io = io, .roots = ready.sources, .shared_source = ready.shared_source, .witness = witness };
         if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
         // Only what a check reads is edited after it.
         plan.again = o.program != null;
