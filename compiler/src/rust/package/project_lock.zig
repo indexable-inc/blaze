@@ -49,6 +49,27 @@ fn before(_: void, left: S, right: S) bool {
 
 const limit = 32 << 20;
 
+/// Keep a new index entry from moving a transitive dependency during a build.
+/// The complete rows, including the digests, are checked after resolution.
+pub fn preferences(a: A, io: Io, root: S) !@import("lock.zig").Lock {
+    const path = try std.fs.path.join(a, &.{ root, "blaze.lock" });
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit)) catch |err| {
+        if (err == error.FileNotFound) return @import("mod.zig").readLock(a, io, root);
+        return err;
+    };
+    var lock: @import("lock.zig").Lock = .{};
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ' ');
+        const name = fields.first();
+        const version = fields.next() orelse continue;
+        if (std.mem.startsWith(u8, version, "github:")) continue;
+        const id = lock.registry.count();
+        try lock.registry.put(a, .{ .name = name, .version = version }, id);
+    }
+    return lock;
+}
+
 fn rows(a: A, io: Io, external: []const m.Package) ![]const S {
     var seen: std.StringHashMapUnmanaged([32]u8) = .empty;
     var lines: std.StringArrayHashMapUnmanaged(void) = .empty;
@@ -132,6 +153,9 @@ test "blaze.lock binds sorted reached sources and builds never repair it" {
     try t.expect(std.mem.find(u8, why, "blaze lock") != null);
     try sync(a, io, root, &.{ z, b, z }, true, false, &why);
     const saved = try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(limit));
+    const pins = try preferences(a, io, root);
+    try t.expect(pins.contains("b", "1.1.0"));
+    try t.expect(!pins.contains("b", "1.2.0"));
     try t.expect(std.mem.startsWith(u8, saved, "b 1.1.0 "));
     try sync(a, io, root, &.{ b, z }, false, false, &why);
     try sync(a, io, root, &.{z}, false, true, &why);

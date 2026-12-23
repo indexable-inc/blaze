@@ -106,10 +106,8 @@ const Provider = struct {
         if (source.main) |main| try targets.append(a, .{ .name = member.name, .path = main, .kind = .bin });
         if (targets.items.len == 0) return error.MissingLibraryTarget;
         var deps: std.ArrayList(m.Dep) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (try discover.references(a, p.c.io, source, testing)) |name| {
             const candidate = p.visible.get(name) orelse continue;
-            if ((try seen.getOrPut(a, name)).found_existing) continue;
             if (candidate == .member and eq(candidate.member.dir, member.dir)) continue;
             try deps.append(a, try p.dependency(candidate));
         }
@@ -162,7 +160,8 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     const chosen = try l.selected(a, all);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true, opts.testing);
-    const nodes = graph.resolve(a, &provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = try graph.readLock(a, c.io, l.root) }) catch |err| {
+    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, l.root);
+    const nodes = graph.resolve(a, &provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
         if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
             c.clash = try std.fmt.allocPrint(a, "{s}run blaze lock {s}", .{ if (c.clash.len == 0) "" else try std.mem.concat(a, u8, &.{ c.clash, "\n" }), l.root });
         return err;
