@@ -387,7 +387,10 @@ const Walks = struct {
             },
             .adt => |x| {
                 const info = try q.q.adt(x.def);
-                if (info.kind != .struct_ or info.repr.pack != null or info.flags.manually_drop or info.flags.owned_box) return null;
+                if (info.kind != .struct_ or info.flags.manually_drop or info.flags.owned_box) return null;
+                // Whoever has the address of a field may rely on where the type puts it.
+                const repr = info.repr;
+                if (repr.pack != null or repr.alignment != null or repr.simd or repr.scalable) return null;
                 // Its own destructor is given all of it.
                 if (try w.implements(q.q.lang(.drop) orelse return null, t)) return null;
                 const fields = info.variants[0].fields;
@@ -706,7 +709,8 @@ const Walks = struct {
         const h = &w.h;
         const trait = q.q.lang(.walk) orelse return false;
         const method = q.q.lang(.walk_run) orelse return false;
-        if (@backingInt(lent.walk) <= h.b.args or !try w.implements(trait, t)) return false;
+        if (lent.walk == .ret or !try w.implements(trait, t)) return false;
+        if (@backingInt(lent.walk) <= h.b.args) return w.settle(lent.walk);
         const list = try w.ts.list(&.{.of(.ty, t)});
         const run_ = try w.open(try q.dispatch.resolve(q, try w.ts.make(.{ .fn_def = .{ .def = method, .args = list } }))) orelse return false;
         // What a function that yields does itself: it makes the walk of its one argument.
@@ -797,6 +801,51 @@ const Walks = struct {
         for (lent.by) |l| h.locals.items[@backingInt(l)].ty = ref;
         h.locals.items[@backingInt(lent.walk)].ty = .unit;
         h.blocks.items[at].terminator.call.callee.constant.ty = callee;
+        w.changed = true;
+        return true;
+    }
+
+    /// The argument `l` is moved into a local at once, and that is used from there on. So the caller sees the same.
+    fn settle(w: *Walks, l: g.Local) !bool {
+        const h = &w.h;
+        if (h.b.spread) return false;
+        const Back = struct {
+            found: bool = false,
+            fn each(s: *@This(), to: g.Block) A.Error!void {
+                if (to == .entry) s.found = true;
+            }
+        };
+        var back: Back = .{};
+        for (h.blocks.items) |block| {
+            if (block.terminator == .tail_call) return false;
+            try graft.successors(h.targets.items, block.terminator, &back, Back.each);
+        }
+        // The first block would move it once for each turn.
+        if (back.found) return false;
+        const Home = struct {
+            from: g.Local,
+            to: g.Local,
+            pub fn at(m: @This(), p: g.Place) !g.Place {
+                return .{ .local = if (p.local == m.from) m.to else p.local, .path = p.path };
+            }
+        };
+        const info = h.locals.items[@backingInt(l)];
+        const home = try h.local(info.ty, info.origin);
+        var m: graft.Change(Home) = .{ .h = h, .of = .{ .from = l, .to = home } };
+        var all: List(g.Statement) = .empty;
+        for (0..h.blocks.items.len) |i| {
+            const block = h.blocks.items[i];
+            all.clearRetainingCapacity();
+            if (i == 0) try all.append(w.a, .{ .assign = .{ .place = .of(home), .value = .{ .use = .{ .move = .of(l) } } } });
+            for (h.list(block.statements)) |st| {
+                const made = try graft.mapStatement(&m, st);
+                try all.append(w.a, made);
+            }
+            const said = try h.say(all.items);
+            const end = try graft.mapTerminator(&m, block.terminator);
+            h.blocks.items[i].statements = said;
+            h.blocks.items[i].terminator = end;
+        }
         w.changed = true;
         return true;
     }

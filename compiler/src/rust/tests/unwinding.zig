@@ -180,6 +180,8 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
         .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); yield 5; let b=D(p,2); yield 6; log(p,7);} gen fn thru<I:Iterator<Item=i32>>(w:I,k:D)->i32{for x in w {yield x;}} fn run(p:*mut i32){for x in thru(g(p),D(p,8)) {let c=D(p,3); log(p,x); if x==6 {raise()}}}", 6363218 },
         // A destructor that panics while the loop is left stops neither the walk's others nor the caller's.
         .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); let b=Bomb(p); let c=D(p,2); yield 5;} fn run(p:*mut i32){let d=D(p,4); for x in g(p) {log(p,x); break;}}", 1052914 },
+        // The same where the walk is the second field of three and the first one's destructor panics.
+        .{ walks ++ "struct Held<A,I,B>(A,I,B); gen fn g(p:*mut i32)->i32{let a=D(p,1); yield 5;} fn run(p:*mut i32){let d=D(p,4); let mut h=Held(Bomb(p),g(p),D(p,8)); if let Option::Some(x)=h.1.next() {log(p,x)}}", 1059184 },
         .{ walks ++ "gen fn g(p:*mut i32)->i32{let b=Bomb(p); yield 5;} fn run(p:*mut i32){for x in g(p) {raise()}}", error.InCleanup },
     }) |case| for ([_]bool{ false, true }) |optimized| {
         run(a, case[0], case[1], optimized) catch |err| {

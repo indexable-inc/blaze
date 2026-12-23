@@ -2642,6 +2642,8 @@ pub mod shared {
         }
 
         /// Visits every entry shard-by-shard under each shard's lock.
+        ///
+        /// This is not a walk for a `for` loop, because a walk cannot yet lend what lies behind a guard of its own.
         pub fn for_each(&self, mut visit: impl FnMut(&K, &V)) {
             for shard in self.shard_slice() {
                 let guard = ShardGuard::lock(shard);

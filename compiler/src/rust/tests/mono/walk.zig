@@ -29,6 +29,11 @@ const prelude = @import("coroutine.zig").prelude ++
     \\ fn loud(p:*mut i32) yields i32 {let a=Loud(p,1); yield 5; let b=Loud(p,2); yield 6; end(a); yield 7;}
     \\ fn thru(a:impl Iterator<Item=i32>,k:Loud) yields i32 {for x in a {yield x}}
     \\ struct Down(i32); impl Iterator for Down{type Item=i32; fn next(&mut self)->Option<i32>{self.0=self.0-1; if self.0<0 {None} else {Some(self.0)}}}
+    \\ struct Plus<I>(I,i32); impl<I:Iterator<Item=i32>> Iterator for Plus<I>{type Item=i32; fn next(&mut self)->Option<i32>{match self.0.next() {Some(x)=>Some(x+self.1),None=>None}}}
+    \\ impl<I:Iterator<Item=i32>> Walk for Plus<I>{fn run(self) yields i32 {for x in self.0 {yield x+self.1}}}
+    \\ struct Above<I>(I,i32); impl<I:Iterator<Item=i32>> Iterator for Above<I>{type Item=i32; fn next(&mut self)->Option<i32>{loop {match self.0.next() {Some(x)=>if x>self.1 {return Some(x);},None=>return None}}}}
+    \\ impl<I:Iterator<Item=i32>> Walk for Above<I>{fn run(self) yields i32 {for x in self.0 {if x>self.1 {yield x}}}}
+    \\ struct Held<A,I,B>(A,I,B);
     \\
 ;
 
@@ -60,9 +65,20 @@ test "rust.code a loop over a walk runs its body where the walk yields" {
         // An iterator that says how it runs a loop runs it. This one counts one higher, which no real one may.
         .{ "impl Walk for Down{fn run(self) yields i32 {let mut i=self.0-1; while i>=0 {yield i+1; i=i-1;}}} fn f()->i32{let mut s=0; for x in Down(4) {s=s*10+x;} s}", 4321 },
         .{ "fn f()->i32{let mut s=0; for x in Down(4) {s=s*10+x;} s}", 3210 },
+        // A walk in an adapter that maps, in one that filters, and one of these in the other.
+        .{ "fn f()->i32{let mut s=0; for x in Plus(up(4),1) {s=s*10+x;} s}", 234 },
+        .{ "fn f()->i32{let mut s=0; for x in Above(up(6),3) {s=s*10+x;} s}", 45 },
+        .{ "fn f()->i32{let mut s=0; for x in Plus(Above(up(6),3),1) {s=s*10+x;} s}", 56 },
+        .{ "fn f()->i32{let mut s=0; for x in Above(Plus(up(6),1),3) {s=s*10+x;} s}", 456 },
+        .{ "fn sum(w:Plus<impl Iterator<Item=i32>>)->i32{let mut s=0; for x in w {s=s*10+x;} s} fn f()->i32{sum(Plus(up(4),1))}", 234 },
+        // An iterator that a caller hands over runs its loop too. This one counts one higher, which no real one may.
+        .{ "impl Walk for Down{fn run(self) yields i32 {let mut i=self.0-1; while i>=0 {yield i+1; i=i-1;}}} fn sum(mut w:Down)->i32{let mut s=0; loop {match w.next() {Some(x)=>s=s*10+x,None=>break}} s} fn f()->i32{sum(Down(4))}", 4321 },
+        // A type with an alignment promises it for the address of its fields, so it stays whole. Both buffers are small, so
+        // two that stood alone could not both be at such an address.
+        .{ "#[repr(align(64))] struct Wide<I>([i32;3],I); fn f()->i32{let mut a=Wide([1,2,3],up(4)); let mut b=Wide([4,5,6],up(3)); let mut s=0; loop {match a.1.next() {Some(x)=>s=s*10+x,None=>break}} loop {match b.1.next() {Some(x)=>s=s*10+x,None=>break}} if (&raw const a.0) as usize%64!=0 {return 1;} if (&raw const b.0) as usize%64!=0 {return 2;} s}", 12312 },
     };
     var all: programs.Rows = .{};
-    for (rows) |row| all.check(programs.expectProgramIn(.blaze2027, prelude, row[0], row[1]));
+    for (rows) |row| all.check(programs.expectProgramIn(.blaze, prelude, row[0], row[1]));
     try all.end();
 }
 
@@ -81,6 +97,10 @@ test "rust.code what a walk owns ends where its loop is left" {
         .{ start ++ "for x in thru(loud(p),Loud(p,8)) {if x==6 {break;} log(p,x);} l}", 5218 },
         .{ start ++ "for x in thru(loud(p),Loud(p,8)) {} l}", 128 },
         .{ start ++ "'a: for y in up(3) {for x in loud(p) {if x==6 {continue 'a;} log(p,x+y-1);}} l}", 521621 },
+        // A walk between two owned fields: they end in the order of declaration.
+        .{ "fn g(p:*mut i32){let mut h=Held(Loud(p,8),loud(p),Loud(p,9)); loop {match h.1.next() {Some(x)=>{if x==6 {break;} log(p,x);},None=>break}}} " ++ start ++ "g(p); l}", 58219 },
+        // A type with a destructor of its own is ended by it first, and is not taken apart.
+        .{ "struct Kept<I>(I,*mut i32); impl<I> Drop for Kept<I>{fn drop(&mut self){log(self.1,3)}} fn g(p:*mut i32){let mut h=Kept(loud(p),p); loop {match h.0.next() {Some(x)=>{if x==6 {break;} log(p,x);},None=>break}}} " ++ start ++ "g(p); l}", 5321 },
         // One that no loop runs still has what it was given.
         .{ start ++ "end(thru(up(3),Loud(p,8))); l}", 8 },
         // An owned value in each turn is the body's.
@@ -88,7 +108,7 @@ test "rust.code what a walk owns ends where its loop is left" {
         .{ "fn give(p:*mut i32) yields Loud {yield Loud(p,1); yield Loud(p,2);} " ++ start ++ "for _ in give(p) {log(p,7);} l}", 7172 },
     };
     var all: programs.Rows = .{};
-    for (rows) |row| all.check(programs.expectProgramIn(.blaze2027, prelude, row[0], row[1]));
+    for (rows) |row| all.check(programs.expectProgramIn(.blaze, prelude, row[0], row[1]));
     try all.end();
 }
 
@@ -97,6 +117,10 @@ test "rust.code nothing asks for the next value in a loop over a walk" {
     const rows = [_][]const u8{
         "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in up(n) {s=s+x;} s} fn f()->i32{sum(4)}",
         "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in odd(up(n)) {s=s+x;} s} fn f()->i32{sum(6)}",
+        "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in Plus(up(n),1) {s=s+x;} s} fn f()->i32{sum(4)}",
+        "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in Above(up(n),3) {s=s+x;} s} fn f()->i32{sum(6)}",
+        "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in Plus(Above(up(n),3),1) {s=s+x;} s} fn f()->i32{sum(6)}",
+        "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in Above(Plus(up(n),1),3) {s=s+x;} s} fn f()->i32{sum(6)}",
         "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in three(n) {if x==9 {break;} s=s+x;} s} fn f()->i32{sum(6)}",
         "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in three(n) {" ++ times(40, "s=s+x; if s>40 {s=s-3;} ") ++ "} s} fn f()->i32{sum(6)}",
     };
@@ -107,7 +131,7 @@ test "rust.code nothing asks for the next value in a loop over a walk" {
         const a = arena.allocator();
         var product: mono.Product = .{};
         errdefer std.debug.print("fault {?s}\n", .{product.fault});
-        try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ prelude, src, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" }), null, &product, .blaze2027);
+        try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ prelude, src, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" }), null, &product, .blaze);
         var found: usize = 0;
         for (product.module.functions.items) |*f| {
             if (f.attrs.inlining != .never) continue;
