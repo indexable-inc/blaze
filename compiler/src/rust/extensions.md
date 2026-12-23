@@ -8,6 +8,7 @@ applicable stages work and link the exact Zig test name to its file.
 
 | Feature | Written form | State | Test |
 |---|---|---|---|
+| Build inputs | `blaze-2027` rejects build scripts. Use `const fn` over included data, `cfg` or `if const`, and `#[link]` for libraries. On macOS `#[link(kind = "host")]` binds an extern block to the main executable. `env!("BLAZE_COMPILER_ABI")` gives 16 hex digits identifying compiler and target ABI. | pending verification | [rust.package rejects either script before scheduling even a dependency's host program](package/no_script.zig), [project.archives only the declared host symbol can link without a definition](/compiler/src/project/archives.zig) |
 | User macros | `blaze-2027` refuses definitions and calls before expansion. The writer's edition and the defining crate decide. Only macros of core, alloc and std stay. | pending verification | [rust.names the writer's edition and resolved crate decide which macros may run](tests/solve.zig) |
 | Callback parameters | In `blaze-2027`, `f: fn(A) -> B` means `f: impl Fn(A) -> B` and `move f: fn(A) -> B` means `move f: impl FnOnce(A) -> B`. A row limits the callback. `mut f` still lends a writable pointer slot. | pending verification | [rust.ownership callback parameters accept captures, items and pointers](tests/ownership.zig) |
 | [Found names](names/found-names.md) | `HashMap::new()` without `use` when only one item fits in `blaze-2027` | pending | [rust.names found names consider std and direct dependencies together](tests/solve.zig) |

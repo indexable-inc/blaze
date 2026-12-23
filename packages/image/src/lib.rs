@@ -3,11 +3,8 @@
 //! allocator; [`encode`] takes an image and an allocator and returns the bytes. No capability,
 //! no IO, no clock, no global state: a pure core.
 //!
-//! PNG first, the whole format bstd needs: bit depths 8 and 16, grey, grey with alpha, RGB and
-//! RGBA, every filter, the zlib stream across any number of IDAT chunks, and every chunk's
-//! CRC checked. Refused with [`ImageError::Unsupported`], never guessed at: palettes (colour
-//! type 3), bit depths 1, 2 and 4, and Adam7 interlacing. Ancillary chunks (gAMA, tRNS, text,
-//! ...) are skipped; an unknown critical chunk is an error.
+//! PNG supports all legal bit depths and colour types, transparency, Adam7, every filter,
+//! split IDAT streams and CRC validation. Unknown critical chunks are errors.
 //!
 //! Decode treats its input as hostile: it reads the header, checks the width, the height and
 //! every byte it would allocate against [`Limits`] before allocating anything, allocates once,
@@ -202,8 +199,7 @@ impl<A: Allocator> fmt::Debug for Image<A> {
 pub struct Limits {
     pub width: u32,
     pub height: u32,
-    /// Every byte decode asks of the allocator, together: the inflated rows with their filter
-    /// bytes (see [`decode_bytes`]). The pixels are made in place in that buffer.
+    /// Filtered rows plus the destination pixels for conversion or interlacing.
     pub bytes: usize,
 }
 
@@ -212,7 +208,7 @@ impl Limits {
     pub const DEFAULT: Limits = Limits { width: 16_384, height: 16_384, bytes: 1 << 30 };
 }
 
-/// The bytes [`decode`] asks of its allocator for an image of this size and kind: every row
+/// The bytes [`decode`] asks for an ordinary noninterlaced image without conversion of this size and kind: every row
 /// with its filter byte (the inflater writes into exactly these, and refuses a stream that
 /// says more).
 #[blaze::pure]
@@ -227,7 +223,14 @@ pub fn decode_bytes(width: u32, height: u32, color: Color, depth: Depth) -> u64 
 /// anything is allocated; any input ends in an image or an [`ImageError`], never a panic.
 #[blaze::pure]
 pub fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Result<Image<A>, ImageError> {
-    png::decode(bytes, alloc, limits)
+    png::decode(bytes, alloc, limits, None)
+}
+
+/// Decode to straight RGBA8. Check the pixel count before allocating even the filtered rows.
+/// Sixteen-bit samples contribute their high byte after transparency comparison.
+#[blaze::pure]
+pub fn decode_rgba8<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, max_pixels: u64) -> Result<Image<A>, ImageError> {
+    png::decode(bytes, alloc, limits, Some(max_pixels))
 }
 
 /// `image` as a PNG, in `alloc`. The same image always gives the same bytes.
@@ -280,8 +283,8 @@ pub enum ImageError {
     Missing { chunk: ChunkName },
     /// IHDR's `field` is `value`, which PNG does not define (or a width or height out of range).
     Header { field: &'static str, value: u32 },
-    /// IHDR asks for what bstd's PNG does not do: `what`, as `value`.
-    Unsupported { what: &'static str, value: u32 },
+    /// A sample refers past the end of PLTE.
+    PaletteIndex { index: usize, entries: usize },
     /// The image passes the decode limit `limit`: it asks `asked`, the most is `most`.
     Limit { limit: &'static str, asked: u64, most: u64 },
     /// The zlib stream in the IDAT chunks is refused (bad, truncated, or past the rows).
@@ -313,9 +316,7 @@ impl fmt::Display for ImageError {
             }
             ImageError::Missing { chunk } => write!(f, "png: the image has no {chunk} chunk"),
             ImageError::Header { field, value } => write!(f, "png: IHDR's {field} is {value}, which PNG does not allow"),
-            ImageError::Unsupported { what, value } => {
-                write!(f, "png: IHDR asks for {what} ({value}), which bstd::image does not decode")
-            }
+            ImageError::PaletteIndex { index, entries } => write!(f, "png: palette index {index} exceeds a palette of {entries} entries"),
             ImageError::Limit { limit, asked, most } => {
                 write!(f, "png: the image's {limit} is {asked}, past the decode limit {most}")
             }

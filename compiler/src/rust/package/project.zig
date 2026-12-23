@@ -246,6 +246,9 @@ const Provider = struct {
             .programs = root,
             .tests = root and p.opts.testing,
         }));
+        if (targets.len == 0) return error.MissingLibraryTarget;
+        const package_edition = try p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
+        try @import("no_script.zig").check(p.c, member.dir, package_edition, targets);
         var features: std.ArrayList(m.Feature) = .empty;
         var enabled: std.ArrayList(S) = .empty;
         if (p.on.get(member.dir)) |on| {
@@ -281,7 +284,7 @@ const Provider = struct {
             .alias = if (eq(member.short, member.name)) null else member.short,
             .version = "0.0.0",
             .resolver = 3,
-            .edition = try p.edition(member, member.lib orelse targets[targets.len - 1].path),
+            .edition = package_edition,
             .targets = targets,
             .deps = deps.items,
             .features = features.items,

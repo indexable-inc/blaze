@@ -479,7 +479,7 @@ fn which(bin: &str) -> Option<String> {
 
 /// The user's login shell from the account database (what Terminal/Ghostty start), not `$SHELL`, which is whatever
 /// shell happened to launch the daemon.
-fn login_shell() -> Result<String> {
+pub(crate) fn login_shell() -> Result<String> {
     // Concurrent launches must not borrow the same static passwd record.
     let mut buf = vec![0u8; 4096];
     loop {
