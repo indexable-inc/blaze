@@ -18,7 +18,7 @@ pub enum Error {
 }
 
 impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoText(name, ty) => {
                 f.write_str(name)?;
@@ -85,32 +85,32 @@ pub fn probe<T>() -> Probe<T> {
 }
 
 pub trait Text<'a, T>: Sized {
-    fn reader(move self, name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error>;
+    fn reader(move self, move name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error>;
 
-    fn check_text(move self, name: Name) -> Result<(), Error> {
+    fn check_text(move self, move name: Name) -> Result<(), Error> {
         self.reader(name).map(|_| ())
     }
 
-    fn read_text(move self, name: Name, text: &'a str) -> Result<T, Error> {
+    fn read_text(move self, move name: Name, text: &'a str) -> Result<T, Error> {
         let read = self.reader(name)?;
         read(name, text)
     }
 }
 
 impl<'a, T: FromStr> Text<'a, T> for &&&Probe<T> {
-    fn reader(move self, _: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
+    fn reader(move self, move _: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
         Ok(|name, text| text.parse().map_err(|_| Error::Invalid(name, std::any::type_name::<T>())))
     }
 }
 
 impl<'a, T> Text<'a, T> for &Probe<T> {
-    fn reader(move self, name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
+    fn reader(move self, move name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
         Err(Error::NoText(name, std::any::type_name::<T>()))
     }
 }
 
 impl<'a> Text<'a, &'a str> for &&Probe<&'a str> {
-    fn reader(move self, _: Name) -> Result<fn(Name, &'a str) -> Result<&'a str, Error>, Error> {
+    fn reader(move self, move _: Name) -> Result<fn(Name, &'a str) -> Result<&'a str, Error>, Error> {
         Ok(|_, text| Ok(text))
     }
 }
@@ -133,12 +133,12 @@ impl Arguments {
                 continue;
             }
             let ((name, fields), field, value) = if let Some(flag) = word.strip_prefix("--").filter(|_| !positional) {
-                let (key, inline) = match flag.split_once('=') {
+                let (key, attached) = match flag.split_once('=') {
                     Some((k, v)) => (k, Some(v)),
                     None => (flag, None),
                 };
                 let (param, field) = resolve(params, key)?;
-                let value = if let Some(v) = inline {
+                let value = if let Some(v) = attached {
                     v.to_owned()
                 } else {
                     if let Some(Ok(next)) = words.peek() {
@@ -164,7 +164,7 @@ impl Arguments {
         Ok(args)
     }
 
-    fn record(&mut self, name: Name, fields: &[Name], value: &str) -> Result<(), Error> {
+    fn record(mut self, move name: Name, fields: &[Name], value: &str) -> Result<(), Error> {
         let body = value.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or(Error::Literal(name))?;
         let mut quoted = false;
         let mut escaped = false;
@@ -193,11 +193,11 @@ impl Arguments {
         Ok(())
     }
 
-    pub fn get(&self, name: Name) -> Result<&str, Error> {
+    pub fn get(self, move name: Name) -> Result<&str, Error> {
         self.values.iter().find(|(p, f, _)| *p == name && f.is_none()).map(|v| v.2.as_str()).ok_or(Error::Missing(name))
     }
 
-    pub fn field(&self, name: Name, field: Name) -> Option<&str> {
+    pub fn field(self, move name: Name, move field: Name) -> Option<&str> {
         self.values.iter().find(|(p, f, _)| *p == name && *f == Some(field)).map(|v| v.2.as_str())
     }
 }
@@ -221,7 +221,7 @@ fn resolve(params: &[Parameter], key: &str) -> Result<(Parameter, Option<Name>),
     found.ok_or_else(|| Error::Unknown(key.to_owned()))
 }
 
-fn unquote(name: Name, text: &str) -> Result<String, Error> {
+fn unquote(move name: Name, text: &str) -> Result<String, Error> {
     if text.is_empty() { return Err(Error::Literal(name)); }
     if !text.contains('"') { return Ok(text.to_owned()); }
     let body = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(Error::Literal(name))?;
