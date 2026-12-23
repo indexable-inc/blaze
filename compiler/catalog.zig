@@ -46,12 +46,16 @@ fn slug(s: S) bool {
 
 /// Null where package.bl only has facts about source in its folder.
 fn literal(a: A, bytes: S) !?Package {
-    const p = try @import("src/rust/package/package_file.zig").parse(a, bytes, null);
+    var why: S = "";
+    const p = @import("src/rust/package/package_file.zig").parse(a, bytes, &why) catch |err| {
+        if (why.len != 0 and !@import("builtin").is_test) std.debug.print("{s}\n", .{why});
+        return err;
+    };
     if (p.source == null) {
         if (p.bin != null) return error.MissingSource;
         return null;
     }
-    if (p.edition != null or p.features.len + p.default.len + p.@"test".len != 0) return error.FactsOfPinnedPackage;
+    if (p.features.len + p.default.len + p.@"test".len != 0) return error.FactsOfPinnedPackage;
     return .{ .source = p.source.?, .summary = p.summary orelse return error.MissingSummary, .bin = p.bin orelse "" };
 }
 
@@ -221,7 +225,7 @@ test "catalog accepts one bare record" {
     const valid = fields;
     const p = (try literal(a, valid)).?;
     try t.expect(try literal(a, "summary: \"Source is here\"") == null);
-    try t.expectError(error.FactsOfPinnedPackage, literal(a, fields ++ ", edition: \"2021\""));
+    try t.expectError(error.FactsOfPinnedPackage, literal(a, fields ++ ", default: [\"x\"]"));
     try t.expectEqualStrings("github:owner/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", p.source);
     try t.expectEqualStrings("Example", p.summary);
     try t.expectEqualStrings("", p.bin);

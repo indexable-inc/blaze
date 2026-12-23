@@ -130,6 +130,7 @@ pub const Provider = struct {
     project: Project,
     visible: Visible,
     by_dir: std.StringHashMapUnmanaged(Member) = .empty,
+    older: std.StringHashMapUnmanaged(m.Edition) = .empty,
     facts: std.StringHashMapUnmanaged(facts.Package) = .empty,
     /// By folder: the features that this build turns on. Every program of a project gets the same package.
     on: std.StringHashMapUnmanaged(Names) = .empty,
@@ -145,6 +146,7 @@ pub const Provider = struct {
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
         const project = try Project.open(a, c, root);
         var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root) };
+        for (project.file.older) |x| if (project.find(x.package)) |member| try p.older.put(a, member.dir, x.edition);
         for (project.members) |member| {
             try p.by_dir.put(a, member.dir, member);
             if (member.facts) if (try facts.read(a, c.io, member.dir, &c.clash)) |known| {
@@ -209,13 +211,9 @@ pub const Provider = struct {
         }
     }
 
-    /// The ending of a file says the language. An `edition` in package.bl is for code that has not moved yet.
-    fn edition(p: *const Provider, member: Member, source: S) !m.Edition {
-        const name = p.factsOf(member).edition orelse return if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
-        return editions.manifest(name) orelse {
-            p.c.clash = try std.fmt.allocPrint(p.a, "{s} has the unknown edition {s}", .{ member.dir, name });
-            return error.InvalidEdition;
-        };
+    /// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
+    fn edition(p: *const Provider, member: Member, source: S) m.Edition {
+        return p.older.get(member.dir) orelse if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
     }
 
     fn dependency(p: *Provider, name: S, candidate: Candidate) !m.Dep {
@@ -271,7 +269,7 @@ pub const Provider = struct {
             .tests = root and p.opts.testing,
         }));
         if (targets.len == 0) return error.MissingLibraryTarget;
-        const package_edition = try p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
+        const package_edition = p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
         try @import("no_script.zig").check(p.c, member.dir, package_edition, targets);
         var features: std.ArrayList(m.Feature) = .empty;
         var enabled: std.ArrayList(S) = .empty;
@@ -286,7 +284,7 @@ pub const Provider = struct {
         var tested: std.ArrayList(S) = .empty;
         var deps: std.ArrayList(m.Dep) = .empty;
         for (targets) |*t| {
-            t.edition = try p.edition(member, t.path);
+            t.edition = p.edition(member, t.path);
             if (t.kind == .build) {
                 _ = try p.depend(member, &deps, &.{t.path}, enabled.items, .build, &.{});
                 continue;
@@ -370,12 +368,12 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
         };
     }
     if (eq(l.dir, l.root)) {
-        var older: usize = 0;
-        for (provider.project.members) |member| {
-            const file_ = member.lib orelse member.main orelse "";
-            older += @intFromBool(std.mem.endsWith(u8, file_, ".bl") and provider.factsOf(member).edition != null);
-        }
-        if (older != 0) c.note = try std.fmt.allocPrint(a, "{s}{s}note: {d} of {d} packages in .bl name an older edition in their package.bl.", .{ c.note, if (c.note.len == 0) "" else "\n", older, provider.project.members.len });
+        const older = provider.project.file.older;
+        for (older) |x| if (provider.project.find(x.package) == null) {
+            c.clash = try std.fmt.allocPrint(a, "older names {s}, and no package has that name: take it out of project.bl", .{x.package});
+            return error.UnknownProjectPackage;
+        };
+        if (older.len != 0) c.note = try std.fmt.allocPrint(a, "{s}{s}note: {d} of {d} packages are not today's Blaze yet: `older` in project.bl.", .{ c.note, if (c.note.len == 0) "" else "\n", older.len, provider.project.members.len });
     }
     const chosen = try l.selected(a, provider.project.members);
     var external: std.ArrayList(m.Package) = .empty;
@@ -491,8 +489,8 @@ test "rust.package project reads folders of Rust packages with names, features, 
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_][2]S{
-        .{ "project.bl", "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"]))" },
-        .{ "packages/json/package.bl", "edition: \"blaze-2026.11\", features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]" },
+        .{ "project.bl", "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"])), older: (\"2026.11\": [\"json\"])" },
+        .{ "packages/json/package.bl", "features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]" },
         .{ "packages/json/src/lib.bl", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
         .{ "packages/core/package.bl", "features: (wide: [])" },
         .{ "packages/core/src/lib.bl", "pub fn y() { core::mem::drop(1); }" },
