@@ -69,6 +69,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     const place = row.place;
     var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .scope = .{ .owner = owner } };
     b.choices = choices;
+    b.function_name = row.name;
     const tr = b.tree();
     b.edition = b.source().tokens.editionAt(@backingInt(tr.token(place.node)));
     var params: []P = &.{};
@@ -155,6 +156,8 @@ fn Builder(comptime Names: type) type {
         names: Names,
         symbols: *Symbols,
         scope: Scope,
+        function_name: ids.Symbol = .empty,
+        trace_residual: ?ids.Def = null,
         buffer: ids.Buffer,
         depth: u16 = 0,
         exprs: List(h.Node) = .empty,

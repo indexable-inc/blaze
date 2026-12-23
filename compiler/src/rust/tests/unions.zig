@@ -1,5 +1,18 @@
 const std = @import("std");
 
+test "rust.ext_types a residual visits each propagation site and success visits none" {
+    const run = @import("programs.zig").expectSourceIn;
+    try run(.blaze,
+        \\enum Route { #[lang="Continue"] Go(i32), #[lang="Break"] Stop(i32) }
+        \\#[lang="branch"] fn split(x:i32)->Route { if x<0 {Route::Stop(x)} else {Route::Go(x)} }
+        \\#[lang="from_residual"] fn stop(x:i32)->i32 {x}
+        \\#[rustc_diagnostic_item="blaze_trace_residual"] fn frame(x:i32, name:&'static str)->i32 {x-1}
+        \\fn inner(x:i32)->i32 {x?}
+        \\fn outer(x:i32)->i32 {inner(x)?}
+        \\fn f()->i32 {outer(10)+outer(-1)}
+    , 7);
+}
+
 test "rust.ext_types canonical sets and injection paths" {
     const check = @import("solve.zig").check;
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"error_union\"] struct U<M>(M); #[lang=\"error_union_from\"] trait Fits<T>{type P;} struct A; struct B; struct C; enum M{P,Q(u8)} enum R<T,E>{V(T),W(E)}";
