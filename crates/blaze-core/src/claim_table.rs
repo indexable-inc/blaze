@@ -293,6 +293,7 @@ pub struct ClaimTable<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for ClaimTable<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.slots, Vec::new()).drop_with(self.alloc.handle());
         replace_linear(&mut self.tasks, Vec::new()).drop_with(self.alloc.handle());

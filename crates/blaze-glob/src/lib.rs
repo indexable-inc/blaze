@@ -174,6 +174,7 @@ pub struct Pattern<'a, A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Pattern<'_, A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.tokens, cap::Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.classes, cap::Vec::new()).drop_with_fn(&self.storage, drop);

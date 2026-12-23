@@ -930,8 +930,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         if !personalized && self.graph.authority_doc_count != Some(doc_count) {
             self.recompute_authority();
         }
-        with alloc = output {
-            let ranks = if personalized {
+        let ranks = if personalized {
+            with alloc = output {
                 self.graph.personalized_pagerank(
                     doc_count,
                     query.focal_seeds,
@@ -939,15 +939,15 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     DEFAULT_PAGERANK_ITERS,
                     DEFAULT_PAGERANK_EPS,
                 )
-            } else {
-                cap::Vec::new()
-            };
-            let authority = if personalized { ranks.as_slice() } else { self.graph.authority.as_slice() };
-            let owner = Erased::new(&self.index.alloc);
-            BrandedAlloc::scope(&self.index.alloc, |cx| {
-                with alloc = owner.handle() { self.rank(query, authority, cx, output) }
-            })
-        }
+            }
+        } else {
+            cap::Vec::new()
+        };
+        let authority = if personalized { ranks.as_slice() } else { self.graph.authority.as_slice() };
+        let owner = Erased::new(&self.index.alloc);
+        BrandedAlloc::scope(&self.index.alloc, |cx| {
+            with alloc = owner.handle() { self.rank(query, authority, cx, output) }
+        })
     }
 
     fn rank(

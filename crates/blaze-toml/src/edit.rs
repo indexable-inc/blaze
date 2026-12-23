@@ -106,6 +106,7 @@ pub struct Edit<'d, 't, 'id, B: Allocator + Clone> {
 }
 
 impl<B: Allocator + Clone> Drop for Edit<'_, '_, '_, B> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
         let owner = erased.handle();

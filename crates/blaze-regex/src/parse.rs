@@ -133,6 +133,7 @@ pub struct Ast<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Ast<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.storage);
         replace_linear(&mut self.capture_names, cap::String::new()).drop_with(erased.handle());
