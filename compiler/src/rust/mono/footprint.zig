@@ -21,7 +21,7 @@ const S = []const u8;
 pub const Key = [16]u8;
 /// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each may
 /// depend on what the others did: all of them pass together, or nobody knows. The key has those of the others.
-pub const Test = struct { path: S, key: Key, outside: ?S, group: ?u32 = null };
+pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null };
 
 pub const Span = @import("../code/constants.zig").Span;
 
@@ -31,9 +31,15 @@ const closed = [_]S{
     "std::panicking::panic_count::increase",          "std::panicking::panic_count::decrease",            "std::panicking::panic_count::get_count", "std::panicking::panic_count::count_is_zero",
     "std::panicking::panic_count::is_zero_slow_path", "std::panicking::panic_count::finished_panic_hook", "std::panicking::catch_unwind::cleanup",  "std::io::stdio::_print",
     "std::io::stdio::_eprint",                        "std::alloc::rust_oom",                             "std::alloc::default_alloc_error_hook",   "std::process::abort",
-    // The order of a HashMap differs from run to run, and no change of the program is why. A test that fails for some orders
-    // alone is found by `--rerun`, not by a change of something else.
-    "std::sys::random::hashmap_random_keys",          "std::sys::random::linux::hashmap_random_keys",
+};
+
+// Each is answered by sys::world when the whole test can run there.
+const seams = [_]S{
+    "std::sys::random::apple::fill_bytes",   "std::sys::random::linux::fill_bytes",
+    "std::sys::random::hashmap_random_keys", "std::sys::random::linux::hashmap_random_keys",
+    "std::sys::world::keys",                 "std::sys::thread::unix::sleep",
+    "std::sys::thread::unix::sleep_until",   "std::sys::env::unix::getenv",
+    "std::sys::env::unix::env",
 };
 
 /// Modules whose functions wait for another thread and change nothing else. None takes code of the program but as a `dyn`.
@@ -100,7 +106,7 @@ const Graph = struct {
     std_: ?u32,
     core: ?u32,
 
-    const Role = enum { ordinary, closed, looks, instruction, hooks, traces };
+    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets };
 
     fn functions(g: *const Graph) u32 {
         return @intCast(g.m.functions.items.len);
@@ -115,6 +121,8 @@ const Graph = struct {
             defer out.deinit();
             show.path(&out.writer, g.q, d) catch return error.OutOfMemory;
             const text = out.written();
+            for (seams) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
+            if (std.mem.eql(u8, text, "std::sys::env::unix::setenv") or std.mem.eql(u8, text, "std::sys::env::unix::unsetenv")) break :role .sets;
             for (closed) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
             for ([_]S{ "set_hook", "take_hook", "update_hook" }) |c| if (std.mem.startsWith(u8, text, "std::panicking::") and std.mem.eql(u8, text["std::panicking::".len..], c)) break :role .hooks;
             // Also through an impl, whose own name is in the way.
@@ -123,6 +131,7 @@ const Graph = struct {
                 out.clearRetainingCapacity();
                 show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
                 const own = g.q.text(g.q.name(d));
+                if (std.mem.eql(u8, out.written(), "std::sys::time::unix") and std.mem.eql(u8, own, "now")) break :role .closed;
                 // What a test writes there is not what it finds out. The same module reads.
                 if (std.mem.startsWith(u8, out.written(), "std::sys::stdio::") and (std.mem.startsWith(u8, own, "write") or std.mem.eql(u8, own, "flush"))) break :role .closed;
                 // One instruction of the processor, but for those that give the time, random numbers or what the processor is.
@@ -234,7 +243,7 @@ const Graph = struct {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
         const is = if (owner == Def.none) .ordinary else try g.role(owner);
-        if (is == .closed or is == .traces) return .{ .own = keyOf(g.q.text(g.q.name(owner))), .edges = &.{}, .does = .{ .traces = is == .traces } };
+        if (is == .closed or is == .traces or is == .sets) return .{ .own = keyOf(g.q.text(g.q.name(owner))), .edges = &.{}, .does = .{ .sets = is == .sets, .traces = is == .traces } };
         var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .looks, .does = .{ .hooks = is == .hooks } };
         if (f.machine != null) {
             out.own = @splat(0);
@@ -293,9 +302,10 @@ const Graph = struct {
 
     /// Numbers what `root` reaches in the order in which it is found, which no edit elsewhere changes.
     /// `order` has them, up to the first that asks something outside.
-    fn walk(g: *Graph, root: u32, how: S, seen: []u32, round: u32, number: []u32, order: *std.ArrayList(u32)) !struct { Key, ?S } {
+    fn walk(g: *Graph, root: u32, path: S, how: S, seen: []u32, round: u32, number: []u32, order: *std.ArrayList(u32)) !struct { Key, ?S } {
         order.clearRetainingCapacity();
         var h: Blake3 = .init(.{});
+        digest.add(&h, path); // Seed of the test world.
         digest.add(&h, how);
         try order.append(g.a, root);
         seen[root] = round;
@@ -479,15 +489,17 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     for (out, root.tests, root.cases, 1..) |*to, d, case, round| {
         const f = by.get(d).?;
         to.* = .{ .path = try a.dupe(u8, case.path), .key = @splat(0), .outside = null };
-        if (case.ignored) {
-            to.outside = "it is ignored";
-            continue;
-        }
         if (f == std.math.maxInt(u32)) {
             to.outside = "the compiler has no code of it";
             continue;
         }
-        const key, const why = try g.walk(f, case.how, seen, @intCast(round), number, &order);
+        const key, const why = try g.walk(f, case.path, case.how, seen, @intCast(round), number, &order);
+        if (case.ignored) {
+            // --ignored runs it in the same world, but it cannot affect an ordinary run.
+            to.fixed = why == null and !begins;
+            to.outside = "it is ignored";
+            continue;
+        }
         to.key = key;
         if (why) |w| to.outside = try a.dupe(u8, w);
         // One that asks something outside has to be followed to its end, for what it shares with others.
@@ -528,9 +540,12 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     if (begins) for (out) |*t| if (t.outside == null) {
         t.outside = "some code of the program runs before `main`";
     };
+    for (out) |*t| if (t.outside == null) {
+        t.fixed = true;
+    };
     for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
         if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
-        if (x.sets and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});
+        if (x.sets and !out[i].fixed and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});
     };
     try together(a, work, out, groups, through);
     return out;

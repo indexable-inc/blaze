@@ -716,13 +716,9 @@ test "rust.flow.speed straight line scaling" {
         if (@import("builtin").mode != .fast) continue;
         const clock = std.Io.Clock.awake;
         const start = clock.now(t.io);
-        var reps: usize = 0;
-        const elapsed = while (true) {
-            for (0..16) |_| try t.expectEqual(size, try iteration(&work, ts, &b));
-            reps += 16;
-            const ns = start.durationTo(clock.now(t.io)).nanoseconds;
-            if (ns >= 500 * std.time.ns_per_ms) break ns;
-        };
+        const reps = 256_000 / n;
+        for (0..reps) |_| try t.expectEqual(size, try iteration(&work, ts, &b));
+        const elapsed = start.durationTo(clock.now(t.io)).nanoseconds;
         const rate = @as(f64, @floatFromInt(reps)) * 1000 / @as(f64, @floatFromInt(elapsed));
         const bytes = "fn f()->i32{let mut x=4;x}".len + "x=7;".len * n;
         const nodes = b.types.expr_ty.len + b.types.pat_ty.len;

@@ -19,7 +19,6 @@ concurrency:
 jobs:
   what:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
     permissions:
       contents: read
       pull-requests: read
@@ -93,7 +92,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.what.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -108,13 +106,15 @@ jobs:
         if: startsWith(matrix.system, 'linux')
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
-      - run: zig build test --summary all
+      # Each Linux integration test builds std with two compiler threads on a four-core runner.
+      - run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
+          zig build test --summary all
 
   ci:
     if: always()
     needs: [what, test]
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
     steps:
       - env:
           WHAT: ${{ needs.what.result }}

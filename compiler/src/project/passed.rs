@@ -1,3 +1,5 @@
+#![feature(random, thread_sleep_until)]
+use std::random::{Rng, SystemRng};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 fn add(a: i32, b: i32) -> i32 { a + b }
@@ -32,11 +34,48 @@ pub const K: i32 = 7;
 #[test] #[should_panic(expected = "too big")] fn t_panics() { boom(3); }
 #[test] fn t_result() -> Result<(), String> { "12".parse::<i32>().map(|_| ()).map_err(|e| e.to_string()) }
 #[test] #[ignore] fn ignored() {}
-#[test] fn t_map() { let m: std::collections::HashMap<i32, i32> = [(1, 2)].into(); assert_eq!(m[&1], 2); }
-#[test] fn x_clock() { assert!(std::time::Instant::now().elapsed().as_secs() < 100); }
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[test] fn t_map() {
+    let m: std::collections::HashMap<i32, i32> = (0..32).map(|i| (i, i + 1)).collect();
+    assert_eq!(m[&1], 2);
+    // The seed is the name of the test, on every system.
+    let mut bytes = [0; 9];
+    SystemRng.fill_bytes(&mut bytes);
+    let hash = std::hash::BuildHasher::hash_one(m.hasher(), 1);
+    assert_eq!((bytes, hash), ([187, 45, 62, 50, 216, 69, 19, 90, 68], 12652353143926943852));
+}
+const START: Duration = Duration::from_secs(1_767_225_600);
+#[test] fn t_clock() {
+    assert_eq!(SystemTime::now(), UNIX_EPOCH + START);
+    assert_eq!(SystemTime::now(), UNIX_EPOCH + START + Duration::from_micros(1));
+    let start = Instant::now();
+    assert_eq!(start.elapsed(), Duration::from_micros(1));
+    std::thread::sleep(Duration::from_secs(3600));
+    assert_eq!(start.elapsed(), Duration::from_micros(3_600_000_002));
+    std::thread::sleep_until(start + Duration::from_secs(7200));
+    assert_eq!(start.elapsed(), Duration::from_secs(7200));
+}
+const VAR: &str = "BLAZE_TEST_LOCAL";
+#[test] fn t_env_set() {
+    unsafe { std::env::set_var(VAR, "mine") }
+    assert_eq!(std::env::var_os(VAR).unwrap(), "mine");
+    assert!(std::env::vars_os().any(|(k, v)| k == VAR && v == "mine"));
+    unsafe { std::env::remove_var(VAR) }
+    assert!(std::env::var_os(VAR).is_none());
+    unsafe { std::env::set_var(VAR, "left behind") }
+}
+#[test] fn t_env_view() {
+    assert!(std::env::var_os(VAR).is_none());
+    assert!(std::env::vars_os().all(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_")));
+}
 #[test] fn x_file() { assert!(std::fs::read("Cargo.toml").is_ok()); }
 #[test] fn g_one() { SEEN.fetch_add(step(), Ordering::SeqCst); }
 #[test] fn g_two() { assert!(SEEN.load(Ordering::SeqCst) < 100); }
 #[test] fn t_count() { COUNT.fetch_add(1, Ordering::SeqCst); assert!(COUNT.load(Ordering::SeqCst) > 0); }
 #[test] fn t_once() { assert_eq!(*ONCE.get_or_init(|| 4), 4); }
-#[test] fn x_thread() { assert_eq!(std::thread::spawn(|| 3).join().unwrap(), 3); }
+#[test] fn x_thread() {
+    let before = SystemTime::now();
+    let child = std::thread::spawn(|| SystemTime::now()).join().unwrap();
+    assert!(before > UNIX_EPOCH + START + Duration::from_secs(3600));
+    assert!(child > UNIX_EPOCH + START + Duration::from_secs(3600));
+}
