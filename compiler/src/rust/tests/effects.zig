@@ -6,6 +6,8 @@ const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 const leaf = "unsafe extern \"C\" { fn leaf()->i32; } fn bridge()->i32 { unsafe(ffi) {leaf()} } ";
 test "rust.ext_effects instances and witnesses" {
     const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ leaf ++ "#[blaze::noalloc(trusted = \"reviewed\")] fn safe_alloc()->i32 { bridge() } #[blaze::noalloc] " ++ entry ++ "{ safe_alloc() }", null },
+        .{ leaf ++ "#[blaze::noalloc(trusted = \"reviewed\")] #[blaze::nopanic] " ++ entry ++ "{ bridge() }", "Forbidden effect panic in main -> bridge -> leaf" },
         .{ "#[blaze::pure] " ++ entry ++ "{ 3 }", null },
         .{ leaf ++ "#[blaze::noalloc] " ++ entry ++ "{ bridge() }", "Forbidden effect alloc in main -> bridge -> leaf" },
         .{ leaf ++ "#[blaze::nonblocking] " ++ entry ++ "{ bridge() }", "Forbidden effect block in main -> bridge -> leaf" },
@@ -80,4 +82,16 @@ test "rust.ext_effects bounds assertions include the panic handler's foreign cal
     const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", "#[blaze::noalloc] fn get(");
     try std.testing.expectError(error.EffectViolation, rust.compile.single(a, src, null, &out));
     try std.testing.expectEqualStrings("Forbidden effect alloc in get -> <bounds> -> failed -> exit", out.fault.?);
+}
+
+test "rust.ext_effects trust stops one effect inside a recursive component" {
+    const row = @import("../effect.zig");
+    const graph = @import("../mono/effects/graph.zig");
+    const alloc = row.bit(.alloc);
+    const io = row.bit(.io);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var local = [_]row.Row{ 0, 0, io | alloc };
+    const actual = try graph.masked(row.Row, arena.allocator(), &.{ 0, 1, 2, 3 }, &.{ 1, 2, 1 }, &local, row.cycle, &.{ 0, alloc, 0 });
+    try std.testing.expectEqualSlices(row.Row, &.{ io | row.cycle, io | row.cycle, io | alloc | row.cycle }, actual);
 }
