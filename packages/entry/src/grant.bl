@@ -41,9 +41,9 @@ use blaze_text::{Writes as _, text_in};
 
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, rt::Outcome, io::{Io, Missing}};
+use blaze_net::{Addr, HostPort};
 use crate::{
     entry::Status,
-    net::{Addr, HostPort},
     spec::{Granted, Layers, Provider, RunSpec, Scope},
 };
 use blaze_file_system::{Dir, ReadOnly, ReadWrite};
@@ -103,7 +103,7 @@ pub enum Kind {
     Heap,
     /// A folder ([`Dir`]): read only, or read and write.
     Dir { write: bool },
-    /// One network endpoint ([`crate::net::Net`]), connected to or listened on.
+    /// One network endpoint ([`blaze_net::Net`]), connected to or listened on.
     Net,
     /// Named environment variables ([`blaze_env::Env`]).
     Env,
@@ -654,13 +654,13 @@ impl Grant for Dir<ReadWrite> {
     }
 }
 
-impl Grant for crate::net::Net {
+impl Grant for blaze_net::Net {
     const KIND: Kind = Kind::Net;
 
-    fn grant(from: &Granting<'_>) -> Result<crate::net::Net, Want> {
+    fn grant(from: &Granting<'_>) -> Result<blaze_net::Net, Want> {
         let (scope, io) = from.scope("net")?;
         let Scope::Net { at, listen } = scope else { return Err(Want::WrongKind { given: scope.kind_name() }) };
-        let net = crate::net::Net::need(io).map_err(Want::NotOffered)?;
+        let net = blaze_net::Net::need(io).map_err(Want::NotOffered)?;
         let at = Addr::Tcp(HostPort::parse(at.as_str()).map_err(|why| from.failed(&why))?);
         Ok(match listen {
             true => net.listen_only(&at),
@@ -712,11 +712,11 @@ impl Grant for blaze_file_system::Fs {
     }
 }
 
-impl Grant for crate::network::Network {
+impl Grant for blaze_net::network::Network {
     const KIND: Kind = Kind::Whole("net");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::network::Network::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_net::network::Network::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -776,11 +776,11 @@ impl Grant for blaze_locale::Locale {
     }
 }
 
-impl Grant for crate::user::User {
+impl Grant for blaze_user::User {
     const KIND: Kind = Kind::Whole("user");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::user::User::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_user::User::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -792,19 +792,19 @@ impl Grant for blaze_code::Code {
     }
 }
 
-impl Grant for crate::window::Window {
+impl Grant for blaze_window::Window {
     const KIND: Kind = Kind::Whole("windows");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::window::Window::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_window::Window::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::automation::Automation {
+impl Grant for blaze_automation::Automation {
     const KIND: Kind = Kind::Whole("automation");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::automation::Automation::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_automation::Automation::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -832,35 +832,35 @@ impl Grant for blaze_audio::Audio {
     }
 }
 
-impl Grant for crate::device::Screen {
+impl Grant for blaze_device::Screen {
     const KIND: Kind = Kind::Whole("screen");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::device::Screen::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_device::Screen::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::device::Location {
+impl Grant for blaze_device::Location {
     const KIND: Kind = Kind::Whole("location");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::device::Location::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_device::Location::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::device::Clipboard {
+impl Grant for blaze_device::Clipboard {
     const KIND: Kind = Kind::Whole("clipboard");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::device::Clipboard::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_device::Clipboard::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::device::Notify {
+impl Grant for blaze_device::Notify {
     const KIND: Kind = Kind::Whole("notify");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::device::Notify::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_device::Notify::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -888,11 +888,11 @@ impl Grant for crate::procs::hermetic::Hermetic {
 }
 
 // Requests.
-impl Grant for crate::requests::Http {
+impl Grant for blaze_requests::Http {
     const KIND: Kind = Kind::Whole("http");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::requests::Http::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_requests::Http::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -1005,5 +1005,44 @@ pub fn main_of<'p, R: Outcome>(
             Ok(ran) => Launched::Ran(ran),
             Err(refused) => Launched::Refused(refused),
         }
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use blaze_net::network::Network;
+    use blaze_runtime::{cx::Cx, io::Io};
+    use crate::{entry::{Status, launch_in}, grant::{Grant, Manifest, Param}};
+
+    /// A program that takes the whole network as `web`.
+    static MANIFEST: Manifest = Manifest::new(&[Param::new("web", <Network as Grant>::KIND)]);
+
+    fn reach(_cx: &Cx, web: Network) -> Status {
+        let _ = web;
+        Status::OK
+    }
+
+    /// An ordinary start (no run spec: a person typed the command) fills a whole capability
+    /// from the process's own world (coordinator's decision 1, 2026-11-16); a spec start that
+    /// grants nothing is refused before `main`. Without the ordinary case in
+    /// `Granting::whole` the first assertion fails because `web` has no grant.
+    #[test]
+    fn an_ordinary_start_fills_the_whole_network() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut said = std::string::String::new();
+        let status = launch_in(&MANIFEST, None, Io::sim(1), &mut said, crate::main!(@launch_body reach; web: Network));
+        assert_eq!((status, said.as_str()), (Status::OK, ""));
+
+        // Control: started with a spec that grants nothing, the same program is refused.
+        let spec = crate::spec::RunSpec::defaults(
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::String::from_str_in("/work", alloc),
+            alloc,
+        );
+        let fd3 = crate::spec::delivery(&spec, alloc);
+        let mut said = std::string::String::new();
+        let status = launch_in(&MANIFEST, Some(fd3.as_slice()), Io::sim(1), &mut said, crate::main!(@launch_body reach; web: Network));
+        assert_eq!(status, Status::REFUSED, "{said}");
     }
 }

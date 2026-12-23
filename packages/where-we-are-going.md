@@ -8,7 +8,7 @@ Many small packages, each one idea, all our own. They find each other by name th
 
 ## Open
 
-- **Big packages become small.** On 2026-12-23 there were 295 packages with 2.1 million lines. Half have less than 2,100 lines. The largest are `lir` 207,000, `core` 113,000, `sys` 66,000, `shell` 60,000, `harness-native` 55,000, `syntax` 52,000, `fmt` 51,000, `own` and `gpu` 49,000, `entry` 34,000 and `runtime` 32,000. `entry` keeps grants and program start; processes, the sandbox, the network and the devices left in it move out next. Take out each part that somebody can use alone. Move whole files, so that work in progress merges.
+- **Big packages become small.** On 2026-12-23 there were 295 packages with 2.1 million lines. Half have less than 2,100 lines. The largest are `lir` 207,000, `core` 113,000, `sys` 66,000, `shell` 60,000, `harness-native` 55,000, `syntax` 52,000, `fmt` 51,000, `own` and `gpu` 49,000, `runtime` 32,000 and `entry` 24,000. `entry` keeps grants and program start. Processes and the sandbox move out next. Take out each part that somebody can use alone. Move whole files, so that work in progress merges.
 - **`lir`, `cert` and `solve`** (292,000 lines) are used only by `gpu` and `gpu-emit`. What the GPU needs becomes a small package. The owner decides about the rest.
 - **Areas.** Packages get one level of folders above them. [Below](#areas).
 - **One query engine.** `rows`, the evaluator of `astlog`, the incremental index of `solve` and the helpers in `ecs/reactive` do one job. `delta` replaces the engines: a query runs once or stays up to date, and recursion gives Datalog. `rows` stays as the way to write a query.

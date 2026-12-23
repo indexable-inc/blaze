@@ -4,7 +4,7 @@
 //! Decouples HTTP/1.1 request transmission, response framing (`Content-Length`, `Transfer-Encoding:
 //! chunked`, close-delimited, empty/HEAD), byte-range verification (`206` + `Content-Range`),
 //! bounded receive steps, and mandatory linear connection teardown (`HttpStepReq::Close`) from
-//! blocking [`crate::net::Conn`] reads/writes:
+//! blocking [`blaze_net::Conn`] reads/writes:
 //!
 //! - Every state holds the opaque [`ConnHandle`] by value until transitioned through `Closing`.
 //! - Every exit — `Ok`, protocol/timeout/transport `Err`, AND external [`blaze_machine::Stopped`]
@@ -829,12 +829,12 @@ impl core::error::Error for NetHttpHandlerError {}
 /// Failure returned by [`drive_exchange_over_net`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum NetExchangeError {
-    /// Establishing the underlying [`crate::net::Conn`] failed.
-    Connect(crate::net::NetError),
+    /// Establishing the underlying [`blaze_net::Conn`] failed.
+    Connect(blaze_net::NetError),
     /// Driving [`HttpExchangeMachine`] failed (protocol, timeout, transport, or handler error).
     Drive(blaze_machine::DriveError<HttpExchangeError, NetHttpHandlerError>),
     /// Closing any remaining linear connection after driving failed.
-    Finish(crate::net::NetError),
+    Finish(blaze_net::NetError),
 }
 
 impl fmt::Display for NetExchangeError {
@@ -850,51 +850,56 @@ impl fmt::Display for NetExchangeError {
 impl core::error::Error for NetExchangeError {}
 
 /// Real [`blaze_machine::Handler`]`<`[`HttpStepReq`]`>` adapter driving [`HttpExchangeMachine`]
-/// directly over a [`crate::net::Conn`] and [`blaze_runtime::cx::Cx`] with zero duplicate HTTP framing.
+/// directly over a [`blaze_net::Conn`] and [`blaze_runtime::cx::Cx`] with zero duplicate HTTP framing.
 ///
-/// Linear (`#[blaze::linear]`): owns the open [`crate::net::Conn`] until [`HttpStepReq::Close`]
-/// consumes it via [`crate::net::Conn::finish`], and must be finalized with
+/// Linear (`#[blaze::linear]`): owns the open [`blaze_net::Conn`] until [`HttpStepReq::Close`]
+/// consumes it via [`blaze_net::Conn::finish`], and must be finalized with
 /// [`NetHttpHandler::finish`] so an abandoned machine can never leak its connection.
 #[blaze::linear]
 #[must_use = "a NetHttpHandler owns a linear Conn and must be finalized with finish()"]
 pub struct NetHttpHandler<'cx, 'w> {
     cx: &'cx blaze_runtime::cx::Cx,
     expected: ConnHandle,
-    conn: Option<crate::net::Conn>,
+    conn: Connection,
     wire: &'w [u8],
     bytes_sent: usize,
-    closed: bool,
+}
+
+#[blaze::linear]
+enum Connection {
+    Open(blaze_net::Conn),
+    Closed,
 }
 
 impl<'cx, 'w> NetHttpHandler<'cx, 'w> {
-    /// Wraps an already-connected [`crate::net::Conn`] and encoded HTTP/1.1 request wire slice.
+    /// Wraps an already-connected [`blaze_net::Conn`] and encoded HTTP/1.1 request wire slice.
     #[inline]
     pub const fn new(
         cx: &'cx blaze_runtime::cx::Cx,
         expected: ConnHandle,
-        conn: crate::net::Conn,
+        conn: blaze_net::Conn,
         wire: &'w [u8],
     ) -> Self {
-        Self { cx, expected, conn: Some(conn), wire, bytes_sent: 0, closed: false }
+        Self { cx, expected, conn: Connection::Open(conn), wire, bytes_sent: 0 }
     }
 
-    /// Connects to `at` through `net` under `cx` and wraps the resulting [`crate::net::Conn`].
+    /// Connects to `at` through `net` under `cx` and wraps the resulting [`blaze_net::Conn`].
     pub fn connect(
         cx: &'cx blaze_runtime::cx::Cx,
-        net: &crate::net::Net,
-        at: &crate::net::Addr,
+        net: &blaze_net::Net,
+        at: &blaze_net::Addr,
         expected: ConnHandle,
         wire: &'w [u8],
-    ) -> Result<Self, crate::net::NetError> {
+    ) -> Result<Self, blaze_net::NetError> {
         let conn = net.connect(cx, at)?;
         Ok(Self::new(cx, expected, conn, wire))
     }
 
     /// Returns `true` once [`HttpStepReq::Close`] has consumed and closed the underlying
-    /// [`crate::net::Conn`].
+    /// [`blaze_net::Conn`].
     #[inline]
     pub const fn is_closed(&self) -> bool {
-        self.closed
+        matches!(&self.conn, Connection::Closed)
     }
 
     /// Total request wire bytes written through [`HttpStepReq::Send`].
@@ -903,14 +908,14 @@ impl<'cx, 'w> NetHttpHandler<'cx, 'w> {
         self.bytes_sent
     }
 
-    /// Consumes this linear handler, closing the underlying [`crate::net::Conn`] if the machine
+    /// Consumes this linear handler, closing the underlying [`blaze_net::Conn`] if the machine
     /// terminated without emitting [`HttpStepReq::Close`].
     #[blaze::consumes]
-    pub fn finish(self) -> Result<(), crate::net::NetError> {
+    pub fn finish(self) -> Result<(), blaze_net::NetError> {
         let Self { cx, conn, .. } = self;
         match conn {
-            Some(conn) => conn.finish(cx),
-            None => Ok(()),
+            Connection::Open(conn) => conn.finish(cx),
+            Connection::Closed => Ok(()),
         }
     }
 
@@ -954,7 +959,7 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                 };
                 let wait = self.step_cx(timeout);
                 let own_timeout = wait.deadline() != self.cx.deadline();
-                let Some(net_conn) = self.conn.as_ref() else {
+                let Connection::Open(net_conn) = &self.conn else {
                     return Err(NetHttpHandlerError::AlreadyClosed { conn });
                 };
                 match net_conn.send_all(&wait, slice) {
@@ -997,7 +1002,7 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                 }
                 let wait = self.step_cx(timeout);
                 let own_timeout = wait.deadline() != self.cx.deadline();
-                let Some(net_conn) = self.conn.as_ref() else {
+                let Connection::Open(net_conn) = &self.conn else {
                     return Err(NetHttpHandlerError::AlreadyClosed { conn });
                 };
                 let mut received = self.cx.bytes();
@@ -1036,13 +1041,9 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                         got: conn,
                     });
                 }
-                let Some(net_conn) = blaze_own::take_option(&mut self.conn) else {
-                    return Err(NetHttpHandlerError::AlreadyClosed { conn });
-                };
-                self.closed = true;
-                let res = match net_conn.finish(self.cx) {
-                    Ok(()) => Ok(()),
-                    Err(_) => Err(TransportError::CloseFailed),
+                let res = match blaze_own::replace_linear(&mut self.conn, Connection::Closed) {
+                    Connection::Open(net_conn) => net_conn.finish(self.cx).map_err(|_| TransportError::CloseFailed),
+                    Connection::Closed => return Err(NetHttpHandlerError::AlreadyClosed { conn }),
                 };
                 Ok(deliver(Perform::Answered(HttpStepAns::Closed(res))))
             }
@@ -1051,25 +1052,25 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
 }
 
 /// Receive-side [`blaze_machine::Handler`]`<`[`HttpStepReq`]`>` adapter borrowing an already-sent
-/// [`crate::net::Conn`] for [`HttpExchangeMachine::for_connected_recv`].
+/// [`blaze_net::Conn`] for [`HttpExchangeMachine::for_connected_recv`].
 ///
 /// Does not take ownership of or close `conn` on [`HttpStepReq::Close`] (the caller owns the
-/// linear [`crate::net::Conn`] and finishes it via [`crate::net::Conn::finish`]), and preserves
-/// the exact [`crate::net::NetError`] on transport failure so [`super::Http::over`] surfaces full
-/// [`crate::net::NetError`] diagnostics.
+/// linear [`blaze_net::Conn`] and finishes it via [`blaze_net::Conn::finish`]), and preserves
+/// the exact [`blaze_net::NetError`] on transport failure so [`super::Http::over`] surfaces full
+/// [`blaze_net::NetError`] diagnostics.
 pub struct BorrowedConnHttpHandler<'cx, 'c> {
     cx: &'cx blaze_runtime::cx::Cx,
-    conn: &'c crate::net::Conn,
+    conn: &'c blaze_net::Conn,
     expected: ConnHandle,
     received: blaze_runtime::mem::Bytes<'cx>,
     closed: bool,
-    last_net_err: Option<crate::net::NetError>,
+    last_net_err: Option<blaze_net::NetError>,
 }
 
 impl<'cx, 'c> BorrowedConnHttpHandler<'cx, 'c> {
-    /// Wraps a borrowed, already-sent [`crate::net::Conn`] bound to `expected`.
+    /// Wraps a borrowed, already-sent [`blaze_net::Conn`] bound to `expected`.
     #[inline]
-    pub fn new(cx: &'cx blaze_runtime::cx::Cx, conn: &'c crate::net::Conn, expected: ConnHandle) -> Self {
+    pub fn new(cx: &'cx blaze_runtime::cx::Cx, conn: &'c blaze_net::Conn, expected: ConnHandle) -> Self {
         Self { cx, conn, expected, received: cx.bytes(), closed: false, last_net_err: None }
     }
 
@@ -1079,9 +1080,9 @@ impl<'cx, 'c> BorrowedConnHttpHandler<'cx, 'c> {
         self.closed
     }
 
-    /// Takes the underlying [`crate::net::NetError`] captured on a non-timeout receive failure.
+    /// Takes the underlying [`blaze_net::NetError`] captured on a non-timeout receive failure.
     #[inline]
-    pub fn take_net_error(&mut self) -> Option<crate::net::NetError> {
+    pub fn take_net_error(&mut self) -> Option<blaze_net::NetError> {
         self.last_net_err.take()
     }
 
@@ -1170,11 +1171,11 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
 }
 
 /// Connects to `at` over `net` and drives `machine` to completion through [`blaze_runtime::cx::Cx::drive_machine`]
-/// using [`NetHttpHandler`], guaranteeing linear teardown of the underlying [`crate::net::Conn`].
+/// using [`NetHttpHandler`], guaranteeing linear teardown of the underlying [`blaze_net::Conn`].
 pub fn drive_exchange_over_net<'a>(
     cx: &blaze_runtime::cx::Cx,
-    net: &crate::net::Net,
-    at: &crate::net::Addr,
+    net: &blaze_net::Net,
+    at: &blaze_net::Addr,
     wire: &[u8],
     machine: HttpExchangeMachine<'a>,
     handle: ConnHandle,
@@ -1792,17 +1793,17 @@ mod tests {
         assert!(text.contains("RecvOrTimeout("), "missing RecvOrTimeout answer:\n{text}");
     }
 
-    /// Drives [`HttpExchangeMachine`] over a real simulated TCP pair (`Io::sim()` + `blaze_entry::net`)
+    /// Drives [`HttpExchangeMachine`] over a real simulated TCP pair (`Io::sim()` + `blaze_net`)
     /// through [`NetHttpHandler`] and [`blaze_runtime::cx::Cx::drive_machine`], verifying request wire
     /// delivery, chunked response parsing, and linear connection teardown.
     #[test]
     fn net_http_handler_drives_http_exchange_over_sim_tcp_peer() {
-        use crate::net::{Addr, HostPort};
+        use blaze_net::{Addr, HostPort};
 
         let alloc = blaze_own::testing::heap().alloc();
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-        let net = crate::net::Net::need(&io).expect("sim net");
+        let net = blaze_net::Net::need(&io).expect("sim net");
         let addr = Addr::Tcp(HostPort::parse("127.0.0.1:18080").expect("valid host:port"));
         let mut listener = net.listen(&cx, &addr).expect("listen");
 
@@ -1872,15 +1873,15 @@ mod tests {
     }
 
     /// Verifies [`NetHttpHandler`] translates per-step timeouts into [`HttpExchangeError::Silent`],
-    /// closes the underlying [`crate::net::Conn`] linearly, and rejects mismatched handles.
+    /// closes the underlying [`blaze_net::Conn`] linearly, and rejects mismatched handles.
     #[test]
     fn net_http_handler_reports_step_timeout_and_closes_handle_linearly() {
-        use crate::net::{Addr, HostPort};
+        use blaze_net::{Addr, HostPort};
 
         let alloc = blaze_own::testing::heap().alloc();
         let io = Io::simulated(SimWorld::new(43, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-        let net = crate::net::Net::need(&io).expect("sim net");
+        let net = blaze_net::Net::need(&io).expect("sim net");
         let addr = Addr::Tcp(HostPort::parse("127.0.0.1:18081").expect("valid host:port"));
         let mut listener = net.listen(&cx, &addr).expect("listen");
 

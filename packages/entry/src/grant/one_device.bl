@@ -38,8 +38,8 @@
 use super::{Grant, Granting, Kind, Want};
 use blaze_name::DeviceName;
 use blaze_audio::{AudioIn, AudioOut};
+use blaze_device::{Bluetooth, Camera, Serial, Usb};
 use crate::{
-    device::{Bluetooth, Camera, Serial, Usb},
     spec::Scope,
 };
 
@@ -122,7 +122,7 @@ impl Grant for Camera {
     const KIND: Kind = Kind::Whole("camera");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::device::Camera::need, Self::only)
+        grant_one(from, blaze_device::Camera::need, Self::only)
     }
 }
 
@@ -130,7 +130,7 @@ impl Grant for Bluetooth {
     const KIND: Kind = Kind::Whole("bluetooth");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::device::Bluetooth::need, Self::only)
+        grant_one(from, blaze_device::Bluetooth::need, Self::only)
     }
 }
 
@@ -138,7 +138,7 @@ impl Grant for Usb {
     const KIND: Kind = Kind::Whole("usb");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::device::Usb::need, Self::only)
+        grant_one(from, blaze_device::Usb::need, Self::only)
     }
 }
 
@@ -146,7 +146,7 @@ impl Grant for Serial {
     const KIND: Kind = Kind::Whole("serial");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::device::Serial::need, Self::only)
+        grant_one(from, blaze_device::Serial::need, Self::only)
     }
 }
 

@@ -18,6 +18,13 @@
 //! has just the operations one test needs, a scripted value in and a recorded value out.
 //! blaze-core has no effect for any of them.
 
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(custom_inner_attributes, register_tool)]
+#![register_tool(blaze)]
+extern crate alloc;
+
 use alloc::{borrow::ToOwned, vec::Vec};
 use core::fmt;
 
@@ -26,7 +33,7 @@ use blaze_mem::Frame;
 use blaze_name::{DeviceName, ServiceName};
 use blaze_stop::Stopped;
 use blaze_runtime::{narrow::Plant, cx::Cx, hosted::{self, Refused, SimHost}, io::Io, mem::Bytes, narrow::Allowed};
-use crate::window::WindowId;
+use blaze_window::WindowId;
 
 /// Which kind of device a simulated one is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,8 +81,8 @@ impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (capability, op) = (self.capability, self.op);
         match &self.device {
-            Some(device) => write!(f, "blaze_entry::device {capability} {op:?} of device {device}: {}", self.kind),
-            None => write!(f, "blaze_entry::device {capability} {op:?}: {}", self.kind),
+            Some(device) => write!(f, "blaze_device {capability} {op:?} of device {device}: {}", self.kind),
+            None => write!(f, "blaze_device {capability} {op:?}: {}", self.kind),
         }
     }
 }
@@ -134,7 +141,7 @@ fn write(
     .map_err(refuse)
 }
 
-/// Cameras: from [`crate::device::Camera::of`]. Narrowed to a device.
+/// Cameras: from [`crate::Camera::of`]. Narrowed to a device.
 #[derive(Clone)]
 pub struct Camera {
     io: Io,
@@ -167,7 +174,7 @@ pub enum Target {
     Window(WindowId),
 }
 
-/// The screen's contents: from [`crate::device::Screen::of`]. Narrowed to a display or a window.
+/// The screen's contents: from [`crate::Screen::of`]. Narrowed to a display or a window.
 #[derive(Clone)]
 pub struct Screen {
     io: Io,
@@ -200,7 +207,7 @@ impl Screen {
         }
         let captured = hosted::call(&self.io, cx, |host| match target {
             Target::Display(display) => extend(into, &device(host, DeviceKind::Display, display)?.input),
-            Target::Window(window) => match host.script::<crate::window::SimWindows>().windows.iter().find(|it| it.id == *window) {
+            Target::Window(window) => match host.script::<blaze_window::SimWindows>().windows.iter().find(|it| it.id == *window) {
                 Some(found) => extend(into, &found.pixels),
                 None => Err(Refused::NotFound),
             },
@@ -243,7 +250,7 @@ impl Precision {
     }
 }
 
-/// Where the machine is: from [`crate::device::Location::of`]. Narrowed to a precision.
+/// Where the machine is: from [`crate::Location::of`]. Narrowed to a precision.
 #[derive(Clone)]
 pub struct Location {
     io: Io,
@@ -281,7 +288,7 @@ impl Location {
     }
 }
 
-/// Bluetooth: from [`crate::device::Bluetooth::of`]. Narrowed to a device, and to a service.
+/// Bluetooth: from [`crate::Bluetooth::of`]. Narrowed to a device, and to a service.
 #[derive(Clone)]
 pub struct Bluetooth {
     io: Io,
@@ -326,7 +333,7 @@ impl Bluetooth {
             for it in near.filter(|it| self.devices.allows(&it.name)) {
                 found
                     .try_reserve(1)
-                    .map_err(|_| Stopped::OutOfMemory { arena: "blaze_entry::device scan", asked: size_of::<DeviceName>() })?;
+                    .map_err(|_| Stopped::OutOfMemory { arena: "blaze_device scan", asked: size_of::<DeviceName>() })?;
                 // clone: the device's name, a refcount.
                 found.push(it.name.clone());
             }
@@ -356,7 +363,7 @@ impl Bluetooth {
     }
 }
 
-/// USB devices: from [`crate::device::Usb::of`]. Narrowed to a device.
+/// USB devices: from [`crate::Usb::of`]. Narrowed to a device.
 #[derive(Clone)]
 pub struct Usb {
     io: Io,
@@ -385,7 +392,7 @@ impl Usb {
     }
 }
 
-/// Serial ports: from [`crate::device::Serial::of`]. Narrowed to a device.
+/// Serial ports: from [`crate::Serial::of`]. Narrowed to a device.
 #[derive(Clone)]
 pub struct Serial {
     io: Io,
@@ -414,7 +421,7 @@ impl Serial {
     }
 }
 
-/// The clipboard: from [`crate::device::Clipboard::of`]. Narrowed to reading or to writing.
+/// The clipboard: from [`crate::Clipboard::of`]. Narrowed to reading or to writing.
 #[derive(Clone)]
 pub struct Clipboard {
     io: Io,
@@ -474,7 +481,7 @@ pub struct Notice<'a> {
     pub body: &'a str,
 }
 
-/// Notifications: from [`crate::device::Notify::of`]. It has no narrowing.
+/// Notifications: from [`crate::Notify::of`]. It has no narrowing.
 #[derive(Clone)]
 pub struct Notify {
     io: Io,
@@ -608,3 +615,6 @@ pub struct SimDevices {
     /// Where the machine is.
     pub position: Position,
 }
+
+#[cfg(test)]
+mod tests;

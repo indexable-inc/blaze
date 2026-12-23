@@ -45,7 +45,7 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
     }
     Some(match name {
         "fs" => (blaze_file_system::Fs::of(io).is_some(), need(blaze_file_system::Fs::need(io))),
-        "net" => (crate::net::Net::of(io).is_some(), need(crate::net::Net::need(io))),
+        "net" => (blaze_net::Net::of(io).is_some(), need(blaze_net::Net::need(io))),
         "env" => (blaze_env::Env::of(io).is_some(), need(blaze_env::Env::need(io))),
         "args" => (blaze_args::Args::of(io).is_some(), need(blaze_args::Args::need(io))),
         "clock" => (blaze_clock::Clock::of(io).is_some(), need(blaze_clock::Clock::need(io))),
@@ -56,14 +56,14 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         "keys" => (blaze_keys::Keys::of(io).is_some(), need(blaze_keys::Keys::need(io))),
         "roots" => (blaze_trust_roots::Roots::of(io).is_some(), need(blaze_trust_roots::Roots::need(io))),
         "locale" => (io.locale().is_some(), need(io.need_locale())),
-        "user" => (crate::user::User::of(io).is_some(), need(crate::user::User::need(io))),
+        "user" => (blaze_user::User::of(io).is_some(), need(blaze_user::User::need(io))),
         "procs" => (
             crate::procs::Procs::of(io).is_some(),
             need(crate::procs::Procs::need(io)),
         ),
         "code" => (blaze_code::Code::of(io).is_some(), need(blaze_code::Code::need(io))),
-        "windows" => (crate::window::Window::of(io).is_some(), need(crate::window::Window::need(io))),
-        "automation" => (crate::automation::Automation::of(io).is_some(), need(crate::automation::Automation::need(io))),
+        "windows" => (blaze_window::Window::of(io).is_some(), need(blaze_window::Window::need(io))),
+        "automation" => (blaze_automation::Automation::of(io).is_some(), need(blaze_automation::Automation::need(io))),
         "opener" => (blaze_opener::Opener::of(io).is_some(), need(blaze_opener::Opener::need(io))),
         "power" => (blaze_power::Power::of(io).is_some(), need(blaze_power::Power::need(io))),
         "audio" => (blaze_audio::Audio::of(io).is_some(), need(blaze_audio::Audio::need(io))),
@@ -71,15 +71,15 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
             blaze_audio::Audio::of(io).and_then(|audio| audio.input()).is_some(),
             need(blaze_audio::Audio::need(io).and_then(|audio| audio.need_input())),
         ),
-        "camera" => (crate::device::Camera::of(io).is_some(), need(crate::device::Camera::need(io))),
-        "screen" => (crate::device::Screen::of(io).is_some(), need(crate::device::Screen::need(io))),
-        "location" => (crate::device::Location::of(io).is_some(), need(crate::device::Location::need(io))),
-        "bluetooth" => (crate::device::Bluetooth::of(io).is_some(), need(crate::device::Bluetooth::need(io))),
-        "usb" => (crate::device::Usb::of(io).is_some(), need(crate::device::Usb::need(io))),
-        "serial" => (crate::device::Serial::of(io).is_some(), need(crate::device::Serial::need(io))),
-        "clipboard" => (crate::device::Clipboard::of(io).is_some(), need(crate::device::Clipboard::need(io))),
-        "notify" => (crate::device::Notify::of(io).is_some(), need(crate::device::Notify::need(io))),
-        "http" => (crate::requests::Http::of(io).is_some(), need(crate::requests::Http::need(io))),
+        "camera" => (blaze_device::Camera::of(io).is_some(), need(blaze_device::Camera::need(io))),
+        "screen" => (blaze_device::Screen::of(io).is_some(), need(blaze_device::Screen::need(io))),
+        "location" => (blaze_device::Location::of(io).is_some(), need(blaze_device::Location::need(io))),
+        "bluetooth" => (blaze_device::Bluetooth::of(io).is_some(), need(blaze_device::Bluetooth::need(io))),
+        "usb" => (blaze_device::Usb::of(io).is_some(), need(blaze_device::Usb::need(io))),
+        "serial" => (blaze_device::Serial::of(io).is_some(), need(blaze_device::Serial::need(io))),
+        "clipboard" => (blaze_device::Clipboard::of(io).is_some(), need(blaze_device::Clipboard::need(io))),
+        "notify" => (blaze_device::Notify::of(io).is_some(), need(blaze_device::Notify::need(io))),
+        "http" => (blaze_requests::Http::of(io).is_some(), need(blaze_requests::Http::need(io))),
         "streams" => (blaze_streams::Streams::of(io).is_some(), need(blaze_streams::Streams::need(io))),
         "out" => (blaze_output::out::Out::of(io).is_some(), need(blaze_output::out::Out::need(io))),
         "err" => (blaze_output::out::Out::err(io).is_some(), need(blaze_output::out::Out::need_err(io))),
@@ -146,9 +146,9 @@ fn the_oracle_catches_accessors_that_ignore_the_offers() {
 fn sim_offers_everything_and_sim_with_withholds() {
     assert_eq!(Io::sim(1).offers(), Offers::ALL);
     let io = Io::sim_with(1, Offers { net: false, ..Offers::ALL });
-    assert!(crate::net::Net::of(&io).is_none());
+    assert!(blaze_net::Net::of(&io).is_none());
     assert!(blaze_file_system::Fs::of(&io).is_some());
-    let missing = crate::net::Net::need(&io).expect_err("net is withheld");
+    let missing = blaze_net::Net::need(&io).expect_err("net is withheld");
     assert_eq!(missing, Missing { capability: "net" });
     assert!(missing.to_string().contains("`net`"), "{missing}");
 }

@@ -72,16 +72,8 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("procs/hermetic/seatbelt.bl"),
 ];
 
-/// Driving other applications: `Automation`, narrowed to one.
-pub mod automation;
-/// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
-/// `Clipboard`, `Notify`.
-pub mod device;
 pub mod entry;
 pub mod host;
-pub mod net;
-/// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
-pub mod network;
 // `main`'s parameters as grants, and the run spec that grants them.
 pub mod grant;
 pub mod spec;
@@ -94,19 +86,11 @@ pub mod hosting;
 pub mod layers;
 /// Other processes: `Procs`, from `Host`, narrowed to one.
 pub mod procs;
-/// Making requests: `Http`, one type over a `Net`, the host or a handler.
-pub mod requests;
-/// Name lookup alone: `Resolver`, from a `Net`, with no connect.
-pub mod resolver;
 /// `#[blaze_entry::test]`: a test shaped like `main`, run on the simulation under many seeds with its
 /// faults on. Its items are [`test`]'s.
 mod simtest;
 /// Writing a telemetry report to a granted file or stream.
 pub mod report_sink;
-/// Who is running: `User`, its name, ids and home directory.
-pub mod user;
-/// The program's windows: `Window`, a surface's size and its events.
-pub mod window;
 mod launch;
 pub use blaze_runtime::{Cx, Io, guest};
 pub use blaze_wire as wire;
@@ -145,8 +129,3 @@ pub mod test {
     pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
     pub use blaze_sim::{Any, AnyIn};
 }
-
-pub use crate::{
-    net::HostPort,
-};
-pub use crate::requests::Http;

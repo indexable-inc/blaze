@@ -1,0 +1,32 @@
+#![cfg(all(blaze_stage0_rustc, debug_assertions))]
+
+use std::{
+    num::NonZero,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+
+use blaze_runtime::{Plant, test::{root, world}};
+use crate::local;
+use blaze_runtime::task::said;
+
+fn capacity() -> NonZero<usize> {
+    NonZero::new(8).expect("a capacity of eight")
+}
+
+/// An `End` dropped unfinished stops, naming `local::End`, how it is finished, and this file,
+/// where `local::pair` was called (`#[track_caller]` back to the program's call).
+#[test]
+fn an_end_dropped_unfinished_stops_naming_it() {
+    let io = world(1, Plant::None);
+    let cx = root(&io);
+    let stopped = catch_unwind(AssertUnwindSafe(|| {
+        let local::Pair { first, second } = local::pair("dropped", capacity());
+        second.finish(&cx);
+        drop(first);
+    }));
+    let payload = stopped.expect_err("an `End` dropped unfinished went unnoticed");
+    let said = said(&*payload);
+    for part in ["`local::End`", "dropped unfinished", "finish(cx)", "tests/unfinished.bl"] {
+        assert!(said.contains(part), "the stop does not say {part:?}: {said}");
+    }
+}

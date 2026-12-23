@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// The names that reach the system, each matched where it starts a path (not inside a longer
-/// name: `blaze_entry::net` is not `std::net`).
+/// name: `blaze_net` is not `std::net`).
 ///
 /// What this cannot see: a reach through a name imported under another (`use std::io as x`
 /// and `x::stdout()`), through a macro that builds the path, through another crate's function
@@ -61,9 +61,6 @@ fn allowed(file: &str, reach: &str) -> bool {
         || (file == "io.rs" && reach == "Os::process()")
         || (file == "entry.rs" && reach == "Os::process()")
         || (matches!(file, "procs/hermetic/native.rs" | "procs/hermetic/seatbelt.rs" | "procs/hermetic/landlock.rs") && reach == "blaze_sys::")
-        // `net/local.bl`: compile-time `const _` assertion checking `SOCKET_PATH_MOST == sockaddr_un::ZERO.sun_path.len()`;
-        // a pure layout check, not a runtime syscall.
-        || (file == "net/local.rs" && reach == "blaze_sys::")
 }
 
 /// Files that are tests, which run on the host's std and are not the program: `tests.bl`,
@@ -127,7 +124,7 @@ fn a_bypass_put_back_is_found() {
     let planted = "fn f() {\n    let _ = std::io::stdout().write_all(b\"x\");\n}\n";
     assert_eq!(bypasses("out.rs", planted), vec![("out.rs".to_owned(), 2, "std::io::stdout")]);
     assert_eq!(bypasses("rt.rs", planted), vec![], "the runtime is a backend");
-    assert_eq!(bypasses("io.rs", "use blaze_entry::net::Net; // std::fs::read\n"), vec![]);
+    assert_eq!(bypasses("io.rs", "use blaze_net::Net; // std::fs::read\n"), vec![]);
     assert_eq!(bypasses("guest.rs", "let seed = std::random::random(..);\n"), vec![("guest.rs".to_owned(), 1, "std::random")]);
     // The hermetic native port may name blaze-sys and nothing else; its sans-IO core may not.
     let sys = "let t = blaze_sys::macos::timebase();\n";
