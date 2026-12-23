@@ -23,7 +23,7 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
 use blaze_git::guarded::Scratch;
 use blaze_own::{Alloc, Erased, cap::Vec as CapVec, planted::NoPlant};
-use bstd::safety::{IntNarrowExt, WireSlice};
+use blaze_safety::{IntNarrowExt, WireSlice};
 
 use crate::{
     disk::{

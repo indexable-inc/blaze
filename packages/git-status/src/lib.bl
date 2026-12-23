@@ -1,3 +1,5 @@
+//! Read local repository status. Use git-meta for command output and git-fetch for remote commits.
+//!
 //! Capability-based Starship-class Git prompt and status driver over [`blaze_runtime::fs::Dir`].
 //!
 //! All Git semantics, `.git/index` parsing, `.gitignore` evaluation, binary `commit-graph`
@@ -156,7 +158,7 @@ impl Repo {
                 });
             }
             Some(EntryKind::File) => {
-                let mut raw = Bytes::new_in(cx.frame(), "bstd::git");
+                let mut raw = Bytes::new_in(cx.frame(), "blaze_git_status");
                 dir.read_all(cx, &dot_git, &mut raw)?;
                 let target = blaze_git::refs::parse_gitdir_file(raw.as_slice())?;
                 let rel_git = Path::new(target).map_err(|_| RepoError::GitDirOutsideGrant)?;
@@ -164,7 +166,7 @@ impl Repo {
                 // Check optional `commondir` file inside `gd`.
                 let common_path = Path::from_rel(RelPath::new("commondir"));
                 let common = if gd.stat(cx, &common_path)?.is_some() {
-                    let mut cb = Bytes::new_in(cx.frame(), "bstd::git");
+                    let mut cb = Bytes::new_in(cx.frame(), "blaze_git_status");
                     gd.read_all(cx, &common_path, &mut cb)?;
                     let cstr = core::str::from_utf8(cb.as_slice())
                         .map_err(|_| GitError {
@@ -265,7 +267,7 @@ impl Repo {
         }
     }
 
-    /// Compute the Starship-class [`PromptStatus`] by driving [`StatusMachine`] over `bstd::fs`.
+    /// Compute the Starship-class [`PromptStatus`] by driving [`StatusMachine`] over `blaze_runtime::fs`.
     ///
     /// All returned strings and scratch tables are allocated in `alloc`. Temporary read buffers
     /// live in a bounded per-call frame reset after each IO batch, so `cx.frame()` is never
@@ -353,7 +355,7 @@ impl Repo {
                 Vec::with_capacity(present_paths.len()), move |v| v.drop_with(alloc),
             );
             for _ in 0..present_paths.len() {
-                bufs.push(Bytes::new_in(scratch, "bstd::git"));
+                bufs.push(Bytes::new_in(scratch, "blaze_git_status"));
             }
             dir.read_all_many(cx, &present_paths, &mut bufs)?;
             for (k, &slot) in present_slots.iter().enumerate() {
@@ -555,7 +557,7 @@ impl Repo {
                 out.push(None);
                 continue;
             };
-            let mut buf = Bytes::new_in(scratch, "bstd::git");
+            let mut buf = Bytes::new_in(scratch, "blaze_git_status");
             match dir.read_link(cx, &p, &mut buf) {
                 Ok(_) => {
                     let slice = buf.as_slice();
@@ -588,7 +590,7 @@ impl Repo {
             match dir.open_read(cx, &p) {
                 Ok(file) => {
                     let len = usize::try_from(rr.len).map_err(|_| RepoError::OutOfMemory)?;
-                    let mut buf = Bytes::new_in(scratch, "bstd::git");
+                    let mut buf = Bytes::new_in(scratch, "blaze_git_status");
                     file.read_at(cx, rr.offset, len, &mut buf)?;
                     let slice = buf.as_slice();
                     let v = Scratch::from_slice_in(slice, alloc);
@@ -717,14 +719,14 @@ mod tests {
         out
     }
 
-    /// End-to-end deterministic simulation of `bstd::git::Repo` over `SimWorld`: verifies branch,
+    /// End-to-end deterministic simulation of `blaze_git_status::Repo` over `SimWorld`: verifies branch,
     /// upstream equality, clean/modified/deleted/untracked/stashed counts, and Starship formatting
     /// with zero real filesystem calls.
     #[test]
     fn simulated_world_starship_status_end_to_end() {
         let io = Io::simulated(SimWorld::new(7, IoLimits::USUAL));
         let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
-        let fs = expect_ok(io.need_fs());
+        let fs = expect_ok(blaze_runtime::fs::Fs::need(&io));
         let root = fs.root();
 
         let put = |rel: &str, bytes: &[u8]| {
@@ -789,7 +791,7 @@ mod tests {
             let sim_seed = tape.next_u64("sim seed");
             let io = Io::simulated(SimWorld::new(sim_seed, IoLimits::USUAL));
             let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
-            let fs = expect_ok(io.need_fs());
+            let fs = expect_ok(blaze_runtime::fs::Fs::need(&io));
             let root = fs.root();
 
             let put = |rel: &str, bytes: &[u8]| {

@@ -261,7 +261,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         let page_count = last_page - first_page + 1;
         let in_first_page = (offset.0 % BlockSize::PAGE.bytes()).truncate_to::<usize>();
 
-        let mut buf = AlignedMut::in_frame(frame, Blocks(page_count), BlockSize::PAGE, "bstd::block::slab")
+        let mut buf = AlignedMut::in_frame(frame, Blocks(page_count), BlockSize::PAGE, "blaze_block::slab")
             .map_err(|stopped| core_error(BlockOp::Read, None, BlockKind::Stopped(stopped)))?;
 
         // Read every page from `io` except a dirty in-memory tail page (copied directly below).

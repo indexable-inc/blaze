@@ -46,7 +46,7 @@ fn plan(tape: &Tape) -> Plan {
 fn run(plan: &Plan) -> Result<(), String> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
     let capacity = NonZeroUsize::new(plan.capacity).expect("a plan's capacity is at least one");
     let jobs = chan::bounded::<u32, _>("test.jobs", capacity, Global);
     let scope = cx.scope();

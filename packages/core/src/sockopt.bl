@@ -9,7 +9,7 @@
 //! else skipped and said so in [`Skipped`]). An option the system lacks, asked
 //! [`Ask::Must`], is refused by name ([`Unavailable`]) before any socket is made: never skipped
 //! quietly (rule no-fallback). Whether a system has an option is [`Opt::on`], a pure function
-//! of the option and the [`Platform`], so a caller (bstd) refuses it with a typed error before
+//! of the option and the [`Platform`], so a caller (the runtime) refuses it with a typed error before
 //! it asks the driver, and the simulation answers the same.
 //!
 //! **The table.** [`knob`] is every system call's level and name, per system, from the pinned
@@ -670,7 +670,7 @@ fn bytes_form(ask: &Ask<Bytes>) -> Option<Why> {
 }
 
 /// Which of `options` are set on `side` of `platform`, or the first refused, in [`Opt::ALL`]'s
-/// order. Pure: bstd calls it before it asks, every driver before it makes a socket.
+/// order. Pure: the runtime calls it before it asks, every driver before it makes a socket.
 pub fn check_tcp(options: &TcpOptions, side: Side, platform: Platform) -> Result<Skipped, Unavailable> {
     let mut skipped = Skipped::NONE;
     let o = options;

@@ -1,3 +1,5 @@
+//! Own collections with explicit allocators. Use ownership for borrowed projections.
+//!
 //! blaze's own owning types, in place of Rust's `alloc` crate.
 //!
 //! Use [`cap::Vec`], [`cap::String`], [`cap::Box`] and [`cap::Soa`] for sans-IO data.
@@ -152,7 +154,7 @@ pub mod cap;
 pub mod cow;
 pub mod deque;
 pub mod disjoint_ranges;
-mod error;
+pub mod error;
 pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
@@ -162,7 +164,7 @@ pub mod heap4;
 pub mod lists;
 pub mod lz77;
 pub mod make;
-// Text and paths as the host spells them, below bstd: `OsStr`, `HostPath`, `RootedPath`,
+// Text and paths as the host spells them, below the runtime: `OsStr`, `HostPath`, `RootedPath`,
 // and `EnvView`, an environment handed down as pairs.
 pub mod os_str;
 pub mod out_ref;

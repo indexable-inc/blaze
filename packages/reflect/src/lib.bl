@@ -1,3 +1,5 @@
+//! Inspect types at compile time. Use soa_reflect to store struct fields in columns.
+//!
 //! Compile-time reflection for functions, enums and structural values.
 //!
 //! [`fn_info`] exposes a reflected function's signature, purity and transitive code identity.
@@ -281,8 +283,8 @@ impl<T: ?Sized> Copy for FieldsOf<T> {}
 
 /// Returns the compile-time field iterable marker for `T`.
 ///
-/// Recognized directly by Blaze's `inline for f in bstd::reflect::fields_of::<T>() { ... }`
-/// (or `use bstd::reflect::fields_of; inline for f in fields_of::<T>() { ... }`) to unroll
+/// Recognized directly by Blaze's `inline for f in blaze_reflect::fields_of::<T>() { ... }`
+/// (or `use blaze_reflect::fields_of; inline for f in fields_of::<T>() { ... }`) to unroll
 /// over every declared field of a named struct, tuple struct, tuple, or structural record.
 #[inline(always)]
 pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {

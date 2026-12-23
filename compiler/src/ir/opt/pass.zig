@@ -251,11 +251,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 },
                 .call, .call_indirect, .syscall, .vector => {
                     if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
-                    const start = lhss[i];
-                    const argc = rhss[i];
-                    for (func.call_args.items[start .. start + argc]) |*a| {
-                        a.* = canonical[a.*];
-                    }
+                    for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             }

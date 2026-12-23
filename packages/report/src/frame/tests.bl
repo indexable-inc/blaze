@@ -934,7 +934,7 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
     let alloc = blaze_own::testing::heap().alloc();
     let src = b"fn f() { let _ = Mutex::new(0); }\n";
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src, first_line: 0 }];
-    let msg = "`Mutex::new`: shared lock contends across cores, serializes parallel work, and risks deadlocks; prefer a share-nothing actor (`bstd::actors` / `Inbox<M>`), a per-worker local buffer merged at end, an immutable snapshot + atomic swap, or an SPSC/MPSC ring; silence genuinely cold OS/init seams with `#[expect(blaze::shared_lock, reason = \"...\")]`";
+    let msg = "`Mutex::new`: shared lock contends across cores, serializes parallel work, and risks deadlocks; prefer a share-nothing actor (`blaze_actors` / `Inbox<M>`), a per-worker local buffer merged at end, an immutable snapshot + atomic swap, or an SPSC/MPSC ring; silence genuinely cold OS/init seams with `#[expect(blaze::shared_lock, reason = \"...\")]`";
     let finding = Finding {
         severity: Severity::Warning,
         rule: "shared-lock",

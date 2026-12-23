@@ -1,6 +1,6 @@
 //! `#[blaze_runtime::test]`: a test names what it takes in its signature, as `main` does (D104,
 //! D109), and is run on the simulation under seeds, with the fault kinds its parameters can
-//! meet on (packages/runtime/bstd-sim-test.md). The simulated world is the default of a
+//! meet on (packages/runtime/sim-test.md). The simulated world is the default of a
 //! runtime test, as TigerBeetle's VOPR is of TigerBeetle's.
 //!
 //! ```ignore
@@ -17,7 +17,7 @@
 //!
 //! - [`Outcome`]: how a test's program ended, by what it returned: `()` is well, a `Result`'s
 //!   error is the program giving up (restarted under faults, a failure once they are healed).
-//! - [`power_lost`]: the unwind of a power cut. [`Io`]'s submit asks the armed simulation
+//! - Power loss: the unwind of a power cut. [`Io`]'s submit asks the armed simulation
 //!   after each effect; on a cut the world crashes ([`Io::crash`], the disk's ledger with it)
 //!   and the program is unwound with an [`Exit`] payload, as the simulated exit unwinds it and
 //!   as scopes pass on. Nothing of the program runs after the cut but its destructors, and
@@ -28,11 +28,11 @@
 //! - The attribute, [`crate::test!`]: a `macro_rules!` attribute rule (`macro_attr`), no proc
 //!   macro. A whole `Io` is refused at the attribute, naming what to write instead.
 
-use alloc::{boxed::Box, format, string::String, string::ToString};
+use alloc::{format, string::String, string::ToString};
 use core::{fmt, panic::AssertUnwindSafe, time::Duration};
 
 use blaze_core::sim::{
-    KILLED, Sim,
+    Sim,
     seeds::{self, Ended, Failed, Given, Name, Passed, Seeds, World},
 };
 
@@ -41,7 +41,7 @@ use crate::{
     host::Exit,
     io::Io,
     mem::TASK_FRAME,
-    rt::{catch_unwind, resume_unwind},
+    rt::catch_unwind,
     task::said,
 };
 
@@ -124,15 +124,6 @@ where
             None => panic!("blaze_runtime::test requires a simulated world"),
         }
     }
-}
-
-/// The armed simulation cut the power at the effect just handed to it ([`Sim::cut_due`]): the
-/// world crashes and the calling task is unwound with an [`Exit`] payload, which a scope
-/// passes on, so the program's start ends here. Called by [`Io`]'s submit, its lock let go.
-pub(crate) fn power_lost(io: &Io) -> ! {
-    io.crash();
-    // alloc: once a cut, the unwind's payload.
-    resume_unwind(Box::new(Exit { status: KILLED }))
 }
 
 /// The name the test harness lists a test by: its module's path without the crate's name,

@@ -323,7 +323,7 @@ fn conformance_os_fs_native_temp_dir() {
 
     let io = blaze_runtime::test::native(&dir).expect("native world over temp dir");
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
-    let fs_cap = io.need_fs().expect("native fs capability");
+    let fs_cap = blaze_runtime::fs::Fs::need(&io).expect("native fs capability");
     let mut os_fs = OsFs::new(fs_cap.root(), cx);
 
     run_vfs_conformance(&mut os_fs);
@@ -336,7 +336,7 @@ fn conformance_os_fs_native_temp_dir() {
 fn os_fs_smoke_over_sim_io() {
     let io = Io::sim(77);
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).expect("sim root cx");
-    let fs_cap = io.need_fs().expect("sim fs capability");
+    let fs_cap = blaze_runtime::fs::Fs::need(&io).expect("sim fs capability");
     let mut os_fs = OsFs::new(fs_cap.root(), cx);
 
     // Focused `OsFs` smoke over deterministic `Io::sim` (full POSIX conformance including

@@ -1,3 +1,5 @@
+//! Generate, zip and reduce sequences. Use own to retain elements in a collection.
+//!
 //! [Generator steps](from_step), [associative reduction](reduce_assoc), and exact-length
 //! lockstep iterators.
 //!

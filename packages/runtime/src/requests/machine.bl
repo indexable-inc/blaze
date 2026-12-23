@@ -1802,7 +1802,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-        let net = io.need_net().expect("sim net");
+        let net = crate::net::Net::need(&io).expect("sim net");
         let addr = Addr::Tcp(HostPort::parse("127.0.0.1:18080").expect("valid host:port"));
         let mut listener = net.listen(&cx, &addr).expect("listen");
 
@@ -1880,7 +1880,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let io = Io::simulated(SimWorld::new(43, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-        let net = io.need_net().expect("sim net");
+        let net = crate::net::Net::need(&io).expect("sim net");
         let addr = Addr::Tcp(HostPort::parse("127.0.0.1:18081").expect("valid host:port"));
         let mut listener = net.listen(&cx, &addr).expect("listen");
 

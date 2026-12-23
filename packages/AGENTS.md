@@ -9,7 +9,7 @@ A package may have its own `AGENTS.md`. Read it as well.
 - Keep a pure state machine behind thin input and output. Where data can be lost, simulate crashes and every order of events.
 - A session answers with data. [Text is made by a view, one for each reader](session/session-layers.md).
 - Give each concept one home and one unique name that a model would guess. Check [homes](/compiler/tools/dev/homes.txt) first.
-- New code is `blaze-2027`, the last Blaze edition ([then there is one Blaze](/compiler/design/one-blaze.md)): omit `use`, qualify ambiguous names. Frozen Rust editions match rustc. Break things only in the [Blaze edition](/compiler/design/edition.md), and move all our callers together.
+- New code is `blaze-2027`, the last Blaze edition ([then there is one Blaze](/compiler/design/one-blaze.md)): omit `use` and write `http::Server` for what another package owns. Frozen Rust editions match rustc. Break things only in the [Blaze edition](/compiler/design/edition.md), and move all our callers together.
 
 ## Errors and limits
 
@@ -36,4 +36,15 @@ A package is one idea that others can use. Unused code costs a program nothing, 
 - **Split by idea, not by size.** A part gets its own package when somebody can use it without the rest: the hex digits of `git`, the join of a query engine. Two halves that always change together stay one package.
 - **The core takes no side.** It does no input or output, takes its allocator, and knows nothing of its first user. The part that talks to files or the network is another package.
 - **One engine for one job.** If two packages solve the same problem, make one good enough for both and delete the other in the same change.
+- **A folder groups, a name identifies.** Packages move to `packages/AREA/NAME` ([areas](/packages/where-we-are-going.md#areas)). The name is unique in the whole repository and never contains the area. Code says `http`, never `net/http`, so a move breaks nobody.
+- **Test cryptography before it lands.** Everything else may land first and be corrected after. A change that reaches `tls`, a cipher, a hash, a signature or a random source passes the tests of those packages first, even if it only moves code. Nobody outside has reviewed them: say so where a program relies on them.
 - **No `util`, `common` or `helpers`.** If you cannot name the idea, it is not a package yet.
+
+## Write or adopt, never depend
+
+Blaze is self-contained. For every crates.io dependency, tests included, take the first option that fits.
+
+1. Remove it if nothing needs it.
+2. Use an existing package and add what it lacks.
+3. Write the small part we need as a tested package in `packages/NAME`.
+4. Adopt larger work in `packages/NAME` with its licence and origin. Keep only what we use and maintain it here.

@@ -1,6 +1,5 @@
 //! All that a reader can learn of a session.
 use crate::Sample;
-wire_types! {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
@@ -99,4 +98,3 @@ pub struct Touch { pub act: Act, pub target: String }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act { Read, Write, Create, Remove, Connect, Listen, Start, Env }
-}

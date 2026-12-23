@@ -1,3 +1,5 @@
+//! Reference hash builders for comparisons. Use hash for maps and sets.
+//!
 //! Adapted from https://github.com/orlp/foldhash at 8f878c636fda9c9e93384824ea45e06d03f009f5 (0.2.0, Zlib, see LICENSE).
 //! Only the fast fixed and random builders used by blaze-hash tests and benchmarks remain.
 

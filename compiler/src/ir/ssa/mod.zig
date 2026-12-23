@@ -277,20 +277,23 @@ pub const Function = struct {
         return self.block_preds.items[info.preds_start .. info.preds_start + info.preds_len];
     }
 
-    pub fn phiArgsOf(self: *const Function, inst_idx: usize) []const PhiIncoming {
-        const lhss = self.insts.items(.lhs);
-        const rhss = self.insts.items(.rhs);
-        const start = lhss[inst_idx];
-        const count = rhss[inst_idx];
-        return self.phi_incomings.items[start .. start + count];
+    // Both side tables use lhs for the first entry and rhs for the count.
+    inline fn argumentSlice(self: *const Function, i: usize, entries: anytype) @TypeOf(entries) {
+        const start = self.insts.items(.lhs)[i];
+        const count = self.insts.items(.rhs)[i];
+        return entries[start .. start + count];
     }
 
-    pub fn callArgsOf(self: *const Function, inst_idx: usize) []const ValueId {
-        const lhss = self.insts.items(.lhs);
-        const rhss = self.insts.items(.rhs);
-        const start = lhss[inst_idx];
-        const count = rhss[inst_idx];
-        return self.call_args.items[start .. start + count];
+    pub fn phiArgsOf(self: *const Function, i: usize) []const PhiIncoming {
+        return self.argumentSlice(i, self.phi_incomings.items);
+    }
+
+    pub fn callArgsOf(self: *const Function, i: usize) []const ValueId {
+        return self.argumentSlice(i, self.call_args.items);
+    }
+
+    pub fn mutableCallArgs(self: *Function, i: usize) []ValueId {
+        return self.argumentSlice(i, self.call_args.items);
     }
 
     pub inline fn constValueAt(self: *const Function, inst_idx: usize) u64 {

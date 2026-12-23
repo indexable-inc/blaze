@@ -1,3 +1,5 @@
+//! Store blobs by key in a directory. Use storage for transactions on block devices.
+//!
 //! A key-value store (packages/runtime/std.md, "The rest of the set", `Kv`): get, put,
 //! delete and list by a typed [`Key`], values as bytes in the caller's allocator. Made from a
 //! [`Dir`] ([`Kv::beneath`]) and never reaching further than it: a lower capability makes the
@@ -261,8 +263,8 @@ pub struct KvError {
 impl fmt::Display for KvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.key {
-            Some(key) => write!(f, "bstd::kv {:?} of key {key}: {}", self.op, self.under),
-            None => write!(f, "bstd::kv {:?} of the store: {}", self.op, self.under),
+            Some(key) => write!(f, "blaze_kv {:?} of key {key}: {}", self.op, self.under),
+            None => write!(f, "blaze_kv {:?} of the store: {}", self.op, self.under),
         }
     }
 }
@@ -361,7 +363,7 @@ impl<#[blaze::linear] P: Rights> Kv<P> {
             }
             let Ok(key) = Key::new(name) else { continue };
             keys.try_reserve(1).map_err(|_| {
-                let stopped = Stopped::OutOfMemory { arena: "bstd::kv list", asked: size_of::<Key>() };
+                let stopped = Stopped::OutOfMemory { arena: "blaze_kv list", asked: size_of::<Key>() };
                 // clone: an error's name of the store's directory, a refcount.
                 let under = FsError { op: blaze_runtime::fs::FsOp::List, path: self.dir.name().clone(), kind: FsKind::Stopped(stopped) };
                 Self::refuse(KvOp::List, None, under)

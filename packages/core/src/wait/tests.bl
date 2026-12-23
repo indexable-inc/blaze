@@ -1,5 +1,5 @@
 //! The blocking wait's parts that share state between threads or with the kernel, under
-//! simulated kernels (`bstd` skill).
+//! simulated kernels (simulation tests).
 //!
 //! The retry loop itself has no simulation test: that every wait ends by its deadline, never
 //! says it passed before it did, and is ready whenever its event came first, whatever
