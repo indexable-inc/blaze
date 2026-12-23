@@ -1,59 +1,119 @@
-# A build is a function
+# A program is a value
 
-Blaze should build software and set up a machine without Nix, and without a second language.
-
-Nix, Bazel and Buck2 each have a language for recipes because Python, C++ and Rust cannot promise that a
-function reads only its inputs. Blaze can: a pure function has no capability, so its inputs are its
-arguments. The compiler has a digest for the code of a function. A step is then an ordinary function, and
-its answer is kept under the digest of its code and its inputs.
+Everything we run is written in Blaze and lives in one repository. So there is nothing to package: no recipe, no
+build language, no installed version. `packages/` is our nixpkgs.
 
 ```
-fn ripgrep(source: Tree, tools: Tools) -> Tree {
-    tools.run("cargo", ["build", "--release"], in: source)?.at("target/release/rg")
-}
+let shell = compile(shell::main, for: here)
+let site = site::pages(content)
+machine(programs: [shell, bgit::main, search::main], services: [site.serve(on: 443)]).switch(using fs)
 ```
 
-This is no analysis of the program's IR, as differentiation is. Differentiation makes new code from code.
-A build runs code and remembers what it answered. It needs two facts from the compiler: what a function may
-touch, and the digest of its code with all that it calls.
+`compile` takes a function and answers a `Program`. A package is only a place where names live.
 
-## What it does
+## The unit is a function
 
-- **Ask for a value and only what it needs runs.** A step can look at an answer before it decides what to ask next.
-  A graph that must be known in advance is the reason for Buck2's `dynamic_output`.
-- **Stop early.** When a step runs again and gives the same bytes, nothing above it runs.
-- **Keep content, not recipes.** The name of a tree is the digest of its bytes. Nix by default names it by its recipe,
-  so a comment in a low package builds everything above it again.
-- **Outside programs are confined.** `run` shows a program its inputs and one folder to write. Reading anything else
-  fails. The answer says what was read.
-- **Share.** A digest that another machine already has is fetched and not made. A signature says who made it.
-- **A machine is a value too.** `machine(...) -> Tree` gives the programs, files and services. Switching to it is one step
-  with a write grant, and the last ones are kept to go back to.
-- **It answers questions.** `why(tree)`, `what_changed(a, b)`, `who_needs(tree)` are rows in the session.
+A recipe takes a folder and gives a folder, so a change to one line builds the folder again and all that stands above
+it. Blaze keeps machine code for each function under the digest of its body, what it calls into, the target and the
+compiler. A change makes only the functions whose digest changed. That store exists on one machine
+(`compiler/src/codegen/native_store.zig`). A folder appears only at the edges: source comes in, an image for a
+machine without Blaze goes out.
 
-## What exists
+## One way to work on code
 
-`memo` (questions with recorded reads), `roots` and the confined runner (what a run may see), `digest`, `blake3`,
-`sha256`, `ed25519`, `zstd`, `tar`, `http`, `tls`, `git-fetch`, `glob`.
+`grad`, `compile`, `optimize` and `vectorize` all take a function. The first gives a function back, the second gives
+machine code. They must share one form of the code:
 
-## What is missing
+- **Not text or a syntax tree.** Types, calls and effects are not resolved there, so each tool does that again and wrong.
+- **Not a form of their own.** Today there are three: the compiler's SSA, `PureIr` in `autodiff` and `ComputeGraph` in
+  `gpu-emit`. Each knows a part of the language, and `grad` of a function with a struct or a loop needs a translation first.
+- **The compiler's checked form**, as a value: `code(f)` can be read, asked and rewritten. What a rewrite gives back is
+  checked again before it can run, so a wrong library is an error and never unsafe code.
 
-1. `store`: trees named by their digest, written once, with roots, collection of what nothing needs, and equal files
-   kept once.
-2. `memo` on disk and between machines. Its fingerprints hold only within one program today.
-3. `run`: an outside program as a step, over the confined runner. On macOS also what the linker and Xcode read.
-4. `nar`: Nix's archive format. It is small.
-5. `machine`: programs on the path, files at home, services, settings, and the switch.
+```
+fn grad(f: fn(f64) -> f64) -> fn(f64) -> f64     // a library, over code(f)
+fn compile(f: fn(), for: Target) -> Program      // the compiler, over the same
+```
 
-## The way there
+The caller sees functions with types. Only the author of a transform sees `code`.
 
-Do not write nixpkgs again. It is more than 100,000 recipes and the work of many people for twenty years.
+A build is then two things: transforms of code, and ordinary pure functions whose answers are kept, such as the pages of
+a site. Both are kept under the digest of the code and the inputs.
 
-1. **Use its results.** Its cache serves a signed list of references and a zstd archive for each package. Read those
-   without Nix. A lock names each path. Programs still find their libraries under `/nix/store`, so that folder stays
-   while the Nix program goes.
-2. **Build our own code** with functions as above. No outside recipes are needed.
-3. **Set up one machine**, beside what is there: compare the tree with the present one until nothing differs, then switch.
-4. **Replace programs** where ours is better, one at a time.
+## What is missing, in order
 
-What stays hard: outside C and C++ projects each have their own build. Take them prebuilt for as long as that works.
+1. **`code(f)`**: the checked form as a value, with its check on the way back. `autodiff` moves to it first and `PureIr` goes.
+2. **`compile(f, for)`** that a program can call. `blaze build` becomes one call of it.
+3. **The function store between machines**: fetch by digest, with a signature of who made it. No machine compiles what
+   another one has.
+4. **`store`**: data and images named by their content, with roots, and collection of what no root reaches.
+5. **`machine`**: programs, files, services and settings as one value. It shows what a switch would change, switches in
+   one step and keeps the last ones to go back to.
+6. **Images**: a machine as a disk or container image.
+
+## What comes from outside
+
+The kernel, firmware, drivers and Apple's frameworks. They are inputs with a digest or, on a Mac, a version that the
+machine states. Zig builds the compiler until Blaze can.
+
+## Questions a session can ask
+
+`why(program)`, `what_changed(a, b)`, `who_needs(f)`, `size(program)` by function. They are rows, since programs,
+functions and machines are values.
+
+## Fetching native code
+
+A lookup has two SHA-256 digests. Send the domain once per batch, then one
+32-byte key per distinct local miss. Return only hits, each with its key,
+a little-endian u32 length and the saved bytes before relocation. The
+receiver supplies the addresses. Use the same 64 MiB limit as a local pack.
+A lost reply leaves a key pending. Repeat the pending set within a fixed
+retry budget, then compile locally. Silence never proves absence.
+
+* The domain covers the format version, the transitive native compiler source
+  digest (relative paths and tokens), Zig version, word width, byte order,
+  build mode, test mode, target ABI, target instruction mask, unwind
+  personality presence, optimization goal and optional optimization round.
+  A test can also omit instructions. The encoding uses native words, so
+  keep width and byte order even across hosts with the same target.
+* A native key covers the optimized SSA function without its display name,
+  including inlined bodies, attributes, numbered relocation targets and
+  the clobber mask read at each direct call when enabled. Numbering changes
+  can cost hits. Embedded machine bodies bypass this cache. Optimization
+  packs instead include the layout choice and, for speed, callee attributes.
+  Keep those rounds local. Sharing a compiler heap image or checkout
+  metadata from the front end is outside this protocol.
+* Home and output paths choose local files only. The clock, file times,
+  worker count, CPU count, L1 size, host OS and host architecture have no
+  separate key fields. Native feature detection still selects instructions.
+  Request the same target and ISA on both sides or expect a miss. A path
+  or time deliberately compiled as program data remains an input.
+
+For x86 send all keys together. For ARM64 with at least 16 functions and
+interprocedural register allocation, fetch leaves first. Restore or compile
+them, freeze their masks and fetch callers together. Non-leaves keep the
+full ABI mask during that pass. Small serial modules propagate masks more
+deeply. Compile any unresolved later waves locally to cap the exchange at
+two round trips. These counts assume an established connection, parallel
+streams for split batches and no loss. The exchange is a pure interface
+in ir/opt/pack.zig. No compiler job contacts a peer.
+
+For N distinct misses in B batches the request is 32(N+B) bytes before
+framing. All hits cost 36N plus the saved payload bytes, domain and
+authentication. For example 10,000 keys in two batches cost 320,064
+request bytes and 360,000 bytes of row headers. At 20 ms per round trip
+a serial lookup takes 200 s in latency alone, versus 40 ms batched.
+To measure shell, build packages/shell with --bin blaze-shell --opt build
+and BLAZE_TIMES=1 against an empty native slot. Read the native-1 line,
+which counts functions, distinct misses, key bytes and encoded payload
+bytes separately. A kept executable bypasses the store.
+
+Only builders whose public keys the consumer explicitly trusts for the
+repository and target may attest code. A mirror may relay an attestation.
+Sign the concatenation of the fixed ASCII label blaze.native.v1, domain,
+function key, little-endian u32 length and SHA-256 of the entire saved row
+(code, patches, frame, unwind and masks included) with Ed25519. Verify
+against the requested domain and key, the local allowlist and the bounded
+payload before acceptVerified or decoding. Reject revoked keys. A pack
+checksum detects damage but grants no authority. Signing, transport and
+trust configuration are outside the state machine.
