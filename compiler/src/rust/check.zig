@@ -627,6 +627,21 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, repo
     return out;
 }
 
+/// Shared with edition upgrades. Delete tokens separately to keep comments.
+pub fn countRangeFix(a: A, c: *const Crate, place: defs.Place) ![]const Fix {
+    const first = c.countPrefix(place) orelse return &.{};
+    if (c.sources()[@backingInt(place.buffer)].from != .file) return &.{};
+    var edits: [2]Edit = undefined;
+    for (&edits, 0..) |*edit, i| {
+        const spot = try c.find(place, first + @as(u32, @intCast(i))) orelse return &.{};
+        if (spot.expanded) return &.{};
+        edit.* = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = "" };
+    }
+    const fixes = try a.alloc(Fix, 1);
+    fixes[0] = .{ .name = "write the count range directly", .kind = .sure, .edits = try a.dupe(Edit, &edits) };
+    return fixes;
+}
+
 /// Offer a trial only for syntax whose two tokens are unambiguous. In
 /// particular an async block could be a task or a delayed computation.
 fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
@@ -634,6 +649,7 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
     const i = @backingInt(f.token);
     if (src.from != .file or i >= src.tokens.tags.len or src.tokens.editionAt(i) != .blaze2027) return &.{};
     const tags = src.tokens.tags;
+    if (f.place.node != .none and src.tree.tag(f.place.node) == .ty_pattern) return countRangeFix(a, c, f.place);
     const function = tags[i] == .kw_async and i + 1 < tags.len and tags[i + 1] == .kw_fn;
     const call = tags[i] == .kw_await and i > 0 and tags[i - 1] == .dot;
     if (!function and !call) return &.{};

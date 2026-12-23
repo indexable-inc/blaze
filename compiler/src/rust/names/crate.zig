@@ -526,6 +526,24 @@ pub const Crate = struct {
     pub fn path(c: *const Crate, p: Place) ?defs.Partial {
         return c.owners.path(p) orelse c.table.imported(p);
     }
+
+    /// The two removable tokens in a count refinement. Resolve before
+    /// deciding, even when a user has named a parameter or alias usize.
+    pub fn countPrefix(c: *const Crate, p: Place) ?u32 {
+        const tr = c.ast(p.buffer);
+        if (p.node == .none or tr.tag(p.node) != .ty_pattern) return null;
+        const x = tr.as(.ty_pattern, p.node);
+        if (x.ty == .none or x.pat == .none or tr.tag(x.ty) != .ty_path or tr.tag(x.pat) != .pat_range) return null;
+        const first = @backingInt(tr.token(x.ty));
+        const lower_token = @backingInt(tr.token(x.pat));
+        if (lower_token != first + 2) return null;
+        const tokens = &c.sources()[@backingInt(p.buffer)].tokens;
+        if (tokens.tags[lower_token] != .int_lit or tokens.tags[lower_token + 1] == .dot_dot_dot) return null;
+        const base = tr.as(.ty_path, x.ty).path;
+        const found = c.path(.{ .buffer = p.buffer, .node = base }) orelse return null;
+        if (found.unresolved != 0 or found.res != .prim or found.res.prim != .usize) return null;
+        return first;
+    }
     /// The type aliases whose `impl Trait` the item at `p` gives a value, as `#[define_opaque]` says.
     pub fn definesOpaque(c: *const Crate, p: Place) []const Def {
         return c.builtins.attributes.opaque_defs.get(p) orelse &.{};
