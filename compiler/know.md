@@ -119,11 +119,13 @@ One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `pac
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
 What was `blaze-std` is `packages/bstd`. It is being split into packages. See [the package plan](../docs/plan/design/packages.md).
 
-## A `zig build` with no CPU time for minutes hangs and does not wait
+## A `zig build` with no CPU time for minutes can be waiting for another build's cache lock
 about: compiler
 seen: 2026-12-23
 `zig build-exe --name configurer` stood still for 16 minutes with 0.1 s of CPU time, all threads in a lock.
-Compare elapsed and CPU time with `ps -o etime,time`. Stop your own process and start it again.
+Compare elapsed and CPU time with `ps -o etime,time`. On macOS, check `sample PID 1` for `flock` and
+`lsof -p PID` for a shared cache manifest. When the lock persists, stop only your build and retry from
+compiler/ with `ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-cache/global` so workers do not compete for that manifest.
 
 ## Process start time is wrong for the last command of a zsh script
 about: compiler, timing, zsh
@@ -134,3 +136,12 @@ zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms ch
 about: compiler, linear, drop
 holds: compiler/src/rust/tests/linear.zig has `#[blaze::consumes]`
 Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
+
+## The x86 archive tests check Linux and Windows relocation bytes on a Mac
+about: compiler/src/codegen/object.zig, compiler/src/rust/mono/natives.zig, compiler/tools/release/main.zig
+holds: compiler/src/rust/tests/programs.zig has `x86 archive COFF relocation bytes`
+holds: compiler/src/rust/tests/programs.zig has `x86 archive ELF relocation bytes`
+holds: compiler/test_runner.zig has `BLAZE_TEST_JOBS`
+From compiler/ run `BLAZE_JOBS=4 BLAZE_TEST_JOBS=4 zig build test -j4 -Dfilter='x86 archive'`.
+The build, test runner and compiler have separate worker limits. Rebuild the fixtures with the commands
+in `src/rust/tests/archive_x86.c`. The tests read final executable addresses. Only a target host can run the binaries.
