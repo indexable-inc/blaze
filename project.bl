@@ -324,7 +324,6 @@ older: (
     "2026.11": [
         "c",
         "cad-poly",
-        "codemod",
         "diag-parse",
         "dust",
         "ecs",
@@ -333,7 +332,6 @@ older: (
         "frost",
         "glob",
         "gpu-emit",
-        "html",
         "hw-probe",
         "js",
         "machine",
@@ -350,7 +348,6 @@ older: (
         "sysmon",
         "tab",
         "term-api",
-        "text-size",
         "ui",
         "vim",
         "zstd",

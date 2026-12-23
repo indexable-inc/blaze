@@ -28,6 +28,11 @@ const Printer = struct {
         switch (self.tree.tag(n)) {
             .invalid => return error.InvalidTree,
             .root => {},
+            inline .item_struct, .item_union => |kind| {
+                const item = self.tree.as(kind, n);
+                self.emit(first);
+                if (item.sealed == .yes) self.emit(@backingInt(item.name) - 2);
+            },
             inline .item_fn, .item_static => |kind| {
                 const item = self.tree.as(kind, n);
                 self.emit(first);
@@ -68,9 +73,11 @@ const Printer = struct {
                 self.emit(@backingInt(self.tree.token(self.tree.as(.expr_is, n).pat)) - 1);
             },
             .ty_pattern => {
-                self.emit(first);
                 const x = self.tree.as(.ty_pattern, n);
-                if (x.non_null.unwrap()) |tok| self.emit(@backingInt(tok) - 2) else self.emit(@backingInt(self.tree.token(x.pat)) - 1);
+                if (x.ty != .none) {
+                    self.emit(first);
+                    if (x.non_null.unwrap()) |tok| self.emit(@backingInt(tok) - 2) else self.emit(@backingInt(self.tree.token(x.pat)) - 1);
+                }
             },
             .ty_via => {
                 self.emit(first);
@@ -180,6 +187,12 @@ test "rust.syntax print retains contextual words in 2027 expressions and signatu
     try symbols.init(a);
     defer symbols.deinit();
     try roundTrip(a, symbols,
+        \\/// A product
+        \\pub sealed type Box<T>(pub value: T)
+        \\type Token() type Count(u8)
+        \\#[repr(u8)] type Kind { A | B(u8) | C(x: u8) | D = 4 }
+        \\type Never {}
         \\fn f(x: T) -> &str from x.field { g(move x, f"{x}", x is Some(_) ?? false) }
+        \\fn slot(x: 0..64) -> Slot<1..=64> { make(x) }
     , .blaze2027);
 }

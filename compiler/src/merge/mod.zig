@@ -9,6 +9,7 @@ pub const Piece = struct {
     // Optional signature and leading documentation for comparison.
     signature: Text = "",
     docs: Text = "",
+    statements: []const usize = &.{},
     // Contiguous children covering text[begin..end], including separators.
     // null end means text.len. Empty container needs an explicit insertion point.
     children: []const Piece = &.{},
@@ -115,12 +116,29 @@ const Alignment = struct {
         const j = self.by_base[i];
         return if (j == absent) null else self.side[j];
     }
-    fn additions(self: Alignment, cursor: *usize, i: usize) []const Piece {
-        const start = cursor.*;
-        while (cursor.* < self.side.len and self.by_side[cursor.*] == absent) cursor.* += 1;
-        const end = cursor.*;
-        if (end < self.side.len and self.by_side[end] == i) cursor.* += 1;
+    // Anchor each insertion to the next surviving sibling, including EOF.
+    fn additions(self: Alignment, i: usize) []const Piece {
+        const end = if (i == self.by_base.len) self.side.len else self.by_base[i];
+        if (end == absent) return self.side[0..0];
+        var start = end;
+        while (start > 0 and self.by_side[start - 1] == absent) start -= 1;
         return self.side[start..end];
+    }
+    fn order(self: Alignment, a: A) Error![]usize {
+        const ids = try a.alloc(usize, self.by_base.len + 1);
+        var n: usize = 0;
+        for (self.by_side) |i| {
+            if (i == absent) continue;
+            ids[n] = i;
+            n += 1;
+        }
+        for (self.by_base, 0..) |j, i| {
+            if (j != absent) continue;
+            ids[n] = i;
+            n += 1;
+        }
+        ids[n] = n;
+        return ids;
     }
 };
 pub const Change = enum { added, removed, renamed, moved, signature, body, docs };
@@ -172,7 +190,7 @@ const Context = struct {
     pub fn conflict(c: *Context, item: Text, b: Text, o: Text, t: Text, why: Text) Error!void {
         try c.problems.append(c.a, .{ .item = item, .base = b, .ours = o, .theirs = t, .why = why });
         try c.newline();
-        try c.write("<<<<<<< ours\n");
+        try c.marker("<<<<<<< ours", item);
         try c.write(o);
         try c.newline();
         try c.write("||||||| base\n");
@@ -181,7 +199,30 @@ const Context = struct {
         try c.write("=======\n");
         try c.write(t);
         try c.newline();
-        try c.write(">>>>>>> theirs\n");
+        try c.marker(">>>>>>> theirs", item);
+    }
+    fn marker(c: *Context, label: Text, item: Text) Error!void {
+        try c.write(label);
+        if (item.len != 0) {
+            try c.write(" ");
+            try c.write(item[0 .. std.mem.findAny(u8, item, "\r\n") orelse item.len]);
+        }
+        try c.write("\n");
+    }
+    fn leaf(c: *Context, item: Text, b: Piece, o: Piece, t: Piece) Error!void {
+        const start = c.out.items.len;
+        const count = c.problems.items.len;
+        if (b.statements.len != 0 and o.statements.len != 0 and t.statements.len != 0) {
+            try lines.mergeSpans(c, item, .{ .text = b.text, .offsets = b.statements }, .{ .text = o.text, .offsets = o.statements }, .{ .text = t.text, .offsets = t.statements });
+            if (count == c.problems.items.len) return;
+            c.out.shrinkRetainingCapacity(start);
+            c.problems.shrinkRetainingCapacity(count);
+        }
+        try c.raw(item, b.text, o.text, t.text);
+        if (count == c.problems.items.len or item.len == 0) return;
+        c.out.shrinkRetainingCapacity(start);
+        c.problems.shrinkRetainingCapacity(count);
+        try c.conflict(item, b.text, o.text, t.text, "overlapping edits");
     }
     fn raw(c: *Context, item: Text, b: Text, o: Text, t: Text) Error!void {
         if (simple(b, o, t)) |x| return c.write(x);
@@ -196,39 +237,38 @@ const Context = struct {
             if ((left and right) or offset(edit) == null) return c.conflict(item, b.text, o.text, t.text, "incompatible rename");
             return c.write(try renamed(c.a, edit, if (left) o.name else t.name));
         }
-        if (depth >= 128 or !container(b) or !container(o) or !container(t)) return c.raw(item, b.text, o.text, t.text);
+        if (depth >= 128 or !container(b) or !container(o) or !container(t)) return c.leaf(item, b, o, t);
         const base = try index(c.a, b.children);
         const ours = try index(c.a, o.children);
         const theirs = try index(c.a, t.children);
         if (base == null or ours == null or theirs == null) return c.raw(item, b.text, o.text, t.text);
         const l = try Alignment.init(c.a, b.children, o.children, ours.?);
         const r = try Alignment.init(c.a, b.children, t.children, theirs.?);
-        if (l.moved or r.moved) return c.conflict(item, b.text, o.text, t.text, "concurrent reorder");
+        const order = try (if (l.moved) l else r).order(c.a);
+        if (l.moved and r.moved and !std.mem.eql(usize, order, try r.order(c.a))) return c.conflict(item, b.text, o.text, t.text, "concurrent reorder");
         var events: std.ArrayList(Event) = .empty;
-        var i: usize = 0;
-        var j: usize = 0;
         const ordered = b.ordered or o.ordered or t.ordered;
-        for (0..b.children.len + 1) |k| {
-            const first_i = i;
-            const first_j = j;
-            const xs = l.additions(&i, k);
-            const ys = r.additions(&j, k);
+        for (order, 0..) |id, pos| {
+            const k = if (l.moved or r.moved) id else pos;
+            const xs = l.additions(k);
+            const ys = r.additions(k);
             if (xs.len != 0 and ys.len != 0 and ordered) {
                 const x = try join(c.a, xs);
                 const y = try join(c.a, ys);
-                try events.append(c.a, .{ .o = .{ .text = x }, .t = .{ .text = y }, .reason = "order matters" });
+                if (!eq(x, y)) return c.conflict(item, b.text, o.text, t.text, "order matters");
+                for (xs) |p| try events.append(c.a, .{ .o = p });
             } else {
                 for (xs) |x| {
                     const other = theirs.?.get(try identity(c.a, x));
                     if (other) |n| {
-                        if (r.by_side[n] != absent or (ordered and (n < first_j or n >= first_j + ys.len))) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        if (r.by_side[n] != absent or ordered) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
                     }
                     try events.append(c.a, .{ .o = x, .t = if (other) |n| t.children[n] else null });
                 }
                 for (ys) |y| {
                     const other = ours.?.get(try identity(c.a, y));
                     if (other) |n| {
-                        if (l.by_side[n] != absent or (ordered and (n < first_i or n >= first_i + xs.len))) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        if (l.by_side[n] != absent or ordered) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
                     } else try events.append(c.a, .{ .t = y });
                 }
             }
@@ -301,4 +341,65 @@ pub fn merge(a: A, b: Piece, o: Piece, t: Piece) Error!Result {
     var c: Context = .{ .a = a };
     try c.node(b.key, b, o, t, 0);
     return .{ .text = c.out.items, .conflicts = c.problems.items };
+}
+
+fn preserved(expected: Piece, actual: Piece) bool {
+    if (!std.mem.startsWith(u8, actual.text, expected.text)) return false;
+    const extra = actual.text[expected.text.len..];
+    return extra.len == 0 or eq(extra, expected.terminator);
+}
+
+/// Check the independently parsed output at each changed scope. A missing
+/// name is legal only for a deletion or a rename. Never infer a deletion
+/// from an unrecognised or ambiguous list.
+pub fn covers(a: A, b: Piece, o: Piece, t: Piece, result: Piece, depth: usize) Error!bool {
+    if (simple(b.text, o.text, t.text) != null) return preserved(if (eq(b.text, o.text)) t else o, result);
+    if (depth >= 128) return false;
+    if (!container(b) and !container(o) and !container(t)) return true;
+    const base = try index(a, b.children) orelse return false;
+    const ours = try index(a, o.children) orelse return false;
+    const theirs = try index(a, t.children) orelse return false;
+    const out = try index(a, result.children) orelse return false;
+    const left = try Alignment.init(a, b.children, o.children, ours);
+    const right = try Alignment.init(a, b.children, t.children, theirs);
+    for (b.children, 0..) |old, i| {
+        const x = left.at(i);
+        const y = right.at(i);
+        if (x == null or y == null) {
+            if (x) |p| if (!eq(p.text, old.text)) return false;
+            if (y) |p| if (!eq(p.text, old.text)) return false;
+            continue;
+        }
+        const renamed_left = !eq(old.key, x.?.key);
+        if (!renamed_left and eq(old.key, y.?.key)) continue;
+        const label = if (renamed_left) x.? else y.?;
+        var edit = if (renamed_left) y.? else x.?;
+        edit.text = try renamed(a, edit, label.name);
+        if (!preserved(edit, result.children[out.get(try identity(a, label)) orelse return false])) return false;
+    }
+    for (o.children) |x| {
+        const key = try identity(a, x);
+        const old = base.get(key);
+        const other = theirs.get(key);
+        if (old != null and other == null) continue;
+        const z = result.children[out.get(key) orelse return false];
+        if (old) |i| {
+            if (!try covers(a, b.children[i], x, t.children[other.?], z, depth + 1)) return false;
+        }
+    }
+    for (t.children) |y| {
+        const key = try identity(a, y);
+        if (!base.contains(key) and !out.contains(key)) return false;
+    }
+    for (result.children) |z| {
+        const key = try identity(a, z);
+        if (!ours.contains(key) and !theirs.contains(key)) return false;
+        if (ours.get(key)) |i| {
+            if (left.by_side[i] == absent and !preserved(o.children[i], z)) return false;
+        }
+        if (theirs.get(key)) |i| {
+            if (right.by_side[i] == absent and !preserved(t.children[i], z)) return false;
+        }
+    }
+    return true;
 }
