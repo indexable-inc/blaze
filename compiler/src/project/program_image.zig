@@ -104,7 +104,7 @@ pub const Program = struct {
     fn edit(p: *Program, compared: Settled.Compared, a: A, backing: A, root: *Root, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !void {
         const db = root.db;
         const lower = front.base.?;
-        const own = db.crates[lower.crates.len..];
+        const own = db.crates.unkept[lower.crates.unkept.len..];
         if (root.files.len != compared.files.count()) return error.NotSpliced;
         var texts: std.StringHashMapUnmanaged(S) = .empty;
         var witness: files.Witness = .{ .a = a, .io = reader.io };
@@ -170,7 +170,7 @@ pub const Program = struct {
         var new: std.AutoHashMapUnmanaged(session.Def, void) = .empty;
         for (added.items) |d| try new.put(a, d, {});
         for (added.items) |d| {
-            const row = db.crates[d.crate].row(d);
+            const row = db.crates.unkept[d.crate].row(d);
             if (row.kind == .assoc_fn and !new.contains(row.parent)) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
         }
         const named = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
@@ -207,7 +207,7 @@ pub const Program = struct {
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
         const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
-        const own = db.crates[front.base.?.crates.len..];
+        const own = db.crates.unkept[front.base.?.crates.unkept.len..];
         var raw: std.StringHashMapUnmanaged(void) = .empty;
         for (own) |c| for (c.raw.items) |file| try raw.put(a, file, {});
         for (own) |c| try splice.prepare(backing, @constCast(c), &raw);

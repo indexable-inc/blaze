@@ -159,7 +159,7 @@ const Bodies = struct {
         h.update(&name);
         h.update(&sources.verdicts);
         h.update(&at.base);
-        const below = if (db.base) |b| b.crates.len else 0;
+        const below = if (db.base) |b| b.crates.unkept.len else 0;
         h.update(std.mem.asBytes(&@as(u64, below)));
         for (plan.built, all) |built, *key| if (built) |c| if (@backingInt(c.options.id) < below) h.update(key);
         var key: Key = undefined;

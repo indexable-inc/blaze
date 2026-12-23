@@ -67,7 +67,7 @@ const Bodies = struct {
     }
 
     fn check(b: *Bodies, d: Def) !?S {
-        const root = b.db.crates[d.crate];
+        const root = b.db.crates.unkept[d.crate];
         b.q.current = root.options.id;
         const ts: ty.Types = .{ .global = b.db.types.global, .local = &b.local };
         var cost: rust.check.Cost = .{};

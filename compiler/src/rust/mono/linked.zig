@@ -57,7 +57,7 @@ pub fn unlinked(module: *const @import("../../ir/ssa/mod.zig").Module) !?Import 
 /// The paths that the `#[link]` attributes of a crate name, used or not: a class is found by its name at run time
 /// only if its framework is loaded. Archives are left out, and so is what is not known here.
 pub fn named(a: std.mem.Allocator, q: *Worker, crate: usize, target: Target, out: *std.StringArrayHashMapUnmanaged(void)) !void {
-    for (q.db.crates[crate].rows.items(.kind), 0..) |kind, i| if (kind == .foreign_mod) {
+    for (q.db.crates.unkept[crate].rows.items(.kind), 0..) |kind, i| if (kind == .foreign_mod) {
         var links: std.ArrayList(Link) = .empty;
         try read(a, q, .{ .crate = @intCast(crate), .index = @intCast(i) }, &links);
         for (links.items) |link| if (link.shared()) {
@@ -111,7 +111,7 @@ const win32 = std.StaticStringMap(void).initComptime(.{
 
 fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
     for (q.attrs(block)) |place| {
-        const home = q.db.crates[block.crate];
+        const home = q.fact(block, .shell);
         const tree = &q.src(block, place).tree;
         if (tree.tag(place.node) != .attr) continue;
         const attr = tree.as(.attr, place.node);

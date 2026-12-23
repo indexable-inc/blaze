@@ -105,6 +105,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |
 | Contract testing | `#[blaze::contract_test]` | pending | — |
 | Compile-time iteration | `inline for f in fields_of::<T>()`, `inline for v in variants_of::<E>()`; fields of a struct, a tuple or a variant, and variants | syntax, types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
+| Finite field bounds | `where for<F: Field<T>> F::Type: Debug`, also written `where each T: Debug`, in Blaze editions. A caller proves the trait for every field in declaration order or supplies the same bound for generic `T`. In an inline field loop the bound applies to `x.[f]`. | syntax, names, items, types, body, flow | [rust.ext_comptime each field implements Debug](tests/comptime.zig) |
 | Computed fields | `x.[f]` | types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
 | Static constants | `const static {}` | pending | — |
 | Reflection | `#[blaze::reflect]` opens private fields to `fields_of` | types | [rust.ext_comptime refuses by name and names the field](tests/comptime.zig) |

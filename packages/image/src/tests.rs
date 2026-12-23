@@ -8,7 +8,7 @@
 //!   allocator for more than its limit; an image it does give is within the limits.
 //! - Fixed vectors made by another encoder (Python's zlib, a dynamic-Huffman stream, every
 //!   filter type, the stream split across IDAT chunks), this encoder's exact bytes for one
-//!   image, and the refusals: a bad CRC, interlacing, a palette, a limit.
+//!   image, interlacing, palettes, and refusals for a bad CRC and limits.
 //!
 //! Test-the-cause: the limit test shrinks the byte limit by one below what the image needs and
 //! watches decode refuse it, where the exact limit decodes.
@@ -274,14 +274,8 @@ fn refusals_name_what_they_refuse() {
         decode(&bad_crc, alloc(),Limits::DEFAULT).map(|_| ()),
         Err(ImageError::Crc { chunk: crate::ChunkName(*b"IDAT"), at: 33 })
     );
-    assert_eq!(
-        decode(&INTERLACED, alloc(),Limits::DEFAULT).map(|_| ()),
-        Err(ImageError::Unsupported { what: "Adam7 interlacing", value: 1 })
-    );
-    assert_eq!(
-        decode(&PALETTE, alloc(),Limits::DEFAULT).map(|_| ()),
-        Err(ImageError::Unsupported { what: "colour type 3 (a palette)", value: 3 })
-    );
+    assert_eq!(decode(&INTERLACED, alloc(), Limits::DEFAULT).unwrap().pixels(), &[128]);
+    assert_eq!(decode(&PALETTE, alloc(), Limits::DEFAULT).unwrap().pixels(), &[0, 0, 0, 255]);
     assert_eq!(decode(&GREY_1X1[1..], alloc(),Limits::DEFAULT).map(|_| ()), Err(ImageError::NotPng));
     assert_eq!(
         decode(&GREY_1X1[..45], alloc(),Limits::DEFAULT).map(|_| ()),
@@ -305,4 +299,49 @@ fn the_byte_limit_is_exact() {
         decode(&RGB_2X4, alloc(),narrow).map(|_| ()),
         Err(ImageError::Limit { limit: "width", asked: 2, most: 1 })
     );
+}
+
+fn fixture(header: [u8; 13], palette: &[u8], alpha: &[u8], rows: &[u8]) -> OwnVec<u8, Alloc<'static>> {
+    use crate::png::chunk;
+    use crate::ChunkName;
+    let mut bytes = OwnVec::from_slice_in(&crate::png::SIGNATURE, alloc());
+    chunk(&mut bytes, ChunkName(*b"IHDR"), &header);
+    if !palette.is_empty() {
+        chunk(&mut bytes, ChunkName(*b"PLTE"), palette);
+    }
+    if !alpha.is_empty() {
+        chunk(&mut bytes, ChunkName(*b"tRNS"), alpha);
+    }
+    let mut z = OwnVec::new_in(alloc());
+    blaze_deflate::zlib(rows, Level::Fast, alloc(), &mut z).expect("compress test rows");
+    chunk(&mut bytes, ChunkName(*b"IDAT"), &z);
+    chunk(&mut bytes, ChunkName(*b"IEND"), &[]);
+    bytes
+}
+
+#[test]
+fn adam7_resets_up_at_each_pass() {
+    let rows = [
+        2, 0, 2, 4, 2, 20, 24, 2, 2, 2, 20, 2, 10, 12, 14,
+        2, 1, 3, 2, 10, 10, 2, 10, 10,
+        2, 5, 6, 7, 8, 9, 2, 10, 10, 10, 10, 10,
+    ];
+    let png = fixture([0,0,0,5, 0,0,0,5, 8,0,0,0,1], &[], &[], &rows);
+    let img = decode(&png, alloc(), Limits::DEFAULT).expect("seven passes");
+    assert!(img.pixels().iter().copied().eq(0u8..25));
+}
+
+#[test]
+fn packed_samples_and_alpha() {
+    let grey = fixture([0,0,0,3, 0,0,0,1, 2,0,0,0,0], &[], &[0,2], &[0,0x6f]);
+    let img = crate::decode_rgba8(&grey, alloc(), Limits::DEFAULT, 3).expect("two-bit grey");
+    assert_eq!(img.pixels(), &[85,85,85,255, 170,170,170,0, 255,255,255,255]);
+    let png = fixture([0,0,0,2, 0,0,0,1, 1,3,0,0,0], &[5,6,7,8,9,10], &[20], &[0,0x80]);
+    let img = decode(&png, alloc(), Limits::DEFAULT).expect("one-bit indexed");
+    assert_eq!(img.pixels(), &[8,9,10,255, 5,6,7,20]);
+    let bad = fixture([0,0,0,1, 0,0,0,1, 4,3,0,0,0], &[1,2,3], &[], &[0,0x10]);
+    assert!(matches!(decode(&bad, alloc(), Limits::DEFAULT), Err(ImageError::PaletteIndex { .. })));
+    let short = Limits { bytes: 9, ..Limits::DEFAULT };
+    assert!(matches!(decode(&png, alloc(), short), Err(ImageError::Limit { asked: 10, .. })));
+    assert!(matches!(crate::decode_rgba8(&png, alloc(), short, 1), Err(ImageError::Limit { limit: "pixels", .. })));
 }

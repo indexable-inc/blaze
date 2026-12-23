@@ -335,6 +335,28 @@ fn absolute(p: Pattern, i: u32) ?Unary {
 
 const Unary = struct { kind: emit.Scalar, src: u32 };
 
+// A final low-word mask discards high bits of the left shift only.
+// The logical right shift must start from a zero-extended word.
+fn rotateWord(p: Pattern, i: u32) ?Unary {
+    const join = p.narrow(u32, i) orelse return null;
+    if (p.ops[join] != .bit_or) return null;
+    const reversed = p.ops[p.r[join]] == .lsr;
+    const right = if (reversed) p.r[join] else p.l[join];
+    if (p.ops[right] != .lsr or p.ops[p.r[right]] != .const_u64) return null;
+    const k = p.f.constValueAt(p.r[right]);
+    if (k == 0 or k >= 32) return null;
+    const left_arm = if (reversed) p.l[join] else p.r[join];
+    const left = p.narrow(u32, left_arm) orelse left_arm;
+    if (p.ops[left] != .shl or !p.lit(p.r[left], 32 - k)) return null;
+    const word = p.l[right];
+    const src = p.narrow(u32, word) orelse switch (p.ops[word]) {
+        .load8, .load16, .load32 => word,
+        else => return null,
+    };
+    if (p.l[left] != word and p.l[left] != src) return null;
+    return .{ .kind = .{ .ror32 = @intCast(k) }, .src = src };
+}
+
 // Present a unary use to register allocation without changing shared SSA.
 pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Function, cssc: bool) ![]emit.Scalar {
     const f = if (lowered.*) |*v| v else original;
@@ -343,11 +365,12 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         const match = switch (op) {
+            .bit_and => rotateWord(p, i),
             .lsr => count(p, i, u64) orelse count(p, i, u32),
             .select => if (cssc) absolute(p, i) else null,
             else => null,
         } orelse continue;
-        if (!cssc and match.kind != .clz and match.kind != .clz32) continue;
+        if (!cssc and match.kind != .clz and match.kind != .clz32 and match.kind != .ror32) continue;
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);
@@ -368,7 +391,7 @@ pub fn prune(scratch: Allocator, f: *const Function, kinds: []emit.Scalar, uses:
         i -= 1;
         if (counts[i] != 0) continue;
         switch (f.insts.items(.op)[i]) {
-            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .cmp_lt, .cmp_le => {
+            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .cmp_lt, .cmp_le => {
                 counts[f.insts.items(.lhs)[i]] -= 1;
                 counts[f.insts.items(.rhs)[i]] -= 1;
                 kinds[i] = .dead;

@@ -1,6 +1,6 @@
 # A program is functions that anyone can call
 
-Not built. The parts that exist: grants as parameters of `main` ([grant.rs](/packages/bstd/src/grant.rs)),
+Not built. The parts that exist: grants as parameters of `main` ([grant.rs](/packages/runtime/src/grant.rs)),
 samples of any value ([session](/packages/session/session-layers.md)).
 
 ```blaze

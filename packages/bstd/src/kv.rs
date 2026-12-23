@@ -1,4 +1,4 @@
-//! A key-value store (packages/bstd/std.md, "The rest of the set", `Kv`): get, put,
+//! A key-value store (packages/runtime/std.md, "The rest of the set", `Kv`): get, put,
 //! delete and list by a typed [`Key`], values as bytes in the caller's allocator. Made from a
 //! [`Dir`] ([`Kv::beneath`]) and never reaching further than it: a lower capability makes the
 //! higher one. It is what a host with no files may offer in their place.
@@ -32,7 +32,7 @@ use blaze_mem::Frame;
 use blaze_own::{FixedString, Vec};
 
 use crate::{
-    Plant, Stopped,
+    Stopped,
     cx::Cx,
     fs::{Content, Dir, Durable, FsError, FsKind, ReadOnly, ReadWrite, Rights, Unsynced},
     mem::Bytes,
@@ -232,12 +232,18 @@ impl KvError {
 /// A key-value store beneath a directory: from [`Kv::beneath`].
 pub struct Kv<#[blaze::linear] P: Rights> {
     dir: Dir<P>,
+    #[cfg(test)]
+    pub(crate) unsynced: bool,
 }
 
 impl<#[blaze::linear] P: Rights> Clone for Kv<P> {
     fn clone(&self) -> Kv<P> {
         // clone: authority held, copied: refcounts.
-        Kv { dir: self.dir.clone() }
+        Kv {
+            dir: self.dir.clone(),
+            #[cfg(test)]
+            unsynced: self.unsynced,
+        }
     }
 }
 
@@ -251,12 +257,20 @@ impl<#[blaze::linear] P: Rights> Kv<P> {
     /// The store whose keys are the files of `dir`, with `dir`'s rights.
     pub fn beneath(dir: &Dir<P>) -> Kv<P> {
         // clone: authority held, copied: refcounts.
-        Kv { dir: dir.clone() }
+        Kv {
+            dir: dir.clone(),
+            #[cfg(test)]
+            unsynced: false,
+        }
     }
 
     /// The same store, read only.
     pub fn read_only(&self) -> Kv<ReadOnly> {
-        Kv { dir: self.dir.read_only() }
+        Kv {
+            dir: self.dir.read_only(),
+            #[cfg(test)]
+            unsynced: self.unsynced,
+        }
     }
 
     fn refuse(op: KvOp, key: Option<&Key>, under: FsError) -> KvError {
@@ -338,11 +352,13 @@ impl Kv<ReadWrite> {
     /// it; before, a crash keeps the old value or the new, never a part. It waits for the
     /// device.
     pub fn put_synced(&self, cx: &Cx, key: &Key, value: &[u8]) -> Result<(), KvError> {
-        let put = match cx.plant() {
-            Plant::KvPutUnsynced => self.dir.publish_unsynced(cx, key.path(), Content::bytes(value), Unsynced::No).map(|_| ()),
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.dir.publish_synced(cx, key.path(), Content::bytes(value)).map(|_| ()),
-        };
-        put.map_err(|error| Self::refuse(KvOp::Put, Some(key), error))
+        #[cfg(test)]
+        if self.unsynced {
+            return self.put_unsynced(cx, key, value, Unsynced::No);
+        }
+        self.dir.publish_synced(cx, key.path(), Content::bytes(value))
+            .map(|_| ())
+            .map_err(|error| Self::refuse(KvOp::Put, Some(key), error))
     }
 
     /// `key` gone from the store, as durably as `durable` says; gone already is done.

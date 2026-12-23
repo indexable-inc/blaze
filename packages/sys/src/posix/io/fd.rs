@@ -293,8 +293,11 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn openat(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
         let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
-            let Ok(mode) = u16::try_from(mode) else { return Err(Errno::Inval) };
-            c_int::from(mode)
+            // Darwin promotes its unsigned 16-bit mode to a signed C int.
+            if mode > 0xffff {
+                return Err(Errno::Inval);
+            }
+            c_int::from_ne_bytes(mode.to_ne_bytes())
         } else {
             0
         };

@@ -328,8 +328,7 @@ fn a_mapping_maps_and_unmaps() {
     ok(unsafe { munmap(at, len) });
 }
 
-/// The clock goes forward across a sleep; entropy fills and refuses more than 256 bytes; the
-/// epoch's local time is in 1969 or 1970.
+/// The clock goes forward across a sleep and entropy fills and refuses more than 256 bytes.
 #[test]
 fn clocks_sleeps_and_entropy() {
     let before = ok(clock_gettime(ClockId::Monotonic));
@@ -341,10 +340,21 @@ fn clocks_sleeps_and_entropy() {
     ok(getentropy(&mut seed));
     assert_ne!(seed, [0u8; 32]);
     assert_eq!(getentropy(&mut [0u8; 257]), Err(crate::Errno::Inval));
-    #[cfg(target_os = "macos")]
-    {
-        let epoch = ok(localtime(0));
-        assert!(epoch.year == 69 || epoch.year == 70);
+}
+
+/// Check the offset and date together on both sides of the epoch without changing TZ.
+#[cfg(target_os = "macos")]
+#[test]
+fn local_time_round_trips_across_midnight() {
+    for instant in [-1, 0, 1] {
+        let tm = ok(localtime(instant));
+        let day = match (tm.year, tm.mon, tm.mday) {
+            (69, 11, 31) => -1_i64,
+            (70, 0, 1) => 0,
+            date => panic!("unexpected date near epoch {date:?}"),
+        };
+        let clock = i64::from(tm.hour) * 3600 + i64::from(tm.min) * 60 + i64::from(tm.sec);
+        assert_eq!(day * 86_400 + clock - tm.gmtoff, instant);
     }
 }
 

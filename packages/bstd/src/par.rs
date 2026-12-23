@@ -48,7 +48,7 @@ use core::{
 };
 
 use crate::{
-    Plant, Stopped,
+    Stopped,
     cx::Cx,
     task::{Class, Scope, TaskError},
 };
@@ -59,6 +59,8 @@ use crate::{
 pub struct Grain {
     pub items: NonZeroUsize,
     pub scratch: usize,
+    #[cfg(test)]
+    pub(crate) join_in_run_order: bool,
 }
 
 impl Grain {
@@ -67,7 +69,12 @@ impl Grain {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn new(items: NonZeroUsize, scratch: usize) -> Grain {
-        Grain { items, scratch }
+        Grain {
+            items,
+            scratch,
+            #[cfg(test)]
+            join_in_run_order: false,
+        }
     }
 }
 
@@ -456,7 +463,7 @@ where
     let (left, right) = data.split(at);
     // Which half runs first: under `Inline` one after the other, so the simulation draws it, and
     // a native world takes the left; a pool runs them at once.
-    let right_first = cx.io().with_sim(|sim| sim.rng().coin()).unwrap_or(false);
+    let right_first = cx.sim_coin();
     // The left half's task cuts its own half in a scope of its own: a scope is its thread's
     // (not `Sync`), so the task, which may run on another worker, cannot spawn on `scope`.
     let spawn_left = || scope.may_overlap("bstd.par", ops.grain.scratch, move |cx| {
@@ -479,11 +486,11 @@ where
     };
     let (left, right) = (left?, right?);
     // The planted bug: joined in the order they ran.
-    Ok(if right_first && matches!(cx.plant(), Plant::ParJoinsInRunOrder) {
-        (ops.join)(right, left)
-    } else {
-        (ops.join)(left, right)
-    })
+    #[cfg(test)]
+    if right_first && ops.grain.join_in_run_order {
+        return Ok((ops.join)(right, left));
+    }
+    Ok((ops.join)(left, right))
 }
 
 /// Balanced leaf grain for `len` items across `workers` (targets ~4 leaves per worker for load

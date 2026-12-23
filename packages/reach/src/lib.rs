@@ -1,5 +1,5 @@
 //! Ownership properties derived from a type's shape, and the shared handles built on them
-//! (packages/bstd/ownership.md).
+//! (packages/runtime/ownership.md).
 //!
 //! - [`reach`]: the one compile-time walk over what a type owns. [`reaches`] answers a
 //!   [`Question`]; [`none`] is the same as a `where const` condition whose refusal names the

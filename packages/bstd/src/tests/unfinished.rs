@@ -1,4 +1,4 @@
-//! The rustc debug build's check that a must-finish value was finished (`crate::unfinished`,
+//! The rustc debug build's check that a must-finish value was finished (`blaze_runtime::unfinished`,
 //! std.md "Values that must be finished"): dropping one unfinished stops, naming its type and
 //! the test line that made it; finishing it says nothing; a panic already unwinding drops one
 //! without a second panic, which would abort this test process.
@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::{root, world};
-use crate::{Plant, local, mem::TASK_FRAME, task::said};
+use crate::{local, mem::TASK_FRAME, task::said};
 
 fn capacity() -> NonZero<usize> {
     NonZero::new(8).expect("a capacity of eight")
@@ -21,7 +21,7 @@ fn capacity() -> NonZero<usize> {
 /// where `local::pair` was called (`#[track_caller]` back to the program's call).
 #[test]
 fn an_end_dropped_unfinished_stops_naming_it() {
-    let io = world(1, Plant::None);
+    let io = world(1);
     let cx = root(&io);
     let stopped = catch_unwind(AssertUnwindSafe(|| {
         let local::Pair { first, second } = local::pair("dropped", capacity());
@@ -39,7 +39,7 @@ fn an_end_dropped_unfinished_stops_naming_it() {
 /// dropped while that unwinds, says nothing more.
 #[test]
 fn a_task_dropped_unfinished_stops_naming_it() {
-    let io = world(2, Plant::None);
+    let io = world(2);
     let cx = root(&io);
     let stopped = catch_unwind(AssertUnwindSafe(|| {
         let scope = cx.scope();
@@ -57,7 +57,7 @@ fn a_task_dropped_unfinished_stops_naming_it() {
 /// Finished values end without a stop: both ends of a pair, a task and its scope.
 #[test]
 fn finished_values_end_quietly() {
-    let io = world(3, Plant::None);
+    let io = world(3);
     let cx = root(&io);
     let ended = catch_unwind(AssertUnwindSafe(|| {
         let local::Pair { first, second } = local::pair("finished", capacity());
