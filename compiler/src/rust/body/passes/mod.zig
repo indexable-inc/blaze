@@ -663,7 +663,15 @@ fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
                 for (adt.variants[0].fields) |field| {
                     // A union is made from one field. The others need no value, so nothing names them.
                     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
-                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_member };
+                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) {
+                        var fault: typed.Fault = .{ .origin = b.expr_origins[i], .code = .private_member };
+                        if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) {
+                            fault.name = q.name(field);
+                            fault.member = true;
+                            fault.record_owner = q.name(r.item.def);
+                        }
+                        return fault;
+                    }
                 }
                 continue;
             },

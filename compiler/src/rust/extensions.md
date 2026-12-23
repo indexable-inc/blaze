@@ -37,9 +37,9 @@ applicable stages work and link the exact Zig test name to its file.
 | Scoped selection | `with W { f(x) }`, blaze edition; each goal raised in the block either uses `W` or is refused (`witness_unreached`), as for `f::<T>(x)`, `<T as Trait>::f(x)` and a container built outside. `W` for a language trait other than the operators, `==`, `<` and `Clone` is refused (`GapScopedSyntaxTrait`) | syntax, names, body, flow, code | [rust.ext_types a with scope runs the impl it names](tests/body/scope.zig) |
 | Witness conversion | `#[blaze::converts(T)]` | pending | — |
 | Implementation capabilities | `impl W: Trait for T using log: Log {}` | pending; refused by name | [rust.ext_types using and with are refused by name where they have no meaning](tests/body/given.zig) |
-| Records | `{ a: T, b: U }` | partial, unverified. Closed records and complete patterns | [rust.ext_comptime line descriptions](tests/comptime.zig) |
-| Named arguments | `f({ a: x })` | pending | — |
-| Default arguments | `opts: { a: bool = false }`, `f({ .. })` | pending | — |
+| Records | `(a: T, b: U)` | partial, unverified. Closed records, rest patterns and updates | [rust.ext_comptime line descriptions](tests/comptime.zig) |
+| Named arguments | `f(a: x)` | partial, unverified. `blaze world` reports `named_arguments` at local declarations. `World.nameArguments` proposes one edit set for private scalar functions with direct calls. | [rust.world naming parameters](tests/world.zig) |
+| Default arguments | `fn f(a: bool = false)`, `f(a: true)`, `f()` | partial, unverified. Direct calls, closed aliases and method declarations | [rust.ext_named](tests/programs.zig), [omission after an edit](tests/reuse.zig) |
 | Views | `&self.{a}` | pending | — |
 | Unique references | `&uniq T` | pending | — |
 | Handles | `#![blaze::handles]`, `#[lang = "blaze_handle"]` | pending | — |

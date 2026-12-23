@@ -594,11 +594,11 @@ test "rust.ext_comptime line descriptions give the same record as a written type
     const caller =
         \\#![feature(no_core)] #![no_core] #![no_main]
         \\extern crate dep;
-        \\fn make() -> { x: i32, y: bool } { { y: true, x: 3 } }
+        \\fn make() -> (x: i32, y: bool) { (y: true, x: 3) }
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
         \\    let row: dep::Row = make();
-        \\    let { y, x } = row;
-        \\    if y { dep::score({ x, y }) } else { row.x }
+        \\    let (y:, x:) = row;
+        \\    if y { dep::score((x:, y:)) } else { row.x }
         \\}
     ;
     try @import("programs.zig").expectAcross(schema, caller, .{ .blaze, .blaze }, 103);

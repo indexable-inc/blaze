@@ -46,7 +46,7 @@ const Region = struct {
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
 /// Lowering must enter the same children that resolution creates.
-pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+pub fn functionTarget(c: *const Crate, callee: Place) ?ids.Def {
     const t = c.ast(callee.buffer);
     var n = callee.node;
     while (t.tag(n) == .expr_paren) n = t.as(.expr_paren, n).value;
@@ -56,6 +56,11 @@ pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
     const target = resolved.res.def;
     const kind = c.column(target, .kind);
     if (kind != .fn_ and kind != .assoc_fn) return null;
+    return target;
+}
+
+pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+    const target = functionTarget(c, callee) orelse return null;
     const p = c.column(target, .place);
     const tr = c.home(target).ast(p.buffer);
     if (tr.tag(p.node) != .item_fn or !tr.as(.item_fn, p.node).flags.code_params) return null;
@@ -297,6 +302,19 @@ pub const Walk = struct {
                 else => {},
             }
         }
+    }
+
+    fn constructorPath(w: *Walk, n: Index) !bool {
+        const t = w.ast();
+        const p = t.as(.path, n);
+        if (p.global == .expected or p.qself != .none or p.segments.len == 0) return false;
+        const site: Place = .{ .buffer = w.at.buffer, .node = n };
+        if (p.segments.len == 1 and w.lexical(w.key(t.token(t.list(p.segments)[0]), .local)) != null) return false;
+        var small: [16]ids.Symbol = undefined;
+        const seg = w.c.segments(site, if (p.segments.len <= small.len) &small else try w.c.a.alloc(ids.Symbol, p.segments.len));
+        const scope = w.c.scope(w.owner);
+        const begin = w.c.start(site);
+        return w.c.table.resolve(scope, .values, seg, begin) == null and w.c.table.resolve(scope, .types, seg, begin) != null;
     }
 
     fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
@@ -824,6 +842,7 @@ pub const Walk = struct {
             .lifetime => try w.lifetime(t.token(n)),
             .param => |p| {
                 try w.visit(p.ty);
+                try w.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (w.pattern != null) try w.visit(p.pat);
             },
@@ -876,7 +895,12 @@ pub const Walk = struct {
                 // `[T; _]` has no expression that could be a body.
                 if (t.tag(p.len) != .expr_infer) try w.constant(p.len, .array_length);
             },
-            inline .ty_record, .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
+            .ty_record => |p| for (0..p.elems.len) |i| {
+                const field = w.ast().as(.field, w.ast().list(p.elems)[i]);
+                try w.visit(field.ty);
+                try w.constant(field.default, .record_default);
+            },
+            inline .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer w.restore(checkpoint);
@@ -957,7 +981,13 @@ pub const Walk = struct {
                 try w.visit(p.ty);
             },
             .expr_call => |p| {
-                try w.visit(p.callee);
+                // Braced structs only have a type binding. Prefer a value
+                // binding when both namespaces contain the name.
+                if (p.args.len != 0 and t.tag(t.list(p.args)[0]) == .expr_struct_field and t.tag(p.callee) == .expr_path and
+                    try w.constructorPath(t.as(.expr_path, p.callee).path))
+                    try w.path(t.as(.expr_path, p.callee).path, .types)
+                else
+                    try w.visit(p.callee);
                 if (codeTarget(w.c, .{ .buffer = w.at.buffer, .node = p.callee })) |target| {
                     var pos: usize = 0;
                     for (0..p.args.len) |i| {

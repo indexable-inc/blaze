@@ -64,6 +64,34 @@ pub const Fix = struct {
     first: S = "",
 };
 
+/// Reparse with the previous record grammar only for upgrades. The parser
+/// distinguishes blocks, patterns and shorthand and leaves macro input alone.
+pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file: S, typed: bool) ![]const Fix {
+    if (!tokens.edition.isBlaze() or tokens.origin != .file) return &.{};
+    const starts = tokens.starts orelse return &.{};
+    var changes: @import("syntax/parse.zig").RecordChanges = .{ .typed = typed };
+    defer changes.edits.deinit(a);
+    try changes.collect(a, tokens);
+    if (changes.edits.items.len == 0) return &.{};
+    const edits = try a.alloc(Edit, changes.edits.items.len);
+    for (changes.edits.items, edits, 0..) |change, *edit, i| {
+        const start = starts.at(change.token);
+        if (i != 0 and edits[i - 1].start >= start) return &.{};
+        const insert = change.text.len == 1 and change.text[0] == ':';
+        const original: S = if (insert) "" else if (change.text.len == 0) ".." else if (change.text[0] == '(') "{" else "}";
+        edit.* = .{
+            .file = file,
+            .start = start,
+            .end = start + original.len,
+            .original = original,
+            .text = change.text,
+        };
+    }
+    const fixes = try a.alloc(Fix, 1);
+    fixes[0] = .{ .name = "write records with parentheses", .kind = if (typed) .choice else .sure, .edits = edits };
+    return fixes;
+}
+
 pub const Fault = struct {
     copy: ?@import("flow/fault.zig").Copy = null,
     wrapper: bodies.stored.Wrapper = .none,
@@ -80,6 +108,7 @@ pub const Fault = struct {
     left: S = "",
     right: S = "",
     field: S = "",
+    record_hint: S = "",
     through: S = "",
     look_param: bool = false,
     /// The arithmetic that `flow` is about.
@@ -214,7 +243,7 @@ fn counted(q: *Database.Worker, d: Def) !void {
         .anon_const => {
             switch (q.column(d, .const_context)) {
                 .array_length, .argument, .parameter => {},
-                .repeat_count, .condition, .inline_body, .block => return,
+                .repeat_count, .condition, .inline_body, .block, .record_default => return,
             }
             var owner = q.parent(d) orelse return;
             // An enum is asked for its variants.
@@ -320,6 +349,32 @@ const Lane = struct {
         return fixes;
     }
 
+    fn fieldFix(l: *Lane, c: *const Crate, f: bodies.stored.Checked.Fault) ![]const Fix {
+        const p = f.origin.place;
+        if (p.node == .none or c.view(p.buffer).tokens.origin != .file) return &.{};
+        const tr = c.ast(p.buffer);
+        const fields = if (tr.tag(p.node) == .expr_struct)
+            tr.as(.expr_struct, p.node).fields
+        else if (tr.tag(p.node) == .expr_call)
+            tr.as(.expr_call, p.node).args
+        else
+            return &.{};
+        for (tr.list(fields)) |node| {
+            if (tr.tag(node) != .expr_struct_field) continue;
+            const field = tr.as(.expr_struct_field, node);
+            if (c.symbol(p, field.name) != f.name or field.shorthand == .yes) continue;
+            const spot = try c.find(p, @backingInt(field.name)) orelse return &.{};
+            if (spot.expanded) return &.{};
+            const replacement = c.text(f.replacement);
+            const edits = try l.keep.alloc(Edit, 1);
+            edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = replacement };
+            const fixes = try l.keep.alloc(Fix, 1);
+            fixes[0] = .{ .name = try std.fmt.allocPrint(l.keep, "use field `{s}`", .{replacement}), .kind = .choice, .edits = edits };
+            return fixes;
+        }
+        return &.{};
+    }
+
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates.forReport(d.crate);
         l.q.current = d.owner();
@@ -335,7 +390,7 @@ const Lane = struct {
                 try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
-                    .fixes = if (f.code == .end_error) try l.endFix(d, f.left) else &.{},
+                    .fixes = if (f.code == .end_error) try l.endFix(d, f.left) else if (f.replacement != .empty) try l.fieldFix(c, f) else &.{},
                     .state = f.code.state(),
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
@@ -345,6 +400,7 @@ const Lane = struct {
                         .place = l.q.db.crates.forReport(f.implied_by.crate).column(f.implied_by, .place),
                     },
                     .left = f.left,
+                    .record_hint = f.record_hint,
                     .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
                     .field = if (f.member) l.q.text(f.name) else "",
                     .wrapper = f.wrapper,
@@ -567,7 +623,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (state.lost and (f.code != .syntax or !c.lost)) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
-                .fixes = if (f.code == .syntax) try waitingFix(a, c, f) else &.{},
+                .fixes = if (f.code == .syntax and std.mem.startsWith(u8, f.text, "write record")) blk: {
+                    const src = &c.sources()[@backingInt(f.place.buffer)];
+                    if (src.from != .file) break :blk &.{};
+                    break :blk try recordFix(a, &src.tokens, src.from.file, false);
+                } else if (f.code == .syntax) try waitingFix(a, c, f) else &.{},
                 .state = f.code.state(),
                 .codes = if (f.choices) |choices| switch (choices) {
                     .type_name => &.{412},
