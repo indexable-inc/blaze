@@ -163,6 +163,23 @@ fn source(a: std.mem.Allocator, items: []const u8, main: []const u8) ![]const u8
     return std.mem.concat(a, u8, &.{ header, items, "\n", entry, "{ ", main, " }" });
 }
 
+test "rust.ext_comptime finite binders require Blaze and suggest the missing premise" {
+    const items = "fn need<T>() where for<K: Field<T>> K::Type: Weigh {} fn pass<T>() { need::<T>(); }";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try source(a, items, "pass::<P>(); 0");
+    var out: mono.Product = .{};
+    if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expect(std.mem.indexOf(u8, out.fault orelse "", "add `where each T: Weigh`") != null);
+    }
+    var other: mono.Product = .{};
+    const gated = try std.mem.concat(a, u8, &.{ "#![feature(blaze_comptime)]\n", src });
+    if (rust.compile.singleEdition(a, gated, null, &other, .rust2024)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expectEqualStrings("gap", other.fault orelse "");
+    }
+}
+
 // Reduced Debug writes the last three formatted values, in order.
 const print_fields =
     \\struct Output(&'static str, &'static str, &'static str);
