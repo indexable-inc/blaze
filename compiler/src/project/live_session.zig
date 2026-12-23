@@ -426,4 +426,5 @@ test "cell edition checks live templates, sample probes and embedded dependencie
         for (faults) |fault| std.debug.print("{s}\n", .{fault.message});
         try t.expectEqual(0, faults.len);
     }
+    try @import("../rust/flow/drops/audit.zig").expect(.{ .states = 2 });
 }
