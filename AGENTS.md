@@ -14,8 +14,10 @@ Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philos
 ## Audience
 
 All internal Markdown, memory, code, comments, tests and tools serve LLM maintainers. Minimize tokens to locate, change and verify.
+- **Highly opinionated.** Models write this code. One way to do each thing, one format, no style options or config files for taste. Choose the best default and delete the knob. Drop what only served human habit (editor and vendor folders, badges, alternative spellings). Keep a setting only when correct answers differ between users.
+- Agent files are vendor-neutral: `AGENTS.md` and `.agents/`. No folder for one vendor's agent.
 - One home per concept ([homes](tools/homes.txt) before adding), one unique searchable name. Comments only for why, invariants and traps.
-- Cut generic knowledge and repetition. Each instruction must change behavior. Checkable claims → `agents/know.md` with checks. Tool output short, stable, complete, next command included.
+- Cut generic knowledge and repetition. Each instruction must change behavior. Checkable claims → `.agents/know.md` with checks. Tool output short, stable, complete, next command included.
 - Judge language, API and tool designs by the model that writes and reads them, in replies too. Typing comfort, looks and editor completion are no argument. Order: [what a model needs](docs/philosophy.md#10-design-the-language-for-models).
 - Plain human prose only on human surfaces (README, [user guides](docs/README.md), diagnostics, issues, PRs, replies).
 
@@ -75,6 +77,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Fast
 
+- `dev pkgbench PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` lists coverage or times paired kernels on Apple Silicon. Record both revisions and compare only the named workload.
 - Target [hardware limits](.agents/skills/compiler/SKILL.md#design-hot-code). Algorithm → less memory → dense L1 columns, small IDs, no pointer chasing → batching/prefetch → SIMD → parallelism/GPU. Per-item cost and pipelining, no per-crate barriers or per-node heap allocations.
 - Measure NEON/AVX, SME, CRC/AES, unified GPU and OS paths against scalar oracle. Report instructions, cycles, peak memory, unchanged answer count. Drop complexity without gains.
 

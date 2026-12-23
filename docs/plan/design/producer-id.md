@@ -10,7 +10,7 @@ invalidates by hand), 75 (nothing ambient), 73 (a type, then a lint, then a rule
 
 **Where it stands.** `crates/blaze-cli/src/producers.rs` now runs with zero `build.rs`: every
 producer row is derived from the running binary's linker build identity (`Host::build_id` /
-`bstd::host::build_id_self`) mixed with build configuration (`CARGO_PKG_VERSION`, `pins/toolchain`,
+`bstd::host::build_id_self`) mixed with build configuration (`CARGO_PKG_VERSION`, `tools/pins/toolchain`,
 target arch/OS, `debug_assertions`, and optional `BLAZE_GIT_SHA`). Earlier piece-2 source-closure
 wiring (`CODE_BUILDER_SOURCE`) was retired along with `blaze-cli`'s build script; per-function code
 identity by reflection remains the long-term plan.

@@ -11,7 +11,7 @@
 //! - A C compiler's identity probes (`--version`, `-dumpversion`, `-dumpfullversion`): the
 //!   pinned clang's version text, and [`blaze_pins::RUSTC_LLVM`] for the dumped version.
 //! - A C compiler's probes (`-E` family detection, `-?`, cc's flag checks): routed here and
-//!   answered from pins/answers/clang.json by the caller ([`crate::c_tasks_probe`]).
+//!   answered from tools/pins/answers/clang.json by the caller ([`crate::c_tasks_probe`]).
 //!
 //! A form not handled here is refused by name ([`FactRefused`]), never guessed. A fact reads no
 //! file: its record subject ([`subject`]) is its whole question.
@@ -35,7 +35,7 @@ pub enum Fact<'s> {
     /// `--version`, `-dumpversion`, `-dumpfullversion`.
     CompilerVersion { program: &'s str, arg: &'s str },
     /// A compiler probe ([`crate::c_tasks_probe::is_probe`]): answered from the pinned table
-    /// pins/answers/clang.json by the caller (it needs `OUT_DIR`'s files and the spawn's
+    /// tools/pins/answers/clang.json by the caller (it needs `OUT_DIR`'s files and the spawn's
     /// environment), never from [`Pins`].
     CcProbe { program: &'s str, args: &'s [&'s str] },
     /// `rustc` version query (`-V`, `--version`, `-vV`, `--version --verbose`, ...): answered
@@ -106,7 +106,7 @@ impl core::fmt::Display for FactRefused<'_> {
             FactRefused::CompilerArgs { program, arg } => {
                 write!(f, "`{} {}`: only --version, -dumpversion, -dumpfullversion are answered for a compiler (READINESS 1f)", program.as_str(), arg.as_str())
             }
-            FactRefused::TableProbe => f.write_str("a compiler probe is answered from pins/answers/clang.json (c_tasks_probe), not from the fact pins"),
+            FactRefused::TableProbe => f.write_str("a compiler probe is answered from tools/pins/answers/clang.json (c_tasks_probe), not from the fact pins"),
             FactRefused::RustcNoHost => f.write_str("rustc --version --verbose: the fact pins declare no `Target:` host triple (rule 75)"),
             FactRefused::RustcTargetFeatures { target } => {
                 write!(f, "rustc --print target-features: target `{}` is not in the pinned feature table (rule 3)", target.as_str())

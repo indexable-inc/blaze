@@ -1,5 +1,5 @@
 //! `ShelfClang`: the C compiler strategy of blaze-build-script `c_tasks` (rule 78; c.md D174,
-//! design A) that runs the shelf's pinned clang (`<shelf>/bin/clang-23`, pins/clang.json) on
+//! design A) that runs the shelf's pinned clang (`<shelf>/bin/clang-23`, tools/pins/clang.json) on
 //! ONE object of a script's recorded requests, confined by bstd's hermetic run at
 //! `Level::Inputs` (D177: the one way blaze runs a program confined) with the grant a native
 //! build script gets (native_script.rs `run_script`), narrowed to one compile:

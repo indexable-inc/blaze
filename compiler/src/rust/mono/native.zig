@@ -27,7 +27,7 @@ fn shard(f: *const ssa.Function) summary.FnValId {
 pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize) !Image {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var view = try inlineSingle(arena.allocator(), input);
+    var view = try prepare(arena.allocator(), a, input);
     const module = &view;
     return switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try leaves(a, io, home, .native, target.features(), module, hits) },
@@ -35,6 +35,28 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, in
         .x86_64_linux => .{ .x86_64_linux = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native) },
         .x86_64_windows => .{ .x86_64_windows = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native_windows) },
     };
+}
+
+// Function columns are shared with the kept Rust product. Publish a private
+// copy only when the checked loop actually became a vector map.
+pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
+    const view = try inlineSingle(a, input);
+    const clone = @import("../../ir/verify_packet.zig").cloneFunction;
+    const autovec = @import("../../ir/opt/autovec.zig");
+    const opt = @import("../../ir/opt/driver.zig");
+    var arena = std.heap.ArenaAllocator.init(temp);
+    defer arena.deinit();
+    for (view.functions.items) |*f| {
+        if (!autovec.mayMapElements(f)) continue;
+        defer _ = arena.reset(.retain_capacity);
+        const scratch = arena.allocator();
+        var candidate = try clone(scratch, f);
+        _ = try opt.optimizeFunc(scratch, &candidate);
+        if (!try autovec.elementMap(scratch, &candidate)) continue;
+        _ = try opt.optimizeFuncDev(scratch, &candidate);
+        f.* = try clone(a, &candidate);
+    }
+    return view;
 }
 
 fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *ssa.Module, hits: *usize) !types.CompiledModule {

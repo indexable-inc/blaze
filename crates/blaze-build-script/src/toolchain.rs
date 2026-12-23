@@ -2,7 +2,7 @@
 //! against, the environment that makes the `cc` and `bindgen` crates find only those, the
 //! headers a compile read (from clang's `-MD` files), and where a script runs in each mode.
 //!
-//! The pin's one home is `pins/clang.json`, beside llvm.json (read by blaze-pins): per host target
+//! The pin's one home is `tools/pins/clang.json`, beside llvm.json (read by blaze-pins): per host target
 //! the LLVM project's release archive (23.1.4, the LLVM the pinned nightly reports), its size
 //! and SHA-256. The archive is fetched once to `<home>/.blaze/toolchain/clang/` (by
 //! blaze-proc-macro's `clang_shelf` example: blaze-http, the digest checked before anything is
@@ -191,7 +191,7 @@ pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, Pin
     Ok(ClangPin { target, release, name, size, sha256 })
 }
 
-/// The Linux host sysroot root directory when `pins/clang.json` specifies `"linux-host"`.
+/// The Linux host sysroot root directory when `tools/pins/clang.json` specifies `"linux-host"`.
 pub const LINUX_HOST_SYSROOT_DIR: &str = "/usr";
 
 /// Marker header under a Linux host sysroot whose bytes identify the host C library headers.
@@ -437,7 +437,7 @@ pub const PINNED_SYSROOT_ENV_PREFIX: &str = "BLAZE_SYSROOT_";
 /// Default home-relative folder holding installed pinned cross-sysroots (`~/.blaze/sysroots/<triple>`).
 pub const PINNED_SYSROOT_HOME_SUBDIR: &str = ".blaze/sysroots";
 
-/// One target's cross-compilation sysroot schema entry in `pins/clang.json` (`"cross_sysroots"`).
+/// One target's cross-compilation sysroot schema entry in `tools/pins/clang.json` (`"cross_sysroots"`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CrossSysrootPin<'t> {
     pub target: &'t str,
@@ -594,7 +594,7 @@ pub enum PinnedSysrootError<'a> {
     Missing { target: &'a str, path: &'a str, source: PinnedSysrootSource },
     /// The sysroot exists at `path`, but its computed SHA-256 differs from the pinned digest.
     DigestMismatch { target: &'a str, path: &'a str, want: [u8; 32], got: [u8; 32] },
-    /// `pins/clang.json` has no pinned SHA-256 digest yet for `target`.
+    /// `tools/pins/clang.json` has no pinned SHA-256 digest yet for `target`.
     Unpinned { target: &'a str },
 }
 

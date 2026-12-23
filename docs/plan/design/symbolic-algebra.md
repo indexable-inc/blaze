@@ -50,7 +50,7 @@ re-exported as `bstd::algebra`), backed by two small compiler seams when lifting
      `exp(?0) * exp(?1) => exp(?0 + ?1)`). `STANDARD_REWRITE_RULES` (14 rules) and `DERIV_RULES`
      (11 rules) drive both the e-graph and `export_lean_theorems`, which emits a Lean 4
      `BlazeAlgebra.Verified` module (`structure AllSound : Prop where`) checked into
-     `lean/analysis/BlazeDiff/Generated.lean` and enforced byte-for-byte in unit tests so compiler
+     `tools/lean/analysis/BlazeDiff/Generated.lean` and enforced byte-for-byte in unit tests so compiler
      rules and Lean proof obligations can never drift.
 4. **Symbolic Equation, Linear System & Exact Newton-Raphson Solvers (`solve_for`, `solve_linear_system`, `newton_step`, `eval_newton`)**:
    - `solve_for`: solves `lhs = rhs` symbolically via structural unwrapping of invertible operations
@@ -86,5 +86,5 @@ transformed graph back into AIR for verification and code generation. The user-f
 ## Tests
 
 crates/blaze-algebra/src/tests.rs (blaze-sim properties over random DAGs and exact polynomials,
-with planted-bug controls, and the check that `lean/analysis/BlazeDiff/Generated.lean` matches the
+with planted-bug controls, and the check that `tools/lean/analysis/BlazeDiff/Generated.lean` matches the
 rule tables byte for byte).

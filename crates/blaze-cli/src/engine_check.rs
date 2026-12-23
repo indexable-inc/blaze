@@ -907,7 +907,7 @@ fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolc
 }
 
 /// `blaze warm-toolchain`: pre-warms `core`/`alloc`/`std` (edition 2024), `bstd`
-/// (edition `blaze-2026.11`), and the pinned clang shelf (`pins/clang.json`) into the shared
+/// (edition `blaze-2026.11`), and the pinned clang shelf (`tools/pins/clang.json`) into the shared
 /// `~/.blaze` home and refreshes `tool-base.<PINNED>.<target>.<tools>` so every fresh project
 /// and worktree on that target reuses them.
 #[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
@@ -1332,7 +1332,7 @@ mod linux_sysroot_defer_tests {
         assert!(!should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", false));
         assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", false));
         assert!(should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", true));
-        // `pins/clang.json` pins `linux-host` for x86_64-unknown-linux-gnu.
+        // `tools/pins/clang.json` pins `linux-host` for x86_64-unknown-linux-gnu.
         assert!(should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
         assert!(!should_resolve_linux_sysroot("aarch64-apple-darwin", true));
     }

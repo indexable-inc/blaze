@@ -1,5 +1,5 @@
 {
-  "about": "Apps workspace CEF distribution for cef-dll-sys. Archive metadata from the repository pin at pins/cef.json. Keep tree PENDING until the unpacked digest is verified.",
+  "about": "Apps workspace CEF distribution for cef-dll-sys. Archive metadata from the repository pin at tools/pins/cef.json. Keep tree PENDING until the unpacked digest is verified.",
   "version": "156.0.15+gcf671c0+chromium-156.0.8078.80",
   "release": "https://cef-builds.spotifycdn.com/",
   "targets": {

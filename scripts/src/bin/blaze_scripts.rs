@@ -377,7 +377,7 @@ fn is_toolchain_input(path: &str, bstd_dirs: &[String]) -> bool {
     if path.split('/').any(|seg| seg.starts_with('.') || seg == "target") {
         return false;
     }
-    if path.starts_with("library/") || path == "pins/answers/rustc.json" || path == "pins/answers/own_targets.json" {
+    if path.starts_with("library/") || path == "tools/pins/answers/rustc.json" || path == "tools/pins/answers/own_targets.json" {
         return true;
     }
     bstd_dirs.iter().any(|dir| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')))

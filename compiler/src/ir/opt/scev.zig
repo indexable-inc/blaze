@@ -214,8 +214,10 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
             const test_op = f.insts.get(branch.lhs);
             const pass = test_op.op == .cmp_ult and test_op.lhs == loop.iv;
             const fail = test_op.op == .cmp_ule and test_op.rhs == loop.iv;
-            if (!pass and !fail) break;
-            if (!proves(f, loop, if (pass) test_op.rhs else test_op.lhs)) break;
+            // i < bound implies i < MAX, so the unit increment cannot wrap.
+            const carry = loop.predicate == .cmp_ult and loop.stride == 1 and
+                test_op.op == .cmp_ult and test_op.lhs == loop.next and test_op.rhs == loop.iv;
+            if (!carry and (!(pass or fail) or !proves(f, loop, if (pass) test_op.rhs else test_op.lhs))) break;
             // Equal targets trigger CFG rebuilding even when the failure
             // block is still reachable through another check.
             const id = f.blocks.items[block].inst_end - 1;
@@ -287,5 +289,53 @@ test "SCEV eliminates only implied checks and recurs a scaled offset" {
         try std.testing.expectEqual(@as(usize, if (len >= 9) 5 else 6), f.blocks.items.len);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(len < 9, std.mem.findScalar(ssa.Op, ops, .mul) != null);
+    }
+}
+
+test "SCEV checked increment can wrap for an inclusive bound or a larger step" {
+    const a = std.testing.allocator;
+    const cfg = @import("cfg.zig");
+    for ([_]ssa.Op{ .cmp_ult, .cmp_ule }) |guard| {
+        for ([_]u64{ 1, 2 }) |stride| {
+            var b = try ssa.SsaBuilder.init(a, "checked", &.{}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const header = try b.createBlock();
+            const condition = try b.createBlock();
+            const body = try b.createBlock();
+            const latch = try b.createBlock();
+            const exit = try b.createBlock();
+            const failed = try b.createBlock();
+            b.switchToBlock(entry);
+            const max = try b.constU64(std.math.maxInt(u64));
+            try b.writeVar(0, entry, try b.constU64(std.math.maxInt(u64) - 1));
+            try b.jump(header);
+            b.switchToBlock(header);
+            const i = try b.readVar(0, header);
+            try b.jump(condition);
+            b.switchToBlock(condition);
+            try b.branch(try b.cmp(guard, i, max), body, exit);
+            b.switchToBlock(body);
+            const next = try b.add(i, try b.constU64(stride));
+            try b.branch(try b.cmp(.cmp_ult, next, i), failed, latch);
+            b.switchToBlock(latch);
+            try b.writeVar(0, latch, next);
+            try b.jump(header);
+            b.switchToBlock(exit);
+            try b.ret(i);
+            b.switchToBlock(failed);
+            try b.ret(try b.constU64(0));
+            var f = try b.finish();
+            defer f.deinit(a);
+            const safe = guard == .cmp_ult and stride == 1;
+            const validate = @import("validate.zig").validateFunc;
+            try cfg.joinAdjacent(a, &f);
+            try validate(a, &f, null);
+            try std.testing.expectEqual(safe, try run(a, &f, a));
+            try cfg.joinAdjacent(a, &f);
+            try validate(a, &f, null);
+            var data: [64]u64 = @splat(0);
+            try std.testing.expectEqual(@as(u64, if (safe) std.math.maxInt(u64) else 0), try @import("autovec.zig").executeLoop(&f, 0, 0, &data));
+        }
     }
 }

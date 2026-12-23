@@ -26,17 +26,16 @@ one level down:
 
     crates/                   blaze's crates, and the front end's (below)
     library/                  the standard library blaze builds, upstream's sources with blaze's changes
-    vendor/                   third-party crates blaze patches or builds as dependencies
-    harness/                  the test harnesses and their fixtures
-    tools/                    what builds, releases and measures blaze: ratchets/, astlog/, and pgo/
-                              (the pinned PGO profiles)
+    tools/                    what builds, releases and measures blaze: ratchets/, astlog/, pins/ (the
+                              pinned toolchain), lean/ (the proofs), harness/ (the test harnesses and
+                              their fixtures) and pgo/ (the pinned PGO profiles)
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
-                              historical working reports
+                              historical working reports; docs/licenses/ NOTICE and the license texts of
+                              code blaze includes
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
-    licenses/                 NOTICE and the license texts of code blaze includes
     Cargo.toml                the Rust workspace
-    nix/                      release pins and the package for default.nix, overlay.nix and flake.nix
+    nix/                      release pins, the package and the overlay, for default.nix and flake.nix
 
 The crates to know first:
 
@@ -50,7 +49,7 @@ The crates to know first:
     crates/blaze-scope/, blaze-ty/, blaze-typeck/, blaze-borrow/, ...
                               the front end (Where new code goes)
     crates/syntax-tree/             rowan 0.17.0 with a flat kind of tree behind its cursor (flat-syntax.md)
-    vendor/source.rev         the commit of the old development branch this tree last took from
+    tools/pins/library.rev     the commit of the old development branch this tree last took from
 
 `crates/blaze-air` defines the verified bodies that `blaze_build::lower_lir` lowers
 to LIR. `blaze_lir::simplify` optimizes LIR and `blaze-emit` emits machine code.
@@ -161,35 +160,35 @@ with blaze's changes made in place. That branch and its history are kept as
 
 ## The toolchain
 
-blaze supports one toolchain, the latest nightly, pinned by date in `pins/toolchain`
+blaze supports one toolchain, the latest nightly, pinned by date in `tools/pins/toolchain`
 (`nightly-2026-10-27`, which says `rustc 1.101.0-nightly (16d1ffac1 2026-10-26)`). Stable
 Rust is not a separate target: what a stable release builds, the nightly builds. blaze
 itself is built with that nightly by blaze, which brings it (`blaze toolchain`): no rustup, and
 no `cargo` or `rustc` of it is run. The pin is written in that
 one file; everything else reads it or is written from it:
 
-- `pins/rust.txt` (by `blaze run -q -p scripts --bin toolchain_pins -- '{"write": true}'`): the
+- `tools/pins/rust.txt` (by `blaze run -q -p scripts --bin toolchain_pins -- '{"write": true}'`): the
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
 - What mirrors rustc, all from that commit: `crates/rustc_lexer`,
   `crates/blaze-proc-macro` (blaze's proc-macro runner, which speaks the pinned
   `library/proc_macro` bridge's protocol by hand and checks it at load), the answers to rustc's
-  questions (`pins/answers/rustc.json`), and the code written by hand to agree with rustc:
+  questions (`tools/pins/answers/rustc.json`), and the code written by hand to agree with rustc:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
-  `pins/`, [pins/README.md](../pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
-  `pins/rust.txt`; no copy of a pinned value is kept anywhere else.
+  `tools/pins/`, [tools/pins/README.md](../tools/pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
+  `tools/pins/rust.txt`; no copy of a pinned value is kept anywhere else.
 - `Cargo.toml`'s `rust-version`.
 
 ### Moving to a newer nightly
 
-Follow [Moving the pin](toolchain.md#moving-the-pin) to update `pins/toolchain`, regenerate
-`pins/rust.txt` with `scripts/src/bin/toolchain_pins.rs`, and refresh the library and lint registry.
+Follow [Moving the pin](toolchain.md#moving-the-pin) to update `tools/pins/toolchain`, regenerate
+`tools/pins/rust.txt` with `scripts/src/bin/toolchain_pins.rs`, and refresh the library and lint registry.
 Then verify the new pin.
 
-1. Refresh `pins/answers/rustc.json` and the CPU table
+1. Refresh `tools/pins/answers/rustc.json` and the CPU table
    (`crates/target-features/src/cpus/table.rs`) for the new nightly and commit both.
 2. `blaze build -p blaze-cli --release`, fixing what the new ABI and standard library
    ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
@@ -197,7 +196,7 @@ Then verify the new pin.
    `rustc_abi`'s renamed layout calls, vectors of at most 128 bits passed in registers on
    x86-64 and AArch64, Windows x64's rule for zero-sized types, the `f16b` and `ppcf128`
    layouts, libtest's new entry `test_main_env_args` and the intrinsic `abort_immediate`.
-3. Check `pins/rust.txt` with `blaze run -q -p scripts --bin toolchain_pins -- '{}'` and run
+3. Check `tools/pins/rust.txt` with `blaze run -q -p scripts --bin toolchain_pins -- '{}'` and run
    the gate's quick checks on the Mac.
 4. The full tier re-measured at the new commit: the crates' own test suites.
 5. One commit for the bump, landed like any other change.
@@ -245,7 +244,7 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
 - Build blaze with the stage-0 release installed [above](#rust-analyzer) using
   `blaze build --release -p blaze-cli`.
 - Run `blaze test -p blaze-engine -p parser -p syntax` from the root and include the crates
-  you changed. Compare failures with `harness/known-failures.toml` ([harness.md](harness.md#ci)).
+  you changed. Compare failures with `tools/harness/known-failures.toml` ([harness.md](harness.md#ci)).
 - For anything that changes numbers in [results.md](results.md): the command, the commit
   and the machine, so the entry can be replaced and not just appended to.
 
@@ -276,7 +275,7 @@ yet); `blaze test` takes the `-p` list.
   back to the agent that wrote the code while it still has it in mind. `"dependents": false`
   checks the touched packages alone, for a first answer; the dependents follow.
 - A change to a file every package's check reads (the root manifest, the lock file,
-  `.rustfmt.toml`, the pinned toolchain) is the workspace's: the script prints `--workspace`,
+  the pinned toolchain) is the workspace's: the script prints `--workspace`,
   which `blaze test` does not take; run `blaze test` alone then.
 - The gate's workspace check does the same first, so a pull request's first compile error
   comes in minutes ([harness.md](harness.md#ci)).
@@ -372,7 +371,7 @@ Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile
 ## LLVM
 
 No crate of the workspace links LLVM (the legacy LLVM tier and vendored `llvm-sys` crate were deleted):
-native code comes from blaze's own back end (`crates/blaze-emit`). `pins/llvm.json` pins the
+native code comes from blaze's own back end (`crates/blaze-emit`). `tools/pins/llvm.json` pins the
 reference LLVM/Clang version (23.1.4) used for CPU-alias metadata (`crates/target-features/llvm_cpus.json`)
 and pinned clang tooling.
 
