@@ -39,6 +39,13 @@ view that loses something, but the store written out:
 Git, `rg` and a second reader work on it as before. The database is made from the text and can be thrown away. When the three conditions
 under "Later: git is a disk" hold, the same content moves into packs, and nothing about it has to be decided again.
 
+### `.bbl` is the same content in binary
+
+One `.bbl` holds many definitions with everything they need, compressed: a package, a release, a branch. It is what a session downloads
+to import a package and what git will hold later. It is made from `.bl` or the store and prints as `.bl`, and all three have the same digest.
+
+There is no `.bbl` beside each `.bl`, and never both in git: two copies of one thing drift apart, and the reader has to know which is right.
+
 ## Text is a view too
 
 The store is the original. A `.bl` file is what the formatter prints from it, for whoever wants to read or edit text. So the store
@@ -104,7 +111,7 @@ So a branch is a name for a state, a hundred agents work on one store, and what 
 
 We control the repository, and nobody has to read it on GitHub. So what is committed is the store itself, and no `.bl` text.
 
-- **Packs that never change**: each push adds one file with the objects that are new, compressed with a dictionary of our own
+- **Packs that never change** (`.bbl`): each push adds one file with the objects that are new, compressed with a dictionary of our own
   code. Names of files are digests, so two pushes never touch the same file and git has nothing to merge.
 - **One root**: a small file that names the newest state of each branch. A push replaces it only if it still says what the writer
   read. If not, the transaction is carried over as above and tried again. That is the only place where two writers meet.
