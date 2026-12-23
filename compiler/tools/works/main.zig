@@ -11,6 +11,25 @@ const manifest = "name: \"works\",\n";
 const source = "fn main() {\n    println!(\"answer {}\", 40 + 1);\n}\n";
 const edited = "fn main() {\n    println!(\"answer {}\", 40 + 2);\n}\n";
 
+/// A workspace of Cargo's whose build script reads what its package declares, and nothing else of the workspace.
+const workspace = [_][2]S{
+    .{ "Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n" },
+    .{ "docs/note.txt", "first" },
+    .{ "private/note.txt", "" },
+    .{ "crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[package.metadata.blaze]\nbuild-reads = [\"docs\"]\n" },
+    .{ "crates/a/src/main.rs", "fn main() { println!(\"{}\", env!(\"NOTE\")); }\n" },
+    .{
+        "crates/a/build.rs",
+        \\use std::fs;
+        \\fn main() {
+        \\    let note = fs::read_to_string("../../docs/note.txt").unwrap();
+        \\    let others = [fs::read("../../private/note.txt").is_ok(), fs::read_dir("../..").is_ok(), fs::write("../../docs/new", "").is_ok()];
+        \\    println!("cargo:rustc-env=NOTE={note} {others:?}");
+        \\}
+        \\
+    },
+};
+
 /// Makes a script and marks it executable, as many tests do. It may change its file, and still starts nothing.
 const script =
     \\use std::os::unix::fs::PermissionsExt;
@@ -97,7 +116,23 @@ pub fn main(init: std.process.Init) !u8 {
         try tell(a, io, start, &words, ran.term.success(), ran);
         failed += @intFromBool(!ran.term.success());
     }
-    const asked = asks.len + packages.len - skipped;
+    // An edit of what the script reads runs it again.
+    const beside = try std.mem.concat(a, u8, &.{ dir, "-cargo" });
+    for (workspace) |file| {
+        const path = try std.fs.path.join(a, &.{ beside, file[0] });
+        try cwd.createDirPath(io, std.fs.path.dirname(path).?);
+        try cwd.writeFile(io, .{ .sub_path = path, .data = file[1] });
+    }
+    const notes = [_]S{ "first", "second" };
+    for (notes) |note| {
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ beside, "docs/note.txt" }), .data = note });
+        const start: Io.Timestamp = .now(io, .awake);
+        const ran = try std.process.run(a, io, .{ .argv = &.{ program, "run" }, .cwd = .{ .path = try std.fs.path.join(a, &.{ beside, "crates/a" }) } });
+        const good = ran.term.success() and std.mem.eql(u8, ran.stdout, try std.mem.concat(a, u8, &.{ note, " [false, false, false]\n" }));
+        try tell(a, io, start, &.{ "run", "(a build script that reads docs)" }, good, ran);
+        failed += @intFromBool(!good);
+    }
+    const asked = asks.len + packages.len + notes.len - skipped;
     print("{d} of {d} work, {d} skipped\n", .{ asked - failed, asked, skipped });
     return @intFromBool(failed != 0);
 }

@@ -502,19 +502,34 @@ impl<B: Allocator, S: Allocator> Sink for Writer<'_, B, S> {
         self.event(&Event::Bool(value))
     }
 
-    fn int(&mut self, value: Int) -> Result<(), StreamError> {
-        self.event(&Event::Int(value))
+    fn int(&mut self, value: i64) -> Result<(), StreamError> {
+        self.event(&Event::Int(Int::from_i64(value)))
+    }
+
+    fn uint(&mut self, value: u64) -> Result<(), StreamError> {
+        self.event(&Event::Int(Int::from_u64(value)))
     }
 
     fn float(&mut self, value: f64) -> Result<(), StreamError> {
         self.event(&Event::Float(value))
     }
 
+    fn float32(&mut self, value: f32) -> Result<(), StreamError> {
+        if !value.is_finite() {
+            return Err(self.refuse(StreamWhat::NonFinite(f64::from(value))));
+        }
+        self.before(false)?;
+        self.out.float_debug(value);
+        self.after_value();
+        self.events += 1;
+        Ok(())
+    }
+
     fn text(&mut self, value: &str) -> Result<(), StreamError> {
         self.event(&Event::Text(Str::plain(value)))
     }
 
-    fn shown(&mut self, value: &(impl Show + ?Sized)) -> Result<(), StreamError> {
+    fn shown<T: Show + ?Sized>(&mut self, value: &T) -> Result<(), StreamError> {
         self.before(false)?;
         self.out.push('"');
         value.show(&mut Escaped(&mut *self.out));
@@ -534,6 +549,16 @@ impl<B: Allocator, S: Allocator> Sink for Writer<'_, B, S> {
 
     fn key(&mut self, key: &str) -> Result<(), StreamError> {
         self.event(&Event::Key(Str::plain(key)))
+    }
+
+    fn key_shown<T: Show + ?Sized>(&mut self, key: &T) -> Result<(), StreamError> {
+        self.before(true)?;
+        self.out.push('"');
+        key.show(&mut Escaped(&mut *self.out));
+        self.out.push_str("\":");
+        self.due = Due::AfterKey;
+        self.events += 1;
+        Ok(())
     }
 
     fn end(&mut self) -> Result<(), StreamError> {

@@ -13,7 +13,7 @@ use blaze_own::planted::Planted;
 use crate::plant::TextPlant;
 
 /// `"00" "01" .. "99"`: the two digits of `r` at `2 * r`.
-pub(crate) const PAIRS: [u8; 200] = {
+pub(crate) static PAIRS: [u8; 200] = {
     let mut out = [0u8; 200];
     let mut r = 0;
     while r < 100 {

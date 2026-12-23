@@ -4,6 +4,8 @@
 //!   come back as [`Str`]s borrowed from the text, decoded only when asked.
 //! - [`read_in`]: bytes to a [`Value`](blaze_data::Value), over the reader.
 //! - [`write_into`] / [`to_string_in`]: a `Value` to text; [`Writer`]: events to text.
+//! - [`take`]: bytes straight to a [`Take`](blaze_typed::Take) type with nothing in between, and any
+//!   [`Tell`](blaze_typed::Tell) type straight to text through a [`Writer`].
 //! - [`from_slice`] / [`to_string`] (and their `_in` forms): bytes straight to a
 //!   [`FromValue`](blaze_data::FromValue) type, a [`ToValue`](blaze_data::ToValue) type
 //!   straight to text, strict by the type's rules too ([`FromJsonError`]).
@@ -34,9 +36,11 @@
 
 use core::fmt;
 
+mod number;
 mod plant;
 mod read;
 mod shape;
+mod source;
 mod stack;
 mod tree;
 mod typed;
@@ -47,6 +51,7 @@ mod tests;
 
 pub use plant::JsonPlant;
 pub use read::{Event, Item, Reader, Str, escape};
+pub use source::{Text, take};
 pub use shape::{SampleError, ShapeBuilder, shape_in};
 pub use tree::read_in;
 pub use typed::{FromJsonError, from_slice, from_slice_in, to_string, to_string_of_in, to_string_pretty};
@@ -81,6 +86,14 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// `bytes` as text, if it is UTF-8 and not too long.
+    pub(crate) fn text(self, bytes: &[u8]) -> Result<&str, Error> {
+        if bytes.len() > self.most_bytes {
+            return Err(Error { at: 0, what: What::TooLarge { len: bytes.len(), most: self.most_bytes } });
+        }
+        core::str::from_utf8(bytes).map_err(|error| Error { at: error.valid_up_to(), what: What::Utf8 })
+    }
+
     /// What the crate ships with, for blaze's own inputs (agent requests, profiles,
     /// rustc-format diagnostics): 256 MiB, 128 deep, numbers of up to 100 bytes, duplicates
     /// refused.
@@ -118,6 +131,12 @@ pub enum Expected {
     Quote,
     /// The rest of `true`, `false` or `null`.
     Literal(&'static str),
+    /// A value of one kind, for a type.
+    Number,
+    Bool,
+    Text,
+    List,
+    Map,
     /// Nothing more after the value.
     End,
 }
@@ -136,6 +155,11 @@ impl fmt::Display for Expected {
             Expected::Hex => f.write_str("four hex digits"),
             Expected::Quote => f.write_str("the closing `\"`"),
             Expected::Literal(word) => write!(f, "`{word}`"),
+            Expected::Number => f.write_str("a number"),
+            Expected::Bool => f.write_str("`true` or `false`"),
+            Expected::Text => f.write_str("a string"),
+            Expected::List => f.write_str("`[`"),
+            Expected::Map => f.write_str("`{`"),
             Expected::End => f.write_str("the end of the text"),
         }
     }
@@ -168,6 +192,12 @@ pub enum What {
     FloatOutOfRange,
     /// A key the object already has (under [`Duplicates::Refuse`]).
     DuplicateKey,
+    /// A key that the type does not have.
+    UnknownKey,
+    /// A map ended without a key that the type has.
+    MissingKey { key: &'static str },
+    /// A value of the right kind that the type does not take.
+    Refused { wanted: &'static str },
 }
 
 impl fmt::Display for What {
@@ -186,6 +216,9 @@ impl fmt::Display for What {
             What::IntegerOutOfRange => f.write_str("an integer outside i64 and u64"),
             What::FloatOutOfRange => f.write_str("a number too large for a float"),
             What::DuplicateKey => f.write_str("a key the object already has"),
+            What::UnknownKey => f.write_str("a key that is not known"),
+            What::MissingKey { key } => write!(f, "the object ends without the key `{key}`"),
+            What::Refused { wanted } => write!(f, "not {wanted}"),
         }
     }
 }

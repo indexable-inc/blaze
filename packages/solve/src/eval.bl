@@ -33,7 +33,7 @@ use crate::congruence::{CanonTyId, CongruenceError, CongruencePlant, CongruenceT
 use crate::error::{Limit, Malformed, SolveError, Stop};
 use crate::facts::{Ask, Facts, ImplFlags, ImplPolarity, Question, Read, Source as FactSource, Stopping, TraitFlags};
 use crate::fold::{self, Scratch};
-use crate::guarded::{Guarded, guard};
+use crate::guarded::guard;
 use crate::readlog::{ReadLog, SegLog};
 use crate::search::{Ans, FIXPOINT_STEP_LIMIT, Heads, Inputs, MAX_DEPTH, PathKind, Prov};
 use crate::share::{self, Audit, GoalHit, GoalKey, NewGoal, Refuse, ShareError, ShareOpts, ShareRefused, SharedAns, SharedGoal, Taken};
@@ -334,7 +334,7 @@ pub struct Solver<'a, E = NoDerivation> {
     /// Classes already assigned a concrete output by a projection proof.
     projection_outputs: Set<CanonTyId, FixedState, Alloc<'a>>,
     congruence_plant: CongruencePlant,
-    dbsp_epoch: Option<Guarded<'a, Arc<AtomicU64>>>,
+    dbsp_epoch: Option<(Arc<AtomicU64>, Alloc<'a>)>,
     dbsp_revision: Option<u64>,
     dbsp_active: bool,
     dbsp_stats: DbspSolveStats,
@@ -583,6 +583,9 @@ impl<E> Drop for Solver<'_, E> {
         replace_linear(&mut self.share_ids, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.share_new, CapVec::new()).drop_with(self.alloc);
         take_option(&mut self.root_keys).drop_with(self.alloc);
+        if let Some((epoch, epoch_alloc)) = take_option(&mut self.dbsp_epoch) {
+            epoch.drop_with(epoch_alloc);
+        }
     }
 }
 
@@ -876,7 +879,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     fn congruence_revision(&self) -> Option<u64> {
-        self.dbsp_epoch.as_ref().map(|epoch| epoch.0.load(Ordering::Relaxed))
+        self.dbsp_epoch.as_ref().map(|(epoch, _)| epoch.load(Ordering::Relaxed))
     }
 
     fn refresh_congruence_epoch(&mut self) {
@@ -1134,8 +1137,10 @@ impl<'a, E: Emit> Solver<'a, E> {
         epoch_alloc: Alloc<'a>,
         stats: &mut DbspSolveStats,
     ) -> Result<Answer, Stop> {
-        if self.dbsp_epoch.as_ref().map_or(true, |old| !Arc::ptr_eq(&old.0, epoch)) {
-            self.dbsp_epoch = Some(guard(epoch.share(), epoch_alloc));
+        if self.dbsp_epoch.as_ref().map_or(true, |(old, _)| !Arc::ptr_eq(old, epoch)) {
+            if let Some((old, old_alloc)) = replace_linear(&mut self.dbsp_epoch, Some((epoch.share(), epoch_alloc))) {
+                old.drop_with(old_alloc);
+            }
             self.dbsp_revision = None;
         }
         self.refresh_congruence_epoch();
@@ -1401,8 +1406,11 @@ impl<'a, E: Emit> Solver<'a, E> {
         if crate::index(goal.env.0) >= self.env_rows.len() {
             return Err(Stop::Error(SolveError::Malformed(Malformed::Canonical { at: 1 })));
         }
-        if !self.dbsp_active && self.dbsp_epoch.take().is_some() {
-            self.refresh_congruence_epoch();
+        if !self.dbsp_active {
+            if let Some((old, old_alloc)) = take_option(&mut self.dbsp_epoch) {
+                old.drop_with(old_alloc);
+                self.refresh_congruence_epoch();
+            }
         }
         self.scratch.stats.evaluations += 1;
         // A recording solver frames every goal (`with_emit_in`), as `why_no` does.
