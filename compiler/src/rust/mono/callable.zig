@@ -277,7 +277,13 @@ const Builder = struct {
         return base;
     }
 
-    /// Ends a block that holds every statement since the last one.
+    fn receiver(b: *Builder, ts: ty.Types, t: T, place: g.Place, kind: ty.ClosureKind) !g.Operand {
+        const mutable = kind == .fn_mut;
+        const l = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = place } } } });
+        return .{ .move = .of(l) };
+    }
+
     fn forward(b: *Builder, target: T, out: g.Local) !void {
         const diverges = b.locals.items[@backingInt(out)].ty == T.never;
         const args: g.Range = .{ .len = @intCast(b.operands.items.len) };
@@ -285,6 +291,7 @@ const Builder = struct {
         if (!diverges) try b.end(.return_);
     }
 
+    /// Ends a block that holds every statement since the last one.
     pub fn end(b: *Builder, terminator: g.Terminator) !void {
         const from = if (b.blocks.items.len == 0) 0 else blk: {
             const last = b.blocks.items[b.blocks.items.len - 1].statements;
@@ -404,12 +411,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     const self = try b.local(closure);
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(self), .value = .{ .aggregate = .{ .kind = .{ .closure = .{ .def = c.def, .args = c.args } }, .fields = .{} } } } });
     const kind = (try queue.q.callable(c.def)).kind;
-    try b.operands.append(b.a, .{ .move = .of(if (kind == .fn_once) self else borrow: {
-        const mutable = kind == .fn_mut;
-        const l = try b.local(try ts.make(.{ .ref = .{ .ty = closure, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = .of(self) } } } });
-        break :borrow l;
-    }) });
+    try b.operands.append(b.a, if (kind == .fn_once) .{ .move = .of(self) } else try b.receiver(ts, closure, .of(self), kind));
     for (0..n) |i| try b.operands.append(b.a, .{ .move = .of(@fromBackingInt(@intCast(i + 1))) });
     const target = try ts.make(.{ .fn_def = .{ .def = c.def, .args = c.args } });
     try b.forward(target, out);
@@ -543,12 +545,7 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
                 try b.end(.return_);
                 return b.finish(queue, key, 2);
             };
-            const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else borrow: {
-                const mutable = kind == .fn_mut;
-                const l = try b.local(try ts.make(.{ .ref = .{ .ty = callable, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
-                try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = value } } } });
-                break :borrow .{ .move = .of(l) };
-            };
+            const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else try b.receiver(ts, callable, value, kind);
             owned = wanted == .fn_once and kind != .fn_once;
             try b.operands.append(b.a, receiver);
             break :blk .{ .constant = .{ .ty = target, .value = .zero_sized } };
