@@ -1,9 +1,10 @@
 ---
 status: plan
-summary: Sound specialization as an opt-in blaze extension, `#![blaze::specialization]` with `#[blaze::specialization_trait]`, built on rustc's always-applicable rule (min_specialization) without its unsafe markers; rustc's min_specialization checks are ported for std and the crates that enable the feature.
+summary: "Require a specialization to apply even after lifetimes are erased."
 date: 2026-11-02
+phase: unstarted
 ---
-# Sound specialization (lane `spec`)
+# Sound specialization
 
 Specialization (RFC 1210, tracking issue rust#31844) has been unstable since 2015. The full
 feature is unsound because codegen erases lifetimes: an impl that applies only when `'a ==
@@ -22,7 +23,7 @@ From Niko Matsakis, "Maximally minimal specialization: always applicable impls" 
 aturon, "Sound and ergonomic specialization for Rust" (2018). A specializing impl must be
 *always applicable*: whenever its parent applies and its header unifies, it applies, whatever
 the lifetimes are. rustc's `check_min_specialization` checks this
-(`rustc_hir_analysis/src/impl_wf_check/min_specialization.rs`). blaze ports it as written:
+(`rustc_hir_analysis/src/impl_wf_check/min_specialization.rs`). Use the same checks for Rust crates:
 
 - **parent**: the nearest impl it specializes. For an impl of an always-applicable trait
   that specializes no impl, the parent is the trait, and the impl may assume nothing. `#[marker]`
@@ -60,14 +61,6 @@ the first one with the overridden item must mark it `default` or be a `default i
 without it passes the question up only if it is a `default impl`. The error is at the
 overriding item and names both impls and the item.
 
-Errors carry rustc's code where rustc gives one (E0520). The rest have none, as in rustc. The
-blaze-only rules (`UnsafeMarker`, `DefaultItem`, `DefaultImpl`) say "blaze extension" in the
-message, and `Rule::is_blaze_extension` reports them.
-
-Every refusal names the impl, its parent and the rule. For example: `cannot specialize on trait
-`Plain` (in `impl C for T`, which specializes `impl C for T`; rule: always applicable: a bound
-the parent lacks is on an always-applicable trait)`.
-
 ## Spelling
 
 ```rust
@@ -87,8 +80,6 @@ needs no `#![feature]` and gets no feature-gate warning.
 
 ## Modes
 
-A crate's mode (the old front end's `hir_ty::specialization_mode`; not built on the new layer):
-
 | crate says | mode | checked by | may specialize |
 |---|---|---|---|
 | `#![blaze::specialization]` | `Blaze` | blaze's subset | yes |
@@ -96,50 +87,7 @@ A crate's mode (the old front end's `hir_ty::specialization_mode`; not built on 
 | `#![feature(specialization)]` only | `Unchecked` | nothing, as rustc | yes |
 | neither | `Off` | impls of `#[blaze::specialization_trait]` traits only; an impl of a `#[rustc_specialization_trait]` trait is refused as unstable | no |
 
-## Codegen picks the impl rustc picks
-
-Neither selection nor codegen is new:
-
-- The solver prefers a specializing candidate (`packages/solve/src/assembly.rs`,
-  `filter_specialized_impls`, through `Facts::specializes`).
-- An item is looked up on the nearest ancestor that defines it (rustc's `leaf_def`).
-- A `default fn` with unsettled arguments is not inlined.
-
-The extension only widens `may_specialize` to the `Blaze` mode, so a `#![blaze::specialization]`
-crate goes through the same path as a `min_specialization` one.
-
-A program with neither the attribute nor a feature gets the same mode (`Off`) and the same
-`may_specialize` (false) as before, so its selection, MIR and objects don't change. The
-checker reports nothing for it unless it implements a `#[blaze::specialization_trait]` trait,
-which it can only do by using the extension.
-
-## Where it lives
-
-- Selection: blaze-solve (above).
-- The checker, the attribute and trait flags (`SPECIALIZATION_ALWAYS_APPLICABLE`,
-  `SPECIALIZATION_UNSAFE_MARKER`, `BLAZE_SPECIALIZATION_TRAIT`) and the mode are not on the item
-  layer yet: the attribute meets the catch-all ([extensions](extensions.md), row S).
-
-## Prior art
-
-- RFC 1210 and rust#31844, the tracking issue. rust#48538 and rust#68970 are the soundness
-  issues and the `min_specialization` PR.
-- aturon, [lifetime dispatch](https://aturon.github.io/blog/2017/07/08/lifetime-dispatch/)
-  (2017) and [sound specialization](http://aturon.github.io/tech/2018/04/05/sound-specialization/)
-  (2018).
-- withoutboats in [Shipping specialization: a story of
-  soundness](https://internals.rust-lang.org/t/shipping-specialization-a-story-of-soundness/5507/17).
-- Niko Matsakis, [always applicable
-  impls](https://smallcultfollowing.com/babysteps/blog/2018/02/09/maximally-minimal-specialization-always-applicable-impls/).
-- LWN, [the state of specialization](https://lwn.net/Articles/997444/) (2024).
-- Libraries that emulate it on stable: `zheland/try-specialize` (`TypeId` and autoref tricks,
-  limited to `'static` types) and `AldaronLau/specializer`. Both choose at run time or
-  through a type-id comparison. blaze's extension is compile-time impl selection with rustc's
-  semantics.
-
-## Not done yet
-
-- An unresolved region of the parent under rustc's rules is left a variable, not resolved
-  lexically as rustc does. Only a bound naming it can then be refused where rustc accepts. Run
-  the checker over std's crates to show there are no such false positives before this is
-  current.
+Use the [native impl ordering](../../../compiler/src/rust/types/solve/specialize.zig).
+Look up an item on the nearest ancestor that defines it. Leave a default method
+out of line until its arguments settle. Check region handling against rustc on
+the pinned standard library before enabling the extension.
