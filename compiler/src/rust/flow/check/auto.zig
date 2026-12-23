@@ -218,7 +218,7 @@ pub fn Auto(comptime Q: type) type {
                     const term = try worth.visit(try fold.erase(s.ts, try s.unbound(try fold.subst(s.ts, v.term.term(), args), v.regions)));
                     if (worth.lost or outlives.mentions(s.ts, term)) return .refused;
                 },
-                .const_has_type => {},
+                .const_has_type, .const_holds => {},
                 // A type without lifetimes outlives all of them.
                 .outlives_ty => |v| {
                     const x = try fold.subst(s.ts, v.ty, args);

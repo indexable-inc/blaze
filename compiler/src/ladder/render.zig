@@ -756,6 +756,7 @@ pub const Render = struct {
                 try r.wrapped("", x.ty, ": ");
                 try r.list(x.bounds, " + ");
             },
+            .where_const => |x| try r.wrapped("const ", x.value, ""),
             .where_outlives => |x| {
                 try r.word(x.lifetime);
                 try r.w(": ");
@@ -1207,6 +1208,7 @@ pub const Render = struct {
 };
 
 test "reduce.printed source parses back to the same tree" {
+    try roundTrip(.blaze, .both, &.{"unsafe impl<T: ?Sized> Flat for T where const { is_flat::<T>() } {}"});
     try roundTrip(.rust2024, .outline, &.{
         "#![no_std] use a::{self, b as _, c::*}; pub(in a::b) mod m { extern \"C\" { fn f(x: u8, ...); static mut S: u8; } } extern crate alloc as x;",
         "struct U; pub struct T<'a: 'b, X: ?Sized + 'a = u8, const N: usize = 3>(pub &'a X, [u8; N]) where X: Fn(u8) -> u8; #[repr(u8)] enum E { A = 1, B(u8), C { x: u8 } } union V { a: u8 }",

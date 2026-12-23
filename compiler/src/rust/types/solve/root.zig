@@ -972,6 +972,17 @@ pub fn Solver(comptime Q: type) type {
                         .owed => error.RegionObligation,
                     };
                 },
+                .const_holds => |p| {
+                    // Inside the declaring item the condition is a premise.
+                    for (ts.items(s.env)) |entry| if (entry.term() == g) return yes;
+                    const flags = ts.flags(p.value);
+                    if (flags.has_infer or flags.has_param or flags.has_placeholder) return ambiguous;
+                    const value = try @import("constant.zig").value(s.q, p.value, ts) orelse return ambiguous;
+                    const k = ts.get(value);
+                    if (k != .ct_int or k.ct_int.ty != .bool) return error.InvalidConstCondition;
+                    const x = k.ct_int;
+                    return if (x.w0 == 1 and x.w1 | x.w2 | x.w3 == 0) yes else no(g);
+                },
                 .const_has_type => |p| return switch (ts.get(p.value)) {
                     inline .ct_int, .ct_tree => |v| if (try eq(s.table, v.ty, p.ty)) yes else no(g),
                     .ct_infer => ambiguous,
