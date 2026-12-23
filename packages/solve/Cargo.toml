@@ -13,7 +13,7 @@ repository.workspace = true
 [lib]
 doctest = false
 
-# blaze's own crates only (bottom.md section 13: zero third-party crates).
+# blaze's own crates only.
 [dependencies]
 # `Vec` and `Alloc`: every column, pool and stack, in the allocator the caller names.
 blaze-own.workspace = true

@@ -218,7 +218,7 @@ impl HvVm {
     }
 
     /// Explicitly destroys the VM, surfacing any `hv_vm_destroy` failure so the caller can invoke
-    /// [`AnonymousPrivateGuestRam::leak_on_teardown_failure`] if teardown fails (per `hvbox.md`).
+    /// [`AnonymousPrivateGuestRam::leak_on_teardown_failure`] if teardown fails.
     #[blaze::noalloc(trusted = "Hypervisor.framework hv_vm_destroy C fn pointer")]
     #[blaze::nopanic(trusted = "Hypervisor.framework hv_vm_destroy C fn pointer")]
     pub fn destroy(mut self) -> Result<(), HvMacosError> {

@@ -44,7 +44,7 @@ pub mod witness;
 pub mod why_no;
 pub mod why_maybe;
 
-// The helpers' modules (solve.md, "Candidates and merging").
+// The helpers' modules.
 pub mod alias;
 pub mod async_fn;
 pub mod auto_summary;

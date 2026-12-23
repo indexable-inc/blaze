@@ -247,7 +247,7 @@ pub mod entry;
 pub mod enum_int;
 pub mod env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
-/// `ignored(err, why)`, the one counted sink (errors-must-be-handled.md).
+/// `ignored(err, why)`, the one counted sink.
 pub mod error;
 /// Who decides how a pure function is computed: `Eval` and its providers, memo points, keys.
 pub mod eval;
