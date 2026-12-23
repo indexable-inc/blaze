@@ -2,8 +2,8 @@
 
 ## Today
 
-Use the [conversion catalog](src/catalog.rs)
-and [allocator bridge](/packages/bstd/src/bridge.rs) as the starting
+Use the [conversion catalog](src/catalog.bl)
+and [allocator bridge](/packages/bstd/src/bridge.bl) as the starting
 point for a checked migration. As [bstd splits](/packages/bstd/packages.md), point each
 mapping at the package that owns the algorithm. Keep a single implementation
 for both editions.

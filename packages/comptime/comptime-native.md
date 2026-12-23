@@ -3,7 +3,7 @@
 ## Today
 
 Route every native macro and build script request through the same
-[host protocol](src/lib.rs). A separate file or
+[host protocol](src/lib.bl). A separate file or
 environment adapter could omit a failed lookup from the cache key.
 
 Compare expansions, output files and read lists across the sandbox routes.

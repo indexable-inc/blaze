@@ -176,6 +176,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .sub,
                 .mul,
                 .umulh,
+                .smulh,
                 .adds_c,
                 .subs_b,
                 .udiv,

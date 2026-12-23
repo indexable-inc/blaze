@@ -173,6 +173,14 @@ const Constants = struct {
     pub fn visit(self: *Constants, t: T) anyerror!T {
         const q = self.queue;
         if (!q.ts.flags(t).has_unevaluated) return t;
+        // This projection consumes its own constant on the worker that reads
+        // the reflected identities. Keep the body and arguments until then.
+        if (q.ts.tag(t) == .alias) {
+            const a = q.ts.get(t).alias;
+            if (a.kind == .projection) if (q.q.lang(.blaze_described)) |tr| {
+                if (q.q.parent(a.def) == tr) return t;
+            };
+        }
         if (self.depth >= 128) return error.ConstantDepth;
         self.depth += 1;
         defer self.depth -= 1;
@@ -216,7 +224,20 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .errors = &bodies.errors, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .errors = &bodies.errors, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .described = &described, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+
+// Resolve the identity on the same worker that evaluated the block. Only the
+// resulting interned type can be shared, never the evaluator’s reverse map.
+fn described(q: *DB.Worker, d: Def, args: T) @import("../types/query.zig").Error!T {
+    const queue = Queue.evaluator(q) catch return error.OutOfMemory;
+    const value = switch (try queue.constant(d, args, null)) {
+        .value => |v| v,
+        .open => return q.gap(d, "type description depends on an open parameter"),
+        .cycle => return q.fail(d, "cycle evaluating the type description"),
+        .fault => |f| return q.repeat(d, f),
+    };
+    return @import("type_info.zig").describe(queue, d, value, "");
+}
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, null);

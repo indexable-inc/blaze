@@ -69,6 +69,7 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
         .add => try code.append(allocator, enc.addReg(rd, ra, rb)),
         .sub => try code.append(allocator, enc.subReg(rd, ra, rb)),
         .umulh => try code.append(allocator, enc.umulhReg(rd, ra, rb)),
+        .smulh => try code.append(allocator, enc.smulhReg(rd, ra, rb)),
         .adds_c => {
             try code.append(allocator, enc.addsReg(SCR2, ra, rb));
             try code.append(allocator, enc.adcsReg(rd, XZR, XZR));

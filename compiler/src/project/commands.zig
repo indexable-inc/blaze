@@ -272,7 +272,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const backing = scratchBacking();
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
-    const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
+    const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
@@ -293,6 +293,19 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const planned = project.Ready.of(a, &cache, from, o);
     if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
     var ready: project.Ready = planned catch |err| switch (err) {
+        error.BuildScriptInBlaze2027 => {
+            if (how.rows) |rows| {
+                const refusal = cache.script_refusal.?;
+                if (refusal.rows.len == 0) try rows.add(.{ .file = refusal.file, .code = @errorName(err), .message = cache.clash });
+                for (refusal.rows) |row| try rows.add(.{
+                    .file = refusal.file,
+                    .line = row.line,
+                    .code = @errorName(err),
+                    .message = try std.fmt.allocPrint(a, "{s}  {s}", .{ row.directive, row.home }),
+                });
+            }
+            return err;
+        },
         // The index here may also be older than the lock file.
         error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
             // A score asks for what was published by a day, and fetches nothing.
@@ -478,6 +491,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     defer lease.release();
     const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
+        if (err == error.BuildScriptInBlaze2027) return 1;
         if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
         try notDone(a, w, "checked", dir, err);
         return 2;
@@ -783,6 +797,7 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
 pub const RunOptions = struct {
     input: ?S = null,
     output: ?Io.File = null,
+    errors: ?Io.File = null,
     /// Generated cells retain their read-only workspace.
     restricted: bool = false,
     stdin: bool = false,
@@ -953,6 +968,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         .keep = others,
         .input = if (isolated and !given.stdin) "" else given.input,
         .output = given.output,
+        .errors = given.errors,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
         .net = given.net or !others,
@@ -1152,6 +1168,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const from: From = if (lib == null and o.output == null and o.profile_map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
+        if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
         try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };

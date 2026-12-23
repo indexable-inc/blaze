@@ -57,6 +57,7 @@ comptime {
     _ = @import("codegen/aarch64/asm.zig");
     _ = @import("codegen/aarch64/enc.zig");
     _ = @import("codegen/aarch64/module.zig");
+    _ = @import("codegen/aarch64/selection.zig");
     _ = @import("codegen/aarch64/tests.zig");
     _ = @import("codegen/aarch64/tests/allocation.zig");
     _ = @import("codegen/aarch64/tests/extensions.zig");
@@ -107,8 +108,11 @@ comptime {
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/licm.zig");
+    _ = @import("ir/opt/mem2reg.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/remap.zig");
+    _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
@@ -240,6 +244,7 @@ comptime {
     _ = @import("rust/flow/states.zig");
     _ = @import("rust/flow/teardown.zig");
     _ = @import("rust/flow/validate.zig");
+    _ = @import("rust/front.zig");
     _ = @import("rust/host/apple_sdk.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
@@ -333,6 +338,7 @@ comptime {
     _ = @import("rust/package/lock.zig");
     _ = @import("rust/package/manifest.zig");
     _ = @import("rust/package/mod.zig");
+    _ = @import("rust/package/no_script.zig");
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_file.zig");
     _ = @import("rust/package/package_source.zig");

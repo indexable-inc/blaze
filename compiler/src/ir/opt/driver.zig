@@ -11,7 +11,7 @@ const Module = ssa.Module;
 const ValidateError = @import("validate.zig").ValidateError;
 const validateFuncWithScratch = @import("validate.zig").validateFuncWithScratch;
 const optimizePass = @import("pass.zig").optimizePass;
-const inlineSmallFunctionsTracked = @import("inliner.zig").inlineSmallFunctionsTracked;
+const inlineActive = @import("inliner.zig").inlineActive;
 
 pub const OptStats = struct {
     folded: u32 = 0,
@@ -141,6 +141,8 @@ fn mergeStats(total: *OptStats, s: OptStats) void {
 pub const OptLevel = enum { dev, release };
 const reuse = @import("cache.zig");
 pub const OptimizeOptions = struct {
+    /// Cache hits replace borrowed columns. Clone only misses on the worker.
+    borrowed: bool = false,
     cache: ?*reuse.Session = null,
     level: OptLevel = .release,
     jobs: u32 = 0,
@@ -254,7 +256,7 @@ pub fn runBatch(
     jobs: u32,
     pool_opt: ?*work_pool.WorkPool,
     round_key: ?reuse.Round,
-    layout: bool,
+    policy: struct { layout: bool = false, borrowed: bool = false },
 ) (if (level != null) anyerror else ValidateError)!OptStats {
     const Failure = if (level != null) anyerror else ValidateError;
 
@@ -266,6 +268,7 @@ pub fn runBatch(
         errors: []?Failure,
 
         layout_enabled: bool,
+        borrowed: bool,
         fn one(self: *@This(), i: usize, id: usize, core: *chase.CoreScratch) void {
             if (self.errors[id] != null) return;
             const f = &self.mod.functions.items[i];
@@ -275,6 +278,12 @@ pub fn runBatch(
                         self.errors[id] = err;
                         return;
                     }) return;
+                }
+                if (self.borrowed) {
+                    f.* = @import("../verify_packet.zig").cloneFunction(self.output.allocator(), f) catch |err| {
+                        self.errors[id] = err;
+                        return;
+                    };
                 }
                 if (mode == .compact) {
                     compactCopy(self.output.allocator(), f, core.allocator()) catch |err| {
@@ -319,8 +328,14 @@ pub fn runBatch(
     @memset(stats, .{});
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
-    var pack: ?reuse.Cache = if (level != null and round_key != null) try .open(arena.allocator(), round_key.?, module, layout) else null;
-    var batch = Batch{ .cache = if (pack) |*c| c else null, .mod = module, .output = .{ .child = allocator }, .stats = stats, .errors = errors, .layout_enabled = layout };
+    // Workers may replace whole functions. Freeze callee facts before cache lookup.
+    const infer_effects = level == .dev or level == .release;
+    if (infer_effects) module.callee_attrs = try @import("effects.zig").infer(arena.allocator(), module);
+    defer if (infer_effects) {
+        module.callee_attrs = &.{};
+    };
+    var pack: ?reuse.Cache = if (level != null and round_key != null) try .open(arena.allocator(), round_key.?, module, policy.layout) else null;
+    var batch = Batch{ .cache = if (pack) |*c| c else null, .mod = module, .output = .{ .child = allocator }, .stats = stats, .errors = errors, .layout_enabled = policy.layout, .borrowed = policy.borrowed };
     if (lanes == 1) {
         var core: chase.CoreScratch = undefined;
         core.init(std.heap.smp_allocator);
@@ -352,7 +367,7 @@ pub fn optimizeModule(allocator: Allocator, module: *Module) !OptStats {
 }
 
 pub fn optimizeModuleWithOptions(allocator: Allocator, module: *Module, opts: OptimizeOptions) !OptStats {
-    if (opts.level == .dev) return runBatch(.dev, allocator, module, null, opts.jobs, null, null, opts.hot_cold_layout);
+    if (opts.level == .dev) return runBatch(.dev, allocator, module, null, opts.jobs, null, null, .{ .layout = opts.hot_cold_layout, .borrowed = opts.borrowed });
     return rounds(allocator, module, opts, null);
 }
 
@@ -365,27 +380,36 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     defer if (pending == null) allocator.free(changes);
     if (pending) |p| p.* = changes;
     @memset(changes, true);
-    for (0..4) |round| {
-        if (round != 0) {
-            const before = module.functions.items.len;
-            const inlined = try inlineSmallFunctionsTracked(allocator, module, 155, changes[0..before], round == 1, if (lease) |owned| owned.pool else null);
-            // New bodies join the same parallel cleanup batch.
-            if (inlined == 0 and module.functions.items.len == before) break;
-        }
-        const modified = changes[0..module.functions.items.len];
-        // A call-free module cannot inline or specialize. Otherwise leave
-        // only the last tracked cleanup for the emitting worker.
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const team = if (lease) |owned| owned.pool else null;
+    const Work = @import("call_graph.zig").Work;
+    var work: ?Work = null;
+    var round: usize = 0;
+    while (true) : (round += 1) {
+        const funcs = module.functions.items;
+        const modified = changes[0..funcs.len];
         if (pending != null) {
-            if (round == 3) break;
-            if (round == 0) {
-                for (module.functions.items) |*f| {
-                    const ops = f.insts.items(.op);
-                    if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
-                } else break;
-            }
+            // Once all calls are gone, the emitter can own the final cleanup.
+            for (funcs) |*f| {
+                const ops = f.insts.items(.op);
+                if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
+            } else break;
         }
         const key: ?reuse.Round = if (opts.cache) |session| .{ .session = session, .index = round } else null;
-        mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, if (lease) |owned| owned.pool else null, key, opts.hot_cold_layout));
+        mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, team, key, .{ .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed }));
+        if (work) |*w| {
+            try w.refresh(scratch, funcs, modified, round == 1);
+        } else {
+            work = try Work.init(scratch, changes.len);
+        }
+        const before = funcs.len;
+        const inlined = try inlineActive(allocator, module, 155, modified, round == 0, team, &work.?);
+        // Only the first pass can introduce specialized copies. Subsequent
+        // rewrites consume caller fuel, remove pads or resolve indirect edges.
+        if (inlined == 0 and module.functions.items.len == before) break;
+        @memset(changes[before..module.functions.items.len], true);
     }
     return total;
 }

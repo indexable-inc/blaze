@@ -189,11 +189,9 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
     };
     const driver = @import("../ir/opt/driver.zig");
     if (goal == .speed) {
-        const clone = @import("../ir/verify_packet.zig").cloneFunction;
-        for (view.functions.items) |*f| f.* = try clone(a, f);
-        _ = try driver.optimizeModuleWithOptions(a, &view, .{ .cache = reuse });
+        _ = try driver.optimizeModuleWithOptions(a, &view, .{ .cache = reuse, .borrowed = true });
     } else {
-        _ = try driver.runBatch(.compact, a, &view, null, 0, null, if (reuse) |s| .{ .session = s, .index = 0 } else null, false);
+        _ = try driver.runBatch(.compact, a, &view, null, 0, null, if (reuse) |s| .{ .session = s, .index = 0 } else null, .{});
     }
     return view;
 }

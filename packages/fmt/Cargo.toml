@@ -15,7 +15,7 @@ doctest = false
 
 [[bin]]
 name = "blaze-fmt"
-path = "src/bin/blaze-fmt.rs"
+path = "src/bin/blaze-fmt.bl"
 doctest = false
 
 [dependencies]
@@ -52,7 +52,7 @@ blaze-sys.workspace = true
 test-utils.workspace = true
 # parse/lower/tests.rs: `lowered.txt`'s per-file hash, 64-bit FNV-1a of the `Debug` text.
 blaze-hash.workspace = true
-# `testing::heap()`: the tests' allocator (emitter tests, tests/format.rs), in place of `Global`.
+# `testing::heap()`: the tests' allocator (emitter tests, tests/format.bl), in place of `Global`.
 blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]

@@ -430,7 +430,14 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         }
     }
     // What follows relies on it.
-    if (@import("shapes.zig").check(v, name, start, end)) |code| return c.fault(at, code, name);
+    const shapes = @import("shapes.zig");
+    if (eq(name, "link") and shapes.hostLink(v, start, end)) {
+        if (place.node == .none or c.ast(place.buffer).tag(place.node) != .item_foreign_mod)
+            return c.fault(at, .invalid_attribute, "host symbols require an extern block");
+        for (c.options.cfg.values) |fact| {
+            if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
+        } else return c.fault(at, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
+    } else if (shapes.check(v, name, start, end)) |code| return c.fault(at, code, name);
     const transparency = word == known("rustc_macro_transparency");
     const limit = word == known("recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
     if (limit or transparency or word == known("path") or word == known("lang") or word == known("rustc_diagnostic_item") or word == known("link_name") or word == known("export_name") or word == known("link_section")) {

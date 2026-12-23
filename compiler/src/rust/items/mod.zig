@@ -265,6 +265,7 @@ pub fn Database(comptime Names: type) type {
             /// The errors that the body of a function returns, where its signature leaves them out.
             errors: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
+            described: *const fn (*Worker, Def, ty.Term) Error!ty.Ty,
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
             left: *const fn (q: *Worker, d: Def, args: ty.Term, bounds: ty.Term) A.Error!query.Answer,

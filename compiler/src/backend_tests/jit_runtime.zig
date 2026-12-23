@@ -105,10 +105,10 @@ test "MAP_JIT ADRP + ADD loads a string beyond 1.5 MiB of rodata" {
     try testing.expectEqual(@as(u64, 'Z'), try arena.call0(id));
 }
 
-test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
+test "MAP_JIT signed and unsigned high products, carry and borrow on runtime operands" {
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);
-    inline for (.{ SsaBuilder.umulh, SsaBuilder.addsC, SsaBuilder.subsB }, .{ "high", "carry", "borrow" }) |emit, name| {
+    inline for (.{ SsaBuilder.umulh, SsaBuilder.addsC, SsaBuilder.subsB, SsaBuilder.smulh }, .{ "high", "carry", "borrow", "signed_high" }) |emit, name| {
         var b = try fixture.builder(name, &.{ .u64, .u64 });
         defer b.deinit();
         const a = try b.param(0);
@@ -125,6 +125,9 @@ test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
     try testing.expectEqual(@as(u64, 0), try arena.call2(1, max, 0));
     try testing.expectEqual(@as(u64, 1), try arena.call2(2, 0, 1));
     try testing.expectEqual(@as(u64, 0), try arena.call2(2, 1, 0));
+    try testing.expectEqual(@as(u64, 1 << 62), try arena.call2(3, 1 << 63, 1 << 63));
+    try testing.expectEqual(@as(u64, max), try arena.call2(3, 1 << 63, 1));
+    try testing.expectEqual(@as(u64, 0), try arena.call2(3, max, max));
 }
 
 test "MAP_JIT Darwin close(-1) returns negative EBADF" {
