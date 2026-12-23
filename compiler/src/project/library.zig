@@ -86,6 +86,7 @@ pub const Library = struct {
     /// The library with all that earlier builds of this machine found out about it.
     pub fn load(a: A, backing: A, io: std.Io, o: graph.Options, pool: ?*WorkPool) !Library {
         const Maker = struct {
+            a: A,
             backing: A,
             io: std.Io,
             dir: S,
@@ -96,10 +97,10 @@ pub const Library = struct {
                 return library_names.read(memory, m.backing, m.io, m.dir, m.o, m.home, m.pool);
             }
             pub fn current(m: @This(), uses: Uses) !bool {
-                return uses.current(m.backing, m.io, m.home);
+                return uses.current(m.a, m.io, m.home);
             }
         };
-        const maker: Maker = .{ .backing = a, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o, .pool = pool };
+        const maker: Maker = .{ .a = a, .backing = backing, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o, .pool = pool };
         const lanes: u32 = if (pool) |p| @intCast(p.threadCount()) else 1;
         // An image is not mapped on Windows yet, so there none is written either.
         if (@import("builtin").os.tag == .windows) {
