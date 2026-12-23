@@ -49,6 +49,14 @@ pub fn isPattern(b: anytype, i: I, value: E, pat: P, look: h.Look) Error!h.Node 
 pub fn question(b: anytype, i: I, value: I, other: I) Error!h.Node {
     return branch(b, i, try b.expr(value), other);
 }
+/// Try::from_output(value?). Even inside a try block the residual leaves the function.
+pub fn widenReturn(b: anytype, i: I, value: E) Error!E {
+    const outer = b.scope.residual;
+    defer b.scope.residual = outer;
+    b.scope.residual = null;
+    const output = try b.push(i, try branch(b, i, value, .none));
+    return call(b, i, .from_output, output);
+}
 fn branch(b: anytype, i: I, value: E, other: I) Error!h.Node {
     const input = try call(b, i, .branch, value);
     const success = try temp(b, i, false);

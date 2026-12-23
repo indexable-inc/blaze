@@ -884,3 +884,41 @@ test "rust.ownership only omitted exits with known Try and unit output succeed" 
         try t.expectEqual(.missing_return_value, try check(ed, "fn f()->Exit<i32,()>{return;}" ++ old));
     }
 }
+
+test "rust.ownership a returned value widens through Try on either exit" {
+    const library = base ++
+        \\pub enum Route<B,C> { #[lang="Break"] Stop(B), #[lang="Continue"] Go(C) }
+        \\#[lang="Try"] pub trait Split {
+        \\    type Output; type Residual;
+        \\    #[lang="branch"] fn split(self)->Route<Self::Residual,Self::Output>;
+        \\    #[lang="from_output"] fn done(x:Self::Output)->Self;
+        \\}
+        \\impl<T,E> Split for Result<T,E> {
+        \\    type Output=T; type Residual=E;
+        \\    fn split(self)->Route<E,T> {
+        \\        match self { Ok(x)=>Route::Go(x), Err(e)=>Route::Stop(e) }
+        \\    }
+        \\    fn done(x:T)->Self { Ok(x) }
+        \\}
+        \\#[lang="error_union"] pub struct U<M:Members>(pub M::Repr);
+        \\pub trait Members {type Repr;}
+        \\pub enum Pair<X,Y>{First(X),Second(Y)}
+        \\impl<X,Y> Members for (X,Y){type Repr=Pair<X,Y>;}
+        \\pub trait StopWith<E> { #[lang="from_residual"] fn stop(e:E)->Self; }
+        \\impl<T> StopWith<u8> for Result<T,U<(u8,u16)>> {
+        \\    fn stop(e:u8)->Self { Err(U::<(u8,u16)>(Pair::First(e))) }
+        \\}
+        \\pub fn read(fail:bool)->Result<i32,u8> { if fail { Err(12) } else { Ok(25) } }
+        \\pub fn score(r:Result<i32,U<(u8,u16)>>)->i32 {
+        \\    match r { Ok(n)=>n, Err(u)=>match u.0 { Pair::First(e)=>e as i32, Pair::Second(_)=>0 } }
+        \\}
+    ;
+    const source = imports ++
+        \\fn get(fail:bool)->Result<i32,u8|u16> {
+        \\    if fail { return read(true); }
+        \\    read(false)
+        \\}
+        \\fn f()->i32 { score(get(true)) + score(get(false)) }
+    ++ entry;
+    try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
+}

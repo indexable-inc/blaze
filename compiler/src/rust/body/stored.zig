@@ -450,13 +450,13 @@ pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Che
     const home = q.db.crates[d.crate];
     q.whole(d);
     const h = try a.create(hir.Body);
-    // Each retry replaces one format call permanently. Rebuild before checking
-    // its operands so unused formatting obligations never enter the solver.
+    // Each retry fixes at least one source site. Check the expansion from scratch
+    // so only the chosen calls leave obligations.
     var choices: lowering.Choices = .{};
     while (true) {
         choices.pending.clearRetainingCapacity();
         h.* = try lowering.lowerWithChoices(a, home, d, home.symbols, &choices);
-        const result = checking.checkWithChoices(a, ts, q, h, solved, if (choices.pending.count() == 0) null else &choices) catch |err| {
+        const result = checking.checkWithChoices(a, ts, q, h, solved, &choices) catch |err| {
             if (err == error.RelowerBody) continue;
             return err;
         };

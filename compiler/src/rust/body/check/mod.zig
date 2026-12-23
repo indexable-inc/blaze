@@ -313,6 +313,7 @@ pub fn Context(comptime Q: type) type {
             // A hint from a declared type has to show its parts.
             c.output = try calls.normalized(c, c.output);
             if (c.leaving) |l| c.output = try l.open(c, c.output);
+            const before = if (c.choices) |choices| choices.widen.count() else 0;
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
                 if (!clause.ensures) {
@@ -331,6 +332,7 @@ pub fn Context(comptime Q: type) type {
                 if (!try types.relate.eq(&c.table, actual, sig)) return c.fault(e, .mismatched_types, actual, sig);
             }
             _ = try c.expr(c.b.value, c.output);
+            if (c.choices) |choices| if (choices.widen.count() != before) return error.RelowerBody;
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
                 const x = c.table.shallow(v);
@@ -824,7 +826,54 @@ pub fn Context(comptime Q: type) type {
             if (c.leaving) |l| if (l.takes(c, e, expected)) return l.value(c, e);
             const value = try c.hinted(e, expected);
             const to = expected orelse return c.table.shallow(value);
+            if (value != to and to == c.output and try c.widenReturn(e, value, to)) return to;
             return ops.coerce(c, e, value, to) catch |err| if (c.tolerates(err)) .err else err;
+        }
+        /// Follow only tails and branch results. A local or argument can have the
+        /// function's output type without being returned.
+        fn returned(c: *const C, value: E) bool {
+            const body = c.success_body orelse return false;
+            var child = value;
+            var depth = c.depth;
+            while (child != body) {
+                if (depth == 0) return false;
+                depth -= 1;
+                const parent = c.stack[depth];
+                const node = c.b.exprs[@backingInt(parent)];
+                if (node == .return_) return node.return_.unwrap() == child;
+                if (node == .block) {
+                    if (node.block.tail.unwrap() != child) return false;
+                } else if (node == .if_) {
+                    if (node.if_.then != child and node.if_.else_.unwrap() != child) return false;
+                } else if (node == .match) {
+                    for (c.b.list(node.match.arms)) |arm| {
+                        if (arm.body == child) break;
+                    } else return false;
+                } else return false;
+                child = parent;
+            }
+            return true;
+        }
+        fn widenReturn(c: *C, e: E, value: T, to: T) !bool {
+            const choices = c.choices orelse return false;
+            const origin = c.b.expr_origins[@backingInt(e)];
+            if (c.b.editionAt(origin) != .blaze2027) return false;
+            const dst = c.ts.get(to);
+            if (dst != .adt or dst.adt.def != @import("../../items/error_set.zig").result(c.q)) return false;
+            const src = c.ts.get(try c.table.resolve(value));
+            if (src != .adt or src.adt.def != dst.adt.def) return false;
+            const from = c.ts.items(src.adt.args);
+            const into = c.ts.items(dst.adt.args);
+            if (from.len != 2 or into.len != 2) return false;
+            const set = c.q.lang(.error_union) orelse return false;
+            if (try @import("../../types/unions.zig").injection(c.ts, set, into[1].term(), from[1].term()) == null) return false;
+            if (!c.returned(e)) return false;
+            const tr = c.q.lang(.Try) orelse return false;
+            if (c.q.parent(c.q.lang(.branch) orelse return false) != tr or
+                c.q.parent(c.q.lang(.from_output) orelse return false) != tr) return false;
+            if (!try types.relate.eq(&c.table, from[0].term(), into[0].term())) return false;
+            // The next pass checks Try and FromResidual on the expanded calls.
+            return !(try choices.widen.getOrPut(c.a, origin.place)).found_existing;
         }
         pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.depth >= nesting.limit) return error.BodyDepth;

@@ -60,6 +60,7 @@ pub const Choices = struct {
     const Site = struct { literal: Place, operands: Place };
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
+    widen: IdMap(Place, void) = .empty,
 };
 
 pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*Choices) Error!h.Body {
@@ -804,6 +805,12 @@ fn Builder(comptime Names: type) type {
             if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
+            const value = try b.expressionInner(i, condition);
+            if (b.choices) |choices| if (choices.widen.contains(b.placeOf(i)))
+                return sugar.widenReturn(b, i, value);
+            return value;
+        }
+        fn expressionInner(b: *B, i: I, condition: bool) Error!E {
             const tr = b.tree();
             const node: h.Node = switch (tr.get(i)) {
                 .lazy_body => return error.LazyBody,
