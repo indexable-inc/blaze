@@ -174,7 +174,20 @@ pub const Cell = struct {
                 return error.InvalidBody;
             }
         }
-        b.* = try @import("../flow/drops/tidy.zig").tidy(a, b.*);
+        const tidy = @import("../flow/drops/tidy.zig");
+        b.* = try tidy.tidy(a, b.*);
+        // Keep local numbers stable without reserving stack space for arrays
+        // or loading addresses for bindings used only in earlier cells.
+        const uses = try tidy.mentions(a, b.*);
+        const locals = try a.dupe(g.LocalInfo, b.locals);
+        const slots = try q.a.dupe(?u32, c.slots[0..locals.len]);
+        for (locals, slots, uses, 0..) |*local, *slot, count, i| {
+            if (i <= b.args or count != 0) continue;
+            local.ty = .unit;
+            slot.* = null;
+        }
+        b.locals = locals;
+        c.slots = slots;
         for (b.blocks) |block| {
             if (block.terminator != .call) continue;
             const callee = block.terminator.call.callee;
