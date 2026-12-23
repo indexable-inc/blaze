@@ -1,4 +1,4 @@
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::{
@@ -316,6 +316,29 @@ fn conformance_os_fs_native_temp_dir(cx: &Cx) using fs: Fs {
 }
 
 type SmokeError = blaze_sim::Report<FsError>;
+
+fn missing_file() -> Result<(), SmokeError> {
+    let missing: Result<(), FsError> = Err(FsError::NotFound);
+    missing?;
+    Ok(())
+}
+
+fn read_missing_file() -> Result<(), SmokeError> {
+    missing_file()?;
+    Ok(())
+}
+
+#[test]
+fn a_report_keeps_the_cause_and_the_path_out() {
+    let report = read_missing_file().expect_err("missing file");
+    assert_eq!(report.cause, FsError::NotFound);
+    let text = report.to_string();
+    let first = text.find("at missing_file (").expect("inner frame");
+    let second = text.find("at read_missing_file (").expect("outer frame");
+    assert!(first < second);
+    assert!(text[first..second].contains("vfs_tests.bl:"));
+    assert!(text[second..].contains("vfs_tests.bl:"));
+}
 
 // Exercise file rename on a clean disk. The native case covers directory rename.
 #[blaze_runtime::test(without(Crashes, IoFailures, Delays))]
