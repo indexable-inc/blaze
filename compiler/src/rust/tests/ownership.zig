@@ -726,12 +726,14 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
         .{ "while let 1=D(&raw mut n,1).1 {n=digit(n,2);break;}", 21, 21, 12 },
         .{ "let 0=D(&raw mut n,1).1 else {return digit(n,2);};", 12, 12, 12 },
         .{ "match D(&raw mut n,1).1 {1=>{if let 2=D(&raw mut n,2).1 {n=digit(n,3);}},_=>{}}", 321, 321, 123 },
-        .{ "dep::choose!(D(&raw mut n,1).1,{n=digit(n,2);});", 21, 21, 21 },
     }) |row| {
         inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }, .{ row[1], row[2], row[3] }) |edition, want| {
             rows.check(programs.expectAcross(library, start ++ row[0] ++ end, .{ .rust2024, edition }, want));
         }
     }
+    const call = start ++ "dep::choose!(D(&raw mut n,1).1,{n=digit(n,2);});" ++ end;
+    inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024 }) |edition| rows.check(programs.expectAcross(library, call, .{ .rust2024, edition }, 21));
+    try std.testing.expectError(error.NameFault, programs.expectAcross(library, call, .{ .rust2024, .blaze2027 }, 21));
     inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }) |edition| {
         const mode = comptime if (edition == .blaze2027) "move " else "";
         rows.check(programs.expectAcross(library, start ++ "for x in " ++ mode ++ "one(&D(&raw mut n,1)) {n=digit(n,sum(x,1));}" ++ end, .{ .rust2024, edition }, if (edition == .blaze2027) 12 else 21));
@@ -794,7 +796,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\    let x = 4;
         \\    if print(f"{x}") != 4 { return 2; }
         \\    let id = Id(32);
-        \\    let answer = sql(f"id={id} and n={x + 1:>4}");
+        \\    let answer = sql(f"id={id} and n={x | 1:>4}");
         \\    sum(answer, id.0 - 32)
         \\}
         \\
@@ -819,7 +821,7 @@ test "rust.ownership a code argument runs once and exposes its expression" {
     const src = imports ++
         \\fn f()->i32 {
         \\    let mut x = 0;
-        \\    if !once({ x += 1; true }) { return 1; }
+        \\    if !once({ x ^= 1; true }) { return 1; }
         \\    if verify(x == 1) { 37 } else { 2 }
         \\}
         \\
@@ -830,7 +832,7 @@ test "rust.ownership a code argument runs once and exposes its expression" {
 test "rust.ownership omitted exits call the user's Try implementation" {
     var rows: programs.Rows = .{};
     const check =
-        \\    done(0).0 + done(1).0 + done(2).0 + extra().0
+        \\    sum(sum(done(0).0, done(1).0), sum(done(2).0, extra().0))
         \\}
     ;
     runPair(&rows, .{

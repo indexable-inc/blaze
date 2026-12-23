@@ -571,9 +571,10 @@ test "rust.builtin 3293 supplied derives allow intervening helpers without repla
 
 test "rust.builtin every derive keeps Rust method and pattern syntax on holders and values" {
     const fixture = struct {
-        fn read(a: std.mem.Allocator, _: Str) !Str {
+        /// The macros and what they name, then the items. Blaze 2027 has no macros of its own, so there they are two crates.
+        fn read(a: std.mem.Allocator, file: Str) !Str {
             var out: Bytes = .empty;
-            try out.appendSlice(a,
+            if (!std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
                 \\#[lang="sized"] trait Size {}
                 \\#[lang="unsize"] trait Widen<T:?Size> {}
                 \\#[lang="coerce_pointee_validated"] trait Validated {}
@@ -603,11 +604,15 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
                 \\    fn record(x:&Self,s:&str,n:&[&str],xs:&[&dyn Show])->Result {Result}
                 \\}
             );
-            inline for (comptime std.enums.values(Key)) |key| {
-                const name = @tagName(key);
-                try out.print(a, "#[rustc_builtin_macro({s}{s})] pub macro D{s}($t:item){{}}", .{ name, if (key == .CoerceShared) ",attributes(coerce_shared)" else "", name });
+            if (!std.mem.eql(u8, file, "items.rs")) {
+                inline for (comptime std.enums.values(Key)) |key| {
+                    const name = @tagName(key);
+                    try out.print(a, "#[rustc_builtin_macro({s}{s})] pub macro D{s}($t:item){{}}", .{ name, if (key == .CoerceShared) ",attributes(coerce_shared)" else "", name });
+                }
             }
+            if (std.mem.eql(u8, file, "macros.rs")) return out.items;
             const derives = "#[derive(DClone,DCopy,DPartialEq,DEq,DDefault,DOrd,DPartialOrd,DHash,DDebug,DConstParamTy,DFrom,DReborrow,DCoerceShared)] #[coerce_shared(Target<u8>)]";
+            if (std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a, "use core::*; ");
             try out.appendSlice(a, "struct Target<T>(T);" ++ derives ++ "struct Value(u8);" ++ derives ++ "struct Holder(&str);" ++
                 \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ptr<T:?Size>(*const T);
                 \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ref<T:?Size>(&T);
@@ -624,7 +629,10 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
         defer syms.deinit();
-        const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = edition });
+        const build = @import("../crate.zig").build;
+        const apart = edition == .blaze2027;
+        const macros = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "macros.rs", .read = fixture.read, .edition = .rust2024 });
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{} });
         for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
         try t.expectEqual(0, c.faults().len);
         const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;

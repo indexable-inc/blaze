@@ -23,37 +23,10 @@ about: compiler
 seen: 2026-12-21
 Any stderr triggers it. Trust the exit code and "Build Summary".
 
-## All Rust backends compile from LIR through one interface
-about: crates/blaze-emit, crates/blaze-tier
-holds: crates/blaze-tier/src/seam.rs has `Reference`
-Reference = oracle. Fast = baseline. Optimizer = AArch64 and x86-64 default.
-Selector refusal returns an error. No silent fallback.
-
-## The store core does no I/O, so simulation runs the real code
-about: crates/blaze-cas
-holds: crates/blaze-cas/src/plain/core.rs has `merge_holds_most`
-It emits effects and accepts completions. Compaction keeps eight bytes per surviving record in memory.
-
-## blaze-cli has a binary target and no library
-about: crates/blaze-cli
-holds: crates/blaze-cli/Cargo.toml has `[[bin]]`
-holds: crates/blaze-cli/Cargo.toml lacks `[lib]`
-Test it with `--bin blaze`, never `--lib`.
-
-## Effects are five words computed bottom-up
-about: crates/blaze-effects
-holds: crates/blaze-effects/src/lib.rs has `check_declared`
-panic, alloc, block, diverge, state. `state` comes from primitives such as a shared-to-mut cast, not from type names.
-
 ## Linear values must be handed over on every normal path
 about: crates/blaze-flow, crates/blaze-ladder
 holds: docs/plan/design/linear.md has `#[blaze::consumes]`
 Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
-
-## The status line is drawn from pure data
-about: crates/blaze-screen
-holds: crates/blaze-screen/src/lib.rs has `no_std`
-Drivers pass in the clock and write the bytes. Change this crate instead of printing from an engine stage.
 
 ## New internal crates may not use Rust's std
 holds: Cargo.toml has `std = "bstd"`
@@ -76,11 +49,6 @@ about: crates/blaze-lir/src/simplify
 holds: crates/blaze-lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
 `val_map[old]` can still be empty. Use that function; never leave a zero operand.
 
-## Export-only LIR is stored under its own key
-about: crates/blaze-cli/src/build
-holds: crates/blaze-cli/src/build/walk_cache.rs has `lir_stub_ptr_key`
-So `run` and `test` never load a stub. A missing payload at link time is an error, not a re-lower.
-
 ## macOS binaries need chained fixups
 about: crates/blaze-launcher
 holds: .cargo/config.toml has `fixup_chains`
@@ -100,16 +68,6 @@ holds: docs/plan/design/body-store.md has `Would stored instances be found by ot
 Across 53 related crates, sharing by crate key would save 7–10% of instructions. Different
 features and versions prevent most hits. Target same-root rebuilds. Instances independent
 of root items account for 85% of instructions.
-
-## Fetching published records is off unless asked for
-about: crates/blaze-remote
-holds: crates/blaze-cli/src/store/take.rs has `FRESH_NS`
-`--origin` with `--origin-key` turns it on. Signatures are checked once before workers start.
-
-## HTTP/3 serves anonymous public reads only
-about: crates/blaze-http/src/h3
-holds: crates/blaze-remote/src/http3.rs has `Routed`
-Signed requests stay on HTTP/1.1. A failed QUIC handshake is an error naming the host.
 
 ## rustc_lexer is overwritten on every toolchain bump
 about: crates/rustc_lexer

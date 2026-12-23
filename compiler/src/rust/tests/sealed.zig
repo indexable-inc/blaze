@@ -139,7 +139,9 @@ test "rust.sealed Rust 2021 field privacy survives macro expansion at either cal
         const pair: Pair = .{ .dep = old, .from = .rust2021, .to = to };
         try pair.check("fn f(x: dep::X) -> usize { x.shown }", null, null);
         try pair.check("fn f(x: dep::X) -> usize { x.hidden }", .private, null);
-        try pair.check("fn f(x: dep::X) -> usize { dep::hidden!(x) }", .private, null);
+        const call = "fn f(x: dep::X) -> usize { dep::hidden!(x) }";
+        // Blaze 2027 refuses the call before it expands.
+        if (to == .rust2021) try pair.check(call, .private, null) else try t.expectError(error.NameFault, pair.check(call, null, null));
     }
 }
 
