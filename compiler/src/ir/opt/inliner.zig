@@ -565,8 +565,24 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
         pending |= targets & ~seen;
         seen |= targets;
     }
-    if (@popCount(seen) != blocks.len) return null;
+    // Without a return edge the caller's continuation has no replacement value.
+    if (returns == 0 or @popCount(seen) != blocks.len) return null;
     return graph;
+}
+
+test "inliner leaves a divergent callee without a return edge out of the caller" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var b = try ssa.SsaBuilder.init(arena.allocator(), "spin", &.{}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const repeat = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.jump(repeat);
+    b.switchToBlock(repeat);
+    try b.jump(repeat);
+    var spin = try b.finish();
+    try std.testing.expect(classify(&spin, 0) == null);
 }
 
 pub const BlockMap = struct {

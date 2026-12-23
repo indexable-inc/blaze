@@ -58,7 +58,7 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
     defer arena.deinit();
     const scratch = arena.allocator();
     var requests: std.ArrayList(mono.Root) = .empty;
-    try requests.append(scratch, .{ .name = "kernel", .scalar = if (tensor) .f32 else .u32, .arity = if (tensor) null else 1 });
+    try requests.append(scratch, .{ .name = "kernel", .signature = .{ .uniform = .{ .scalar = if (tensor) .f32 else .u32, .arity = if (tensor) null else 1 } } });
     var bindings: std.ArrayList(ane.mil.Binding) = .empty;
     var roots: std.ArrayList(ssa.FnId) = .empty;
     for (flags) |flag| {
@@ -66,7 +66,7 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
             const split = std.mem.indexOfScalar(u8, flag, ':') orelse return error.InvalidBinding;
             const op = std.meta.stringToEnum(@FieldType(ane.mil.Binding, "op"), flag[7..split]) orelse return error.InvalidBinding;
             const target = std.math.cast(ssa.FnId, requests.items.len) orelse return error.TooManyBindings;
-            try requests.append(scratch, .{ .name = flag[split + 1 ..], .scalar = .f32, .arity = if (op == .matmul or op == .maximum) 2 else 1 });
+            try requests.append(scratch, .{ .name = flag[split + 1 ..], .signature = .{ .uniform = .{ .scalar = .f32, .arity = if (op == .matmul or op == .maximum) 2 else 1 } } });
             try roots.append(scratch, target);
             try bindings.append(scratch, .{ .callee = target, .op = op });
         }

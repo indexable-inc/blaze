@@ -87,7 +87,7 @@ impl<S: Source, P: Checks<S>, F: Fn(&S::Row) -> bool> Checks<S> for Then<P, F> {
 }
 
 pub struct Query<S, P = All> {
-    source: S,
+    pub(crate) source: S,
     tests: P,
 }
 impl<S: Source> Query<S> {
@@ -117,8 +117,23 @@ impl<S: Source, P: Checks<S>> Query<S, P> {
         self.tests.explain(&mut out, ROW);
         out
     }
-    fn drive(self, emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
+    /// Stream matching rows until the consumer returns false.
+    pub fn drive(self, emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
         self.source.scan(&self.tests, &Cell::new(None), emit)
+    }
+    pub(crate) fn try_drive(
+        self,
+        mut emit: impl FnMut(S::Row) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let mut result = Ok(());
+        self.drive(|row| match emit(row) {
+            Ok(more) => more,
+            Err(error) => {
+                result = Err(error);
+                false
+            }
+        })?;
+        result
     }
     pub fn run(self) -> Result<Vec<S::Row>, Error> {
         let mut rows = Vec::new();
@@ -286,5 +301,32 @@ mod tests {
             })
             .unwrap();
         assert_eq!(emitted, ["5"]);
+    }
+}
+
+/// File operations must use the disk that supplied the rows, even after sorting.
+pub trait FileSource: Source<Row = crate::files::File> {
+    type Disk: crate::files::Disk + Clone;
+    fn disk(&self) -> Self::Disk;
+}
+
+impl<D: crate::files::Disk + Clone> FileSource for crate::files::Files<D> {
+    type Disk = D;
+    fn disk(&self) -> D {
+        self.disk.clone()
+    }
+}
+
+impl<S: FileSource, P: Checks<S>> FileSource for Limited<S, P> {
+    type Disk = S::Disk;
+    fn disk(&self) -> S::Disk {
+        self.0.source.disk()
+    }
+}
+
+impl<S: FileSource, P: Checks<S>, K: Ord, F: Fn(&S::Row) -> K> FileSource for Sorted<S, P, F> {
+    type Disk = S::Disk;
+    fn disk(&self) -> S::Disk {
+        self.input.source.disk()
     }
 }

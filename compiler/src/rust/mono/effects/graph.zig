@@ -13,12 +13,17 @@ pub fn settle(Bits: type, a: A, starts: []const usize, edges: []const u32, local
 
 pub fn settleMasked(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits, trusted: ?[]const Bits) ![]Bits {
     const n = local.len;
+    // Trust in all that a vertex does not do by itself ends every path there, so no cycle goes through it.
+    const ends = try a.alloc(bool, n);
+    for (ends, local, 0..) |*end, own, v| end.* = if (trusted) |m| m[v] | own == std.math.maxInt(Bits) else false;
     const rev = try a.alloc(usize, n + 1);
     @memset(rev, 0);
-    for (edges) |to| rev[to] += 1;
+    for (0..n) |i| if (!ends[i]) for (edges[starts[i]..starts[i + 1]]) |to| {
+        rev[to] += 1;
+    };
     for (1..n + 1) |i| rev[i] += rev[i - 1];
     const callers = try a.alloc(u32, edges.len);
-    for (0..n) |i| for (edges[starts[i]..starts[i + 1]]) |to| {
+    for (0..n) |i| if (!ends[i]) for (edges[starts[i]..starts[i + 1]]) |to| {
         rev[to] -= 1;
         callers[rev[to]] = @intCast(i);
     };
@@ -64,7 +69,7 @@ pub fn settleMasked(Bits: type, a: A, starts: []const usize, edges: []const u32,
             const v = stack[i];
             if (trusted) |m| masked = masked or m[v] != 0;
             summary |= local[v];
-            for (edges[starts[v]..starts[v + 1]]) |next| {
+            if (!ends[v]) for (edges[starts[v]..starts[v + 1]]) |next| {
                 if (next == v) recursive = true;
                 if (!seen[next]) {
                     summary |= rows[next];
@@ -73,7 +78,7 @@ pub fn settleMasked(Bits: type, a: A, starts: []const usize, edges: []const u32,
                 seen[next] = false;
                 stack[count] = next;
                 count += 1;
-            }
+            };
         }
         for (stack[0..count]) |v| {
             if (recursive or count > 1) local[v] |= cycle;
