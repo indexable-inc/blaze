@@ -12,16 +12,16 @@ So the session answers with data, and text is made last, by the one who knows th
 
 | Layer | Knows | Does not know | Where |
 |---|---|---|---|
-| 1. Session | code, values, grants, undo | who asks, tokens, text for a reader | `compiler/`, started as `blaze session`. Types and client: `crates/blaze-session` |
+| 1. Session | code, values, grants, undo | who asks, tokens, text for a reader | `compiler/`, started as `blaze session`. Types and client: `packages/session` |
 | 2. Transport | how bytes travel: pipe, socket, MCP | what a cell or an event means | one small package each |
-| 3. View | one reader: its budget, its tokenizer, what it was told | how code runs. It cannot run anything | `crates/blaze-view` |
+| 3. View | one reader: its budget, its tokenizer, what it was told | how code runs. It cannot run anything | `packages/view` |
 | 4. Agent loop | a model, a task, when to stop | how a session or a view works inside | an application, such as the harness |
 
 A layer uses only those before it in this table. A person's terminal is one more view. A session can have several readers, each with a view of its own.
 
 ## What a session says
 
-A cell gives a list of [events](../../../crates/blaze-session/src/event.rs), in order, while it runs. There is no other answer: what is not an event, no reader can
+A cell gives a list of [events](../../../packages/session/src/event.rs), in order, while it runs. There is no other answer: what is not an event, no reader can
 learn. Between processes an event is one line of JSON. The types in that file are the only definition. The compiler's side is tested against samples that they write.
 
 An event says what happened, not how to put it. An error has its code, its place, and its fixes with what each leads to. A refusal has the call that was
@@ -37,7 +37,7 @@ trait Describe {
 }
 ```
 
-A [`Sample`](../../../crates/blaze-session/src/sample.rs) is a tree of lists, records, texts and numbers that knows how much it left out. Every struct and enum has it by itself, field by
+A [`Sample`](../../../packages/session/src/sample.rs) is a tree of lists, records, texts and numbers that knows how much it left out. Every struct and enum has it by itself, field by
 field. A type may write its own. A type that can offer nothing is `Opaque`, with its name.
 
 - To describe a value never changes it, never reads a file, and costs time by what was asked and not by its size. A query that has not run says that.
