@@ -1,20 +1,25 @@
-//! The [`Document`]: one node per table, array and value, in columns, each with the byte range
-//! of its key and of itself in the text.
+//! The [`Document`]: one node per table, array and value, each with the byte range of its key
+//! and of itself in the text.
 //!
-//! The node columns (an `Soa`) are what a lookup and a walk read: a node's kind, its parent,
-//! its first and last child and next sibling (children in the order the text names them), its
-//! key as a range of the text or of the arena (a quoted key with escapes is decoded there), its
-//! key's and its own byte range, and one word of payload (an integer's or a float's bits, a
-//! bool, a decoded string's range in the arena, a datetime's index, a section's body end).
+//! A node has its kind, its parent, its first and last child and next sibling (children in the
+//! order the text names them), its key as a range of the text or of the arena (a quoted key with
+//! escapes is decoded there), its key's and its own byte range, and one word of payload (an
+//! integer's or a float's bits, a bool, a string's range in the text or in the arena, a
+//! datetime's index, a section's body end).
 
 use core::{alloc::Allocator, fmt, ops::Range};
 
-use blaze_own::cap::{CompactString, CompactVec, Soa};
-use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, Int};
+use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::{Alloc, AllocFailure, Brand, BrandedAlloc, DropWith, Erased, Int};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
+
+use crate::names::Names;
 
 /// No node: the end of a chain.
 pub(crate) const NONE: u32 = u32::MAX;
+
+/// The most keys of a table that a lookup walks over.
+const MOST_WALKED: u32 = 16;
 
 /// What a node is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,9 +131,13 @@ pub(crate) fn narrow(n: usize) -> u32 {
     n.truncate_to::<u32>()
 }
 
+/// A table, array or value: a cache line, for a reader wants most of one at a time.
+#[derive(Clone, Copy)]
 pub(crate) struct Node {
     pub(crate) kind: Kind,
     pub(crate) origin: Origin,
+    /// Whether a string's payload is a range of the arena, or else of the text.
+    pub(crate) decoded: bool,
     pub(crate) parent: u32,
     pub(crate) key: Text,
     pub(crate) key_span: Span,
@@ -140,33 +149,19 @@ pub(crate) struct Node {
     pub(crate) next_sibling: u32,
 }
 
-pub(crate) struct NodeRef<'a> {
-    pub(crate) kind: &'a Kind,
-    pub(crate) origin: &'a Origin,
-    pub(crate) parent: &'a u32,
-    pub(crate) key: &'a Text,
-    pub(crate) key_span: &'a Span,
-    pub(crate) span: &'a Span,
-    pub(crate) payload: &'a u64,
-    pub(crate) first_child: &'a u32,
-    pub(crate) last_child: &'a u32,
-    pub(crate) child_count: &'a u32,
-    pub(crate) next_sibling: &'a u32,
-}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Node>() == 64);
 
 /// Keep allocator identity invariant across growth and document teardown.
 #[blaze::linear]
 pub(crate) struct Nodes<'id> {
-    rows: Soa<(Kind, Origin, u32, Text, Span, Span, u64, u32, u32, u32, u32)>,
+    rows: CompactVec<Node>,
     _brand: Brand<'id>,
 }
 
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Nodes<'_>>() == 16);
-
 impl<'id> Nodes<'id> {
     pub(crate) fn new(brand: Brand<'id>) -> Self {
-        Self { rows: Soa::new(), _brand: brand }
+        Self { rows: CompactVec::new(), _brand: brand }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -175,48 +170,15 @@ impl<'id> Nodes<'id> {
 
     pub(crate) fn try_push<A: Allocator>(&mut self, owner: &BrandedAlloc<'id, A>, node: Node) -> Result<(), AllocFailure> {
         let erased = Erased::new(owner.alloc());
-        let Node { kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling } = node;
-        with alloc = erased.handle() {
-            self.rows.try_push((kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling))
-                .map_err(|refused| refused.why)
-        }
+        with alloc = erased.handle() { self.rows.try_push(node).map_err(|refused| refused.why) }
     }
 
-    pub(crate) fn get(&self, index: usize) -> Option<NodeRef<'_>> {
-        let (kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling) = self.rows.get(index)?;
-        Some(NodeRef { kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling })
+    pub(crate) fn get(&self, index: usize) -> Option<&Node> {
+        self.rows.as_slice().get(index)
     }
 
-    fn next_siblings(&self) -> &[u32] {
-        self.rows.column::<10>()
-    }
-
-    pub(crate) fn origins_mut(&mut self) -> &mut [Origin] {
-        self.rows.column_mut::<1>()
-    }
-
-    pub(crate) fn spans_mut(&mut self) -> &mut [Span] {
-        self.rows.column_mut::<5>()
-    }
-
-    pub(crate) fn payloads_mut(&mut self) -> &mut [u64] {
-        self.rows.column_mut::<6>()
-    }
-
-    pub(crate) fn first_children_mut(&mut self) -> &mut [u32] {
-        self.rows.column_mut::<7>()
-    }
-
-    pub(crate) fn last_children_mut(&mut self) -> &mut [u32] {
-        self.rows.column_mut::<8>()
-    }
-
-    pub(crate) fn child_counts_mut(&mut self) -> &mut [u32] {
-        self.rows.column_mut::<9>()
-    }
-
-    pub(crate) fn next_siblings_mut(&mut self) -> &mut [u32] {
-        self.rows.column_mut::<10>()
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Node> {
+        self.rows.as_mut_slice().get_mut(index)
     }
 }
 
@@ -306,8 +268,8 @@ pub struct Document<'t, 'id> {
     pub(crate) nodes: Nodes<'id>,
     pub(crate) arena: CompactString,
     pub(crate) datetimes: CompactVec<Datetime>,
-    /// Keyed nodes in sorted runs, largest first, one run for each set bit of the length.
-    pub(crate) index: CompactVec<u32>,
+    /// The nodes that a table of more than [`MOST_WALKED`] keys names, by table and key.
+    pub(crate) names: Names,
 }
 
 impl<'t, 'id> Document<'t, 'id> {
@@ -330,17 +292,17 @@ impl<'t, 'id> Document<'t, 'id> {
         self.nodes.len() <= 1
     }
 
-    /// Frees the document's node columns, key index, string arena, and datetimes in `alloc`.
+    /// Frees the document's nodes, names, string arena, and datetimes in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
-            let Document { text: _text, nodes, arena, datetimes, index } = self;
+            let Document { text: _text, nodes, arena, datetimes, names } = self;
             let Nodes { rows, _brand } = nodes;
             rows.free();
             arena.free();
             datetimes.free();
-            index.free();
+            names.free();
         }
     }
 
@@ -348,43 +310,39 @@ impl<'t, 'id> Document<'t, 'id> {
         text.resolve(self.text, self.arena.as_str())
     }
 
-    fn order<'a>(nodes: &'a Nodes<'id>, source: &'a str, arena: &'a str, id: u32) -> Option<(u32, usize, &'a str)> {
-        let node = nodes.get(widen(id))?;
-        let key = node.key.resolve(source, arena);
-        Some((*node.parent, key.len(), key))
-    }
-
-    pub(crate) fn sort_new_run(&mut self) -> Option<()> {
-        // A binary carry combines only the trailing runs. Each ID participates
-        // at most once per size, and document sibling order never changes.
-        let end = self.index.len();
-        let start = end & end.checked_sub(1)?;
-        let nodes = &self.nodes;
-        let source = self.text;
-        let arena = self.arena.as_str();
-        let run = self.index.as_mut_slice().get_mut(start..)?;
-        run.sort_unstable_by_key(|&id| Self::order(nodes, source, arena, id));
-        Some(())
-    }
-
-    /// Share the parser's duplicate index with readers and batches of edits.
+    /// The node that `parent` names `key`: by a walk over a table of a few keys, as nearly all
+    /// are, and by hash in a wider one.
     pub(crate) fn child(&self, parent: u32, key: &str) -> Option<u32> {
-        let wanted = Some((parent, key.len(), key));
-        let nodes = &self.nodes;
-        let source = self.text;
-        let arena = self.arena.as_str();
-        let ids = self.index.as_slice();
-        let mut end = ids.len();
-        while end != 0 {
-            let start = end & (end - 1);
-            let run = ids.get(start..end)?;
-            let slot = run.binary_search_by_key(&wanted, |&id| Self::order(nodes, source, arena, id));
-            if let Ok(i) = slot {
-                return run.get(i).copied();
+        let table = self.nodes.get(widen(parent))?;
+        if table.child_count > MOST_WALKED {
+            return self.names.find(self.names.hash(parent, key), |id| {
+                self.nodes.get(widen(id)).is_some_and(|node| node.parent == parent && self.text_of(node.key) == key)
+            });
+        }
+        let mut at = table.first_child;
+        while let Some(node) = self.nodes.get(widen(at)) {
+            if self.text_of(node.key) == key {
+                return Some(at);
             }
-            end = start;
+            at = node.next_sibling;
         }
         None
+    }
+
+    /// Puts the last child of table `parent` into the names, and all the others with it when the
+    /// table stops being one to walk.
+    pub(crate) fn try_name(&mut self, parent: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let Some(table) = self.nodes.get(widen(parent)) else { return Ok(()) };
+        if table.child_count <= MOST_WALKED {
+            return Ok(());
+        }
+        let mut at = if table.child_count == MOST_WALKED + 1 { table.first_child } else { table.last_child };
+        while let Some(node) = self.nodes.get(widen(at)) {
+            let hash = self.names.hash(parent, node.key.resolve(self.text, self.arena.as_str()));
+            self.names.try_insert(hash, at)?;
+            at = node.next_sibling;
+        }
+        Ok(())
     }
 }
 
@@ -403,18 +361,19 @@ pub struct Item<'d, 't, 'id> {
     pub(crate) id: u32,
 }
 
-const EMPTY_ROOT: NodeRef<'static> = NodeRef {
-    kind: &Kind::Table,
-    origin: &Origin::Header,
-    parent: &NONE,
-    key: &Text::EMPTY,
-    key_span: &Span { start: 0, end: 0 },
-    span: &Span { start: 0, end: 0 },
-    payload: &0,
-    first_child: &NONE,
-    last_child: &NONE,
-    child_count: &0,
-    next_sibling: &NONE,
+const EMPTY_ROOT: Node = Node {
+    kind: Kind::Table,
+    origin: Origin::Header,
+    decoded: false,
+    parent: NONE,
+    key: Text::EMPTY,
+    key_span: Span { start: 0, end: 0 },
+    span: Span { start: 0, end: 0 },
+    payload: 0,
+    first_child: NONE,
+    last_child: NONE,
+    child_count: 0,
+    next_sibling: NONE,
 };
 
 impl<'d, 't, 'id> Item<'d, 't, 'id> {
@@ -422,21 +381,21 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     // and links only name rows already pushed. Keep the infallible view total
     // with the representation of an empty document's root.
     #[inline]
-    fn row(&self) -> NodeRef<'d> {
-        self.doc.nodes.get(widen(self.id)).unwrap_or(EMPTY_ROOT)
+    fn row(&self) -> &'d Node {
+        self.doc.nodes.get(widen(self.id)).unwrap_or(&EMPTY_ROOT)
     }
 
     pub fn kind(&self) -> Kind {
-        *self.row().kind
+        self.row().kind
     }
 
     pub fn origin(&self) -> Origin {
-        *self.row().origin
+        self.row().origin
     }
 
     /// The key it is under, decoded; empty for the root and an array's element.
     pub fn key(&self) -> &'d str {
-        self.doc.text_of(*self.row().key)
+        self.doc.text_of(self.row().key)
     }
 
     /// The byte range of its key as written (for a header, the header's last key); empty for
@@ -457,11 +416,11 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     }
 
     pub(crate) fn payload(&self) -> u64 {
-        *self.row().payload
+        self.row().payload
     }
 
     pub fn parent(&self) -> Option<Item<'d, 't, 'id>> {
-        let parent = *self.row().parent;
+        let parent = self.row().parent;
         (parent != NONE).then_some(Item { doc: self.doc, id: parent })
     }
 
@@ -470,8 +429,8 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     }
 
     pub(crate) fn string_payload(&self) -> &'d str {
-        let p = self.payload();
-        self.doc.text_of(Text { at: high(p), len: low(p), arena: true })
+        let row = self.row();
+        self.doc.text_of(Text { at: high(row.payload), len: low(row.payload), arena: row.decoded })
     }
 
     pub fn as_integer(&self) -> Option<i64> {
@@ -518,16 +477,16 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
 
     /// A table's entries or an array's elements, in the order the text names them.
     pub fn children(&self) -> Children<'d, 't, 'id> {
-        Children { doc: self.doc, at: *self.row().first_child }
+        Children { doc: self.doc, at: self.row().first_child }
     }
 
     /// How many entries or elements.
     pub fn len(&self) -> usize {
-        widen(*self.row().child_count)
+        widen(self.row().child_count)
     }
 
     pub fn is_empty(&self) -> bool {
-        *self.row().first_child == NONE
+        self.row().first_child == NONE
     }
 
     /// The element `index` of an array.
@@ -535,7 +494,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
         match self.kind() {
             Kind::Array if index >= self.len() => None,
             Kind::Array if index + 1 == self.len() => {
-                Some(Item { doc: self.doc, id: *self.row().last_child })
+                Some(Item { doc: self.doc, id: self.row().last_child })
             }
             Kind::Array => self.children().nth(index),
             Kind::Datetime | Kind::Table | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
@@ -572,7 +531,7 @@ impl<'d, 't, 'id> Iterator for Children<'d, 't, 'id> {
             return None;
         }
         let item = Item { doc: self.doc, id: self.at };
-        self.at = *self.doc.nodes.next_siblings().get(widen(self.at))?;
+        self.at = self.doc.nodes.get(widen(self.at))?.next_sibling;
         Some(item)
     }
 }
