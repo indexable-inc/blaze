@@ -4,7 +4,7 @@ name: install
 on:
   # These reach users as soon as they are on main, so they are tested before the merge. archive.yml tests the tools.
   pull_request:
-    paths: ['Formula/blaze.rb', 'site/install.sh', 'ci/install-test.sh', '.github/workflows/install.yml', 'action.yml']
+    paths: ['Formula/blaze.rb', 'site/install.sh', 'tools/ci/install-test.sh', '.github/workflows/install.yml', 'action.yml']
   workflow_call:
     inputs:
       version:
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: for shell in dash bash; do echo "== $shell"; sh ci/install-test.sh $shell; done
+      - run: for shell in dash bash; do echo "== $shell"; sh tools/ci/install-test.sh $shell; done
 
   install:
     strategy:

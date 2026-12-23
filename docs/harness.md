@@ -84,7 +84,7 @@ For a CI failure, the last line of the harness step lists which scripts failed.
 | `ci.yml` | `main` and manual runs | the native compiler's full test suite on four systems |
 | `archive.yml` | `main`, when what a release ships changes | builds each system's archive and uses it as a new user does |
 | `install.yml` | pull requests that change an installer | installs the published release in each way |
-| `ecosystem.yml` | daily, on release tags, and when `ci/` changes | `dev ecosystem`: open-source projects from `ci/ecosystem.json`, built and run by the released Rust compiler |
+| `ecosystem.yml` | daily, on release tags, and when `tools/ci/` changes | `dev ecosystem`: open-source projects from `tools/ci/ecosystem.json`, built and run by the released Rust compiler |
 | `release.yaml`, `site.yaml`, `lean.yaml` | switched off in the repository settings | the older Rust compiler's release, the site, the Lean proofs |
 
 A pull request merges after one quick job. The slow tests run on `main` after the merge.

@@ -9,14 +9,14 @@
   "projects": [
     {
       "name": "json5-build",
-      "path": "ci/ecosystem/json5-build",
+      "path": "tools/ci/ecosystem/json5-build",
       "tier": "required",
       "lang": "rust",
       "smoke": ["blaze check .", "blaze test ."]
     },
     {
       "name": "serde-json",
-      "path": "ci/ecosystem/serde-json",
+      "path": "tools/ci/ecosystem/serde-json",
       "tier": "required",
       "lang": "rust",
       "smoke": ["blaze check .", "blaze test ."]

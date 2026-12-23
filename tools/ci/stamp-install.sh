@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prints site/install.sh with a release's version and checksums written into it, so that installing
-# the latest takes one request after the script. Usage: sh ci/stamp-install.sh VERSION SHA256SUMS
+# the latest takes one request after the script. Usage: sh tools/ci/stamp-install.sh VERSION SHA256SUMS
 set -eu
 awk -v version="$1" '
     NR == FNR { if ($2 ~ /^blaze-.*\.tar\.gz$/ && $1 ~ /^[0-9a-f]+$/ && length($1) == 64) sums = sums "\n" $1 " " $2; next }

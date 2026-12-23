@@ -126,7 +126,7 @@ pinned checksum or the release's `SHA256SUMS`.
 
 `ci.yml` must pass on the commit. `main` tests only the newest commit of a queue, so take one that has a run,
 or start one with `gh workflow run ci.yml --ref main`. A version that fails `install.yml` is published but never becomes the
-latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `ci/ecosystem.json`
+latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `tools/ci/ecosystem.json`
 with the latest release every day.
 
 ## Hermetic CI
