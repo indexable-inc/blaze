@@ -90,7 +90,7 @@ fn plain(c: *const Crate, at: Place) bool {
 /// left out: nobody reads what is in its braces, but it has to parse.
 const Body = struct { def: Def, node: tree.Index, open: u32, close: u32 };
 
-/// Those that are in no other one, by their place.
+/// By their place.
 fn bodies(a: A, c: *const Crate, b: ids.Buffer) ![]const Body {
     var out: std.ArrayList(Body) = .empty;
     const t = c.ast(b);
@@ -129,12 +129,14 @@ fn bodies(a: A, c: *const Crate, b: ids.Buffer) ![]const Body {
             return x.open < y.open;
         }
     }.before);
-    var kept: usize = 0;
-    for (out.items) |x| if (kept == 0 or x.open > out.items[kept - 1].close) {
-        out.items[kept] = x;
-        kept += 1;
-    };
-    return out.items[0..kept];
+    return out.items;
+}
+
+/// Those that are in no other one of the list.
+fn outer(a: A, list: []const Body) ![]const Body {
+    var out: std.ArrayList(Body) = .empty;
+    for (list) |x| if (out.items.len == 0 or x.open > out.items[out.items.len - 1].close) try out.append(a, x);
+    return out.items;
 }
 
 fn isDoc(tag: syntax.Tag) bool {
@@ -257,7 +259,7 @@ pub fn prepare(backing: A, c: *Crate, raw: *const std.StringHashMapUnmanaged(voi
         text.fixed = at.from != .file or text.bytes == null or (text.placed orelse return error.CrateFromImage).load(.monotonic) or raw.contains(text.file);
         if (text.fixed) continue;
         _ = arena.reset(.retain_capacity);
-        text.docs = docs(&at.tokens, text.bytes.?, try bodies(arena.allocator(), c, e.key_ptr.*));
+        text.docs = docs(&at.tokens, text.bytes.?, try outer(arena.allocator(), try bodies(arena.allocator(), c, e.key_ptr.*)));
     }
 }
 
@@ -285,9 +287,10 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, .unspelled);
         const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
         var now: std.ArrayList(Body) = .empty;
-        const list = try bodies(a, c, file.buffer);
+        const all = try bodies(a, c, file.buffer);
+        const list = try outer(a, all);
         const now_text: Text = try .of(keep, text.file, file.src);
-        const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, try slots(a, c, file.buffer), &now));
+        const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, all, try slots(a, c, file.buffer), &now));
         if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return error.NotSpliced;
         for (edits) |x| if (x.new == null and x.of.def == Def.none) {
             const again = try @import("../syntax/parse.zig").parseFull(a, &new.tokens);
@@ -402,7 +405,7 @@ fn unread(_: A, _: Str) anyerror!Str {
 }
 
 /// Walks both files at once, over the bodies too. `now` gets those of the new file, and the new functions.
-fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, places: []const Slot, now: *std.ArrayList(Body)) ![]const Edit {
+fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, all: []const Body, places: []const Slot, now: *std.ArrayList(Body)) ![]const Edit {
     var out: std.ArrayList(Edit) = .empty;
     var i: u32 = 0;
     var j: u32 = 0;
@@ -444,7 +447,7 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, place
             const equal = close - j == x.close - i and for (i..x.close + 1, j..) |p, q| {
                 if (!if (apart and p == x.close) try alike(old, new, src, @intCast(p), @intCast(q)) else try same(old, new, src, @intCast(p), @intCast(q))) break false;
             } else true;
-            if (!equal) try out.append(a, .{ .of = x, .from = j, .to = close });
+            if (!equal) try out.appendSlice(a, try inner(a, old, new, src, x, j, all) orelse &.{.{ .of = x, .from = j, .to = close }});
             try now.append(a, .{ .def = x.def, .node = x.node, .open = j, .close = close });
             i = x.close;
             j = close;
@@ -454,6 +457,35 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, place
     }
     if (j != new.tokens.tags.len) return error.NotSpliced;
     return out.items;
+}
+
+/// The edited functions that the body `x`, which is at `from` now, declares, if nothing else in it changed. So the body
+/// itself can declare what an edited one cannot.
+fn inner(a: A, old: tt.View, new: tt.View, src: Str, x: Body, from: u32, all: []const Body) !?[]const Edit {
+    var out: std.ArrayList(Edit) = .empty;
+    var i = x.open + 1;
+    var j = from + 1;
+    var next = for (all, 0..) |f, k| {
+        if (f.open > x.open) break k;
+    } else return null;
+    while (i < x.close) : ({
+        i += 1;
+        j += 1;
+    }) {
+        while (next < all.len and all[next].open < i) next += 1;
+        const opens = next < all.len and all[next].open == i;
+        if (j >= new.mate(from) or !if (opens) try alike(old, new, src, i, j) else try same(old, new, src, i, j)) return null;
+        if (!opens) continue;
+        const f = all[next];
+        const close = new.mate(j);
+        const equal = close - j == f.close - i and for (i..f.close, j..) |p, q| {
+            if (!try same(old, new, src, @intCast(p), @intCast(q))) break false;
+        } else true;
+        if (!equal) try out.appendSlice(a, try inner(a, old, new, src, f, j, all) orelse &.{.{ .of = f, .from = j, .to = close }});
+        i = f.close;
+        j = close;
+    }
+    return if (j == new.mate(from)) out.items else null;
 }
 
 /// `edits`, and the bodies around each `line!()` that says something else in the new file, with the tokens they had.
@@ -488,6 +520,13 @@ fn renumbered(a: A, c: *const Crate, b: ids.Buffer, new: tt.View, text: Text, li
             return x.of.open < y.of.open;
         }
     }.before);
+    // An edit in a body that says another line now is a part of it.
+    var kept: usize = 0;
+    for (out.items) |x| if (kept == 0 or x.of.open >= out.items[kept - 1].of.close) {
+        out.items[kept] = x;
+        kept += 1;
+    };
+    out.shrinkRetainingCapacity(kept);
     return out.items;
 }
 

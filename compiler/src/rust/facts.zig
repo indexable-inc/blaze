@@ -721,6 +721,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         \\async fn three(s: inner::S) -> u8 { let S = 1; loop { if S == 1 { break 'a'; } } S }
         \\fn four() { fn five() {} five() }
         \\fn six<X: T>(x: X) -> u8 { 6 }
+        \\fn nine() -> u8 { struct N; impl T for N { fn t(&self) -> u8 { fn ten() -> u8 { 10 } ten() } const N: usize = 0; } N.t() }
         \\#[cfg(any())] mod off { use super::*; fn seven() { 7 } }
         \\#[cfg(any())] fn eight() { 8 }
     ;
@@ -748,6 +749,10 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "{ 6 }", "{ struct Own; 6 }", false },
         .{ "{ 7 }", "{ missing } struct Seven; #[cfg(any())] mod inner {}", true },
         .{ "{ 8 }", "{ let x = 9; }", true },
+        .{ "{ 10 }", "{ let c = || 11; c() }", true },
+        .{ "ten() }", "ten(); 9 }", true },
+        .{ "{ 10 } ten() }", "{ 11 } 9 }", true },
+        .{ "N.t() }", "N.t(); 9 }", false },
         .{ "{ 7 }", "{ 7 + ; }", false },
         .{ "{ 8 }", "{ fn }", false },
         .{ "fn eight()", "fn eight(x: u8)", false },
