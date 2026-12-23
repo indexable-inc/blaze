@@ -313,7 +313,6 @@ const Comparison = struct {
     mismatch: *Mismatch,
 
     fn after(self: *const Comparison, name: []const u8) error{PassMismatch}!void {
-        const self: *const Comparison = @ptrCast(@alignCast(context));
         std.debug.assert(self.module.functions.items.len > 0);
         var fuel: u32 = 4096;
         const result = self.run(0, &.{self.input}, &fuel, 0) orelse return;
