@@ -238,10 +238,13 @@ what `main` hands out. Spec: [std](plan/design/std.md).
 
 ### 14. Its own edition
 
-`edition = "blaze-2026.11"` is Rust with ten opt-in changes: handles that copy themselves, error
+The edition plan includes handles that copy themselves, error
 unions, view types, records and named arguments, contexts (`with`), effects (panic, alloc, block,
-diverge) declared at the border, values that must be used up, contracts with pattern types, compile-time reflection, and `&uniq` as the spelling of the unique reference.
-It removes lossy `as`, `async`, ambient IO, the global allocator and `static mut`. The lint group
+diverge) declared at the border, values that must be used up, contracts with pattern types and compile-time reflection.
+Rust editions and `blaze-2026.11` keep Rust’s ownership rules. In `blaze-2027`,
+[parameters and calls](language/ownership.md) say which arguments can change and which
+ones the function keeps.
+The plan also removes lossy `as`, `async`, ambient IO, the global allocator and `static mut`. The lint group
 `blaze::edition` gets a crate ready before the edition exists. Sections 12 and 13 are its parts.
 Spec: [edition](plan/design/edition.md).
 
