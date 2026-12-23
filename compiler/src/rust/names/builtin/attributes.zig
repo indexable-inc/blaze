@@ -401,7 +401,20 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             // Without a prelude nothing resolves a derive, and it stays one.
             if (found == null and try derives(c, scope, at)) derived = true;
             if (!macros or x.inner == .inner or c.proc(at) != null or (!imported and @import("../attrs.zig").own(c, at))) continue;
-            const r = found orelse if (last or c.options.expander == null) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
+            const r = found orelse blk: {
+                if (!last) {
+                    if (c.options.expander == null and c.options.edition != .blaze) continue;
+                    return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
+                }
+                if (c.options.edition != .blaze) continue;
+                const path = Place{ .buffer = at.buffer, .node = x.path };
+                const len = t.as(.path, x.path).segments.len;
+                if (len == 0 or c.start(path) != .scope or @import("scope.zig").isOpaque(c, at, x.path)) continue;
+                const seg = c.segments(path, try c.work.alloc(ids.Symbol, len));
+                const candidate = try c.foundMacro(scope, seg, at, .attribute) orelse continue;
+                if (candidate == .err) return .{ .call = null };
+                break :blk Partial{ .res = candidate };
+            };
             const d = r.res.def;
             if (c.home(d).table.sorts.get(d) != .both and (c.options.expander == null or !proc.of(c, d, .attribute))) continue;
             // A derive before it that claims the name has it as its helper.

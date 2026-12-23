@@ -59,7 +59,10 @@ fn settle(w: *Walk) anyerror!void {
     var discovered: List(Pending) = .empty;
     while (true) {
         try solve(w);
-        if (w.calls.items.len == 0 and try w.release()) continue;
+        if (w.calls.items.len == 0 and try w.release()) {
+            if (w.boundary == .none and c.options.edition == .blaze) c.invalidateFound();
+            continue;
+        }
         if (w.calls.items.len == 0) {
             for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
             try @import("builtin.zig").attributes(c, w);
@@ -76,6 +79,7 @@ fn settle(w: *Walk) anyerror!void {
             try @import("builtin/harness.zig").main(c, w);
             continue;
         }
+        if (w.boundary == .none and c.options.edition == .blaze) c.invalidateFound();
         try w.batch();
     }
     // Expansion can expose another definition of the very name that made it run.
