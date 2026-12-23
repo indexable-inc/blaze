@@ -293,7 +293,7 @@ pub const Bodies = struct {
                         const callee = effects.direct(b.ts, x.callee);
                         try b.calls.append(b.a, .{
                             .owner = owner,
-                            .at = b.position(owner, block.origin.place.buffer, @backingInt(block.origin.token)),
+                            .at = b.position(owner, block.origin.place.buffer, @backingInt(b.operation(block.origin))),
                             .node = if (callee) |t| try b.effects.node(t, known) else null,
                             .why = if (callee) |t| try b.itemText(b.ts.get(t).fn_def.def) else if (x.callee == .constant) "assembly" else "a function pointer",
                         });
@@ -317,7 +317,7 @@ pub const Bodies = struct {
                         try b.calls.append(b.a, .{ .owner = owner, .at = b.position(owner, at.place.buffer, end), .node = node, .why = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) });
                     };
                 },
-                .assert => |x| if (env != null) try b.say(owner, .panics, block.origin, switch (x.message) {
+                .assert => |x| if (env != null) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
                     .bounds => "index out of bounds",
                     .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}, where checked", .{op}),
                     .overflow_neg => "overflow of neg, where checked",
@@ -414,6 +414,15 @@ pub const Bodies = struct {
         h.final(&hash);
         if ((try b.said.getOrPut(b.a, std.mem.readInt(u128, hash[0..16], .little))).found_existing) return;
         try b.facts.append(b.a, .{ .owner = owner, .name = name, .at = place, .value = text, .turn = @intCast(b.facts.items.len) });
+    }
+
+    /// The word that does something: the name of a method or an operator. Else where the expression begins.
+    fn operation(b: *const Bodies, at: hir.Origin) @import("../syntax/tree.zig").Token {
+        return switch (b.o.c.ast(at.place.buffer).get(at.place.node)) {
+            .expr_method => |x| x.name,
+            inline .expr_binary, .expr_assign_op => |x| x.op_token,
+            else => at.token,
+        };
     }
 
     /// The bytes of a token in the text of `owner`. What a macro added stands at the call.
