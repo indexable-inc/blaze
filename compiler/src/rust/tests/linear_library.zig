@@ -41,6 +41,12 @@ test "rust.ext_effects linear library owner ends its fields on scope exit and re
         .{ null, "struct Buffer<A> { t: Token, a: A } impl<A> D for Buffer<A> { #[blaze::consumes] fn drop(&mut self) { self.t.0 = 0; } }", "let _b = Some(Buffer { t: open(), a: 1i32 }); 0" },
         .{ null, owner, "let mut a = make(); a = make(); a.resource.0" },
         .{ null, owner ++ "fn set(p: &mut Owner) { *p = make(); }", "let mut a = make(); set(&mut a); 0" },
+        // A signature names the owner by what its trait calls it.
+        .{ null, owner ++ "trait In { type Out; fn out(self) -> Self::Out; } struct Io; impl In for Io { type Out = Owner; fn out(self) -> Self::Out { Owner { resource: open() } } }", "let _o = Io.out(); 0" },
+        .{ null, "trait In { type Out; fn out(self) -> Self::Out; } struct Io; impl In for Io { type Out = Token; fn out(self) -> Self::Out { open() } }", "consume(Io.out()); 0" },
+        .{ "linear_drop", "trait In { type Out; fn out(self) -> Self::Out; } struct Io; impl In for Io { type Out = Token; fn out(self) -> Self::Out { open() } }", "let _t = Io.out(); 0" },
+        // To look at which variant it is takes nothing over.
+        .{ null, "enum Slot { Empty, Full(Token) } impl D for Slot { #[blaze::consumes] fn drop(&mut self) { if let Slot::Full(t) = self { t.0 = 0; } } }", "let _s = Slot::Full(open()); 0" },
         .{ null, owner ++ "enum Tree { Empty, Full(Owner) } fn replace(p: &mut Tree) { *p = Tree::Empty; }", "let mut t = Tree::Full(make()); replace(&mut t); 0" },
         .{ null, owner ++ "fn build(b: bool) -> Result<Owner, i32> { let a = make(); if b { return Err(1); } Ok(a) }", "let _pair = (build(true), build(false)); 0" },
         .{ "linear_overwrite", owner, "let mut a = make(); a.resource = open(); 0" },
