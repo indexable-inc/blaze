@@ -104,7 +104,7 @@ pub const Library = struct {
                 return uses.current(m.backing, m.io, m.home);
             }
         };
-        const maker: Maker = .{ .backing = a, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o, .pool = pool };
+        const maker: Maker = .{ .backing = a, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o.library(), .pool = pool };
         const lanes: u32 = if (pool) |p| @intCast(p.threadCount()) else 1;
         // An image is not mapped on Windows yet, so there none is written either.
         if (@import("builtin").os.tag == .windows) {

@@ -112,7 +112,7 @@ pub const Facts = struct {
         var lane: [1]std.heap.ArenaAllocator = .{.init(backing)};
         defer lane[0].deinit();
         var shared: Shared = .{ .f = f, .digests = digests, .homes = homes, .lanes = &lane };
-        for (edited) |d| try shared.read(&lane[0], f.position(d).?);
+        for ([_][]const Def{ edited, nested }) |list| for (list) |d| try shared.read(&lane[0], f.position(d).?);
         try f.inherit(digests, homes, nested);
         var out: std.ArrayList(u32) = .empty;
         for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| for (list, old[from..][0..list.len]) |d, was| {
@@ -149,6 +149,31 @@ pub const Facts = struct {
             var called = under(c, row, f.name(row.parent));
             names[f.position(d).?] = numbered(called.end(), before);
         }
+    }
+
+    /// The definition whose parts have a digest of what `d` says: `d`, or the item that it is written in.
+    pub fn home(f: *const Facts, d: Def) Def {
+        var at = d;
+        while (true) {
+            const c = f.db.crates[at.crate];
+            if (item(c, at)) return at;
+            const row = c.row(at);
+            at = if (row.kind == .module and row.const_context == .block) row.const_context.block else row.parent;
+        }
+    }
+
+    /// Every node that the digests of the declaration and the body of an item are made from, in their order. As long as
+    /// both are the same, a node of one run stands where that of another does.
+    pub fn nodes(f: *const Facts, a: A, scratch: A, d: Def) A.Error![]const Place {
+        const Quiet = struct {
+            fn definition(_: @This(), _: *Sink, _: Def, _: Def) A.Error!void {}
+            fn stands(_: @This(), _: Def, _: Def, _: Part) void {}
+        };
+        var out: std.ArrayList(Place) = .empty;
+        var walk: Walk(Quiet) = .{ .a = scratch, .f = f, .c = f.db.crates[d.crate], .d = d, .part = .shell, .to = .{}, .met = .{ .a = a, .list = &out } };
+        try walk.shell();
+        _ = try walk.body();
+        return out.items;
     }
 
     pub fn position(f: *const Facts, d: Def) ?usize {
@@ -222,6 +247,10 @@ fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void 
 
 fn foreign(d: Def) u128 {
     return @as(u128, 1) << 64 | d.raw();
+}
+/// The definition below the program's own that has this name.
+pub fn lower(name: u128) ?Def {
+    return if (name >> 32 == 1 << 32) .fromRaw(@truncate(name)) else null;
 }
 
 /// Whether `d` has parts of its own. The others stand in one, or have a body that is checked with the one around it.
@@ -361,6 +390,7 @@ fn Walk(comptime To: type) type {
         stack: std.ArrayList(Place) = .empty,
         /// Bindings and labels, by their first mention.
         places: IdMap(Place, u32) = .empty,
+        met: ?struct { a: A, list: *std.ArrayList(Place) } = null,
 
         /// The attributes and the declaration, without the items in it.
         fn shell(w: *Self) A.Error!void {
@@ -443,6 +473,7 @@ fn Walk(comptime To: type) type {
         }
         /// The item of this walk.
         fn itself(w: *Self, p: Place) A.Error!void {
+            if (w.met) |m| try m.list.append(m.a, p);
             const t = w.c.ast(p.buffer);
             if (w.c.output(p)) |o| {
                 w.out.word(marks.output);
@@ -467,6 +498,7 @@ fn Walk(comptime To: type) type {
             const t = c.ast(p.buffer);
             const kind = t.tag(p.node);
             if (kind == .doc) return;
+            if (w.met) |m| try m.list.append(m.a, p);
             if (c.owners.get(p)) |d| if (d != w.d and d.owner() == c.options.id) {
                 w.out.word(marks.definition);
                 try w.to.definition(&w.out, w.d, d);
@@ -737,8 +769,12 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "let f = |y: L| y;", "", true },
         .{ "{ 6 }", "{ || 6 }", true },
         .{ "{ 6 }", "{ missing }", true },
-        .{ "{ 6 }", "{ use inner::S; 6 }", false },
-        .{ "five() }", "five(); }", false },
+        .{ "{ 6 }", "{ use inner::S; 6 }", true },
+        .{ "{ 6 }", "{ const K: u8 = 6; static H: [u8; 2] = [K; 2]; fn own(x: u8) -> u8 { x } own(K) }", true },
+        .{ "fn five() {} five()", "fn seven() {} seven()", true },
+        .{ "{ 6 }", "{ struct Own; 6 }", false },
+        .{ "{ 6 }", "{ impl T for u16 { const N: usize = 1; } 6 }", false },
+        .{ "five() }", "five(); }", true },
         .{ "a: u8, b: u8)", "a: u8, b: u16)", false },
         .{ "{ 6 }", "{ 6 ) }", false },
         .{ "{ 6 }", "{ 6 + ; }", false },
@@ -766,7 +802,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         const c = .{ new.db.crates[0], put.db.crates[0] };
         try t.expectEqual(c[0].faults().len, c[1].faults().len);
         // Where definitions came or went, the places differ: `project/program_image.zig` tests how they are filled.
-        if (new.names.len != old.names.len) continue;
+        if (new.names.len != old.names.len or std.mem.indexOfScalar(Def, put.db.definitions[0..old.names.len], .none) != null) continue;
         // Behind them is only room for more.
         put.names = put.names[0..new.names.len];
         put.digests = put.digests[0..new.digests.len];

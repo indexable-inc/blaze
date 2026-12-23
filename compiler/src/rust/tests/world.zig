@@ -1,15 +1,59 @@
 //! `blaze world` on small programs, from their text to the records.
 const std = @import("std");
 const rust = @import("../mod.zig");
-const World = @import("../world/mod.zig").World;
+const check = @import("../check.zig");
+const world = @import("../world/mod.zig");
+const reuse = @import("../reuse.zig");
+const edits = @import("reuse.zig");
 const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
 const S = []const u8;
 
 threadlocal var text: S = "";
+/// Another crate of the same check, which has nothing wrong.
+const beside = "#![feature(no_core)] #![no_core] pub struct Beside;";
 
-fn read(_: std.mem.Allocator, _: S) !S {
-    return text;
+fn read(_: std.mem.Allocator, file: S) !S {
+    return if (std.mem.eql(u8, file, "beside.rs")) beside else text;
 }
+
+/// One `blaze world`, with what it leaves for the next.
+const Run = struct {
+    text: S,
+    left: []align(16) const u8,
+    /// Bodies' heads, bodies and functions that were read.
+    made: [3]usize,
+
+    fn run(of_: *anyopaque, db: *@import("../session.zig").Database, keeping: ?reuse.Keeping) std.mem.Allocator.Error!void {
+        return @as(*world.Asked, @ptrCast(@alignCast(of_))).run(db, keeping);
+    }
+    /// Null keeps nothing.
+    fn of(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8) !Run {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        text = src;
+        var s = try @import("../session.zig").Session.init(mem, &.{});
+        const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = .rust2024, .cfg = .{ .flags = &.{"test"} } });
+        // What a harness would run.
+        const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
+        for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
+        @constCast(c).tests = tests;
+        var db = try s.queries(1);
+        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
+        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
+        // As the command does.
+        _ = try check.program(mem, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, if (before == null) null else &past, .flow, null);
+        if (before == null) try asked.run(&db, null);
+        const w = try asked.made;
+        try std.testing.expectEqual(null, try w.outline.broken());
+        var to: std.Io.Writer.Allocating = .init(a);
+        try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = "2024", .target = "none" }, &to.writer);
+        const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
+        @memcpy(left, past.left orelse past.bytes);
+        return .{ .text = to.written(), .left = left, .made = w.made orelse @splat(0) };
+    }
+};
 
 const Records = struct {
     lines: []const std.json.Value,
@@ -17,17 +61,9 @@ const Records = struct {
 
     fn of(a: std.mem.Allocator, own: S) !Records {
         const src = try std.mem.concat(a, u8, &.{ header, own });
-        text = src;
-        var s = try @import("../session.zig").Session.init(a, &.{});
-        var out: rust.mono.Product = .{};
-        const c = try rust.compile.add(&s, src, &out, .rust2024, &.{});
-        var db = try s.queries(1);
-        const w = try World.of(a, std.testing.allocator, &db, c, "", read);
-        try std.testing.expectEqual(null, try w.outline.broken());
-        var to: std.Io.Writer.Allocating = .init(a);
-        try w.write(a, .{ .name = "entry", .version = "1.0.0", .edition = "2024", .target = "none" }, &to.writer);
+        const run: Run = try .of(a, src, null);
         var lines: std.ArrayList(std.json.Value) = .empty;
-        var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
+        var it = std.mem.tokenizeScalar(u8, run.text, '\n');
         while (it.next()) |line| try lines.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
         return .{ .lines = lines.items, .src = src };
     }
@@ -35,6 +71,16 @@ const Records = struct {
     fn item(r: *const Records, id: S) !std.json.ObjectMap {
         for (r.lines) |x| if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
         return error.NoSuchItem;
+    }
+
+    /// `word=id` of each ref, or `word=?`.
+    fn refs(r: *const Records, a: std.mem.Allocator, id: S) !S {
+        var out: std.ArrayList(u8) = .empty;
+        for ((try r.item(id)).get("refs").?.array.items) |x| {
+            const row = x.array.items;
+            try out.print(a, "{s}{s}={s}", .{ if (out.items.len == 0) "" else " ", r.src[@intCast(row[0].integer)..@intCast(row[1].integer)], if (row.len == 3) row[2].string else "?" });
+        }
+        return out.items;
     }
 
     /// `fact value why` of each fact, with the text at its place.
@@ -297,4 +343,136 @@ test "rust.world an impl is named by its trait, whatever word the source has for
     const r: Records = try .of(a, "mod m { pub trait Clone<X> {} pub trait Plain {} } use m::Clone as __Trait; use m::Plain as __P; struct V; struct r#type; impl __Trait<i32> for r#V {} impl __P for r#type {} fn run() -> i32 { 1 }");
     _ = try r.item("crate::<impl Clone<i32> for V>");
     _ = try r.item("crate::<impl Plain for r#type>");
+}
+
+test "rust.world a wrong name in a crate hides none of its impls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\struct P(i32);
+        \\impl P { fn get(&self) -> i32 { self.0 } }
+        \\fn wrong() -> i32 { nowhere() }
+        \\fn run(p: &P) -> i32 { let x = p.get(); x }
+    );
+    try std.testing.expectEqualStrings("lifetime @&: its own\ntype @x: i32\n", try r.facts(a, "crate::run"));
+}
+
+test "rust.world a function that the harness runs says so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "#[rustc_builtin_macro(test)] macro test($t:item) {} mod m { macro_rules! two { ($n:ident) => { #[crate::test] fn $n() {} } } two!(one); #[crate::test] #[ignore = \"slow\"] fn off() {} fn no() {} }");
+    for ([_][2]S{ .{ "crate::m::one", "" }, .{ "crate::m::off", "ignore" } }) |case| {
+        const said = for ((try r.item(case[0])).get("facts").?.array.items) |x| {
+            if (std.mem.eql(u8, x.object.get("fact").?.string, "test")) break x.object.get("value").?.string;
+        } else return error.NoTest;
+        try std.testing.expectEqualStrings(case[1], said);
+    }
+    for ((try r.item("crate::m::no")).get("facts").?.array.items) |x| try std.testing.expect(!std.mem.eql(u8, x.object.get("fact").?.string, "test"));
+}
+
+// What its calls made says what the words of a macro mean. Where two calls disagree, nothing does.
+test "rust.world a word in the body of a macro means what its calls say" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "struct A; struct B; struct Q; impl Q { fn get(&self) -> i32 { 1 } } mod x { pub struct P; } mod y { pub struct P; } macro_rules! make { ($n:ident, $m:ident) => { fn $n(q: $crate::Q, a: A, p: $m::P) -> i32 { q.get() } } } make!(f, x); make!(g, y); macro_rules! idle { () => { B } } macro_rules! apart { ($n:ident) => { mod $n { pub struct C; pub fn h(_: C) {} } } } apart!(v); apart!(w);");
+    try std.testing.expectEqualStrings("make=crate::make Q=crate::Q A=crate::A P=? get=crate::<impl Q>::get", try r.refs(a, "crate::make"));
+    try std.testing.expectEqualStrings("idle=crate::idle", try r.refs(a, "crate::idle"));
+    try std.testing.expectEqualStrings("apart=crate::apart C=? h=? C=?", try r.refs(a, "crate::apart"));
+}
+
+test "rust.world an edit makes again what reads it, and nothing else" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++
+        \\struct P(i32);
+        \\fn low(a: i32) -> i32 { a }
+        \\fn mid(a: i32) -> i32 { low(a) }
+        \\fn top(a: i32) -> i32 { mid(a) }
+        \\fn other(a: i32) -> i32 { let b = a; b }
+        \\fn user(p: &P) -> i32 { p.0 }
+        \\macro_rules! make { ($n:ident) => { fn $n(a: i32) -> i32 { low(a) } } }
+        \\make!(one);
+        \\
+    ;
+    const first: Run = try .of(a, src, &.{});
+    try t.expectEqualStrings((try Run.of(a, src, null)).text, first.text);
+    for ([_]struct { S, S, [3]usize }{
+        .{ "fn user", "fn user", .{ 0, 0, 0 } },
+        .{ "fn user", "// said\nfn user", .{ 0, 0, 0 } },
+        .{ "let b = a; b", "let b = 1; b", .{ 1, 1, 0 } },
+        // Who calls it hears that it can panic, and none of them is read again.
+        .{ "{ a }", "{ a / a }", .{ 1, 1, 1 } },
+        .{ "struct P(i32)", "struct P(i32, i32)", .{ 1, 1, 0 } },
+        .{ "make!(one)", "make!(two)", .{ 1, 1, 0 } },
+        // Every answer is keyed by the names that are wrong.
+        .{ "fn other", "nothing!{} fn other", .{ 9, 6, 2 } },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        const now = try std.mem.replaceOwned(u8, a, src, case[0], case[1]);
+        const again: Run = try .of(a, now, first.left);
+        try t.expectEqualStrings((try Run.of(a, now, null)).text, again.text);
+        try t.expectEqual(case[2], again.made);
+        try t.expectEqualStrings(first.text, (try Run.of(a, src, again.left)).text);
+    }
+    // A body that is at fault itself is read again each time, and no other one.
+    const wrong = try std.mem.concat(a, u8, &.{ src, "nothing!{}\nfn lost() -> Absent { loop {} }\n" });
+    const before: Run = try .of(a, wrong, &.{});
+    try t.expectEqual([3]usize{ 0, 1, 0 }, (try Run.of(a, wrong, before.left)).made);
+    const now = try std.mem.replaceOwned(u8, a, wrong, "let b = a; b", "let b = 1; b");
+    const again: Run = try .of(a, now, before.left);
+    try t.expectEqualStrings((try Run.of(a, now, null)).text, again.text);
+    try t.expectEqual([3]usize{ 1, 2, 0 }, again.made);
+    // What a type owes is an answer like any other.
+    const owing = try std.mem.concat(a, u8, &.{ src, "#[blaze::linear] struct Owed(i32);\nfn end(o: Owed) -> i32 { let Owed(n) = o; n }\nfn pass(o: Owed) -> i32 { end(o) }\n" });
+    const due: Run = try .of(a, owing, &.{});
+    try t.expectEqual([3]usize{ 0, 0, 0 }, (try Run.of(a, owing, due.left)).made);
+    try t.expectEqual([3]usize{ 1, 1, 0 }, (try Run.of(a, try std.mem.replaceOwned(u8, a, owing, "let b = a; b", "let b = 1; b"), due.left)).made);
+}
+
+// `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
+test "rust.world after any edits the records are those of a run from nothing" {
+    const t = std.testing;
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    const given = env.get("BLAZE_SECONDS");
+    const budget = if (given) |n| try std.fmt.parseInt(u64, n, 10) else 4;
+    const start = std.Io.Clock.awake.now(t.io).nanoseconds;
+    var prng: std.Random.DefaultPrng = .init(if (env.get("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1);
+    const random = prng.random();
+    const order = std.simd.iota(u8, edits.pieces.len);
+    var state: edits.State = .{ .order = order };
+    var held: std.heap.ArenaAllocator = .init(t.allocator);
+    defer held.deinit();
+    var before: []align(16) const u8 = &.{};
+    var made: [3]usize = @splat(0);
+    var all: [3]usize = @splat(0);
+    var n: usize = 0;
+    while (std.Io.Clock.awake.now(t.io).nanoseconds - start < budget * std.time.ns_per_s) : (n += 1) {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (n % 40 == 39) state = .{ .order = order };
+        const last = state;
+        _ = state.edit(random);
+        const source = try state.source(a);
+        errdefer std.debug.print("edit {d} of\n{s}\nto\n{s}\n", .{ n, last.source(a) catch "", source });
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.text, again.text);
+        const fresh: Run = if (given != null) try .of(a, source, &.{}) else again;
+        for (&made, &all, again.made, fresh.made) |*x, *y, m, f| {
+            x.* += m;
+            y.* += f;
+        }
+        _ = held.reset(.retain_capacity);
+        const to = try held.allocator().alignedAlloc(u8, .@"16", again.left.len);
+        @memcpy(to, again.left);
+        before = to;
+    }
+    if (given != null) std.debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{ n, all[0], all[1], all[2], made[0], made[1], made[2] });
 }

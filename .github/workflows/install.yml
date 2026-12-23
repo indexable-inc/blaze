@@ -3,7 +3,7 @@ name: install
 
 on:
   pull_request:
-    paths: ['site/install.sh', 'ci/install-test.sh', 'compiler/tools/release/**', '.github/workflows/install.yml', '.github/workflows/channel.yml']
+    paths: ['site/install.sh', 'ci/install-test.sh', 'compiler/tools/release/**', '.github/workflows/install.yml', 'action.yml']
   workflow_call:
     inputs:
       version:
@@ -29,24 +29,34 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
-      # The stable one.
       VERSION: ${{ inputs.version || '0.20261222.0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install
-        id: install
-        run: |
-          # The one release without a build for Linux on x86-64: the installer must say so.
-          if [ "$VERSION $RUNNER_ARCH" = "0.20261202.0 X64" ]; then
-            if sh site/install.sh --version "$VERSION" 2> refused; then exit 1; fi
-            cat refused; grep -q 'has no build for x86_64-unknown-linux-gnu' refused
-          else
-            time sh site/install.sh --version "$VERSION"
-            echo done=1 >> "$GITHUB_OUTPUT"
-          fi
+        run: time sh site/install.sh --version "$VERSION"
       - uses: ./.github/actions/zig
-        if: steps.install.outputs.done
       - name: Use it as a new user does, on a small program and on ripgrep
-        if: steps.install.outputs.done
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
+
+  # The action that other repositories use: `uses: indexable-inc/blaze@main`.
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version || '0.20261222.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: blaze
+        uses: ./
+        with:
+          version: ${{ env.VERSION }}
+      - run: |
+          test "${{ steps.blaze.outputs.version }}" = "$VERSION"
+          mkdir -p "$RUNNER_TEMP/hello" && cd "$RUNNER_TEMP/hello"
+          echo 'fn main() { println!("hello"); }' > hello.rs
+          test "$(blaze run hello.rs)" = hello

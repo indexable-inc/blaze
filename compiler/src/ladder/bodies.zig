@@ -448,7 +448,7 @@ test "rust.body rust.session a row that waits for a refused item says why" {
     var db = try high.queries(1);
     var r: names.Result = .{};
     const targets = [_]?*names.Result{ null, &r };
-    try @import("items.zig").score(&high, &db, a, t.allocator, &targets, .items, @import("mod.zig").here, .{}, &.{});
+    try @import("items.zig").score(&high, &db, a, t.allocator, &targets, .items, @import("mod.zig").here, .{}, &.{}, null);
     var keys = try Keys.init(a, db.crates, &.{});
     try keys.make(1);
     try score(&high, &db, a, t.allocator, &targets, .flow, .{}, &keys);

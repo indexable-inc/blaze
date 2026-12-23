@@ -3,7 +3,8 @@
 const std = @import("std");
 const cfg = @import("../flow/graph.zig");
 const fold = @import("../types/fold.zig");
-const flows = @import("../flow/mod.zig");
+const graphs = @import("../flow/stored.zig");
+const tidy = @import("../flow/drops/tidy.zig");
 const questions = @import("../flow/questions.zig");
 const tys = @import("../types/ty.zig");
 const witness = @import("../types/witness.zig");
@@ -17,7 +18,7 @@ const assembly = @import("assembly.zig");
 const IdMap = @import("../map.zig").Map;
 const Queue = @import("mod.zig").Queue;
 const Body = cfg.Body;
-const Stored = flows.stored.Stored;
+const Stored = graphs.Stored;
 const T = tys.Term;
 
 /// What this program knows about the stored bodies that it uses.
@@ -70,7 +71,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
         ended = try ends(queue, asked, args);
         if (std.mem.findScalar(?T, ended, null) != null) {
             const whole = g;
-            g = try flows.tidy.settle(a, whole, Drained{ .ended = ended, .drops = listed.drops, .body = &whole, .ts = queue.ts });
+            g = try tidy.settle(a, whole, Drained{ .ended = ended, .drops = listed.drops, .body = &whole, .ts = queue.ts });
             listed.* = try questions.list(a, queue.ts, queue.q, &g);
             ended = try ends(queue, asked, args);
         }
@@ -201,9 +202,9 @@ fn drained(queue: *Queue, generic: *const Stored, asked: *const questions.Questi
     for (name[@sizeOf(usize)..], ended) |*byte, key| byte.* = @intFromBool(key != null);
     if (queue.bodies.drained.get(name)) |known| return known;
     const whole = try generic.body(a);
-    const less = try flows.tidy.settle(a, whole, Drained{ .ended = ended, .drops = asked.drops, .body = &whole, .ts = queue.ts });
+    const less = try tidy.settle(a, whole, Drained{ .ended = ended, .drops = asked.drops, .body = &whole, .ts = queue.ts });
     const out = try queue.a.create(Stored);
-    out.* = try flows.stored.alone(queue.a, .stays, a, queue.ts, queue.q, less, generic.promoted);
+    out.* = try graphs.alone(queue.a, .stays, a, queue.ts, queue.q, less, generic.promoted);
     try queue.bodies.drained.put(queue.a, try queue.a.dupe(u8, name), out);
     return out;
 }

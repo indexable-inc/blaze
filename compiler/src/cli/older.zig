@@ -48,7 +48,7 @@ pub const rows = [_]Row{
     .{ .command = "peer", .why = absent, .proof = &.{ "peer", "--help" } },
     .{ .command = "warm-toolchain", .why = absent, .proof = &.{"warm-toolchain"} },
     // The installer at https://ix.dev/blaze runs it and expects success.
-    .{ .command = "toolchain", .why = "it needs a word after it", .proof = &.{"toolchain"} },
+    .{ .command = "toolchain", .why = absent, .proof = &.{"toolchain"} },
 };
 
 /// The row that gives `command` to the older compiler on this system.

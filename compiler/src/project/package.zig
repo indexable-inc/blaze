@@ -214,7 +214,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
 pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Writer) !void {
     const corpus = @import("../rust/package/corpus.zig");
     while (true) {
-        var cache = try registry(a, io);
+        var cache = try registry(a, io, null);
         try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
         try std.Io.Dir.cwd().createDirPath(io, cache.index_dir);
         cache.online = general;
@@ -224,8 +224,8 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
     }
 }
 
-/// Published sources that were fetched before. Nothing here reaches the network.
-pub fn registry(a: A, io: std.Io) !graph.Cache {
+/// Published sources that were fetched before. Nothing here reaches the network. See `graph.Cache.until`.
+pub fn registry(a: A, io: std.Io, until: ?S) !graph.Cache {
     const home = try files.corpus(a);
-    return .{ .until = null, .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+    return .{ .until = until, .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
 }

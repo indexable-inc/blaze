@@ -12,7 +12,8 @@ pub const Inputs = struct {
     lock: Lock = .{},
     cutoff: ?S = null,
     together: ?*const m.Together = null,
-    /// Set where no version of a package serves all: who asked last, and what the others got.
+    /// Set where no version of a package serves all: who asked last, and what the others got. Also set to the feature
+    /// that a package does not have.
     clash: ?*S = null,
 };
 const State = struct {
@@ -204,14 +205,18 @@ const Solver = struct {
         for (s.in.roots) |root| {
             const id = try s.add(root, false, true, null);
             try s.locals.put(s.a, root.dir, id);
-            try s.request(id, opts.features, opts.default_features);
+            try s.request(id, if (opts.all_features) try @import("features.zig").every(s.a, root) else opts.features, opts.default_features);
         }
         var at: usize = 0;
         while (at < s.queue.items.len) : (at += 1) {
             const id = s.queue.items[at];
             s.nodes.items[id].queued = false;
             const n = s.nodes.items[id];
-            const exp = @import("features.zig").expand(s.a, n.p, n.requested.keys(), n.defaults, n.root and opts.testing) catch |err| {
+            var unknown: S = "";
+            const exp = @import("features.zig").expand(s.a, n.p, n.requested.keys(), n.defaults, n.root and opts.testing, &unknown) catch |err| {
+                if (err == error.UnknownFeature) if (s.in.clash) |to| {
+                    to.* = try std.fmt.allocPrint(s.a, "{s} {s} has no feature {s}", .{ n.p.name, n.p.version, unknown });
+                };
                 try s.conflict.append(s.a, id);
                 return err;
             };

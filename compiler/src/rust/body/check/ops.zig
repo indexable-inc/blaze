@@ -201,21 +201,20 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     }
     if (x == .fn_def and y == .fn_ptr and calls.addressed(c.q, x.fn_def.def)) {
         const reified = try calls.pointer(c, x.fn_def.def, x.fn_def.args);
+        // One step where only the binder or the safety differs: a pointer between would lose what the item's lifetimes promise.
+        var left = reified;
+        var right = b;
+        if (try settle(c, e, &left, &right) and try rebinds(c, c.ts.get(left).fn_ptr, c.ts.get(right).fn_ptr)) {
+            try c.adjust(e, .reify_fn, b);
+            return b;
+        }
         try c.adjust(e, .reify_fn, reified);
         return coerce(c, e, reified, b);
     }
-    if (x == .fn_ptr and y == .fn_ptr) {
-        var sig = c.ts.get(try fold.erase(c.ts, x.fn_ptr.sig)).sig;
-        const widens = !sig.flags.is_unsafe and c.ts.field(y.fn_ptr.sig, .sig, .flags).is_unsafe;
-        // `for<'a> fn(&'a u8)` serves as `fn(&'static u8)`. Flow asks whether the binders allow it.
-        if (widens or x.fn_ptr.regions != y.fn_ptr.regions) {
-            sig.flags.is_unsafe = sig.flags.is_unsafe or widens;
-            if (try eq(&c.table, try c.ts.make(.{ .sig = sig }), try fold.erase(c.ts, y.fn_ptr.sig))) {
-                try c.adjust(e, .unsafe_fn, b);
-                return b;
-            }
-        }
-    }
+    if (x == .fn_ptr and y == .fn_ptr) if (try rebinds(c, x.fn_ptr, y.fn_ptr)) {
+        try c.adjust(e, .unsafe_fn, b);
+        return b;
+    };
     if (!turnsToObject(c, e, x, y) and try eq(&c.table, a, b)) return c.table.shallow(b);
     if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) {
         // An alias that waits for a variable is compared once it is known.
@@ -819,4 +818,14 @@ test "rust.body object unsizing requires both size and trait evidence" {
         const result = try solver.prove(ctx.pending.items[i].pred);
         if (i == 0) try t.expect(result.status == .yes) else try t.expect(result.status == .no);
     }
+}
+
+/// Whether a pointer to a function serves as another whose binder or safety differs.
+/// `for<'a> fn(&'a u8)` serves as `fn(&'static u8)`. Flow asks whether the binders allow it.
+fn rebinds(c: anytype, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr")) !bool {
+    var sig = c.ts.get(try fold.erase(c.ts, from.sig)).sig;
+    const widens = !sig.flags.is_unsafe and c.ts.field(to.sig, .sig, .flags).is_unsafe;
+    if (!widens and from.regions == to.regions) return false;
+    sig.flags.is_unsafe = sig.flags.is_unsafe or widens;
+    return eq(&c.table, try c.ts.make(.{ .sig = sig }), try fold.erase(c.ts, to.sig));
 }

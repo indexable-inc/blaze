@@ -294,7 +294,11 @@ pub const Outline = struct {
                 const x = &o.definitions[n];
                 const around = home.of[x.extent.first];
                 x.parent = if (x.def == Def.none) around else if (c.column(x.def, .parent) == Def.none) none else o.index(c.column(x.def, .parent));
-                if (home.outer) |outer| x.maker = o.owner(outer.buffer, @backingInt(c.ast(outer.buffer).token(outer.node)));
+                if (home.outer) |outer| {
+                    const t = c.ast(outer.buffer);
+                    // The first token of a file can lie in an item of it.
+                    x.maker = if (outer.node == rootOf(t)) o.index(c.table.root) else o.owner(outer.buffer, @backingInt(t.token(outer.node)));
+                }
                 @memset(home.of[x.extent.first..x.extent.end], n);
                 if (x.def != Def.none) continue;
                 const name = try std.fmt.allocPrint(o.a, "{s}::{s}", .{ o.definitions[around].id, x.name });

@@ -322,6 +322,11 @@ pub fn hasAttribute(q: anytype, d: Def, name: @import("../names/attrs.zig").Aske
     return q.asked(d).contains(name);
 }
 
+/// Whether `d` is the function with this name that the compiler itself gives a body.
+pub fn intrinsic(q: anytype, d: Def, name: []const u8) bool {
+    return !d.isMade() and q.kind(d) == .fn_ and std.mem.eql(u8, q.text(q.name(d)), name) and hasAttribute(q, d, .rustc_intrinsic);
+}
+
 /// Whether the body that the trait gives `d` is behind a feature that the crate of `user` has not enabled.
 pub fn hiddenDefault(q: anytype, d: Def, user: Def) Error!bool {
     if (d.crate == user.crate or !hasAttribute(q, d, .rustc_default_body_unstable)) return false;

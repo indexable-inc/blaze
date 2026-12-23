@@ -24,6 +24,22 @@ pub fn result(q: anytype, d: Def) query.Error![]const outlives.Bound {
     return outlives.formed(q.types, q, d, true) catch |err| return @import("coherence.zig").propagate(q, d, err);
 }
 
+pub fn above(q: anytype, d: Def) query.Error![]const ty.Pred {
+    return implementor(q, d) catch |err| return @import("coherence.zig").propagate(q, d, err);
+}
+fn implementor(q: anytype, d: Def) anyerror![]const ty.Pred {
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    var facts: Facts = .empty;
+    var closed: usize = 0;
+    for (try q.superPredicates(d)) |p| try note(q.types, a, &facts, p);
+    try supers(q, q.types, a, &facts, &closed);
+    var out: std.ArrayList(ty.Pred) = .empty;
+    for (facts.keys()) |p| if (outlives.is(q.types, p)) try out.append(a, p);
+    return q.types.allocator().dupe(ty.Pred, out.items);
+}
+
 /// Every type that an item writes has the lifetimes its parts ask for: `&'a T` needs `T: 'a`.
 /// A function's callers prove what its signature needs, but not what a projection in it needs and its value does not show.
 pub fn check(q: anytype, d: Def) !void {
@@ -39,8 +55,9 @@ pub fn check(q: anytype, d: Def) !void {
             if (imp.trait) |tr| if (tr.polarity == .negative) return;
             try c.clauses(try q.predicates(d));
             const tr = imp.trait orelse return finish(c);
-            for ([_][]const ty.Pred{ try q.predicates(tr.def), try q.superPredicates(tr.def) }) |list|
-                for (list) |p| try c.declared(p, tr.args, "E0478");
+            for (try q.predicates(tr.def)) |p| try c.declared(p, tr.args, "E0478");
+            // An impl of a trait above can hold only because of this one, so nothing else asks for what that trait says.
+            for (try q.superOutlives(tr.def)) |p| try c.declared(p, tr.args, "E0478");
             for ((try q.trait(tr.def)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 const item = imp.provides(q, decl) orelse continue;
@@ -175,7 +192,9 @@ fn Checker(comptime Q: type) type {
 
         fn declared(c: *Self, p: Term, args: Term, code: []const u8) anyerror!void {
             if (!outlives.is(c.ts, p)) return;
-            const x = try outlives.instance(c.ts, p, args);
+            return c.owed(try outlives.instance(c.ts, p, args), code);
+        }
+        fn owed(c: *Self, x: outlives.Said, code: []const u8) anyerror!void {
             if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
             try c.say(try c.holds(x.subject, x.bound, code));
         }
@@ -358,12 +377,12 @@ fn Checker(comptime Q: type) type {
         }
 
         /// `standing`, and what the impls that give the values ask for.
-        fn reduced(c: *Self, t: Term, owed: ?*std.ArrayList(outlives.Owed)) anyerror!Term {
+        fn reduced(c: *Self, t: Term, debts: ?*std.ArrayList(outlives.Owed)) anyerror!Term {
             var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
             var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env orelse try c.scope());
             var out = t;
             if ((try solver.normalize(&out)).status != .yes) return error.GapUnnormalizedAlias;
-            if (owed) |list| for (table.owed.items) |debt| {
+            if (debts) |list| for (table.owed.items) |debt| {
                 var one = debt;
                 one.args = try table.resolve(debt.args);
                 one.subject = try table.resolve(debt.subject);
@@ -378,12 +397,12 @@ fn Checker(comptime Q: type) type {
         fn signature(c: *Self, d: Def) anyerror!void {
             const tys = try c.signed(d);
             if (!c.ts.flags(tys).has_alias) return;
-            var owed: std.ArrayList(outlives.Owed) = .empty;
-            _ = try c.reduced(tys, &owed);
+            var debts: std.ArrayList(outlives.Owed) = .empty;
+            _ = try c.reduced(tys, &debts);
             var walk: Replaced = .{ .c = c };
             _ = try walk.visit(tys);
             try c.say(walk.code);
-            for (owed.items) |debt| {
+            for (debts.items) |debt| {
                 const said: outlives.Said = switch (debt.need) {
                     .predicate => |i| try outlives.instance(c.ts, (try outlives.declared(c.q, debt.def))[i], debt.args),
                     .header => .{ .subject = debt.subject, .bound = .re_static, .binder = false },

@@ -7,11 +7,11 @@ const S = []const u8;
 
 pub const usage =
     \\dev ecosystem [PROJECT]       build and start the projects of ci/ecosystem.json with the `blaze` on PATH; runs their code
-    \\  Exit 1 when a "stable-required" project fails. A "climbing" one is only reported.
+    \\  Exit 1 when a "required" project fails. A "climbing" one is only reported.
     \\
 ;
 
-const Tier = enum { @"stable-required", climbing };
+const Tier = enum { required, climbing };
 /// A command of `smoke` is words with one space between them, without quotes. Each reads `input`.
 const Project = struct { name: S, tier: Tier, lang: S, repo: ?S = null, ref: ?S = null, path: ?S = null, smoke: []const S, input: S = "" };
 
@@ -33,7 +33,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         const result = try smoke(d, project, work);
         const seconds = start.durationTo(d.now()).toSeconds();
         if (result) |why| {
-            if (project.tier == .@"stable-required") failed += 1;
+            if (project.tier == .required) failed += 1;
             try d.say("::{s}::{s}: {s}\n", .{ if (project.tier == .climbing) "warning" else "error", project.name, why });
         }
         try d.say("::endgroup::\n{s}: {s} ({d} s)\n", .{ project.name, result orelse "passed", seconds });

@@ -445,7 +445,12 @@ fn base(q: anytype, d: Def, c: *Context, target: Def, seg: Index) Error!ty.Ty {
             if (arguments != .none) return q.fail(d, "E0109");
             return q.types.make(.{ .foreign = .{ .def = target } });
         },
-        .type_alias => return subst(q, d, try q.typeOf(target), try args(q, d, c, target, arguments, .no_args)),
+        .type_alias => {
+            const given = try args(q, d, c, target, arguments, .no_args);
+            // The value can name an argument twice, and what a body left out in it is the same in both places.
+            const same = if (c.holes) |table| @import("../types/holes.zig").named(table, given) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, "alias argument") else given;
+            return subst(q, d, try q.typeOf(target), same);
+        },
         .trait, .trait_alias => return q.fail(d, "E0782"),
         .assoc_type => return q.fail(d, "E0223"),
         else => return q.fail(d, "E0573"),
