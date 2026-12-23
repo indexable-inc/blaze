@@ -49,7 +49,7 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` runs a test again only when something it can reach has changed. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` gives each self-contained test its own clock, random seed and environment. Once it passes, Blaze skips it until something it uses changes. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
 
 `blaze build -o app` writes a runnable JIT executable.
 
@@ -61,11 +61,12 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 
 **Tests**
 
-- [x] A test runs again only when a function, constant or value it can reach has changed
-- [x] A test that reads files, the clock or the environment, or starts threads or programs, runs every time, and `blaze test --why` says what makes it
+- [x] A passing test that depends only on its code and fixed inputs runs again only when one of them changes
+- [x] A test that uses files, the network, threads or other programs runs every time with the real clock, randomness and environment. `blaze test --why` explains why
 - [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
 - [ ] A lazily set value doesn’t make a test run again only because a test that uses files shares it
-- [ ] Tests get a simulated clock, files and network, so that they can be skipped too
+- [x] Self-contained tests get repeatable random numbers, a private environment and a clock that advances through sleep without waiting
+- [ ] Tests get simulated files and network access so they can be skipped too
 - [ ] `blaze test` changes a function on purpose and lists the tests that don’t notice
 
 **The edit loop**
@@ -85,8 +86,6 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 
 - [x] macOS on Apple silicon, Linux on ARM64 and x86-64
 - [ ] Windows on x86-64
-
-A test that fails only for some orders of a `HashMap` can pass once and then be skipped. Use `--rerun` to look for those.
 
 ## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
 

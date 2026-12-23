@@ -19,3 +19,4 @@ Missing fact? Run `blaze know --check` and repair its [condition](../../../agent
 - [Build rules](../../../AGENTS.md). On Apple silicon use Zig's default backend. `-fno-llvm` exhausts memory and `-fincremental` can crash the linker.
 - For native checks in `compiler/` run `zig build run -- check <dir>`. Group blockers with `zig build ladder -- DIR --rung=flow`.
 - Repeated `-Dfilter` selects a union replacing [default namespaces](../../../compiler/build.zig). Unmatched filters fail. Watchdog each JIT test at five seconds.
+- Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again only"`. Those variables disable reuse and the case skips. Unset them for `blaze-user test` comparisons too.
