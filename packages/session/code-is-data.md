@@ -10,6 +10,10 @@ can inspect it, combine it with another or hand it on.
 
 ## A change is a transaction
 
+For the store-backed session library, see [branches, edits and file
+views](/packages/session-store/README.md). Its time coordinate is a
+publication number. Git remains authoritative.
+
 ```rust
 project.item("Job.run").uses().where(.file.starts_with("src/net"))
 let plan = project.item("Job.run").rename("start")

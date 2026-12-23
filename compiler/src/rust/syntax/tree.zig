@@ -209,6 +209,7 @@ pub const Node = union(enum(u8)) {
     /// `for<'a> Trait<'a>` without `dyn`, unsafe binders and pattern types.
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
+    // An omitted base is a count range with the target's addressable domain.
     ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
     /// `T via W`. `witness` is a `path`.
     ty_via: struct { ty: Index, witness: Index },
@@ -435,6 +436,14 @@ pub const Tree = struct {
         }
         if (from.errors.items.len != 0) (try out.more(a)).errors = .fromOwnedSlice(try a.dupe(Error, from.errors.items));
         return out;
+    }
+
+    pub fn measure(self: *const Tree, n: Index) ?Index {
+        if (n == .none or self.tag(n) != .ty_pattern) return null;
+        const x = self.as(.ty_pattern, n);
+        if (x.ty != .none or self.tag(x.pat) != .pat_range) return null;
+        const end = self.as(.pat_range, x.pat).end;
+        return if (end != .none and self.tag(end) == .expr_method) end else null;
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {

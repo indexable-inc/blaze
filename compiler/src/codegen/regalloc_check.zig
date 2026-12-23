@@ -607,7 +607,7 @@ pub fn For(comptime Isa: type) type {
             if (!c.in.abi.x86 or r < FP or r >= FLAGS or !c.inlineCall(c.first)) return false;
             return switch (ssa.VectorOp.decode(c.aux[c.first]) orelse return false) {
                 .sum, .vsum_u8x16, .vsum_u32x4 => bits == 0,
-                .vpopcnt128 => bits == 0 or bits == 0x5555_5555 or bits == 0x3333_3333 or bits == 0x0f0f_0f0f,
+                .vpopcnt128, .vcnt128 => bits == 0 or bits == 0x5555_5555 or bits == 0x3333_3333 or bits == 0x0f0f_0f0f,
                 else => false,
             };
         }
