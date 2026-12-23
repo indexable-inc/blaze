@@ -178,3 +178,23 @@ fn text_and_borrowed_rows_infer_the_owned_codec() {
     pairs.send(&pair).unwrap();
     assert_eq!(pairs.read(1).unwrap(), Some(pair));
 }
+
+#[test]
+fn inspect_without_opening_or_creating() {
+    let s = Sim::default();
+    assert_eq!(channel_shape(&&s, "unknown").unwrap(), None);
+    assert!(s.files.borrow().is_empty());
+    let c = Channel::open(&s, "items").unwrap();
+    let row = vec![Some((1u64, String::from("a"))), None];
+    assert_eq!(c.last().unwrap(), 0);
+    c.send(&row).unwrap();
+    assert_eq!(c.read(1).unwrap(), Some(row));
+    let shape = channel_shape(&&s, "items").unwrap().unwrap();
+    assert_eq!(row_type(&shape).unwrap().ty, "Vec<Option<(u64,String,)>>");
+    assert!(row_type("String;panic!()").is_none());
+    assert!(row_type("Vec<").is_none());
+    assert!(row_type(&"Vec<".repeat(100)).is_none());
+    let ty = row_type("Build{target:String,failed:bool}").unwrap();
+    assert_eq!(ty.ty, "Build");
+    assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
+}

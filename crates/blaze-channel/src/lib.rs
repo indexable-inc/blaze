@@ -2,7 +2,7 @@ mod codec;
 mod frame;
 mod storage;
 
-pub use codec::{Codec, Encode, Owned, Borrowed};
+pub use codec::{Borrowed, Codec, Encode, Owned, RowType, row_type};
 pub use storage::{Disk, Storage};
 use frame::{invalid, parse, seal};
 use std::io::{Error, ErrorKind, Result};
@@ -131,3 +131,9 @@ impl<T: Codec, S: Storage> Reader<'_, T, S> {
 
 #[cfg(test)]
 mod tests;
+
+/// Read record zero without creating a missing channel.
+pub fn channel_shape(store: &impl Storage, name: &str) -> Result<Option<String>> {
+    let Some(bytes) = store.get(&storage::name(name)?)? else { return Ok(None) };
+    Ok(Some(schema_text(&bytes)?.to_string()))
+}
