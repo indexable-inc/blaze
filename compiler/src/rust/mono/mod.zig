@@ -436,13 +436,19 @@ pub const Queue = struct {
     }
 
     /// Why a constant or static has no value: `at` is the one that failed first.
-    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8 };
+    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
         const out = .{ self.out.fault, self.out.step, self.out.constant };
         self.out.fault = null;
         self.out.constant = .none;
         const mark = self.q.mark();
-        const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{ .err = err, .at = self.out.constant, .words = self.out.fault };
+        const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
+            .err = err,
+            .at = self.out.constant,
+            .words = self.out.fault,
+            // forget clears the worker's reason even when another lane already reported it.
+            .query = self.q.behind(err),
+        };
         self.q.forget(mark);
         self.out.fault, self.out.step, self.out.constant = out;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
@@ -505,10 +511,20 @@ pub const Queue = struct {
             const p: *Program = @ptrCast(@alignCast(context));
             const q = p.queue;
             const info = @import("type_info.zig");
-            if (args_.len != @as(usize, if (op == .vtable) 2 else 1)) return error.CallArity;
+            const arity: usize = switch (op) {
+                .info, .size, .signed, .variants, .actual, .field_name, .offset, .element, .pointee, .generics, .function, .diagnostic_name => 1,
+                .vtable, .variant_name, .fields => 2,
+                .field_id => 3,
+            };
+            if (args_.len != arity) return error.CallArity;
             if (q.q.reads) |r| r.touch(.faulty);
             const t = try p.represented(active, args_[0]);
             switch (op) {
+                .variants, .fields, .variant_name, .field_id, .actual, .field_name, .offset => try info.member(q, active, dst, t, op, args_[1..]),
+                .element, .pointee => try info.indirect(q, active, dst, t, op == .element),
+                .diagnostic_name => try info.diagnosticName(q, active, dst, t),
+                .generics => try info.generics(q, active, dst, t),
+                .function => try info.function(q, active, dst, t),
                 .info => try info.write(q, active, dst, t),
                 .size => try info.size(q, active, dst, t),
                 .signed => {

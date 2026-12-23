@@ -145,6 +145,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "assert_zero_valid", Rule{ .valid = .zero } },
     .{ "assert_mem_uninitialized_valid", Rule{ .valid = .one } },
     .{ "type_id", .type_id },
+    .{ "blaze_type_name_of", Rule{ .reflection = .diagnostic_name } },
+    .{ "type_id_variants", Rule{ .reflection = .variants } },
+    .{ "type_id_variant_name", Rule{ .reflection = .variant_name } },
+    .{ "type_id_fields", Rule{ .reflection = .fields } },
+    .{ "type_id_field_representing_type", Rule{ .reflection = .field_id } },
+    .{ "field_representing_type_actual_type_id", Rule{ .reflection = .actual } },
+    .{ "field_representing_type_name", Rule{ .reflection = .field_name } },
+    .{ "field_representing_type_offset", Rule{ .reflection = .offset } },
+    .{ "type_id_element_ty", Rule{ .reflection = .element } },
+    .{ "type_id_points_to", Rule{ .reflection = .pointee } },
+    .{ "type_id_generics", Rule{ .reflection = .generics } },
+    .{ "type_id_function_ptr", Rule{ .reflection = .function } },
     .{ "type_id_type_of", Rule{ .reflection = .info } },
     .{ "type_id_size_of", Rule{ .reflection = .size } },
     .{ "type_id_is_signed", Rule{ .reflection = .signed } },
@@ -724,13 +736,7 @@ pub const Rewrite = struct {
         // The compiler writes these calls, with the numbers in place.
         const variant = try argument(r.ts, args[0]);
         const field = try argument(r.ts, args[1]);
-        const whole = try queue.layout.get(t);
-        const kind = if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).kind else .struct_;
-        if (kind == .union_) return 0;
-        const offsets = if (kind == .enum_) (if (variant < whole.variants.len) whole.variants[variant].offsets else return error.InvalidIntrinsic) else whole.offsets;
-        // A vector lists no places: its only field starts at zero.
-        if (offsets.len == 0 and field == 0) return 0;
-        return if (field < offsets.len) offsets[field] else error.InvalidIntrinsic;
+        return fieldStart(r.ts, queue, t, variant, field);
     }
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
@@ -776,3 +782,13 @@ pub const Rewrite = struct {
         return if (queue.program == null) 2 else 1;
     }
 };
+
+pub fn fieldStart(ts: ty.Types, queue: anytype, t: T, variant: u32, field: u32) !u64 {
+    const whole = try queue.layout.get(t);
+    const kind = if (ts.tag(t) == .adt) (try queue.q.adt(ts.get(t).adt.def)).kind else .struct_;
+    if (kind == .union_) return 0;
+    const offsets = if (kind == .enum_) (if (variant < whole.variants.len) whole.variants[variant].offsets else return error.InvalidIntrinsic) else whole.offsets;
+    // A vector lists no places: its only field starts at zero.
+    if (offsets.len == 0 and field == 0) return 0;
+    return if (field < offsets.len) offsets[field] else error.InvalidIntrinsic;
+}

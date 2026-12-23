@@ -1504,10 +1504,10 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dc
  #[unstable(feature = "complex_numbers", issue = "154023")]
 diff --git a/core/src/reflect.rs b/core/src/reflect.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..22288765b479aa897e5a9f57c6736591b9304c7f
+index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4ba4148946
 --- /dev/null
 +++ b/core/src/reflect.rs
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,462 @@
 +//! Compile-time reflection over fields, variants and functions: blaze's `blaze_comptime`
 +//! extension (docs/v2/plan/design/comptime.md, phase 2).
 +//!
@@ -1848,6 +1848,14 @@ index 0000000000000000000000000000000000000000..22288765b479aa897e5a9f57c6736591
 +#[unstable(feature = "blaze_comptime", issue = "none")]
 +pub unsafe trait FnItem {}
 +
++/// The diagnostic name of the type represented by this id.
++#[unstable(feature = "blaze_comptime", issue = "none")]
++#[rustc_const_unstable(feature = "blaze_comptime", issue = "none")]
++#[rustc_comptime]
++pub fn name_of(id: crate::any::TypeId) -> &'static str {
++    intrinsics::blaze_type_name_of(id)
++}
++
 +/// Const facts about a function item or a closure, from [`fn_info`].
 +#[derive(Clone, Copy, Debug)]
 +#[non_exhaustive]
@@ -1952,6 +1960,10 @@ index 0000000000000000000000000000000000000000..22288765b479aa897e5a9f57c6736591
 +    #[rustc_comptime]
 +    pub(super) fn blaze_variant_discriminant<V, E>()
 +    -> <E as crate::marker::DiscriminantKind>::Discriminant;
++
++    #[rustc_intrinsic]
++    #[rustc_comptime]
++    pub(super) fn blaze_type_name_of(id: crate::any::TypeId) -> &'static str;
 +
 +    /// [`super::FnInfo`] of the fn item or closure type `F`.
 +    #[rustc_intrinsic]
