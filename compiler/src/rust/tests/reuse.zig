@@ -102,6 +102,37 @@ test "rust.reuse checked arithmetic owes nothing beside a linear type" {
     try std.testing.expect(std.mem.indexOf(u8, r.report, "GapLinearType") == null);
 }
 
+test "rust.reuse Blaze checks a found name again when a second item appears and disappears" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const callers = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\fn call() -> i32 { pick() }
+        \\fn apart() -> i32 { 3 }
+        \\
+    ;
+    const one = callers ++ "mod left { pub fn pick() -> i32 { 1 } }";
+    const other = one ++ "mod right { pub fn spare() -> i32 { 2 } }";
+    const two = one ++ "mod right { pub fn pick() -> i32 { 2 } }";
+    const first = try Run.inEdition(a, one, &.{}, .flow, .blaze);
+    try t.expectEqual(0, first.status);
+    const added = try Run.inEdition(a, other, try first.left(a, &.{}), .flow, .blaze);
+    try t.expectEqual(0, added.status);
+    try t.expectEqualStrings("right.spare", added.bodies);
+    const before = try added.left(a, &.{});
+    const clash = try Run.inEdition(a, two, before, .flow, .blaze);
+    try t.expectEqual(1, clash.status);
+    try t.expectEqualStrings((try Run.inEdition(a, two, null, .flow, .blaze)).report, clash.report);
+    const back = try Run.inEdition(a, one, try clash.left(a, before), .flow, .blaze);
+    try t.expectEqualStrings(first.report, back.report);
+    try t.expectEqual(0, back.status);
+    const moved = try Run.inEdition(a, callers ++ "mod right { pub fn pick() -> i32 { 2 } }", try back.left(a, before), .flow, .blaze);
+    try t.expectEqual(0, moved.status);
+    try t.expectEqualStrings("call right.pick", moved.bodies);
+}
+
 test "rust.reuse an edit checks the bodies that read what it changed" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
