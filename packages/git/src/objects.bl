@@ -114,7 +114,7 @@ impl<'b> TreeIter<'b> {
         self.next_checked(crate::object_entry)
     }
 
-    fn next_checked(&mut self, valid: fn(&[u8], u32) -> bool) -> Result<Option<TreeEntry<'b>>, GitError> {
+    fn next_checked(&mut self, valid: impl Fn(&[u8], u32) -> bool) -> Result<Option<TreeEntry<'b>>, GitError> {
         if self.pos == 0 && oid_of(ObjectKind::Tree, self.bytes) != self.tree_oid {
             return Err(GitError {
                 file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::ChecksumMismatch,

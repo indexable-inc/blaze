@@ -316,7 +316,7 @@ pub fn encode_raw_tree(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) -> 
     })
 }
 
-fn write_tree(entries: &[TreeBuildEntry<'_>], valid: fn(&[u8], u32) -> bool, mut write: impl FnMut(&[u8]) -> Result<(), GitError>) -> Result<(), GitError>
+fn write_tree(entries: &[TreeBuildEntry<'_>], valid: impl Fn(&[u8], u32) -> bool, mut write: impl FnMut(&[u8]) -> Result<(), GitError>) -> Result<(), GitError>
     using alloc: Alloc<'_>
 {
     if entries.len() > crate::index32(crate::Limits::SHIPPED.most_worktree_entries) {
