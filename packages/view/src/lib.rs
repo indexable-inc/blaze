@@ -106,3 +106,151 @@ fn fixes(options: &[blaze_session::Fix]) -> String {
     }
     lines.join("\n")
 }
+
+struct Parts {
+    cell: u32,
+    required: Vec<String>,
+    actions: Vec<String>,
+    output: Vec<String>,
+    values: Vec<(String, blaze_session::Sample)>,
+}
+
+impl Parts {
+    fn collect(events: &[blaze_session::Event], budget: usize,
+        sample: &dyn Fn(&str, &blaze_session::Ask) -> blaze_session::Sample) -> Self {
+        let mut parts = Self {
+            cell: events.first().map_or(0, |e| e.cell),
+            required: Vec::new(), actions: Vec::new(), output: Vec::new(), values: Vec::new(),
+        };
+        for event in events {
+            match &event.what {
+                blaze_session::What::Started { .. } | blaze_session::What::Problem(_) => {}
+                blaze_session::What::Edited { behavior, edit } => {
+                    let label = format!("did: {} {}", line(behavior), place(&edit.at));
+                    parts.actions.push(bordered(&label, &escape(edit.new.as_bytes())));
+                }
+                blaze_session::What::Choice { behavior, options } => {
+                    parts.actions.push(format!("{}\n{}", line(behavior), fixes(options)));
+                }
+                blaze_session::What::Refused { touch: request, grant } => {
+                    parts.actions.push(format!("--grant {} for {}", line(grant), touch(request)));
+                }
+                blaze_session::What::Touched(t) => parts.required.push(touch(t)),
+                blaze_session::What::Ended { how, .. } => parts.required.push(ending(how)),
+                blaze_session::What::Output { stream, at, bytes } => {
+                    let label = format!("{:?} {}", stream, at);
+                    parts.output.push(bordered(&label, &escape(bytes)));
+                }
+                blaze_session::What::Value { name, sample: start, .. } => {
+                    let ask = blaze_session::Ask {
+                        path: Vec::new(), skip: 0, items: budget.min(u32::MAX as usize) as u32,
+                        text: budget.saturating_mul(4).min(u32::MAX as usize) as u32, depth: 8,
+                    };
+                    let expand = match start {
+                        blaze_session::Sample::Deeper { .. } => true,
+                        blaze_session::Sample::List { items, len: Some(len) } =>
+                            items.len() < budget && (items.len() as u64) < len,
+                        blaze_session::Sample::Text { start, len } =>
+                            start.len() < ask.text as usize && (start.len() as u64) < len,
+                        blaze_session::Sample::Bytes { start, len } =>
+                            start.len() < ask.text as usize && (start.len() as u64) < len,
+                        blaze_session::Sample::Unit | blaze_session::Sample::Bool(_) |
+                        blaze_session::Sample::Number(_) | blaze_session::Sample::Opaque { .. } |
+                        blaze_session::Sample::Record { .. } | blaze_session::Sample::List { len: None, .. } => false,
+                    };
+                    let value = if expand { sample(name, &ask) } else { start.clone() };
+                    parts.values.push((line(name), value));
+                }
+            }
+        }
+        parts
+    }
+
+    fn notice(self, omitted: usize, shown: usize) -> String {
+        format!("{} more cell({}).parts().skip({})", omitted, self.cell, shown)
+    }
+
+    fn compose(self, shown: usize, rows: usize, aligned: bool) -> String {
+        let mut lines = Vec::new();
+        lines.extend(self.actions.iter().take(shown).cloned());
+        let n = shown.saturating_sub(self.actions.len());
+        for (name, value) in self.values.iter().take(n) {
+            lines.push(bordered(name, &layout::render(value, name, rows, aligned)));
+        }
+        lines.extend(self.output.iter().take(n.saturating_sub(self.values.len())).cloned());
+        let omitted = self.len().saturating_sub(shown);
+        if omitted != 0 {
+            lines.push(self.notice(omitted, shown));
+        }
+        lines.extend(self.required.iter().cloned());
+        lines.join("\n")
+    }
+
+    fn len(self) -> usize {
+        self.actions.len().saturating_add(self.values.len()).saturating_add(self.output.len())
+    }
+}
+
+impl View {
+    pub fn new(budget: usize, count: fn(&str) -> usize) -> Self {
+        Self { budget, count, told: Vec::new() }
+    }
+
+    /// Use for a completed check, including a clean check.
+    pub fn show(mut self, events: &[blaze_session::Event],
+        sample: &dyn Fn(&str, &blaze_session::Ask) -> blaze_session::Sample,
+        files: &dyn Fn(&str) -> Option<String>) -> Reply {
+        let mut parts = Parts::collect(events, self.budget, sample);
+        let report = problems::compare(events, &self.told, files);
+        parts.actions.extend(move report.lines);
+        let (reply, shown) = self.fit(&parts);
+        if shown >= parts.actions.len() {
+            self.told = report.keys;
+        }
+        reply
+    }
+
+    fn fit(self, parts: &Parts) -> (Reply, usize) {
+        let total = parts.len();
+        let full = parts.compose(total, usize::MAX, false);
+        let mut shown = total;
+        let mut rows = usize::MAX;
+        let mut text = full;
+        if (self.count)(&text) > self.budget {
+            let minimum = parts.compose(0, 0, false);
+            if (self.count)(&minimum) > self.budget {
+                let overflow = if total == 0 { None } else { Some(parts.notice(total, 0)) };
+                return (Reply { text: parts.required.join("\n"), overflow }, 0);
+            }
+            // Test complete strings. Token counts need not add across joins.
+            shown = largest(total, &|k| (self.count)(&parts.compose(k, 0, false)) <= self.budget);
+            let mut longest = 0usize;
+            for (_, value) in parts.values.iter().take(shown.saturating_sub(parts.actions.len())) {
+                if let blaze_session::Sample::List { items, .. } = value {
+                    longest = longest.max(items.len());
+                }
+            }
+            rows = largest(longest, &|k| (self.count)(&parts.compose(shown, k, false)) <= self.budget);
+            text = parts.compose(shown, rows, false);
+        }
+        if shown > parts.actions.len() {
+            let aligned = parts.compose(shown, rows, true);
+            if (self.count)(&aligned) <= (self.count)(&text) {
+                text = aligned;
+            }
+        }
+        (Reply { text, overflow: None }, shown)
+    }
+}
+
+// Zero already fits. A nonmonotone tokenizer can leave slack but cannot
+// invalidate a prefix that was actually measured.
+fn largest(limit: usize, fits: &dyn Fn(usize) -> bool) -> usize {
+    let mut lo = 0usize;
+    let mut hi = limit;
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo).div_ceil(2));
+        if fits(mid) { lo = mid; } else { hi = mid.saturating_sub(1); }
+    }
+    lo
+}
