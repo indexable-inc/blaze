@@ -141,8 +141,14 @@ fn directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &[File<'a>]
         };
         entries.try_push(git::storage::TreeBuildEntry { name, mode, oid }).map_err(|_| Error::Scratch)?;
     }
+    write_directory(mut db, &entries)
+}
+
+fn write_directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, entries: &[git::storage::TreeBuildEntry<'_>])
+    -> Result<Oid, Error> using alloc: own::Alloc<'a>
+{
     let mut body = Buffer::new_in(alloc);
-    git::storage::encode_raw_tree(&entries, &mut body).map_err(Error::Git)?;
+    git::storage::encode_raw_tree(entries, &mut body).map_err(Error::Git)?;
     put(mut db, git_fetch::Kind::Tree, &body)
 }
 
