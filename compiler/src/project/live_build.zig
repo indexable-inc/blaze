@@ -10,6 +10,17 @@ const Library = @import("library.zig").Library;
 const executable = @import("../codegen/executable.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+const sources = @import("sources");
+
+// The session root cannot open files. Only dependency modules have this reader.
+fn embedded(_: A, path: S) !S {
+    inline for (.{ "channel", "rows" }) |name| {
+        if (std.mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
+            for (@field(sources, name)) |file| if (std.mem.eql(u8, relative, file.name)) return file.text;
+        }
+    }
+    return error.FileNotFound;
+}
 
 /// Byte offsets in the generated crate. The client knows which cells they belong to.
 pub const Fault = struct {
@@ -81,7 +92,7 @@ pub const Base = struct {
     }
 };
 
-pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S) ![]const Fault {
+pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S, cli: bool) ![]const Fault {
     if (source.len > 64 << 20) return error.SessionTooLarge;
     if (executable.Target.host != .aarch64_macos) return error.GapModuleTarget;
     var front = try lib.program(a, backing);
@@ -93,23 +104,45 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
             try values.append(a, .{ .key = flag[0..i], .value = std.mem.trim(u8, flag[i + 1 ..], "\"") });
         } else try flags.append(a, flag);
     }
+    const config: cfg.Set = .{ .flags = flags.items, .values = values.items };
+    const first = front.crates.items.len;
+    var deps: []const names.Dependency = &.{};
+    if (cli) {
+        inline for (.{ "channel", "rows" }) |name| {
+            const dep = try front.add(.{
+                .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
+                .symbols = front.symbols,
+                .libraries = try front.preludes(deps),
+                .deps = deps,
+                .name = "blaze_" ++ name,
+                .file = "blaze-" ++ name ++ "/src/lib.rs",
+                .read = embedded,
+                .edition = .rust2024,
+                .cfg = config,
+            });
+            deps = try a.dupe(names.Dependency, &.{.{ .name = dep.options.name, .crate = dep }});
+        }
+    }
     const root = try front.add(.{
         .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
         .symbols = front.symbols,
-        .libraries = front.libraries,
+        .libraries = try front.preludes(deps),
+        .deps = deps,
         .name = "session",
-        .file = "session.rs",
+        .file = "src/main.rs",
         .source = source,
         .read = noFile,
-        .edition = .rust2024,
-        .cfg = .{ .flags = flags.items, .values = values.items },
+        .edition = if (cli) .blaze2027 else .rust2024,
+        .cfg = config,
     });
     var db = try front.queries(1);
     defer @import("../rust/body/stored.zig").dismiss(&db);
     if (root.table.resolve(root.table.root, .values, &.{try root.intern("__blaze_body")}, .scope)) |found| {
         if (found.unresolved == 0 and found.res == .def) db.session_body = found.res.def;
     }
-    const result = try check.program(a, backing, &db, &.{.{ .crate = root }}, .{}, null, .graph, null);
+    const roots = try a.alloc(check.Root, front.crates.items.len - first);
+    for (roots, front.crates.items[first..]) |*target, crate| target.* = .{ .crate = crate };
+    const result = try check.program(a, backing, &db, roots, .{}, null, .graph, null);
     if (result.status() != 0) return diagnostics(a, root, result);
     out.bytes = source.len;
     mono.fromDatabase(a, &db, root, null, out, null) catch |err| {

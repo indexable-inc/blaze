@@ -63,6 +63,7 @@ pub const Session = struct {
     io: std.Io,
     /// A private directory for this session. The caller removes it after host exit.
     dir: S,
+    cli: bool = false,
     serial: u64 = 0,
     current: ?State = null,
     // Match the host's retained parents. The first parent is the empty session.
@@ -147,7 +148,10 @@ pub const Session = struct {
             var scratch = Arena.init(s.backing);
             defer scratch.deinit();
             const temp = scratch.allocator();
-            const src = source.generateWithTransient(temp, cells, prelude, transient) catch |err| {
+            const src = (if (s.cli)
+                source.generateCli(temp, cells, cli_prelude, transient)
+            else
+                source.generateWithTransient(temp, cells, prelude, transient)) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 const faults = try a.alloc(Fault, 1);
                 const why: S = if (err == error.InvalidCellSyntax)
@@ -162,10 +166,10 @@ pub const Session = struct {
                 s.refused = memory;
                 return .{ .faults = faults };
             };
-            var plan: cell.Cell = .{ .before = before };
+            var plan: cell.Cell = .{ .before = before, .fallible = s.cli };
             var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan };
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io);
-            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path);
+            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli);
             if (errors.len != 0) {
                 if (!transient[old] and src.result != null and errors[0].temporary) {
                     transient[old] = true;
@@ -211,7 +215,7 @@ fn locate(src: source.Source, pos: ?u32, current: u32) u32 {
 
 // Report is host-owned. It grants exactly capacity writable bytes for this
 // call. End formatting on the first short write, even inside a collection.
-const prelude =
+const common =
     \\#[repr(C)]
     \\pub struct __BlazeReport { ptr: *mut u8, capacity: usize, len: usize }
     \\impl std::fmt::Write for __BlazeReport {
@@ -230,10 +234,30 @@ const prelude =
     \\    let _ = write!(unsafe { &mut *report }, "{:?}", value);
     \\}
     \\fn __blaze_begin() {}
+;
+const prelude = common ++ "\n" ++
     \\fn __blaze_end() {}
     \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
     \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || __blaze_body(slots, report))) {
     \\        Ok(code) => code,
+    \\        Err(_) => 1,
+    \\    }
+    \\}
+;
+
+// Only the generated tail sets complete. An explicit return cannot commit
+// a prefix whose remaining locals have already been dropped.
+const cli_prelude = common ++ "\n" ++
+    \\use blaze_rows::prelude::*;
+    \\fn __blaze_end(complete: &mut bool) -> Result<(), blaze_rows::Error> {
+    \\    *complete = true;
+    \\    Ok(())
+    \\}
+    \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
+    \\    let mut complete = false;
+    \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, &mut complete))) {
+    \\        Ok(Ok(())) => if complete { 0 } else { 1 },
+    \\        Ok(Err(e)) => { eprintln!("{}", e); 1 },
     \\        Err(_) => 1,
     \\    }
     \\}
