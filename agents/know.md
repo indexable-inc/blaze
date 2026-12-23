@@ -65,6 +65,13 @@ holds: compiler/src/store/pins.zig has `library_digest`
 An edit in `library/` changes only the older compiler. After a change to the patch: new `DIGEST` and `library_digest`,
 then the SHA-256 that `zig build release -- library` (or CI) prints. docs/release.md.
 
+## Both of our stds can hand a test its randomness, clock and environment
+about: library/std/src/sys/provider, compiler/library.patch, compiler/src/rust/mono/footprint.zig
+holds: library/std/src/sys/provider/caps.rs has `pub trait HostHooks`
+`library/` (older compiler): `HostHooks` per thread at every file, network, clock and random call. Native compiler:
+`std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
+Look at the first before adding a seam to the second.
+
 ## Editing library/ means regenerating its digest
 about: library
 holds: library/DIGEST
