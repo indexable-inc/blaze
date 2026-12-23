@@ -14,6 +14,7 @@ mod suites;
 mod time;
 mod toml;
 mod vt;
+mod zstd;
 
 fn main() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1);
@@ -42,6 +43,7 @@ fn main() -> Result<(), Failure> {
         "time" => time::make(scale),
         "toml" => toml::make(scale),
         "vt" => vt::make(scale),
+        "zstd" => zstd::make(scale),
         _ => return Err(format!("no input is called {name}").into()),
     };
     std::fs::write(move file, move bytes)?;
