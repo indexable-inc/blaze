@@ -3,7 +3,7 @@ status: current
 summary: Every pinned toolchain fact blaze has, in one folder: what each file pins, what writes it and what reads it.
 ---
 
-# pins/
+# tools/pins/
 
 Every fact blaze takes from the toolchain it is pinned to lives here, once (end-state.md D162).
 Nothing else in the tree keeps a copy. Rust reads these files through `crates/blaze-pins`, which
@@ -25,9 +25,10 @@ The changed script treats pins as workspace-wide inputs.
 | `answers/rustc.json` | What the pinned rustc answers to the questions blaze answers in its place (`-vV`, `--print cfg`, target specs, CPUs, file names) | By hand on each host | `blaze_pins::RUSTC_LLVM` (the LLVM line of `-vV`, held equal to `rust.txt`); `scripts/release/src/bin/toolchain_cut.rs` (by `blaze_pins::ANSWERS_PATH`) |
 | `answers/own_targets.json` | The same answers for blaze's own targets, which no rustc has | By hand | `crates/target-features/src/cpus/table.rs` |
 | `answers/clang.json` | What the pinned clang answers to the compiler probes a wasm build script makes (cc's family detection, `-?`, each `is_flag_supported`), each row keyed by the clang archive, the program, the arguments, the clang-read environment and the probe files' digests | `scripts/src/bin/clang_answers.rs` fills PENDING rows by running the shelf's clang; a row is added from the refusal a missing one prints | `blaze_pins::{CLANG_ANSWERS_JSON, CLANG_ANSWERS_PATH}` (blaze-build-script `c_tasks_probe`; its digest is in every wasm script's base key) |
+| `library.rev` | The commit of the old development branch that this tree last took from | By hand | Nothing; a reader of docs/results.md |
 
 The `const` checks in `crates/blaze-pins/src/lib.rs` hold the files to one another: `toolchain`
 equals `rust.txt`'s release, and `answers/rustc.json`'s `version` and commit hash equal `rust.txt`'s.
 A bump that moves one file and not the others does not compile.
 
-Moving the pin: [docs/toolchain.md, "Moving the pin"](../docs/toolchain.md#moving-the-pin).
+Moving the pin: [docs/toolchain.md, "Moving the pin"](../../docs/toolchain.md#moving-the-pin).

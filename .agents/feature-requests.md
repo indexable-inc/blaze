@@ -198,9 +198,9 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — pinned native inputs for build scripts (CEF, LLVM) on the new engine
 
-- `tooling` · `crates/blaze-world` (script setting), `crates/blaze-proc-macro/src/script_sandbox.rs` (a mount), `pins/`
+- `tooling` · `crates/blaze-world` (script setting), `crates/blaze-proc-macro/src/script_sandbox.rs` (a mount), `tools/pins/`
 - `cef-dll-sys`'s script reads `$HOME/Library/Caches/inc.indexable.harness/cef/<pin>` (`crates/harness/vendor/cef-dll-sys/build.rs:18-21`). The sandbox's environment has no `HOME` (by design), so the script panics. With `CEF_PATH` given, the path would still be outside `/workspace`. `HARNESS_CEF_DIR` also bakes that machine path into the binary.
-- → `[workspace.metadata.blaze.native.<name>] { pin, env, packages }` read by the engine. blaze fetches the pin's archive, checks its sha256 and unpacks it read-only under its home. It serves the layout to the named packages' scripts at a fixed guest path (`/native/<name>`), sets `env` to that path, and puts the digest in the run's key. The deferred C compile reads from the same layout. `pins/cef.json` takes `crates/harness/scripts/cef.py`'s `PIN` (URL and sha256). The app finds the framework from its bundle at run time, not from a build-time path.
+- → `[workspace.metadata.blaze.native.<name>] { pin, env, packages }` read by the engine. blaze fetches the pin's archive, checks its sha256 and unpacks it read-only under its home. It serves the layout to the named packages' scripts at a fixed guest path (`/native/<name>`), sets `env` to that path, and puts the digest in the run's key. The deferred C compile reads from the same layout. `tools/pins/cef.json` takes `crates/harness/scripts/cef.py`'s `PIN` (URL and sha256). The app finds the framework from its bundle at run time, not from a build-time path.
 
 ### 2026-11-27 — a git dependency's script sees only its package, not its checkout
 

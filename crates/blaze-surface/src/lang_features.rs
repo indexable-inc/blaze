@@ -3,7 +3,7 @@
 //! decider (blaze-build-script `probe_ask`) and by the front end when it gates features.
 //!
 //! The list is rustc's `compiler/rustc_feature/src/{unstable,accepted,removed}.rs` at the
-//! pinned nightly's commit (`pins/rust.txt`'s `commit`, `blaze_pins::COMMIT_HASH`; MIT or
+//! pinned nightly's commit (`tools/pins/rust.txt`'s `commit`, `blaze_pins::COMMIT_HASH`; MIT or
 //! Apache-2.0), as the generator `table.py` of the old diagnostics layer read it (its
 //! `table/lang.rs`, blaze main 56c9fef80e): every name with what it is. A pin bump regenerates
 //! it with the toolchain's other facts; a key that holds this list's identity holds the pinned

@@ -133,7 +133,7 @@ pub struct NativeSetting<'s> {
     pub sdk_extra_reads: Rpaths<'s>,
     /// The SDK's `Version` (macOS) or complete Linux host sysroot SHA-256 hex (Rule 21).
     pub sdk_version: &'s str,
-    /// Which sysroot model `pins/clang.json` selected for the host.
+    /// Which sysroot model `tools/pins/clang.json` selected for the host.
     pub sysroot: Sysroot,
     /// A folder of the command's own where packages held in records are written out and each
     /// run's `OUT_DIR` is made (`pkg/<key>`, `out/<key>`).
@@ -181,7 +181,7 @@ pub enum NativeUnitError {
     PinTable { package: String, why: String },
     /// A host tool's path in the pin table is not its resolved real path (D71).
     ToolNotReal { package: String, tool: String, path: String, real: String },
-    /// The script requires a host tool (e.g. `cmake` or `perl`) that `pins/clang.json`'s
+    /// The script requires a host tool (e.g. `cmake` or `perl`) that `tools/pins/clang.json`'s
     /// `host_tools` table does not grant for this host (D71).
     MissingHostTool { package: String, tool: &'static str },
     /// The required shelf is absent, or its folder is not named by a SHA-256.
@@ -408,7 +408,7 @@ fn script_closure_is_pure_rust(
 /// Returns `true` iff the compiled build script `script` is statically proven
 /// `PublishedSafetyKind::VerifiedSafe` (zero `unsafe`, zero FFI/asm), has no C-toolchain crate
 /// (`cc`/`cmake`/`bindgen`/`clang-sys`/`pkg-config`/`libloading`) in its closure, and has no
-/// granted host C/build tools in `pins/clang.json` — so it can run hermetically without
+/// granted host C/build tools in `tools/pins/clang.json` — so it can run hermetically without
 /// downloading or unpacking the 1.83 GiB pinned Clang archive (Rule 3, Rule 30).
 pub fn script_can_skip_clang_shelf(
     store: &Path,

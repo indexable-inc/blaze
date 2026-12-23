@@ -1,5 +1,5 @@
-//! toolchain_pins: check or regenerate `pins/rust.txt` from the Rust nightly channel manifest
-//! named by `pins/toolchain` (`nightly-YYYY-MM-DD`).
+//! toolchain_pins: check or regenerate `tools/pins/rust.txt` from the Rust nightly channel manifest
+//! named by `tools/pins/toolchain` (`nightly-YYYY-MM-DD`).
 //!
 //! Pure Blaze Rust replacement for `harness/toolchain_pins.py`.
 //!
@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-const DOC: &str = r#"toolchain_pins: check or write `pins/rust.txt` from the nightly channel manifest.
+const DOC: &str = r#"toolchain_pins: check or write `tools/pins/rust.txt` from the nightly channel manifest.
 
     blaze run -q -p scripts --bin toolchain_pins -- '{}'
     blaze run -q -p scripts --bin toolchain_pins -- '{"write": true}'
@@ -17,7 +17,7 @@ const DOC: &str = r#"toolchain_pins: check or write `pins/rust.txt` from the nig
 
 The input is one JSON object:
 
-    write   when true, write `pins/rust.txt` after `pins/toolchain` moves (default: false)
+    write   when true, write `tools/pins/rust.txt` after `tools/pins/toolchain` moves (default: false)
     root    repository root (default: ".")
 "#;
 
@@ -101,11 +101,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
-/// Validates and returns the `nightly-YYYY-MM-DD` name from `pins/toolchain` text.
+/// Validates and returns the `nightly-YYYY-MM-DD` name from `tools/pins/toolchain` text.
 fn parse_toolchain_text(text: &str) -> Result<(String, String, String), String> {
     let name = text.trim();
     let Some((channel, date)) = name.split_once('-') else {
-        return Err(format!("pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
+        return Err(format!("tools/pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
     };
     let valid_date = date.len() == 10
         && date
@@ -113,7 +113,7 @@ fn parse_toolchain_text(text: &str) -> Result<(String, String, String), String> 
             .enumerate()
             .all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
     if text != format!("{name}\n") || channel != "nightly" || !valid_date {
-        return Err(format!("pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
+        return Err(format!("tools/pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
     }
     Ok((name.to_owned(), channel.to_owned(), date.to_owned()))
 }
@@ -285,7 +285,7 @@ fn render_rust_txt(
     Ok(out)
 }
 
-/// Compare two `pins/rust.txt` contents ignoring `#` comment lines so header prose updates
+/// Compare two `tools/pins/rust.txt` contents ignoring `#` comment lines so header prose updates
 /// do not falsely flag a pin mismatch.
 fn data_lines(text: &str) -> Vec<&str> {
     text.lines()
@@ -295,11 +295,11 @@ fn data_lines(text: &str) -> Vec<&str> {
 
 fn run_main(args: &Args) -> Result<(), String> {
     let root = PathBuf::from(&args.root);
-    let toolchain_path = root.join("pins/toolchain");
-    let rust_path = root.join("pins/rust.txt");
+    let toolchain_path = root.join("tools/pins/toolchain");
+    let rust_path = root.join("tools/pins/rust.txt");
 
     let tc_text = fs::read_to_string(&toolchain_path)
-        .map_err(|e| format!("pins/toolchain: {e}"))?;
+        .map_err(|e| format!("tools/pins/toolchain: {e}"))?;
     let (release, channel_name, wanted_date) = parse_toolchain_text(&tc_text)?;
 
     let manifest_url = format!("{DIST}/{wanted_date}/channel-rust-{channel_name}.toml");
@@ -323,19 +323,19 @@ fn run_main(args: &Args) -> Result<(), String> {
     )?;
 
     if args.write {
-        atomic::write(&rust_path, written.as_bytes()).map_err(|e| format!("writing pins/rust.txt: {e}"))?;
-        write_stdout_line(&format!("wrote pins/rust.txt for Rust {release}"));
+        atomic::write(&rust_path, written.as_bytes()).map_err(|e| format!("writing tools/pins/rust.txt: {e}"))?;
+        write_stdout_line(&format!("wrote tools/pins/rust.txt for Rust {release}"));
         return Ok(());
     }
 
-    let have = fs::read_to_string(&rust_path).map_err(|e| format!("reading pins/rust.txt: {e}"))?;
+    let have = fs::read_to_string(&rust_path).map_err(|e| format!("reading tools/pins/rust.txt: {e}"))?;
     if data_lines(&have) != data_lines(&written) {
         return Err(format!(
-            "pins/rust.txt is not what Rust {release}'s manifest says: \
+            "tools/pins/rust.txt is not what Rust {release}'s manifest says: \
              blaze run -q -p scripts --bin toolchain_pins -- '{{\"write\": true}}' writes it"
         ));
     }
-    write_stdout_line(&format!("pins/rust.txt is Rust {release}'s manifest"));
+    write_stdout_line(&format!("tools/pins/rust.txt is Rust {release}'s manifest"));
     Ok(())
 }
 
@@ -344,7 +344,7 @@ fn selftest() {
     expect(
         SCRIPT,
         parsed == Ok(("nightly-2026-10-27".to_owned(), "nightly".to_owned(), "2026-10-27".to_owned())),
-        "valid pins/toolchain line parses",
+        "valid tools/pins/toolchain line parses",
     );
     expect(
         SCRIPT,

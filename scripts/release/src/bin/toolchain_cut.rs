@@ -13,7 +13,7 @@
 //!   features and `SYSROOT_FEATURES`, as rustc's own build of std asks them) on
 //!   `library/Cargo.lock`, and `blaze-std` (its default features) on the tree's
 //!   `Cargo.lock`. A target's cfgs are those rustc printed for it, as `harness/answers.py`
-//!   recorded them in `pins/answers/rustc.json` (no compiler is asked).
+//!   recorded them in `tools/pins/answers/rustc.json` (no compiler is asked).
 //! - Packs: one of `library/` (kind 3), one of the blaze crates beneath bstd (kind 3, each
 //!   crate's folder under its path in the tree), and one per registry crate beneath bstd, made
 //!   from the `.crate` the lock pins exactly as `Fetch` makes it (kind 1).
@@ -28,7 +28,7 @@
 //!   among the pinned nightly's recorded targets is refused by name before anything is resolved.
 //! - With `cfront`, the path of an unpacked blaze LLVM prefix (`llvm.py fetch`), also puts its
 //!   C toolchain helper on the shelf (D174, docs/plan/design/c.md "The toolchain side"):
-//!   `bin/blaze-cfront`, checked against `pins/cfront.json` for the prefix's target, as
+//!   `bin/blaze-cfront`, checked against `tools/pins/cfront.json` for the prefix's target, as
 //!   `<shelf>/cfront/<sha256>/blaze-cfront`, beside the clang shelf's `<shelf>/clang/<sha256>/`.
 
 use std::collections::BTreeMap;
@@ -323,8 +323,8 @@ fn layout(files: &Files<'_>, start: &str, alloc: Alloc<'static>) -> Result<Units
     Err(format!("{start}: no layout after 64 passes"))
 }
 
-/// A target's cfgs from the recorded answers (`pins/answers/rustc.json`, plus blaze's own
-/// targets in `pins/answers/own_targets.json`): as
+/// A target's cfgs from the recorded answers (`tools/pins/answers/rustc.json`, plus blaze's own
+/// targets in `tools/pins/answers/own_targets.json`): as
 /// blaze-unit-graph takes them, and as the record holds them ((name, value), sorted, each once).
 fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<'static>, Vec<(String, Option<String>)>) {
     let mut found = None;
@@ -1099,7 +1099,7 @@ fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
 
 /// D174: the blaze-cfront helper of the unpacked blaze LLVM prefix `prefix` on the shelf, as
 /// `<shelf>/cfront/<sha256>/blaze-cfront` (mode 0755 on Unix). The prefix's `blaze-llvm.json`
-/// names its target; `pins/cfront.json` pins the helper's sha256 for that target, which the bytes
+/// names its target; `tools/pins/cfront.json` pins the helper's sha256 for that target, which the bytes
 /// must have. Written to a temporary name and renamed; a helper already there is compared.
 fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) -> String {
     let json = |path: &Path| -> blaze_script::Value {
@@ -1111,7 +1111,7 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) -> String {
     let Some(target) = built.get("target").and_then(blaze_script::Value::as_str) else {
         fail(&format!("{}: no `target`: not a blaze LLVM prefix", marker.display()))
     };
-    let pin_path = under(tree, "pins/cfront.json");
+    let pin_path = under(tree, "tools/pins/cfront.json");
     let pin = json(&pin_path);
     let Some(member) = pin.get("member").and_then(blaze_script::Value::as_str) else { fail(&format!("{}: no `member`", pin_path.display())) };
     let Some(want) = pin.get("targets").and_then(|it| it.get(target)).and_then(|it| it.get("sha256")).and_then(blaze_script::Value::as_str) else {
@@ -1485,12 +1485,12 @@ mod tests {
 
         let temp = blaze_script::TempDir::new("toolchain-cut-cfront-")?;
         let tree = temp.path();
-        fs::create_dir(tree.join("pins"))?;
+        fs::create_dir_all(tree.join("tools/pins"))?;
         let bytes = b"helper";
         let digest = blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string();
         fs::write(tree.join("helper"), bytes)?;
         fs::write(tree.join("blaze-llvm.json"), r#"{"target":"test"}"#)?;
-        fs::write(tree.join("pins/cfront.json"), format!(r#"{{"member":"helper","targets":{{"test":{{"sha256":"{digest}"}}}}}}"#))?;
+        fs::write(tree.join("tools/pins/cfront.json"), format!(r#"{{"member":"helper","targets":{{"test":{{"sha256":"{digest}"}}}}}}"#))?;
         let cached = tree.join("cfront").join(digest).join("blaze-cfront");
         place_cfront(tree, tree, tree);
         fs::set_permissions(&cached, fs::Permissions::from_mode(0o644))?;
@@ -1619,7 +1619,7 @@ mod tests {
         }
     }
 
-    /// Windows MSVC targets are recorded in `pins/answers/rustc.json`, accepted by `cut_triples`,
+    /// Windows MSVC targets are recorded in `tools/pins/answers/rustc.json`, accepted by `cut_triples`,
     /// and resolve `library/` sysroot units with `windows_link` (without `libc`, since MSVC std
     /// uses Win32 APIs directly).
     #[test]

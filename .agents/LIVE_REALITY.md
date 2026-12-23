@@ -23,16 +23,16 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 - **`run`:** `--no-reflect-patches`, `-q/--quiet`, `--allow-unsafe`, `--from-source`, `--require-attested`, `--allow-all`, `--live`, `--open`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--pgo-profile`, `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`, `--allow-run`, `--remote-cache`, `--peer`, `--workers`
 - **`test`:** `--no-reflect-patches`, `--affected`, `--all`, `--lib`, `--doc`, `--fail-fast`, `--no-fail-fast`, `--allow-unsafe`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--remote-cache`, `--workers`
 
-## Active Pins (`blaze_pins` & `pins/*.json`)
+## Active Pins (`blaze_pins` & `tools/pins/*.json`)
 - **Core (`blaze_pins`, LIVE):** Rust `nightly-2026-10-27` (`1.101.0-nightly`) · LLVM `23.1.4` (`e152d9fa2bc2`) · Clang `23.1.4`
 | Pin | Version / Schema | Status | Detail |
 |---|---|---|---|
-| `pins/cef.json` | `156.0.15+gcf671c0+chromium-156.0.8078.80` | `PENDING` | `tree=PENDING` |
-| `pins/cfront.json` | `protocol 2` | `PENDING` | `targets empty` |
-| `pins/base-tools.json` | `form 1` | `PENDING` | `digest=PENDING, release=PENDING` |
+| `tools/pins/cef.json` | `156.0.15+gcf671c0+chromium-156.0.8078.80` | `PENDING` | `tree=PENDING` |
+| `tools/pins/cfront.json` | `protocol 2` | `PENDING` | `targets empty` |
+| `tools/pins/base-tools.json` | `form 1` | `PENDING` | `digest=PENDING, release=PENDING` |
 
 ## Built vs. Unbuilt Rollup
 - **Unwired tiers:** 2/3 (`Reference`, `Fast`)
-- **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
+- **Pending JSON pins:** 3/3 (`tools/pins/cef.json`, `tools/pins/cfront.json`, `tools/pins/base-tools.json`)
 - **Active replacement switches (`tools/switches.txt`):** 14
 - **Docs front matter (`docs/`):** `current` 41 · `plan` 116 (6 with `unbuilt:`) · `record` 4 · `superseded` 0

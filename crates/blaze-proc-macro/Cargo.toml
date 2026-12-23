@@ -37,7 +37,7 @@ blaze-build-script.workspace = true
 # list a spawned program is looked up in; a name outside it is `NotFound`, as on a machine
 # without it.
 blaze-base-tools = { workspace = true, optional = true }
-# The pinned nightly in a module's key and the clang pin table (pins/, read at compile time).
+# The pinned nightly in a module's key and the clang pin table (tools/pins/, read at compile time).
 blaze-pins.workspace = true
 # The macOS SDK's version from its `SDKSettings.json`: the native runs' key holds it (native_unit.rs).
 blaze-apple-sdk.workspace = true

@@ -1,7 +1,7 @@
 //! Compiler probe answerer + content-addressed probe cache (`c-probe/<64-hex>`), implementing
 //! [`blaze_build_script::c_tasks_probe::ProbeAnswerer`] (rule 78, D174/D177).
 //!
-//! - On Linux hosts with a pinned `clang-23` shelf (`pins/clang.json`), [`open_command_c_probes`]
+//! - On Linux hosts with a pinned `clang-23` shelf (`tools/pins/clang.json`), [`open_command_c_probes`]
 //!   opens [`HermeticClangProbe`]: every probe miss executes the kernel-sealed `MFD_EXEC`
 //!   `clang-23` snapshot (`F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE`) via
 //!   `execveat(..., AT_EMPTY_PATH)` inside `bstd::procs::hermetic::Hermetic` at `Level::Inputs`
@@ -9,10 +9,10 @@
 //!   runtime closure validation, and only the probe's own `OUT_DIR` inputs staged in a fresh
 //!   task folder.
 //! - On non-Linux hosts (e.g. macOS, where XNU lacks descriptor-bound `execveat` / sealed `memfd`),
-//!   `spawn_route::ScriptSandbox::spawn_probe` preserves the existing `pins/answers/clang.json`
+//!   `spawn_route::ScriptSandbox::spawn_probe` preserves the existing `tools/pins/answers/clang.json`
 //!   pinned-table route untouched, and [`open_command_c_probes`] returns
 //!   [`CProbeSetting::Unavailable`].
-//! - If a Linux host has no clang pin in `pins/clang.json`, [`open_command_c_probes`] returns a
+//! - If a Linux host has no clang pin in `tools/pins/clang.json`, [`open_command_c_probes`] returns a
 //!   named refusal retained as [`CProbeSetting::Unavailable`] so unrelated build scripts still
 //!   run, while any script issuing a C compiler probe fails explicitly naming what is missing.
 //! - Every resolved probe's canonical answer is cached in [`CProbeStore`] (`DirStore` under
@@ -515,7 +515,7 @@ impl HermeticClangProbe {
     }
 
     /// Strategy id bound to the selected `clang-23` shelf member (`shelf_path` + member SHA-256
-    /// from `pins/clang.json`) AND the host ELF runtime closure of `clang_path` under deadline
+    /// from `tools/pins/clang.json`) AND the host ELF runtime closure of `clang_path` under deadline
     /// `cx` (on both NixOS and standard FHS Linux hosts: resolved loader `PT_INTERP`, `nix-ld` /
     /// glibc `ld.so` or `/etc/ld.so.cache`, and transitive shared library paths and contents).
     /// Fallible: any I/O, permission, or deadline failure while reading the runtime closure is
@@ -818,7 +818,7 @@ impl HermeticClangProbe {
         Ok(dir)
     }
 
-    /// Verifies `clang-23`'s presence and SHA-256 against `pins/clang.json` lazily on the first
+    /// Verifies `clang-23`'s presence and SHA-256 against `tools/pins/clang.json` lazily on the first
     /// cache miss via single-flight [`bstd::sync::Flight`] strictly bounded by `self.deadline`:
     /// - No lock is ever held across filesystem waits: `Flight` drops its table lock before
     ///   running verification and parks concurrent askers on a scheduler `Signal` under their own
@@ -885,7 +885,7 @@ impl HermeticClangProbe {
                 .map_err(|e| {
                     fail(own_fmt(
                         format_args!(
-                            "pinned clang-23 shelf binary missing or unreadable at {} (expected archive sha256 {shelf_hex} from pins/clang.json): {e}",
+                            "pinned clang-23 shelf binary missing or unreadable at {} (expected archive sha256 {shelf_hex} from tools/pins/clang.json): {e}",
                             self.clang_path.as_str()
                         ),
                         alloc,
@@ -912,7 +912,7 @@ impl HermeticClangProbe {
 /// - On Linux, uses `DirStore::build_scripts` for `c-probe/<64-hex>` records and
 ///   [`HermeticClangProbe`] (kernel-sealed `MFD_EXEC` + `execveat`).
 /// - On non-Linux hosts, returns [`CProbeSetting::Unavailable`] (non-Linux hosts continue using
-///   `pins/answers/clang.json` directly in `spawn_route::ScriptSandbox::spawn_probe`).
+///   `tools/pins/answers/clang.json` directly in `spawn_route::ScriptSandbox::spawn_probe`).
 /// - On hosts without a clang pin, returns [`CProbeSetting::Unavailable`] immediately with zero
 ///   filesystem I/O.
 pub fn open_command_c_probes<'a>(
@@ -1006,7 +1006,7 @@ pub fn open_command_c_probes_at_root<'a>(
     {
         let _ = (cx, fs, home_parent, home_leaf, store_dir, host, sdk, shelf_mode, tls, heap, alloc);
         CProbeSetting::Unavailable(OwnArc::from_str_in(
-            "hermetic live C compiler probes require Linux kernel-sealed execveat (MFD_EXEC); non-Linux hosts use pins/answers/clang.json",
+            "hermetic live C compiler probes require Linux kernel-sealed execveat (MFD_EXEC); non-Linux hosts use tools/pins/answers/clang.json",
             shared,
         ))
     }
@@ -1113,7 +1113,7 @@ pub fn open_command_c_probes_at_root<'a>(
     }
 }
 
-/// Host's pinned clang archive SHA-256 from `pins/clang.json`, or `None` when `host` has no pin.
+/// Host's pinned clang archive SHA-256 from `tools/pins/clang.json`, or `None` when `host` has no pin.
 pub fn active_clang_pin(host: &str) -> Option<[u8; 32]> {
     toolchain::clang_pin(CLANG_JSON, host).ok().map(|pin| pin.sha256)
 }
@@ -1948,7 +1948,7 @@ mod tests {
             let raw_cached = store.get(&resolved.key, alloc).required("read cache").required("cached");
             let canonical = c_tasks_probe::decode_answer(raw_cached.as_slice(), alloc).required("decode");
             assert_eq!(canonical.code, *code, "code mismatch for {:?}", row.args);
-            // Legacy `pins/answers/clang.json` rows were captured with `argv[0] = clang-23`;
+            // Legacy `tools/pins/answers/clang.json` rows were captured with `argv[0] = clang-23`;
             // live hermetic probes pass the requested compiler spelling (`cc`, `c++`, etc.) as
             // `argv[0]` natively, so compare stderr after translating the legacy corpus prefix.
             let legacy_stderr: std::string::String = stderr
@@ -3624,7 +3624,7 @@ mod tests {
     #[test]
     fn x86_64_linux_clang_pin_and_shelf_program_are_present() {
         let pin = super::toolchain::clang_pin(super::CLANG_JSON, "x86_64-unknown-linux-gnu")
-            .required("x86_64-unknown-linux-gnu must be pinned in pins/clang.json");
+            .required("x86_64-unknown-linux-gnu must be pinned in tools/pins/clang.json");
         assert_eq!(pin.name, "LLVM-23.1.4-Linux-X64.tar.xz");
         assert_eq!(pin.size, 2_017_061_664);
         let prog = super::shelf_pins::shelf_program(super::CLANG_JSON, "x86_64-unknown-linux-gnu", "clang-23")

@@ -125,7 +125,7 @@ pub fn root() -> PathBuf {
     crate::repo_root()
 }
 
-/// The pinned nightly (`pins/toolchain`, read at compile time by blaze-pins).
+/// The pinned nightly (`tools/pins/toolchain`, read at compile time by blaze-pins).
 pub fn toolchain() -> String {
     blaze_pins::TOOLCHAIN.to_owned()
 }
