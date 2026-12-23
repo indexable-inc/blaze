@@ -176,7 +176,7 @@ const CompileBatch = struct {
             };
             if (found) return;
         }
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, trace) catch |err| {
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, batch.module.entries != null, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, trace) catch |err| {
             // A partial instruction stream cannot describe the callee's clobbers.
             result.frame = err;
             return;
@@ -377,7 +377,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                         m.words[at] = enc.relink(m.words[at], std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
                     }
                     for (result.addresses.items) |fp| switch (fp.part) {
-                        .site => try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]),
+                        .site, .near => try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]),
                         .page, .low => {
                             const at = base + fp.word_idx;
                             m.words[at] = enc.half(m.words[at], fp.part == .low, @as(u64, at) * 4, m.offsets[fp.target_fn]) orelse return error.AdrOutOfRange;
@@ -467,7 +467,7 @@ fn settle(out: *CompiledModule, a: Allocator, module: *const Module) CodegenErro
     for (out.extern_patches.items) |p| {
         const place = settled.places[p.sym_id];
         // An instruction of compiled C would still read an address there.
-        if (place != .import and p.part != .site) return error.UnsupportedOp;
+        if (place != .import and p.part.words() == 1) return error.UnsupportedOp;
         switch (place) {
             .import => |n| {
                 out.extern_patches.items[kept] = p;
@@ -475,7 +475,7 @@ fn settle(out: *CompiledModule, a: Allocator, module: *const Module) CodegenErro
                 kept += 1;
             },
             .code => |at| try patchAddress(out.words.items, p.word_idx, p.rd, at),
-            .global => |at| try out.global_patches.append(a, .{ .word_idx = p.word_idx, .target = .{ .global = at }, .rd = p.rd }),
+            .global => |at| try out.global_patches.append(a, .{ .word_idx = p.word_idx, .target = .{ .global = at }, .rd = p.rd, .part = p.part }),
         }
     }
     out.extern_patches.items.len = kept;

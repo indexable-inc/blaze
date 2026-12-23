@@ -76,6 +76,7 @@ const Emitter = struct {
     mode: CodegenMode,
     syscall_target: CodegenMode,
     cpu: types.CpuFeatures,
+    near: bool,
     callee_clobbers: ?[]const u32,
     allocation: regalloc.Allocation,
     machine: *mir.MFunc,
@@ -327,11 +328,12 @@ const Emitter = struct {
                 if (e.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                 const rd = dstRegOr(dst, SCR0);
                 const patch_idx: u32 = @intCast(e.code.items.len);
-                try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                const part: ssa.Machine.Ref.Part = if (e.near) .near else .site;
+                try e.code.appendNTimes(e.allocator, enc.NOP, part.words());
                 if (op == .extern_addr) {
-                    try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd });
+                    try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd, .part = part });
                 } else {
-                    try e.global_patches.append(e.allocator, .{ .word_idx = patch_idx, .target = .{ .global = lhs }, .rd = rd });
+                    try e.global_patches.append(e.allocator, .{ .word_idx = patch_idx, .target = .{ .global = lhs }, .rd = rd, .part = part });
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
             },
@@ -578,6 +580,9 @@ pub fn compileFunction(
     syscall_target: CodegenMode,
     cpu: types.CpuFeatures,
     callee_clobbers: ?[]const u32,
+    /// The code goes into an executable, so its statics and imported addresses lie near it. Memory that a running
+    /// program gets code in can be anywhere.
+    near: bool,
     code: *std.ArrayListUnmanaged(u32),
     call_patches: *std.ArrayListUnmanaged(CallPatch),
     fn_addr_patches: *std.ArrayListUnmanaged(FnAddrPatch),
@@ -634,6 +639,7 @@ pub fn compileFunction(
         .mode = mode,
         .syscall_target = syscall_target,
         .cpu = cpu,
+        .near = near,
         .callee_clobbers = callee_clobbers,
         .allocation = allocation,
         .machine = &machine,

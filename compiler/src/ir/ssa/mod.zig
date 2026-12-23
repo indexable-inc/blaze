@@ -338,7 +338,23 @@ pub const Machine = struct {
 
         /// What of the address goes to `at` on aarch64. Compiled C has the two halves apart, each in an instruction of
         /// its own: `page` is the `adrp`, and `low` is the addition, load or store that adds the last twelve bits.
-        pub const Part = enum { site, page, low };
+        /// `near` is a site of two instructions, the two halves together: our own code in an executable, where no address
+        /// is further away than those reach.
+        pub const Part = enum {
+            site,
+            page,
+            low,
+            near,
+
+            /// How many instructions on aarch64.
+            pub fn words(p: Part) usize {
+                return switch (p) {
+                    .site => 4,
+                    .near => 2,
+                    .page, .low => 1,
+                };
+            }
+        };
 
         pub fn target(r: *Ref) ?*FnId {
             return switch (r.kind) {

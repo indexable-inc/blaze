@@ -351,7 +351,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     // Globals share a base across initialized data and trailing zero fill.
     // Relocate before signing so the page digests include the final addresses.
     for (compiled.global_patches.items) |gp| {
-        if (@as(u64, gp.word_idx) * 4 + @as(u64, if (gp.part == .site) 16 else 4) > payload.len) return error.ImageTooLarge;
+        if (@as(u64, gp.word_idx) * 4 + gp.part.words() * 4 > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
         const target_vm = switch (gp.target) {
             .global => |offset| globals_vmaddr + offset,
@@ -362,13 +362,14 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
-        if (gp.part != .site) {
-            if (gp.target == .thread) return error.UnsupportedThreadLocal;
+        if (gp.part != .site and gp.target == .thread) return error.UnsupportedThreadLocal;
+        if (gp.part.words() == 1) {
             try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
             continue;
         }
         std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
         std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
+        if (gp.part == .near) continue;
         const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
         for (rest, 2..) |word, k| std.mem.writeInt(u32, img[file_off + k * 4 ..][0..4], word, .little);
     }
@@ -474,11 +475,11 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     }
 
     for (compiled.extern_patches.items) |ep| {
-        if (@as(u64, ep.word_idx) * 4 + @as(u64, if (ep.part == .site) 16 else 4) > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
+        if (@as(u64, ep.word_idx) * 4 + ep.part.words() * 4 > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
         w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
         const pc_vm: u64 = wire.PAGEZERO_SIZE + w.pos;
         const target_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
-        if (ep.part != .site) {
+        if (ep.part.words() == 1) {
             try patchHalf(img[w.pos..][0..4], ep.part, pc_vm, target_vm);
             continue;
         }
@@ -487,6 +488,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         w.u32Le(aarch64.enc.adrp(ep.rd, page_delta));
         w.u32Le(aarch64.enc.ldr64Imm(ep.rd, ep.rd, @intCast((target_vm & 0xFFF) >> 3)));
+        if (ep.part == .near) continue;
         w.u32Le(aarch64.enc.NOP);
         w.u32Le(aarch64.enc.NOP);
     }
@@ -728,6 +730,38 @@ test "rust.code Mach-O initialized writable globals after GOT preserve literals 
         for ([_]u32{ 0, 3, 8192 }) |invalid| {
             code.globals_alignment = invalid;
             try std.testing.expectError(error.InvalidGlobalAlignment, emitExecutable(a, &code, 0, "writable"));
+        }
+    }
+}
+
+test "code for an executable has the address of a static and of an import in two instructions" {
+    const t = std.testing;
+    const enc = aarch64.enc;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const at = try m.addGlobal(a, "static", 8);
+    const sym = try m.internExternSym(a, "exit");
+    var b = try ssa.SsaBuilder.init(a, "addresses", &.{}, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.add(try b.globalAddr(at), try b.externAddr(sym)));
+    _ = try m.addFunction(a, try b.finish());
+    const cpu = @import("executable.zig").Target.aarch64_macos.features();
+    const far = try aarch64.compileModule(a, &m, .native, cpu);
+    m.entries = &.{0};
+    const near = try aarch64.compileModule(a, &m, .native, cpu);
+    try t.expectEqual(far.code_words - 4, near.code_words);
+    for ([_]*const CompiledModule{ &far, &near }) |code| {
+        const image = try emitExecutable(a, code, 0, "near");
+        const layout = try debugLayout(image);
+        const words = std.mem.bytesAsSlice(u32, image[layout.text_offset..][0..@intCast(layout.text_size)]);
+        const patches = [_]struct { u32, u5 }{ .{ code.global_patches.items[0].word_idx, code.global_patches.items[0].rd }, .{ code.extern_patches.items[0].word_idx, code.extern_patches.items[0].rd } };
+        for (patches, [_]u32{ enc.addImm(0, 0, 0, false), enc.ldr64Imm(0, 0, 0) }) |patch, second| {
+            const i, const rd = patch;
+            try t.expectEqual(0x9000_0000 | @as(u32, rd), words[i] & 0x9f00_001f);
+            try t.expectEqual(second | @as(u32, rd) << 5 | rd, words[i + 1] & 0xffc0_03ff);
+            try t.expectEqual(code == &far, words[i + 2] == enc.NOP);
         }
     }
 }

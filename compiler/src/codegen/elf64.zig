@@ -113,7 +113,7 @@ const Site = enum {
                         enc.NOP,
                     },
                 };
-                for (words, 0..) |word, i| put(u32, out, 4 * i, word);
+                for (words[0 .. out.len / 4], 0..) |word, i| put(u32, out, 4 * i, word);
             },
         }
     }
@@ -768,7 +768,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .slot => input.extern_patches,
             .thread => input.thread_patches,
         }) |p| {
-            const len = if (p.part == .site) site.len(machine) else 4;
+            const len = if (p.part == .site) site.len(machine) else 4 * p.part.words();
             if (@as(usize, p.offset) + len > input.code.len) return error.InvalidPatch;
             // Any other instruction would take the slot for the function.
             if (site == .slot and machine == .x86_64) {
@@ -783,8 +783,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                     break :blk tls.?.fromPointer(machine) + offset;
                 },
             };
-            if (p.part != .site) {
-                if (machine != .aarch64 or site == .thread) return error.InvalidPatch;
+            if (p.part != .site and (machine != .aarch64 or site == .thread)) return error.InvalidPatch;
+            if (p.part.words() == 1) {
                 const word = text[p.offset..][0..4];
                 put(u32, word, 0, enc.half(std.mem.readInt(u32, word, .little), p.part == .low, l.address(.text) + p.offset, @intCast(target)) orelse return error.InvalidPatch);
                 continue;

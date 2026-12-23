@@ -143,7 +143,7 @@ fn machineCode(a: A, f: *const ssa.Function) A.Error!u64 {
     var globals: std.ArrayList(arm.GlobalPatch) = .empty;
     var externs: std.ArrayList(arm.ExternPatch) = .empty;
     var unwind: arm.Unwind = .{};
-    const frame = compileFunction(a, a, a, f, .native, .native(), null, &words, &calls, &addresses, &rodata, &globals, &externs, &unwind, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else std.hash.Wyhash.hash(digest.of(f), @errorName(err));
+    const frame = compileFunction(a, a, a, f, .native, .native(), null, false, &words, &calls, &addresses, &rodata, &globals, &externs, &unwind, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else std.hash.Wyhash.hash(digest.of(f), @errorName(err));
     // The rest of `saved` is not set.
     const kept: ?struct { u8, u32, []const @TypeOf(unwind.frame.?).Saved } = if (unwind.frame) |*x| .{ x.base, x.size, x.saved[0..x.len] } else null;
     return digest.of(&.{ frame, words, calls, addresses, rodata, globals, externs, unwind.landings, kept });

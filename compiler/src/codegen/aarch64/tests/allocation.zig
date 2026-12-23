@@ -228,7 +228,7 @@ test "native IPRA keeps loop values across BL without spills and excludes a writ
             var globals: std.ArrayListUnmanaged(types.GlobalPatch) = .empty;
             var externs: std.ArrayListUnmanaged(types.ExternPatch) = .empty;
             var unwind: types.Unwind = .{};
-            const frame = try @import("../function.zig").compileFunction(tmp, tmp, tmp, &module.functions.items[0], .native, .native(), &.{ 0, helper_mask }, &code, &calls, &addresses, &rodata, &globals, &externs, &unwind, null);
+            const frame = try @import("../function.zig").compileFunction(tmp, tmp, tmp, &module.functions.items[0], .native, .native(), &.{ 0, helper_mask }, false, &code, &calls, &addresses, &rodata, &globals, &externs, &unwind, null);
             try std.testing.expectEqual(16, frame);
             try std.testing.expectEqual(1, calls.items.len);
             const pc = calls.items[0].word_idx;

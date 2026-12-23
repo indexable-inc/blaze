@@ -56,22 +56,25 @@ const Row = struct { bytes: S, base: bool };
 const limit = 64 << 20;
 
 // Slot names and test storage choose where bytes live. Only code and encoding inputs travel.
-fn namespace(options: Options, target: S, cpu: @import("../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
+fn namespace(options: Options, target: S, cpu: @import("../cpu_features.zig").CpuFeatures, personality: bool, near: bool, round: ?usize) Key {
     var h = Hash.init(.{});
     h.update("blaze.pack.v2");
     h.update(&@import("sources").native);
     add(&h, @as(S, builtin.zig_version_string));
-    add(&h, .{ builtin.cpu.arch.endian(), @as(u8, @bitSizeOf(usize)), builtin.mode, builtin.is_test, target, cpu.mask(), personality, options.goal, round, @import("../ir/opt.zig").passes.key() });
+    add(&h, .{ builtin.cpu.arch.endian(), @as(u8, @bitSizeOf(usize)), builtin.mode, builtin.is_test, target, cpu.mask(), personality, near, options.goal, round, @import("../ir/opt.zig").passes.key() });
     if (builtin.is_test) add(&h, options.omit_instructions);
     return h.finalResult();
 }
 
 test "native pack domain ignores output paths and topology but distinguishes instructions" {
-    const a = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, null);
-    const b = namespace(.{ .name = "/b/out" }, "aarch64_macos", .{ .perflevel0_cpus = 4, .l1d_bytes = 65536 }, false, null);
-    const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, null);
+    const a = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, false, null);
+    const b = namespace(.{ .name = "/b/out" }, "aarch64_macos", .{ .perflevel0_cpus = 4, .l1d_bytes = 65536 }, false, false, null);
+    const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, false, null);
+    const d = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, true, null);
     try std.testing.expectEqualSlices(u8, &a, &b);
     try std.testing.expect(!std.mem.eql(u8, &a, &c));
+    // Code for an executable names statics in two instructions, and other code cannot use that.
+    try std.testing.expect(!std.mem.eql(u8, &a, &d));
 }
 
 pub const Store = struct {
@@ -85,7 +88,7 @@ pub const Store = struct {
     hits: usize = 0,
 
     pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
-        const domain = namespace(options, target, cpu, m.personality != null, round);
+        const domain = namespace(options, target, cpu, m.personality != null, m.entries != null, round);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
         var s: Store = .{ .a = a, .io = io, .options = options, .domain = domain, .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
