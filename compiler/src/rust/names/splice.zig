@@ -236,7 +236,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     const top = scratch.mark();
     defer scratch.rewind(top);
     const a = scratch.allocator();
-    const Work = struct { new: tt.View, edits: []const Edit, start: u32 = 0 };
+    const Work = struct { new: tt.View, edits: []const Edit, text: Text, start: u32 = 0 };
     const works = try a.alloc(Work, changed.len);
     var names: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
     for (changed, works) |file, *w| {
@@ -246,13 +246,15 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, .unspelled);
         const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
         var now: std.ArrayList(Body) = .empty;
-        const edits = try compare(a, old, new, file.src, try bodies(a, c, file.buffer), try slots(a, c, file.buffer), &now);
+        const list = try bodies(a, c, file.buffer);
+        const now_text: Text = try .of(keep, text.file, file.src);
+        const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, try slots(a, c, file.buffer), &now));
         if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return error.NotSpliced;
         for (edits) |x| if (x.new) |f| {
             if (written.has(f.name)) return error.NotSpliced;
             try names.put(a, f.name, {});
         };
-        w.* = .{ .new = new, .edits = edits };
+        w.* = .{ .new = new, .edits = edits, .text = now_text };
     }
 
     c.work = keep;
@@ -279,8 +281,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     var around: std.ArrayList(Def) = .empty;
     for (changed, works) |file, *w| {
         w.start = try grow(keep, a, c, c.view(file.buffer), w.new, file.src, w.edits);
-        const text = c.texts.getPtr(file.buffer).?;
-        text.* = try .of(keep, text.file, file.src);
+        c.texts.getPtr(file.buffer).?.* = w.text;
     }
     // Any body can name a new function.
     for (changed, works) |file, w| {
@@ -400,6 +401,41 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, place
         j += 1;
     }
     if (j != new.tokens.tags.len) return error.NotSpliced;
+    return out.items;
+}
+
+/// `edits`, and the bodies around each `line!()` that says something else in the new file, with the tokens they had.
+fn renumbered(a: A, c: *const Crate, b: ids.Buffer, new: tt.View, text: Text, list: []const Body, edits: []const Edit) ![]const Edit {
+    const lines = c.lines.get(b) orelse return edits;
+    var out: std.ArrayList(Edit) = .empty;
+    try out.appendSlice(a, edits);
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    each: for (lines.items) |x| {
+        var i: u32 = 0;
+        var j: u32 = 0;
+        for (edits) |e| {
+            if (e.of.open > x.token) break;
+            if (x.token <= e.of.close and e.new == null) continue :each;
+            i = e.of.close;
+            j = if (e.new == null) e.to else e.to + 1;
+        }
+        const at = text.noted(new.tokens.starts.?.at(j + x.token - i));
+        if (x.is == switch (x.what) {
+            .line => at.line,
+            .column => at.column,
+        }) continue;
+        const of = for (list) |f| {
+            if (f.open < x.token and x.token < f.close) break f;
+        } else return error.NotSpliced;
+        if ((try seen.getOrPut(a, of.open)).found_existing) continue;
+        const from = j + of.open - i;
+        try out.append(a, .{ .of = of, .from = from, .to = new.mate(from) });
+    }
+    std.mem.sort(Edit, out.items, {}, struct {
+        fn before(_: void, x: Edit, y: Edit) bool {
+            return x.of.open < y.of.open;
+        }
+    }.before);
     return out.items;
 }
 

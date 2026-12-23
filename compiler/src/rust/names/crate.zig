@@ -183,6 +183,8 @@ pub const Crate = struct {
     /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
     replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
+    /// By file: what `line!()` and `column!()` in it gave.
+    lines: Map(ids.Buffer, List(Line)) = .empty,
     inactive: defs.Inactive = .empty,
     params: Map(Key, Def) = .empty,
     owners: defs.Places = .{},
@@ -213,6 +215,13 @@ pub const Crate = struct {
     /// While the body of a function is replaced in a crate that is done.
     splice: ?*@import("splice.zig").Splice = null,
 
+    /// The token of the file where the call stands, and its number.
+    pub const Line = struct {
+        token: u32,
+        what: What,
+        is: u32,
+        pub const What = enum { line, column };
+    };
     const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
     const Frame = struct { start: usize, caller: Snapshot };
@@ -229,6 +238,12 @@ pub const Crate = struct {
     }
     fn unread(_: A, _: Str) anyerror!Str {
         return error.NoSource;
+    }
+
+    /// Whether something in the crate follows from where the tokens of this file stand. Not for one from an image,
+    /// where nobody knows it.
+    pub fn placed(c: *const Crate, file: ids.Buffer) bool {
+        return c.lines.contains(file) or c.texts.getPtr(file).?.placed.?.load(.monotonic);
     }
 
     /// Makes what `other` declares readable, and its impls count here.

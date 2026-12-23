@@ -172,8 +172,9 @@ fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
             if (out[dep.unit]) break true;
         } else false;
         if (at.published(i)) continue;
-        var texts = (built orelse continue).texts.valueIterator();
-        while (texts.next()) |x| if (x.placed) |asked| if (asked.load(.monotonic)) {
+        const crate = built orelse continue;
+        var texts = crate.texts.iterator();
+        while (texts.next()) |x| if (x.value_ptr.placed != null and crate.placed(x.key_ptr.*)) {
             yes.* = true;
         };
     }

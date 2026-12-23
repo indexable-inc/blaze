@@ -107,9 +107,9 @@ pub const Program = struct {
         again.witness = &witness;
         for (root.files) |file| {
             const row = compared.files.get(file.path) orelse return error.NotSpliced;
-            const is: ?files.Witness.Identity = if (row.kind == 0) null else row.is;
+            const is: ?files.Witness.Identity = if (row.kind == .missing) null else row.is;
             if (!compared.edited.contains(file.path) and std.meta.eql(is, file.is)) continue;
-            if (row.kind != 2) return error.NotSpliced;
+            if (!row.kind.editable()) return error.NotSpliced;
             // Whoever checks it reads it again and says why it cannot be read.
             const text = again.bytes(a, file.path) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
             try texts.put(a, file.path, text);
@@ -158,7 +158,7 @@ pub const Program = struct {
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
             const row = compared.files.get(file.path).?;
-            try p.witness.files.put(p.witness.a, file.path, if (row.kind == 0) null else row.is);
+            try p.witness.files.put(p.witness.a, file.path, if (row.kind == .missing) null else row.is);
         };
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
         var at: usize = 0;
@@ -495,6 +495,34 @@ test "rust.reuse a constant that reads its own line is evaluated again when that
         .{ .lib = head ++ line ++ " // said", .part = "", .main = other, .edited = null, .faults = false },
         .{ .lib = head ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {1}", .main = other, .edited = null, .faults = false },
         .{ .lib = head ++ "\n" ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {2}", .main = other, .edited = null, .faults = true },
+    });
+}
+
+test "rust.reuse a body is edited too when a line that it names moves" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} #[rustc_builtin_macro(column)] macro_rules! across {()=>{}} macro_rules! here {()=>{at!()}} mod part;\n";
+    const own = "pub fn before()->i32 {1}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {2}";
+    const part = "pub fn wide()->[i32;29] {[1;across!() as usize]} pub fn next()->i32 {3}";
+    const same = head ++ own;
+    try compareSteps(&.{
+        .{ .lib = same, .part = "pub fn wide()->i32 {3}", .edited = null, .faults = false },
+        .{ .lib = same, .part = part, .edited = null, .faults = false },
+        // Nothing moves.
+        .{ .lib = head ++ "pub fn before()->i32 {5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {\n6}", .part = part, .edited = 2, .faults = false },
+        .{ .lib = same ++ "\n// said", .part = part, .edited = 0, .faults = false },
+        // An edit moves it, and so does what is no token.
+        .{ .lib = head ++ "pub fn before()->i32 {\n5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {2}", .part = part, .edited = 2, .faults = true },
+        .{ .lib = head ++ "// said\n" ++ own, .part = part, .edited = 1, .faults = true },
+        .{ .lib = head ++ "pub fn second()->[i32;3] {[1;here!() as usize]}", .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "fn new()->i32 {4}\n" ++ own, .part = part, .edited = 2, .faults = true },
+        .{ .lib = same, .part = "  " ++ part, .edited = 1, .faults = true },
+        // Two moves that say the same in the end.
+        .{ .lib = head ++ "pub fn before()->i32 {1} pub fn second()->[i32;3] {\n[1;here!() as usize]}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        // What the record says of an unedited file holds for the next check.
+        .{ .lib = head ++ "\n" ++ own, .part = part, .edited = 1, .faults = true },
+        // Not in a body.
+        .{ .lib = same ++ " pub const C:[i32;4]=[1;here!() as usize];", .part = part, .edited = null },
+        .{ .lib = same, .part = part, .edited = null, .faults = false },
     });
 }
 
