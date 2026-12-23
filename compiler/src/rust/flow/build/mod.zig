@@ -58,7 +58,7 @@ const Builder = struct {
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
     /// A binding whose whole value is that of another one, such as `alloc` in `with alloc = scratch`. Neither can change.
     renamed: IdMap(g.Local, g.Local) = .empty,
-    /// The temporaries that a call took as they are. On the way on from the call nothing is left in them to end.
+    /// The temporaries that a call, a new value or a `let` took as they are. After that nothing is left in them to end.
     given_away: IdMap(g.Local, void) = .empty,
     /// While an expression is lowered again: the locals that it still has from the first time.
     again: ?struct { at: u32, end: u32 } = null,
@@ -937,11 +937,16 @@ const Builder = struct {
         const away: g.Unwind = if (calm) .resume_ else s.unwind(s.active.items.len);
         s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (result_place == null) null else next, .unwind = away } }, o);
         s.start(next);
-        if (!s.forever) for (s.operands.items[args.start..][0..args.len]) |arg| {
-            if (arg != .move or arg.move.path.len != 0) continue;
-            const l = arg.move.local;
+        try s.gave(s.operands.items[args.start..][0..args.len]);
+    }
+    /// Only for what takes its operands on every way on. An arm of a `match` does not: another arm can leave the value there.
+    pub fn gave(s: *Builder, ops: []const g.Operand) !void {
+        if (s.forever) return;
+        for (ops) |op| {
+            if (op != .move or op.move.path.len != 0) continue;
+            const l = op.move.local;
             if (s.locals.items[@backingInt(l)].name == .empty and s.drops(l)) try s.given_away.put(s.a, l, {});
-        };
+        }
     }
     /// `e` names a place that holds a `t`.
     fn readInto(s: *Builder, e: E, t: T, d: P, o: O) !void {
@@ -1065,6 +1070,7 @@ const Builder = struct {
         } else {
             const fields = try nominal.operands(s, node.array, null);
             try s.assign(p, .{ .aggregate = .{ .kind = .{ .array = s.ts.get(input).array.elem }, .fields = fields } }, o);
+            try s.gave(s.operands.items[fields.start..][0..fields.len]);
         }
         try s.settle(p.local, o);
         try s.taken(p.local);
@@ -1180,7 +1186,9 @@ const Builder = struct {
             .array, .tuple => |v| {
                 if (t == T.unit) return s.assign(d, .{ .use = unit }, o);
                 const kind: g.Aggregate = if (s.ts.tag(t) == .array) .{ .array = s.ts.get(t).array.elem } else .tuple;
-                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try nominal.operands(s, v, null) } }, o);
+                const fields = try nominal.operands(s, v, null);
+                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = fields } }, o);
+                try s.gave(s.operands.items[fields.start..][0..fields.len]);
             },
             .match => try pattern.match(s, e, d),
             .if_ => try pattern.conditional(s, e, d),

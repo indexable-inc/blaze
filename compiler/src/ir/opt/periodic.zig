@@ -102,9 +102,35 @@ fn loopPeriod(f: *const F, members: []const u32, val: Id, control: ?Control, shi
     return period;
 }
 
+/// Returns true iff `cond_id` is used ONLY as the condition of branches inside `members`
+/// whose true edge enters a no-return panic subgraph.
+fn isPanicOnlyGuard(f: *const F, inside: l1.DenseBitset, callees: ssa.CalleeFacts, cond_id: Id) bool {
+    const blocks = f.blocks.items;
+    const ops = f.insts.items(.op);
+    var saw_branch = false;
+    for (blocks, 0..) |blk, bi| {
+        const b: u32 = @intCast(bi);
+        const in_loop = inside.get(b);
+        if (!in_loop and isNoReturnExit(f, b, callees, inside)) continue;
+        for (blk.inst_start + 1..blk.inst_end) |i| {
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (use.value != cond_id) continue;
+                if (!in_loop or ops[i] != .branch or use.kind != .lhs) return false;
+                const br = f.insts.get(i);
+                if (!isNoReturnExit(f, br.rhs, callees, inside)) return false;
+                saw_branch = true;
+            }
+        }
+    }
+    return saw_branch;
+}
+
 /// Checks whether accumulator `acc` is strictly linear-additive inside `members`
 /// (never read by branches, comparisons, memory, calls, or nonlinear ops, and never reset).
-fn isLinearAdditive(f: *const F, members: []const u32, inside: l1.DenseBitset, acc: Id, acc_next: Id, taint: l1.DenseBitset) bool {
+/// Monotonic unsigned overflow guards (`cmp_ult(acc + delta, acc)` / `adds_c(acc, delta)`)
+/// branching solely to cold no-return panic blocks are permitted and flagged in `has_ovf`.
+fn isLinearAdditive(f: *const F, members: []const u32, inside: l1.DenseBitset, callees: ssa.CalleeFacts, acc: Id, acc_next: Id, taint: l1.DenseBitset, has_ovf: *bool) bool {
     taint.clearAll();
     taint.set(acc);
     const blocks = f.blocks.items;
@@ -157,6 +183,21 @@ fn isLinearAdditive(f: *const F, members: []const u32, inside: l1.DenseBitset, a
                         if (tys[id] != .u64 or taint.get(lhss[id])) return false;
                         if (!taint.get(rhss[id]) or !taint.get(auxs[id])) return false;
                     },
+                    .cmp_ult => {
+                        const l = lhss[id];
+                        const r = rhss[id];
+                        if (ops[l] != .add or tys[l] != .u64 or !taint.get(l) or !taint.get(r)) return false;
+                        if (lhss[l] != r and rhss[l] != r) return false;
+                        if (!isPanicOnlyGuard(f, inside, callees, id)) return false;
+                        has_ovf.* = true;
+                        continue;
+                    },
+                    .adds_c => {
+                        if (tys[lhss[id]] != .u64 or taint.get(lhss[id]) == taint.get(rhss[id])) return false;
+                        if (!isPanicOnlyGuard(f, inside, callees, id)) return false;
+                        has_ovf.* = true;
+                        continue;
+                    },
                     else => return false,
                 }
                 if (!taint.get(id)) {
@@ -200,15 +241,392 @@ const Match = struct {
     period: u64,
     accs: [4]AccInfo,
     acc_count: usize,
+    has_ovf_guard: bool,
 };
+
+fn markBytes(bits: *[4]u64, off: u64, width: u64) void {
+    var k: u64 = 0;
+    while (k < width and off + k < 256) : (k += 1) {
+        const b = off + k;
+        bits[@intCast(b >> 6)] |= @as(u64, 1) << @intCast(b & 63);
+    }
+}
+
+fn hasBytes(bits: [4]u64, off: u64, width: u64) bool {
+    if (off + width > 256) return false;
+    var k: u64 = 0;
+    while (k < width) : (k += 1) {
+        const b = off + k;
+        if ((bits[@intCast(b >> 6)] & (@as(u64, 1) << @intCast(b & 63))) == 0) return false;
+    }
+    return true;
+}
+
+/// Returns true iff every execution path starting at `start` stays outside `inside`
+/// and terminates only in `.trap` or a `.noreturn_` call (bounded DAG check).
+fn isNoReturnExit(f: *const F, start: u32, callees: ssa.CalleeFacts, inside: l1.DenseBitset) bool {
+    const blocks = f.blocks.items;
+    if (start >= blocks.len or inside.get(start)) return false;
+    var queue: [16]u32 = undefined;
+    var qlen: usize = 0;
+    queue[0] = start;
+    qlen = 1;
+    var idx: usize = 0;
+    while (idx < qlen) : (idx += 1) {
+        const b = queue[idx];
+        if (f.isColdBlock(b, callees)) continue;
+        const term = f.terminator(b);
+        if (term.op == .trap) continue;
+        if (term.op != .jump and term.op != .branch) return false;
+        for (cfg.edges(term)) |to| {
+            if (to == NONE) continue;
+            if (to >= blocks.len or inside.get(to)) return false;
+            var seen = false;
+            for (queue[0..qlen]) |prev| {
+                if (prev == to) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (qlen == queue.len) return false;
+            queue[qlen] = to;
+            qlen += 1;
+        }
+    }
+    return true;
+}
+
+fn isFullSlotFillLoop(f: *const F, b: u32, slot: Id, slot_size: u64, origin: []const Id) bool {
+    const blocks = f.blocks.items;
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    const rhss = f.insts.items(.rhs);
+    const auxs = f.insts.items(.aux);
+    if (blocks[b].preds_len != 2) return false;
+    const term = f.terminator(b);
+    if (term.op != .branch) return false;
+    // Must be a 1-block loop whose true edge loops back to `b` on `cmp_ult(j + 1, slot_size)`.
+    if (term.rhs != b or term.aux == b) return false;
+    const cond = f.insts.get(term.lhs);
+    if (cond.op != .cmp_ult or (literal(f, cond.rhs) orelse return false) != slot_size) return false;
+    const step = f.insts.get(cond.lhs);
+    if (step.op != .add or step.ty != .u64) return false;
+    var iv: Id = NONE;
+    if ((literal(f, step.rhs) orelse 0) == 1) iv = step.lhs else if ((literal(f, step.lhs) orelse 0) == 1) iv = step.rhs else return false;
+    if (iv >= f.insts.len or ops[iv] != .phi or auxs[iv] != b or rhss[iv] != 2) return false;
+    var init_zero = false;
+    var back_step = false;
+    for (f.phiArgsOf(iv)) |inc| {
+        if (inc.block == b) {
+            if (inc.value == cond.lhs) back_step = true;
+        } else {
+            if ((literal(f, inc.value) orelse 1) == 0) init_zero = true;
+        }
+    }
+    if (!init_zero or !back_step) return false;
+    // Check for an unconditional `store8` at `slot + iv` (offset 0).
+    const blk = blocks[b];
+    for (blk.inst_start + 1..blk.inst_end) |i| {
+        if (ops[i] != .store8 or auxs[i] != 0) continue;
+        const ptr = lhss[i];
+        if (ptr >= origin.len or origin[ptr] != slot) continue;
+        const p = f.insts.get(ptr);
+        if (p.op == .add and ((p.lhs == slot and p.rhs == iv) or (p.rhs == slot and p.lhs == iv))) return true;
+        if (p.op == .gep and p.lhs == slot and p.rhs == iv and p.aux == 1) return true;
+    }
+    return false;
+}
+
+/// Identifies private `stack_alloc` slots written inside `members` that carry zero
+/// state across iterations of `header` and are never observed after `exit`.
+fn findLoopLocalSlots(
+    f: *const F,
+    tree: *const dom.DomInfo,
+    members: []const u32,
+    inside: l1.DenseBitset,
+    header: u32,
+    entry_body: u32,
+    callees: ssa.CalleeFacts,
+    scratch: A,
+    origin_out: []Id,
+    loop_local: l1.DenseBitset,
+) !void {
+    const n = f.insts.len;
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    const rhss = f.insts.items(.rhs);
+    const auxs = f.insts.items(.aux);
+    const blocks = f.blocks.items;
+
+    @memset(origin_out, NONE);
+    const const_off = try scratch.alloc(?u32, n);
+    defer scratch.free(const_off);
+    @memset(const_off, null);
+    const def_blk = try scratch.alloc(u32, n);
+    defer scratch.free(def_blk);
+    @memset(def_blk, NONE);
+
+    var candidate = try l1.DenseBitset.init(scratch, n);
+    defer candidate.deinit(scratch);
+    for (blocks, 0..) |blk, bi| {
+        for (blk.inst_start + 1..blk.inst_end) |i| {
+            def_blk[i] = @intCast(bi);
+            if (ops[i] == .stack_alloc and auxs[i] == NONE and lhss[i] > 0 and lhss[i] <= 256) {
+                candidate.set(i);
+                origin_out[i] = @intCast(i);
+                const_off[i] = 0;
+            }
+        }
+    }
+
+    // Propagate base slot and optional constant byte offset through pointer ops.
+    for (0..n) |i| {
+        if (origin_out[i] != NONE) continue;
+        switch (ops[i]) {
+            .copy, .reinterpret => {
+                const l = lhss[i];
+                if (l < i and origin_out[l] != NONE) {
+                    origin_out[i] = origin_out[l];
+                    const_off[i] = const_off[l];
+                }
+            },
+            .gep => {
+                const l = lhss[i];
+                if (l < i and origin_out[l] != NONE) {
+                    origin_out[i] = origin_out[l];
+                    if (const_off[l]) |base_o| {
+                        if (literal(f, rhss[i])) |idx| {
+                            const delta = std.math.mul(u64, idx, auxs[i]) catch null;
+                            if (delta) |d| {
+                                if (base_o + d <= 256) const_off[i] = @intCast(base_o + d);
+                            }
+                        }
+                    }
+                }
+            },
+            .add => {
+                const l = lhss[i];
+                const r = rhss[i];
+                if (l < i and origin_out[l] != NONE) {
+                    origin_out[i] = origin_out[l];
+                    if (const_off[l]) |base_o| {
+                        if (literal(f, r)) |d| {
+                            if (base_o + d <= 256) const_off[i] = @intCast(base_o + d);
+                        }
+                    }
+                } else if (r < i and origin_out[r] != NONE) {
+                    origin_out[i] = origin_out[r];
+                    if (const_off[r]) |base_o| {
+                        if (literal(f, l)) |d| {
+                            if (base_o + d <= 256) const_off[i] = @intCast(base_o + d);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Reject any slot that escapes or is observed outside the loop (except strictly before header
+    // or in cold no-return panic exits).
+    var written_in_loop = try l1.DenseBitset.init(scratch, n);
+    defer written_in_loop.deinit(scratch);
+    var arg0_call_written = try l1.DenseBitset.init(scratch, n);
+    defer arg0_call_written.deinit(scratch);
+    for (blocks, 0..) |blk, bi| {
+        const b: u32 = @intCast(bi);
+        const in_loop = inside.get(b);
+        if (!in_loop and isNoReturnExit(f, b, callees, inside)) continue;
+        for (blk.inst_start + 1..blk.inst_end) |i| {
+            const op = ops[i];
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (use.value >= n) continue;
+                const root = origin_out[use.value];
+                if (root == NONE or !candidate.get(root)) continue;
+                if (!in_loop) {
+                    // Any use after or outside the loop's pre-dominating path disqualifies scratch reuse.
+                    if (tree.rpo_num[b] == NONE or !tree.dominates(b, header) or b == header) {
+                        candidate.clear(root);
+                        continue;
+                    }
+                } else if (b == header) {
+                    candidate.clear(root);
+                    continue;
+                }
+                if (op == .copy or op == .gep or op == .reinterpret) {
+                    if (use.kind == .lhs) continue;
+                } else if (op == .add) {
+                    continue;
+                } else if (op.accessWidth() != 0 and !op.isStore()) {
+                    if (use.kind == .lhs) continue;
+                } else if (op.isStore()) {
+                    if (use.kind == .lhs) {
+                        if (in_loop) written_in_loop.set(root);
+                        continue;
+                    }
+                } else if (op == .call and auxs[i] < callees.len) {
+                    const ca = callees[auxs[i]];
+                    if (ca.noreturn_ or ca.readonly) continue;
+                    if (ca.writes_only_arg0) {
+                        const cargs = f.callArgsOf(i);
+                        if (cargs.len >= 1 and cargs[0] == use.value and use.index == f.insts.items(.lhs)[i]) {
+                            if (in_loop) {
+                                written_in_loop.set(root);
+                                arg0_call_written.set(root);
+                            }
+                            continue;
+                        }
+                        // Also allow read-only use in other argument positions of a writes_only_arg0 call.
+                        if (cargs.len >= 1 and use.index != f.insts.items(.lhs)[i]) continue;
+                    }
+                }
+                candidate.clear(root);
+            }
+        }
+    }
+
+    // For each candidate:
+    // - If allocated inside the loop, it is trivially loop-local (whether written or panic-only).
+    // - If allocated outside the loop and written inside the loop, run a forward must-init
+    //   byte-bitmask dataflow over `members` (`out[header] = 0`, `in[b] = & out[preds]`) and
+    //   verify every load reads only bytes guaranteed written on every path from `header`.
+    const member_idx = try scratch.alloc(u32, blocks.len);
+    defer scratch.free(member_idx);
+    @memset(member_idx, NONE);
+    for (members, 0..) |b, mi| member_idx[b] = @intCast(mi);
+    const out_bits = try scratch.alloc([4]u64, members.len);
+    defer scratch.free(out_bits);
+
+    for (0..n) |slot_usize| {
+        if (!candidate.get(slot_usize)) continue;
+        const slot: Id = @intCast(slot_usize);
+        if (def_blk[slot] < blocks.len and inside.get(def_blk[slot])) {
+            loop_local.set(slot);
+            continue;
+        }
+        if (!written_in_loop.get(slot)) continue;
+        if (arg0_call_written.get(slot)) continue;
+        const size: u64 = lhss[slot];
+        out_bits[0] = @splat(0);
+        for (1..members.len) |mi| out_bits[mi] = @splat(~@as(u64, 0));
+
+        var converged = false;
+        for (0..16) |_| {
+            var changed = false;
+            for (members[1..], 1..) |b, mi| {
+                const preds = f.predsOf(b);
+                if (preds.len == 0) {
+                    out_bits[mi] = @splat(0);
+                    continue;
+                }
+                var cur: [4]u64 = @splat(~@as(u64, 0));
+                for (preds) |p| {
+                    const pmi = member_idx[p];
+                    if (pmi == NONE) {
+                        cur = @splat(0);
+                        break;
+                    }
+                    for (0..4) |w| cur[w] &= out_bits[pmi][w];
+                }
+                if (isFullSlotFillLoop(f, b, slot, size, origin_out)) {
+                    markBytes(&cur, 0, size);
+                } else {
+                    const blk = blocks[b];
+                    for (blk.inst_start + 1..blk.inst_end) |i| {
+                        const op = ops[i];
+                        const w = op.accessWidth();
+                        if (w == 0 or !op.isStore()) continue;
+                        const ptr = lhss[i];
+                        if (ptr >= n or origin_out[ptr] != slot) continue;
+                        if (const_off[ptr]) |bo| markBytes(&cur, @as(u64, bo) + auxs[i], w);
+                    }
+                }
+                if (!std.mem.eql(u64, &cur, &out_bits[mi])) {
+                    out_bits[mi] = cur;
+                    changed = true;
+                }
+            }
+            if (!changed) {
+                converged = true;
+                break;
+            }
+        }
+        if (!converged) continue;
+
+        var ok = true;
+        for (members[1..]) |b| {
+            const preds = f.predsOf(b);
+            var cur: [4]u64 = if (preds.len == 0) @splat(0) else @splat(~@as(u64, 0));
+            for (preds) |p| {
+                const pmi = member_idx[p];
+                if (pmi == NONE) {
+                    cur = @splat(0);
+                    break;
+                }
+                for (0..4) |w| cur[w] &= out_bits[pmi][w];
+            }
+            const blk = blocks[b];
+            for (blk.inst_start + 1..blk.inst_end) |i| {
+                const op = ops[i];
+                const w = op.accessWidth();
+                if (w == 0) continue;
+                const ptr = lhss[i];
+                if (ptr >= n or origin_out[ptr] != slot) continue;
+                if (op.isStore()) {
+                    if (const_off[ptr]) |bo| markBytes(&cur, @as(u64, bo) + auxs[i], w);
+                } else {
+                    const bo = const_off[ptr] orelse {
+                        if (!hasBytes(cur, 0, size)) {
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    };
+                    if (!hasBytes(cur, @as(u64, bo) + rhss[i], w)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok) break;
+        }
+        if (ok) loop_local.set(slot);
+    }
+    _ = entry_body;
+}
 
 /// Checks if a loop body `members` is observationally read-only (no external
 /// memory mutations, syscalls, atomics, or non-local stores) and has no exits
-/// outside `members` except `header -> exit` (and `noreturn_` cold panic blocks).
-fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, header: u32, exit: u32, callees: ssa.CalleeFacts) bool {
+/// outside `members` except `header -> exit` (and cold no-return panic subgraphs).
+fn bodyIsReadOnly(f: *const F, tree: *const dom.DomInfo, members: []const u32, inside: l1.DenseBitset, header: u32, entry_body: u32, exit: u32, callees: ssa.CalleeFacts, scratch: A) !bool {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
     const auxs = f.insts.items(.aux);
+
+    var needs_slots = false;
+    for (members) |b| {
+        const blk = blocks[b];
+        for (blk.inst_start + 1..blk.inst_end) |i| {
+            const op = ops[i];
+            if (op.isStore() or op == .stack_alloc or op == .call) {
+                needs_slots = true;
+                break;
+            }
+        }
+        if (needs_slots) break;
+    }
+
+    var origin: []Id = &.{};
+    defer if (origin.len != 0) scratch.free(origin);
+    var loop_local = if (needs_slots) try l1.DenseBitset.init(scratch, f.insts.len) else l1.DenseBitset{ .words = &.{}, .bit_len = 0 };
+    defer if (needs_slots) loop_local.deinit(scratch);
+    if (needs_slots) {
+        origin = try scratch.alloc(Id, f.insts.len);
+        try findLoopLocalSlots(f, tree, members, inside, header, entry_body, callees, scratch, origin, loop_local);
+    }
 
     for (members) |b| {
         const blk = blocks[b];
@@ -216,8 +634,7 @@ fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, hea
         for (cfg.edges(term)) |to| {
             if (to == NONE or inside.get(to)) continue;
             if (b == header and to == exit) continue;
-            // Allow an edge to a cold noreturn/trap block (never returns to loop).
-            if (!f.isColdBlock(to, callees) and f.terminator(to).op != .trap) return false;
+            if (!isNoReturnExit(f, to, callees, inside)) return false;
         }
         for (blk.inst_start + 1..blk.inst_end) |i_usize| {
             const i: u32 = @intCast(i_usize);
@@ -228,14 +645,30 @@ fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, hea
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
                 .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {},
                 .load8, .load16, .load32, .load64, .memchr, .v128 => {},
+                .stack_alloc => {
+                    if (!needs_slots or !loop_local.get(i)) return false;
+                },
+                .store8, .store16, .store32, .store64 => {
+                    if (!needs_slots) return false;
+                    const ptr = lhss[i];
+                    if (ptr >= origin.len) return false;
+                    const root = origin[ptr];
+                    if (root == NONE or !loop_local.get(root)) return false;
+                },
                 .call => {
                     const target = auxs[i];
                     if (target >= callees.len) return false;
                     const ca = callees[target];
                     if (ca.noreturn_) continue;
-                    // Reject calls returning via sret/pair64 (writes caller memory).
-                    if (f.insts.items(.ty)[i].isPair()) return false;
-                    if (!ca.readonly) return false;
+                    if (ca.readonly and !f.insts.items(.ty)[i].isPair()) continue;
+                    if (ca.writes_only_arg0) {
+                        const cargs = f.callArgsOf(i);
+                        if (needs_slots and cargs.len >= 1 and cargs[0] < origin.len) {
+                            const root = origin[cargs[0]];
+                            if (root != NONE and loop_local.get(root)) continue;
+                        }
+                    }
+                    return false;
                 },
                 else => return false,
             }
@@ -343,6 +776,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     defer taint.deinit(scratch);
     var accs: [4]AccInfo = undefined;
     var acc_count: usize = 0;
+    var has_ovf_guard = false;
     const hblk = blocks[h];
     var pid = hblk.inst_start + 1;
     while (pid < hblk.inst_end and ops[pid] == .phi) : (pid += 1) {
@@ -357,7 +791,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
                 acc_init = inc.value;
                 acc_init_idx = p.lhs + @as(u32, @intCast(ai));
             } else {
-                if (!isLinearAdditive(f, members, inside, pid, inc.value, taint)) return null;
+                if (!isLinearAdditive(f, members, inside, callees, pid, inc.value, taint, &has_ovf_guard)) return null;
             }
         }
         if (acc_init == NONE) return null;
@@ -369,9 +803,13 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
         acc_count += 1;
     }
     if (acc_count == 0) return null;
+    if (has_ovf_guard) {
+        const nc = literal(f, bound) orelse return null;
+        if (nc % period != 0) return null;
+    }
 
     // Verify no loop-body instructions have external side effects.
-    if (!bodyIsReadOnly(f, members, inside, h, exit, callees)) return null;
+    if (!try bodyIsReadOnly(f, tree, members, inside, h, br.rhs, exit, callees, scratch)) return null;
 
     // Only completed accumulators may cross the exit. Reuse the taint
     // storage to index loop definitions once rather than rescan each block.
@@ -382,6 +820,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     }
     for (blocks, 0..) |blk, b| {
         if (inside.get(b)) continue;
+        if (isNoReturnExit(f, @intCast(b), callees, inside)) continue;
         for (blk.inst_start + 1..blk.inst_end) |i| {
             var inputs = f.operands(i);
             while (inputs.next()) |use| {
@@ -407,6 +846,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
         .period = period,
         .accs = accs,
         .acc_count = acc_count,
+        .has_ovf_guard = has_ovf_guard,
     };
 }
 
@@ -418,9 +858,259 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     return runWithFacts(a, f, scratch, &.{});
 }
 
-pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
+fn isStrictlyPureOp(op: ssa.Op) bool {
+    return switch (op) {
+        .block, .const_u64, .str_ptr, .fn_ptr, .global_addr, .nop, .copy, .phi, .select, .gep, .jump, .branch => true,
+        .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => true,
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => true,
+        .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => true,
+        .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => true,
+        else => false,
+    };
+}
+
+/// Checks if a single-exit natural loop with header `h`, preheader `pre`, and
+/// single latch `lat` is provably terminating via a unit-stride induction variable.
+fn loopTerminates(f: *const F, h: u32, pre: u32, exit_blk: u32, exit_edge_is_true: bool, inside: l1.DenseBitset) bool {
     const blocks = f.blocks.items;
-    if (blocks.len < 4 or f.insts.len > 4096) return false;
+    const ops = f.insts.items(.op);
+    const term = f.terminator(exit_blk);
+    if (term.op != .branch) return false;
+    const cond = f.insts.get(term.lhs);
+    if (!cond.op.isCompare()) return false;
+
+    const hblk = blocks[h];
+    var pid = hblk.inst_start + 1;
+    while (pid < hblk.inst_end and ops[pid] == .phi) : (pid += 1) {
+        const p = f.insts.get(pid);
+        if (p.ty != .u64 or p.rhs != 2) continue;
+        var init_v: Id = NONE;
+        var step_v: Id = NONE;
+        for (f.phiArgsOf(pid)) |inc| {
+            if (inc.block == pre) init_v = inc.value else step_v = inc.value;
+        }
+        if (init_v == NONE or step_v == NONE or step_v >= f.insts.len) continue;
+        const st = f.insts.get(step_v);
+        var dir: i2 = 0; // +1 for iv+1, -1 for iv-1
+        if (st.op == .add and st.ty == .u64) {
+            const other = if (st.lhs == pid) st.rhs else if (st.rhs == pid) st.lhs else continue;
+            const k = literal(f, other) orelse continue;
+            if (k == 1) dir = 1 else if (k == ~@as(u64, 0)) dir = -1 else continue;
+        } else if (st.op == .sub and st.ty == .u64 and st.lhs == pid) {
+            const k = literal(f, st.rhs) orelse continue;
+            if (k == 1) dir = -1 else continue;
+        } else continue;
+
+        // Guard compares either `iv` (header-tested) or `step_v` (latch-tested) against a loop-invariant value.
+        const tested = if (cond.lhs == pid or cond.rhs == pid) pid else if (cond.lhs == step_v or cond.rhs == step_v) step_v else continue;
+        const other = if (cond.lhs == tested) cond.rhs else cond.lhs;
+        const tested_on_lhs = cond.lhs == tested;
+        // Loop-invariant bound check: either a literal or defined outside `inside`.
+        if (literal(f, other) == null) {
+            var in_loop = false;
+            for (blocks, 0..) |blk, bi| {
+                if (inside.get(bi) and other >= blk.inst_start and other < blk.inst_end) {
+                    in_loop = true;
+                    break;
+                }
+            }
+            if (in_loop) continue;
+        }
+
+        // Normalize to "continues when predicate holds".
+        const cont_on_true = !exit_edge_is_true;
+        if (dir == -1) {
+            // Decrementing u64 by 1 hits every value down to 0 in finite steps (< 2^64).
+            if (literal(f, other)) |c| {
+                if (c == 0) {
+                    if (cont_on_true and cond.op == .cmp_ne) return true;
+                    if (!cont_on_true and cond.op == .cmp_eq) return true;
+                    if (cont_on_true and cond.op == .cmp_ult and !tested_on_lhs) return true; // 0 < iv
+                    if (!cont_on_true and cond.op == .cmp_ule and tested_on_lhs) return true; // iv <= 0
+                }
+                if (cont_on_true and cond.op == .cmp_ne) return true;
+                if (!cont_on_true and cond.op == .cmp_eq) return true;
+            }
+        } else if (dir == 1) {
+            // Incrementing u64 by 1 hits any value in finite steps (< 2^64).
+            if (cont_on_true and cond.op == .cmp_ult and tested_on_lhs) return true; // iv < bound
+            if (!cont_on_true and cond.op == .cmp_ule and !tested_on_lhs) return true; // bound <= iv
+            if (cont_on_true and cond.op == .cmp_ne) return true;
+            if (!cont_on_true and cond.op == .cmp_eq) return true;
+            if (cont_on_true and cond.op == .cmp_lt and tested_on_lhs) return true; // signed iv < bound
+        }
+    }
+    return false;
+}
+
+/// Eliminates strictly pure, provably terminating natural loops whose values
+/// are completely unused outside the loop (e.g., dead software u128 divisions).
+fn elimDeadPureLoops(a: A, f: *F, scratch: A) !bool {
+    const blocks = f.blocks.items;
+    if (blocks.len < 2 or f.insts.len > 4096) return false;
+    var tree = try dom.computeDominators(scratch, f);
+    defer tree.deinit(scratch);
+    const ops = f.insts.items(.op);
+
+    var inside = try l1.DenseBitset.init(scratch, blocks.len);
+    defer inside.deinit(scratch);
+    const members_buf = try scratch.alloc(u32, blocks.len);
+    defer scratch.free(members_buf);
+    var defs = try l1.DenseBitset.init(scratch, f.insts.len);
+    defer defs.deinit(scratch);
+
+    for (tree.rpo_order[1..]) |h| {
+        if (blocks[h].preds_len != 2) continue;
+        var pre: u32 = NONE;
+        var latch: u32 = NONE;
+        for (f.predsOf(h)) |p| {
+            if (tree.rpo_num[p] == NONE) {
+                pre = NONE;
+                break;
+            }
+            if (tree.dominates(h, p)) {
+                latch = p;
+            } else {
+                pre = p;
+            }
+        }
+        if (pre == NONE or latch == NONE) continue;
+        const pre_term = f.terminator(pre);
+        if (pre_term.op != .jump and pre_term.op != .branch) continue;
+        if (pre_term.op == .branch and pre_term.rhs == h and pre_term.aux == h) continue;
+
+        // Collect natural loop blocks.
+        inside.clearAll();
+        inside.set(h);
+        members_buf[0] = h;
+        var count: usize = 1;
+        if (!inside.testAndSet(latch)) {
+            members_buf[count] = latch;
+            count += 1;
+        }
+        var cursor: usize = 1;
+        var natural = true;
+        while (cursor < count) : (cursor += 1) {
+            const cur = members_buf[cursor];
+            for (f.predsOf(cur)) |p| {
+                if (tree.rpo_num[p] == NONE or !tree.dominates(h, p)) {
+                    natural = false;
+                    break;
+                }
+                if (!inside.testAndSet(p)) {
+                    members_buf[count] = p;
+                    count += 1;
+                }
+            }
+            if (!natural) break;
+        }
+        if (!natural) continue;
+        const members = members_buf[0..count];
+
+        // Find unique exit edge and verify every instruction in `members` is strictly pure.
+        var exit_src: u32 = NONE;
+        var exit_dst: u32 = NONE;
+        var exit_is_true = false;
+        var pure = true;
+        for (members) |b| {
+            const blk = blocks[b];
+            for (blk.inst_start + 1..blk.inst_end) |i| {
+                if (!isStrictlyPureOp(ops[i])) {
+                    pure = false;
+                    break;
+                }
+            }
+            if (!pure) break;
+            const term = f.terminator(b);
+            if (term.op == .branch) {
+                const t_in = inside.get(term.rhs);
+                const f_in = inside.get(term.aux);
+                if (!t_in and !f_in) {
+                    pure = false;
+                    break;
+                }
+                if (!t_in or !f_in) {
+                    if (exit_src != NONE) {
+                        pure = false;
+                        break;
+                    }
+                    exit_src = b;
+                    exit_dst = if (!t_in) term.rhs else term.aux;
+                    exit_is_true = !t_in;
+                }
+            } else if (term.op == .jump) {
+                if (!inside.get(term.aux)) {
+                    pure = false;
+                    break;
+                }
+            } else {
+                pure = false;
+                break;
+            }
+        }
+        if (!pure or exit_src == NONE or exit_dst == NONE) continue;
+        if (exit_dst >= blocks.len or exit_dst == h) continue;
+
+        // Require `exit_dst` to either have no phis or have only `exit_src` as predecessor.
+        const exit_has_phi = blocks[exit_dst].inst_start + 1 < blocks[exit_dst].inst_end and ops[blocks[exit_dst].inst_start + 1] == .phi;
+        if (exit_has_phi and blocks[exit_dst].preds_len != 1) continue;
+
+        // Verify ZERO values defined inside `members` are used in any reachable block outside `members`.
+        defs.clearAll();
+        for (members) |b| {
+            const blk = blocks[b];
+            for (blk.inst_start + 1..blk.inst_end) |i| defs.set(i);
+        }
+        var escaped = false;
+        for (blocks, 0..) |blk, bi| {
+            if (inside.get(bi) or tree.rpo_num[bi] == NONE) continue;
+            for (blk.inst_start + 1..blk.inst_end) |i| {
+                var inputs = f.operands(i);
+                while (inputs.next()) |use| {
+                    if (use.value < f.insts.len and defs.get(use.value)) {
+                        escaped = true;
+                        break;
+                    }
+                }
+                if (escaped) break;
+            }
+            if (escaped) break;
+        }
+        if (escaped) continue;
+
+        if (!loopTerminates(f, h, pre, exit_src, exit_is_true, inside)) continue;
+
+        // Redirect `pre`'s edge from `h` directly to `exit_dst`.
+        const pt_idx = blocks[pre].inst_end - 1;
+        if (pre_term.op == .jump) {
+            f.insts.items(.aux)[pt_idx] = exit_dst;
+        } else {
+            if (pre_term.rhs == h) f.insts.items(.rhs)[pt_idx] = exit_dst;
+            if (pre_term.aux == h) f.insts.items(.aux)[pt_idx] = exit_dst;
+        }
+        if (exit_has_phi) {
+            const eblk = blocks[exit_dst];
+            var pid = eblk.inst_start + 1;
+            while (pid < eblk.inst_end and ops[pid] == .phi) : (pid += 1) {
+                const start = f.insts.items(.lhs)[pid];
+                const len = f.insts.items(.rhs)[pid];
+                for (f.phi_incomings.items[start..][0..len]) |*inc| {
+                    if (inc.block == exit_src) inc.block = pre;
+                }
+            }
+        }
+        try cfg.rebuildPreds(a, f);
+        _ = try cfg.simplifyCfgWithScratch(a, f, scratch);
+        return true;
+    }
+    return false;
+}
+
+pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
+    var eliminated = false;
+    while (try elimDeadPureLoops(a, f, scratch)) eliminated = true;
+    const blocks = f.blocks.items;
+    if (blocks.len < 4 or f.insts.len > 4096) return eliminated;
     var tree = try dom.computeDominators(scratch, f);
     defer tree.deinit(scratch);
 
@@ -442,7 +1132,7 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
         }
         const zero = try plan.emit(Inst.makeConst(.u64, 0));
 
-        if (exact_divisible) {
+        if (exact_divisible and !m.has_ovf_guard) {
             const q_val = n_const.? / m.period;
             const p_const = try plan.emit(Inst.makeConst(.u64, m.period));
             try plan.stage(pre_term, .insert);
@@ -466,6 +1156,116 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
             const exit_after = results.get(original_exit);
             for (0..m.acc_count) |idx| {
                 rewriteOutsideUses(f, &tree, m.exit, results.get(acc_phis[idx]), results.get(final_vals[idx]), exit_after);
+            }
+            return true;
+        }
+
+        if (exact_divisible and m.has_ovf_guard) {
+            // Run period 0 (`0..P-1`) from the true initial accumulator values. If `acc_init + q * (acc_P - acc_init)`
+            // fits in u64 without overflow, no intermediate iteration in `P..N-1` can overflow either (monotonicity),
+            // so jump straight to `exit`; otherwise resume the exact loop up to `N` to trigger the exact overflow panic.
+            const q_val = n_const.? / m.period;
+            const p_const = try plan.emit(Inst.makeConst(.u64, m.period));
+            const q_h = try plan.retain(try plan.emit(Inst.makeConst(.u64, q_val)));
+            const zero_h = try plan.retain(zero);
+            const bound_h = try plan.retain(m.bound);
+            try plan.stage(pre_term, .insert);
+
+            const header_first_phi = blocks[m.header].inst_start + 1;
+            const incomings_per_phi = 1 + m.latch_count + 1;
+            const lim_start: u32 = @intCast(f.phi_incomings.items.len);
+            const lim_phi_raw = try plan.emit(.{ .op = .phi, .ty = .u64, .lhs = lim_start, .rhs = @intCast(incomings_per_phi), .aux = m.header });
+            const lim_h = try plan.retain(lim_phi_raw);
+            try plan.stage(header_first_phi, .insert);
+
+            const iv_h = try plan.retain(m.iv);
+            const guard_h = try plan.retain(m.guard);
+            var acc_init_h: [4]Plan.Handle = undefined;
+            for (m.accs[0..m.acc_count], 0..) |acc, idx| acc_init_h[idx] = try plan.retain(acc.init);
+
+            try f.phi_incomings.ensureUnusedCapacity(a, (2 + m.acc_count) * incomings_per_phi);
+            const prepared = try plan.prepare(a, f);
+            defer prepared.deinit();
+
+            const check_blk: u32 = @intCast(f.blocks.items.len);
+            const resume_blk: u32 = check_blk + 1;
+
+            // Populate limit_phi incomings before apply() so Plan remaps their virtual values.
+            f.phi_incomings.appendAssumeCapacity(.{ .block = m.pre, .value = p_const });
+            for (m.latches[0..m.latch_count]) |lat| {
+                f.phi_incomings.appendAssumeCapacity(.{ .block = lat, .value = lim_phi_raw });
+            }
+            f.phi_incomings.appendAssumeCapacity(.{ .block = resume_blk, .value = m.bound });
+            f.insts.items(.rhs)[m.guard] = lim_phi_raw;
+            const results = prepared.apply();
+
+            const iv_id = results.get(iv_h);
+            const lim_id = results.get(lim_h);
+            const guard_id_new = results.get(guard_h);
+            const bound_id = results.get(bound_h);
+            const q_id = results.get(q_h);
+            const zero_id = results.get(zero_h);
+
+            // Append `resume_blk` incoming to `iv` and every `acc` phi in `header`.
+            var acc_ids: [4]Id = undefined;
+            var acc_inits: [4]Id = undefined;
+            for (0..m.acc_count) |idx| {
+                acc_ids[idx] = results.get(acc_phis[idx]);
+                acc_inits[idx] = results.get(acc_init_h[idx]);
+            }
+            const header_phis_n = 1 + m.acc_count;
+            var header_phis: [5]Id = undefined;
+            header_phis[0] = iv_id;
+            for (0..m.acc_count) |idx| header_phis[1 + idx] = acc_ids[idx];
+            for (header_phis[0..header_phis_n]) |phi_id| {
+                const old_start = f.insts.items(.lhs)[phi_id];
+                const old_count = f.insts.items(.rhs)[phi_id];
+                const new_start: u32 = @intCast(f.phi_incomings.items.len);
+                try f.phi_incomings.ensureUnusedCapacity(a, old_count + 1);
+                for (0..old_count) |k| {
+                    f.phi_incomings.appendAssumeCapacity(f.phi_incomings.items[old_start + k]);
+                }
+                f.phi_incomings.appendAssumeCapacity(.{ .block = resume_blk, .value = phi_id });
+                f.insts.items(.lhs)[phi_id] = new_start;
+                f.insts.items(.rhs)[phi_id] = old_count + 1;
+            }
+            _ = guard_id_new;
+
+            // Redirect header's exit branch edge to `check_blk`.
+            const h_term_idx = f.blocks.items[m.header].inst_end - 1;
+            f.insts.items(.aux)[h_term_idx] = check_blk;
+
+            // Append `check_blk` and `resume_blk`.
+            const loops = @import("loops.zig");
+            var e: loops.Emitter = .{ .a = a, .f = f };
+            const check_start = try e.beginBlock(check_blk);
+            const done = try e.binop(.cmp_eq, .i1, lim_id, bound_id);
+            var all_ok: Id = NONE;
+            var exit_vals: [4]Id = undefined;
+            for (0..m.acc_count) |idx| {
+                const delta_p = try e.binop(.sub, .u64, acc_ids[idx], acc_inits[idx]);
+                const prod = try e.binop(.mul, .u64, delta_p, q_id);
+                const hi = try e.binop(.umulh, .u64, delta_p, q_id);
+                const final_v = try e.binop(.add, .u64, acc_inits[idx], prod);
+                const no_mul = try e.binop(.cmp_eq, .i1, hi, zero_id);
+                const no_add = try e.binop(.cmp_ule, .i1, acc_inits[idx], final_v);
+                const ok_i = try e.binop(.bit_and, .i1, no_mul, no_add);
+                all_ok = if (idx == 0) ok_i else try e.binop(.bit_and, .i1, all_ok, ok_i);
+                exit_vals[idx] = try e.select(done, acc_ids[idx], final_v);
+            }
+            const take_exit = try e.binop(.bit_or, .i1, done, all_ok);
+            _ = try e.append(.{ .op = .branch, .ty = .void, .lhs = take_exit, .rhs = m.exit, .aux = resume_blk });
+            try e.finishBlock(check_start);
+
+            const resume_start = try e.beginBlock(resume_blk);
+            _ = try e.append(.{ .op = .jump, .ty = .void, .aux = m.header });
+            try e.finishBlock(resume_start);
+
+            try cfg.rebuildPreds(a, f);
+            var new_tree = try dom.computeDominators(scratch, f);
+            defer new_tree.deinit(scratch);
+            for (0..m.acc_count) |idx| {
+                rewriteOutsideUses(f, &new_tree, m.exit, acc_ids[idx], exit_vals[idx], 0);
             }
             return true;
         }
@@ -537,7 +1337,7 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
         }
         return true;
     }
-    return false;
+    return eliminated;
 }
 
 test "periodic collapses multi-block conditional sum with constant divisible bound" {
@@ -672,4 +1472,42 @@ test "periodic rejects non-linear accumulator updates" {
     var f = try b.finish();
     defer f.deinit(a);
     try t.expect(!try run(a, &f, a));
+}
+
+test "periodic eliminates a dead pure counted loop and preserves one with an escaping sum" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ true, false }) |dead| {
+        var b = try ssa.SsaBuilder.init(a, "dead_loop", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, try b.constU64(1024)), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(1, body, try b.add(acc, try b.bitXor(i, x)));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(if (dead) x else acc);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const changed = try run(a, &f, a);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        try t.expectEqual(dead, changed);
+        if (dead) {
+            // The dead pure loop is bypassed and compacted away.
+            try t.expectEqual(@as(usize, 2), f.blocks.items.len);
+            try t.expectEqual(ssa.Op.ret, f.terminator(f.terminator(0).aux).op);
+        }
+    }
 }

@@ -1009,6 +1009,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     if (active == null and fields.len != ctor.count) return error.GapConstructorArity;
     const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active, .written = s.annotations.of(index) } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
+    try s.gave(s.operands.items[fields.start..][0..fields.len]);
     return true;
 }
 
