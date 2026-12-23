@@ -170,6 +170,11 @@ fn reader_keeps_the_previous_pair_across_a_publication() {
             return Err(blaze_store::Error::Corrupt);
         };
         assert_eq!(store.root("fork")?, Some(old));
+        let past = super::disk::index(&cx, store, Some(old))?;
+        let present = super::disk::index(&cx, store, Some(next))?;
+        assert_eq!(past.get(&cx, store, 1)?, before.rows[0].value);
+        assert_eq!(past.get(&cx, store, 3)?, None);
+        assert_eq!(present.get(&cx, store, 1)?, None);
         let mut buf = [EMPTY; 2];
         let opened = super::disk::open(&cx, store, Some(next), Some(old), &mut buf)?;
         let super::disk::Open::Ready(after) = opened else {

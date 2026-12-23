@@ -71,17 +71,23 @@ fn append(cx: &Cx, store: &Store<'_>, request: &super::Append<'_>) -> Result<Dig
         Ok((row.id, value(store, row)?))
     })?;
     let marker = store.tree(&[])?;
+    let mut root = index(cx, store, p.parent)?.root;
+    for row in p.delta {
+        root = Some(insert(cx, store, root, (row.id, value(store, row)?), 0)?.1);
+    }
     let checks = table(cx, store, p.check.len(), |i: usize| Ok((p.check[i], marker)))?;
     let mut entries = [
         Entry { name: "author", child: tx.author },
         Entry { name: "changes", child: changes },
         Entry { name: "checks", child: checks },
+        Entry { name: "empty", child: marker },
+        Entry { name: "index", child: root.unwrap_or(marker) },
         Entry { name: "message", child: tx.message },
         Entry { name: "outcome", child: store.put(if request.open { b"open" } else { b"pass" })? },
         Entry { name: "parent", child: marker },
         Entry { name: "read", child: marker },
     ];
-    let mut n = 5;
+    let mut n = 7;
     if let Some(parent) = p.parent {
         entries[n].child = parent;
         n += 1;
@@ -198,48 +204,6 @@ pub enum Open<'a> {
     Unrelated,
 }
 
-/// Pin the reader to the supplied digest. Replay newest first, retaining
-/// tombstones so older values cannot reappear. Reject a foreign base.
-pub fn open<'a>(
-    cx: &Cx, store: &Store<'_>, head: Root, read: Root, rows: &'a mut [super::Row],
-) -> Result<Open<'a>, Error> {
-    let mut seen = blaze_hash::HashSet::new_in(cx.frame());
-    let mut cursor = head;
-    let mut n = 0;
-    let mut concurrent = None;
-    let mut buf = cx.bytes();
-    loop {
-        if cursor == read {
-            concurrent = Some(n);
-        }
-        let Some(id) = cursor else { break };
-        let log = record(cx, store, id)?;
-        let stored = store.get(&log.changes, &mut buf)?;
-        let blaze_store::Value::Tree(tree) = stored else {
-            return Err(Error::Corrupt);
-        };
-        for i in 0..tree.len() {
-            let mut name = [0; 32];
-            let entry = tree.entry(i, &mut name)?;
-            let mut bytes = [0; 16];
-            if blaze_hex::decode_into(entry.name.as_bytes(), &mut bytes).map_err(|_| Error::Corrupt)? != 16 {
-                return Err(Error::Corrupt);
-            }
-            let key = Id::from_be_bytes(bytes);
-            seen.try_reserve(1).map_err(|_| Error::Scratch)?;
-            if seen.insert(key) {
-                *rows.get_mut(n).ok_or(Error::Scratch)? = super::Row {
-                    id: key, value: decode(cx, store, entry.child)?,
-                };
-                n += 1;
-            }
-        }
-        cursor = log.parent;
-    }
-    let Some(count) = concurrent else { return Ok(Open::Unrelated) };
-    Ok(Open::Ready(super::Snapshot { head, read, rows: &rows[..n], concurrent: count }))
-}
-
 /// Feed lossless syntax and current labels to the language formatter in
 /// Snapshot::file order. Whole files bypass formatting, including binary
 /// data and files whose most recent parse failed.
@@ -274,4 +238,140 @@ pub fn render(
         }
     }
     Ok(())
+}
+
+// A compressed binary radix tree. A singleton points to a value, a pair
+// names the minimum key of each subtree. The first differing bit decides
+// the split, so a path consumes at most 128 branches even for sparse ids.
+type Link = (Id, Digest);
+
+fn link(tree: &blaze_store::Tree<'_>, i: usize) -> Result<Link, Error> {
+    let mut name = [0; 32];
+    let entry = tree.entry(i, &mut name)?;
+    let mut bytes = [0; 16];
+    if blaze_hex::decode_into(entry.name.as_bytes(), &mut bytes).map_err(|_| Error::Corrupt)? != 16 {
+        return Err(Error::Corrupt);
+    }
+    Ok((Id::from_be_bytes(bytes), entry.child))
+}
+
+fn page(cx: &Cx, store: &Store<'_>, root: Digest) -> Result<(Link, Option<Link>), Error> {
+    let mut buf = cx.bytes();
+    let blaze_store::Value::Tree(tree) = store.get(&root, mut buf)? else {
+        return Err(Error::Corrupt);
+    };
+    match tree.len() {
+        1 => Ok((link(&tree, 0)?, None)),
+        2 => {
+            let a = link(&tree, 0)?;
+            let b = link(&tree, 1)?;
+            if a.0 >= b.0 { return Err(Error::Corrupt); }
+            Ok((a, Some(b)))
+        }
+        _ => Err(Error::Corrupt),
+    }
+}
+
+fn pair(cx: &Cx, store: &Store<'_>, a: Link, b: Link) -> Result<Link, Error> {
+    let children = if a.0 < b.0 { [a, b] } else { [b, a] };
+    Ok((children[0].0, table(cx, store, 2, |i: usize| Ok(children[i]))?))
+}
+
+fn insert(cx: &Cx, store: &Store<'_>, root: Root, item: Link, depth: usize) -> Result<Link, Error> {
+    if depth > 128 { return Err(Error::Corrupt); }
+    if let Some(old) = root {
+        let (a, right) = page(cx, store, old)?;
+        if let Some(b) = right {
+            let split = (a.0 ^ b.0).leading_zeros();
+            let common = (a.0 ^ item.0).leading_zeros();
+            if common > split {
+                return pair(cx, store, insert(cx, store, Some(a.1), item, depth + 1)?, b);
+            }
+            if common == split {
+                return pair(cx, store, a, insert(cx, store, Some(b.1), item, depth + 1)?);
+            }
+        }
+        if a.0 != item.0 {
+            let leaf = insert(cx, store, None, item, 0)?;
+            return pair(cx, store, (a.0, old), leaf);
+        }
+    }
+    Ok((item.0, table(cx, store, 1, |_: usize| Ok(item))?))
+}
+
+#[derive(Clone, Copy)]
+pub struct Index {
+    root: Root,
+}
+
+pub fn index(cx: &Cx, store: &Store<'_>, head: Root) -> Result<Index, Error> {
+    let Some(id) = head else { return Ok(Index { root: None }); };
+    let mut buf = cx.bytes();
+    let blaze_store::Value::Tree(tree) = store.get(&id, mut buf)? else {
+        return Err(Error::Corrupt);
+    };
+    let root = required(&tree, "index")?;
+    Ok(Index { root: if root == required(&tree, "empty")? { None } else { Some(root) } })
+}
+
+impl Index {
+    pub fn get(self, cx: &Cx, store: &Store<'_>, id: Id) -> Result<Option<super::Value>, Error> {
+        let Some(mut at) = self.root else { return Ok(None); };
+        for _step in 0..129 {
+            let (a, right) = page(cx, store, at)?;
+            let Some(b) = right else {
+                return if a.0 == id { decode(cx, store, a.1) } else { Ok(None) };
+            };
+            at = if id < b.0 { a.1 } else { b.1 };
+        }
+        Err(Error::Corrupt)
+    }
+}
+
+/// Full materialization for existing bulk consumers. Only a stale writer
+/// needs history, and only the suffix after its read (including ABA).
+pub fn open<'a>(
+    cx: &Cx, store: &Store<'_>, head: Root, read: Root, rows: &'a mut [super::Row],
+) -> Result<Open<'a>, Error> {
+    let mut changed = blaze_hash::HashSet::new_in(cx.frame());
+    let mut cursor = head;
+    let mut buf = cx.bytes();
+    while read.is_some() && cursor != read {
+        let Some(id) = cursor else { return Ok(Open::Unrelated); };
+        let log = record(cx, store, id)?;
+        let blaze_store::Value::Tree(tree) = store.get(&log.changes, mut buf)? else {
+            return Err(Error::Corrupt);
+        };
+        for i in 0..tree.len() {
+            changed.try_reserve(1).map_err(|_| Error::Scratch)?;
+            changed.insert(link(&tree, i)?.0);
+        }
+        cursor = log.parent;
+    }
+    let mut n = 0;
+    let mut concurrent = 0;
+    let mut stack = [None; 129];
+    stack[0] = index(cx, store, head)?.root;
+    let mut len = 1;
+    while len > 0 {
+        len -= 1;
+        let Some(at) = stack[len] else { continue };
+        let (a, right) = page(cx, store, at)?;
+        if let Some(b) = right {
+            if len >= 128 { return Err(Error::Corrupt); }
+            stack[len] = Some(b.1);
+            stack[len + 1] = Some(a.1);
+            len += 2;
+        } else {
+            *rows.get_mut(n).ok_or(Error::Scratch)? = super::Row {
+                id: a.0, value: decode(cx, store, a.1)?,
+            };
+            if read.is_none() || changed.contains(&a.0) {
+                rows.swap(n, concurrent);
+                concurrent += 1;
+            }
+            n += 1;
+        }
+    }
+    Ok(Open::Ready(super::Snapshot { head, read, rows: &rows[..n], concurrent }))
 }

@@ -37,8 +37,8 @@ entry, the original read, metadata, checks and changed rows. A missing
 parent means the initial state. An empty row tree means removal.
 There is one root replacement. Store trees encode the columns and expose
 all references to collection. Branch creation adds only a root, though
-store.pin currently traces the entire history. Opening replays the chain
-and materializes the latest row per identity. There is no checkpoint yet.
+store.pin currently traces the entire history. Opening reads one index header. Bulk open scans the index
+and materializes the latest row per identity. Older unindexed logs require migration.
 
 ## Measurement and simulation
 
