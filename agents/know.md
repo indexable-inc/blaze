@@ -98,6 +98,12 @@ Overwriting in place gets every running copy killed for a bad signature. `rm`, t
 seen: 2026-11-30
 Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
 
+## Instances are seldom the same across crates with their own lock files
+about: compiler/src/rust/mono docs/plan/design/body-store.md
+holds: docs/plan/design/body-store.md has `Would stored instances be found by other crates`
+Sharing by the crate's key would save 7 to 10% over 53 related crates, and most dependency edges find nothing: features
+and versions differ. Storing them pays for the next build of the same root (85%).
+
 ## Fetching published records is off unless asked for
 about: crates/blaze-remote
 holds: crates/blaze-cli/src/store/take.rs has `FRESH_NS`

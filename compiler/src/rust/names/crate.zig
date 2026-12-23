@@ -90,6 +90,8 @@ pub const Options = struct {
     lane: ?*Lane = null,
     /// A later check can replace bodies here; see `splice.zig`.
     again: bool = false,
+    /// Where the text of its files is found once the crate is built: here, or by reading the file again.
+    shown: enum { kept, read } = .kept,
 };
 const Item = struct { name: Symbol, def: Def };
 
@@ -861,7 +863,17 @@ pub const Crate = struct {
         c.writings = writings;
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
-        c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
+        const mates = try c.a.dupe(tt.View.Mates, c.mates.items);
+        if (c.files.texts == .own) {
+            @memset(mates, .{});
+            // Other crates call them.
+            const rows = c.rows.slice();
+            for (rows.items(.kind), rows.items(.place)) |kind, place| if (kind == .macro) {
+                const to = &mates[@backingInt(place.buffer)];
+                if (to.near.groups == 0) to.* = try c.mates.items[@backingInt(place.buffer)].copy(c.a);
+            };
+        }
+        c.mates = .fromOwnedSlice(mates);
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
@@ -875,6 +887,12 @@ pub const Crate = struct {
             c.sites = .empty;
             c.frames = .empty;
             c.history = .empty;
+        }
+        if (c.files.texts == .own) {
+            var texts = c.texts.iterator();
+            while (texts.next()) |e| if (c.buffers.items[@backingInt(e.key_ptr.*)].from == .file) {
+                e.value_ptr.bytes = null;
+            };
         }
         c.macros = .{};
         c.scratch = undefined;
@@ -958,7 +976,7 @@ pub fn build(a: A, o: Options) !Crate {
     const work = lane.work.allocator();
     // Another thread may still hold a file of this crate when the crate is done.
     const files = try a.create(files_mod.Files);
-    files.* = .{ .a = a, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
+    files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
     var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
@@ -967,8 +985,9 @@ pub fn build(a: A, o: Options) !Crate {
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
+    defer files.texts.leave();
     defer files.over.store(true, .monotonic);
-    const first = try files_mod.parse(a, c.scratch, o.symbols, o.source orelse try o.read(a, o.file), o.edition);
+    const first = try files_mod.parse(a, files.texts.allocator(), c.scratch, o.symbols, o.source orelse try o.read(files.texts.allocator(), o.file), o.edition);
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
