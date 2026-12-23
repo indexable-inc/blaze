@@ -20,9 +20,9 @@
 //! pure function of the values and the policy (rule 25): the chooser breaks every tie by a
 //! fixed order and reads nothing else. A column is read through a view made once by `open`,
 //! which checks every header and bound a read indexes by (rule 74): a read through the view
-//! checks nothing again and cannot leave the column's bytes. Values inside packed data that
-//! index something (an offset, a dictionary code) are clamped where they index; their meaning
-//! is held by the record's digest, checked once at fetch, not by `open`.
+//! cannot leave the column. Opening validates offsets and dictionary indices
+//! and rejects invalid symbols at string boundaries. Use IntView::open_record for stored
+//! integers. Sequential delta schemes are available only through IntView::open.
 
 pub mod bits;
 pub mod block;
@@ -31,6 +31,8 @@ pub mod front;
 pub mod fsst;
 pub mod ids;
 pub mod ints;
+mod record;
+pub use record::{Codes, RowCount, Stored};
 mod plant;
 pub mod strs;
 #[cfg(test)]

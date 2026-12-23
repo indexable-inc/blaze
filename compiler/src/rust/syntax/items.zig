@@ -136,7 +136,10 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
                     continue;
                 }
             },
-            .kw_async => ff.is_async = true,
+            .kw_async => {
+                try p.rustWaiting("remove async before fn and call it directly, any function can wait");
+                ff.is_async = true;
+            },
             .kw_gen => ff.is_gen = true,
             .kw_const => switch (p.peek(1)) {
                 .kw_trait, .kw_impl, .kw_fn, .kw_unsafe, .kw_async, .kw_gen, .kw_extern, .kw_auto => f.is_const = true,

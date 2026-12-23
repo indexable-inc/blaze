@@ -1,27 +1,25 @@
 //! Value renumbering for SSA rewrites. Block IDs and side-table offsets are
 //! deliberately separate namespaces, even when they occupy operand fields.
-const ssa = @import("../ssa/mod.zig");
+pub const ssa = @import("../ssa/mod.zig");
 
 inline fn value(map: []const ssa.ValueId, id: ssa.ValueId) ssa.ValueId {
     return if (id == ssa.NONE) ssa.NONE else map[id];
 }
 
+/// Call arguments and phi inputs live in separate tables.
+pub inline fn inputs(inst: *ssa.Inst) [3]?*ssa.ValueId {
+    return switch (inst.op.operands()) {
+        .none, .arguments => .{ null, null, null },
+        .indirect => .{ null, null, &inst.aux },
+        .pair => .{ &inst.lhs, &inst.rhs, null },
+        .triple => .{ &inst.lhs, &inst.rhs, &inst.aux },
+        .lhs => .{ &inst.lhs, null, null },
+    };
+}
+
 pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
-    switch (inst.op.operands()) {
-        .none, .arguments => {},
-        .indirect => inst.aux = value(map, inst.aux),
-        .pair => {
-            inst.lhs = value(map, inst.lhs);
-            inst.rhs = value(map, inst.rhs);
-        },
-        .triple => {
-            inst.lhs = value(map, inst.lhs);
-            inst.rhs = value(map, inst.rhs);
-            inst.aux = value(map, inst.aux);
-        },
-        .lhs => {
-            inst.lhs = value(map, inst.lhs);
-        },
+    inline for (inputs(inst)) |input| {
+        if (input) |id| id.* = value(map, id.*);
     }
 }
 
