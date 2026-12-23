@@ -97,6 +97,7 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
+    _ = @import("ir/opt/validate.zig");
     _ = @import("ir/ssa/placement.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
@@ -124,6 +125,7 @@ comptime {
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/rows.zig");
+    _ = @import("ladder/sample.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/script_queue.zig");
     _ = @import("ladder/scripts.zig");
@@ -131,6 +133,7 @@ comptime {
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
     _ = @import("ladder/together.zig");
+    _ = @import("main.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
     _ = @import("project/commands.zig");
@@ -234,6 +237,7 @@ comptime {
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
+    _ = @import("rust/mono/effects/symbols.zig");
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/mod.zig");
@@ -289,6 +293,7 @@ comptime {
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
+    _ = @import("rust/reuse.zig");
     _ = @import("rust/rustc.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
@@ -389,7 +394,6 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
-    _ = @import("rust/world/symbols.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/dense.zig");

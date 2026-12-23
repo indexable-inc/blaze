@@ -5,26 +5,24 @@
 //! Not counted: cleanup after a panic, the text that a panic prints, overflow checks (they are facts of the item that has
 //! the operation), and what a constant does while the compiler evaluates it.
 const std = @import("std");
-const ids = @import("../ids.zig");
-const ty = @import("../types/ty.zig");
-const types = @import("../types/mod.zig");
-const g = @import("../flow/graph.zig");
-const flows = @import("../flow/mod.zig");
-const glue = @import("../mono/glue.zig");
-const intrinsics = @import("../mono/intrinsics.zig");
-const dispatch = @import("../mono/dispatch.zig");
-const mono = @import("../mono/effects/mod.zig");
-const flow = @import("../mono/effects/flow.zig");
-const settle = @import("../mono/effects/graph.zig").settle;
-const row = @import("../effect.zig");
+const ids = @import("../../ids.zig");
+const ty = @import("../../types/ty.zig");
+const types = @import("../../types/mod.zig");
+const g = @import("../../flow/graph.zig");
+const flows = @import("../../flow/mod.zig");
+const glue = @import("../glue.zig");
+const intrinsics = @import("../intrinsics.zig");
+const dispatch = @import("../dispatch.zig");
+const mono = @import("mod.zig");
+const flow = @import("flow.zig");
+const settle = @import("graph.zig").settle;
+const row = @import("../../effect.zig");
 const symbols = @import("symbols.zig");
 const Certain = @import("certain.zig").Certain;
-const hasBody = @import("../check.zig").hasBody;
-const Database = @import("../session.zig").Database;
-const Map = @import("../map.zig").Map;
-const keep = @import("keep.zig");
-const Origins = @import("../types/reads.zig").Origins;
-const Node = keep.Node;
+const hasBody = @import("../../names/bodies.zig").hasBody;
+const Database = @import("../../items/mod.zig").CrateDatabase;
+const Map = @import("../../map.zig").Map;
+const Origins = @import("../../types/reads.zig").Origins;
 const Def = ids.Def;
 const T = ty.Term;
 const A = std.mem.Allocator;
@@ -38,6 +36,22 @@ pub const Rows = struct { yes: Row = 0, perhaps: Row = 0 };
 pub fn bit(e: symbols.Effect) Row {
     return symbols.Set.initOne(e).bits.mask;
 }
+
+/// A function by its number in one `Effects`.
+pub const Node = enum(u32) { _ };
+pub const Called = struct { term: T, env: T };
+/// What a function does by itself, and what it calls and ends.
+pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node };
+
+/// What an earlier run said of a function, by a name that means the same in each run. `world/keep.zig` is one.
+pub const Memo = struct {
+    context: *anyopaque,
+    /// Null for one that only this run can name.
+    name: *const fn (*anyopaque, Called) A.Error!?u128,
+    take: *const fn (*anyopaque, u128, *Effects) anyerror!?Function,
+    called: *const fn (*anyopaque, u128) anyerror!Called,
+    put: *const fn (*anyopaque, u128, @import("../../types/reads.zig").Ref, []const ?u128, Called, *const Function) anyerror!void,
+};
 
 const Solver = types.solve.Solver(*Database.Worker);
 const Item = @FieldType(ty.Kind, "fn_def");
@@ -105,7 +119,7 @@ pub const Effects = struct {
     q: *Database.Worker,
     ts: ty.Types,
     cache: *types.solve.Cache,
-    keep: ?*keep.Keep,
+    keep: ?Memo,
     /// For a single signature, also follow unwind edges and collect Blaze's
     /// effects outside the world schema. World records do not cache these.
     signature: ?*row.Row = null,
@@ -128,7 +142,7 @@ pub const Effects = struct {
     pub fn node(e: *Effects, term: T, env: T) !Node {
         const t = try e.revealed(try types.fold.erase(e.ts, term));
         const key: Key = .{ .term = t, .env = if (e.ts.flags(t).has_param) env else T.no_args };
-        if (e.keep) |k| if (try k.function(key.term, key.env)) |name| {
+        if (e.keep) |k| if (try k.name(k.context, .{ .term = key.term, .env = key.env })) |name| {
             const n = try e.known(name);
             e.keys.items[@backingInt(n)] = key;
             return n;
@@ -169,7 +183,7 @@ pub const Effects = struct {
             const alias = ts.get(seen).alias;
             if (alias.kind != .opaque_) return seen;
             const q = x.e.q;
-            const owner = @import("../types/query.zig").definer(q, alias.def) orelse return seen;
+            const owner = @import("../../types/query.zig").definer(q, alias.def) orelse return seen;
             // The impl says what is behind the one of a trait's method.
             if (q.kind(owner) != .fn_ and (q.kind(owner) != .assoc_fn or q.kind(q.parent(owner) orelse return seen) == .trait)) return seen;
             const hidden = q.revealed(alias.def) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else seen;
@@ -201,8 +215,7 @@ pub const Effects = struct {
 
     /// What is known of the type parameters of `d`.
     pub fn given(e: *Effects, d: Def) !T {
-        var ignored: @import("../flow/build/facts.zig").Facts = .{};
-        return @import("../flow/build/facts.zig").copyBounds(&ignored, e.a, e.ts, e.q, d);
+        return @import("../../types/given.zig").of(e.a, e.ts, e.q, d, null);
     }
 
     /// `d` only asks whether checks are on, so what is behind its yes is not in every build.
@@ -334,21 +347,21 @@ pub const Effects = struct {
             try starts.append(e.a, e.edges.items.len);
             var own: Rows = .{};
             const name = if (i < limit) e.names.items[i] else null;
-            if (if (name) |x| try e.keep.?.take(keep.Function, x, &.{}, e) else null) |f| {
+            if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {
                 own = .{ .yes = f.yes, .perhaps = f.perhaps };
                 for (f.calls) |n| try e.edges.append(e.a, @backingInt(n));
             } else if (i >= limit) own.perhaps = all else {
                 var table = types.infer.Table.codegen(arena.allocator(), e.ts);
                 defer table.deinit();
                 const key = e.keys.items[i] orelse blk: {
-                    const x = try e.keep.?.called(name.?);
+                    const x = try e.keep.?.called(e.keep.?.context, name.?);
                     break :blk Key{ .term = x.term, .env = x.env };
                 };
                 if (e.q.reads) |r| r.open();
                 var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .rows = &own };
                 if (i == 0) one.filter = e.filter;
                 const failed = one.named(key.term);
-                const from: @import("../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
+                const from: @import("../../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
                 // A signature consumes every reachable body directly, outside world records.
                 if (e.signature != null) if (e.q.reads) |r| r.touch(from);
                 failed catch |err| switch (err) {
@@ -357,7 +370,7 @@ pub const Effects = struct {
                 };
                 if (name) |x| {
                     const calls: []const Node = @ptrCast(e.edges.items[starts.items[i]..]);
-                    try e.keep.?.put(keep.Function, .call, x, from, &.{}, e.names.items, keep.Called{ .term = key.term, .env = key.env }, &.{ .yes = own.yes, .perhaps = own.perhaps, .calls = calls });
+                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.yes, .perhaps = own.perhaps, .calls = calls });
                 }
             }
             try yes.append(e.a, own.yes);
@@ -511,7 +524,7 @@ const One = struct {
             found = child;
         };
         const body = found orelse return o.unknown();
-        try o.scan(&try body.body(o.a), try @import("../types/query.zig").front(q, o.e.ts, owner, args));
+        try o.scan(&try body.body(o.a), try @import("../../types/query.zig").front(q, o.e.ts, owner, args));
     }
 
     /// The end of a value: its destructor, then those of its parts.

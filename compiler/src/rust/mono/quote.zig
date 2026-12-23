@@ -11,7 +11,7 @@ const typed = @import("../body/typed.zig");
 const stored = @import("../body/stored.zig");
 
 const effect = @import("../effect.zig");
-const effects = @import("../world/effects.zig");
+const effects = @import("effects/reach.zig");
 const Filter = @import("effects/flow.zig").Filter;
 
 pub const Call = struct { def: Def, args: T, resolution: typed.Resolution, path: []const u8 };
@@ -315,7 +315,7 @@ const Encoder = struct {
             if (adjustments[j].kind != .deref) continue;
             const mut = adjustments[j].kind.deref orelse continue;
             const receiver = if (j == 0) p.info.expr_ty[i] else adjustments[j - 1].target;
-            const def = try @import("../flow/build/adjust.zig").method(p.queue.ts, p.queue.q, mut);
+            const def = try @import("../types/deref.zig").method(p.queue.ts, p.queue.q, mut);
             const args = try p.queue.ts.list(&.{.of(.ty, receiver)});
             if (!try p.beginCall(.{ .item = .{ .def = def, .args = args } })) return;
             try p.w.writeByte(' ');
@@ -473,7 +473,7 @@ const Encoder = struct {
         const why = try p.path(item.def);
         if (kind != .const_ and kind != .assoc_const) return p.refuse(why);
         const args = try p.queue.normalized(item.args, p.args);
-        switch (try p.queue.constant(item.def, args)) {
+        switch (try p.queue.constant(item.def, args, null)) {
             .value => |v| try p.scalar(v, why),
             .cycle, .open, .fault => try p.refuse(why),
         }

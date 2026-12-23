@@ -25,7 +25,7 @@ const Sink = struct {
         if (!f.def.isMade() and queue.made.contains(job_key) and queue.q.kind(f.def) == .fn_) {
             if (try @import("../intrinsics.zig").find(queue.q, f.def)) |rule| {
                 // F and unused words need not have jobs. Keep their effects even on a record hit.
-                if (rule == .code_run) self.bits |= try @import("../../world/effects.zig").instanceRow(queue, f.def, f.args);
+                if (rule == .code_run) self.bits |= try @import("reach.zig").instanceRow(queue, f.def, f.args);
             }
         }
         try @import("flow.zig").scan(self.a, work.body.?, self);

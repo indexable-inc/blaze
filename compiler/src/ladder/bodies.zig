@@ -343,9 +343,9 @@ fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache
     }
     switch (try rust.check.body(a, ts, q, cache, d, depth, &cost)) {
         .ok => {},
-        .typed => |f| {
-            fault.* = f;
-            return @tagName(f.code);
+        .typed => |fs| {
+            fault.* = fs[0];
+            return @tagName(fs[0].code);
         },
         .flow => |f| {
             r.flow.fault = f;

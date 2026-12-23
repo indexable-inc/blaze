@@ -30,8 +30,8 @@ parts this one builds on, and it links to them rather than repeating them:
 
 - Lean covers pure code, separation logic, atomics, weak memory, crashes and compiler
   rules (layout, const eval, traits). First-order SMT in Verus supports ownership ghost
-  state but lacked weak-memory and crash logics. [iris-lean](https://github.com/leanprover-community/iris-lean)
-  supports the default `lean` branch of [mit-pdos/perennial](https://github.com/mit-pdos/perennial) for v3.
+  state but lacked weak-memory and crash logics. [iris-lean][iris-lean]
+  supports the default `lean` branch of [mit-pdos/perennial][perennial] for v3.
 - Kernel checks proof terms independently of solver seeds, triggers and versions.
   `maxHeartbeats` gives deterministic budgets like Z3 `rlimit`. Failed tactics expose
   actionable goals instead of solver `unknown`.
@@ -141,7 +141,7 @@ Report property-test witnesses before proving. Agents edit and rerun on remainin
 
 Original plan for safe sequential Rust follows Aeneas
 ([ICFP 2022](https://dl.acm.org/doi/10.1145/3547647),
-[repo](https://github.com/AeneasVerif/aeneas)). Historical implementation differences below.
+[repo][aeneas]). Historical implementation differences below.
 
 | Rust | Lean |
 |---|---|
@@ -332,7 +332,7 @@ the semantics, and the first proved transformations.
   [Alive2](https://github.com/AliveToolkit/alive2): a pass too large to prove is checked on
   each run, by a checker that is itself small. The translation validator of the proved
   transformations (below) does this.
-- [Aeneas](https://github.com/AeneasVerif/aeneas): the functional translation is trusted
+- [Aeneas][aeneas]: the functional translation is trusted
   there (its ICFP 2024 proof is of the symbolic semantics against a borrow checker, not of the
   emitted model). Here each emitted model is proved against the semantics instead.
 - [CakeML](https://cakeml.org/) and [seL4](https://sel4.systems/): a verified stack is a
@@ -970,7 +970,7 @@ check and four planted bugs, one of them too small for finite differences to see
 
 Extend Lean MIR with heap permissions, then bytes and separation logic for `UnsafeCell`,
 raw pointers, `unsafe` and safe wrappers. Follow [RustBelt](https://plv.mpi-sws.org/rustbelt/popl18/)
-and [Iris](https://iris-project.org/) via [iris-lean](https://github.com/leanprover-community/iris-lean)
+and [Iris](https://iris-project.org/) via [iris-lean][iris-lean]
 (MoSeL, base logic and invariants ported, see `PORTING.md`). Closest precedent:
 [RefinedRust](https://dl.acm.org/doi/10.1145/3656422), Rocq Iris verifying a `Vec` variant.
 
@@ -1007,7 +1007,7 @@ Follow iRC11 from [RustBelt Meets Relaxed Memory](https://plv.mpi-sws.org/rustbe
 
 ## v3: crashes on files and mmap
 
-Use [Perennial](https://github.com/mit-pdos/perennial) crash framing and logically atomic
+Use [Perennial][perennial] crash framing and logically atomic
 crash specs ([GoJournal, OSDI 2021](https://www.usenix.org/conference/osdi21/presentation/chajed)).
 Match blaze-core sans-IO effects to Lean kernel model shared with `Sim`'s three-layer
 disk ([sim.md](sim.md), "Order"). Include fsync, `F_FULLFSYNC`, rename durable before
@@ -1060,3 +1060,7 @@ and blocks on broken proofs.
    proof covers the binary, or stay at MIR until v4?
 8. **The C1 to C4 labels.** The 2026-11-04 review's crash-class numbering is not in the
    tree. Should it be recorded in the bstd skill, so that v3's target can cite the labels?
+
+[iris-lean]: https://github.com/leanprover-community/iris-lean
+[perennial]: https://github.com/mit-pdos/perennial
+[aeneas]: https://github.com/AeneasVerif/aeneas

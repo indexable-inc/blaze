@@ -14,7 +14,8 @@ const Symbols = @import("../symbols.zig").Symbols;
 const Uses = @import("uses.zig").Uses;
 const outline = @import("outline.zig");
 const Map = @import("../map.zig").Map;
-const Bits = @import("effects.zig").Row;
+const effects = @import("../mono/effects/reach.zig");
+const Called = effects.Called;
 const Def = ids.Def;
 const Term = ty.Term;
 const A = std.mem.Allocator;
@@ -22,8 +23,7 @@ const S = []const u8;
 
 /// Into `Outline.definitions`.
 pub const Item = enum(u32) { _ };
-/// A function of `effects.zig`.
-pub const Node = enum(u32) { _ };
+const Node = effects.Node;
 /// What was asked about a definition, or that something was asked about a function with its arguments.
 pub const What = enum(u8) { head, body, call };
 
@@ -86,6 +86,28 @@ pub const Keep = struct {
         return h.end();
     }
 
+    /// The same for the functions that `effects` follows.
+    pub fn memo(k: *Keep) effects.Memo {
+        const M = struct {
+            fn self(x: *anyopaque) *Keep {
+                return @ptrCast(@alignCast(x));
+            }
+            fn name(x: *anyopaque, c: Called) A.Error!?u128 {
+                return self(x).function(c.term, c.env);
+            }
+            fn take(x: *anyopaque, n: u128, e: *effects.Effects) anyerror!?effects.Function {
+                return self(x).take(effects.Function, n, &.{}, e);
+            }
+            fn called(x: *anyopaque, n: u128) anyerror!Called {
+                return self(x).called(n);
+            }
+            fn put(x: *anyopaque, n: u128, from: reads.Ref, nodes: []const ?u128, subject: Called, value: *const effects.Function) anyerror!void {
+                return self(x).put(effects.Function, .call, n, from, &.{}, nodes, subject, value);
+            }
+        };
+        return .{ .context = k, .name = M.name, .take = M.take, .called = M.called, .put = M.put };
+    }
+
     /// Null for one that only this run can name.
     pub fn function(k: *Keep, term: Term, env: Term) A.Error!?u128 {
         var h: Quick = .{};
@@ -116,7 +138,9 @@ pub const Keep = struct {
         var in: In = .{ .k = k };
         if (!try in.open(k.reuse.last(name) orelse return error.StaleRead, &.{})) return error.StaleRead;
         var r: squeeze.ReaderBy(*In) = .{ .by = &in, .bytes = in.rest };
-        return (try r.one(k.a, ?Called)) orelse error.StaleRead;
+        const raw = (try r.one(k.a, ?Called)) orelse return error.StaleRead;
+        try in.make();
+        return .{ .term = in.term(raw.term), .env = in.term(raw.env) };
     }
 
     /// `from` is what it was made from. One that names something of this run alone is made again in each.
@@ -139,9 +163,6 @@ pub const Keep = struct {
     }
 };
 
-pub const Called = struct { term: Term, env: Term };
-/// What a function does by itself, and what it calls and ends.
-pub const Function = struct { yes: Bits, perhaps: Bits, calls: []const Node };
 
 fn moved(comptime V: type) bool {
     return V == Item or V == Node or V == Def or V == Term;
@@ -256,7 +277,8 @@ const In = struct {
             Item => @fromBackingInt(i.items[@backingInt(v)]),
             Node => i.nodes[@backingInt(v)],
             Def => i.definition(v),
-            Term => i.term(v),
+            // Only Called contains terms. A hit needs its edges, not the types of the call.
+            Term => v,
             else => comptime unreachable,
         };
     }
@@ -283,7 +305,6 @@ const In = struct {
         const defs = try k.a.alloc(Def, i.t.defs.len);
         for (i.t.defs, defs) |x, *to| to.* = facts.lower(x) orelse k.defs.get(x) orelse return false;
         i.defs = defs;
-        try i.make();
         return true;
     }
 

@@ -9,6 +9,54 @@ const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 
+/// A single pure result can replace the call in its own slot. No graph
+/// rebuild or value renumbering on the native build path.
+fn singleOperation(f: *const ssa.Function) bool {
+    if (f.blocks.items.len != 1 or (f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return false;
+    const n: usize = f.param_count;
+    if (f.insts.len != n + 3) return false;
+    for (f.insts.items(.op)[1..][0..n]) |op| if (op != .param) return false;
+    const result = f.insts.get(n + 1);
+    const end = f.insts.get(n + 2);
+    return result.op.isPureValue() and result.ty == f.ret_type and end.op == .ret and end.lhs == n + 1;
+}
+
+/// Arena-backed view borrowing unchanged columns from the input. Always
+/// read original callees so traversal order cannot expose another wrapper.
+pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
+    var view = module.*;
+    view.functions = try module.functions.clone(a);
+    const funcs = module.functions.items;
+    const eligible = try a.alloc(bool, funcs.len);
+    defer a.free(eligible);
+    for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
+    for (view.functions.items) |*caller| {
+        var shared = true;
+        var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
+        sites: while (edges.next(false)) |site| {
+            const id = caller.insts.items(.aux)[site];
+            if (id >= eligible.len or !eligible[id] or caller.unwinds(site)) continue;
+            const f = &funcs[id];
+            const args = caller.callArgsOf(site);
+            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
+            var map: [ssa.MAX_PARAMS + 1]ValueId = undefined;
+            for (1..args.len + 1) |i| {
+                const arg = args[f.insts.items(.aux)[i]];
+                if (caller.insts.items(.ty)[arg] != f.insts.items(.ty)[i]) continue :sites;
+                map[i] = arg;
+            }
+            var result = f.insts.get(args.len + 1);
+            operands(&result, &map);
+            if (shared) {
+                caller.insts = try caller.insts.clone(a);
+                shared = false;
+            }
+            caller.insts.set(site, result);
+        }
+    }
+    return view;
+}
+
 /// Inlines straight-line leaves and small control-flow graphs
 /// directly at call sites across the module, returning the number of inlined call sites.
 pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: usize) !u32 {

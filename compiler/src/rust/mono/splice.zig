@@ -134,7 +134,6 @@ const Builder = struct {
     terms: List(T) = .empty,
     resolutions: List(typed.Resolution) = .empty,
     extra: List(u32) = .empty,
-    facts: @import("../flow/build/facts.zig").Facts,
     fn bad(b: *Builder, pos: usize, why: Str) anyerror {
         b.r.pos = pos;
         return b.r.fail(why);
@@ -255,7 +254,8 @@ const Builder = struct {
         var table = types.infer.Table.codegen(b.r.a, b.ts);
         defer table.deinit();
         var solver = types.solve.Solver(@TypeOf(b.queue.q)).init(b.queue.q, &table, &b.queue.solve_cache, T.no_args);
-        if (try b.facts.classify(&solver, v.t, 0) != .copy) return b.bad(v.pos, "place is not Copy");
+        const copy = b.queue.q.lang(.copy) orelse return error.GapCopyTrait;
+        if ((try solver.prove(try solver.traitGoal(copy, try b.ts.list(&.{.of(.ty, v.t)})))).status != .yes) return b.bad(v.pos, "place is not Copy");
         return v;
     }
     fn fit(b: *Builder, x: Value, want: T) !Value {
@@ -506,7 +506,7 @@ const Builder = struct {
         const sig = try b.queue.fnShape((try q.signature(d)).sig, try b.ts.list(g));
         const params = sig.items(b.ts);
         if (params.len != 3 or params[0].term() != try b.reference(b.f) or params[1].term() != b.args or params[2].term() != result) return b.r.fail("invalid blaze_code_run signature");
-        const projection = try @import("../world/effects.zig").programWords(q, b.ts, p) orelse return b.r.fail("missing Program::Words");
+        const projection = try @import("effects/reach.zig").programWords(q, b.ts, p) orelse return b.r.fail("missing Program::Words");
         b.words = try b.tuple(try b.queue.normalized(projection, T.no_args), 0);
         try b.generate(key, result, sig);
         return key;
@@ -519,7 +519,7 @@ pub fn run(queue: *Queue, owner: ids.Def, origin: h.Origin, callee: *T, depth: u
     const g = queue.ts.items(f.args);
     if (g.len != 4) return error.InvalidIntrinsic;
     for (g) |arg| if (arg.sort != .ty) return error.InvalidIntrinsic;
-    var b: Builder = .{ .queue = queue, .ts = queue.ts, .f = g[0].term(), .args = g[2].term(), .r = .{ .text = "", .a = queue.scratch }, .facts = .{ .cache = &queue.solve_cache } };
+    var b: Builder = .{ .queue = queue, .ts = queue.ts, .f = g[0].term(), .args = g[2].term(), .r = .{ .text = "", .a = queue.scratch } };
     const key = b.instance(f.def, g) catch |err| {
         if (err == error.BadCode) return typed.badCode(queue, owner, origin, b.r.pos, b.r.why);
         return err;
