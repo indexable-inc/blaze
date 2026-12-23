@@ -20,6 +20,7 @@ comptime {
     _ = @import("base/awk.zig");
     _ = @import("base/files.zig");
     _ = @import("base/glob.zig");
+    _ = @import("base/laws.zig");
     _ = @import("base/printf.zig");
     _ = @import("base/programs.zig");
     _ = @import("base/regex.zig");
@@ -158,7 +159,6 @@ comptime {
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
     _ = @import("ladder/together.zig");
-    _ = @import("base/laws.zig");
     _ = @import("main.zig");
     _ = @import("merge/lines.zig");
     _ = @import("project/archives.zig");
@@ -206,7 +206,6 @@ comptime {
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
     _ = @import("rust/body/check/registers.zig");
-    _ = @import("rust/flow/contracts.zig");
     _ = @import("rust/body/lower/modes_test.zig");
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
@@ -242,6 +241,7 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
+    _ = @import("rust/flow/contracts.zig");
     _ = @import("rust/flow/drops/failure.zig");
     _ = @import("rust/flow/order.zig");
     _ = @import("rust/flow/states.zig");

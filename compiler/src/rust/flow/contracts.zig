@@ -17,11 +17,23 @@ const data = @import("../body/contracts.zig");
 const Finding = data.Finding;
 const Bound = data.Bound;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
+const portable = @import("../types/portable.zig");
 const query = @import("../types/query.zig");
 
 pub const Answer = struct {
     findings: []const Finding = &.{},
     bounds: []const Bound = &.{},
+
+    pub fn write(self: Answer, w: *portable.Writer, scratch: A, item: u32) !void {
+        var bytes = w.bytes(scratch);
+        try bytes.one(Answer, &self);
+        try w.row(item, .contracts, &.{bytes.bytes.items});
+    }
+
+    pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Answer {
+        const row = r.find(item, .contracts) orelse return null;
+        return try r.one(a, Answer, row.front);
+    }
 
     pub fn proved(self: Answer, index: usize) bool {
         for (self.findings) |f| if (f.index == index) return f.proved;
@@ -40,6 +52,11 @@ fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     const checked = try stored.checked(q, d);
     if (checked.* != .body or !checked.body.has_contracts)
         return .{ .kind = .contracts, .body = out, .final = checked.* == .body };
+    if (q.reads == null) if (q.db.recordOf(d, .contracts)) |record| if (try record.miss(?Answer, Answer.read(record, q.a, d.index))) |found| {
+        out.* = found;
+        checked.body.leave(q.db, .contracts);
+        return .{ .kind = .contracts, .body = out, .final = true, .mapped = true };
+    };
     const scope = try stored.Stay.begin(q, d);
     defer scope.end(q);
     const scratch = scope.room.arena.allocator();
@@ -258,8 +275,8 @@ const Model = struct {
         return d.fit(v);
     }
 
-    const Answer = enum { excluded, unknown, pass, fail };
-    fn attempt(m: *Model, clause: h.Body.Contract) Answer {
+    const Attempt = enum { excluded, unknown, pass, fail };
+    fn attempt(m: *Model, clause: h.Body.Contract) Attempt {
         m.fuel = 1024;
         m.novel = false;
         m.result = null;
