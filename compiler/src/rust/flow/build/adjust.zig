@@ -8,6 +8,16 @@ const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
 const fold = @import("../../types/fold.zig");
 
+pub fn stepsOf(t: *const typed.Typed, e: h.Expr) []const typed.Adjust {
+    const i = @backingInt(e);
+    return t.adjusts[t.adjust_at[i]..t.adjust_at[i + 1]];
+}
+
+pub fn resultType(t: *const typed.Typed, e: h.Expr) ty.Ty {
+    const steps = stepsOf(t, e);
+    return if (steps.len == 0) t.expr_ty[@backingInt(e)] else steps[steps.len - 1].target;
+}
+
 /// The place that `e` names, or a temporary with its value.
 pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
@@ -35,8 +45,7 @@ fn kept(s: anytype, started: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
 /// How many adjustments of `e` come up to the last that makes a new value. The rest go on from
 /// that value's place.
 fn makes(s: anytype, e: h.Expr) usize {
-    const i = @backingInt(e);
-    const steps = s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
+    const steps = stepsOf(s.t, e);
     var n = steps.len;
     while (n != 0 and steps[n - 1].kind == .deref) n -= 1;
     return n;

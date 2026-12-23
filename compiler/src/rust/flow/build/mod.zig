@@ -508,7 +508,7 @@ const Builder = struct {
         if (s.depth >= nesting.limit) return error.GapPlaceDepth;
         s.depth += 1;
         defer s.depth -= 1;
-        return adjust.place(s, e, s.adjustments(e));
+        return adjust.place(s, e, adjust.stepsOf(s.t, e));
     }
     /// Where a binding is: in its own local, still inside the matched value
     /// while a guard looks at it, or captured by the closure being built.
@@ -709,13 +709,8 @@ const Builder = struct {
             inline .str, .byte_str, .c_str => |x, k| return .{ .constant = .{ .ty = t, .value = .{ .bytes = .{ .text = x, .kind = @field(@FieldType(@FieldType(@FieldType(g.Constant, "value"), "bytes"), "kind"), @tagName(k)) } } } },
         });
     }
-    fn adjustments(s: *Builder, e: E) []const typed.Adjust {
-        const i = @backingInt(e);
-        return s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
-    }
     pub fn result(s: *Builder, e: E) T {
-        const adj = s.adjustments(e);
-        return if (adj.len == 0) s.t.expr_ty[@backingInt(e)] else adj[adj.len - 1].target;
+        return adjust.resultType(s.t, e);
     }
     pub fn read(s: *Builder, t: T, p: P) !g.Operand {
         return if (try s.copyable(t, 0)) .{ .copy = p } else .{ .move = p };
@@ -740,7 +735,7 @@ const Builder = struct {
     fn operandFor(s: *Builder, e: E, wait: bool) anyerror!g.Operand {
         const i = @backingInt(e);
         const t = s.result(e);
-        if (s.adjustments(e).len == 0) {
+        if (adjust.stepsOf(s.t, e).len == 0) {
             // It is passed where it stands. An instance may well know its size.
             if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
             if (s.h.exprs[i] == .lit and s.t.resolution[i] != .item) return s.literal(t, s.h.exprs[i].lit);
@@ -792,7 +787,7 @@ const Builder = struct {
     /// `let _ = e`. What the value borrows must still be there.
     fn ignore(s: *Builder, p: hir.Pat, e: E, at: O) anyerror!void {
         // A named place is mentioned without a read or a move.
-        const mark, const value, const o = if (s.adjustments(e).len == 0 and adjust.named(s, e)) blk: {
+        const mark, const value, const o = if (adjust.stepsOf(s.t, e).len == 0 and adjust.named(s, e)) blk: {
             const held = s.active.items.len;
             break :blk .{ held, try s.place(e), at };
         } else blk: {
@@ -824,7 +819,7 @@ const Builder = struct {
         if (s.depth >= nesting.limit) return error.GapExpressionDepth;
         s.depth += 1;
         defer s.depth -= 1;
-        const adj = s.adjustments(e);
+        const adj = adjust.stepsOf(s.t, e);
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) {
             try adjust.apply(s, e, d, adj);
             return s.wrote(d);
@@ -862,7 +857,7 @@ const Builder = struct {
     /// `e` names a place that holds a `t`.
     fn readInto(s: *Builder, e: E, t: T, d: P, o: O) !void {
         const value: g.Rvalue = .{ .use = try s.read(t, try s.rawPlace(e)) };
-        if (t != T.never or s.adjustments(e).len == 0) return s.assign(d, value, o);
+        if (t != T.never or adjust.stepsOf(s.t, e).len == 0) return s.assign(d, value, o);
         // It stands for a value of another type, and no such value exists.
         try s.assign(try s.temp(t, o), value, o);
         const next = try s.block();
@@ -931,7 +926,7 @@ const Builder = struct {
         };
         // A constant is made anew for each element.
         const j = @backingInt(child);
-        const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(child).len != 0) null else switch (s.h.exprs[j]) {
+        const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (adjust.stepsOf(s.t, child).len != 0) null else switch (s.h.exprs[j]) {
             .path => if (s.t.resolution[j] == .item and s.facts.constants.contains(s.t.resolution[j].item.def)) .{ .def = s.t.resolution[j].item.def, .args = s.t.resolution[j].item.args } else null,
             .const_block => |def| .{ .def = def, .args = s.facts.generics },
             else => null,
