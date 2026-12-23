@@ -1022,7 +1022,7 @@ test "rust.check a test starts its package's programs, and they are as confined 
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "app/src/bin");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
-    // It stands for a test. The status is the number of the first line that went wrong.
+    // It stands for a test. The status is the number of the first line that went wrong. `status` cannot unwind, or `main` would need a panic runtime.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
         \\unsafe extern "C" {
@@ -1037,7 +1037,7 @@ test "rust.check a test starts its package's programs, and they are as confined 
         \\    fn _exit(status: i32) -> !;
         \\}
         \\#[repr(C)] struct Args { program: *const u8, other: *const u8, outside: *const u8, end: *const u8 }
-        \\unsafe fn status(program: *const u8, args: *const Args) -> i32 {
+        \\unsafe extern "C" fn status(program: *const u8, args: *const Args) -> i32 {
         \\    unsafe {
         \\        let child = fork();
         \\        if child < 0 { return -1; }
@@ -1050,12 +1050,12 @@ test "rust.check a test starts its package's programs, and they are as confined 
         \\#[unsafe(no_mangle)] extern "C" fn main(n: i32, args: *const Args) -> i32 {
         \\    unsafe {
         \\        if n != 3 { return 100; }
-        \\        let helper = getenv(c"CARGO_BIN_EXE_helper".as_ptr() as *const u8);
+        \\        let helper = getenv(b"CARGO_BIN_EXE_helper\0" as *const u8);
         \\        if helper as usize == 0 { return 1; }
-        \\        if status(helper, args) != 7 << 8 { return 2; }
-        \\        if status((*args).other, args) != 99 << 8 { return 3; }
+        \\        if status(helper, args) != 0x700 { return 2; }
+        \\        if status((*args).other, args) != 0x6300 { return 3; }
         \\        if kill(getppid(), 0) == 0 { return 4; }
-        \\        if open(c"Cargo.toml".as_ptr() as *const u8, 0) < 0 { return 5; }
+        \\        if open(b"Cargo.toml\0" as *const u8, 0) < 0 { return 5; }
         \\        let child = fork();
         \\        if child == 0 { pause(); _exit(0); }
         \\        if kill(child, 9) != 0 { return 6; }

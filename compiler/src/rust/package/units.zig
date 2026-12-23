@@ -308,7 +308,7 @@ test "rust.package units order scripts, libraries, binaries and dev cycles" {
     // A test in a file of its own also needs the programs that it can start, and is told where they are.
     const targets = nodes[0].pkg.targets;
     nodes[0].pkg.targets = try std.mem.concat(a, m.Target, &.{ targets, &.{.{ .kind = .@"test", .name = "cli", .path = "tests/cli.rs" }} });
-    const starting = try emit(a, &nodes, .{ .testing = true });
+    const starting = try emit(a, &nodes, .{ .host = m.machine, .target = m.machine, .testing = true });
     nodes[0].pkg.targets = targets;
     try expect(starting.len == 7 and starting[5].target.kind == .@"test" and starting[6].target.kind == .bin and !starting[6].harness);
     var told: usize = 0;
