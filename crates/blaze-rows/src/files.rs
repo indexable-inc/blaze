@@ -1,6 +1,7 @@
 //! List entries first and read sizes only for survivors.
-use crate::code::{Code, Id, Node, Op, Value};
-use crate::query::{Error, Query, Source};
+use crate::plan::Field;
+use core::cell::Cell;
+use crate::query::{Checks, Error, Query, Source};
 use std::cmp::{Ordering, Reverse};
 use std::fmt;
 use std::fs;
@@ -32,6 +33,14 @@ impl PartialEq<Size> for u64 {
 impl PartialOrd<Size> for u64 {
     fn partial_cmp(&self, other: &Size) -> Option<Ordering> {
         Some(self.cmp(&other.0))
+    }
+}
+
+impl core::ops::Div<Size> for u64 {
+    type Output = u64;
+
+    fn div(self, rhs: Size) -> u64 {
+        self / rhs.0
     }
 }
 
@@ -111,11 +120,11 @@ fn at(path: &Path, error: Error) -> Error {
     Error::new(error.kind(), path.display().to_string() + ": " + &error.to_string())
 }
 
-pub fn ls<'a>(path: impl AsRef<Path>) -> Query<'a, Files<RealDisk>> {
+pub fn ls(path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
     Query::new(Files::new(RealDisk, path, false))
 }
 
-pub fn walk<'a>(path: impl AsRef<Path>) -> Query<'a, Files<RealDisk>> {
+pub fn walk(path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
     Query::new(Files::new(RealDisk, path, true))
 }
 
@@ -123,233 +132,12 @@ pub struct Files<D> {
     disk: D,
     root: PathBuf,
     recursive: bool,
-    early: Vec<Filter>,
-    sizes: Vec<(Comparison, i128)>,
 }
 
 impl<D> Files<D> {
     pub fn new(disk: D, path: impl AsRef<Path>, recursive: bool) -> Self {
-        Self {
-            disk,
-            root: path.as_ref().to_owned(),
-            recursive,
-            early: Vec::new(),
-            sizes: Vec::new(),
-        }
+        Self { disk, root: path.as_ref().to_owned(), recursive }
     }
-}
-
-enum Filter {
-    Directory(bool),
-    Text(TextField, TextTest, String),
-}
-
-enum TextField {
-    Name,
-    Path,
-}
-
-enum TextTest {
-    Contains,
-    Starts,
-    Ends,
-    Eq,
-    Ne,
-}
-
-impl Filter {
-    fn matches(&self, entry: &Entry, path: &str) -> bool {
-        match self {
-            Self::Directory(want) => entry.is_dir == *want,
-            Self::Text(field, test, value) => {
-                let text = match field {
-                    TextField::Name => entry.name.as_str(),
-                    TextField::Path => path,
-                };
-                match test {
-                    TextTest::Contains => text.contains(value.as_str()),
-                    TextTest::Starts => text.starts_with(value.as_str()),
-                    TextTest::Ends => text.ends_with(value.as_str()),
-                    TextTest::Eq => text == value.as_str(),
-                    TextTest::Ne => text != value.as_str(),
-                }
-            }
-        }
-    }
-
-    fn describe(&self, plan: &mut String) {
-        match self {
-            Self::Directory(want) => plan.push_str(if *want { "is_dir" } else { "!is_dir" }),
-            Self::Text(field, test, value) => {
-                plan.push_str(match field {
-                    TextField::Name => "name",
-                    TextField::Path => "path",
-                });
-                plan.push_str(match test {
-                    TextTest::Contains => " contains ",
-                    TextTest::Starts => " starts with ",
-                    TextTest::Ends => " ends with ",
-                    TextTest::Eq => " == ",
-                    TextTest::Ne => " != ",
-                });
-                plan.push('"');
-                plan.extend(value.escape_debug());
-                plan.push('"');
-            }
-        }
-    }
-}
-
-enum Comparison {
-    Eq, Ne, Lt, Le, Gt, Ge,
-}
-
-impl Comparison {
-    fn reversed(self) -> Self {
-        match self {
-            Self::Eq => Self::Eq,
-            Self::Ne => Self::Ne,
-            Self::Lt => Self::Gt,
-            Self::Le => Self::Ge,
-            Self::Gt => Self::Lt,
-            Self::Ge => Self::Le,
-        }
-    }
-
-    fn matches(&self, left: i128, right: i128) -> bool {
-        match self {
-            Self::Eq => left == right,
-            Self::Ne => left != right,
-            Self::Lt => left < right,
-            Self::Le => left <= right,
-            Self::Gt => left > right,
-            Self::Ge => left >= right,
-        }
-    }
-
-    fn symbol(&self) -> &'static str {
-        match self {
-            Self::Eq => "==",
-            Self::Ne => "!=",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Gt => ">",
-            Self::Ge => ">=",
-        }
-    }
-}
-
-fn field(code: &Code, id: Id) -> Option<&str> {
-    if let Node::Field { of, name, index } = code.node(id) {
-        if let Node::Arg(0) = code.node(*of) {
-            return match (name.as_str(), *index) {
-                ("name", 0) | ("path", 1) | ("size", 2) | ("is_dir", 3) => Some(name.as_str()),
-                _ => None,
-            };
-        }
-    }
-    None
-}
-
-fn text_operand(code: &Code, id: Id) -> Id {
-    if let Node::Deref(inner) = code.node(id) { *inner } else { id }
-}
-
-fn text_field(code: &Code, id: Id) -> Option<TextField> {
-    match field(code, text_operand(code, id))? {
-        "name" => Some(TextField::Name),
-        "path" => Some(TextField::Path),
-        _ => None,
-    }
-}
-
-fn constant(code: &Code, id: Id, captured: &dyn Fn(Id) -> Option<Value>) -> Option<Value> {
-    let node = code.node(id);
-    if let Node::Str(text) = node {
-        return Some(Value::Str(text.clone()));
-    }
-    if let Node::Int { value, .. } = node {
-        return Some(Value::Int(*value));
-    }
-    if let Node::Capture { .. } = node {
-        return captured(id);
-    }
-    None
-}
-
-enum Accepted {
-    Early(Filter),
-    Size(Comparison, i128),
-}
-
-fn recognize(code: &Code, id: Id, captured: &dyn Fn(Id) -> Option<Value>) -> Option<Accepted> {
-    if code.params != 1 {
-        return None;
-    }
-    let node = code.node(id);
-    let (target, want) = if let Node::Not(inner) = node { (*inner, false) } else { (id, true) };
-    if field(code, target) == Some("is_dir") {
-        return Some(Accepted::Early(Filter::Directory(want)));
-    }
-
-    let text = |column, test, value| {
-        let field = text_field(code, column)?;
-        let Value::Str(s) = constant(code, text_operand(code, value), captured)? else {
-            return None;
-        };
-        Some(Accepted::Early(Filter::Text(field, test, s)))
-    };
-    use Comparison as C;
-    let (cmp, left, right) = if let Node::Call { path, args } = node {
-        let [left, right] = args.as_slice() else { return None };
-        let cmp = match path.as_str() {
-            "core::cmp::PartialEq::eq" => C::Eq,
-            "core::cmp::PartialEq::ne" => C::Ne,
-            "core::cmp::PartialOrd::lt" => C::Lt,
-            "core::cmp::PartialOrd::le" => C::Le,
-            "core::cmp::PartialOrd::gt" => C::Gt,
-            "core::cmp::PartialOrd::ge" => C::Ge,
-            method => {
-                let test = match method {
-                    "core::str::<impl str>::contains" => TextTest::Contains,
-                    "core::str::<impl str>::starts_with" => TextTest::Starts,
-                    "core::str::<impl str>::ends_with" => TextTest::Ends,
-                    _ => return None,
-                };
-                return text(*left, test, *right);
-            }
-        };
-        (cmp, *left, *right)
-    } else if let Node::Binary { op, left, right } = node {
-        let cmp = match op {
-            Op::Eq => C::Eq,
-            Op::Ne => C::Ne,
-            Op::Lt => C::Lt,
-            Op::Le => C::Le,
-            Op::Gt => C::Gt,
-            Op::Ge => C::Ge,
-            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::BitAnd | Op::BitOr
-            | Op::BitXor | Op::Shl | Op::Shr => return None,
-        };
-        (cmp, *left, *right)
-    } else {
-        return None;
-    };
-    let (cmp, column, value) = if field(code, right) == Some("size") || text_field(code, right).is_some() {
-        (cmp.reversed(), right, left)
-    } else {
-        (cmp, left, right)
-    };
-    if field(code, column) == Some("size") {
-        let Value::Int(n) = constant(code, value, captured)? else { return None };
-        return Some(Accepted::Size(cmp, n));
-    }
-    let test = match cmp {
-        C::Eq => TextTest::Eq,
-        C::Ne => TextTest::Ne,
-        C::Lt | C::Le | C::Gt | C::Ge => return None,
-    };
-    text(column, test, value)
 }
 
 enum Pending {
@@ -359,48 +147,48 @@ enum Pending {
 
 impl<D: Disk> Source for Files<D> {
     type Row = File;
+    type Entry = Entry;
+    type Size = Size;
 
-    fn accept(&mut self, code: &Code, id: Id, captured: &dyn Fn(Id) -> Option<Value>) -> bool {
-        match recognize(code, id, captured) {
-            Some(Accepted::Early(test)) => self.early.push(test),
-            Some(Accepted::Size(cmp, n)) => self.sizes.push((cmp, n)),
-            None => return false,
-        }
-        true
+    const FIELDS: &'static [Field] = &[Field::Entry(0), Field::Path, Field::Size, Field::Entry(1)];
+    const STAT: bool = true;
+
+    fn size(row: &File) -> Size {
+        row.size
+    }
+
+    fn ordered(&self) -> Option<usize> {
+        (!self.recursive).then_some(0)
     }
 
     fn explain(&self) -> String {
         let mut plan = String::from(if self.recursive { "walk " } else { "list " });
         plan.push_str(&self.root.to_string_lossy());
-        for filter in &self.early {
-            plan.push_str("\nkeep ");
-            filter.describe(&mut plan);
-        }
-        plan.push_str("\nstat");
-        for (cmp, n) in &self.sizes {
-            plan.push_str("\nkeep size ");
-            plan.push_str(cmp.symbol());
-            plan.push(' ');
-            plan.push_str(&n.to_string());
-        }
         plan
     }
 
-    fn rows(self) -> impl Iterator<Item = Result<File, Error>> {
+    fn scan(
+        self,
+        tests: &impl Checks<Self>,
+        cutoff: &Cell<Option<Size>>,
+        mut emit: impl FnMut(File) -> bool,
+    ) -> Result<(), Error> {
         let mut pending = Vec::from([Pending::List(self.root)]);
-        std::iter::from_fn(move || loop {
-            match pending.pop()? {
+        let mut scratch = String::new();
+        while let Some(step) = pending.pop() {
+            match step {
                 Pending::List(dir) => {
-                    let mut entries = match self.disk.list(&dir) {
-                        Ok(entries) => entries,
-                        Err(error) => return Some(Err(at(&dir, error))),
-                    };
+                    let mut entries = self.disk.list(&dir).map_err(|error| at(&dir, error))?;
                     entries.sort_unstable_by(|a, b| b.name.cmp(&a.name));
                     pending.push(Pending::Visit(dir, entries));
                 }
                 Pending::Visit(dir, mut entries) => {
                     let Some(entry) = entries.pop() else { continue };
-                    let path = dir.join(&entry.name);
+                    // Reuse the stat buffer. Only admitted rows own a path.
+                    let mut path = PathBuf::from(scratch);
+                    path.clear();
+                    path.push(&dir);
+                    path.push(&entry.name);
                     if !entries.is_empty() {
                         pending.push(Pending::Visit(dir, entries));
                     }
@@ -408,30 +196,37 @@ impl<D: Disk> Source for Files<D> {
                     if self.recursive && entry.is_dir {
                         pending.push(Pending::List(path.clone()));
                     }
-                    let Some(text) = path.to_str() else {
-                        return Some(Err(at(&path, Error::new(ErrorKind::InvalidData, "non-UTF-8 path"))));
-                    };
-                    if !self.early.iter().all(|filter| filter.matches(&entry, text)) {
+                    scratch = path.into_os_string().into_string().map_err(|name| {
+                        at(Path::new(&name), Error::new(ErrorKind::InvalidData, "non-UTF-8 path"))
+                    })?;
+                    if !tests.entry(&entry, &scratch) {
                         continue;
                     }
                     let size = if entry.is_dir {
-                        0
+                        Size(0)
                     } else {
-                        match self.disk.stat(&path) {
-                            Ok(bytes) => bytes,
-                            Err(error) => return Some(Err(at(&path, error))),
-                        }
+                        let path = Path::new(&scratch);
+                        Size(self.disk.stat(path).map_err(|error| at(path, error))?)
                     };
-                    if self.sizes.iter().all(|(cmp, n)| cmp.matches(i128::from(size), *n)) {
-                        return Some(Ok(File {
-                            name: entry.name,
-                            path: text.to_owned(),
-                            size: Size(size),
-                            is_dir: entry.is_dir,
-                        }));
+                    // A tie loses to the earlier row. Observable checks must still run.
+                    if tests.can_prune() && cutoff.get().is_some_and(|last| size <= last) {
+                        continue;
+                    }
+                    if !tests.sized(&entry, &scratch, size) {
+                        continue;
+                    }
+                    let row = File {
+                        name: entry.name,
+                        path: scratch.clone(),
+                        size,
+                        is_dir: entry.is_dir,
+                    };
+                    if tests.row(&row) && !emit(row) {
+                        break;
                     }
                 }
             }
-        })
+        }
+        Ok(())
     }
 }
