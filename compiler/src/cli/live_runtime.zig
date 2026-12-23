@@ -99,10 +99,11 @@ pub const Active = struct {
         self.compiler.abandon();
     }
 
-    pub fn check(self: *Active, id: u32, expr: S, rows: *Rows) !u8 {
+    pub fn check(self: *Active, id: u32, expr: S, rows: *Rows, audit_replay: bool) !u8 {
         self.compiler.next_number = id;
         self.compiler.rows = rows;
-        switch (try self.compiler.add(expr)) {
+        const proposal = if (audit_replay) try self.compiler.prepareRecording(expr) else try self.compiler.add(expr);
+        switch (proposal) {
             .ready => |ready| {
                 self.ready = ready;
                 return 0;

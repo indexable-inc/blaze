@@ -12,6 +12,22 @@ pub const ReplayAudit = struct {
     host: symbols.Set = .empty,
     unknown: bool = false,
 
+    pub fn warning(audit: ReplayAudit, a: std.mem.Allocator) !?S {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(a);
+        for (symbols.capabilities) |effect| {
+            if (!audit.host.contains(effect)) continue;
+            if (text.items.len != 0) try text.appendSlice(a, ", ");
+            try text.appendSlice(a, @tagName(effect));
+        }
+        if (audit.unknown) {
+            if (text.items.len != 0) try text.appendSlice(a, ", ");
+            try text.appendSlice(a, "foreign or unresolved calls");
+        }
+        if (text.items.len == 0) return null;
+        return try std.fmt.allocPrint(a, "Replay cannot verify coverage of {s}. Only answers through a recorded provider can be played back.", .{text.items});
+    }
+
     pub fn of(product: *const Product, body: session.Def) ReplayAudit {
         if (product.owners.len != product.capabilities.len) return .{ .unknown = true };
         var seen = false;
@@ -38,6 +54,9 @@ test "session replay separates reachable host effects, opaque calls and missing 
     try std.testing.expect(!audit.unknown);
     try std.testing.expect(audit.host.contains(.clock) and audit.host.contains(.files));
     try std.testing.expect(!audit.host.contains(.network));
+    const message = (try audit.warning(std.testing.allocator)).?;
+    defer std.testing.allocator.free(message);
+    try std.testing.expect(std.mem.indexOf(u8, message, "files, clock") != null);
     product.capabilities = &.{ 0, 0, 1 << 15 };
     try std.testing.expect(ReplayAudit.of(&product, body).unknown);
     try std.testing.expect(ReplayAudit.of(&product, Def.none).unknown);

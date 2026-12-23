@@ -193,7 +193,7 @@ fn elapsed(io: Io, started: Io.Timestamp) u64 {
 fn liveCell(a: A, io: Io, cell: Cell, live: *Active, record: *behavior.Record, input: behavior.Choice) !Result {
     defer live.abandon();
     const batch = cell.batch.?;
-    var result = respond(Native{ .active = live, .id = batch.id }, a, io, cell, record, input) catch |err| blk: {
+    var result = respond(Native{ .active = live, .id = batch.id, .audit_replay = batch.audit_replay }, a, io, cell, record, input) catch |err| blk: {
         try batch.failure(err);
         break :blk Result{ .status = 2, .diagnostics_text = "" };
     };
@@ -205,13 +205,15 @@ fn liveCell(a: A, io: Io, cell: Cell, live: *Active, record: *behavior.Record, i
 const Native = struct {
     id: u32 = 0,
     active: ?*Active = null,
+    audit_replay: bool = false,
     fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
-        if (self.active) |live| return live.check(self.id, expr, rows);
+        if (self.active) |live| return live.check(self.id, expr, rows, self.audit_replay);
         options.build.dir = try prepare(a, io, expr, query);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
     fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, _: S, project_status: u8, _: usize) !Result {
         if (self.active) |live| {
+            try cell.batch.?.beforeRun(live.ready orelse return error.InvalidSession);
             const reply = try live.run(cell.seconds);
             try cell.batch.?.reply(reply, live.ready.?.type_name orelse "()", false);
             return .{ .status = if (reply.status == .ok) project_status else 1, .diagnostics_text = "" };
