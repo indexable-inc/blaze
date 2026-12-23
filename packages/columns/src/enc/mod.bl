@@ -32,7 +32,7 @@ pub mod fsst;
 pub mod ids;
 pub mod ints;
 mod record;
-pub use record::{RowCount, Stored};
+pub use record::{Codes, RowCount, Stored};
 mod plant;
 pub mod strs;
 #[cfg(test)]

@@ -354,11 +354,15 @@ impl<'a> IntView<'a> {
         if distinct > self.len() {
             return Err(EncError::Corrupt { what: "more dictionary values than rows", at });
         }
+        self.check_range(distinct.widen_to::<u64>(), at)
+    }
+
+    pub(super) fn check_range(&self, limit: u64, at: usize) -> Result<(), EncError> {
         let mut block = [0u64; BLOCK];
         for b in 0..self.blocks() {
             let n = self.decode_block_scalar(b, &mut block);
-            if block.iter().take(n).any(|&code| code >= distinct.widen_to::<u64>()) {
-                return Err(EncError::Corrupt { what: "a code past the dictionary", at });
+            if block.iter().take(n).any(|&code| code >= limit) {
+                return Err(EncError::Corrupt { what: "a code outside its domain", at });
             }
         }
         Ok(())

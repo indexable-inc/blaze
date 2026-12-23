@@ -4,7 +4,9 @@ Store each [encoded column](src/enc/mod.bl) as a `Slice<u8>` in a
 [record](/packages/format-core/src/lib.bl). Include the encoder's padding.
 Give the schema a version and the meaning and encoding of each field.
 Open the record, then use one [RowCount](src/enc/record.bl) per group of
-equal-length fields. Keep the returned views. The record checks references,
+equal-length fields. Store a nullable field's validity alongside its values
+as `Codes<2>`, with one for present. Use `Codes<N>` for dense variant tags
+below N. Keep the returned views. The record checks references,
 the views check offsets and codes, and the group checks lengths. Check domain
 rules such as UTF-8 before publishing the group. A digest alone proves none of these.
 

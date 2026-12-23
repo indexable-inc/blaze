@@ -18,6 +18,25 @@ impl<'a> Stored<'a> for IntView<'a> {
     fn rows(&self) -> usize { self.len() }
 }
 
+/// An integer field with a schema-defined exclusive upper bound.
+/// Use a bound of two for a validity column, or the variant count for dense tags.
+pub struct Codes<'a, const LIMIT: u64>(IntView<'a>);
+
+impl<'a, const LIMIT: u64> Stored<'a> for Codes<'a, LIMIT> {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
+        let column = IntView::open_record(bytes)?;
+        column.check_range(LIMIT, 0)?;
+        Ok(Self(column))
+    }
+    fn rows(&self) -> usize { self.0.len() }
+}
+
+impl<const LIMIT: u64> Codes<'_, LIMIT> {
+    pub fn get(&self, row: usize) -> Option<u64> {
+        (row < self.0.len()).then(|| self.0.get(row))
+    }
+}
+
 impl<'a> Stored<'a> for StrView<'a> {
     fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
         Self::open(bytes)
@@ -62,6 +81,18 @@ mod tests {
     use super::*;
     use blaze_format_core::{Own, Writer, WriterOpts, schema, open_as};
     use crate::enc::{IntPolicy, encode_ints, encode_ids, tests::{buffer, global}};
+
+    #[test]
+    fn a_single_validity_bit_can_be_one_but_never_two() {
+        let mut bytes = buffer();
+        with alloc = global() { encode_ints(&[1], IntPolicy::RECORD, &mut *bytes) }.unwrap();
+        let valid = Codes::<2>::open_field(&bytes).unwrap();
+        assert_eq!(valid.get(0), Some(1));
+        assert_eq!(valid.get(1), None);
+        bytes.clear();
+        with alloc = global() { encode_ints(&[2], IntPolicy::RECORD, &mut *bytes) }.unwrap();
+        assert!(Codes::<2>::open_field(&bytes).is_err());
+    }
 
     #[test]
     fn two_fields_share_one_row_count() {
