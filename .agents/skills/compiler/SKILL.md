@@ -8,6 +8,7 @@ description: Compiler semantics, lowering, cache keys, stalls, ladder scores, pe
 - Instantiate the failing generic arguments at entry. Compare [typed bodies](../../../compiler/src/rust/body/) → [instances](../../../compiler/src/rust/mono/) → IR before and after optimization → emitted code. The first stage that differs has the bug.
 - Test each primitive from two unrelated callers. Test both sides of width, sign and overflow boundaries for an arithmetic rewrite.
 - Register correctness tests in [all_tests.zig](../../../compiler/src/all_tests.zig), scalar codegen in [native tests](../../../compiler/src/rust/code/native_test.zig), hardware thresholds in [bench_tests.zig](../../../compiler/src/bench_tests.zig).
+- To run a function of the Blaze edition, put it in a library with `edition = "blaze-2026.11"` and print from a `main` with `edition = "2024"`. A Blaze `main` may not call `println!`, and the refusal names one effect at a time.
 - Keep Rust [Items and Source](../../../crates/blaze-surface/src/items.rs) queries independent of emission, storage and driver.
 
 ## Score the front end
