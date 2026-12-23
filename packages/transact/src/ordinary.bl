@@ -1,0 +1,76 @@
+#[derive(Clone, Copy)]
+struct Bank<'a> { accounts: crate::Map<'a,u64,u64> }
+
+#[derive(Debug, PartialEq, Eq)]
+enum Problem { Missing(u64), Funds(u64), Overflow, Allocation(own::AllocFailure) }
+
+impl From<own::AllocFailure> for Problem {
+    fn from(e: own::AllocFailure) -> Self { Self::Allocation(e) }
+}
+
+fn transfer(bank: &mut Bank<'_>, from: u64, to: u64, amount: u64) -> Result<(),Problem> {
+    let left = bank.accounts.get(from).ok_or(Problem::Missing(from))?;
+    if left < amount { return Err(Problem::Funds(left)); }
+    let other = bank.accounts.get(to).ok_or(Problem::Missing(to))?;
+    if from == to { return Ok(()); }
+    let credit = other.checked_add(amount).ok_or(Problem::Overflow)?;
+    let mut accounts = bank.accounts;
+    accounts.insert(from, left - amount)?;
+    accounts.insert(to, credit)?;
+    bank.accounts = accounts;
+    Ok(())
+}
+
+#[test]
+fn bank() {
+    own::testing::with_arena(|arena| {
+        let mut accounts = crate::Map::new(arena);
+        accounts.insert(1, 10).unwrap();
+        accounts.insert(2, 0).unwrap();
+        let mut local = Bank { accounts };
+        let world = crate::World::new(arena);
+        let mut bank = world.name("bank", local);
+        transfer(&mut local, 1, 2, 3).unwrap();
+        bank.land(|b| transfer(b, 1, 2, 3)).unwrap();
+        assert_eq!(bank.read().accounts.get(1), local.accounts.get(1));
+        let p = bank.preview(|b| transfer(b, 1, 2, 3)).unwrap();
+        assert_eq!(p.changes(|b| b.accounts).filter(|c| c.key == 1).count(), 1);
+        assert_eq!(bank.read().accounts.get(1), Some(7));
+        bank.land(|b| transfer(b, 1, 2, 6)).unwrap();
+        assert!(matches!(bank.commit(p), Err(crate::LandError::Body(Problem::Funds(1)))));
+        assert_eq!(bank.read().accounts.get(1), Some(1));
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Task { id: u64, priority: u64, owner: Option<u64> }
+
+#[derive(Clone, Copy)]
+struct Board<'a> { tasks: crate::Map<'a,u64,Task> }
+
+#[derive(Debug)]
+enum Refusal { NothingToDo, Allocation(own::AllocFailure) }
+
+fn take(board: &mut Board<'_>, agent: u64) -> Result<Task,Refusal> {
+    let mut t = board.tasks.values().filter(|t| t.owner.is_none())
+        .min_by_key(|t| t.priority).ok_or(Refusal::NothingToDo)?;
+    t.owner = Some(agent);
+    board.tasks.insert(t.id, t).map_err(Refusal::Allocation)?;
+    Ok(t)
+}
+
+#[test]
+fn board() {
+    own::testing::with_arena(|arena| {
+        let mut tasks = crate::Map::new(arena);
+        for id in 0..50 {
+            tasks.insert(id, Task { id, priority: 50 - id, owner: None }).unwrap();
+        }
+        let world = crate::World::new(arena);
+        let mut board = world.name("board", Board { tasks });
+        let pending = board.preview(|b| take(b, 2)).unwrap();
+        assert_eq!(board.land(|b| take(b, 1)).unwrap().id, 49);
+        assert_eq!(board.commit(pending).unwrap().id, 48);
+        assert_eq!(board.read().tasks.get(49).unwrap().owner, Some(1));
+    });
+}
