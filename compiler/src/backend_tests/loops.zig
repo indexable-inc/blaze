@@ -5,7 +5,7 @@ const autovec = @import("../ir/opt/autovec.zig");
 
 test "autovec four-way reductions, ordered overlapping map and every tail" {
     const a = std.testing.allocator;
-    const Case = enum { fp, sum, dot, mac, quotient, min, max, map, map16, overlap16, map32, bytes, inplace, overlap, stride, index, multiply, independent, scan, saxpy, fill };
+    const Case = enum { fp, sum, product, union_bits, intersection, parity, dot, mac, quotient, min, max, map, map16, overlap16, map32, bytes, inplace, overlap, stride, index, multiply, independent, scan, saxpy, fill };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("autovec case {s}\n", .{@tagName(case)});
         const byte = case == .bytes or case == .inplace or case == .overlap or case == .stride or case == .index or case == .multiply;
@@ -66,6 +66,10 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
             const next = switch (case) {
                 .fp => try b.fadd(acc, item),
                 .sum, .scan => try b.add(acc, item),
+                .product => try b.mul(acc, item),
+                .union_bits => try b.bitOr(item, acc),
+                .intersection => try b.bitAnd(acc, item),
+                .parity => try b.bitXor(item, acc),
                 .mac => try b.add(acc, try b.mul(try b.bitAnd(i, try b.constU64(65535)), try b.bitXor(i, try b.constU64(123)))),
                 .quotient => try b.add(acc, try b.udiv(i, try b.constU64(10))),
                 .dot => try b.add(acc, try b.mul(item, try b.load64(try b.gep(dst, i, 8), 0))),
@@ -99,7 +103,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         try std.testing.expect(!try autovec.unroll(a, &f, a));
         try @import("../ir/opt/validate.zig").validateFunc(a, &f, null);
         const header = f.blocks.items[1];
-        const vector = if (byte) case == .bytes or case == .inplace else independent or case == .sum or case == .dot or case == .fill;
+        const vector = if (byte) case == .bytes or case == .inplace else independent or case == .sum or case == .product or case == .union_bits or case == .intersection or case == .parity or case == .dot or case == .fill;
         try std.testing.expectEqual(vector, std.mem.findScalar(ssa.Op, f.insts.items(.op), .vector) != null);
         const builtin = @import("builtin");
         if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin() and (vector or byte or case == .mac)) {
