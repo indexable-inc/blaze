@@ -10,7 +10,7 @@
 //! decoder reading streams bzip2 itself wrote (the tests' `vectors/`, bzip2 1.0.8) and the real
 //! pinned archive.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

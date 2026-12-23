@@ -39,7 +39,7 @@
 //! named is a proxy used. Each trimmed variable, including the entire bypass list, is
 //! limited to the client's HTTP head budget (64 KiB) before copying or decoding.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::fmt;

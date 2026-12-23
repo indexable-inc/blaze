@@ -1,6 +1,6 @@
 //! Byte-oriented provider normalization; no filesystem, clock or environment access. Records arrive as bytes (a whole
 //! snapshot, or one record at a time from the driver) and leave as a [`Parsed`] in the caller's allocator.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::alloc::Allocator;

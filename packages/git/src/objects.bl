@@ -3,7 +3,7 @@
 //!
 //! All algorithms are strictly bounded by [`Limits`] and allocate only in the caller's [`Alloc`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 

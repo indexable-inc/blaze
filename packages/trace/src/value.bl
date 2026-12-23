@@ -7,7 +7,7 @@
 //! today. They go when no caller gives one (each caller's crate on blaze-own's types).
 
 // A core: a value borrowed from the site, read by a visitor; no allocation, no clock, no IO.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use alloc::{borrow::Cow, boxed::Box, rc::Rc, string::String, sync::Arc};
 use core::{alloc::Allocator, fmt, num};

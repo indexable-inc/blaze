@@ -44,7 +44,7 @@
 #![feature(allocator_ext, custom_inner_attributes, default_field_values, register_tool)]
 #![register_tool(blaze)]
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::mem::size_of;

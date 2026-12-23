@@ -10,7 +10,7 @@
 //! quadratic Béziers, or cubic Béziers). Sewn edges are matched 1-to-1 by boundary vertex count
 //! during meshing so every seam closes watertightly by construction.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, round, sin};

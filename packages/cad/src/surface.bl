@@ -23,7 +23,7 @@
 //!    surface decals with relief into tangent-space textures, dilates UV chart gutters to prevent
 //!    mip/bilinear seam bleeding, and encodes deterministic PNGs via `blaze_cad_out::png`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     Bound, CadPlant, CompileOpts, Detail, Graph, InspectError, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad, eval_point,

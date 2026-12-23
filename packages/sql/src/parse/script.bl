@@ -10,7 +10,7 @@
 //!
 //! Nested queries and expressions draw on the same recursion budget through [`Parser::enter`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -58,9 +58,7 @@ const CONTEXTUAL: [&str; 24] = [
 
 /// Parses `text` as statements of the query grammar, each ended by `;` (the last may end at
 /// the end of the text instead).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn parse_script<'s, A: Allocator + Copy>(
     text: &'s str,
     alloc: A,
@@ -84,9 +82,7 @@ pub fn parse_script<'s, A: Allocator + Copy>(
 }
 
 /// Parses `text` as exactly one statement of the query grammar, with at most one `;` after it.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn parse_query<'s, A: Allocator + Copy>(
     text: &'s str,
     alloc: A,

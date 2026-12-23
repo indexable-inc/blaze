@@ -3,7 +3,7 @@
 //! the map's control passes [`NoPlant`](blaze_own::planted::NoPlant), which compiles each
 //! `has` to `false`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

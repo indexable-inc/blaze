@@ -6,7 +6,7 @@
 //! one given; Postgres ignores it and takes the startup message's, so the connection sends it
 //! empty as libpq does.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
@@ -129,9 +129,7 @@ pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
 
 /// Whether `password` is printable ASCII, the passwords SASLprep leaves as they are: the byte
 /// that is not, if one is not.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn unprintable(password: &[u8]) -> Option<usize> {
     password.iter().position(|b| !(PRINTABLE_FIRST..=PRINTABLE_LAST).contains(b))
 }
@@ -155,8 +153,7 @@ fn check_user(user: &[u8]) -> Result<(), AuthError> {
 
 /// Writes the client-first-message, `n,,n=<user>,r=<nonce>`, with `=` and `,` in the user
 /// escaped (`=3D`, `=2C`). Its bare part (after `n,,`) is what [`client_final`] takes.
-#[blaze::pure]
-#[blaze::nonblocking]
+#[blaze::limit(block, suspend, positions, state)]
 pub fn client_first<A: Allocator>(
     user: &[u8],
     nonce: &[u8],
@@ -204,9 +201,7 @@ pub struct ServerFirst<'a> {
 
 /// Reads `r=<nonce>,s=<salt>,i=<iterations>`. A mandatory extension (`m=`) or any attribute
 /// after the count is refused: none is spoken here, and none is ignored.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn server_first<'a>(
     message: &'a [u8],
     client_nonce: &[u8],
@@ -335,9 +330,7 @@ pub fn client_final<A: Allocator>(
 
 /// Checks the server-final-message, `v=<signature>`, against the signature [`client_final`]
 /// returned.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn server_final(message: &[u8], expected: &[u8; 32]) -> Result<(), AuthError> {
     if message.len() > SERVER_MOST {
         return Err(AuthError::ServerFinal { what: "exceeds the startup packet limit" });

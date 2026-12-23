@@ -7,7 +7,7 @@
 //! override files as a second layer; then for each layer, its theme's colours (`theme =
 //! dark:X,light:Y` or one name: a rooted or `~/` path, or a name looked up in each theme
 //! directory in turn) go down first and the layer's own colour keys over them. Later lines win.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, HostPath};
 use blaze_text::{Put, Show, Writes};

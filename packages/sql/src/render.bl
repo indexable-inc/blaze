@@ -11,7 +11,7 @@
 //! `length` are cast to the types SQLite gives, its `like` has no escape character, its
 //! `order by` puts nulls where SQLite does.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
@@ -93,9 +93,7 @@ impl ParamName {
 
     /// The name kept, without its `$`. The bytes kept end at a character boundary, so their
     /// first run of valid UTF-8 is all of them.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn as_str(&self) -> &str {
         self.bytes
             .get(..self.len)
@@ -192,8 +190,7 @@ impl fmt::Display for RenderError {
 
 /// Writes `checked` as `backend`'s text. `list_lens` holds the length of each list parameter,
 /// in the order the list parameters stand in the description.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     checked: &Checked<'_, A>,
     backend: Backend,
@@ -270,9 +267,7 @@ impl From<TypeError<'_>> for RenderError {
 struct Bytes<'a, B: Allocator>(&'a mut Vec<u8, B>);
 
 impl<B: Allocator> fmt::Write for Bytes<'_, B> {
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.0.extend_from_slice(s.as_bytes());
         Ok(())

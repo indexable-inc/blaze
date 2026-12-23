@@ -11,7 +11,7 @@
 //! shown from distance 0. The distances only grow: a level whose error is below the one before
 //! it gets the one before's distance (it is never needed sooner).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 

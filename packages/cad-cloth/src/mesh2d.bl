@@ -11,7 +11,7 @@
 //!    `rest_uv_m`, so continuum membrane strain and ASTRA's Green-Lagrange wrinkle shader match the
 //!    true physical undeformed textile with zero UV distortion.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, round};

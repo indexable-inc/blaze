@@ -8,7 +8,7 @@
 //! at corners and flat `z = ±depth/2` caps, embossed and engraved labels are 100% watertight and
 //! 1-Lipschitz with zero gaps, zero pinches, and zero self-intersections.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Planted;
 use blaze_units::{Angle, Length};

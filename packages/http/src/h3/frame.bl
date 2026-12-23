@@ -2,7 +2,7 @@
 //! (draft-ietf-webtrans-http3), the capsules a session's CONNECT stream carries (RFC 9297), and
 //! the error codes of each.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::fmt;

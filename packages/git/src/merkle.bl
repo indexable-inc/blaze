@@ -13,7 +13,7 @@
 //!   (including `gpgsig`, `encoding`, `mergetag`, and custom headers) while carrying resolved
 //!   BLAKE3 DAG pointers.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{cmp::Ordering, fmt};
 

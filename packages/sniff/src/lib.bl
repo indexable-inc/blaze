@@ -6,7 +6,7 @@
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};

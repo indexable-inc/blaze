@@ -2,7 +2,7 @@
 //! world-space triplanar mapping), tangent-space normal decoding & RNM blending, and
 //! deterministic 3D value noise / fBm.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::{Vec3, cos, sin, sqrt};
 use blaze_own::{Alloc, DropWith, cap};

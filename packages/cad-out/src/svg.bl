@@ -25,7 +25,7 @@
 //! interior holes punch out cleanly, accompanied by optional engineering grid, datum axes, overall
 //! width/height dimension callouts in mm, and a scale bar.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 

@@ -21,7 +21,7 @@
 //!
 //! Deterministic for a fixed input order; not order-free (start from [`crate::canon`]'s form).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};

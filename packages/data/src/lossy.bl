@@ -13,7 +13,7 @@
 //! Nothing is silently dropped or coerced: missing required fields and wrong value kinds are
 //! always refused with a [`ShapeError`] naming the path.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, cell::RefCell, fmt};
 

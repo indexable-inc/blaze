@@ -13,7 +13,7 @@
 //! When no slot is writable the paint is dropped and marked dirty; the latch that frees a slot asks for a repaint. A
 //! frame the app's full queue refused frees its slot at once and asks for a repaint later (nothing else would ask:
 //! the app may have no frame of ours to latch).
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_text::{Put, Show, Writes};
 

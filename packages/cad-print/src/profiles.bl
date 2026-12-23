@@ -2,7 +2,7 @@
 //! zones), filament/resin/powder material profiles (9 materials), and standard brass heat-set
 //! insert geometry specifications (M2 through M6).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::Vec3;
 use blaze_text::{Put, Show, Writes};

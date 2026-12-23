@@ -11,7 +11,7 @@
 //!    buckles rigidly in the draped surface tangent frame `(T, B, N)`, tagged with a single rigid
 //!    anchor point so animation never stretches or shears metal hardware!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin};

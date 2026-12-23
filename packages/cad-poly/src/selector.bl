@@ -3,7 +3,7 @@
 //! Every selector tree is zero-allocation (`Copy`), and evaluation is strictly iterative
 //! (explicit worklist stack, zero recursion) and deterministic.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::abs;

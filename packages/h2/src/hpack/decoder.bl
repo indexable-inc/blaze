@@ -9,7 +9,7 @@
 //! field past the cap costs one lookup and no copy, so a block that names one large entry many
 //! times (the header list bomb) costs time in its own length and memory in the cap alone.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;

@@ -24,7 +24,7 @@
 //! thread, no allocation after `new_in`. Its tests pass (green b13ac2dcb9,
 //! 2026-11-17).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, fmt};
 

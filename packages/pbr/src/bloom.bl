@@ -6,7 +6,7 @@
 //! back into the HDR buffer, applies subtle optional lens vignette, and finishes with AgX/ACES
 //! tone mapping + sRGB RGBA8 encoding.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 

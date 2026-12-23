@@ -6,7 +6,7 @@
 //! `Dir::map_read`, `Dir::entries` via `getattrlistbulk`, `Dir::facts_of`, `Dir::read_link`) and
 //! passes the reply into [`StatusMachine::feed`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_git_fetch::{
     Kind as ObjectKind, Oid, oid_of,

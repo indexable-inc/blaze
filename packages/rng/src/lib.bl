@@ -18,7 +18,7 @@
 extern crate alloc;
 
 mod rng {
-    #![blaze::sans_io]
+    #![blaze::limit(io)]
 
     /// The Weyl increment, `2^64 / φ` rounded to odd.
     pub const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;

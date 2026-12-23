@@ -10,7 +10,7 @@
 //! The JSON is blaze-json's, read with a later duplicate key replacing an earlier one and written compact with keys
 //! sorted: the bytes serde_json (its default `BTreeMap` map) wrote before. An event is only scanned for its top-level
 //! `id` by the pull reader, building nothing.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

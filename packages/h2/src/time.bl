@@ -2,7 +2,7 @@
 //! clock's start, or a simulation's zero). The machine never reads a clock (rule 75): every
 //! entry point that can start or pass a deadline takes `now`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::time::Duration;
 

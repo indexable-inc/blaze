@@ -1,5 +1,5 @@
 //! Simulation controls for scoped facts, verified rewrites and shared-DAG extraction.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

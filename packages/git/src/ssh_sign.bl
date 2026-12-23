@@ -9,7 +9,7 @@
 //!   (explicitly detecting encrypted/passphrase keys and FIDO/Touch-ID `sk-ssh-ed25519` keys so
 //!   automated callers NEVER hang on interactive prompts!).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_base64::{DecodeError, OutputTooSmall, STANDARD};
 use blaze_ed25519::Refused;

@@ -7,7 +7,7 @@
 //! [`StyleSet`](crate::screen::StyleSet), or [`ExtTable`](crate::screen::ExtTable) is persisted,
 //! so snapshots remain portable across internal layout or schema updates.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::alloc::Allocator;

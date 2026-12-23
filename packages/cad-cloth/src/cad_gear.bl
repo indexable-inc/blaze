@@ -16,7 +16,7 @@
 //! vertex with `rigid_anchor = Some(anchor)` and `tri_layer = 3`, and appends directly to the
 //! garment mesh with zero stretching during animation.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     Axis, BlendOpts, BoxOpts, CadError, CompileError, CompileOpts, CylinderOpts, Graph, GraphOpts, Placement, Tape,

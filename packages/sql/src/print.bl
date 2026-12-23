@@ -9,7 +9,7 @@
 //! negative or not finite, a text literal with a lone `'`, a tree deeper than
 //! [`MAX_DEPTH`]) is refused with [`fmt::Error`] rather than written as other text.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -24,8 +24,7 @@ use crate::parse::MAX_DEPTH;
 
 /// Writes `statement` as text of the subset, which [`crate::parse::parse`] reads back to a tree
 /// [`crate::same::same`] to it.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub fn print<A: Allocator>(statement: &Statement<'_, A>, out: &mut impl fmt::Write) -> fmt::Result {
     Printer { out, parentheses: true }.statement(statement)
 }

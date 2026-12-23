@@ -6,7 +6,7 @@
 //! - [`bisect_mesh`] — exact plane slicing with optional multi-loop / hole-aware planar cap
 //! - [`deform_lattice`] — trilinear 2x2x2 Free-Form Deformation (FFD)
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{abs, cos, sin, sqrt};

@@ -28,7 +28,7 @@
 #![register_tool(blaze)]
 
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 use core::fmt;

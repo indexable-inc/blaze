@@ -6,7 +6,7 @@
 //! exact signed permutation `(x, y, z) → (x, z, −y)` (a quarter turn about X), applied to every
 //! position, normal, transform, centre, inertia, axis and box, so no value is rounded.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::MeshView;
 use blaze_int::idx;

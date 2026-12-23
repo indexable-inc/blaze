@@ -5,7 +5,7 @@
 //! Equality that ignores spans and the case of keywords is [`crate::same::same`]; the tree has
 //! no `PartialEq`, because two trees of one statement differ in their spans.
 
-#![blaze::sans_io]
+#![blaze::limit(panic, alloc, block, io, suspend, positions, state)]
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -24,10 +24,6 @@ pub struct Span {
 
 impl Span {
     /// Byte offsets into the source. All supported targets have at least 32-bit pointers.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn range(self) -> Range<usize> {
         let offset = |n| usize::try_from(n).unwrap_or(usize::MAX);
         offset(self.start)..offset(self.end)
@@ -153,6 +149,7 @@ pub struct Expr<'s, A: Allocator> {
 }
 
 impl<A: Allocator + fmt::Debug> fmt::Debug for Expr<'_, A> {
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Self-comparison completes only for bounded subset trees. In particular
         // never re-enter query formatting through an analytic expression.
@@ -316,10 +313,6 @@ impl ChainOp {
     pub const CONCAT_LEVEL: u8 = 4;
 
     /// The operator's precedence level, 0 the loosest. One chain holds one level.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn level(self) -> u8 {
         match self {
             ChainOp::Or => ChainOp::OR_LEVEL,

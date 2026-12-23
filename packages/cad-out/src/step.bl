@@ -12,7 +12,7 @@
 //! - ISO 10303-21 REAL literals always include a decimal point (`0.0`, `1.0E16`), formatted
 //!   directly via `blaze-text` with canonical `+0.0` (zero `core::fmt`, zero `as` casts).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::{D3, add, cross, scale, sub, tri_normal, unit, wide};

@@ -1,4 +1,4 @@
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::String;
 use blaze_own::testing::{Counting, TestHeap, every_failure};

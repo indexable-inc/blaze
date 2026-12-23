@@ -27,7 +27,7 @@
 //! or scratch buffers and verify the BLAKE3 integrity digest ONCE on decode; on any failure,
 //! output buffers are cleared so unverified bytes are never returned.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![blaze::wire_codec_impl]
 #![forbid(unsafe_code)]

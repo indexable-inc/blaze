@@ -20,7 +20,7 @@
 //!
 //! Written in the subset the MIR-to-Lean translator takes, as [`crate::world::disk`] is.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use std::alloc::Global;
 

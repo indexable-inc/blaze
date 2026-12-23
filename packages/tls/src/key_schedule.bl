@@ -3,7 +3,7 @@
 //! All ephemeral secrets are held in [`SecretBytes`], redact themselves in `Debug`, and wipe
 //! their backing storage via [`blaze_pqc::zeroize_bytes`] on `Drop`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

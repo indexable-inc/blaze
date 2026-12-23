@@ -8,7 +8,7 @@
 //! frames serves both; the caps are this protocol's own, since a file answer or a macro's
 //! output is far past the launcher's 16 MiB.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cbor::{Reader, major, write::{Head, head_len as cbor_uint_len}};
 use blaze_own::{Alloc, cap::Vec};

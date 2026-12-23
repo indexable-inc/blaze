@@ -4,7 +4,7 @@
 //!
 //! Pure `#![no_std]` sans-IO binary encoders and zero-copy mmap readers.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_deflate::crc32;
 use blaze_git_fetch::{Kind as ObjectKind, Oid};

@@ -7,7 +7,7 @@
 //!
 //! Every word looked for is ASCII, so the text is matched ignoring ASCII case in place: nothing is copied, and every
 //! offset found is an offset of the text itself.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// What a message asks for.
 #[derive(Clone, Copy, PartialEq, Eq)]

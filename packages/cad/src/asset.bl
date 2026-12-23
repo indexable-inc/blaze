@@ -4,7 +4,7 @@
 //! human/agent-readable per-part report ([`AssetReport`], [`PartReport`]), GPU-optimized GLB
 //! export, and direct preview rendering using the **actual exported meshes** ([`GameAsset::preview`]).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{CadPlant, Detail, Graph, Name, Placement, Tape};
 use blaze_cad_mesh::{

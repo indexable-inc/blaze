@@ -6,7 +6,7 @@
 //! what [`GzipDecoder::feed`] leaves unconsumed). The header is bounded by
 //! [`Limits::most_header`]: a name with no end is a typed refusal, not a buffer that grows.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

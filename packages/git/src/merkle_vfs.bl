@@ -4,7 +4,7 @@
 //!
 //! Zero OS filesystem calls, zero FUSE/FSKit/NFS dependency, zero `std`, `#![blaze::sans_io]`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{cmp::Ordering, fmt};
 

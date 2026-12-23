@@ -13,7 +13,7 @@
 //!
 //! Safe code only: reading mapped, untrusted bytes in place stays behind the check-then-view
 //! rule of compiler/src/rust/unsafe.md, and this never makes a view the checks don't cover.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use blaze_own::{Alloc, AllocFailure, cap::Vec};

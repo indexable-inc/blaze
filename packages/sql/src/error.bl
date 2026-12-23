@@ -2,7 +2,7 @@
 //! sum, which [`crate::check`] returns. Every message names the thing it is about (the token,
 //! the column, the parameter) and the rule that refused it, with its place in the text.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

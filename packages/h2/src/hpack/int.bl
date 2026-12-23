@@ -10,7 +10,7 @@
 //! that "Integer encodings that exceed implementation limits ... MUST be treated as decoding
 //! errors".
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure};

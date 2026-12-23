@@ -13,7 +13,7 @@
 //!
 //! Zero `unsafe`, zero `core::fmt`, zero `as` integer casts, zero stored allocators, bounded loops.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     CadPlant, Detail, Graph, Name, Node, NodeId, RayOpts, Scratch, Shape, Tape, eval_grad, eval_point, ray,

@@ -15,7 +15,7 @@
 //! leaves its old block in the arena until the task's frame resets, so a diagram that grew to its
 //! cap holds about twice its columns' bytes ([`PlantedBdd::bytes`] counts the live ones only).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::marker::PhantomData;
 

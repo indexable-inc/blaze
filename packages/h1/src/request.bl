@@ -3,7 +3,7 @@
 //! requests are equal bytes. Every field is checked before a byte is written: a CR or LF in a
 //! value would let a caller's data start a header of its own.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use crate::{
     error::{Error, Why},

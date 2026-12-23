@@ -1,7 +1,7 @@
 //! Zero-alloc typed linear directory watch requests (`WatchDirReq`, `NextChangeReq`,
 //! `UnwatchReq`), inert generational [`WatchHandle<'io>`], and deterministic [`SimWatchHandler`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{fmt, marker::PhantomData, mem::size_of, num::NonZeroU32};
 

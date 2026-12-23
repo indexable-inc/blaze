@@ -53,7 +53,7 @@
 // A core but for one site: [`cpu`]'s process-wide cache of the CPU's features (`FOUND`), which
 // D170 moves to blaze-sys as a value the driver reads once and hands in; blaze-sys has no CPU
 // call yet (wave-1124-sansio, W1 group a's report). The `*_on` entries take it handed in.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![deny(unsafe_code)]
 #![cfg_attr(

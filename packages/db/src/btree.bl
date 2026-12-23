@@ -9,7 +9,7 @@
 //! - Serves both primary table B+Trees (`pk_sort_key -> BZRW01 row bytes`) and secondary index
 //!   B+Trees (`(indexed_col_sort_key, pk_sort_key) -> empty`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::cell::Cell;

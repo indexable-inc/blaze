@@ -5,7 +5,7 @@
 //! asyncness, Cloudflare Worker `fetch` entry point), and exported `Env` bindings in exact
 //! declaration order (Rule 25).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};

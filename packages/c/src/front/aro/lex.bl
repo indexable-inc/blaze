@@ -5,7 +5,7 @@
 //! (matching C11/C23 Translation Phases 3–4, where keywords may still be `#define`d as macros),
 //! while [`Keyword::from_bytes`] classifies C11/C23/GNU (and gated C++) keywords for Phase 7.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use crate::{CDialect, IntKind, at};
 

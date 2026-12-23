@@ -3,7 +3,7 @@
 //! Boxes encode their contents. Flat sets and maps preserve key order in the
 //! resulting list or [`Map`], so hash iteration order never reaches the output.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

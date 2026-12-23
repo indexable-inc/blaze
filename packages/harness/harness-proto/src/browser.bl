@@ -14,7 +14,7 @@
 //!
 //! Every view is an off-screen (windowless, Alloy-style) CEF browser; [`ViewInfo`] is what both kinds of client see of
 //! one. Coordinates are view points from its top left; a ring's pixels are its points times its scale.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

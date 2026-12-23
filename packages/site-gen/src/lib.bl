@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 
 #[expect(blaze::std_use, reason = "in edition = \"blaze-2026.11\", `std` is Blaze's `bstd`; `#![no_std]` omits implicit `std` from the extern prelude")]

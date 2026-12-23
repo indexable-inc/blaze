@@ -1,6 +1,6 @@
 //! Sans-IO RFC 9000 / 9001 / 9002 / 9221 QUIC connection state machine.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::net::SocketAddr;
 use core::time::Duration;
@@ -60,7 +60,7 @@ enum PnSpaceId {
 }
 
 impl PnSpaceId {
-    #[blaze::pure]
+    #[blaze::limit(block, suspend, positions, state)]
     const fn index(self) -> usize {
         match self {
             Self::Initial => 0,

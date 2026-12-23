@@ -1,6 +1,6 @@
 //! Zero-allocation Starship-compatible prompt formatter over [`core::fmt::Write`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

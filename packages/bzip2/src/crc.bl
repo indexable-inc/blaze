@@ -8,7 +8,7 @@
 //! undone); a stream's CRC combines its blocks' ([`combine`]). Neither is a check of trust: a
 //! fetched archive is trusted by its digest, checked before a byte of it is decoded.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// `TABLE[n]` is the CRC register's change for the byte `n` at its top: the register shifted
 /// left by eight bits with the polynomial folded in, made as the crate compiles.

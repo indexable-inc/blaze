@@ -3,7 +3,7 @@
 //! Every storage, corruption, schema, SQL, and runtime failure carries its concrete structured
 //! cause without lossy string flattening or ambient allocation.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

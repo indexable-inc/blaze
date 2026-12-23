@@ -8,7 +8,7 @@
 //! The decoder and the encoder are each a loop over their input; neither recurses. Both own their
 //! dynamic table, in the allocator passed in, bounded by its maximum size (section 4.2).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

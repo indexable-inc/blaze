@@ -10,7 +10,7 @@
 //! targets of each one's full cube over all target atoms, so exactly the request's targets are
 //! configurations. Cargo's feature implications (`a = ["b"]`) are `a -> b` in `valid` too.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 use core::fmt;

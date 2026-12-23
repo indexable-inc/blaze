@@ -13,7 +13,7 @@
 //! A received message has the kernel's trailer after it, which [`decode`] ignores; port names in it are the
 //! receiver's own, each one send right. [`decode`] borrows the body from the receive buffer and allocates nothing;
 //! only a standalone receive copies it out.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, blaze_int::idx, cap::Vec};
 use blaze_text::{Put, Show, Writes};

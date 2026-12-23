@@ -5,7 +5,7 @@
 //! client, `infect`/`disinfect`) talks ONLY to [`ObjectStore`] and [`RefStore`], so the engine can
 //! run over `.bgit` mmap slabs, legacy `.git`, in-memory `MemStore`, `Sim`, or any custom backend.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, cmp::Ordering};
 

@@ -51,10 +51,7 @@ pub struct Shares<#[blaze::linear] T, K, const N: usize, const D: usize> {
 impl<#[blaze::linear] T, K, const N: usize, const D: usize> Deref for Shares<T, K, N, D> {
     type Target = T;
 
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     fn deref(&self) -> &T {
         // SAFETY: the value is freed only by `whole`, which takes every part by value; this
         // part exists, so that has not happened, and it cannot while the borrow of `self`

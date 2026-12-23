@@ -10,7 +10,7 @@
 //!
 //! [`frame`] encodes a complete frame. A stream driver checks a header with [`check`] before reading the
 //! payload. Buffered readers use [`split`] to consume one complete frame at a time.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

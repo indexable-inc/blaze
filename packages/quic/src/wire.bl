@@ -1,6 +1,6 @@
 //! RFC 9000 §17–19, RFC 9001 §5.4, and RFC 9221 QUIC packet header, transport parameter, and frame codecs.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::SharedAlloc;
 use blaze_tls::{AEAD_TAG_LEN, MAX_QUIC_TRANSPORT_PARAMS_LEN, QuicPacketKeys};

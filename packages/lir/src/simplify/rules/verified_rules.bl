@@ -11,7 +11,7 @@
 //!
 //! Wired directly into [`crate::simplify::rules`] via [`apply_verified_rules`], replacing
 //! hand-coded duplicate peephole patterns with one Lean-certified table.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use crate::{Flags, IntCond, Op, Value, View};
 

@@ -2,7 +2,7 @@
 //! [`Description`], a driver compares it with the engine's own, and the typed surface builds
 //! the parameter record and the row type from it.
 
-#![blaze::sans_io]
+#![blaze::limit(panic, alloc, block, io, suspend, positions, state)]
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
@@ -28,10 +28,6 @@ pub struct RustTy<'s> {
 }
 
 impl RustTy<'static> {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn of<T: 'static>(name: &'static str) -> RustTy<'static> {
         RustTy { name, id: TypeId::of::<T>() }
     }
@@ -49,9 +45,7 @@ impl Storage {
     ];
 
     /// The storage `cast` names by `name`, without regard to ASCII case.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::may(panic)]
     pub fn named(name: &str) -> Option<Storage> {
         Storage::NAMES
             .iter()
@@ -60,9 +54,7 @@ impl Storage {
     }
 
     /// The name `cast` writes this storage by; `None` only if [`Storage::NAMES`] missed it.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::may(panic)]
     pub fn name(self) -> Option<&'static str> {
         Storage::NAMES.iter().find(|&&(storage, _)| storage == self).map(|&(_, text)| text)
     }
@@ -74,10 +66,6 @@ impl Storage {
         reason = "names `String` and `Vec<u8>`, the types a text and a blob column are read \
                   into, for their `TypeId`s; no value is made and no allocator is used"
     )]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn plain(self) -> RustTy<'static> {
         match self {
             Storage::Boolean => RustTy::of::<bool>("bool"),
@@ -167,10 +155,6 @@ pub enum ValueRef<'a> {
 
 impl ValueRef<'_> {
     /// Its storage; `None` for null.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn storage(&self) -> Option<Storage> {
         match self {
             ValueRef::Null => None,

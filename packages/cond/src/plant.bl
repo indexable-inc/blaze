@@ -4,7 +4,7 @@
 //! NoPlant>`, whose every `has` is `false`, so each check compiles away. The truth-table oracle's
 //! controls (tests/mod.bl) make an arena with a value of this enum.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

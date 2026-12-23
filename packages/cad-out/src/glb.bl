@@ -60,7 +60,7 @@
 //! Keys in the fixed order above; arrays in scene, role and triangle order; numbers by the
 //! crate's emitter; nothing else read. Two calls on one scene give equal bytes.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::geom::{Aabb, P3, narrow, plus_zero, plus_zeros, round_even, unit, wide};
 use blaze_cad_mesh::{Columns, Dequantize, MaterialRole, MeshView, QuantError, QuantOpts, ShapeError, Within, quantize_positions};

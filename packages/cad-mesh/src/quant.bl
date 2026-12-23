@@ -31,7 +31,7 @@
 //! quantized normals are plain normalized `VEC3`s; octahedral normals are for blaze's own runtime
 //! formats.)
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};

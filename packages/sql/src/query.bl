@@ -9,7 +9,7 @@
 //! subset's checker refuses that variant by name, so nothing here reaches an engine through
 //! [`crate::check`]. When the typed surface takes subqueries, its `Select` folds into [`Core`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -263,10 +263,7 @@ pub enum Analytic<'s, A: Allocator> {
 
 impl<A: Allocator> Analytic<'_, A> {
     /// What it is, for a message.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn what(&self) -> &'static str {
         match self {
             Analytic::Subquery(_) => "a subquery",
@@ -360,10 +357,7 @@ impl TypeName {
     ];
 
     /// The type spelled `name`, without regard to ASCII case.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn named(name: &str) -> Option<TypeName> {
         TypeName::NAMES.iter().find(|(text, _)| text.eq_ignore_ascii_case(name)).map(|&(_, ty)| ty)
     }

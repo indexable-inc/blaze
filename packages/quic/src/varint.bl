@@ -1,6 +1,6 @@
 //! RFC 9000 §16 QUIC variable-length integer codec (1, 2, 4, or 8 bytes; 62-bit unsigned range).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

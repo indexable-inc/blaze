@@ -9,7 +9,7 @@
 //! waiting thread, to the holder of what it waits on), and a walk from any waiter either
 //! returns to a thread it passed (the cycle) or ends at a head.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![forbid(unsafe_code)]
 

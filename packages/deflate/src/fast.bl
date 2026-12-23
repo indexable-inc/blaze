@@ -19,7 +19,7 @@
 //! bit or none, need less): 2342 entries for 288 literal/length symbols at 11 bits, 402 for 32
 //! distance symbols at 8 bits (the bounds libdeflate also uses).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use crate::{
     error::{Tree, Why},

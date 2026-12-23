@@ -1,7 +1,7 @@
 //! zlib framing (RFC 1950): a two-byte header, a raw DEFLATE stream, and the Adler-32 of the
 //! output, big-endian. Git's loose objects and the objects of a pack are zlib streams.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

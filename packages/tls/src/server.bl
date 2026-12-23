@@ -13,7 +13,7 @@
 //! - ALPN negotiation, TLS 1.3 record encryption, and reusable handshake primitives shared with
 //!   [`crate::quic_keys::QuicTlsServer`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

@@ -23,7 +23,7 @@
 //! `:method` and `:authority` only). Section 8.3.2: a response has `:status` alone. `:protocol`
 //! (RFC 8441) is refused by name: we never send SETTINGS_ENABLE_CONNECT_PROTOCOL.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 
@@ -276,7 +276,7 @@ pub struct ResponseHead<'h> {
     pub fields: &'h [Field<'h>],
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -291,13 +291,13 @@ fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn strip_prefix_bytes(bytes: &[u8], prefix: u8) -> Option<&[u8]> {
     let [first, rest @ ..] = bytes else { return None };
     (*first == prefix).then_some(rest)
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn contains_byte(bytes: &[u8], byte: u8) -> bool {
     bytes.iter().any(|&candidate| candidate == byte)
 }
@@ -354,7 +354,7 @@ pub fn check_value(value: &[u8]) -> Result<(), HeadWhy> {
     Ok(())
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn valid_status(status: u16) -> bool {
     (100..=599).contains(&status) && status != 101
 }
@@ -423,7 +423,7 @@ struct Authority<'a> {
 }
 
 impl Authority<'_> {
-    #[blaze::pure]
+    #[blaze::limit(block, suspend, positions, state)]
     fn agrees(self, other: Authority<'_>, default_port: Option<u16>) -> bool {
         if self.port.or(default_port) != other.port.or(default_port) {
             return false;
@@ -436,7 +436,7 @@ impl Authority<'_> {
     }
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, HeadWhy> {
     check_value(authority)?;
     let invalid = HeadWhy::AuthorityHost;
@@ -467,7 +467,7 @@ fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, Hea
 }
 
 /// RFC 3986 path and query characters, including complete percent triplets.
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn valid_path(bytes: &[u8]) -> bool {
     let mut iter = bytes.iter();
     while let Some(&byte) = iter.next() {
@@ -482,7 +482,7 @@ fn valid_path(bytes: &[u8]) -> bool {
     true
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn check_target<'a>(
     method: &[u8],
     scheme: Option<&[u8]>,
@@ -548,7 +548,7 @@ enum Section<'a> {
     Regular,
 }
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn outgoing_fault(index: Option<usize>, why: HeadWhy) -> HeadFault {
     HeadFault { index: index.map(|i| u16::try_from(i).unwrap_or(u16::MAX)), why }
 }

@@ -2,7 +2,7 @@
 //!
 //! The rules in [`steps`] are the design of the lessons: they are what makes a course here active (asked, not told),
 //! short, and bent toward what this person keeps missing.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

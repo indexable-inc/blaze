@@ -5,7 +5,7 @@
 //! an error is made, into the cursor's allocator; reading a value that fits allocates nothing
 //! for the path.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::{cell::RefCell, fmt, fmt::Write as _};

@@ -43,7 +43,7 @@ pub use wire::WireSlice;
 pub struct Align(NonZeroUsize);
 
 impl Align {
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn new(bytes: usize) -> Option<Self> {
         match NonZeroUsize::new(bytes) {
             Some(n) if bytes.is_power_of_two() => Some(Self(n)),
@@ -51,7 +51,7 @@ impl Align {
         }
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn from_pow2_shift(shift: u32) -> Option<Self> {
         match 1usize.checked_shl(shift) {
             Some(bytes) => Self::new(bytes),
@@ -59,18 +59,18 @@ impl Align {
         }
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn get(self) -> usize {
         self.0.get()
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn is_aligned(self, value: usize) -> bool {
         self.down(value) == value
     }
 
     /// The least aligned value at or above `value`, if representable.
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn checked_up(self, value: usize) -> Option<usize> {
         match value.checked_add(self.get() - 1) {
             Some(top) => Some(self.down(top)),
@@ -78,7 +78,7 @@ impl Align {
         }
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn down(self, value: usize) -> usize {
         value & !(self.get() - 1)
     }
@@ -91,7 +91,7 @@ impl Align {
 pub struct FiniteF32(f32);
 
 impl FiniteF32 {
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub fn new(v: f32) -> Option<Self> {
         if !v.is_finite() {
             return None;
@@ -99,7 +99,7 @@ impl FiniteF32 {
         Some(Self(if v.to_bits() == (-0.0f32).to_bits() { 0.0 } else { v }))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn get(self) -> f32 {
         self.0
     }
@@ -142,7 +142,7 @@ impl fmt::Display for FiniteF32 {
 pub struct FiniteF64(f64);
 
 impl FiniteF64 {
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub fn new(v: f64) -> Option<Self> {
         if !v.is_finite() {
             return None;
@@ -150,7 +150,7 @@ impl FiniteF64 {
         Some(Self(if v.to_bits() == (-0.0f64).to_bits() { 0.0 } else { v }))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn get(self) -> f64 {
         self.0
     }
@@ -208,22 +208,22 @@ impl fmt::Display for DepthExceeded {
 impl core::error::Error for DepthExceeded {}
 
 impl<const MAX: u16> Depth<MAX> {
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn root() -> Self {
         Self(0)
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn current(self) -> u16 {
         self.0
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn remaining(self) -> u16 {
         MAX - self.0
     }
 
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub const fn descend(self) -> Result<Self, DepthExceeded> {
         if self.0 < MAX {
             Ok(Self(self.0 + 1))

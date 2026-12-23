@@ -3,7 +3,7 @@
 //! `plant: impl Planted<Base64Plant>`; shipped code passes `NoPlant`, whose every `has` is
 //! `false`, so the check compiles away. The round trip's control (tests.bl) passes a value.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

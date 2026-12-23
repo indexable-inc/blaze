@@ -5,7 +5,7 @@
 //! All storage uses caller-supplied explicit `Alloc<'_>` (Rule 11), dense `NodeId(u32)` handles
 //! (Rule 73), and bounded node/depth caps (Rule 18). Zero `unsafe`, zero `core::fmt`, zero `as`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};

@@ -1,6 +1,6 @@
 //! [`Value`], [`Int`] and [`Kind`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::{cmp::Ordering, fmt, ops::ControlFlow};

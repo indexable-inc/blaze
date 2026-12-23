@@ -8,7 +8,7 @@
 //!    so cloth collides directly against hard-surface Blaze-CAD equipment (holsters, plates, gear)
 //!    with zero mesh conversion!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{Scratch, Tape, eval_grad, eval_point};
 use blaze_cad_mesh::{ClosestTrianglePoint, TriangleRegion};

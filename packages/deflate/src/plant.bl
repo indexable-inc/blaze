@@ -6,7 +6,7 @@
 //! `NoPlant`, whose every `has` is `false`, so each check compiles away. The tests' controls
 //! (tests.bl) pass a value.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

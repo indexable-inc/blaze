@@ -13,7 +13,7 @@
 //! (blaze-deflate, at the level asked). Every step is a function of the pixels alone, so the
 //! bytes are too.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_deflate::{Crc32, DeflateError, Level, MAX_RATIO, unzlib, zlib};
 use blaze_int::{Int, idx};

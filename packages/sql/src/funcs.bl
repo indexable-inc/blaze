@@ -1,7 +1,7 @@
 //! The functions of the subset and their types: one table that inference types a call by and
 //! rendering writes a call by. A function not in [`FUNCTIONS`] is an error naming it.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 
@@ -16,10 +16,7 @@ pub enum Arity {
 
 impl Arity {
     /// Whether `count` arguments fit.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn admits(self, count: usize) -> bool {
         match self {
             Arity::Exactly(n) => usize::try_from(n).is_ok_and(|n| n == count),
@@ -201,9 +198,7 @@ pub static FUNCTIONS: [Function; 10] = [
 
 /// The function a call names: an unquoted name without regard to ASCII case, a quoted one
 /// exactly (so `"COUNT"` is no function, as on Postgres).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn lookup(name: &Name<'_>) -> Option<&'static Function> {
     FUNCTIONS.iter().find(|function| {
         if name.quoted {

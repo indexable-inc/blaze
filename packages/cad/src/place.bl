@@ -10,7 +10,7 @@
 //!
 //! Zero `unsafe`, zero `core::fmt`, zero `as` integer casts, zero stored allocators, zero recursion.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Name, Placement, Points, Scratch, Solid, Tape, compile,

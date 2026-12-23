@@ -7,7 +7,7 @@
 //! [`MAX_DEPTH`] is the same as nothing: the parser makes no such tree, and the bound keeps
 //! the walk off the end of the stack.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::cell::Cell;
@@ -19,8 +19,7 @@ use crate::parse::MAX_DEPTH;
 
 /// Whether two trees are one statement: equal but for spans, with unquoted names compared
 /// without regard to ASCII case.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub fn same<A: Allocator, B: Allocator>(a: &Statement<'_, A>, b: &Statement<'_, B>) -> bool {
     match a {
         Statement::Select(a) => {
@@ -71,8 +70,7 @@ pub fn same<A: Allocator, B: Allocator>(a: &Statement<'_, A>, b: &Statement<'_, 
 }
 
 /// [`same`] for two expressions.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub fn same_expr<A: Allocator, B: Allocator>(a: &Expr<'_, A>, b: &Expr<'_, B>) -> bool {
     let complete = Cell::new(true);
     expr(a, b, 1, &complete).is_eq() && complete.get()

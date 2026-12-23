@@ -2,7 +2,7 @@
 //! their images, with no unpredictable branch; [`position`] and [`contains`], by vector compare
 //! for plain keys of 1, 2, 4 and 8 bytes.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::simd::{Mask, Simd, SimdElement, cmp::SimdPartialEq};
 

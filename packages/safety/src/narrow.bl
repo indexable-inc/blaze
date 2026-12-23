@@ -1,3 +1,4 @@
+#![blaze::limit(block, suspend, positions, state)]
 //! Fixed-target conveniences for the integer conversions in [`blaze_int`].
 #![forbid(unsafe_code)]
 
@@ -17,7 +18,7 @@ pub trait IntNarrowExt: Copy {
     fn sat_u32(self) -> u32;
 }
 
-#[blaze::pure]
+#[blaze::limit(io)]
 fn exact<T>(value: Result<T, Narrowed>) -> Option<T> {
     match value {
         Ok(n) => Some(n),
@@ -26,54 +27,54 @@ fn exact<T>(value: Result<T, Narrowed>) -> Option<T> {
 }
 
 impl IntNarrowExt for u64 {
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn try_u32(self) -> Option<u32> {
         exact(Narrow::<u32>::narrowed(self))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn try_u16(self) -> Option<u16> {
         exact(Narrow::<u16>::narrowed(self))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn try_u8(self) -> Option<u8> {
         exact(Narrow::<u8>::narrowed(self))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn trunc_u32(self) -> u32 {
         self.truncated()
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn sat_u32(self) -> u32 {
         self.saturated()
     }
 }
 
 impl IntNarrowExt for usize {
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn try_u32(self) -> Option<u32> {
         exact(Narrow::<u32>::narrowed(self))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn try_u16(self) -> Option<u16> {
         exact(Narrow::<u16>::narrowed(self))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn try_u8(self) -> Option<u8> {
         exact(Narrow::<u8>::narrowed(self))
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn trunc_u32(self) -> u32 {
         self.truncated()
     }
 
-    #[blaze::pure]
+    #[blaze::limit(io)]
     fn sat_u32(self) -> u32 {
         self.saturated()
     }
@@ -83,6 +84,7 @@ impl IntNarrowExt for usize {
 mod tests {
     use super::IntNarrowExt;
 
+    #[blaze::may(block, suspend, positions, state)]
     fn check(
         value: impl IntNarrowExt,
         byte: Option<u8>,
@@ -98,6 +100,7 @@ mod tests {
     }
 
     #[test]
+    #[blaze::may(block, suspend, positions, state)]
     fn narrowing_at_unsigned_boundaries() {
         let max8 = u64::from(u8::MAX);
         let max16 = u64::from(u16::MAX);

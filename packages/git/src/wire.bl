@@ -14,7 +14,7 @@
 //!   HTTP/1.1 request/response codecs (including `Transfer-Encoding: chunked` and `Git-Protocol:
 //!   version=2`) so real `git clone/fetch/push http://...` works directly against our server!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

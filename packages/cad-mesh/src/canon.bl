@@ -8,7 +8,7 @@
 //! for a fixed input order (simplification, levels of detail, cache and fetch order, clusters,
 //! decomposition) are order-free when started from this form.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 

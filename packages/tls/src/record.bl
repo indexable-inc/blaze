@@ -4,7 +4,7 @@
 //! and `ChaCha20Poly1305` directly with RFC 8446 §5.3 sequence-XOR 96-bit nonces and
 //! RFC 8446 §5.4 inner content type framing.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

@@ -100,7 +100,7 @@
 //! recomputed by [`crate::shade()`] at the given crease angle, split at marks and borders.
 //! Tangents, UVs and colours are not carried: a mesh with them is refused by name.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::Vec3;
 use blaze_own::planted::{NoPlant, Planted};

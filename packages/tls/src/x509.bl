@@ -4,7 +4,7 @@
 //! Replaces `untrusted` + `rustls-webpki` + `rustls-pki-types` using `blaze-pqc::{nist_ecc, rsa}`
 //! and `blaze-ed25519`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 use core::net::IpAddr;

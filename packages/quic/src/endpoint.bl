@@ -1,6 +1,6 @@
 //! Sans-IO QUIC [`Endpoint`] multiplexing connections over a single UDP socket.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::net::SocketAddr;
 use core::time::Duration;

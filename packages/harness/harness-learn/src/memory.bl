@@ -5,7 +5,7 @@
 //! know is skipped and surfaced in [`blaze_data::Decoded::unknown`], a missing or null field defaults and is named in
 //! [`blaze_data::Decoded::defaulted`], and one entry of `checks` or `finished` that does not read is kept as it was in
 //! [`Progress::unread`] (named, with why) and written back unchanged, so one bad entry never loses the rest.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

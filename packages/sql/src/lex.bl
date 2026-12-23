@@ -6,7 +6,7 @@
 //! Keywords are reserved: a word equal to one (without regard to ASCII case) is always that
 //! keyword, and the parser says to quote it where a name was meant.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::ops::Range;
 
@@ -118,18 +118,14 @@ const KEYWORDS: [(&str, Keyword); 41] = [
 ];
 
 /// The keyword `word` is, without regard to ASCII case.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub(crate) fn keyword(word: &str) -> Option<Keyword> {
     KEYWORDS.iter().find(|(text, _)| text.eq_ignore_ascii_case(word)).map(|&(_, keyword)| keyword)
 }
 
 /// How `keyword` is written, in lower case: the one place a keyword's text is spelled, which the
 /// printer writes from. `None` only if [`KEYWORDS`] missed it.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub(crate) fn keyword_text(keyword: Keyword) -> Option<&'static str> {
     KEYWORDS.iter().find(|&&(_, it)| it == keyword).map(|&(text, _)| text)
 }
@@ -205,19 +201,13 @@ pub(crate) enum Tok<'s> {
 
 impl Tok<'_> {
     /// The keyword this token is, if it is one.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub(crate) fn keyword(self) -> Option<Keyword> {
         if let Tok::Keyword(keyword) = self { Some(keyword) } else { None }
     }
 
     /// The operator or punctuation this token is, if it is one.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub(crate) fn punct(self) -> Option<Punct> {
         if let Tok::Punct(punct) = self { Some(punct) } else { None }
     }
@@ -241,10 +231,7 @@ pub(crate) struct Lexer<'s> {
 
 /// The parser bounds the text at `TEXT_MOST`. Check the offsets here too so a
 /// lexer used directly cannot wrap a token or diagnostic into earlier text.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block, suspend, positions, state)]
 fn span<'s>(range: Range<usize>) -> Result<Span, SyntaxError<'s>> {
     let too_long = |_| SyntaxError {
         kind: SyntaxErrorKind::TextTooLong { bytes: range.end.max(range.start) },
@@ -281,27 +268,18 @@ fn is_space(byte: u8) -> bool {
 }
 
 impl<'s> Lexer<'s> {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub(crate) fn new(text: &'s str) -> Lexer<'s> {
         Lexer { text, at: 0, tokens: 0, grammar: Grammar::Subset }
     }
 
     /// A lexer for the query grammar.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub(crate) fn for_queries(text: &'s str) -> Lexer<'s> {
         Lexer { text, at: 0, tokens: 0, grammar: Grammar::Query }
     }
 
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub(crate) fn grammar(&self) -> Grammar {
         self.grammar
     }
@@ -359,9 +337,7 @@ impl<'s> Lexer<'s> {
     }
 
     /// The next token, or the error that stops the text at it.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub(crate) fn next_token(&mut self) -> Result<Token<'s>, SyntaxError<'s>> {
         // Reject SQL terminators before a quoted token or comment can hide them.
         // This checks source text only, never the values of bound parameters.

@@ -19,7 +19,7 @@
 //! section 4.2 asks for: "the smallest maximum table size that occurs in that interval MUST be
 //! signaled in a dynamic table size update. The final maximum size is always signaled".
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure};

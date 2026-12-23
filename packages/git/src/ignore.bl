@@ -5,7 +5,7 @@
 //! anchored rules (leading or interior `/`), `**` double-star globs, `*`, `?`, `[a-z]` / `[!a-z]`
 //! character classes, backslash escaping, and trailing-space trimming.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_memchr::memchr;
 use blaze_own::{Alloc, cap::{String, Vec}, planted::Planted};

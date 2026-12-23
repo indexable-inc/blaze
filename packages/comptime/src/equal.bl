@@ -12,7 +12,7 @@
 //! blaze-proc-macro, outside this crate: a `stat:` row is a [`blaze_roots::Seen::File`] or
 //! [`blaze_roots::Seen::Listing`] here (host.bl keys a stat by content).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_roots::Entry;
 

@@ -54,7 +54,7 @@
 
 // A core: atomics over memory it was handed (`Lines` over a named allocator, or a simulation's
 // `Cells`), no clock, no IO; the drain is a step machine a simulation interleaves.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::fmt;

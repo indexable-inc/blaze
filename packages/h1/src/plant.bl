@@ -4,7 +4,7 @@
 //! every `has` is `false`, so the check compiles away. The split oracle's control (tests.bl)
 //! passes a value.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

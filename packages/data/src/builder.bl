@@ -1,6 +1,6 @@
 //! Construct values from iterators or one field or item at a time.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

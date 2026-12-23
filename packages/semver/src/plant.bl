@@ -5,7 +5,7 @@
 //! `false`, so the check compiles away. The precedence oracle's control (tests.bl) passes a
 //! value.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

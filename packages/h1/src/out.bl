@@ -1,7 +1,7 @@
 //! Where a request's head or a response's body is written: blaze-own's vector, in the caller's
 //! allocator.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

@@ -13,7 +13,7 @@
 //! stack tracking, and deterministic target predefined macros derived solely from
 //! `CTarget` / `CAbi` / `CDialect` (fixed `__DATE__` / `__TIME__` / `__TIMESTAMP__`, zero clock).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 use core::num::NonZeroU32;

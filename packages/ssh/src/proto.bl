@@ -250,7 +250,7 @@ enum Field {
 }
 
 impl Field {
-    #[blaze::pure]
+    #[blaze::limit(block, io, suspend, positions, state)]
     fn validate(self, value: &str) -> Result<&str, FrameError> {
         let invalid = match self {
             Self::Host => value.is_empty() || value.starts_with('-')

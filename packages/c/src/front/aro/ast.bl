@@ -11,7 +11,7 @@
 //! In parsed rows, omitted flags are zero and `NONE` denotes an absent operand or symbol.
 //! A layout written as `extra[...]` stores the starting [`ExtraIdx`] of those words.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

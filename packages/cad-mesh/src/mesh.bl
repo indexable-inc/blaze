@@ -4,7 +4,7 @@
 //! finite attributes, indices in range, creases sorted), so algorithms can rely on those invariants.
 //! Whether the surface is closed, manifold and oriented is the verifier's ([`crate::check()`]).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec, replace_linear};
 

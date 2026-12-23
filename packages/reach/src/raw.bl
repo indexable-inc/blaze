@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc, block)]
 //! Reflection as the walk reads it ([`reach`](super::reach)): `core::mem::type_info` and
 //! `core::reflect`, each fact one small function over a `TypeId`. Every fact but [`name`] is
 //! the pinned nightly's own `type_info`, so the walk runs under rustc too; `core::reflect` is
@@ -15,27 +16,18 @@ use core::mem::type_info::{self, Generic, TypeKind};
 use super::reach::Shape;
 
 /// The id of `T`, which need not outlive `'static`: an instance is its own id.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(io, suspend, positions, state)]
 pub const fn id<T: ?Sized>() -> TypeId {
     type_info::of::<T>()
 }
 
 /// Whether two ids are of one type.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub const fn same(a: TypeId, b: TypeId) -> bool {
     a == b
 }
 
 /// What a type with no `Owns` impl is.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn shape(id: TypeId) -> Shape {
     // A tuple is never asked of `info`: the pinned nightly (16d1ffac17ad) panics there on every
     // tuple, a rustc bug. Its `write_type_info` (rustc_const_eval, const_eval/type_info.rs)
@@ -69,9 +61,6 @@ pub fn shape(id: TypeId) -> Shape {
 /// field's name, which answer for every type (`fields` is 0 for one with none), never of
 /// `info` ([`shape`] says why).
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 fn is_tuple_like(id: TypeId) -> bool {
     if same(id, self::id::<()>()) {
         return true;
@@ -86,54 +75,36 @@ fn is_tuple_like(id: TypeId) -> bool {
 
 /// How many variants: an enum's, one for anything else.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn variants(id: TypeId) -> usize {
     id.variants()
 }
 
 /// How many fields the variant has.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn fields(id: TypeId, variant: usize) -> usize {
     id.fields(variant)
 }
 
 /// The type of a field.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn field(id: TypeId, variant: usize, field: usize) -> TypeId {
     id.field(variant, field).type_id()
 }
 
 /// The name of a field: a tuple's is its index.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn field_name(id: TypeId, variant: usize, field: usize) -> &'static str {
     id.field(variant, field).name()
 }
 
 /// The name of an enum's variant.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn variant_name(id: TypeId, variant: usize) -> &'static str {
     id.variant(variant).name()
 }
 
 /// What an array or slice holds, what a reference or raw pointer points at.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn inner(id: TypeId) -> Option<TypeId> {
     match id.element_ty() {
         Some(element) => Some(element),
@@ -143,17 +114,13 @@ pub fn inner(id: TypeId) -> Option<TypeId> {
 
 /// How many generic arguments the type has.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn args(id: TypeId) -> usize {
     id.generics().len()
 }
 
 /// The generic argument at `at`, when it is a type.
 #[rustc_comptime]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::may(panic)]
 pub fn arg(id: TypeId, at: usize) -> Option<TypeId> {
     let generics = id.generics();
     if at >= generics.len() {
@@ -170,9 +137,6 @@ pub fn arg(id: TypeId, at: usize) -> Option<TypeId> {
 /// intrinsic, not `TypeId::trait_info_of_trait_type_id`, which answers `None` for every
 /// unsized type: a `dyn Job` is asked whether its trait vouches for it.
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn implements(id: TypeId, marker: TypeId) -> bool {
     if core::intrinsics::reflection::type_id_vtable(id, marker).is_some() {
         return true;
@@ -188,9 +152,6 @@ pub fn implements(id: TypeId, marker: TypeId) -> bool {
 /// The type as a diagnostic names it (`Shared<Parent>`).
 #[cfg(blaze)]
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn name(id: TypeId) -> &'static str {
     core::reflect::name_of(id)
 }
@@ -201,18 +162,14 @@ pub fn name(id: TypeId) -> &'static str {
 /// same; only its message is poorer (std.md, "Two builders").
 #[cfg(not(blaze))]
 #[rustc_comptime]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 pub fn name(id: TypeId) -> &'static str {
     let _ = id;
     "a type rustc's reflection does not name"
 }
 
 /// The first `len` bytes as text, or a diagnostic for an invalid length or UTF-8 prefix.
-#[blaze::pure(trusted = "split_at only reborrows the shared bytes and from_utf8 only validates the prefix")]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(block, io, suspend, positions, state, trusted = "split_at only reborrows the shared bytes and from_utf8 only validates the prefix")]
+#[blaze::may(panic)]
 pub const fn text(bytes: &[u8], len: usize) -> &str {
     if len > bytes.len() {
         return "reflection text length exceeds buffer";

@@ -4,7 +4,7 @@
 //! Decoding stops at the smaller of the request limit and 256 MiB. The inflater also
 //! checks cumulative expansion before writing each run, even across receive boundaries.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use blaze_deflate::{Error, Format, GzipDecoder, Limits, Why};
@@ -12,7 +12,7 @@ use blaze_own::{SharedAlloc, Vec};
 
 use crate::client::Kind;
 
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 fn limits(most: u64) -> Limits {
     Limits {
         most_out: most.min(256 << 20),

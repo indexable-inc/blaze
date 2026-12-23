@@ -11,7 +11,7 @@
 //!    bending, elastic gathering, unified body + boots + Blaze-CAD solid + inner-layer contact
 //!    with Coulomb friction, and deterministic spatial-hash cloth self-collision.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::Scratch;
 use blaze_int::idx;

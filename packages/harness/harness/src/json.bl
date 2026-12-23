@@ -6,7 +6,7 @@
 //! written is compact with its keys sorted ([`line`], serde_json's `to_string` of its sorted map); `v["k"]` of a missing
 //! key, of a value that is no map, or `v[i]` past a list reads as nothing ([`J`]), and a number reads as a float when the
 //! float holds it exactly (`as_f64` of `42`).
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_data::ToValue;
 

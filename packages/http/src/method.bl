@@ -1,7 +1,7 @@
 //! A request's method: the eight of RFC 9110 section 9.3 a client asks with, `CONNECT` aside
 //! (a proxy tunnel's, written by [`crate::proxy`] itself).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::fmt;

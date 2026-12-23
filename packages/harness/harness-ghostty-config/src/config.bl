@@ -1,7 +1,7 @@
 //! What a Ghostty config says, as values: colours a layer sets, one appearance's theme filled
 //! in, the fonts, padding and cursor blink, and where the files are. No IO: [`crate::load`]
 //! reads the files as bytes the driver hands in.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, HostPath, cap, replace_linear};
 use crate::OwnedVec;

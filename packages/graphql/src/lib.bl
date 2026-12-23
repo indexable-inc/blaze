@@ -27,7 +27,7 @@
 #![feature(custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::fmt;

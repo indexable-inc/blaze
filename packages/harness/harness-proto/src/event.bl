@@ -1,7 +1,7 @@
 //! A chat's agent-neutral events: what the daemon records, a chat attach streams and a chat log holds (the table of
 //! what each means is in packages/harness/harness/src/chat/mod.bl). Each is one [`crate::frame::T_EVENT`] frame, a map
 //! with `ev` naming it and `ts` (ms since the epoch) beside its fields.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

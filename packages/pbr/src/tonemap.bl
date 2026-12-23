@@ -1,6 +1,6 @@
 //! Filmic HDR tone mapping (AgX and ACES Fitted) and deterministic sRGB conversions.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::pow;
 

@@ -6,7 +6,7 @@
 //!
 //! A url is read once into [`Read`], borrowed from its text; [`Origin::of`] keeps one in the caller's allocator, and
 //! [`Origin::admits`] compares a navigation's without allocating.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{AllocFailure, String};
 use blaze_text::{Put, PutDisplay, Show, Writes};

@@ -17,7 +17,7 @@
 //! - **Strict AND verification:** BOTH classical Ed25519 (`blaze-ed25519` strict RFC 8032 §5.1.7)
 //!   AND FIPS 204 `ML-DSA-65` MUST verify; failure of either component returns a typed error loudly.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

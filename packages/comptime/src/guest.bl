@@ -4,7 +4,7 @@
 //! steps it in; [`Guest::answer`] is then the typed answer, checked to fit the call it answers.
 //! One call is in flight at a time (call.bl, "Lockstep").
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith};

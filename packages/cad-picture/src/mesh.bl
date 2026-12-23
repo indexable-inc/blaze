@@ -10,7 +10,7 @@
 //! to eight secondary bounces, and every
 //! BVH split, tie-break and hemisphere AO direction is fixed and deterministic (rule 25).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::f64::math::{fract, rem_euclid};
 

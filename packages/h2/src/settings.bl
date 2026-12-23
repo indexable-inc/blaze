@@ -20,7 +20,7 @@
 //! "An endpoint that receives a SETTINGS frame with any unknown or unsupported identifier MUST
 //! ignore that setting."
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{fmt, time::Duration};
 

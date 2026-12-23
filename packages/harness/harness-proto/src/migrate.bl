@@ -16,7 +16,7 @@
 //! crash can leave (the rename durable or not, each file's unsynced bytes kept whole, torn or lost), a crash during
 //! recovery too, against the oracle that the log afterwards holds every event of the old one exactly once, in order;
 //! and planted bugs it must catch.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

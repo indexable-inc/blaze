@@ -16,7 +16,7 @@
 //!   after `bgit merge <ours> <theirs>`), emits [`WorktreeSyncDecision::MergedIntoTracked`] so
 //!   the driver can safely remove the worktree folder by default (unless dirty or opted out).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 

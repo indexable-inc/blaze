@@ -12,7 +12,7 @@
 //! test in `wait/tests.bl` stays for now: it also runs the reap through the direct driver,
 //! which is that driver's test.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::time::Duration;

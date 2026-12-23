@@ -6,7 +6,7 @@
 //! that feature without blowing up triangle counts or simplification time across the rest of the
 //! part.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::{Aabb3, Vec3};
 use blaze_units::Length;

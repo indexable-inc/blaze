@@ -10,7 +10,7 @@
 //!   compresses (`principal_min < 0.96`, e.g. behind the knee), and lets [`relax_compression_zones`]
 //!   gather compressed folds cleanly along `compression_dir_world` without bulk ballooning!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin, sqrt};

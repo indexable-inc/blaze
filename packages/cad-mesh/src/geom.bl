@@ -7,7 +7,7 @@
 //! written (Rust does not contract `a * b + c` into a fused multiply-add), so the same inputs give
 //! the same bits on every machine.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// A stored point or direction.
 pub type P3 = [f32; 3];

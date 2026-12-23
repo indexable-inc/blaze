@@ -21,7 +21,7 @@
 //! longer than its live part, so it holds at most about twice the maximum size and each byte is
 //! moved a bounded number of times. Every entry is one slice: no copy on a lookup.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::VecDeque, planted::Planted, replace_linear};
 

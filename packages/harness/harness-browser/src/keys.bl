@@ -4,7 +4,7 @@
 //! the Mac code as `native_key_code`, the first UTF-16 unit of `characters` / `charactersIgnoringModifiers` as
 //! `character` / `unmodified_character`; `Down` is RAWKEYDOWN, `Up` KEYUP, and `Char` one CHAR per UTF-16 unit typed.
 //! The events come as an iterator over the key's own text: nothing is allocated.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::str::EncodeUtf16;

@@ -10,7 +10,7 @@
 //! 8. **Multi-part clearance** (broad-phase AABB + exact triangle-triangle distance + `blaze_cad::no_interference_assembly`)
 //! 9. **Multi-color AMS filament swaps, purge mass (g), and estimated print time** (minimum-swap layer scheduler)
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad::{
     AssemblyInterference, InterferenceOpts, MinWallOpts, Part, ThinWall, Verdict, min_wall, no_interference_assembly,

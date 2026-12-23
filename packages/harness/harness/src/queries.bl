@@ -1,7 +1,7 @@
 //! Terminal queries (cursor position, device attributes, colours, ...) are answered by the daemon
 //! from its own emulator and stripped from the output stream. That way agents started with no
 //! client attached don't hang waiting for a reply, and attached terminals never answer twice.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec, replace_linear};
 

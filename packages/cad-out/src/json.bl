@@ -8,7 +8,7 @@
 //! finite, nesting past [`MOST_DEPTH`]) is kept as the first [`JsonFault`], everything after it
 //! is dropped, and [`Json::finish`] reports it: the caller's bug, typed, never broken text.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_text::{Put, Writes};
 

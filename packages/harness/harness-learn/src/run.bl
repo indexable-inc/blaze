@@ -6,7 +6,7 @@
 //!
 //! A run holds its own copy of the steps it walks (in the allocator it was started with), so the host may change its
 //! courses while one is under way.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 
