@@ -369,7 +369,7 @@ fn helper(c: *Crate, scope: ids.Def, item: Place, places: []const Place, name: i
 /// Attributes act in order, once every `cfg` among them holds. `last`: a name that is still
 /// unknown stays so.
 pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, results: []?Resolved, last: bool) !Verdict {
-    const macros = c.options.expander != null and switch (c.ast(item.buffer).tag(item.node)) {
+    const macros = switch (c.ast(item.buffer).tag(item.node)) {
         .field, .variant, .param_type, .param_const, .param_lifetime => false,
         else => true,
     };
@@ -379,16 +379,16 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         if (t.tag(at.node) != .attr) continue;
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
-        const imported = macros and awaited(c, scope, at);
+        const imported = macros and c.options.expander != null and awaited(c, scope, at);
         if (slot.* != null and !last and imported) return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
         const resolved = slot.* orelse {
             const x = t.as(.attr, at.node);
             // Without a prelude nothing resolves a derive, and it stays one.
             if (found == null and try derives(c, scope, at)) derived = true;
             if (!macros or x.inner == .inner or c.proc(at) != null or (!imported and @import("../attrs.zig").own(c, at))) continue;
-            const r = found orelse if (last) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
+            const r = found orelse if (last or c.options.expander == null) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
             const d = r.res.def;
-            if (!proc.of(c, d, .attribute)) continue;
+            if (c.home(d).table.sorts.get(d) != .both and (c.options.expander == null or !proc.of(c, d, .attribute))) continue;
             // A derive before it that claims the name has it as its helper.
             if (sole(c, at)) |name| switch (try helper(c, scope, item, places[0..n], name)) {
                 .yes => continue,

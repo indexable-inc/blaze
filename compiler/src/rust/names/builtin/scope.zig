@@ -183,6 +183,27 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@impor
 }
 
 pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../../syntax/tokens.zig").Tokens {
+    return rules(c, d, source, raw_first, raw_last, false);
+}
+
+fn attrArm(v: tt.View, i: u32) bool {
+    return v.tokens.tags[i] == .ident and std.mem.eql(u8, v.word(i), "attr");
+}
+
+pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
+    var i = @backingInt(body.start);
+    const end = @backingInt(body.end);
+    while (i < end) {
+        if (attrArm(v, i)) return true;
+        const rhs = v.mate(i) + 2;
+        if (rhs >= end or v.mate(rhs) <= rhs) return false;
+        i = v.mate(rhs) + 1;
+        if (i < end and (v.tokens.tags[i] == .semi or v.tokens.tags[i] == .comma)) i += 1;
+    }
+    return false;
+}
+
+pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: bool) !@import("../../syntax/tokens.zig").Tokens {
     const h = c.home(d);
     const r = c.row(d);
     // Matching keeps nothing but the winning arm's output.
@@ -209,13 +230,25 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
         i += 1;
     }
     while (i < end) {
-        const close = v.mate(i);
+        const attr = node == .item_macro_rules and attrArm(v, i);
+        const first = i + 1;
+        var close = v.mate(i);
+        // Match both groups together so the template sees captures from both.
+        if (attr) {
+            if (first >= end or v.mate(first) <= first or v.mate(first) + 1 >= end) return error.InvalidMatcher;
+            const item = v.mate(first) + 1;
+            close = v.mate(item);
+            if (close <= item) return error.InvalidMatcher;
+        }
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
         if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate(rhs) <= rhs or v.mate(rhs) >= end) return error.InvalidTemplate;
         const key: Crate.Arm = .{ .def = d, .at = i };
+        i = v.mate(rhs) + 1;
+        if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
+        if (attr != attribute) continue;
         const matcher = c.matchers.get(key) orelse blk: {
-            const compiled = try @import("../match.zig").compile(c.a, scratch, v, i + 1, close);
+            const compiled = try @import("../match.zig").compile(c.a, scratch, v, first, if (attr) close + 1 else close);
             try c.matchers.put(c.a, key, compiled);
             break :blk compiled;
         };
@@ -237,8 +270,6 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
                 },
             });
         }
-        i = v.mate(rhs) + 1;
-        if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
     }
     return error.NoRuleMatched;
 }
@@ -476,4 +507,35 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
         for (c.faults()) |fault| try said.appendSlice(a, fault.text);
         try std.testing.expectEqualStrings(case[1], said.items);
     }
+}
+
+test "rust.names declarative attribute and bang arms share one macro" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return
+                \\#![no_core]
+                \\#[macro_export]
+                \\macro_rules! wrap {
+                \\    attr(seed = $n:literal) (fn $name:ident($p:ident: $ty:ty) $b:block) => {
+                \\        fn $name() { let $p: $ty = $n; $b }
+                \\    };
+                \\    ($name:ident) => { struct $name; };
+                \\    attr() (struct $name:ident;) => { wrap!($name); };
+                \\}
+                \\#[crate::wrap(seed = 7)] fn check(n: u32) { let _ = n; }
+                \\#[crate::wrap] struct Made;
+                \\wrap!(Direct);
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(5, c.sources().len);
 }
