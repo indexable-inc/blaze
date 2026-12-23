@@ -347,7 +347,6 @@ older: (
         "ecs",
         "ecs-explorer",
         "edition",
-        "frost",
         "glob",
         "gpu-emit",
         "hw-probe",
