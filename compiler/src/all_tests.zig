@@ -91,6 +91,7 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
+    _ = @import("ir/opt/validate.zig");
     _ = @import("ir/ssa/placement.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
