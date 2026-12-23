@@ -1,4 +1,4 @@
-//! `Io`: one handle to the process's driver (docs/plan/design/std.md, "Io"). One concrete
+//! `Io`: one handle to the process's driver (packages/bstd/std.md, "Io"). One concrete
 //! type, not a trait and not a generic parameter: inside is the target's
 //! [`blaze_core::Native`] driver or [`blaze_core::sim::Sim`], picked when the `Io` is made.
 //!
@@ -13,7 +13,7 @@
 //!
 //! **How a call waits, in S1.** Every call waits through the one wait, [`Cx::wait`]. The
 //! spec parks the calling task on the scheduler; S1's layout is `Inline` (a task runs to
-//! completion at its spawn, docs/plan/design/std.md "Layouts"), so the wait polls the driver
+//! completion at its spawn, packages/bstd/std.md "Layouts"), so the wait polls the driver
 //! on the calling thread through [`Io::poll`], the seam a fiber park replaces (it would hand the
 //! tag to the scheduler and park instead of polling). A completion of another tag that a poll brings is kept for its waiter; one of a
 //! wait that already stopped is dropped as it arrives. In the simulation a poll that brings
@@ -21,7 +21,7 @@
 //! moved to the deadline, as a real wait would sleep to it.
 //!
 //! **What the host offers** ([`Offers`]) is a table fixed when the `Io` is made
-//! (docs/plan/design/std.md, "When a capability is missing"): every root accessor
+//! (packages/bstd/std.md, "When a capability is missing"): every root accessor
 //! ([`Io::fs`], [`Io::net`], ...) is an `Option`, `None` for a capability the host withholds,
 //! and each has a `need_` form ([`Io::need_fs`], ...) for the common case where `main` requires
 //! it, whose [`Missing`] names it. A native `Io` offers what its target can
@@ -115,7 +115,7 @@ pub(crate) use blaze_core::threads::inline::Lent;
 pub(crate) use fast::ReadAllLent;
 
 /// The bounds bstd would otherwise pick for its caller, said once where the [`Io`] is made
-/// (docs/plan/design/std.md, "The second rule": a bound is an argument, never a default).
+/// (packages/bstd/std.md, "The second rule": a bound is an argument, never a default).
 /// A world is made with one ([`SimWorld::limits`], [`NativeWorld::limits`]); there is no
 /// `Default`. [`Limits::USUAL`] is a named value, written at the call like any other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

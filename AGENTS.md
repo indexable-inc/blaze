@@ -1,11 +1,11 @@
 # Blaze
 
-Read [philosophy](docs/philosophy.md) once.
+Read [philosophy](packages/site-web/philosophy/philosophy.md) once.
 Before searching, use `blaze know <path|words>` for [facts](compiler/know.md), `dev docs --summary WORD...` for pages.
 
 ## Ideal
 
-**The fewest bits of intent in, the best machine code out, for any program.** [Why](docs/philosophy.md#the-goal).
+**The fewest bits of intent in, the best machine code out, for any program.**
 
 - Count every token a model spends until the program is right: reading, writing, each error, each retry.
 - Never leave out what changes the answer, the safety or a resource limit.
@@ -25,12 +25,13 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Keep instructions that change a decision. Put one-time advice in the tool that needs it. Check incoming links before renaming headings.
 - Link report findings to code or traces. Label estimates and give a test that separates competing explanations. Check reports offline, by keyboard and on a narrow screen.
 - Keep machine output stable, unwrapped and free of escapes. Clear transient status before an error or child process. End human output with the next command.
-- Judge a language, API or tool design by the model that writes and reads it, in replies too. Typing comfort, looks and editor completion are no argument. [What counts, in order](docs/philosophy.md#10-design-the-language-for-models).
-- Write plain prose for people only where people read: README, user guides in docs/, diagnostics, issues, PRs, replies.
+- Judge a language, API or tool design by the model that writes and reads it, in replies too. Typing comfort, looks and editor completion are no argument. [What counts, in order](packages/site-web/philosophy/philosophy.md#10-design-the-language-for-models).
+- Rules stand in module headers, longer designs beside the code they change, designs of the whole language in `compiler/design/`, user guides with the website.
+- Write plain prose for people only where people read: README, user guides, diagnostics, issues, PRs, replies.
 
 ## Never
 
-- **Never special-case.** The compiler does not know a library type, function or crate by name (`String`, `Vec`, `Result`, bstd), and no rule, ban or check has a list of exceptions for our own code. What ours can do, a user's can do in the same way, through an attribute, a trait or a general rule. Test each language feature with a type that the test declares. If it works only for ours, it is not done. If you need an exception, stop: [find the missing primitive](docs/philosophy.md#3-write-for-a-reader-who-can-see-only-this-function) and build that. Where you meet an old special case, replace it or report it.
+- **Never special-case.** The compiler does not know a library type, function or crate by name (`String`, `Vec`, `Result`, bstd), and no rule, ban or check has a list of exceptions for our own code. What ours can do, a user's can do in the same way, through an attribute, a trait or a general rule. Test each language feature with a type that the test declares. If it works only for ours, it is not done. If you need an exception, find the missing primitive and build it. Where you meet an old special case, replace it or report it.
 - Never use AWS.
 - Never start Hypervisor.framework or `hvbox` on a Mac. The kernel panics.
 - Never run user code, build scripts or macros outside the sandbox. Report denials. Ask before widening or saving grants.
@@ -52,21 +53,27 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Spend 90% of the time or more writing code. Measure queue, build, run and retries. Narrow to the stage, crate and module. Reuse unchanged results. Check before you test, build debug before optimized. Batch edits, and work while builds run.
 - Test what you changed, then land with `dev land "Title" body.md`. Run all tests first (`dev gate`) if the change is risky.
 - Fix a red main before new work: `dev ci RUN`.
+- In a PR, explain the change, which checks ran on each system and what remains untested. Contributions use the project's MIT or Apache-2.0 terms.
+
+## Credit
+
+When a commit or PR uses someone's idea, diagnosis, workaround or patch, cite the source issue or comment. After a blank line at the end of the message, add one `Co-authored-by: Name <email>` per contributor. Use their commit address or `id+login@users.noreply.github.com` with the ID from `gh api users/<login> -q .id`. Keep every trailer through squashes and merges.
 
 ## Code
 
 - Use `blaze eval` or `blaze repl` for bulk edits and checks. Writes need `--grant fs=rw:PATH`. If `eval` is missing, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Fix missing calls in bstd.
-- A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](docs/plan/design/session-layers.md).
+- A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](packages/session/session-layers.md).
+- **Write functions, not programs.** Capabilities and typed values in, a value out: no flag parser, no printed result, no `main` except for what a system starts. [Why and how](compiler/design/call-any-function.md).
 - **The REPL is the product. The command line is not first class.** A feature is a typed call in the REPL that returns values to filter, join and act on: `project.check()`, `project.diff("main")`, `project.merge("main")`. It is done when it works there, through `blaze repl`, `blaze eval` and `blaze mcp` alike.
   A command exists only where a program that is not a model has to start something: git, CI, an editor, a shell script. It is a thin wrapper that calls the same function and prints its rows. It has no logic, option or output of its own. Never design, document or test the command first.
-- Treat the project as a [database](docs/plan/design/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
+- Treat the project as a [database](packages/session/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
 - Give each error the fix, tried by the compiler. One right answer: apply it and say so. Several: list them with what each leads to, accepted by one short call. Never offer what only silences the error.
-- Match rustc on frozen Rust editions. Break things only in the [Blaze edition](docs/plan/design/edition.md), and move all internal callers together. In new `blaze-2027` code omit `use`. Qualify ambiguous names.
+- Match rustc on frozen Rust editions. Break things only in the [Blaze edition](compiler/design/edition.md), and move all internal callers together. In new `blaze-2027` code omit `use`. Qualify ambiguous names.
 - Use bstd in new Rust, never std or the global allocator. Pass allocator, files, clock and network explicitly. Keep a pure state machine behind thin I/O.
 - Before designing an API or example, even in replies, read [bstd](packages/bstd/AGENTS.md). Pass a relative `Path` under a supplied `Dir`. No current directory.
 - Reject at compile time where you can. Else return a typed error that names the failure. No production panic, swallowed error, fallback, stub or wildcard over a finite enum.
 - Check external sizes and arithmetic before you allocate or index.
-- Prove `unsafe`, in this order: write it safe and teach the compiler the fact it lacks; else state what must hold as a contract that the compiler checks; else keep it in a designated crate, test it under the [checks for undefined behavior](docs/plan/design/unsafe.md) that exist, and call it unproved. A comment is not a proof.
+- Prove `unsafe`, in this order: write it safe and teach the compiler the fact it lacks; else state what must hold as a contract that the compiler checks; else keep it in a designated crate, test it under the [checks for undefined behavior](compiler/src/rust/unsafe.md) that exist, and call it unproved. A comment is not a proof.
 - Where data can be lost, simulate crashes and every order of events.
 - Key a cache on every input. Never cache "no" from an incomplete search. Hash once, pass the identity.
 
@@ -100,7 +107,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 Run `zig build dev` in `compiler/`, then `export PATH=<checkout>/compiler/tools/bin:$PATH` to use the queued Zig wrapper.
 
-- Rust, from the root: `blaze check .`. Exit 0 complete, 1 errors, 2 incomplete. One crate: `blaze test DIR`.
+- Rust, from the root: `blaze check .`. Exit 0 complete, 1 errors, 2 incomplete. Run `blaze test DIR` for each changed package.
 - Zig, in `compiler/`: `zig build check`, also on battery.
 - One topic: on a Mac `dev fast test FILTER...` (first, once: `dev zig-fast`). Elsewhere and for aarch64 codegen `zig build test -Dfilter=topic`. [Focused runs](compiler/AGENTS.md#focus-a-run).
 - After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`.
@@ -112,6 +119,8 @@ Run `zig build dev` in `compiler/`, then `export PATH=<checkout>/compiler/tools/
 
 What counts as evidence:
 
+- Start with a small test that states the expected answer and fails before the fix. For a bug in a real project, run that project's tests with Blaze.
+- When recording a known failure, name its owner and cause. Remove the entry when the test passes.
 - Test observable behavior and invariants. Require identical bytes only where the contract does (wire format, digest, reproducible build). Ignore incidental layout, order and wording.
 - Claim language support only after Blaze compiled a minimal example in that edition. Mark planned or unverified cases pending.
 - For a verification claim, name the checked representation and trusted steps. Separate proved, compiler-derived, tested and unknown.
@@ -120,8 +129,8 @@ What counts as evidence:
 
 - `compiler/`: native compiler, Zig 0.17.1. Its tools are in `compiler/tools/`. [Rust front end](compiler/src/rust/README.md) for check and ladder.
 - `packages/NAME/`: every package, one folder each: source kept here, or a `package.bl` that pins a tool outside ([Blazepkgs](compiler/catalog.zig)). The folder has no `blaze-` prefix; the crate inside still does.
-- Keep the root as it is: `compiler`, `packages`, `docs`. A new tool goes to `compiler/tools/` if it serves the compiler, else it is a package.
-- `packages/bstd` is going away: add new code to a package of its own, never to bstd ([plan](docs/plan/design/packages.md)).
+- Keep the root to `compiler` and `packages`. A new tool goes to `compiler/tools/` if it serves the compiler, else it is a package.
+- `packages/bstd` is going away: add new code to a package of its own, never to bstd ([plan](packages/bstd/packages.md)).
 - std is ours: official Rust source plus [`compiler/library.patch`](compiler/src/store/pins.zig). The checkout holds only the patch. Its public API stays Rust's. What is inside is ours to change.
 - For failures, profiling or ladder scores, read [compiler checks](compiler/AGENTS.md).
 - For Harness systems, views and captures, read [Harness UI](packages/harness/AGENTS.md).

@@ -1,4 +1,4 @@
-//! A join that helps, and a batch join in completion order (docs/plan/design/parallel.md,
+//! A join that helps, and a batch join in completion order (compiler/src/rust/parallel.md,
 //! "End state", points 1, 2 and 8).
 //!
 //! **What it replaces.** A join of a task some worker had started parked its thread on the

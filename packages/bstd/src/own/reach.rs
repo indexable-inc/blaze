@@ -1,5 +1,5 @@
 //! The one reachability walk over a type's shape, run at compile time
-//! (docs/plan/design/ownership.md): from a type, through what it owns, is there something a
+//! (packages/bstd/ownership.md): from a type, through what it owns, is there something a
 //! question asks about? [`reaches`] answers a [`Question`]; [`none`] is the same as a `where
 //! const` condition, whose panic is the reason a bound shows.
 //!

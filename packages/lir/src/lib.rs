@@ -186,7 +186,7 @@ pub mod cfg;
 /// glue and the state's layout.
 pub mod coroutine;
 /// The zero-`Pin` sans-IO Machine ABI lowering and verification pass for one-shot lexical `.do`
-/// coroutines (docs/plan/design/sans-io-machines.md).
+/// coroutines (packages/machine/sans-io-machines.md).
 pub mod coroutine_machine;
 /// Whole-program defunctionalization of closed indirect-call sets into direct `Call` / dense `Switch`.
 pub mod defunc;

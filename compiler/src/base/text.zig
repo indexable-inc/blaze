@@ -1072,7 +1072,7 @@ pub fn seq(t: *Tool) Error!u8 {
     return 0;
 }
 
-/// The same answers on every machine (docs/plan/design/base-tools.md). What a script may know of its own is in `HOST`.
+/// The same answers on every machine (compiler/src/base/base-tools.md). What a script may know of its own is in `HOST`.
 pub fn uname(t: *Tool) Error!u8 {
     var which: std.ArrayList(u8) = .empty;
     var l: tool.Letters = .{ .args = t.args };

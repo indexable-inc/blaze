@@ -1,4 +1,4 @@
-//! Structured tasks (docs/plan/design/std.md, "Tasks and waiting"): a scope is a value.
+//! Structured tasks (packages/bstd/std.md, "Tasks and waiting"): a scope is a value.
 //!
 //! ```text
 //! let scope = cx.scope();

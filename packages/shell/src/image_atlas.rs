@@ -1426,7 +1426,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fire = root.join("packages/shell/fixtures/readme-dark.gif");
         let life = root.join("packages/shell/fixtures/demo.avif");
-        let chart = root.join("docs/benchmarks/charts/trend-macos-arm64-live-dark.svg");
+        let chart = root.join("packages/site-web/assets/blaze-scoreboard-dark.svg");
 
         let mut atlas = ImageAtlas::new(2.0);
         if fire.is_file() {
@@ -1466,7 +1466,7 @@ mod tests {
         }
         if chart.is_file() {
             let dims = probe_image_size(&chart);
-            assert_eq!(dims, Some((760, 444)));
+            assert_eq!(dims, Some((900, 358)));
             let q = ImageQuad {
                 x: 0.0,
                 y: 0.0,

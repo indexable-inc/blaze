@@ -1,5 +1,5 @@
 //! Records in flight: which task is writing the record of a key, who waits for it, and whether a
-//! wait would close a cycle (docs/plan/design/parallel.md, "End state (architect,
+//! wait would close a cycle (compiler/src/rust/parallel.md, "End state (architect,
 //! 2026-11-16)", point 3). There is no dependency graph: each slot knows its owner, and each
 //! parked task the one slot it waits on.
 //!

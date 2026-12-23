@@ -281,7 +281,7 @@ const Use = struct {
     words: []const S,
     /// A line that it must print.
     prints: S = "",
-    /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
+    /// Where it is known to fail. It fails the run when it passes there, so that this list and packages/site-web/guides/install.md stay true.
     fails: []const Failing = &.{},
 };
 /// Published before `blaze eval` had sessions and could ask about a project.

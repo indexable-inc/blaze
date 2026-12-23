@@ -1,4 +1,4 @@
-//! A row speaks of the function's own code. What its caller gave it goes to the caller's row: docs/plan/design/effects.md.
+//! A row speaks of the function's own code. What its caller gave it goes to the caller's row: compiler/design/effects.md.
 const std = @import("std");
 const effect = @import("../effect.zig");
 const rust = @import("../mod.zig");

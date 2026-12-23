@@ -504,7 +504,7 @@ pub struct Shards(u32);
 impl Shards {
     /// Shards per worker: four times as many shards as writers, so two writers rarely want
     /// one shard at once, as in `blaze-hashcons`. Not measured yet: change 8's bench in
-    /// docs/plan/design/parallel.md decides it.
+    /// compiler/src/rust/parallel.md decides it.
         pub const PER_WORKER: usize = 4;
 
     /// `workers` (the scheduler's worker count) rounded up to a power of two, times

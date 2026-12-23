@@ -150,7 +150,7 @@ const ROOM: Duration = Duration::from_millis(1);
 
 /// CoreFoundation's and FSEvents' calls this driver makes, found when the first watch is made
 /// ([`Frameworks::get`]), never linked: a program that never watches loads neither framework at
-/// start (docs/plan/design/std.md, "What a program pays for at start"). dyld would otherwise
+/// start (packages/bstd/std.md, "What a program pays for at start"). dyld would otherwise
 /// load and initialise both, with everything they depend on, on every run of every program
 /// with blaze-core in it. A `Watch` holds the `&'static Frameworks` it was made with, so every
 /// call below is made only once they are loaded.

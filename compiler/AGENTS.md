@@ -1,5 +1,7 @@
 # Native compiler
 
+Build with `zig build` here (Zig 0.17.1) to get `zig-out/bin/blaze`. To find where to fix something, [look up the symptom](README.md#where-to-change-things). A test for an incremental bug includes the edit and checks what is rebuilt. Before submitting run `zig build quick`.
+
 ## Focus a run
 
 - Run [compiler commands](README.md#build-and-test) here. Repeat `-Dfilter` for the union of matches. Check the skip list.
