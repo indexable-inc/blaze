@@ -164,20 +164,32 @@ const Passes = struct {
 
     /// What holds at each place decides comparisons and branches, which makes more hold.
     fn narrow(p: *Passes, limit: usize) !void {
-        const known = runs(.loads) and try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
-        try p.done("loads");
-        if (known) try p.scalar();
+        if (try p.loads()) try p.scalar();
         if (!runs(.facts)) return;
+        var moved = false;
         for (0..limit) |_| {
             const changed = try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), false);
             try p.done("flow");
-            if (!changed) return;
+            if (!changed) {
+                // Ways that no longer meet leave one load above the other, and then the same tests of both words.
+                if (!moved or !try p.loads()) return;
+                moved = false;
+                try p.scalar();
+                continue;
+            }
+            moved = true;
             try p.scalar();
             if (!try p.blocks()) continue;
             if (p.hasSlots()) _ = try p.slots();
             try p.scalar();
             _ = try p.blocks();
         }
+    }
+
+    fn loads(p: *Passes) !bool {
+        const known = runs(.loads) and try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
+        try p.done("loads");
+        return known;
     }
 
     fn select(p: *Passes) !bool {
