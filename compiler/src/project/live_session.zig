@@ -316,7 +316,15 @@ const cli_prelude = common ++ "\n" ++
     \\            if write!(out, "{:?}", e).is_err() { out.len = out.capacity + 1; }
     \\            2
     \\        },
-    \\        Err(_) => 1,
+    \\        Err(payload) => {
+    \\            let out = unsafe { &mut *report };
+    \\            out.len = 0;
+    \\            let message = if let Some(text) = payload.downcast_ref::<&str>() { *text }
+    \\                else if let Some(text) = payload.downcast_ref::<String>() { text.as_str() }
+    \\                else { "" };
+    \\            if out.write_str(message).is_err() { out.len = out.capacity + 1; }
+    \\            1
+    \\        },
     \\    };
     \\    let out = unsafe { &mut *report };
     \\    if out.len <= out.capacity && std::__blaze_effects::finish(out).is_err() { out.len = out.capacity + 1; }
