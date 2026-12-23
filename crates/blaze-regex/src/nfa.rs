@@ -568,6 +568,7 @@ struct ThreadList<S: Allocator> {
 }
 
 impl<S: Allocator> Drop for ThreadList<S> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.states, Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.slots, Vec::new()).drop_with_fn(&self.storage, drop);
@@ -651,6 +652,7 @@ pub(crate) struct PikeVmScratch<S: Allocator> {
 }
 
 impl<S: Allocator> Drop for PikeVmScratch<S> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.work_slots, Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.best_slots, Vec::new()).drop_with_fn(&self.storage, drop);

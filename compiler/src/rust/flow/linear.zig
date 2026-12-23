@@ -54,7 +54,7 @@ pub const Facts = struct {
         const q = solver.q;
         if (!q.db.obligations) return .{};
         const h = &q.holding;
-        try h.collect(solver, behavior);
+        try h.collect(solver, behavior, @import("check/reach.zig").consumesFields);
         for (resolutions) |r| if (r == .item) switch (q.kind(r.item.def)) {
             .fn_, .assoc_fn => try h.callee(q, r.item.def),
             else => {},
@@ -220,6 +220,13 @@ pub const Plan = struct {
                     live = live or owes.*;
                 }
                 for (fields) |op| if (op == .move) p.move(state, op.move);
+                // Constructing an owner hands its fields to its consuming destructor.
+                if (live and v.kind == .adt) {
+                    if (p.typeAt(dest)) |t| if (p.types.ids.get(t)) |id| {
+                        const owner = p.types.nodes.items[id];
+                        if (owner.consumes_fields and !owner.bits().any()) live = false;
+                    };
+                }
                 const at = switch (p.store(state, dest, live)) {
                     .code => |c| return c,
                     .at => |id| id orelse return null,
@@ -259,7 +266,8 @@ pub const Plan = struct {
     fn store(p: *const Plan, state: anytype, dest: g.Place, live: bool) Stored {
         const at = p.locate(dest);
         const holds = if (p.typeAt(dest)) |t| p.types.find(t) != null else false;
-        if (at == .behind and holds) return .{ .code = .linear_overwrite };
+        // A write into a destructor-owned field bypasses the destructor.
+        if (holds and (at == .behind or (at == .free and dest.path.len != 0))) return .{ .code = .linear_overwrite };
         if (live and !holds) return .{ .code = .linear_lost };
         if (at != .node) return .{ .at = null };
         if (p.discard(state, dest)) |code| return .{ .code = code };
