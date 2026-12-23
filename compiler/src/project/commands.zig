@@ -508,7 +508,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     const rows: ?*Rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
         if (err == error.BuildScriptInBlaze2027) return 1;
         if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
