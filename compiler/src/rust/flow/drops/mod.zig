@@ -836,15 +836,20 @@ fn Pass(comptime Q: type) type {
             return out;
         }
 
-        fn once(s: *S, place: g.Place, with: ?g.Teardown, shell: bool, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
-            const start = s.cursor();
-            const c = (with orelse return s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell } }, .{}, cleanup)).call;
+        fn contextOperand(s: *S, c: @FieldType(g.Teardown, "call")) !g.Operand {
             var context: g.Operand = .{ .copy = c.context };
             if (c.by) |kind| {
                 const r = try s.fresh(c.ty);
                 try s.emit(.{ .assign = .{ .place = r, .value = .{ .ref = .{ .kind = kind, .region = .erased, .place = c.context } } } }, s.origin);
                 context = .{ .move = r };
             }
+            return context;
+        }
+
+        fn once(s: *S, place: g.Place, with: ?g.Teardown, shell: bool, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
+            const start = s.cursor();
+            const c = (with orelse return s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell } }, .{}, cleanup)).call;
+            const context = try s.contextOperand(c);
             const at: u32 = @intCast(s.operands.items.len);
             try s.operands.appendSlice(s.a, &.{ .{ .move = place }, context });
             return s.append(.{ .call = .{ .callee = .{ .constant = .{ .ty = c.callee, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = try s.fresh(.unit), .target = target, .unwind = unwind } }, s.since(start), cleanup);

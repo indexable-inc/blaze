@@ -57,11 +57,16 @@ pub fn lower(s: anytype, b: *const g.Body) !void {
         // The implementation itself discharges self.
         const receiver = s.b.owner == s.facts.end_receiver and @backingInt(d.place.local) == 1 and d.place.path.len == 0;
         const replacement: g.Terminator = if (receiver) .{ .goto = d.target } else if (cleanup)
-            try call(s, item.abandon, d.place, try s.fresh(.unit), d.target, d.unwind)
+            try invoke(s, item.abandon, d, try s.fresh(.unit), d.target, d.unwind, true)
         else
             try normal(s, &copies, item, d, output, if (ready != null and ready.?[i]) carrier else null);
         s.blocks.items[i].terminator = replacement;
     };
+}
+
+fn invoke(s: anytype, method: T, d: Drop, dest: g.Place, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Terminator {
+    _ = cleanup;
+    return call(s, method, d.place, dest, target, unwind);
 }
 
 fn call(s: anytype, method: T, arg: g.Place, dest: g.Place, target: g.Block, unwind: g.Unwind) !g.Terminator {
@@ -86,7 +91,7 @@ fn branch(s: anytype, tr: carriers.Try, arg: g.Place, flow: g.Place, yes: g.Bloc
 
 fn normal(s: anytype, copies: *Copies, item: Ending, d: Drop, output: T, carrier: ?carriers.Try) !g.Terminator {
     const result = try s.fresh(item.result);
-    if (carrier == null and item.err == T.never) return call(s, item.finish, d.place, result, d.target, d.unwind);
+    if (carrier == null and item.err == T.never) return invoke(s, item.finish, d, result, d.target, d.unwind, false);
     const failed = try copies.route(s.a, &s.blocks, &s.targets, d.unwind, s.origin);
     var success = d.target;
     var failure = failed;
@@ -99,7 +104,7 @@ fn normal(s: anytype, copies: *Copies, item: Ending, d: Drop, output: T, carrier
         success = try s.append(try call(s, tr.from_output, prepared, .of(.ret), d.target, d.unwind), .{}, false);
         const residual = try payload(s, returned, tr.stop, tr.residual);
         const restore = try s.append(try call(s, tr.from_residual, residual, .of(.ret), failed, d.unwind), .{}, false);
-        abandon = try s.append(try call(s, item.abandon, d.place, try s.fresh(.unit), restore, d.unwind), .{}, false);
+        abandon = try s.append(try invoke(s, item.abandon, d, try s.fresh(.unit), restore, d.unwind, false), .{}, false);
     }
     var unwind = d.unwind;
     if (carrier) |tr| if (s.facts.behavior.get(tr.success) == .drop) {
@@ -119,11 +124,11 @@ fn normal(s: anytype, copies: *Copies, item: Ending, d: Drop, output: T, carrier
         };
         success = try s.append(try branch(s, tr, result, flow, success, failure, unwind), .{}, false);
     }
-    const finish = try call(s, item.finish, d.place, result, success, unwind);
+    const finish = try invoke(s, item.finish, d, result, success, unwind, false);
     const tr = carrier orelse return finish;
     const yes = try s.append(finish, .{}, false);
     const tail = try s.tail(d.unwind) orelse return error.InvalidLoweredTerminator;
-    const rescue = try s.append(try call(s, item.abandon, d.place, try s.fresh(.unit), tail, .terminate), .{}, true);
+    const rescue = try s.append(try invoke(s, item.abandon, d, try s.fresh(.unit), tail, .terminate, true), .{}, true);
     return branch(s, tr, .of(.ret), returned, yes, abandon.?, .{ .cleanup = rescue });
 }
 
@@ -139,10 +144,11 @@ fn discard(s: anytype, place: g.Place, t: T, target: g.Block, unwind: g.Unwind, 
             const d = block.terminator.drop;
             const value = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
             const item = s.facts.endings.get(value) orelse continue;
-            block.terminator = try call(s, item.abandon, d.place, try s.fresh(.unit), d.target, d.unwind);
+            block.terminator = try invoke(s, item.abandon, d, try s.fresh(.unit), d.target, d.unwind, block.cleanup);
         }
         return head;
     }
-    const term: g.Terminator = if (s.facts.endings.get(t)) |item| try call(s, item.abandon, place, try s.fresh(.unit), target, unwind) else .{ .drop = .{ .place = place, .target = target, .unwind = unwind } };
+    const d: Drop = .{ .place = place, .target = target, .unwind = unwind };
+    const term: g.Terminator = if (s.facts.endings.get(t)) |item| try invoke(s, item.abandon, d, try s.fresh(.unit), target, unwind, cleanup) else .{ .drop = d };
     return s.append(term, .{}, cleanup);
 }
