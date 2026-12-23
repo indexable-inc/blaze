@@ -166,7 +166,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const q = c.q;
             const d = c.owner;
             switch (q.kind(d)) {
-                .struct_, .union_, .enum_, .impl, .trait, .fn_, .assoc_fn, .const_, .assoc_const, .static, .opaque_type => {},
+                .struct_, .union_, .enum_, .impl, .trait, .trait_alias, .fn_, .assoc_fn, .const_, .assoc_const, .static, .opaque_type => {},
                 .type_alias, .assoc_type => if (for ((try q.generics(d)).own) |p| {
                     if (p.sort == .const_) break false;
                 } else true) return,
@@ -188,6 +188,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .struct_, .union_, .enum_ => try c.fields(),
                 .impl => try c.implementation(),
                 .trait => try c.defaults(),
+                .trait_alias => {},
                 .fn_, .assoc_fn => try c.function(),
                 .opaque_type => for (try q.itemBounds(d)) |p| try c.predicate(p),
                 .const_, .assoc_const, .static => {
@@ -342,7 +343,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 c.at = own;
                 const identity = c.ts.items(try fold.eraseFree(c.ts, try q.identity(own)));
                 const all = try solve.concat(c.ts, c.ts.items(args), identity[identity.len - count ..]);
-                for (try q.predicates(own)) |p| try c.unconditional(p);
+                for (try q.predicates(own)) |p| try c.unconditional(p, 0);
                 // Whoever names the item owes these to the trait, so the impl has to offer it under no fewer.
                 for (try q.predicates(decl)) |p| try c.declared(p, all);
                 const value = try fold.eraseFree(c.ts, try q.typeOf(own));
@@ -457,12 +458,22 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         /// A clause is assumed, but the types it names are not.
         fn clause(c: *Self, p: Term) !void {
             try c.predicate(p);
-            try c.unconditional(p);
+            try c.unconditional(p, 0);
         }
 
         /// A clause that names no parameter and binds no lifetime is true or false here and now, whatever the item assumes.
-        fn unconditional(c: *Self, p: Term) !void {
-            if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type or c.ts.flags(p).has_param) return;
+        /// An alias of traits can say such a thing for a clause that does name one.
+        fn unconditional(c: *Self, p: Term, depth: u32) anyerror!void {
+            if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) return;
+            if (c.ts.tag(p) == .is_trait) {
+                const x = c.ts.get(p).is_trait;
+                if (c.q.kind(x.trait) == .trait_alias and c.ts.flags(p).outer == 0 and x.regions == 0) {
+                    if (depth == 64) return error.PredicateParentDepth;
+                    for (try c.q.predicates(x.trait)) |said| if (!outlives.is(c.ts, said) and c.ts.tag(said) != .const_has_type)
+                        try c.unconditional(try fold.substEraseFree(c.ts, said, x.args), depth + 1);
+                }
+            }
+            if (c.ts.flags(p).has_param) return;
             var walk: Binds = .{ .ts = c.ts };
             _ = try walk.visit(p);
             if (walk.found or try c.q.enables(c.owner, "trivial_bounds")) return;
@@ -493,7 +504,6 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     // rustc takes `fn f() -> impl P<N<u8>>` where `N<u8>` breaks a bound of `N`.
                     if (c.q.kind(c.owner) != .opaque_type) for (items) |arg| try c.type_(arg.term());
                     const tr = if (tag == .is_trait) x.trait else c.q.parent(x.def) orelse return error.MissingProjectionParent;
-                    if (tag == .is_trait) if (c.q.kind(tr) == .trait_alias) return;
                     const args = try query.front(c.q, c.ts, tr, x.args);
                     for (try c.q.predicates(tr)) |need| try c.declared(need, args);
                     if (tag == .is_projection) {

@@ -270,7 +270,9 @@ pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     };
 }
 
+/// What follows from `T: d`. An alias stands for all it says, of other types as well.
 pub fn superPredicates(q: anytype, d: Def) Error![]const ty.Pred {
+    if (q.kind(d) == .trait_alias) return q.predicates(d);
     var s: Set = .{};
     const sub = try lower.selfType(q, d);
     try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
