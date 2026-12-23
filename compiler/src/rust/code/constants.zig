@@ -391,12 +391,12 @@ pub const Pool = struct {
                     continue;
                 }
                 const offset = std.math.cast(u32, to.offset +| try it.word(p.offset)) orelse return error.InvalidDataPointer;
-                const end = to.offset + @as(u32, @intCast(pool.image(p.target).bytes.len));
+                const stop = to.offset + @as(u32, @intCast(pool.image(p.target).bytes.len));
                 try pool.module.addDataPointer(pool.allocator, .{
                     .at = it.state.placed.offset + p.offset,
                     .target = if (to.global) .{ .global = offset } else .{ .rodata = offset },
                     .object = to.offset,
-                    .len = end -| offset,
+                    .len = stop -| offset,
                 });
             }
         }
