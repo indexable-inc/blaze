@@ -25,7 +25,7 @@ again: it builds only what the edit changed. What to do next: [usage.md](usage.m
   not supported; the installer says so.
 - **On Linux, kernel 6.2 or newer with Landlock.** `blaze run`, `blaze test`, build scripts and procedural macros are
   confined with it, and blaze refuses to run them without it. A container's default seccomp profile can block it. Then pass
-  the minimal profile in `examples/docker/seccomp-blaze.json` ([docker.md](docker.md)) and do not disable seccomp. Where a
+  the minimal profile in `docs/docker/seccomp-blaze.json` ([docker.md](docker.md)) and do not disable seccomp. Where a
   managed runner forbids custom profiles, fall back to `--security-opt seccomp=unconfined`
   (`options: --security-opt seccomp=unconfined` for a GitHub Actions `container:` job).
 - **No C compiler for Rust code.** Blaze writes the executable itself. A build script that compiles C uses the Zig that blaze

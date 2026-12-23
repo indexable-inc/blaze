@@ -183,12 +183,7 @@ fn first(d: *Dev, steps: []const r.Step, words: S, at_start: bool) !void {
 /// Without it "a program that uses std runs" skips on a Mac, and two failures of it once reached CI.
 fn standard(d: *Dev) !void {
     if (!d.isSet("BLAZE_STD")) {
-        const front = try d.path(&.{ d.compiler, "src", "rust", "front.zig" });
-        const digest = r.between(try d.read(front), "\"library\", \"", "\"") orelse {
-            try d.note("join-check: {s} names no library\n", .{front});
-            return error.Refused;
-        };
-        try d.env.put("BLAZE_STD", try d.path(&.{ d.home, ".blaze", "library", digest, "library" }));
+        try d.env.put("BLAZE_STD", try d.path(&.{ d.home, ".blaze", "library", try d.libraryDigest(), "library" }));
     }
     const std_ = d.env.get("BLAZE_STD").?;
     if (try d.exists(try d.path(&.{ std_, "std", "src", "lib.rs" }))) return;
