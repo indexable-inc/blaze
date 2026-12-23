@@ -1,0 +1,45 @@
+//! Filesystem simulation and failure reporting for tests.
+use blaze_runtime::{Cx, Io};
+use blaze_sim::Broke;
+use alloc::string::ToString;
+use blaze_path::Path;
+use crate::{Content, Dir, FsError, ReadWrite};
+
+impl From<FsError> for Broke {
+    fn from(error: FsError) -> Self {
+        Self::Harness(error.to_string())
+    }
+}
+
+/// `bytes` published at `at` beneath `dir`, synced: a test's file, there through a crash.
+pub fn write_synced(cx: &Cx, dir: &Dir<ReadWrite>, at: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    dir.publish_synced(cx, at, Content::bytes(bytes)).map(|_| ())
+}
+
+/// A model that controls the crash points itself still gets an isolated
+/// disk. The tape supplies the seed and the upper bound on completion delay.
+pub fn disk(seed: u64, latency_us: Option<u64>) -> (Io, crate::Fs) {
+    disk_of(Io::simulated(disk_world(seed, latency_us)))
+}
+
+/// [`disk`] with a safeguard of the runtime turned off.
+#[cfg(test)]
+pub(crate) fn planted_disk(seed: u64, latency_us: Option<u64>, plant: impl Copy + Send + Sync + 'static) -> (Io, crate::Fs) {
+    disk_of(Io::planted(blaze_core::testing::os(), disk_world(seed, latency_us), plant))
+}
+
+fn disk_of(io: Io) -> (Io, crate::Fs) {
+    let fs = crate::Fs::need(&io).expect("the disk world offers its filesystem");
+    (io, fs)
+}
+
+/// Runtime controls plant a fault before the host starts.
+pub fn disk_world(seed: u64, latency_us: Option<u64>) -> blaze_runtime::io::SimWorld {
+    use blaze_runtime::io::{Limits, Offers, SimWorld};
+    let mut world = SimWorld::new(seed, Limits::USUAL);
+    world.offers = Offers { fs: true, ..Offers::NONE };
+    if let Some(us) = latency_us {
+        world.faults.max_latency = core::time::Duration::from_micros(us);
+    }
+    world
+}

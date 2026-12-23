@@ -49,7 +49,7 @@ fn plan(tape: &Tape) -> Plan {
 /// A context for one call: it ends a millisecond from now, so a call that must wait for the
 /// other end stops then.
 fn brief(io: &Io, cx: &Cx) -> Result<Cx, Broke> {
-    let clock = crate::clock::Clock::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
     Ok(cx.until(clock.after(Duration::from_millis(1))))
 }
 
@@ -180,7 +180,7 @@ fn the_oracle_catches_a_dropped_chunk() {
 fn a_local_pair_has_the_capacity_it_was_given_and_write_all_says_how_far_it_got() {
     let io = Io::sim(15);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).expect("a clock");
+    let clock = blaze_clock::Clock::need(&io).expect("a clock");
     let Pair { first, second } = pair("explicit", NonZero::new(4).expect("a capacity"));
     let short = cx.until(clock.after(Duration::from_millis(1)));
     let stopped = first.write_all(&short, b"0123456").expect_err("seven bytes do not fit four");
