@@ -22,7 +22,7 @@ blaze-json.workspace = true
 blaze-base64.workspace = true
 harness-ghostty-config.workspace = true
 blaze-sys.workspace = true
-parquet = { workspace = true, features = ["zstd"] }
+blaze-parquet = { path = "../../parquet" }
 portable-pty.workspace = true
 ratatui.workspace = true
 rusqlite.workspace = true
