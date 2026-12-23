@@ -221,6 +221,7 @@ pub fn traits(c: *const Crate, parents: []const Def, scope: Def, a: A) ![]const 
 
 pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p: defs.Place, sort: ?imports.Sort) A.Error!?defs.Partial {
     if (seg.len == 0 or c.discovery == null or scope.owner() != c.options.id) return null;
+    if (sort != null and c.table.problem(scope, ns, seg, .scope) != null) return null;
     const first = if (seg.len == 1) ns else defs.Namespace.types;
     if (seg.len > 1 and c.table.resolve(scope, first, seg[0..1], .scope) != null) return null;
     const all = try candidates(c, scope, seg[0], first, seg.len > 1, c.work);
@@ -234,9 +235,12 @@ pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p
         selected = x;
         try matches.append(c.work, x.path);
     }
+    // Keep the answer at the exact use site. The body digest also names the
+    // definition, so changing the target behind an alias changes the read.
+    const paths = if (matches.items.len == 1) selected.path else try std.mem.join(c.a, ", ", matches.items);
+    try c.found_paths.put(c.a, p, paths);
     if (matches.items.len == 0) return null;
     if (matches.items.len > 1) {
-        const paths = try std.mem.join(c.work, ", ", matches.items);
         try c.issues.append(c.a, .{
             .place = p,
             .token = c.ast(p.buffer).token(p.node),
@@ -251,7 +255,6 @@ pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p
         return .{ .res = .err };
     }
     if (selected.root != c.table.root) try c.table.named.put(c.table.a, selected.root, {});
-    try c.found_paths.put(c.a, p, selected.path);
     const d = selected.def;
     if (seg.len > 1 and c.table.isModule(d)) {
         const answer = try c.table.afterFirst(scope, d, ns, seg);

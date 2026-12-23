@@ -438,6 +438,7 @@ fn Walk(comptime To: type) type {
             const path = 7;
             const input = 8;
             const definition = 9;
+            const found = 10;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -515,6 +516,10 @@ fn Walk(comptime To: type) type {
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
             if (c.owners.path(p)) |x| try w.partial(x);
+            if (c.found_paths.count() != 0) if (c.found_paths.get(p)) |paths| {
+                w.out.word(marks.found);
+                w.out.bytes(paths);
+            };
             if (c.output(p)) |o| {
                 w.out.word(marks.output);
                 try w.stack.append(w.a, o);

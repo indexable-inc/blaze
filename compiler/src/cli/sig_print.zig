@@ -180,9 +180,9 @@ const Printer = struct {
             if (t.tag(at.node) != .path) continue;
             const segments = t.list(t.as(.path, at.node).segments);
             const path = entry.value_ptr.*;
-            if (at.buffer == buffer) try p.tokens.put(a, @backingInt(t.token(segments[0])), path);
             const r = c.path(at) orelse continue;
             if (r.res != .def or segments.len <= r.unresolved) continue;
+            if (at.buffer == buffer) try p.tokens.put(a, @backingInt(t.token(segments[0])), path);
             const rest = segments[1 .. segments.len - r.unresolved];
             var full: W.Allocating = .init(a);
             if (rest.len != 0) {

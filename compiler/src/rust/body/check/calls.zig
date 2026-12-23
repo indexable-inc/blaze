@@ -1199,7 +1199,15 @@ const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Cand
 fn findTraitMethod(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *const Chain, crate: anytype) !?Pick {
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return null;
-    for (parents) |parent| c.q.read(parent, .shell);
+    for (parents) |parent| {
+        c.q.read(parent, .shell);
+        // Changes in an enclosing module can make a trait importable.
+        var next = c.q.parent(parent);
+        while (next) |d| : (next = c.q.parent(d)) {
+            if (c.q.kind(d) != .module) break;
+            c.q.read(d, .shell);
+        }
+    }
     const origin = c.b.expr_origins[@backingInt(e)];
     const module = crate.scopeAt(origin.place) orelse crate.scope(c.b.owner);
     const traits = try crate.foundTraits(parents, module, c.a);
