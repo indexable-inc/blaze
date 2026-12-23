@@ -19,7 +19,7 @@ pub fn declaration(a: A, text: S) !?S {
     const symbols = try temp.create(Symbols);
     try symbols.init(temp);
     defer symbols.deinit();
-    const tokens = try @import("../rust/syntax/source.zig").lex(temp, symbols, text, .blaze2027);
+    const tokens = try @import("../rust/syntax/source.zig").lex(temp, symbols, text, @import("../rust/live_source.zig").edition);
     const tags = tokens.tags[0 .. tokens.tags.len - 1];
     if (tags.len == 0) return null;
     if (tags.len >= 2 and tags[1] == .l_brace and oneOf(tags[0], &.{ .kw_async, .kw_const, .kw_unsafe })) return null;

@@ -33,6 +33,8 @@ pub const May = struct {
     protected: ?S = null,
     /// Null inherits stdin. A supplied snapshot, even empty, ends with EOF.
     input: ?S = null,
+    /// An already open stream. The caller keeps ownership until the child exits.
+    input_file: ?Io.File = null,
     output: ?Io.File = null,
     errors: ?Io.File = null,
     /// Others' packages are only read, so that the next run finds them as they were fetched.
@@ -169,6 +171,7 @@ test "rust.check confined isolated cwd mirrors grants without their parents or s
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
 pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
+    if (may.input_file != null and (may.input != null or builtin.os.tag == .windows)) return error.InvalidHostGrant;
     const p = try prepare(a, io, may, file);
     defer cleanup(io, p.temp);
     return switch (builtin.os.tag) {
@@ -199,7 +202,7 @@ pub fn startHost(a: A, io: Io, may: May, file: S, input: Io.File, output: Io.Fil
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.GapLiveHost;
     if (builtin.os.tag == .linux and !rules.scopes()) return error.GapLandlock;
     if (input.handle <= 2 or output.handle <= 2) return error.ClosedStandardStream;
-    if (may.test_of != null or may.told != null or may.input != null or may.output != null) return error.InvalidHostGrant;
+    if (may.test_of != null or may.told != null or may.input_file != null or may.input != null or may.output != null) return error.InvalidHostGrant;
     var session = may;
     session.isolated = true;
     session.output = output;
@@ -266,7 +269,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
     return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
@@ -542,7 +545,7 @@ test "rust.check confined input distinguishes inheritance, EOF and a reader that
 fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
     var pipe = try Input.open(may.input);
     defer pipe.close();
-    var child = try spawnApple(a, io, may, home, real, args, env, pipe.child, false);
+    var child = try spawnApple(a, io, may, home, real, args, env, if (may.input_file) |f| f.handle else pipe.child, false);
     defer child.kill(io);
     try pipe.deliver(may.input);
     return waitApple(&child, io);
@@ -693,7 +696,7 @@ const Step = rules.Step;
 fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
     var pipe = try Input.open(may.input);
     defer pipe.close();
-    const pid = try spawnLinux(a, io, may, home, real, args, env, pipe.child, false);
+    const pid = try spawnLinux(a, io, may, home, real, args, env, if (may.input_file) |f| f.handle else pipe.child, false);
     // Always reap the child, even when it closed stdin early.
     const delivery = pipe.deliver(may.input);
     const code = try waitLinux(pid);
