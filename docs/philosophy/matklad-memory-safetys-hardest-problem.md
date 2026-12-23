@@ -2,12 +2,14 @@
 status: record
 summary: "A pointer into a tagged union outlives a change of variant, with no heap or destructor involved."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2026/07/20/memory-safety-hardest-problem.html
 author: Alex Kladov (matklad)
 year: 2026
 principles: [2, 6]
 stance: agree
----
+-->
 # Memory Safety's Hardest Problem
 
 Take a pointer to the inside of one variant, store another variant in the same place, then read

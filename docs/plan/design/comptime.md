@@ -9,10 +9,10 @@ This serves [the goal](../../philosophy.md#the-goal) twice. One generic body rep
 written for each type, so there is less to write and to get wrong. It is unrolled into plain field code,
 so the optimizer sees no reflection. The cost is new syntax, and code made again for each type.
 
-From `blaze-2026.11` onward, [`BlazeEdition::denies_macros()`](edition.md#safe-by-default)
-bans `macro_rules!` and procedural macros. `blaze::no_macros_in_blaze_edition` flags
-`macro_rules!` and proc-macro definitions. [Expansion](proc-macros.md) rejects user
-macros when the caller supplies a Blaze edition.
+The native compiler [refuses user macros](edition.md#safe-by-default) in `blaze-2027`.
+The older compiler applies its rule from `blaze-2026.11`. Write a function or
+generic function for a value and a comptime function for a table. To use a Rust
+derive or attribute, wrap the item in a small Rust-edition crate.
 
 Use `#[blaze::reflect]` to expose fields and `inline for` to traverse fields or variants.
 `BlazeEdition::enables_comptime_type_fns()` reports whether the edition permits
@@ -198,6 +198,7 @@ only in one variant; nightly's `Field::Base` of the same FRT stays `T`.
 | `EXPR.[EXPR]` | A place: the field `f` names of the place `EXPR` (auto-deref'd to `B`, with `f: F` and `F: Field<B>`). Its type is `<F as core::field::Field>::Type`. Reading, borrowing, assigning and moving (out of an owned base, as a named field) follow the named field's rules. |
 | `if const { COND } { .. } else { .. }` | Existing syntax: an inline const as the condition. Inside an `inline for` body it is evaluated per copy and the dead arm is pruned before codegen, so the dead arm's constants are never evaluated. Both arms are type-checked (once, generically). |
 | `where for<F: Field<T>> F::Type: Hash + Eq` | "For every field `F` of `T`, its type is `Hash` and `Eq`." Splits into one clause per bound, sharing the binder, as `T: A + B` splits. |
+| `where each T: Hash + Eq` | Blaze shorthand for the preceding function bound. In an inline loop, `fields_of(value)` borrows the value once and follows references to the container. |
 | `where for<V: Variant<T>, F: Field<V::View>> F::Type: Debug` | Every field of every variant. |
 
 None of these parse as valid Rust today (`inline for` and `.[` are syntax errors; rustc refuses
@@ -246,6 +247,12 @@ per-instance failures are those Rust already has: a panicking `const { .. }` eva
 copy, and a recursion limit.
 
 ### The solver: field-binder clauses
+
+The native implementation awaits a compiler run. It covers one field binder on a function and positive trait bounds.
+It keeps a separate predicate for each trait so a bound on the fields never proves the trait for the container.
+The loop's field type inherits the matching predicates and is sized when the container is sized. Only the last field
+can be unsized. A generic caller can pass on the same predicate. A concrete caller must expose the fields and satisfy
+the trait for each field. Filters, variant binders and associated type constraints remain outside this subset.
 
 The former reference solver represented a field-binder clause as a
 `Binder<ClauseKind>` with a `BoundVariableKind::Reflected(ReflectedVar { kind, domain, container })`

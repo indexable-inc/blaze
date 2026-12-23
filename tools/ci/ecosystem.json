@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Public open-source projects built and smoke-tested against the released Rust compiler. All tier='required' entries must pass.",
+  "description": "Public open-source projects built and smoke-tested against the released Blaze compiler. All tier='required' entries must pass.",
   "how_to_contribute": "Add a 5-line entry under projects[] with tier='climbing' (name, repo, ref, tier, smoke) and open a PR. A smoke command is words with single spaces, no quotes and no shell; `input` is what they read. Once green for some releases, maintainers promote it to 'required'.",
   "tiers": {
     "required": "MUST build and pass every smoke command with every release.",
@@ -28,7 +28,7 @@
       "tier": "required",
       "lang": "rust",
       "smoke": [
-        "blaze build --compile-all -o ./rg-blaze",
+        "blaze build -o ./rg-blaze",
         "./rg-blaze --version",
         "./rg-blaze blaze-match-[0-9]+"
       ],
@@ -62,7 +62,7 @@
       "tier": "climbing",
       "lang": "rust",
       "smoke": [
-        "blaze build --compile-all -o ./hyperfine-blaze",
+        "blaze build -o ./hyperfine-blaze",
         "./hyperfine-blaze --version"
       ]
     },
@@ -73,7 +73,7 @@
       "tier": "climbing",
       "lang": "rust",
       "smoke": [
-        "blaze build --compile-all -o ./fd-blaze",
+        "blaze build -o ./fd-blaze",
         "./fd-blaze --version"
       ]
     },
@@ -84,7 +84,7 @@
       "tier": "climbing",
       "lang": "rust",
       "smoke": [
-        "blaze build --compile-all -o ./tokei-blaze",
+        "blaze build -o ./tokei-blaze",
         "./tokei-blaze --version"
       ]
     }

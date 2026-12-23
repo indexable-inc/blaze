@@ -14,8 +14,8 @@ optimizer sees which impl runs. The cost is one more kind of type, `T via W`, th
 
 ## Today
 
-Each [compilation unit](../../../compiler/src/rust/package/units.zig) takes its
-[edition](../../../compiler/src/rust/edition.zig) from its target or package.
+Each compilation unit in `compiler/src/rust/package/units.zig` takes its
+edition (`compiler/src/rust/edition.zig`) from its target or package.
 
 The native compiler has named impls, `T via W` and `with W { .. }`, with tests that run them. Supertraits
 of a named impl must be written out, and a trait object of a `T via W` is refused. `#[blaze::converts]`
@@ -37,7 +37,7 @@ The rules below describe the whole proposed language and its compatibility requi
 
 | Every edition | Blaze edition only |
 |---|---|
-| `using` and `with`, effect rows, `linear` | overflow in `+ - *` traps in release builds too |
+| `using` and `with`, effect rows, `linear` | overflow in `+ - * << >>` and unary `-` panics in release builds too |
 | `T is PAT`, contracts, `proof fn`, `ghost` | `unwrap`, `expect` and narrowing `as` are errors |
 | `comptime fn`, `reflect`, error unions | `macro_rules!`, proc macros, `async` and glob imports are errors |
 | named impls, `T via W` | the scope's impl is chosen without writing `via` |

@@ -3,6 +3,7 @@ const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
+const error_set = @import("error_set.zig");
 const ty = @import("../types/ty.zig");
 const Symbols = @import("../symbols.zig").Symbols;
 pub const query = @import("../types/query.zig");
@@ -38,7 +39,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked", "session_body" },
         };
         comptime {
             keeps.names(DB);
@@ -84,6 +85,8 @@ pub fn Database(comptime Names: type) type {
         reverse: IdMap(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
         indexed: bool = false,
+        /// Only the session driver sets this, before any graph query.
+        session_body: Def = Def.none,
         above: ?*const Above,
         /// Off in a program without linear types, which then pays nothing for them.
         obligations: bool = false,
@@ -259,12 +262,14 @@ pub fn Database(comptime Names: type) type {
             held: *const fn (*Worker, Def) Error![]const query.Held,
             opaques: *const fn (*Worker, Def) Error![]const Def,
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
+            /// The errors that the body of a function returns, where its signature leaves them out.
+            errors: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
             left: *const fn (q: *Worker, d: Def, args: ty.Term, bounds: ty.Term) A.Error!query.Answer,
             /// The panic message, if any, of a literal conversion.
-            literal: *const fn (*Worker, Def, ty.Term, ty.Term, ids.Symbol) anyerror!?ids.Symbol,
+            literal: *const fn (*Worker, Def, ty.Term, ty.Term, @import("literal.zig").Input) anyerror!?ids.Symbol,
             /// Reports a constant or static without parameters that has no value.
             judge: *const fn (*Worker, Def) Error!void,
             /// Releases `instances` when no program above runs any more.
@@ -414,6 +419,18 @@ pub fn Database(comptime Names: type) type {
                 q.trail.shrinkRetainingCapacity(@min(m.trail, q.trail.items.len));
             }
 
+            /// Drops the cycles that were met since `m`.
+            fn uncycle(q: *Q, m: Mark) void {
+                for ([_]*std.ArrayList(cache.Fault){ &q.faults, &q.trail }, [_]usize{ m.faults, m.trail }) |list, start| {
+                    var n = @min(start, list.items.len);
+                    for (list.items[n..]) |f| if (f.path.len == 0) {
+                        list.items[n] = f;
+                        n += 1;
+                    };
+                    list.shrinkRetainingCapacity(n);
+                }
+            }
+
             /// Answers about items stay true for every later item of this lane.
             pub fn memory(q: *Q) std.mem.Allocator.Error!*Memo {
                 if (q.memo) |m| return m;
@@ -430,6 +447,11 @@ pub fn Database(comptime Names: type) type {
             /// `reason` names a construct that this compiler does not support.
             pub fn gap(q: *Q, d: Def, reason: []const u8) Error {
                 return q.report(d, .gap, reason);
+            }
+            /// As `fail`, at a node of the source of `d`.
+            pub fn failAt(q: *Q, d: Def, n: tree.Index, reason: []const u8) Error {
+                try q.note(.{ .def = d, .state = .wrong, .reason = try q.symbol(reason), .node = n });
+                return error.Reported;
             }
             pub fn failed(q: *Q, d: Def, err: anyerror) Error {
                 // Its own fault says why already.
@@ -454,7 +476,16 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .param, @import("generics.zig").param)).*;
             }
             pub fn predicates(q: *Q, d: Def) Error![]const ty.Pred {
-                return (try cache.ask(q, d, .predicates, @import("bounds.zig").predicates)).*;
+                return (try cache.ask(q, d, .predicates, @import("bounds.zig").predicates)).all;
+            }
+            pub fn declaredPredicates(q: *Q, d: Def) Error![]const ty.Pred {
+                if (q.kind(d) != .trait and q.kind(d) != .trait_alias) return q.predicates(d);
+                return (try cache.ask(q, d, .declaredPredicates, @import("bounds.zig").declared)).*;
+            }
+            pub fn predicateOrigin(q: *Q, d: Def, pred: ty.Pred) Error!?Def {
+                const set = try cache.ask(q, d, .predicates, @import("bounds.zig").predicates);
+                for (set.all[set.all.len - set.origins.len ..], set.origins) |p, origin| if (p == pred) return origin;
+                return null;
             }
             pub fn superPredicates(q: *Q, d: Def) Error![]const ty.Pred {
                 return (try cache.ask(q, d, .superPredicates, @import("bounds.zig").superPredicates)).*;
@@ -474,6 +505,24 @@ pub fn Database(comptime Names: type) type {
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
                 if (!q.db.indexed and q.kind(d) == .closure) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .signature, @import("signature.zig").signature)).*;
+            }
+            /// The signature of a function as its own body may ask for it: see `error_set.zig`.
+            pub fn outline(q: *Q, d: Def) Error!query.Signature {
+                if (try error_set.hole(q, d) == null) return q.signature(d);
+                return (try cache.ask(q, d, .outline, @import("signature.zig").outline)).*;
+            }
+            /// The errors of a function that returns `Result<T, _>`.
+            pub fn errorSet(q: *Q, d: Def) Error!ty.Ty {
+                if (!q.db.indexed) return q.fail(d, "the errors of a body require the impl index");
+                const before = q.mark();
+                const answer_ = cache.ask(q, d, .errorSet, error_set.errorSet) catch |err| {
+                    if (err != error.Cycle) return err;
+                    const own = error_set.endless(q, d);
+                    // That says it in words of its own.
+                    if (own == error.Reported) q.uncycle(before);
+                    return own;
+                };
+                return answer_.*;
             }
             pub fn closures(q: *Q, d: Def) Error![]const @import("signature.zig").Closure {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
@@ -600,6 +649,15 @@ pub fn Database(comptime Names: type) type {
                 q.read(.{ .crate = user.crate, .index = 0 }, .shell);
                 return q.db.crates[user.crate].enables(try q.symbol(feature));
             }
+            /// The receiving crate decides, even when a macro wrote the header.
+            pub fn anonParams(q: *Q, user: Def) A.Error!bool {
+                const c = q.db.crates[user.crate];
+                const edition = if (comptime @hasField(Names, "options")) c.options.edition else c.source.tokens.edition;
+                return edition == .blaze2027 or try q.enables(user, "blaze_anon_params");
+            }
+            pub fn impliedBounds(q: *Q, user: Def) A.Error!bool {
+                return try q.anonParams(user) or try q.enables(user, "blaze_implied_bounds");
+            }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
             }
@@ -621,6 +679,10 @@ pub fn Database(comptime Names: type) type {
                 const saved = q.expansion;
                 defer q.expansion = saved;
                 q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
+                // A node of another tree can have the same number.
+                const errors = ctx.errors;
+                defer ctx.errors = errors;
+                ctx.errors = .none;
                 return @import("lower.zig").lower(q, d, ctx, out.node);
             }
             pub fn source(q: *Q, d: Def) *const defs.Source {
@@ -628,6 +690,10 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn node(q: *Q, d: Def) tree.Node {
                 return q.src(d, q.column(d, .place)).tree.get(q.column(d, .place).node);
+            }
+            pub fn codeParam(q: *Q, d: Def, i: usize) bool {
+                if (d == Def.none) return false;
+                return @import("../names/modes.zig").codeParam(q.db.crates[d.crate], q.column(d, .place), i);
             }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
                 return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
@@ -694,7 +760,7 @@ pub fn Database(comptime Names: type) type {
                 if (k != .any) q.sought(.keyed(tr, .any));
                 var it = q.db.index.implsOf(tr, k);
                 it.reads = q.reads;
-                it.from = q.viewer(home);
+                it.from = q.traitViewer(home, tr);
                 return it;
             }
             /// Whether `d` stands after `other`, both impls of `tr`. Two buckets can hold them, and no bucket says how
@@ -713,7 +779,7 @@ pub fn Database(comptime Names: type) type {
                 q.sought(.keyed(tr, .any));
                 var it = q.db.index.blanketImpls(tr);
                 it.reads = q.reads;
-                it.from = q.viewer(home);
+                it.from = q.traitViewer(home, tr);
                 return it;
             }
             pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
@@ -735,6 +801,20 @@ pub fn Database(comptime Names: type) type {
             pub fn keptFromConstants(q: *Q, d: Def) bool {
                 return @import("data.zig").hasAttribute(q, d, .rustc_non_const_trait_method);
             }
+            fn traitViewer(q: *Q, home: ?ids.Crate, tr: Def) ?idx.Viewer {
+                if (comptime @hasDecl(Names, "seesForTrait")) {
+                    const c = q.db.crates[@backingInt(home orelse return null)];
+                    if (c.options.edition == .blaze2027 and tr != Def.none and !c.sees(tr.owner())) {
+                        const One = struct {
+                            fn sees(crate: *const anyopaque, other: ids.Crate) bool {
+                                return @as(*const Names, @ptrCast(@alignCast(crate))).seesForTrait(other);
+                            }
+                        };
+                        return .{ .crate = c, .sees = &One.sees };
+                    }
+                }
+                return q.viewer(home);
+            }
             fn viewer(q: *Q, home: ?ids.Crate) ?idx.Viewer {
                 if (comptime !@hasDecl(Names, "sees")) return null;
                 const One = struct {
@@ -754,8 +834,8 @@ pub fn Database(comptime Names: type) type {
                 q.sought(.own(k, sym));
                 return q.db.index.inherentItems(k, sym);
             }
-            pub fn literal(q: *Q, adt_def: Def) Error!?Def {
-                return @import("literal.zig").lookup(q, adt_def);
+            pub fn literal(q: *Q, adt_def: Def, form: @import("literal.zig").Kind) Error!?Def {
+                return @import("literal.zig").lookup(q, adt_def, form);
             }
             pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
                 std.debug.assert(q.db.indexed);

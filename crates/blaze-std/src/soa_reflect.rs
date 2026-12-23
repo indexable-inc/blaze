@@ -638,6 +638,36 @@ mod tests {
     }
 
     #[test]
+    fn fold_where_visits_only_live_matches_in_row_order() -> Result<(), &'static str> {
+        let inline = Inline::<4096>::new();
+        let erased = Erased::new(&inline);
+        let handle = erased.handle();
+        let mut rows = LinearGuard::new(
+            with alloc = handle { Soa::<PackedRow>::try_with_capacity(256) }
+                .map_err(|_| "reserve packed rows")?,
+            |rows| rows.drop_with(handle),
+        );
+        let flag = SoaBitField::<PackedRow>::by_name("flag").ok_or("flag")?;
+        let field = SoaField::<PackedRow, u32>::by_name("word").ok_or("word")?;
+        let step = |acc: u32, &value: &u32| acc.rotate_left(3) ^ value;
+        assert_eq!(rows.fold_where(flag, field, 7, step), 7);
+        for word in 0..256 {
+            let selected = word == 0 || word == 63 || word >= 128;
+            let row = PackedRow { flag: selected, word, byte: 0 };
+            let _id = with alloc = handle { rows.try_push(row) }.map_err(|_| "push packed row")?;
+        }
+        for len in [256, 195, 192, 128, 64, 63, 1, 0] {
+            rows.truncate(len);
+            let expected = rows.bit_col(flag).iter().zip(rows.col_slice(field))
+                .filter_map(|(selected, value)| selected.then_some(value))
+                .fold(7, step);
+            assert_eq!(rows.fold_where(flag, field, 7, step), expected);
+        }
+        LinearGuard::dismiss(rows).drop_with(handle);
+        Ok(())
+    }
+
+    #[test]
     fn packed_rows_round_trip_through_aligned_columns() -> Result<(), &'static str> {
         assert_eq!(offset_of!(PackedRow, word), 1);
         let counting = Counting::new(TestHeap);

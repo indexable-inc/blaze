@@ -24,29 +24,19 @@ new version once it installs and passes its test on a clean Mac. To hurry it:
 
 ## What an archive holds
 
-`blaze` is the native compiler (`compiler/`). `blaze-old` beside it is the older Rust compiler, from the
-release `0.20261202.0`, the last one that it could build of itself. The native one starts it for each
-command in the table of `compiler/src/cli/older.zig`, and for options that it does not know itself.
-`release rows` fails when the native one passes what a row of the table is there for, so a row goes as
-soon as it can. `blaze --old COMMAND` and `blaze --new COMMAND` choose by hand.
+Every system gets the native compiler and its helpers. `compiler/tools/release` packs the
+programs from the build's bin directory under `blaze-v<version>-<triple>/`. On Unix the
+entry point is `blaze`, on Windows it is `blaze.exe`. Unsupported options now fail in the
+same compiler on every system. See [usage](usage.md) for commands.
 
-The native compiler alone is not complete. Without the older one, as on Linux and Windows on x86-64, there is no `ci`, `inspect`,
-`why`, `explain`, `clean`, `gc`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `peer` or `warm-toolchain`.
-`blaze run` and `blaze test` are the native one's everywhere. Tests get
-no network; `blaze --old test` gives it on ARM64, where users may make namespaces.
-
-| system | archive holds |
-|---|---|
-| macOS on ARM64, Linux on ARM64 | both compilers |
-| Linux on x86-64 | the native compiler only: the older one was never published for it |
-| Windows on x86-64 | the native compiler only |
-
-`compiler/tools/release` writes the archives and tests them. Nothing in it calls another program for
-that, and the same input gives the same bytes on every machine. It pins the older compiler's archives
-by SHA-256.
+An installed `0.20261222.2` can update across this change. Its `compiler/src/cli/self_cmd.zig`
+reads `channels/stable` and runs the current `install.sh` with `BLAZE_HOME` and
+`--version V --minimal`. The installer checks the same archive name and checksum, moves
+`blaze` into place, switches the link and runs `--version`. It needs no second executable.
+A leftover companion in an existing installation is ignored.
 
 The archive does not hold two things that the native compiler needs: the source of the standard library
-(9 MB) and, on macOS, Zig, whose C compiler build scripts use (54 MB). `compiler/src/store/pins.zig` pins
+(9 MB) and, on macOS and Linux, Zig, whose C compiler build scripts use (54 MB). `compiler/src/store/pins.zig` pins
 both by SHA-256, and the first command that needs one fetches it into `~/.blaze`. The library is Rust's
 own with `compiler/library.patch`. After a change to the patch, run this twice. It prints the
 digest for `DIGEST` in the patch and for `library_digest`, then the checksum to pin. `zig build quick` fails while
@@ -72,8 +62,7 @@ pinned checksum or the release's `SHA256SUMS`.
 ## The smoke corpus
 
 `tools/harness/smoke/` holds small programs, each with the output it must print, and `smoke.json` names them with real
-projects at pinned commits. No tool in the tree runs the corpus today: `scripts/src/bin/smoke.rs` covers only the two
-fixtures of `harness/versus/`. A release is tested by `release installed`
+projects at pinned commits. No tool in the tree runs this corpus today. A release is tested by `release installed`
 ([what it must pass](install.md#what-works-today)) and by `ecosystem.yml`.
 
 - **std** (no dependencies):

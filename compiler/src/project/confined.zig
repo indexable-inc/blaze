@@ -27,7 +27,7 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
 pub const May = struct {
     /// Null for a file alone: what lies beside it, perhaps a whole home directory, is not its own.
     package: ?S,
-    /// No inherited environment or terminal grant.
+    /// No terminal grant.
     isolated: bool = false,
     /// A writable grant cannot contain this directory or lie inside it.
     protected: ?S = null,
@@ -40,6 +40,9 @@ pub const May = struct {
     write: []const S = &.{},
     /// Addresses of the internet and of this machine, never a socket that is a file.
     net: bool = false,
+    /// The variables of this process that the program also has. Null: all of them, or none when isolated. Unless it has
+    /// all, it cannot read them from this process either.
+    env: ?[]const S = null,
     /// For a test: the package's programs. It may start these and itself, is told where they are, and starts in its
     /// package, all as with Cargo.
     test_of: ?[]const S = null,
@@ -55,7 +58,7 @@ fn containsPath(parent: S, path: S, insensitive: bool) bool {
     return if (insensitive) std.ascii.startsWithIgnoreCase(path, parent) else std.mem.startsWith(u8, path, parent);
 }
 
-fn checkWrite(protected: S, path: S, insensitive: bool) !void {
+pub fn checkWrite(protected: S, path: S, insensitive: bool) !void {
     if (containsPath(protected, path, insensitive) or containsPath(path, protected, insensitive)) return error.ProtectedGrant;
 }
 
@@ -69,23 +72,37 @@ test "rust.check confined write grants respect protected directory boundaries" {
     try checkWrite(root, "/Users/name/.bla", false);
 }
 
-fn prepareEnvironment(env: *std.process.Environ.Map, isolated: bool, temp: S) !void {
-    if (isolated) env.clearRetainingCapacity();
+fn prepareEnvironment(env: *std.process.Environ.Map, given: ?[]const S, temp: S) !void {
+    if (given) |names| {
+        var few: std.process.Environ.Map = .init(env.allocator);
+        errdefer few.deinit();
+        for ([_][]const S{ needed, names }) |list| for (list) |name| if (env.get(name)) |value| try few.put(name, value);
+        env.deinit();
+        env.* = few;
+    }
     for (temps) |name| try env.put(name, temp);
 }
 
+/// What a process needs of the system itself, whatever it was given. Windows finds the libraries for sockets by it.
+const needed: []const S = if (builtin.os.tag == .windows) &.{"SystemRoot"} else &.{};
 /// What names the folder for temporary files.
-const temps: []const S = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
+pub const temps: []const S = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
 
-test "rust.check confined isolation drops host variables except private scratch" {
+test "rust.check confined programs get the variables that they were given and a private scratch" {
     const t = std.testing;
     var env: std.process.Environ.Map = .init(t.allocator);
     defer env.deinit();
     try env.put("HOST_ONLY", "parent");
     try env.put(temps[0], "/parent");
-    try prepareEnvironment(&env, false, "/local");
+    try env.put("GIVEN", "yes");
+    try prepareEnvironment(&env, null, "/local");
     try t.expectEqualStrings("parent", env.get("HOST_ONLY").?);
-    try prepareEnvironment(&env, true, "/private");
+    // One that is not there and the folder for temporary files change nothing.
+    try prepareEnvironment(&env, &.{ "GIVEN", "ABSENT", temps[0] }, "/private");
+    try t.expectEqual(temps.len + 1, env.count());
+    try t.expectEqualStrings("yes", env.get("GIVEN").?);
+    for (temps) |name| try t.expectEqualStrings("/private", env.get(name).?);
+    try prepareEnvironment(&env, &.{}, "/private");
     try t.expectEqual(temps.len, env.count());
     for (temps) |name| try t.expectEqualStrings("/private", env.get(name).?);
 }
@@ -150,14 +167,88 @@ test "rust.check confined isolated cwd mirrors grants without their parents or s
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
 pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
+    const p = try prepare(a, io, may, file);
+    defer cleanup(io, p.temp);
+    return switch (builtin.os.tag) {
+        .macos => apple(a, io, p.whole, p.home, p.real, args, &p.env),
+        .linux => landlock(a, io, p.whole, p.home, p.real, args, &p.env),
+        .windows => boxed(a, io, p.whole, p.temp, p.home, p.real, args, &p.env),
+        else => error.GapConfinedRunner,
+    };
+}
+
+pub const Host = struct {
+    temp: S,
+    child: if (builtin.os.tag == .macos) std.process.Child else c_int,
+
+    pub fn wait(self: *Host, io: Io) !u8 {
+        defer cleanup(io, self.temp);
+        if (builtin.os.tag == .linux) return waitLinux(self.child);
+        if (builtin.os.tag == .macos) {
+            defer self.child.kill(io);
+            return waitApple(&self.child, io);
+        }
+        return error.GapLiveHost;
+    }
+};
+
+/// Keep a alive through wait. The caller closes both child pipe ends after launch.
+pub fn startHost(a: A, io: Io, may: May, file: S, input: Io.File, output: Io.File) !Host {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.GapLiveHost;
+    if (builtin.os.tag == .linux and !rules.scopes()) return error.GapLandlock;
+    if (input.handle <= 2 or output.handle <= 2) return error.ClosedStandardStream;
+    if (may.test_of != null or may.told != null or may.input != null or may.output != null) return error.InvalidHostGrant;
+    var session = may;
+    session.isolated = true;
+    session.output = output;
+    const p = try prepare(a, io, session, file);
+    errdefer cleanup(io, p.temp);
+    const args: []const S = &.{"__host"};
+    return .{ .temp = p.temp, .child = if (builtin.os.tag == .macos)
+        try spawnApple(a, io, p.whole, p.home, p.real, args, &p.env, input.handle, true)
+    else
+        try spawnLinux(a, io, p.whole, p.home, p.real, args, &p.env, input.handle, true) };
+}
+
+const sandbox = @import("../fast/os_fast.zig");
+const host_probe = 0x424c5a45;
+
+/// Refuse a direct invocation. The marker is installed only with the host profile.
+pub fn verifyHost() !void {
+    if (builtin.os.tag == .linux) {
+        if (linux.errno(linux.prctl(host_probe, 0, 0, 0, 0)) != .NOMSG) return error.UnconfinedHost;
+    } else if (builtin.os.tag == .macos) {
+        const global_name = 2;
+        const flags: c_int = global_name | sandbox.SANDBOX_CHECK_NO_REPORT;
+        const pid = std.c.getpid();
+        if (sandbox.sandbox_check(pid, "mach-lookup", flags, "blaze.live.host".ptr) != 0 or
+            sandbox.sandbox_check(pid, "mach-lookup", flags, "blaze.live.none".ptr) <= 0) return error.UnconfinedHost;
+    } else return error.GapLiveHost;
+}
+
+const Prepared = struct {
+    whole: May,
+    temp: S,
+    home: ?S,
+    real: S,
+    env: std.process.Environ.Map,
+};
+
+fn cleanup(io: Io, temp: S) void {
+    Io.Dir.cwd().deleteTree(io, temp) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ temp, err });
+}
+
+fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     // Nobody has tried on Windows what an isolated program can still reach there.
     if (builtin.os.tag == .windows and may.isolated) return error.GapConfinedRunner;
     const cwd = Io.Dir.cwd();
     const real = try cwd.realPathFileAlloc(io, file, a);
     var env = try environment(a);
     const temp = try scratch(a, io, &env);
-    defer cwd.deleteTree(io, temp) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ temp, err });
-    try prepareEnvironment(&env, may.isolated, temp);
+    errdefer cleanup(io, temp);
+    // An isolated program has none unless it was given some.
+    const variables = may.env orelse if (may.isolated) @as([]const S, &.{}) else null;
+    try prepareEnvironment(&env, variables, temp);
     if (may.told) |f| try env.put(@import("passed.zig").variable, try cwd.realPathFileAlloc(io, f, a));
     var reads: std.ArrayList(S) = .empty;
     var writes: std.ArrayList(S) = .empty;
@@ -173,14 +264,9 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
-    return switch (builtin.os.tag) {
-        .macos => apple(a, io, whole, home, real, args, &env),
-        .linux => landlock(a, io, whole, home, real, args, &env),
-        .windows => boxed(a, io, whole, temp, home, real, args, &env),
-        else => error.GapConfinedRunner,
-    };
+    return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
 
 fn programName(file: S) S {
@@ -248,6 +334,9 @@ const isolated_profile =
     \\(allow sysctl-read)
     \\(allow signal (target self))
 ;
+/// Without both rules, sysctl shows the arguments and the environment of each process of this person. `deny default` does
+/// not cover that: either right is enough for it.
+const no_environments = "\n(deny process-info-pidinfo)\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
 const profile = isolated_profile ++ "\n(allow file-read* (subpath \"/dev\"))\n(allow file-write* (literal \"/dev/tty\"))";
 
 pub const Limit = enum { slow, loud };
@@ -442,6 +531,23 @@ test "rust.check confined input distinguishes inheritance, EOF and a reader that
 }
 
 fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    var pipe = try Input.open(may.input);
+    defer pipe.close();
+    var child = try spawnApple(a, io, may, home, real, args, env, pipe.child, false);
+    defer child.kill(io);
+    try pipe.deliver(may.input);
+    return waitApple(&child, io);
+}
+
+fn waitApple(child: *std.process.Child, io: Io) !u8 {
+    return switch (try child.wait(io)) {
+        .exited => |code| code,
+        .signal => |sig| ended(@intCast(@backingInt(sig))),
+        .stopped, .unknown => error.AbnormalTermination,
+    };
+}
+
+fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map, input: c_int, host: bool) !std.process.Child {
     var policy = Io.Writer.Allocating.init(a);
     var words: std.ArrayList(S) = .empty;
     // The profile's own package is the program: all folders are given below.
@@ -449,7 +555,15 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     try policy.writer.writeAll(if (may.isolated) isolated_profile else profile);
     // The last rule that fits decides. Nobody but its own package may change a program.
     try policy.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
+    if (may.env != null) try policy.writer.writeAll(no_environments);
     if (may.net) try policy.writer.writeAll(internet);
+    if (host) {
+        try policy.writer.writeAll("\n(allow process-fork)\n(allow signal process-info-pidinfo (target same-sandbox))" ++
+            "\n(allow file-map-executable (literal (param \"PROGRAM\")) (subpath \"/usr/lib\") (subpath \"/System/Library\"))" ++
+            "\n(allow mach-lookup (global-name \"blaze.live.host\"))");
+        // The client supplies the compiled modules among the read grants.
+        for (0..may.read.len) |i| try policy.writer.print("\n(allow file-map-executable (subpath (param \"R{d}\")))", .{i});
+    }
     if (may.test_of) |programs| {
         // Each process that it starts has these rules too.
         try policy.writer.writeAll("\n(allow process-fork)\n(allow signal (target same-sandbox))");
@@ -464,26 +578,17 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     };
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
-    var pipe = try Input.open(may.input);
-    defer pipe.close();
-    var child = try std.process.spawn(io, .{
+    return std.process.spawn(io, .{
         .stdout = if (may.output) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
         .stderr = if (may.quiet) .ignore else .inherit,
-        .stdin = if (may.input != null) .{ .file = .{
-            .handle = pipe.child,
+        .stdin = if (input >= 0) .{ .file = .{
+            .handle = input,
             .flags = .{ .nonblocking = false },
         } } else .inherit,
         .argv = words.items,
         .cwd = if (home) |p| .{ .path = p } else .inherit,
         .environ_map = env,
     });
-    defer child.kill(io);
-    try pipe.deliver(may.input);
-    return switch (try child.wait(io)) {
-        .exited => |code| code,
-        .signal => |sig| ended(@intCast(@backingInt(sig))),
-        .stopped, .unknown => error.AbnormalTermination,
-    };
 }
 
 const rules = @import("../rust/host/linux_rules.zig");
@@ -515,12 +620,17 @@ const calls =
 ;
 
 /// Whether a process may start others, and whether the kernel keeps their signals among them.
-const Starts = enum { none, silent, scoped };
+const Starts = enum { none, silent, scoped, host };
 
 /// `pid` is the process that installs it.
 fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
     var out: std.ArrayList(Filter) = .empty;
     try out.appendSlice(a, &rules.head);
+    if (starts == .host) {
+        // A private prctl query identifies the host filter even inside a container.
+        try out.appendSlice(a, &.{ Filter.call(.prctl, 3), .argument(0), .{ .code = Filter.equal, .no = 1, .value = host_probe }, Filter.refuse(.NOMSG), .{ .code = Filter.load, .value = 0 } });
+        try rules.each(a, &out, "fork setrlimit", .allow);
+    }
     try rules.each(a, &out, calls, .allow);
     if (net) {
         // One that is a file, or netlink, would reach other processes and the system.
@@ -529,7 +639,10 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
     }
     // `clone3` hides its flags in memory, and libc knows how to do without it.
     try rules.each(a, &out, "clone3", Filter.refuse(.NOSYS));
-    if (starts == .none) {
+    if (starts == .host) {
+        // libc fork can use clone. No shared address space, threads or reparenting.
+        try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .yes = 1, .value = rules.namespaces | linux.CLONE.VM | linux.CLONE.THREAD | linux.CLONE.PARENT }, .allow, .deny });
+    } else if (starts == .none) {
         // A thread, not a process.
         try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .no = 1, .value = linux.CLONE.THREAD }, .allow, .deny });
     } else {
@@ -546,7 +659,7 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
     });
     // The limits of 0 are its own, but a signal to 0 reaches the compiler too.
     try out.appendSlice(a, &.{ Filter.call(.prlimit64, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = 0 }, .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
-    if (starts == .scoped) try rules.each(a, &out, "kill tgkill", .allow) else inline for (.{ .kill, .tgkill }) |number| {
+    if (starts == .scoped or starts == .host) try rules.each(a, &out, "kill tgkill", .allow) else inline for (.{ .kill, .tgkill }) |number| {
         try out.appendSlice(a, &.{ Filter.call(number, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
     }
     // Without a path it changes an open file.
@@ -565,6 +678,17 @@ const Failure = extern struct { step: Step, number: u32 };
 const Step = rules.Step;
 
 fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    var pipe = try Input.open(may.input);
+    defer pipe.close();
+    const pid = try spawnLinux(a, io, may, home, real, args, env, pipe.child, false);
+    // Always reap the child, even when it closed stdin early.
+    const delivery = pipe.deliver(may.input);
+    const code = try waitLinux(pid);
+    try delivery;
+    return code;
+}
+
+fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map, input: c_int, host: bool) !linux.pid_t {
     const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
     argv[0] = try a.dupeSentinel(u8, real, 0);
     for (argv[1..], args) |*to, from| to.* = try a.dupeSentinel(u8, from, 0);
@@ -604,7 +728,7 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
         try grants.append(a, .{ .path = try a.dupeSentinel(u8, p, 0), .rights = .{ .execute = true, .read_file = true }, .required = true });
     };
     // Before Linux 6.12 a test cannot end what it starts: the kernel would let it reach every process of the person.
-    const starts: Starts = if (may.test_of == null) .none else if (rules.scopes()) .scoped else .silent;
+    const starts: Starts = if (host) .host else if (may.test_of == null) .none else if (rules.scopes()) .scoped else .silent;
     const at: ?[*:0]const u8 = if (home) |p| try a.dupeSentinel(u8, p, 0) else null;
     // The child knows its number, and then writes it over this one.
     const unknown = std.math.maxInt(u32);
@@ -612,8 +736,6 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
     // The child allocates nothing.
     const environ = try env.createPosixBlock(a, .{});
 
-    var pipe = try Input.open(may.input);
-    defer pipe.close();
     var report: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
@@ -624,7 +746,7 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
             if (linux.errno(nowhere) != .SUCCESS) linux.exit_group(127);
             for ([_]linux.fd_t{ 1, 2 }) |fd| if (linux.errno(linux.dup2(@intCast(nowhere), fd)) != .SUCCESS) linux.exit_group(127);
         }
-        become(report[1], pipe.child, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+        become(report[1], input, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped or starts == .host, program, unknown, argv, environ.slice.ptr);
     }
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
@@ -639,21 +761,23 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
             else => return error.ConfinedPipe,
         }
     };
-    // Always reap the child, even when it closed stdin early.
-    const delivery = pipe.deliver(may.input);
+    if (told != 0) {
+        _ = try waitLinux(pid);
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: {t}\n", .{ failure.step, @as(linux.E, @fromBackingInt(@intCast(failure.number))) });
+        try Io.File.stderr().writeStreamingAll(io, text);
+        return error.ConfinementFailed;
+    }
+    return pid;
+}
+
+fn waitLinux(pid: linux.pid_t) !u8 {
     var status: u32 = 0;
     while (true) switch (linux.errno(linux.waitpid(pid, @ptrCast(&status), 0))) {
         .SUCCESS => break,
         .INTR => {},
         else => return error.ConfinedWait,
     };
-    if (told != 0) {
-        var buffer: [128]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: {t}\n", .{ failure.step, @as(linux.E, @fromBackingInt(@intCast(failure.number))) });
-        try Io.File.stderr().writeStreamingAll(io, text);
-        return error.ConfinementFailed;
-    }
-    try delivery;
     if (linux.W.IFEXITED(status)) return linux.W.EXITSTATUS(status);
     return ended(status & 0x7f);
 }
@@ -734,6 +858,19 @@ test "rust.check the filter of a confined program answers each call" {
             return err;
         };
     }
+    const host = try filter(arena.allocator(), 77, false, .host);
+    var query: [16]u32 = @splat(0);
+    query[1] = rules.architecture;
+    query[0] = @intCast(@backingInt(linux.SYS.prctl));
+    query[4] = host_probe;
+    try t.expectEqual(Filter.refuse(.NOMSG).value, try rules.judge(host, query));
+    try t.expectEqual(allow, try rules.judge(program, query));
+    query[0] = @intCast(@backingInt(linux.SYS.clone));
+    query[4] = 17; // SIGCHLD
+    try t.expectEqual(allow, try rules.judge(host, query));
+    try t.expectEqual(refused, try rules.judge(program, query));
+    query[4] = linux.CLONE.VM | linux.CLONE.THREAD;
+    try t.expectEqual(refused, try rules.judge(host, query));
     for ([_]Starts{ .silent, .scoped }) |starts| {
         const tests = try filter(arena.allocator(), 77, false, starts);
         for ([_]struct { linux.SYS, u64, u32 }{

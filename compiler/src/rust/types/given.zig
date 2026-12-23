@@ -24,7 +24,7 @@ pub fn of(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, copies
         d = q.parent(d) orelse break;
         switch (q.kind(d)) {
             // The bound on Self in a default body is implicit.
-            .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
+            .trait => try preds.append(a, .of(.ty, try ts.traitGoal(d, try fold.erase(ts, try q.identity(d))))),
             .impl, .assoc_fn, .fn_, .assoc_const => {},
             else => break,
         }

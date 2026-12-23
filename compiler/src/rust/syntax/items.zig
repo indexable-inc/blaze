@@ -49,8 +49,16 @@ pub fn items(p: *P, home: Home) E!L {
     return p.finish(m);
 }
 
+fn sealWord(p: *const P) bool {
+    return p.word("sealed") and p.tokens.editionAt(p.pos) == .blaze2027;
+}
+
+fn sealedItem(p: *const P) bool {
+    return sealWord(p) and (p.peek(1) == .kw_struct or p.peek(1) == .kw_union);
+}
+
 pub fn starts(p: *P) bool {
-    if (types.atPureFn(p)) return true;
+    if (types.atPureFn(p) or sealedItem(p)) return true;
     return switch (p.tag()) {
         .kw_pub, .kw_mod, .kw_use, .kw_extern, .kw_fn, .kw_trait, .kw_impl, .kw_type, .kw_enum, .kw_struct => true,
         .kw_auto => p.peek(1) == .kw_trait,
@@ -186,17 +194,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
         if (using != .none) params = try types.usingParameters(p, params);
         if (generics == null and p.tag() == .kw_where) generics = try g.finish(p);
-        const start_row = p.at();
-        if (p.tag() == .slash and p.tokens.editionAt(p.pos).isBlaze()) {
-            _ = p.bump();
-            _ = try p.expect(.l_brace);
-            while (p.tag() != .r_brace) {
-                _ = try p.name();
-                if (!p.eat(.comma)) break;
-            }
-            _ = try p.expect(.r_brace);
-        }
-        const end_row = p.at();
+        const effects = try types.effectRow(p);
         const signature = generics orelse try g.finish(p);
         const body: I = if (p.eat(.semi)) .none else if (p.full) try stmts.block(p, .plain, .none) else blk: {
             const start = p.at();
@@ -204,7 +202,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = signature, .params = params, .ret = ret, .from = from, .effects = .{ .start = start_row, .end = end_row }, .using = using, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = signature, .params = params, .ret = ret, .from = from, .effects = effects, .using = using, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {
@@ -287,6 +285,8 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         _ = try p.expect(.semi);
         return p.add(at, .{ .item_type = .{ .attrs = attrs, .vis = vis, .name = name, .flags = f, .generics = generics, .bounds = bounds, .ty = ty } });
     }
+    const sealed: t.Seal = if (sealedItem(p)) .yes else .no;
+    if (sealed == .yes) _ = p.bump();
     if (p.tag() == .kw_struct or p.tag() == .kw_enum or (p.tag() == .kw_union and starts(p))) {
         const kind = p.tag();
         _ = p.bump();
@@ -308,8 +308,8 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         const record = p.tag() == .l_brace;
         const fields = if (tuple) tup else try data(p);
         if (!record) _ = try p.expect(.semi);
-        if (kind == .kw_union) return p.add(at, .{ .item_union = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .data = fields } });
-        return p.add(at, .{ .item_struct = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .data = fields } });
+        if (kind == .kw_union) return p.add(at, .{ .item_union = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .data = fields, .sealed = sealed } });
+        return p.add(at, .{ .item_struct = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .data = fields, .sealed = sealed } });
     }
     if (p.word("reuse") and p.peek(1) != .bang and p.peek(1) != .colon_colon) {
         _ = p.bump();
@@ -384,9 +384,14 @@ fn data(p: *P) E!I {
         const start = p.at();
         const vis = try a.vis(p);
         const flags: t.ItemFlags = .{ .is_unsafe = !tuple and p.eat(.kw_unsafe) };
+        const seal_field = "`sealed` applies to the whole struct or union. Split it into two types to seal only some fields";
+        const marked = sealWord(p);
+        if (marked and !tuple and p.peek(1) != .colon) return p.fail(seal_field);
         const name: t.OptToken = if (tuple) .none else p.opt(try p.name());
         if (!tuple) _ = try p.expect(.colon);
         const ty = try types.ty(p);
+        // A tuple field may itself have a type named `sealed`.
+        if (tuple and marked and p.tag() != end and p.tag() != .comma and p.tag() != .eq) return p.fail(seal_field);
         const default: I = if (p.eat(.eq)) try expr.expr(p) else .none;
         try p.push(try p.add(start, .{ .field = .{ .attrs = attrs, .vis = vis, .name = name, .flags = flags, .ty = ty, .default = default } }));
         if (!p.eat(.comma)) break;

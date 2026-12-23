@@ -8,14 +8,18 @@ fn mark(b: anytype) h.Unroll.Mark {
 
 pub fn loop(b: anytype, i: t.Index, x: @FieldType(t.Node, "expr_for")) @import("mod.zig").Error!h.Expr {
     const src = &b.names.sources()[@backingInt(b.buffer)];
-    const domain = if (@import("../../names/defs.zig").Reflection.domain(src, b.symbols, x.iter)) |r| try b.push(x.iter, .{ .path = try b.pathStore(.{
-        .base = .{ .lang = switch (r.kind) {
-            .variants => .blaze_variants,
-            .fields => .blaze_fields,
-        } },
-        .args = try b.genericArgs(r.args, 0),
-        .rest = &.{},
-    }) }) else try b.expr(x.iter);
+    const query = @import("../../names/defs.zig").Reflection.domain(src, b.symbols, x.iter);
+    const domain = if (query) |r| if (r.from_value)
+        try b.push(x.iter, .{ .borrow = .{ .value = try b.expr(r.args), .raw = false, .mutability = .not } })
+    else
+        try b.push(x.iter, .{ .path = try b.pathStore(.{
+            .base = .{ .lang = switch (r.kind) {
+                .variants => .blaze_variants,
+                .fields => .blaze_fields,
+            } },
+            .args = try b.genericArgs(r.args, 0),
+            .rest = &.{},
+        }) }) else try b.expr(x.iter);
     const id = try b.push(i, .err);
     if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
     const outer = b.scope.target;
@@ -25,6 +29,7 @@ pub fn loop(b: anytype, i: t.Index, x: @FieldType(t.Node, "expr_for")) @import("
     u.index = b.unrolled;
     b.unrolled += 1;
     u.domain = domain;
+    u.from_value = if (query) |r| r.from_value else false;
     u.first = mark(b);
     u.pat = try b.pat(x.pat, .{});
     u.body = try b.expr(x.body);

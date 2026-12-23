@@ -1,5 +1,6 @@
 const std = @import("std");
 const engine = @import("cell.zig");
+const behavior = @import("behavior.zig");
 const store = @import("repl_store.zig");
 const Input = @import("repl_input.zig").Input;
 const common = @import("../fast/command.zig");
@@ -7,10 +8,13 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
 
-pub const usage = "blaze repl [--session NAME]";
+pub const flag_usage = "[--session NAME] [--behavior NAME=VALUE] [--json] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME]";
+pub const usage = "blaze repl " ++ flag_usage;
 const help =
     \\Enter one expression, item, or literal binding per cell. Open delimiters continue a cell.
+    \\behavior  behavior.question  behavior.question = ask
     \\project.check().where(.code == "E0507")
+    \\project.check().fix()  project.fix("job.rs:12", "a")
     \\project.build()  project.test()  project.sig("path")
     \\:help  :sig PATH  :quit
     \\
@@ -32,8 +36,14 @@ pub const Session = struct {
         self.memory.deinit(std.heap.page_allocator);
     }
 
+    pub fn forget(self: *Session, a: A) !void {
+        const next = try engine.forget(a, self.snapshot);
+        if (!common.eq(next, self.snapshot)) try self.accept(.{ .snapshot = next, .status = 0, .diagnostics_text = "" });
+    }
+
     pub fn accept(self: *Session, result: engine.Result) !void {
         const snapshot = result.snapshot orelse return;
+        if (common.eq(self.snapshot, snapshot)) return;
         try self.memory.ensureTotalCapacity(std.heap.page_allocator, snapshot.len);
         if (self.disk) |*d| try d.save(snapshot);
         self.memory.clearRetainingCapacity();
@@ -52,11 +62,74 @@ pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
     return 2;
 }
 
+pub fn emit(result: engine.Result, json: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
+    if (json) {
+        try std.json.Stringify.value(.{
+            .status = result.status,
+            .did = result.did,
+            .output = result.output,
+            .diagnostics = result.diagnostics_text,
+        }, .{}, out);
+        try out.writeByte('\n');
+    } else {
+        try out.writeAll(result.output);
+        try err.writeAll(result.diagnostics_text);
+    }
+    return result.status;
+}
+
+pub fn directive(a: A, io: Io, session: *Session, line: S, json: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
+    try session.forget(a);
+    if (common.eq(line, ":quit")) return 0;
+    if (!json) return command(a, io, line, out, err);
+    var output = Io.Writer.Allocating.init(a);
+    var messages = Io.Writer.Allocating.init(a);
+    const status = try command(a, io, line, &output.writer, &messages.writer);
+    return emit(.{ .status = status, .output = output.written(), .diagnostics_text = messages.written() }, true, out, err);
+}
+
+pub const Flags = struct {
+    session: ?S = null,
+    grants: []const S = &.{},
+    behaviors: []const S = &.{},
+    json: bool = false,
+
+    pub fn parse(a: A, args: []const S) !?Flags {
+        var flags: Flags = .{};
+        var grants: std.ArrayList(S) = .empty;
+        var behaviors: std.ArrayList(S) = .empty;
+        var i: usize = 0;
+        while (i < args.len) {
+            if (common.eq(args[i], "--json") and !flags.json) {
+                flags.json = true;
+                i += 1;
+                continue;
+            }
+            if (i + 1 == args.len) return null;
+            if (common.eq(args[i], "--session") and flags.session == null) {
+                flags.session = args[i + 1];
+            } else if (common.eq(args[i], "--behavior")) {
+                const spec = args[i + 1];
+                if (!behavior.valid(spec)) return common.diagnose("invalid --behavior {s}. {s}", .{ spec, behavior.usage });
+                try behaviors.append(a, spec);
+            } else if (common.eq(args[i], "--grant")) {
+                try grants.appendSlice(a, args[i..][0..2]);
+            } else return null;
+            i += 2;
+        }
+        flags.grants = grants.items;
+        flags.behaviors = behaviors.items;
+        return flags;
+    }
+};
+
 pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 {
-    const name: ?S = if (args.len == 0) null else if (args.len == 2 and common.eq(args[0], "--session")) args[1] else return common.diagnose("usage: " ++ usage, .{});
-    var session = try Session.open(a, io, name);
+    const given = try @import("eval_cmd.zig").parseFlags(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
+    const flags = given.flags;
+    var session = try Session.open(a, io, flags.session);
     defer session.close();
     var input = try Input.init(io, a);
+    var behaviors = flags.behaviors;
     var status: u8 = 0;
     while (true) {
         try out.flush();
@@ -66,20 +139,29 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
         const temp = arena.allocator();
         const line = std.mem.trim(u8, try input.next(temp) orelse break, " \t\r\n");
         if (line.len == 0) continue;
-        if (common.eq(line, ":quit")) break;
         if (line[0] == ':') {
-            status = try command(temp, io, line, out, err);
+            const code = try directive(temp, io, &session, line, flags.json, out, err);
+            if (common.eq(line, ":quit")) break;
+            status = code;
             continue;
         }
-        const result = engine.evaluate(temp, io, .{ .text = line, .options = .{ .build = .{} }, .snapshot = session.snapshot, .interactive = true }) catch |failure| {
-            try err.print("blaze repl: {t}\n", .{failure});
-            status = 2;
+        const result = engine.evaluate(temp, io, .{
+            .text = line,
+            .options = given.options,
+            .snapshot = session.snapshot,
+            .interactive = true,
+            .json = flags.json,
+            .behaviors = behaviors,
+        }) catch |failure| {
+            try session.forget(temp);
+            var message = Io.Writer.Allocating.init(temp);
+            try engine.refuse(&message.writer, failure);
+            status = try emit(.{ .status = 2, .diagnostics_text = message.written() }, flags.json, out, err);
             continue;
         };
-        try out.writeAll(result.output);
-        try err.writeAll(result.diagnostics_text);
+        behaviors = &.{};
+        status = try emit(result, flags.json, out, err);
         try session.accept(result);
-        status = result.status;
     }
     return status;
 }
@@ -93,4 +175,45 @@ test "repl accepts only published snapshots across cell arenas" {
     data[0] = 3;
     try session.accept(.{ .status = 1, .diagnostics_text = "failed" });
     try t.expectEqualSlices(u8, &.{ 1, 2 }, session.snapshot);
+}
+
+test "repl accepts behavior overrides and explicit grants" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flags = (try Flags.parse(a, &.{ "--json", "--session", "notes", "--behavior", "wrap=off" })).?;
+    try t.expect(flags.json);
+    try t.expectEqualStrings("notes", flags.session.?);
+    try t.expectEqualStrings("wrap=off", flags.behaviors[0]);
+    try t.expectEqual(0, flags.grants.len);
+    try t.expectEqualStrings("net", (try Flags.parse(a, &.{ "--grant", "net" })).?.grants[1]);
+    try t.expect(try Flags.parse(a, &.{"--behavior"}) == null);
+}
+
+test "repl JSON reports edits separately and omits private session data" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var err = Io.Writer.Allocating.init(a);
+    const status = try emit(.{
+        .status = 0,
+        .output = "42\n",
+        .diagnostics_text = "",
+        .snapshot = "private",
+        .did = &.{.{ .name = "question", .edit = "read()?" }},
+    }, true, &out.writer, &err.writer);
+    try t.expectEqual(0, status);
+    try t.expectEqual(0, err.written().len);
+    const reply = try std.json.parseFromSliceLeaky(struct {
+        status: u8,
+        output: S,
+        diagnostics: S,
+        did: []const behavior.Did,
+    }, a, out.written(), .{});
+    try t.expectEqualStrings("42\n", reply.output);
+    try t.expectEqualStrings("question", reply.did[0].name);
+    try t.expectEqualStrings("read()?", reply.did[0].edit);
 }

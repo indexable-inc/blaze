@@ -53,7 +53,9 @@ pub const FnFlags = packed struct(u32) {
     /// `unsafe(ptr) fn`: the body is not one big unsafe block.
     names_hazard: bool = false,
     pure: bool = false,
-    _: u21 = 0,
+    callback_limit: bool = false,
+    code_params: bool = false,
+    _: u19 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,
@@ -71,13 +73,16 @@ pub const BoundFlags = packed struct(u32) {
     maybe_const: bool = false, // [const] Trait or ~const Trait
     is_async: bool = false,
     negative: bool = false, // !Trait
-    _: u27 = 0,
+    callback: bool = false,
+    once: bool = false,
+    _: u25 = 0,
 };
 pub const BindingFlags = packed struct(u32) { by_ref: bool = false, is_mut: bool = false, ref_mut: bool = false, _: u29 = 0 };
 pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, gen, gen_move, async_gen, async_gen_move, try_ };
 pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, row: bool = false, _: u26 = 0 };
 pub const UseKind = enum(u32) { simple, glob, nested };
 pub const VisKind = enum(u32) { public, crate, self, super, in_path };
+pub const Seal = enum(u32) { no, yes };
 /// `dotted` is `...`, which only patterns have.
 pub const RangeKind = enum(u32) { half_open, closed, dotted };
 pub const Unary = enum(u32) { neg, not, deref };
@@ -103,8 +108,8 @@ pub const Node = union(enum(u8)) {
     item_foreign_mod: struct { attrs: List, vis: Index, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
     item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, from: List = .{}, body: Index },
-    item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
-    item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
+    item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index, sealed: Seal = .no },
+    item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index, sealed: Seal = .no },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
     item_trait: struct { impl_vis: Index = .none, attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
     item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },
@@ -134,8 +139,8 @@ pub const Node = union(enum(u8)) {
     param_lifetime: struct { attrs: List, name: Token, bounds: List },
     param_type: struct { attrs: List, name: Token, bounds: List, default: Index },
     param_const: struct { attrs: List, name: Token, ty: Index, default: Index },
-    /// `for<..> ty: bounds`. `binder` lists `param_lifetime` nodes.
-    where_bound: struct { binder: List, ty: Index, bounds: List },
+    /// `for<..> ty: bounds`. A binder declares lifetimes or one field.
+    where_bound: struct { binder: List, ty: Index, bounds: List, each: enum(u32) { no, yes } = .no },
     where_const: struct { value: Index },
     where_outlives: struct { lifetime: Token, bounds: List },
     /// `for<..> ?Trait<..>` with its binder.
@@ -154,7 +159,7 @@ pub const Node = union(enum(u8)) {
     /// `ty` is absent for untyped closure parameters. A function declared without
     /// parameter names in edition 2015 has no pattern.
     /// `mut` and `move` before the pattern are `mode`, not part of the pattern.
-    param: struct { attrs: List, pat: Index, ty: Index, mode: Mode = .rust },
+    param: struct { attrs: List, pat: Index, ty: Index, mode: Mode = .rust, code: enum(u32) { no, yes } = .no },
     /// `a` or `a.b` in `-> &T from a, b.c`: the parameter, or its field, that the result borrows from.
     from_source: struct { name: Token, field: OptToken },
     /// `self`, `mut self`, `&'a mut self` or `self: ty`.
@@ -192,7 +197,7 @@ pub const Node = union(enum(u8)) {
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},
-    ty_impl: struct { bounds: List },
+    ty_impl: struct { bounds: List, callback: Index = .none, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) } },
     /// `dyn A + B`, or the bare 2015 form.
     ty_dyn: struct { bounds: List, bare: enum(u32) { no, yes } },
     /// Parameters are `param` nodes; a name, when written, is a binding pattern.
@@ -440,6 +445,28 @@ pub const Tree = struct {
         const i = @backingInt(n);
         const kept = self.kept.tags.len;
         return if (i < kept) @fromBackingInt(self.kept.tokens.at(i)) else self.grown.?.rows.items(.token)[i - kept];
+    }
+
+    /// Trait path in `for<F: Field<T>> F::Type: ...`. Names checks the
+    /// projection's spelling. Items checks the trait's identity after resolution.
+    pub fn fieldBinder(self: *const Tree, b: @FieldType(Node, "where_bound")) ?Index {
+        if (b.binder.len != 1 or b.bounds.len == 0 or self.tag(b.ty) != .ty_path) return null;
+        const n = self.list(b.binder)[0];
+        if (self.tag(n) != .param_type) return null;
+        const f = self.as(.param_type, n);
+        if (f.attrs.len != 0 or f.default != .none or f.bounds.len != 1) return null;
+        const bound = self.list(f.bounds)[0];
+        if (self.tag(bound) != .bound_trait) return null;
+        const tr = self.as(.bound_trait, bound);
+        if (tr.binder.len != 0 or @as(u32, @bitCast(tr.flags)) != 0) return null;
+        const path = self.as(.path, tr.path);
+        if (path.qself != .none or path.segments.len == 0) return null;
+        const args = self.as(.segment, self.list(path.segments)[path.segments.len - 1]).args;
+        if (args == .none or self.tag(args) != .angle_args or self.as(.angle_args, args).args.len != 1) return null;
+        const subject = self.as(.path, self.as(.ty_path, b.ty).path);
+        if (subject.global != .no or subject.qself != .none or subject.segments.len != 2) return null;
+        for (self.list(subject.segments)) |part| if (self.as(.segment, part).args != .none) return null;
+        return tr.path;
     }
 
     /// Whether a type that is written at `n` leaves a part of itself, a `_`, to inference.

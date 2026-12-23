@@ -33,7 +33,11 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
-    if (out == .fault) return namedMove(ts, h, t, out.fault);
+    if (out == .fault) {
+        var f = out.fault;
+        if (edition == .blaze2027 and part == .whole) try recordCopy(a, ts, q, cache, h.owner, &f);
+        return namedMove(ts, h, t, f);
+    }
     if (part == .instance) return out;
     if (try @import("endless.zig").find(a, ts, q, cache, h.owner, t)) |d| {
         // A place is one of this crate.
@@ -127,7 +131,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     const output = if (task != null) for (t.opaque_defs) |x| {
         if (ts.tag(x.ty) == .coroutine and ts.get(x.ty).coroutine.def == h.owner) break try walk.erased(x.ty);
     } else return error.GapClosureInfo else ty.Ty.unit;
-    const facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output);
+    const facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output, .whole);
     var out: std.ArrayList(Suspended) = .empty;
     for (try nested(a, ts, q, h, t, facts, task, output)) |c| if (c.record.coroutine != null) {
         var own = facts;
@@ -142,20 +146,20 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
-    const inside = safe.proves(q, h.owner, edition);
-    const overflow = checks or inside or @import("../body/written.zig").overflows(q, h.owner);
+    const overflow = checks or @import("../body/written.zig").overflows(q, h.owner);
     const task = taskOf(h, t);
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
-    var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
+    var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output, part);
     facts.paid = paid;
     facts.thorough = thorough;
-    facts.part = part;
+    facts.session = q.db.session_body != ids.Def.none and q.db.session_body == h.owner;
     const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
     };
+    if (try @import("code_param.zig").check(a, ts, q, h, t.closures, &proved)) |fault| return .{ .fault = fault };
     if (t.closures.len == 0) return finish(a, ts, &proved, q, facts);
     // What a closure needs is owed by the body around it, so the inner ones go
     // first. The outer one still speaks first.
@@ -174,7 +178,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
-            break :child closure(a, ts, q, h, t, c.*, result, edition, inside or @import("../body/written.zig").overflows(q, c.record.def), facts);
+            break :child closure(a, ts, q, h, t, c.*, result, edition, @import("../body/written.zig").overflows(q, c.record.def), facts);
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }
@@ -188,9 +192,8 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
 }
 /// A closure is one body, and a coroutine the two of its machine.
 const Made = union(enum) { bodies: []const g.Body, fault: Fault };
-fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, overflow: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
+fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, checks: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
     var facts = around;
-    const checks = overflow or safe.proves(q, h.owner, edition);
     const made = switch (ts.tag(c.ty)) {
         .closure => try @import("build/closure.zig").child(a, ts, h, t, c.expr, checks, facts),
         .coroutine_closure => call: {
@@ -225,6 +228,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
+    for (whole.locals) |l| if (l.head == .required) return .{ .fault = .{ .code = .head_temporary, .origin = l.origin } };
     try validate(whole);
     var apart = whole.*;
     const built = &apart;
@@ -351,6 +355,25 @@ const Reveal = struct {
         return result;
     }
 };
+
+fn recordCopy(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, f: *Fault) !void {
+    if (comptime @TypeOf(q) == @TypeOf(null)) return;
+    if (f.code != .moved and f.code != .borrowed_move and f.code != .borrowed_content) return;
+    const origin = if (f.code == .moved) f.taken orelse return else f.origin;
+    const value = f.taken_type orelse f.of orelse return;
+    f.copy = try cloneInfo(a, ts, q, cache, owner, value, origin);
+    if (f.copy) |*copy| copy.name = f.moved_name;
+}
+
+pub fn cloneInfo(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, value: ty.Ty, origin: hir.Origin) !?@import("fault.zig").Copy {
+    const mark = q.mark();
+    defer q.forget(mark);
+    const size = @import("check/layouts.zig").copySize(a, ts, q, cache, owner, value) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
+    return .{ .origin = origin, .size = size orelse return null };
+}
 
 /// A move can be reported at the enclosing call. Use the declaration of the place, not the span of the call.
 fn namedMove(ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, fault: Fault) Result {

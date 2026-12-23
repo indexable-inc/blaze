@@ -44,12 +44,16 @@ See the [ownership guide](../../language/ownership.md) for Rust and Blaze exampl
 | written | type others see | in the body `x` is |
 |---|---|---|
 | `x: T` | `&T` | a `T` that is only read |
-| `x: T`, where `T` is a number, `bool`, `char`, `()`, `!`, `&U`, `*const U` or `fn(..)` | `T` | the value |
+| `x: T`, where `T` is a number, `bool`, `char`, `()`, `!`, `&U`, `*const U` or an unsafe or foreign function pointer | `T` | the value |
+| `f: fn(A) -> B` | `&impl Fn(A) -> B` | a callback it can call repeatedly |
+| `move f: fn(A) -> B` | `impl FnOnce(A) -> B` | a callback it can call at most once |
 | `mut x: T` | `&mut T` | a `T` that can be changed |
 | `move x: T` | `T` | the value; `move mut x: T` can change it |
 | `self`, `mut self`, `move self` | `&self`, `&mut self`, `self` | the same |
 
 - The second row is decided by [syntax and names](../../../compiler/src/rust/names/modes.zig), not by `Copy`. An alias counts as a `T`.
+- Only a whole parameter gets the callback rule. Fields, results, aliases and nested types such as `Option<fn()>` keep pointers. `mut f: fn()` lends a slot the callee can overwrite. Use `mut f: impl FnMut()` to change captures.
+- `pure fn()` and `fn() / {}` both require a callback with no effects. `blaze sig` marks functions compiled per callback. A method with such a parameter cannot be called through `dyn`.
 - `x: str`, `x: [T]` and `x: dyn Tr` are fine: they are `&str`, `&[T]`, `&dyn Tr`.
 - `x` stands for the place. `x.len()` reads it and `x = v` writes it through `mut`. Moving out of it is
   the usual error, E0507. To return or store the borrow, write `&x`.
@@ -100,14 +104,18 @@ None has to be written. A written one still works.
 
 ## 5. Shorter forms
 
-- In `blaze-2027`, a string literal where `T` or `&T` is expected calls the type's one inherent
-  `#[blaze::literal] const fn` in its own crate. It takes `&'static str` and returns `Self` or `&'static Self`.
-  The call is constant and a borrowed result lives forever. An untyped literal stays `&str`, as does a variable holding one.
+- In `blaze-2027`, the expected type can give one inherent `#[blaze::literal]` function per kind in its own crate.
+  Text takes `&'static str`, a list takes `[T; N]` with `const N: usize`, and a whole number takes an integer
+  that must hold the value, including its sign. Write `move xs: [T; N]` to take the array by value in this edition.
+  Each element gets the expected type `T`, so `let names: Vec<String> = ["a", "b"];` uses both constructors.
+  A constructor returns `Self` or `&'static Self`. A `const fn` runs at compile time and can supply a promoted borrow.
+  An ordinary function runs in place after its arguments, in source order. Its effects count in the caller's row.
+  An unknown target leaves the literal alone. A variable holding text stays `&str`.
 - **`e is pat`** is `bool`, and binds as `let pat = e` in a condition does: `if x is Some(n) && n > 3`. It binds like `==`.
   Outside a condition its names are gone after it.
 - **`a ?? b`** gives what is in the `Some` or `Ok` of `a`, or else computes `b`. Lower than `||`, higher than `..`, right to left.
   `x??` with nothing after it that starts an expression is refused: write `(x?)?`.
-- **`f"{name} has {n + 1:>4}"`** is a `String`: `format!`, with any expression in the braces. `{{` is a brace.
+- **`f"{name} has {n + 1:>4}"`** defaults to a `String`. A [text parameter](without-macros.md#text-with-holes-is-a-value) gets borrowed holes. `{{` is a brace.
   The `f` touches the quote. A string inside the braces needs a name of its own first, for the first `"` ends the text.
 
 ## 6. Effects
@@ -126,7 +134,7 @@ effects, and below it the Rust signature with every reference, lifetime and boun
 | stage | adds |
 |---|---|
 | syntax | `param.mode`, `item_fn.from`, `expr_mode`, `expr_is`, `expr_default`, `expr_text`. A receiver becomes the `param_self` that Rust's spelling gives |
-| names | what they name; `f".."` becomes a `format!` |
+| names | what they name, including a template and the operands of `format!` for `f".."` |
 | items | the types of section 1, and section 4 |
 | body lowering | a parameter or binding that is a reference is a `through` local, each use of it the `deref` of it. `Body.passes` lists what section 2 judges, `look` how a pattern takes a place |
 | body check | section 2; `look` as the pattern's first binding mode |

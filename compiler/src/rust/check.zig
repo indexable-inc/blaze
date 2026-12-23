@@ -41,18 +41,47 @@ pub const Cause = union(enum) {
     cut,
 };
 
+/// Half-open byte offsets into the unchanged source, in source order per file.
+pub const Edit = struct {
+    file: S,
+    start: usize,
+    end: usize,
+    text: S,
+    original: S = "",
+};
+
+pub const Fix = struct {
+    producer: enum { imports, question, wrap, borrow, clone, other } = .other,
+    name: S,
+    kind: enum { sure, choice },
+    edits: []const Edit,
+    label: S = "",
+    scope: S = "",
+    outcome: enum { untried, incomplete, unchanged, then, checks } = .untried,
+    removed: S = "",
+    first: S = "",
+};
+
 pub const Fault = struct {
+    copy: ?@import("flow/fault.zig").Copy = null,
+    wrapper: bodies.stored.Wrapper = .none,
+    fixes: []const Fix = &.{},
     cause: Cause,
     state: State,
     /// What rustc could call it. Empty when only the text says what is wrong.
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
-    /// The types that `typed` is about, or why a script has no output.
+    related: ?Site = null,
+    implied_by: ?Site = null,
+    /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
+    field: S = "",
     through: S = "",
     look_param: bool = false,
+    /// The arithmetic that `flow` is about.
+    operation: ?@import("flow/fault.zig").Operation = null,
     /// The program is wrong, whatever blaze does not support yet.
     certain: bool = false,
 };
@@ -251,8 +280,11 @@ const Lane = struct {
 
     fn queries(l: *Lane) A.Error!void {
         for (l.q.faults.items[l.taken..]) |f| {
+            if (@import("items/error_set.zig").told(f)) continue;
             const c = l.q.db.crates[f.def.crate];
-            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = c.column(f.def, .place) } });
+            var place = c.column(f.def, .place);
+            if (f.node != .none) place.node = f.node;
+            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = place } });
         }
         l.taken = l.q.faults.items.len;
     }
@@ -276,16 +308,30 @@ const Lane = struct {
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
                     .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                    .implied_by = if (f.implied_by == Def.none) null else .{
+                        .crate = l.q.db.crates[f.implied_by.crate],
+                        .place = l.q.db.crates[f.implied_by.crate].column(f.implied_by, .place),
+                    },
                     .left = f.left,
-                    .right = f.right,
+                    .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
+                    .field = if (f.member) l.q.text(f.name) else "",
+                    .wrapper = f.wrapper,
+                    .copy = if (f.capture != null and c.options.edition == .blaze2027)
+                        try flows.cloneInfo(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, f.capture.?, f.origin)
+                    else
+                        null,
                 });
             },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
+                .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
+                .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
+                .operation = f.operation,
+                .related = if (f.related) |at| .{ .crate = c, .place = at.place, .token = @backingInt(at.token) } else null,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
             }),
@@ -293,6 +339,51 @@ const Lane = struct {
     }
 };
 const check = @This();
+
+/// A call and every projection on it start at the same token. Stop at the
+/// call's own closing delimiter, before the part that the arm needs.
+fn headText(a: A, c: *const Crate, o: defs.Origin) !S {
+    const tree = c.ast(o.place.buffer);
+    const n = o.place.node;
+    if (n == .none) return "";
+    const v = c.view(o.place.buffer);
+    const first = @backingInt(tree.token(n));
+    const tag = tree.tag(n);
+    var i = first;
+    var skip: usize = 0;
+    if (tag == .expr_method) {
+        i = @backingInt(tree.as(.expr_method, n).name) + 1;
+    } else if (tag == .expr_call) {
+        var callee = tree.as(.expr_call, n).callee;
+        while (tree.tag(callee) == .expr_call) {
+            skip += 1;
+            callee = tree.as(.expr_call, callee).callee;
+        }
+        if (tree.tag(callee) == .expr_method) {
+            i = @backingInt(tree.as(.expr_method, callee).name) + 1;
+            skip += 1;
+        } else if (tree.tag(callee) == .expr_paren) {
+            skip += 1;
+        } else if (tree.tag(callee) != .expr_path) return "";
+    } else if (tag != .expr_struct and tag != .block and tag != .expr_tuple and tag != .expr_array) return "";
+    const brace = tag == .expr_struct or tag == .block;
+    var angles: usize = 0;
+    while (i < v.tokens.tags.len) : (i += 1) {
+        const t = v.tokens.tags[i];
+        if (t == .lt) angles += 1;
+        if (t == .gt) angles -|= 1;
+        if (t == .shr) angles -|= 2;
+        if (t != .l_paren and t != .l_brace and t != .l_bracket) continue;
+        const end = v.mate(i);
+        if (end <= i) return "";
+        if (angles == 0 and (if (brace) t == .l_brace else if (tag == .expr_array) t == .l_bracket else t == .l_paren)) {
+            if (skip == 0) return @import("names/builtin.zig").stringify(a, v, first, end + 1);
+            skip -= 1;
+        }
+        i = end;
+    }
+    return "";
+}
 
 /// Called now and then while bodies are checked, with those checked since the last time, which are all that their crates
 /// have. No question runs then.
@@ -420,7 +511,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             try out.append(a, .{
                 .cause = .{ .names = f.code },
                 .state = f.code.state(),
-                .codes = nameCodes(f.code),
+                .codes = if (f.choices) |choices| switch (choices) {
+                    .type_name => &.{412},
+                    .value => &.{425},
+                    .prefix => &.{433},
+                    .macro => &.{},
+                } else nameCodes(f.code),
+                .right = if (f.choices != null) f.text else "",
                 .reason = if (f.text.len != 0) f.text else @tagName(f.code),
                 .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
                 .certain = state.whole and f.code.state() == .wrong,

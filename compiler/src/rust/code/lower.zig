@@ -132,8 +132,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
-    try places.reserve(&c, a, opts.drops);
-    const entry = try calls.parameters(&c, &plan);
+    const entry = try calls.parameters(&c, &plan, opts);
     c.location = entry.location;
     const entered = try unwind.entered(&c, a, opts);
     defer if (entered) |x| a.free(x);
@@ -203,7 +202,43 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
         b.switchToBlock(id);
         try unwind.finish(&c, end, opts);
     };
-    return b.finish();
+    var f = try b.finish();
+    if (opts.variadic_definition == .none) f.param_noalias_mask = exclusiveArrays(ts, body, &plan);
+    return f;
+}
+
+// A thin reference to a nonempty array of integers covers the whole array
+// at function entry. A mutable one excludes all the other such arguments.
+// Only certify one-to-one physical signatures and direct array operations.
+fn exclusiveArrays(ts: ty.Types, body: *const graph.Body, plan: *const @import("abi.zig").Plan) u32 {
+    if (body.args < 2 or body.args > ssa.MAX_PARAMS or plan.c != null or plan.hidden() or plan.location or
+        plan.fixed != body.args or plan.count != body.args or body.locals[0].ty != ty.Ty.unit) return 0;
+    var mask: u32 = 0;
+    for (body.locals[1..][0..body.args], 0..) |arg, i| {
+        if (ts.tag(arg.ty) != .ref) return 0;
+        const r = ts.get(arg.ty).ref;
+        if (ts.tag(r.ty) != .array) return 0;
+        const array = ts.get(r.ty).array;
+        if (array.elem != ty.Ty.prim(.u8) and array.elem != ty.Ty.prim(.u32) and array.elem != ty.Ty.prim(.u64)) return 0;
+        if ((arrays.length(ts, array.len) catch return 0) == 0) return 0;
+        if (r.mutability == .mut) mask |= @as(u32, 1) << @intCast(i);
+    }
+    if (mask == 0) return 0;
+    // No calls, reborrows, address exposure, pointer arithmetic or opaque copies.
+    for (body.blocks) |block| switch (block.terminator) {
+        .goto, .switch_int, .assert, .return_, .unreachable_ => {},
+        else => return 0,
+    };
+    for (body.statements) |stmt| switch (stmt) {
+        .storage_live, .storage_dead => {},
+        .assign => |x| switch (x.value) {
+            .use, .checked, .unary => {},
+            .binary => |op| if (op.op == .offset) return 0,
+            else => return 0,
+        },
+        else => return 0,
+    };
+    return mask;
 }
 
 fn needsPrologue(body: *const graph.Body) bool {
@@ -566,4 +601,61 @@ test "rust.code backedge argument phis and shared unreachable paths" {
         try std.testing.expectEqual(@as(u128, @intFromBool(kind != .contracts)), expected);
         try std.testing.expectEqual(expected, @as(u128, run()));
     }
+}
+
+test "rust.code exclusive array facts reject ambiguous loans and shifted arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var body = try @import("native_test.zig").parse(a, "2 u64 u64 u64; ret");
+    const locals = try a.dupe(graph.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[0].ty = ty.Ty.unit;
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 16, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    const elem = ty.Ty.prim(.u8);
+    const array = try ts.make(.{ .array = .{ .elem = elem, .len = len } });
+    const shared = try ts.make(.{ .ref = .{ .ty = array, .region = .re_erased, .mutability = .not } });
+    const exclusive = try ts.make(.{ .ref = .{ .ty = array, .region = .re_erased, .mutability = .mut } });
+    locals[1].ty = exclusive;
+    locals[2].ty = shared;
+    try t.expectEqual(1, (try lower(a, ts, &body)).param_noalias_mask);
+    try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .location = true })).param_noalias_mask);
+    try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .export_c = .sysv, .target = .sysv })).param_noalias_mask);
+    locals[0].ty = array;
+    const indirect = try calls.definition(ts, &body, .{});
+    try t.expect(indirect.hidden());
+    try t.expectEqual(0, exclusiveArrays(ts, &body, &indirect));
+    locals[0].ty = ty.Ty.unit;
+    const raw = try ts.make(.{ .ptr = .{ .ty = array, .mutability = .not } });
+    const slice = try ts.make(.{ .slice = .{ .elem = elem } });
+    const nested = try ts.make(.{ .array = .{ .elem = raw, .len = len } });
+    for ([_]ty.Ty{
+        raw,
+        try ts.make(.{ .ref = .{ .ty = slice, .region = .re_erased, .mutability = .not } }),
+        try ts.make(.{ .ref = .{ .ty = nested, .region = .re_erased, .mutability = .not } }),
+    }) |other| {
+        locals[2].ty = other;
+        try t.expectEqual(0, (try lower(a, ts, &body)).param_noalias_mask);
+    }
+    locals[2].ty = shared;
+    locals[1].ty = shared;
+    try t.expectEqual(0, (try lower(a, ts, &body)).param_noalias_mask);
+    // Reborrow the first array before the loan activates.
+    var loan = try @import("native_test.zig").parse(a, "2 u64 u64 u64 u64; 3 copy 1; ret");
+    const args = try a.dupe(graph.LocalInfo, loan.locals);
+    loan.locals = args;
+    args[0].ty = ty.Ty.unit;
+    args[1].ty = exclusive;
+    args[2].ty = shared;
+    args[3].ty = exclusive;
+    loan.projections = &.{.deref};
+    const stmts = try a.dupe(graph.Statement, loan.statements);
+    loan.statements = stmts;
+    stmts[0].assign.value = .{ .ref = .{ .kind = .two_phase, .region = .erased, .place = .{ .local = @fromBackingInt(1), .path = .{ .len = 1 } } } };
+    try t.expectEqual(0, (try lower(a, ts, &loan)).param_noalias_mask);
 }

@@ -2,12 +2,10 @@
 //! decides nothing, and the same input gives the same bytes on every machine.
 //!   release library PATCH OUT               the standard library's source that blaze fetches: Rust's, with PATCH
 //!   release zig OUT                         the Zig that blaze fetches, as its makers published it
-//!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN and the older compiler
+//!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN
 //!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
-//!   release rows BLAZE DIR                  fails when a row of src/cli/older.zig can go
 const std = @import("std");
 const builtin = @import("builtin");
-const older = @import("older");
 const pins = @import("pins");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -18,14 +16,6 @@ const print = std.debug.print;
 
 const File = struct { bytes: S, executable: bool = false };
 const Files = std.array_hash_map.String(File);
-
-/// The last release that the older compiler built and that runs on both systems. Its archives by SHA-256.
-const Old = struct { version: S, triple: S, sha256: S };
-const olds = [_]Old{
-    .{ .version = "0.20261202.0", .triple = "aarch64-apple-darwin", .sha256 = "5d84005f0a12e7c0a13a11f51d68df201057f2c694beebf4dfef176d06ccf31c" },
-    .{ .version = "0.20261202.0", .triple = "aarch64-unknown-linux-gnu", .sha256 = "28d0a11c6b8ed172b60a8a570e2168a76922c3cb3252364bbd77b1d920721b5f" },
-};
-const releases = "https://blaze-releases.ix.dev/";
 
 fn sha256(bytes: S) [64]u8 {
     var digest: [32]u8 = undefined;
@@ -50,8 +40,8 @@ fn get(a: A, io: Io, url: S, want: S) !S {
     return bytes;
 }
 
-/// The files below `prefix`, by their path in it. A link is left out, and named by `links`.
-fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String(S)) !Files {
+/// The files below `prefix`, by their path in it.
+fn unpack(a: A, reader: *Io.Reader, prefix: S) !Files {
     var files: Files = .empty;
     var name: [4096]u8 = undefined;
     var link: [4096]u8 = undefined;
@@ -60,7 +50,7 @@ fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String
         const path = std.mem.cutPrefix(u8, entry.name, prefix) orelse continue;
         switch (entry.kind) {
             .directory => {},
-            .sym_link => try links.put(a, try a.dupe(u8, path), try a.dupe(u8, entry.link_name)),
+            .sym_link => return error.LinkInLibrary,
             .file => {
                 var body: Io.Writer.Allocating = .init(a);
                 try it.streamRemaining(entry, &body.writer);
@@ -69,6 +59,11 @@ fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String
         }
     }
     return files;
+}
+
+fn unfit(path: []const u8, line: usize) error{PatchDoesNotFit} {
+    if (!@import("builtin").is_test) std.debug.print("The patch does not fit {s}:{d}.\n", .{ path, line });
+    return error.PatchDoesNotFit;
 }
 
 /// Applies a patch of git that only adds lines and files. Any other patch is refused.
@@ -93,14 +88,14 @@ fn patch(a: A, files: *Files, text: S) !void {
             at = 1;
         } else if (std.mem.cutPrefix(u8, line.?, "@@ -")) |hunk| {
             const start = try std.fmt.parseInt(usize, hunk[0 .. std.mem.findAny(u8, hunk, ", ") orelse return error.BadPatch], 10);
-            while (at < start) : (at += 1) try out.print(a, "{s}\n", .{old.next() orelse return error.PatchDoesNotFit});
+            while (at < start) : (at += 1) try out.print(a, "{s}\n", .{old.next() orelse return unfit(path, at)});
         } else if (path.len == 0 or line.?.len == 0) {
             // What git says about the file, or the end of the patch.
         } else switch (line.?[0]) {
             '+' => try out.print(a, "{s}\n", .{line.?[1..]}),
             ' ' => {
-                const same = old.next() orelse return error.PatchDoesNotFit;
-                if (!std.mem.eql(u8, same, line.?[1..])) return error.PatchDoesNotFit;
+                const same = old.next() orelse return unfit(path, at);
+                if (!std.mem.eql(u8, same, line.?[1..])) return unfit(path, at);
                 try out.print(a, "{s}\n", .{same});
                 at += 1;
             },
@@ -159,9 +154,7 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     const bytes = try get(a, io, url, words.next() orelse return error.PatchNamesNoSource);
     var in: Io.Reader = .fixed(bytes);
     var xz = try std.compress.xz.Decompress.init(&in, a, &.{});
-    var links: std.array_hash_map.String(S) = .empty;
-    var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/", &links);
-    if (links.count() != 0) return error.LinkInLibrary;
+    var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/");
     try patch(a, &files, text);
     const digest = std.mem.trimEnd(u8, (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes, "\n");
     if (!std.mem.eql(u8, digest, &right) or !std.mem.eql(u8, digest, pins.library_digest)) {
@@ -174,6 +167,28 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
         return error.ChecksumMismatch;
     }
     try write(a, io, out, comptime pins.library.file(), packed_);
+}
+
+/// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
+fn librarySum(a: A, io: Io, from: S) !void {
+    // The archive says which files are executable, and Windows keeps no such bit.
+    if (@import("builtin").os.tag == .windows) return error.NoExecutableBit;
+    var files: Files = .empty;
+    var dir = try cwd().openDir(io, from, .{ .iterate = true });
+    defer dir.close(io);
+    const digest = std.mem.trim(u8, try dir.readFileAlloc(io, "DIGEST", a, .limited(256)), " \n");
+    if (!std.mem.eql(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    var it = try dir.walk(a);
+    defer it.deinit();
+    while (try it.next(io)) |e| switch (e.kind) {
+        .directory => {},
+        .file => {
+            const mode = (try e.dir.statFile(io, e.basename, .{})).permissions.toMode();
+            try files.put(a, try a.dupe(u8, e.path), .{ .bytes = try e.dir.readFileAlloc(io, e.basename, a, .unlimited), .executable = mode & 0o100 != 0 });
+        },
+        else => return error.LinkInLibrary,
+    };
+    print("{s}\n", .{sha256(try pack(a, &files, "library"))});
 }
 
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
@@ -190,36 +205,68 @@ fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
         try files.put(a, name, .{ .bytes = try dir.readFileAlloc(io, entry.name, a, .unlimited), .executable = true });
     }
     if (!files.contains(if (std.mem.find(u8, triple, "-windows-") != null) "blaze.exe" else "blaze")) return error.NoBlaze;
-    for (olds) |old| if (std.mem.eql(u8, old.triple, triple)) {
-        const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ old.version, triple });
-        const bytes = try get(a, io, try std.fmt.allocPrint(a, releases ++ "v{s}/{s}.tar.gz", .{ old.version, folder }), old.sha256);
-        var in: Io.Reader = .fixed(bytes);
-        var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
-        var links: std.array_hash_map.String(S) = .empty;
-        var theirs = try unpack(a, &gzip.reader, try std.fmt.allocPrint(a, "{s}/", .{folder}), &links);
-        const program = links.get("blaze") orelse return error.OlderHasNoBlaze;
-        for (theirs.keys(), theirs.values()) |path, file| {
-            const name = if (std.mem.eql(u8, path, program)) older.file else path;
-            const slot = try files.getOrPut(a, name);
-            if (slot.found_existing) {
-                if (file.executable) return error.TwoProgramsOfOneName;
-            } else slot.value_ptr.* = file;
-        }
-        if (!files.contains(older.file)) return error.OlderHasNoBlaze;
-    };
     const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ version, triple });
     try write(a, io, out, try std.fmt.allocPrint(a, "{s}.tar.gz", .{folder}), try pack(a, &files, folder));
+}
+
+fn put(a: A, io: Io, to: S, name: S, text: S) !void {
+    try cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ to, name }), .data = text });
+}
+
+/// The cc-rs tool requests without a registry dependency. A local header must survive -MD and invalidate the archive.
+fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
+    const at = try std.fs.path.join(a, &.{ dir, "native" });
+    try cwd().deleteTree(io, at);
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
+    try put(a, io, at, "Cargo.toml", "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    try put(a, io, at, "src/main.rs",
+        \\extern "C" { fn answer() -> i32; }
+        \\fn main() { println!("native={}", unsafe { answer() }); }
+    );
+    try put(a, io, at, "src/answer.c",
+        \\extern int value(void);
+        \\int answer(void) { return value() + 1; }
+    );
+    try put(a, io, at, "src/value.cpp",
+        \\#include <type_traits>
+        \\#include "../value.h"
+        \\static_assert(std::is_integral<decltype(VALUE)>::value, "integer");
+        \\extern "C" int value() { return VALUE; }
+    );
+    try put(a, io, at, "build.rs",
+        \\use std::process::Command;
+        \\fn main() {
+        \\    let out = std::env::var("OUT_DIR").unwrap();
+        \\    let mut cc = Command::new("cc");
+        \\    if cfg!(target_arch = "x86_64") { cc.args(["-m64", "-march=x86-64"]); }
+        \\    assert!(cc.args(["-c", "src/answer.c", "-o"]).arg(format!("{out}/answer.o")).status().unwrap().success());
+        \\    assert!(Command::new("c++").args(["-MD", "-MF"]).arg(format!("{out}/value.d"))
+        \\        .args(["-c", "src/value.cpp", "-o"]).arg(format!("{out}/value.o")).status().unwrap().success());
+        \\    let deps = std::fs::read_to_string(format!("{out}/value.d")).unwrap();
+        \\    assert!(deps.contains("value.h") && !deps.contains("type_traits"));
+        \\    assert!(Command::new("ar").arg("crs").arg(format!("{out}/libanswer.a"))
+        \\        .arg(format!("{out}/answer.o")).arg(format!("{out}/value.o")).status().unwrap().success());
+        \\    println!("cargo:rustc-link-search=native={out}");
+        \\    println!("cargo:rustc-link-lib=static=answer");
+        \\    println!("cargo:rerun-if-changed=value.h");
+        \\}
+    );
+    for ([_]S{ "41", "42" }, [_]S{ "native=42\n", "native=43\n" }) |value, expected| {
+        try put(a, io, at, "value.h", try std.mem.concat(a, u8, &.{ "#define VALUE ", value, "\n" }));
+        const ran = try execute(a, io, &.{ program, "run" }, at);
+        if (!passes(ran) or !std.mem.eql(u8, expected, ran.stdout)) {
+            print("native: expected {s}got {any}\n{s}{s}\n", .{ expected, ran.term, tail(ran.stdout), tail(ran.stderr) });
+            return 1;
+        }
+    }
+    print("native: C and C++ with a changed header pass\n", .{});
+    return 0;
 }
 
 fn make(a: A, io: Io, dir: S) !S {
     const at = try std.fs.path.join(a, &.{ dir, "hello" });
     try cwd().deleteTree(io, at);
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
-    const put = struct {
-        fn f(alloc: A, i: Io, to: S, name: S, text: S) !void {
-            try cwd().writeFile(i, .{ .sub_path = try std.fs.path.join(alloc, &.{ to, name }), .data = text });
-        }
-    }.f;
     try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
     try put(a, io, at, "src/main.rs", "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n");
     return at;
@@ -321,6 +368,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         return 1;
     }
     var bad: u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) try installedElf(a, io, program, dir) else 0;
+    if (builtin.os.tag == .linux) bad |= try installedNative(a, io, program, dir);
     var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
     var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
     const root = try cwd().openDir(io, dir, .{});
@@ -351,29 +399,6 @@ fn tail(text: S) S {
     return text[text.len -| 3000..];
 }
 
-/// Proofs that pass: with this compiler the row is not needed, and with the older one the proof is a good one.
-fn rows(a: A, io: Io, blaze: S, given: S) !u8 {
-    try cwd().createDirPath(io, given);
-    const dir = try cwd().realPathFileAlloc(io, given, a);
-    const program = try cwd().realPathFileAlloc(io, blaze, a);
-    var bad: u8 = 0;
-    for (older.rows) |r| {
-        if (older.row(r.command) == null) continue;
-        for ([_]S{ "--new", "--old" }) |which| {
-            const at = try make(a, io, dir);
-            const ran = try execute(a, io, try std.mem.concat(a, S, &.{ &.{ program, which }, r.proof }), at);
-            const passed = passes(ran);
-            const new = std.mem.eql(u8, which, "--new");
-            print("{s} {s}: {s}\n", .{ which, r.command, if (passed != new) (if (new) "fails, so the row is needed" else "passes, so the row helps") else if (passed) "passes" else "fails" });
-            if (passed != new) continue;
-            bad = 1;
-            print("{s}{s}\n", .{ ran.stdout, ran.stderr });
-            print("release: {s}\n", .{if (new) "this compiler passes the proof of that row: delete the row in src/cli/older.zig" else "the older compiler fails it, so the row gains nothing"});
-        }
-    }
-    return bad;
-}
-
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
@@ -382,16 +407,16 @@ pub fn main(init: std.process.Init) !u8 {
     const rest = args[@min(2, args.len)..];
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
+    } else if (std.mem.eql(u8, command, "sum") and rest.len == 1) {
+        try librarySum(a, io, rest[0]);
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
-    } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
-        return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
         return 2;
     }
     return 0;
@@ -451,15 +476,14 @@ test "release: what is packed unpacks to the same, and twice to the same bytes" 
     defer arena.deinit();
     const a = arena.allocator();
     var files: Files = .empty;
-    try files.put(a, "toolchain/one", .{ .bytes = "1" });
+    try files.put(a, "src/one", .{ .bytes = "1" });
     try files.put(a, "blaze", .{ .bytes = "program", .executable = true });
     const bytes = try pack(a, &files, "top");
     try t.expectEqualStrings(bytes, try pack(a, &files, "top"));
     var in: Io.Reader = .fixed(bytes);
     var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
-    var links: std.array_hash_map.String(S) = .empty;
-    const got = try unpack(a, &gzip.reader, "top/", &links);
+    const got = try unpack(a, &gzip.reader, "top/");
     try t.expectEqual(2, got.count());
-    try t.expect(got.get("blaze").?.executable and !got.get("toolchain/one").?.executable);
-    try t.expectEqualStrings("1", got.get("toolchain/one").?.bytes);
+    try t.expect(got.get("blaze").?.executable and !got.get("src/one").?.executable);
+    try t.expectEqualStrings("1", got.get("src/one").?.bytes);
 }

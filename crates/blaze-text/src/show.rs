@@ -16,6 +16,7 @@ use crate::put::Put;
 use crate::write::Writes;
 
 /// A value's human form.
+#[rustc_diagnostic_item = "blaze_show"]
 pub trait Show {
     fn show<P: Put + ?Sized>(&self, out: &mut P);
 }

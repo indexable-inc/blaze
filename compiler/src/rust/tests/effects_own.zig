@@ -1,0 +1,176 @@
+//! A row speaks of the function's own code. What its caller gave it goes to the caller's row: docs/plan/design/effects.md.
+const std = @import("std");
+const effect = @import("../effect.zig");
+const rust = @import("../mod.zig");
+const mono = rust.mono;
+const S = []const u8;
+
+const header = mono.closure_fixture[0..std.mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+    \\#[lang="drop"] trait Dispose { fn drop(&mut self); }
+    \\#[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
+    \\unsafe extern "C" { fn grow()->i32 / {alloc}; fn read()->i32 / {io}; fn wait()->i32 / {block}; fn boom()->i32 / {panic}; }
+    \\fn grows()->i32 { unsafe(ffi) { grow() } }
+    \\fn reads()->i32 { unsafe(ffi) { read() } }
+    \\fn waits()->i32 { unsafe(ffi) { wait() } }
+    \\fn booms()->i32 / {panic} { unsafe(ffi) { boom() } }
+    \\fn call<F:Fn()->i32>(f:F)->i32 / {} { f() }
+    \\fn both<F:Fn()->i32,G:Fn()->i32>(f:F,g:G)->i32 / {} { f() ^ g() }
+    \\fn map<T,U,F:Fn(&T)->U>(x:&T,f:F)->U / {alloc} { grows(); f(x) }
+    \\struct Keep<F> { f:F }
+    \\impl<F:Fn()->i32> Keep<F> { fn go(&self)->i32 / {} { (self.f)() } }
+    \\struct Loud;
+    \\impl Dispose for Loud { fn drop(&mut self) { reads(); } }
+    \\trait Step { fn step(&self)->i32; fn again(&self)->i32 / {} { self.step() } }
+    \\impl Step for Loud { fn step(&self)->i32 { reads() } }
+    \\
+;
+const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
+const Expected = union(enum) { row: effect.Row, fault: S };
+const Case = struct { S, Expected };
+
+fn expect(case: Case) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{ .audit_rows = true };
+    errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.fault orelse "" });
+    const result = rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, case[0] }), null, &out, .blaze);
+    switch (case[1]) {
+        .row => |bits| {
+            try result;
+            try std.testing.expectEqual(bits, out.effects[out.entry]);
+        },
+        .fault => |text| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expectEqualStrings(text, out.fault.?);
+        },
+    }
+}
+
+fn all(cases: []const Case) !void {
+    var rows: @import("programs.zig").Rows = .{};
+    for (cases) |case| rows.check(expect(case));
+    try rows.end();
+}
+
+const io = effect.bit(.io);
+const alloc = effect.bit(.alloc);
+const block = effect.bit(.block);
+
+test "rust.ext_effects callbacks count for the caller that wrote them" {
+    try all(&.{
+        .{ entry ++ "/ {alloc} { map(&3, |x:&i32| *x) }", .{ .row = alloc } },
+        .{ entry ++ "/ {alloc,io} { map(&3, |x:&i32| *x ^ reads()) }", .{ .row = alloc | io } },
+        .{ entry ++ "/ {alloc} { map(&3, |x:&i32| *x ^ reads()) }", .{ .fault = "Forbidden effect io in main -> map -> <closure in main> -> reads -> read" } },
+        .{ entry ++ "/ {} { call(reads) }", .{ .fault = "Forbidden effect io in main -> call -> reads -> read" } },
+        // A closure that nobody calls does nothing.
+        .{ entry ++ "/ {} { let f = || reads(); 3 }", .{ .row = 0 } },
+        .{ entry ++ "/ {io,block} { both(|| reads(), || waits()) }", .{ .row = io | block } },
+        .{ entry ++ "/ {io} { both(|| reads(), || waits()) }", .{ .fault = "Forbidden effect block in main -> both -> <closure in main> -> waits -> wait" } },
+        .{ entry ++ "/ {io} { Keep{f:|| reads()}.go() }", .{ .row = io } },
+        .{ entry ++ "/ {} { Keep{f:|| reads()}.go() }", .{ .fault = "Forbidden effect io in main -> go -> <closure in main> -> reads -> read" } },
+    });
+}
+
+test "rust.ext_effects a generic function is held to what its definition does by itself" {
+    try all(&.{
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {} { reads() ^ f() } " ++ entry ++ "{ f(||3) }", .{ .fault = "Forbidden effect io in f -> reads -> read" } },
+        // The instance has the same function in both places. The definition does not.
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {} { f() ^ reads() } " ++ entry ++ "{ f(reads) }", .{ .fault = "Forbidden effect io in f -> reads -> read" } },
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {} { f() ^ call(reads) } " ++ entry ++ "{ f(reads) }", .{ .fault = "Forbidden effect io in f -> call -> reads -> read" } },
+        // Passed on.
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {alloc} { grows() ^ call(f) } " ++ entry ++ "/ {alloc,io} { f(||reads()) }", .{ .row = alloc | io } },
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {} { Keep{f}.go() } " ++ entry ++ "/ {io} { f(||reads()) }", .{ .row = io } },
+        .{ "fn g<F:Fn()->i32>(f:F)->i32 { waits() ^ f() } fn f<F:Fn()->i32>(f:F)->i32 / {} { g(f) } " ++ entry ++ "{ f(||reads()) }", .{ .fault = "Forbidden effect block in f -> g -> waits -> wait" } },
+        // A closure around what was given is the function's own, and what it calls is not.
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {alloc} { call(|| grows() ^ f()) } " ++ entry ++ "/ {alloc,io} { f(||reads()) }", .{ .row = alloc | io } },
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {} { call(|| grows() ^ f()) } " ++ entry ++ "{ f(||reads()) }", .{ .fault = "Forbidden effect alloc in f -> call -> <closure in f> -> grows -> grow" } },
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 / {io} { both(f, || waits()) } " ++ entry ++ "{ f(||waits()) }", .{ .fault = "Forbidden effect block in f -> both -> <closure in f> -> waits -> wait" } },
+        .{ "fn f<F:Fn()->i32,G:Fn()->i32>(f:F,g:G)->i32 / {} { both(f,g) } " ++ entry ++ "/ {io,block} { f(||reads(), ||waits()) }", .{ .row = io | block } },
+        // A row that nobody wrote allows no panic.
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "{ f(||booms()) }", .{ .fault = "Forbidden effect panic in main -> f -> <closure in main> -> booms -> boom" } },
+    });
+}
+
+test "rust.ext_effects recursion through a callback belongs to the function that closes the circle" {
+    try all(&.{
+        .{ "fn down(n:i32)->i32 / {diverge,unbounded} { if n == 0 { 1 } else { call(|| down(n)) } } " ++ entry ++ "{ down(3) }", .{ .row = effect.cycle } },
+        .{ "fn down(n:i32)->i32 / {} { if n == 0 { 1 } else { call(|| down(n)) } } " ++ entry ++ "{ down(3) }", .{ .fault = "Forbidden effect diverge in down" } },
+        .{ "fn down<F:Fn()->i32>(n:i32,f:&F)->i32 / {} { if n == 0 { f() } else { down(n,f) } } " ++ entry ++ "{ down(3,&||3) }", .{ .fault = "Forbidden effect diverge in down" } },
+        .{ "fn down<F:Fn()->i32>(n:i32,f:&F)->i32 / {} { if n == 0 { f() } else { call(|| down(n,f)) } } " ++ entry ++ "{ down(3,&||3) }", .{ .fault = "Forbidden effect diverge in down" } },
+    });
+}
+
+test "rust.ext_effects a closure that a given method calls is code of the function that wrote it" {
+    const each =
+        \\trait Each { fn each<F:Fn()->i32>(&self,f:F)->i32; }
+        \\impl Each for i32 { fn each<F:Fn()->i32>(&self,f:F)->i32 { f() } }
+        \\trait Visit<V> { fn see(&self,v:V)->i32; } trait Walk { fn walk<X:Visit<i32>>(&self,x:X)->i32; }
+        \\impl Walk for i32 { fn walk<X:Visit<i32>>(&self,x:X)->i32 { x.see(3) } }
+        \\struct Mine<F>(F); impl<F:Fn()->i32> Visit<i32> for Mine<F> { fn see(&self,v:i32)->i32 { (self.0)() } }
+        \\trait Take { fn take<X>(&self,x:X); } impl Take for i32 { fn take<X>(&self,x:X) {} }
+        \\
+    ;
+    try all(&.{
+        .{ each ++ "fn f<T:Each>(x:&T)->i32 / {} { x.each(|| reads()) } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect io in f -> each -> <closure in f> -> reads -> read" } },
+        .{ each ++ "fn f<T:Each,F:Fn()->i32>(x:&T,f:F)->i32 / {} { x.each(f) } " ++ entry ++ "/ {io} { f(&3,|| reads()) }", .{ .row = io } },
+        .{ each ++ "fn f<T:Each,F:Fn()->i32>(x:&T,f:F)->i32 / {alloc} { x.each(|| grows() ^ f()) } " ++ entry ++ "/ {alloc,io} { f(&3,|| reads()) }", .{ .row = io | alloc } },
+        .{ each ++ "fn f<T:Walk>(x:&T)->i32 / {} { x.walk(Mine(|| reads())) } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect io in f -> walk -> see -> <closure in f> -> reads -> read" } },
+        .{ each ++ "fn f<T:Walk,F:Fn()->i32>(x:&T,f:F)->i32 / {} { x.walk(Mine(f)) } " ++ entry ++ "/ {io} { f(&3,|| reads()) }", .{ .row = io } },
+        .{ each ++ "fn f<T:Take>(x:&T) / {} { x.take(Loud) } " ++ entry ++ "{ f(&3); 3 }", .{ .fault = "Forbidden effect io in f -> take -> <drop> -> drop -> reads -> read" } },
+        .{ each ++ "fn f<T:Take,X>(x:&T,y:X) / {} { x.take(y) } " ++ entry ++ "/ {io} { f(&3,Loud); 3 }", .{ .row = io } },
+    });
+}
+
+test "rust.ext_effects a bound hides which method runs, and an impl that the function sees does not" {
+    try all(&.{
+        .{ "fn f<T:Step>(x:&T)->i32 / {} { x.step() } " ++ entry ++ "/ {io} { let x=Loud; f(&x) }", .{ .row = io } },
+        .{ "fn f<T:Step>(x:&T)->i32 / {} { x.step() } struct Q; impl Step for Q { fn step(&self)->i32 { reads() } } " ++ entry ++ "/ {} { f(&Q) }", .{ .fault = "Forbidden effect io in main -> f -> step -> reads -> read" } },
+        // The body that a trait gives knows nothing of the type that has it.
+        .{ entry ++ "/ {io} { let x=Loud; x.again() }", .{ .row = io } },
+        .{ "trait Own { fn own(&self)->i32 / {} { reads() } } impl Own for i32 {} " ++ entry ++ "{ 3i32.own() }", .{ .fault = "Forbidden effect io in own -> reads -> read" } },
+        // Such a body is known, but a call of the method can run another.
+        .{ "trait Own { fn one(&self)->i32 / {} { self.two() } fn two(&self)->i32 { 3 } } impl Own for i32 { fn two(&self)->i32 { reads() } } " ++ entry ++ "/ {io} { 3i32.one() }", .{ .row = io } },
+        .{ "struct Q; impl Step for Q { fn step(&self)->i32 / {alloc} { reads() } } fn f<T:Step>(x:&T)->i32 / {} { x.step() } " ++ entry ++ "{ f(&Q) }", .{ .fault = "Forbidden effect io in step -> reads -> read" } },
+        .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { fn any(&self)->i32 { reads() } } fn f<T>(x:&T)->i32 / {} { x.any() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect io in f -> any -> reads -> read" } },
+        // Which impl a specialized trait has is the caller's choice where the bounds do not say it.
+        .{ "#![feature(specialization)] trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { grows() } } impl<T:Step> Any for T { fn any(&self)->i32 { self.step() } } fn f<T>(x:&T)->i32 / {alloc} { x.any() } " ++ entry ++ "/ {io} { let x=Loud; f(&x) }", .{ .row = io } },
+        .{ "#![feature(specialization)] trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { grows() } } impl<T:Step> Any for T { fn any(&self)->i32 { self.step() } } fn f<T>(x:&T)->i32 / {} { x.any() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect alloc in f -> any -> grows -> grow" } },
+        .{ "trait Make { type Out:Step; fn make(&self)->Self::Out; } impl Make for i32 { type Out=Loud; fn make(&self)->Loud { Loud } } fn f<T:Make>(x:&T)->i32 / {} { x.make().step() } " ++ entry ++ "/ {io} { f(&3) }", .{ .row = io } },
+    });
+}
+
+test "rust.ext_effects the end of a given value is the caller's, and of the function's own value its own" {
+    try all(&.{
+        .{ "fn end<T>(x:T) / {} {} " ++ entry ++ "/ {io} { end(Loud); 3 }", .{ .row = io } },
+        .{ "fn end<T>(x:T) / {} {} " ++ entry ++ "/ {} { end(Loud); 3 }", .{ .fault = "Forbidden effect io in main -> end -> <drop> -> drop -> reads -> read" } },
+        .{ "struct Pair<A,B>(A,B); fn end<T>(x:T) / {} { let y=Pair(x,3); } " ++ entry ++ "/ {io} { end(Loud); 3 }", .{ .row = io } },
+        .{ "struct Pair<A,B>(A,B); fn end<T>(x:T) / {} { let y=Pair(x,Loud); } " ++ entry ++ "{ end(Loud); 3 }", .{ .fault = "Forbidden effect io in end -> <drop> -> <drop> -> drop -> reads -> read" } },
+    });
+}
+
+test "rust.ext_effects a pointer has no name, so whoever calls it answers for all" {
+    try all(&.{
+        .{ "fn f<F:Fn()->i32>(f:F,p:fn()->i32)->i32 / {} { p() ^ f() } " ++ entry ++ "{ f(||3,waits) }", .{ .fault = "Forbidden effect panic in main -> f" } },
+        .{ "fn f<F:Fn()->i32>(f:F,p:pure fn()->i32)->i32 / {} { p() ^ f() } fn three()->i32 {3} " ++ entry ++ "/ {io} { f(||reads(),three) }", .{ .row = io } },
+        // The caller gave a pointer.
+        .{ "fn three()->i32 {3} " ++ entry ++ "/ {io} { let p:fn()->i32=three; call(p) }", .{ .fault = "Forbidden effect panic in main -> call" } },
+        // The type of a pure pointer speaks of the whole instance.
+        .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } impl Say for i32 { fn say()->i32 { 3 } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<i32>; p() }", .{ .row = 0 } },
+        .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<Q>; p() }", .{ .fault = "Forbidden effect io in f -> say -> reads -> read" } },
+    });
+}
+
+test "rust.ext_effects trust is about the function's own code, not about what it was given" {
+    const safe = "#[blaze::nopanic(trusted = \"never fails\")] fn safe<F:Fn()->i32>(f:F)->i32 / {alloc,io} { booms() ^ f() } ";
+    try all(&.{
+        .{ safe ++ entry ++ "/ {} { safe(||3) }", .{ .row = 0 } },
+        .{ safe ++ entry ++ "/ {io} { safe(||reads()) }", .{ .row = io } },
+        .{ safe ++ entry ++ "/ {} { safe(||booms()) }", .{ .fault = "Forbidden effect panic in main -> safe -> <closure in main> -> booms -> boom" } },
+        // A given method can be one that needs no call.
+        .{ "#[blaze::nopanic(trusted = \"never fails\")] fn keep<T:Duplicable+Step>(x:T)->i32 { let y=x; booms() ^ x.step() } impl Step for i32 { fn step(&self)->i32 { *self } } " ++ entry ++ "/ {} { keep(3) }", .{ .row = 0 } },
+        .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(f) } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
+        .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "{ f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
+    });
+}

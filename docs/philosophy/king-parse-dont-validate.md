@@ -2,12 +2,14 @@
 status: record
 summary: "A check should return a more precise type, so nobody has to repeat or remember it."
 date: 2026-12-23
+---
+<!--
 url: https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/
 author: Alexis King
 year: 2019
 principles: [3, 6]
 stance: agree
----
+-->
 # Parse, don't validate
 
 A function that checks its input and returns nothing throws away what it learned. Later code must

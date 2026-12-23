@@ -17,16 +17,10 @@ rustc or cargo. A rule of rustc's is proven ported by a crate whose own tests ex
 | open-source projects with the released blaze | `dev ecosystem NAME` |
 | a crate of `crates/` | `blaze test DIR` |
 
-The older scripts live in `scripts/`. Run one with `blaze run -q -p scripts --bin NAME -- '<json>'`. Each takes one typed
-JSON input, parsed by `crates/blaze-script`, and the text at the top of its source lists the fields.
-
 ## What each one checks
 
-- `toolchain_pins` checks that the sha256 and size of each file of blaze's own Rust (`tools/pins/rust.txt`) are what the
-  release's manifest at static.rust-lang.org says, for every host blaze ships for. `'{"write": true}'` regenerates them
-  when blaze moves to another release. It needs the network.
-- `changed` checks nothing itself. It prints the workspace packages a change touches and the packages that depend on
-  them, each after what it needs ([contributing.md](contributing.md#checking-a-change-fast)).
+- `dev docs check` checks front matter and the docs index.
+- `dev homes` checks the lists of homes and replacement switches.
 - `crates/blaze-manifest/tests/fixtures` holds workspaces (inheritance, members and targets discovered, a package
   outside its workspace's members, config and manifest errors) with their expected output beside them, so the crate's
   tests need no network. The files were first written from what cargo printed. A change to one is a change to what blaze
@@ -69,7 +63,7 @@ one that passed. `dev land` tells each author when `main` fails.
 
 The labels `ci:windows`, `ci:macos`, `ci:linux` (or `ci:linux-arm64`, `ci:linux-x86_64`) and `ci:all`
 run the full suite on those systems before the merge. Use one for a change that is likely to break a
-system you cannot test.
+system you cannot test. Add `ci:archive` to build and smoke-test the release archives on every target without publishing them.
 
 A change of only Markdown, images or PDFs at the root or under `docs/` or `.agents/` runs nothing. On
 `main` that is judged from the last commit that passed, so a skipped commit is never missed. A list of
@@ -85,7 +79,7 @@ dev ecosystem ripgrep       # one project, with the released `blaze` on PATH
 ```
 
 `.github/actions/zig` installs Zig, checked against its SHA-256. It is the only place that names
-Zig's version for CI. No workflow runs the checks in `tools/gate.txt`; run those yourself for changes under `crates/`.
+Zig's version for CI.
 
 A Rust unit test that is known to fail has a row in `tools/harness/known-failures.toml`, by crate and full name, with a one-line
 cause. No tool reads the list now, so compare a failure with it by hand, and delete the row of a test that passes again.

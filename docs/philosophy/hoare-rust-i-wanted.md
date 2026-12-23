@@ -2,12 +2,14 @@
 status: record
 summary: "Rust's first designer would have traded speed and expressiveness for a much simpler language."
 date: 2026-12-23
+---
+<!--
 url: https://graydon2.dreamwidth.org/307291.html
 author: Graydon Hoare
 year: 2023
 principles: [2, 3, 5]
 stance: partly
----
+-->
 # The Rust I Wanted Had No Future
 
 Rust's first designer lists what they would have done differently: references only as a way to pass

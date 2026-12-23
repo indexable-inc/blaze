@@ -1487,7 +1487,7 @@ fn Analysis(comptime Q: type) type {
                     .shared => .conflict,
                     .fake => .tested,
                     .exclusive, .reserved => .double_mut,
-                }, .origin = ev.origin };
+                }, .origin = ev.origin, .related = s.loans.items[x].origin };
             }
             return null;
         }
@@ -1636,7 +1636,7 @@ fn Analysis(comptime Q: type) type {
                 .live, .dead => return try s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
-            return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
+            return .{ .code = code, .origin = ev.origin, .related = s.loans.items[id].origin, .moved_name = if (ev.access == .move) s.b.locals[@backingInt(ev.place.local)].name else .empty, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
         fn leave(s: *S, unwinds: bool) !?Fault {
@@ -1656,6 +1656,7 @@ fn Analysis(comptime Q: type) type {
             const loan = &s.loans.items[id];
             const u = s.used[0];
             const l = @backingInt(loan.place.local);
+            if (s.b.locals[l].head == .ends) return .{ .code = .head_temporary, .origin = s.b.locals[l].origin };
             const temporary = l > s.b.args and s.b.locals[l].name == .empty;
             // A constant returns nothing.
             const returned = u != none and s.row(u).has(id) and switch (s.q.kind(s.b.owner)) {

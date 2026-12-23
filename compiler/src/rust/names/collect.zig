@@ -34,6 +34,7 @@ const Pending = struct {
     /// What the path means, if that is known. The call waits for another reason: a builtin reads what
     /// another call is still to declare, as `global_asm!(m!())` does, or the walk is `deep`.
     target: ?Def = null,
+    eager_discovery: bool = false,
 };
 /// A chain of calls this long goes on from the queue, so that the crate's limit bounds it and not the stack.
 const deep = 256;
@@ -56,9 +57,13 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
 /// define or import what they name. A chain of calls ends at the recursion limit.
 fn settle(w: *Walk) anyerror!void {
     const c = w.c;
+    var discovered: List(Pending) = .empty;
     while (true) {
         try solve(w);
-        if (w.calls.items.len == 0 and try w.release()) continue;
+        if (w.calls.items.len == 0 and try w.release()) {
+            if (w.boundary == Def.none and c.options.edition == .blaze2027) c.invalidateFound();
+            continue;
+        }
         if (w.calls.items.len == 0) {
             for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
             try @import("builtin.zig").attributes(c, w);
@@ -69,12 +74,21 @@ fn settle(w: *Walk) anyerror!void {
             for (items) |x| try replaced.run(c, w, x);
         }
         if (w.calls.items.len == 0) {
+            if (c.options.edition == .blaze2027 and try discover(w, &discovered)) continue;
             if (!w.harness) break;
             w.harness = false;
             try @import("builtin/harness.zig").main(c, w);
             continue;
         }
+        if (w.boundary == Def.none and c.options.edition == .blaze2027) c.invalidateFound();
         try w.batch();
+    }
+    // Expansion can expose another definition of the very name that made it run.
+    for (discovered.items) |call| {
+        if (try c.foundMacro(call.ctx.scope, call.segments, call.place, .call)) |r| {
+            if (r == .err or r.def == call.target.?) continue;
+        }
+        try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     }
     for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
     try @import("builtin/attributes.zig").finish(c);
@@ -93,6 +107,41 @@ fn settle(w: *Walk) anyerror!void {
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
         try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     };
+}
+
+/// Wait for ordinary imports and expansions. Decide the whole batch before
+/// expanding any call so that siblings see the same set of definitions.
+fn discover(w: *Walk, discovered: *List(Pending)) !bool {
+    const c = w.c;
+    const before = discovered.items.len;
+    for (w.pending.items) |*slot| {
+        const call = slot.* orelse continue;
+        if (call.target != null or call.start != .scope) continue;
+        const path = bang(c, call.place).path;
+        if (isOpaque(c, call.place, path)) continue;
+        const r = try c.foundMacro(call.ctx.scope, call.segments, call.place, .call) orelse continue;
+        if (r == .err) {
+            try c.record(.{ .buffer = call.place.buffer, .node = path }, .{ .res = .err });
+            slot.* = null;
+            continue;
+        }
+        slot.*.?.target = r.def;
+        try discovered.append(c.work, slot.*.?);
+    }
+    if (before == discovered.items.len) {
+        // An already resolved builtin can still be waiting for an argument.
+        // Give it one final pass with the settled module names.
+        var again = false;
+        for (w.pending.items) |*slot| if (slot.*) |*call| {
+            if (call.target != null and !call.eager_discovery) {
+                call.eager_discovery = true;
+                again = true;
+            }
+        };
+        return again;
+    }
+    if (w.boundary == Def.none) c.invalidateFound();
+    return true;
 }
 
 fn solve(w: *Walk) anyerror!void {
@@ -297,7 +346,7 @@ const Walk = struct {
             .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.column(module, .parent))) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
-                const r = try c.resolvePath(ctx.parent, at, c.useStart(at), .types, null);
+                const r = try c.resolvePath(ctx.parent, at, c.useStart(at), .types, null, false);
                 try c.record(at, r);
                 const around: Vis = .{ .restricted = module };
                 if (r.res == .err) return around;
@@ -402,7 +451,7 @@ const Walk = struct {
         };
         const parent = c.row(ctx.parent);
         const assoc = parent.kind == .impl or parent.kind == .trait;
-        if (vis_node != .none and switch (parent.kind) {
+        if (c.options.edition != .blaze2027 and vis_node != .none and switch (parent.kind) {
             .enum_, .trait, .variant => true,
             .impl => c.ast(parent.place.buffer).as(.item_impl, parent.place.node).trait != .none,
             else => switch (node) {
@@ -411,7 +460,13 @@ const Walk = struct {
                 else => false,
             },
         }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
-        const vis = if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant) parent.vis else try w.visibility(ctx, p, vis_node);
+        // The defining crate owns visibility, even for items supplied by a macro.
+        const vis: Vis = if (c.options.edition == .blaze2027 and node != .item_use)
+            .public
+        else if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant)
+            parent.vis
+        else
+            try w.visibility(ctx, p, vis_node);
         const kind: defs.Kind = switch (node) {
             .item_mod => .module,
             .item_struct => .struct_,
@@ -503,6 +558,8 @@ const Walk = struct {
                 try c.table.define(scope, .values, bound, d, vis);
                 // Other crates import and call it by this name. What a call becomes is not known here.
                 if (kind == .fn_) if (m.procedural) |as| {
+                    if (try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false))
+                        c.macros.refused_proc = true;
                     try c.table.sorts.put(c.table.a, d, if (as == .function) .call else .attribute);
                     try c.table.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis);
                 };
@@ -522,6 +579,8 @@ const Walk = struct {
                 slot.value_ptr.* = d;
             },
             .macro => {
+                // Keep the binding for recovery, including when it shadows a prelude macro.
+                _ = try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false);
                 if (m.builtin == null) {
                     const attr = node == .item_macro_rules and lexical.hasAttribute(c.view(p.buffer), node.item_macro_rules.body);
                     if (attr) try lexical.requireAttribute(c, p);
@@ -597,7 +656,11 @@ const Walk = struct {
                     .data_unit => {},
                     else => try c.fault(p, .syntax, "invalid fields"),
                 }
-                if (ctor) |f| try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
+                if (ctor) |f| {
+                    if (node == .item_struct and node.item_struct.sealed == .yes)
+                        try c.table.sealed_ctors.put(c.table.a, f, {});
+                    try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
+                }
             },
             else => {},
         }
@@ -703,15 +766,22 @@ const Walk = struct {
         const p = call.place;
         const x = bang(c, p);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
+        if (try c.macroPathRefused(p, x.path, d, false)) return true;
         if (c.options.expander != null and proc.of(c, d, .function)) {
             try w.calls.append(c.work, .{ .snapshot = call.snapshot, .ctx = call.ctx, .call = try proc.function(c, d, p, x.args) });
             return true;
         }
-        const tokens = invoke(c, d, p, x.args, call.ctx.scope) catch |err| {
-            if (err == error.UnresolvedEagerMacro) return false;
-            try rejected(c, d, p, err);
-            return true;
+        const tokens = blk: {
+            const previous = c.eager_discovery;
+            c.eager_discovery = call.eager_discovery;
+            defer c.eager_discovery = previous;
+            break :blk invoke(c, d, p, x.args, call.ctx.scope) catch |err| {
+                if (err == error.UnresolvedEagerMacro) return false;
+                try rejected(c, d, p, err);
+                return true;
+            };
         };
+        if (call.eager_discovery and w.boundary == Def.none) c.invalidateFound();
         try w.output(call.ctx, p, tokens);
         return true;
     }
@@ -819,6 +889,11 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, c.start(path))) |r| {
                 if (r.unresolved == 0) target = r.res.def;
+            } else if (c.options.edition == .blaze2027 and c.start(path) == .scope and !isOpaque(c, p, n)) {
+                if (try c.foundMacro(c.scope(owner), seg, p, .call)) |r| {
+                    if (r == .err) return c.record(path, .{ .res = .err });
+                    target = r.def;
+                }
             }
         }
         const d = target orelse {
@@ -826,6 +901,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
             return c.fault(p, .unresolved_macro, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
+        if (try c.macroPathRefused(p, n, d, false)) return;
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
     const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));

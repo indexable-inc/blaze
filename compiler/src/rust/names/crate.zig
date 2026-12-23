@@ -15,6 +15,7 @@ const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const imports = @import("imports.zig");
+const discovery_mod = @import("found.zig");
 const modules = @import("modules.zig");
 const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
@@ -64,6 +65,7 @@ pub const Options = struct {
     edition: ids.Edition,
     /// It is to run, so it needs a `main`.
     program: bool = false,
+    proc_macro_target: bool = false,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
     deps: []const Dependency = &.{},
@@ -154,6 +156,8 @@ pub const Crate = struct {
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
+    discovery: ?*discovery_mod.Cache = null,
+    found_paths: Map(Place, Str) = .empty,
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     /// It declares `blaze_code_of`, which reads the bodies of closures when instances are made.
@@ -214,6 +218,7 @@ pub const Crate = struct {
     emitted: @import("builtin/scope.zig").Emitted = .{},
     /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
     reader: @import("builtin/scope.zig").Reader = .items,
+    eager_discovery: bool = false,
     current: Snapshot = .{},
     /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block and of each impl.
     /// Only for a crate that `options.again` keeps.
@@ -292,6 +297,16 @@ pub const Crate = struct {
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
         if (c.loads(other)) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
+        return false;
+    }
+
+    /// Only probing a trait outside the loaded crates can draw in an
+    /// unmentioned dependency. Ordinary goals keep their original viewer.
+    pub fn seesForTrait(c: *const Crate, other: ids.Crate) bool {
+        if (c.sees(other)) return true;
+        for (c.options.deps) |dep| {
+            if (!dep.crate.procedural and dep.crate.loads(other)) return true;
+        }
         return false;
     }
 
@@ -399,7 +414,7 @@ pub const Crate = struct {
         return if (c.enables(feature)) null else feature;
     }
     /// The feature that the item is behind, enabled or not.
-    fn unstable(c: *const Crate, item: Def) ?Symbol {
+    pub fn unstable(c: *const Crate, item: Def) ?Symbol {
         const h = c.home(item);
         var d = item;
         while (d != Def.none) : (d = h.column(d, .parent)) switch (h.metadata.items[d.index].stability) {
@@ -525,6 +540,38 @@ pub const Crate = struct {
     pub fn scopeAt(c: *const Crate, p: Place) ?Def {
         return c.scope(c.owners.get(p) orelse return null);
     }
+    pub fn macroPathRefused(c: *Crate, p: Place, path_node: tree.Index, d: Def, attribute: bool) !bool {
+        const t = c.ast(p.buffer);
+        const parts = t.list(t.as(.path, path_node).segments);
+        const token = t.token(parts[parts.len - 1]);
+        return c.macroRefused(p, c.view(p.buffer), @backingInt(token), d, attribute);
+    }
+
+    fn standardMacro(c: *const Crate, d: Def) bool {
+        for (c.options.libraries) |lib| if (lib.options.id == d.owner()) {
+            inline for (.{ "core", "alloc", "std" }) |name| if (std.mem.eql(u8, lib.options.name, name)) return true;
+        };
+        return false;
+    }
+
+    /// A captured argument can be emitted more than once. Diagnose its written name once.
+    pub fn macroRefused(c: *Crate, p: Place, v: tt.View, token: u32, target: ?Def, attribute: bool) !bool {
+        if (!@import("../edition.zig").enabled(.no_user_macros, v.tokens.editionAt(token))) return false;
+        if (target) |d| if (c.standardMacro(d)) return false;
+        const span = v.origin(token).span;
+        if ((try c.macros.refused.getOrPut(c.work, span)).found_existing) return true;
+        const message: Str = if (target == null)
+            "blaze-2027 has no user macros. Use a generic function for a value, inline for with reflection for fields, or a comptime function for a table."
+        else if (attribute)
+            "blaze-2027 has no user macros. Use fn main() for an entry point or #[test] for a plain test. Wrap other attributes and derives in a Rust-edition crate."
+        else
+            "blaze-2027 has no user macros. Use a function, a tagged generic type or a typed literal. For formatting, pass the allocator and core::format_args!(...) to a function. For comparisons, use core::assert_eq! or core::assert_ne!.";
+        // Nested eager expansion has no syntax tree. A captured name still points to its input.
+        const site: tree.Token = if (span.buffer == p.buffer) @fromBackingInt(span.token) else if (v.tokens.tags.ptr == c.view(p.buffer).tokens.tags.ptr) @fromBackingInt(token) else c.ast(p.buffer).token(p.node);
+        try c.issues.append(c.a, .{ .place = p, .token = site, .code = .compile_error, .text = message });
+        return true;
+    }
+
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
         try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
     }
@@ -737,8 +784,24 @@ pub const Crate = struct {
         const marked = std.fmt.bufPrint(&buf, "{s} {d}", .{ word, @backingInt(ctx) }) catch return c.intern(try std.fmt.allocPrint(c.a, "{s} {d}", .{ word, @backingInt(ctx) }));
         return c.intern(marked);
     }
-    /// `begin` is what `start` says, or `useStart` where the path stands as one in a `use` does.
-    pub fn resolvePath(c: *Crate, owner: Def, p: Place, begin: imports.Start, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
+    pub fn invalidateFound(c: *const Crate) void {
+        if (c.discovery) |cache| cache.index = null;
+    }
+    pub fn candidates(c: *const Crate, module: Def, name: Symbol, ns: defs.Namespace, prefix: bool, a: A) A.Error![]const discovery_mod.Found {
+        return discovery_mod.candidates(c, module, name, ns, prefix, a);
+    }
+    pub fn foundTraits(c: *const Crate, parents: []const Def, module: Def, a: A) A.Error![]const discovery_mod.Found {
+        return discovery_mod.traits(c, parents, module, a);
+    }
+    pub fn canFind(c: *const Crate, d: Def) bool {
+        return discovery_mod.eligible(c, d);
+    }
+    pub fn foundMacro(c: *Crate, module: Def, seg: []const Symbol, p: Place, sort: imports.Sort) A.Error!?defs.Res {
+        const r = try discovery_mod.resolve(c, module, seg, .macros, p, sort) orelse return null;
+        return if (r.unresolved == 0) r.res else null;
+    }
+
+    pub fn resolvePath(c: *Crate, owner: Def, p: Place, begin: imports.Start, ns: defs.Namespace, first: ?defs.Res, discover: bool) !defs.Partial {
         try c.owners.put(c.work, p, c.ast(p.buffer).len(), owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
@@ -800,6 +863,9 @@ pub const Crate = struct {
             if (in_constant) .constant_local else .outer_local
         else
             .unresolved_path;
+        if (discover and code == .unresolved_path and !global and c.options.edition == .blaze2027 and ns != .macros and scope_id == c.scope(owner)) {
+            if (try discovery_mod.resolve(c, scope_id, seg, ns, p, null)) |r| return r;
+        }
         if (code == .unresolved_path and seg.len > 1 and ns != .macros) {
             const lost = c.absent(scope_id, seg, begin);
             if (lost.unstable) {
@@ -1036,6 +1102,10 @@ pub fn build(a: A, o: Options) !Crate {
     files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
     var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
     c.table.prelude = o.prelude;
+    if (o.edition == .blaze2027) {
+        c.discovery = try a.create(discovery_mod.Cache);
+        c.discovery.?.* = .{};
+    }
     for (o.deps) |dep| {
         const other = dep.crate;
         try c.know(other);
@@ -1055,6 +1125,7 @@ pub fn build(a: A, o: Options) !Crate {
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
         c.table.old_macros = o.edition == .rust2015;
+        c.table.open_items = o.edition == .blaze2027;
         c.table.modules.getPtr(root).?.bare = flags.no_implicit_prelude;
         if (!flags.no_core) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
@@ -1081,6 +1152,8 @@ pub fn build(a: A, o: Options) !Crate {
         try @import("collect.zig").run(&c, p, if (on == null) .{} else node.items);
     }
     try c.finish();
+    if (o.proc_macro_target and !c.macros.refused_proc and @import("../edition.zig").enabled(.no_user_macros, o.edition))
+        try c.fault(p, .compile_error, "blaze-2027 has no user macros. Put the proc-macro target in a small Rust-edition crate.");
     try c.settle();
     return c;
 }

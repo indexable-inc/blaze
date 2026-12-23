@@ -17,13 +17,7 @@ pub fn domainType(c: anytype, e: E, path: *const hir.Path) anyerror!T {
     if (args.len != 1) return c.fault(e, .wrong_generic_count, .err, .err);
     if (args[0] != .ty) return c.fault(e, .type_annotations_needed, .err, .err);
     const container = try calls.known(c, try c.written(args[0].ty, .{ .expr = e }));
-    return domainOf(c, container, path.base.lang == .blaze_variants);
-}
-
-fn domainOf(c: anytype, container: T, variants: bool) !T {
-    const def = (if (variants) c.q.lang(.blaze_variants) else c.q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
-    const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
-    return c.ts.make(.{ .adt = .{ .def = def, .args = try c.ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
+    return members.domainOf(c.ts, c.q, container, path.base.lang == .blaze_variants);
 }
 
 fn bound(c: anytype, e: E, container: T, comptime item: @import("../../types/query.zig").LangItem) !void {
@@ -71,6 +65,29 @@ pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T
     return try @import("ops.zig").reference(c.ts, .prim(.str), .not);
 }
 
+// Each loop owns fresh parameters. Keep their bounds for deferred goals too.
+fn assumeFields(c: anytype, container: T, value: T) !void {
+    const env = try calls.environment(c);
+    var extra: std.ArrayList(ty.Arg) = .empty;
+    defer extra.deinit(c.a);
+    for (c.ts.items(env)) |fact| {
+        const k = c.ts.get(fact.term());
+        if (k != .each_field or c.ts.items(k.each_field.args)[0].term() != container) continue;
+        try extra.append(c.a, .of(.ty, try members.instance(c.ts, k.each_field, value)));
+    }
+    // Only the tail can be unsized, and then the container is unsized too.
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
+    inline for (.{ .sized, .meta_sized }) |lang| {
+        if (c.q.lang(lang)) |tr| {
+            const goal = try s.traitGoal(tr, try c.ts.list(&.{.of(.ty, container)}));
+            if ((try s.prove(goal)).status == .yes) {
+                try extra.append(c.a, .of(.ty, try s.traitGoal(tr, try c.ts.list(&.{.of(.ty, value)}))));
+            }
+        }
+    }
+    if (extra.items.len != 0) c.env = try solver.concat(c.ts, c.ts.items(env), extra.items);
+}
+
 pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
     if (c.nesting != 0 or c.lambda.scope != null) return error.GapMemberLoopScope;
@@ -86,14 +103,15 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (c.ts.tag(domain) == .ref) {
         const r = c.ts.get(try c.table.resolve(domain)).ref;
         if (r.mutability != .not) return error.GapMutableMemberLoop;
-        if (c.table.loops.find(r.ty)) |outer| {
+        const token = if (x.from_value) null else c.table.loops.find(r.ty);
+        if (token) |outer| {
             if (!outer.active) return c.fault(x.domain, .not_iterable, domain, .err);
             if (!payloadSource(c, x.domain)) return error.GapMemberPayloadUse;
             payload = true;
-            domain = try domainOf(c, outer.value, false);
+            domain = try members.domainOf(c.ts, c.q, outer.value, false);
         } else {
-            active = true;
-            domain = try domainOf(c, r.ty, true);
+            active = !x.from_value;
+            domain = try x.borrowedDomain(c.ts, c.q, r.ty);
         }
     }
     const k = c.ts.get(domain);
@@ -109,7 +127,7 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     }
     domain = try c.table.resolve(domain);
     const container = c.ts.items(c.ts.field(domain, .adt, .args))[0].term();
-    const direct = active or hir.reflection(c.b.exprs[@backingInt(x.domain)]) != null;
+    const direct = x.from_value or active or hir.reflection(c.b.exprs[@backingInt(x.domain)]) != null;
     const tag = c.ts.tag(container);
     if (tag == .infer) return c.fault(x.domain, .type_annotations_needed, domain, .err);
     if (tag == .param or tag == .alias) {
@@ -124,9 +142,10 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
             return c.fault(x.domain, .not_iterable, container, .err);
         }
     }
-    if (!variants and try members.reflectable(c.ts, c.q, container) == false) return c.fault(x.domain, .private, container, .err);
+    if (!variants and try members.reflectable(c.ts, c.q, container, c.b.owner) == false) return c.fault(x.domain, .private, container, .err);
     const own = try members.params(c.ts, (try c.q.generics(c.b.owner)).count(), x.index);
     try c.table.loops.items.append(c.table.a, .{ .unroll = x, .origin = c.b.expr_origins[@backingInt(e)], .domain = domain, .active = active, .payload = payload, .key = own.key, .value = own.value });
+    if (!variants and !payload and (tag == .param or tag == .alias)) try assumeFields(c, container, own.value);
     try c.loops.append(c.a, .{ .label = e, .ty = .unit });
     try @import("pattern.zig").pattern(c, x.pat, if (payload) try @import("ops.zig").reference(c.ts, own.value, .not) else own.key, .move);
     _ = try c.expr(x.body, .unit);

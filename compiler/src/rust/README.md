@@ -64,11 +64,35 @@ in the crate selects. To include those today, add a caller with those types to t
 
 Run `zig build test -j2 -Dfilter='rust.world reached bodies'` in `compiler/` to check body identity,
 generic dispatch and repeatability. The library test uses the pinned rust-src tree on the Mac.
-Set `BLAZE_STD` to the unpacked rust-src library as CI does if the pin is absent. The checkout's
-`library/` is a different tree and can fail the source root check.
+Set `BLAZE_STD` to the unpacked rust-src library as CI does if the pin is absent.
 
 `blaze world --both DIR` writes the default records followed by those of `--tests`.
 The plans share the standard library. Test dependencies can change feature resolution,
 so each plan keeps its own verdicts. Use separate commands for graphs.
 Run `zig build test -j3 -Dfilter='rust.world after any edits'` in `compiler/` to compare
 kept records with a fresh run. Set `BLAZE_SEED` and `BLAZE_SECONDS` to vary the sequence.
+
+### World references
+
+Read `refs` by byte span. Element 3 is the target ID or `"unresolved"` followed by a reason.
+A call through a bound has the ID of the trait's declaration.
+A named declaration, checked access, literal label and pattern label share a field ID.
+Examples include `crate::Point::<field x>`, `crate::Pair::<field 1>` and
+`crate::Event::Move::<field x>`. The enclosing type is the item in `uses`.
+Plain tuple elements have no declaration. An unchecked label has no field target.
+
+In `Point { x }` the one ref is `[start,end,"crate::Point::<field x>","shorthand"]`.
+The same word supplies the value in a literal or binds it in a pattern.
+To rename the field to `y`, write `y: x`. To rename the variable to `y`, write `x: y`.
+Keep binding modifiers with the variable, as in `y: ref mut x`.
+A macro spelling with conflicting targets stays unresolved. Inactive spans are in `unread`.
+
+For a census, copy at least 12 packages to separate subdirectories of a sample directory.
+Run `blaze world DIR >DIR/world.jsonl` for each copy, then in `compiler/` run
+`BLAZE_WORLD_SAMPLE=$sample zig build test -j3 -Dfilter='rust.world sample dot accesses'`.
+Count source dot tokens in loaded files once, including macro tokens, with default features.
+The same test checks each parsed literal and pattern label in active, checked functions
+against the field ref count, exact byte span and shorthand marker. It lists mismatches by
+file and byte offset. Macro arguments parsed only during expansion need separate tests.
+The test attributes blocked bodies by reported checker failure. Other includes omitted refs
+without evidence for a more specific cause. Use the same copies and flags for both versions.

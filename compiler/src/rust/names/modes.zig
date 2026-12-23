@@ -5,6 +5,23 @@ const t = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const Buffer = @import("../ids.zig").Buffer;
 
+/// Count the receiver and skip parameters removed by cfg, as the signature does.
+pub fn codeParam(names: anytype, place: defs.Place, i: usize) bool {
+    const tree = &names.sources()[@backingInt(place.buffer)].tree;
+    if (tree.tag(place.node) != .item_fn) return false;
+    const f = tree.as(.item_fn, place.node);
+    if (!f.flags.code_params) return false;
+    var index: usize = 0;
+    for (tree.list(f.params)) |n| {
+        if (comptime @hasDecl(std.meta.Child(@TypeOf(names)), "active")) {
+            if (!names.active(.{ .buffer = place.buffer, .node = n })) continue;
+        }
+        if (index == i) return tree.tag(n) == .param and tree.as(.param, n).code == .yes;
+        index += 1;
+    }
+    return false;
+}
+
 /// Use the buffer of the parameter, including when a macro wrote the function.
 pub fn at(names: anytype, buffer: Buffer) Paths(@TypeOf(names)) {
     return .{ .names = names, .buffer = buffer };
@@ -84,7 +101,7 @@ test "rust.names through distinguishes primitive names from aliases and preserve
         for (params, 0..) |param, i| {
             const p = tr.as(.param, param);
             if (edition != .blaze2027) try std.testing.expectEqual(t.Mode.rust, p.mode);
-            try std.testing.expectEqual(i >= 10, through(.look, tr, p.ty, paths));
+            try std.testing.expectEqual(i >= 10 or (edition == .blaze2027 and i == 8), through(.look, tr, p.ty, paths));
             try std.testing.expect(through(.change, tr, p.ty, paths));
             try std.testing.expect(!through(.keep, tr, p.ty, paths));
             try std.testing.expect(!through(.rust, tr, p.ty, paths));

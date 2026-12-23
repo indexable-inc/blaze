@@ -247,6 +247,15 @@ pub const Dev = struct {
         return std.fs.path.join(d.a, parts);
     }
 
+    /// The digest that names the patched Rust library which this compiler builds.
+    pub fn libraryDigest(d: *Dev) !S {
+        const pins = try d.path(&.{ d.compiler, "src", "store", "pins.zig" });
+        return between(try d.read(pins), "library_digest = \"", "\"") orelse {
+            try d.note("{s} names no library\n", .{pins});
+            return error.Refused;
+        };
+    }
+
     pub fn read(d: *Dev, name: S) !S {
         return std.Io.Dir.cwd().readFileAlloc(d.io, name, d.a, .unlimited);
     }
@@ -391,4 +400,15 @@ test "the last lines of a text" {
     try std.testing.expectEqualStrings("a\nb", tail("a\nb\n", 9));
     try std.testing.expectEqualStrings("a", tail("a", 1));
     try std.testing.expectEqualStrings("", tail("", 3));
+}
+
+pub fn testSummary(log: S) !S {
+    var it = lines(log);
+    while (it.next()) |line| if (has(line, " passed, ")) return line;
+    return error.NoTestsRan;
+}
+
+test "test reports require a completed test run" {
+    try std.testing.expectEqualStrings("8 passed, 0 failed", try testSummary("noise\n8 passed, 0 failed\n"));
+    try std.testing.expectError(error.NoTestsRan, testSummary("compiling"));
 }

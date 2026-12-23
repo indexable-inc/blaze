@@ -13,9 +13,14 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
 }
 
 const Attributes = struct {
+    footprint: ?effect.Footprint = null,
     marks: std.EnumSet(Mark) = .empty,
     checked: std.EnumSet(Mark) = .empty,
 };
+
+pub fn footprint(q: anytype, d: Def) !?effect.Footprint {
+    return (try read(q, d)).footprint;
+}
 
 fn read(q: anytype, d: Def) !Attributes {
     var result: Attributes = .{};
@@ -31,27 +36,38 @@ fn read(q: anytype, d: Def) !Attributes {
 
         result.marks.insert(m);
         if (attr.args.start == attr.args.end) {
+            if (m == .footprint) return error.GapEffectArguments;
             result.checked.insert(m);
             continue;
         }
-        switch (m) {
-            .nopanic, .pure, .noalloc, .nonblocking => {},
-            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect => return error.GapEffectArguments,
-        }
         const i = @backingInt(attr.args.start);
         const tags = q.src(d, place).tokens.tags[i..@backingInt(attr.args.end)];
-        if (tags.len != 5 or tags[0] != .l_paren or tags[1] != .ident or
-            !std.mem.eql(u8, q.text(words.at(i + 1)), "trusted") or tags[2] != .eq or
-            (tags[3] != .str_lit and tags[3] != .raw_str_lit) or tags[4] != .r_paren)
-            return error.GapEffectArguments;
-        const reason = @import("../syntax/lexer.zig").unescapeStringLit(q.a, q.text(words.at(i + 3)), @fromBackingInt(@backingInt(tags[3]))) catch |err| switch (err) {
-            error.InvalidLiteral => return error.GapEffectArguments,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer q.a.free(reason);
-        if (reason.len == 0) return error.GapEffectArguments;
+        if (tags.len == 0 or tags[0] != .l_paren) return error.GapEffectArguments;
+        switch (m) {
+            .nopanic, .pure, .noalloc, .nonblocking => try trustReason(q, words, i + 1, tags[1..]),
+            .footprint => {
+                if (result.footprint != null or tags.len < 3 or tags[1] != .ident or tags[2] != .comma)
+                    return error.GapEffectArguments;
+                result.footprint = std.meta.stringToEnum(effect.Footprint, q.text(words.at(i + 1))) orelse return error.GapEffectArguments;
+                try trustReason(q, words, i + 3, tags[3..]);
+            },
+            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect, .module => return error.GapEffectArguments,
+        }
     }
     return result;
+}
+
+fn trustReason(q: anytype, words: anytype, i: usize, tags: anytype) !void {
+    if (tags.len != 4 or tags[0] != .ident or
+        !std.mem.eql(u8, q.text(words.at(i)), "trusted") or tags[1] != .eq or
+        (tags[2] != .str_lit and tags[2] != .raw_str_lit) or tags[3] != .r_paren)
+        return error.GapEffectArguments;
+    const reason = @import("../syntax/lexer.zig").unescapeStringLit(q.a, q.text(words.at(i + 2)), @fromBackingInt(@backingInt(tags[2]))) catch |err| switch (err) {
+        error.InvalidLiteral => return error.GapEffectArguments,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer q.a.free(reason);
+    if (reason.len == 0) return error.GapEffectArguments;
 }
 
 fn limit(marks: std.EnumSet(Mark)) Row {
@@ -67,6 +83,21 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
 
 pub const Contract = struct { allowed: Row, trusted: Row };
 
+pub fn written(q: anytype, d: Def, range: @import("../syntax/tree.zig").Range) !Row {
+    const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
+    var row: Row = 0;
+    var i = @backingInt(range.start) + 2;
+    while (i < @backingInt(range.end) - 1) : (i += 2) {
+        const name = v.word(i);
+        const mask = inline for (std.meta.tags(Effect)) |e| {
+            if (std.mem.eql(u8, name, effect.word(e))) break effect.bit(e);
+        } else return error.UnknownEffect;
+        if (row & mask != 0) return error.DuplicateEffect;
+        row |= mask;
+    }
+    return row;
+}
+
 pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     const attrs = try read(q, d);
     var allowed = limit(attrs.marks);
@@ -77,18 +108,7 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
         if (node.item_fn.flags.pure) allowed = 0;
         const range = node.item_fn.effects;
         if (range.start != range.end) {
-            const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
-            var row: Row = 0;
-            var i = @backingInt(range.start) + 2;
-            while (i < @backingInt(range.end) - 1) : (i += 2) {
-                const name = v.word(i);
-                const mask = inline for (std.meta.tags(Effect)) |e| {
-                    if (std.mem.eql(u8, name, effect.word(e))) break effect.bit(e);
-                } else return error.UnknownEffect;
-                if (row & mask != 0) return error.DuplicateEffect;
-                row |= mask;
-            }
-            allowed &= row;
+            allowed &= try written(q, d, range);
         } else allowed &= unwritten(q, d);
     }
     if (!foreign) if (q.parent(d)) |p| if (try within(q, p)) {

@@ -2,6 +2,13 @@ const std = @import("std");
 const env = @import("../store/env_index.zig");
 const common = @import("../fast/command.zig");
 const Bytes = common.Bytes;
+
+pub fn toolchain(args: []const Bytes, out: *std.Io.Writer) !u8 {
+    if (args.len != 0) return common.diagnose("toolchain and warm-toolchain take no arguments", .{});
+    try out.print("Standard library {s}\nBlaze fetches missing inputs on first use. Nothing needs fetching now.\n", .{@import("../store/pins.zig").library_digest});
+    return 0;
+}
+
 pub fn hook(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer, store: env.Store) !u8 {
     if (args.len == 0) return error.MissingShell;
     const shell = std.meta.stringToEnum(env.Shell, args[0]) orelse return error.UnsupportedShell;

@@ -112,7 +112,7 @@ pub fn leave(c: anytype) void {
 fn prove(c: anytype, t: *Trace, pred: T) !solver.Status {
     var goal = try c.table.resolve(pred);
     var k = c.ts.get(goal);
-    if (k != .is_trait and k != .is_projection and k != .const_holds) return .yes;
+    if (k != .is_trait and k != .is_projection and k != .each_field and k != .const_holds) return .yes;
     if (k == .is_trait and k.is_trait.constness == .maybe) {
         k.is_trait.constness = .not;
         goal = try c.ts.make(k);
@@ -126,7 +126,7 @@ fn prove(c: anytype, t: *Trace, pred: T) !solver.Status {
 }
 
 fn traitGoal(c: anytype, tr: Def, args: T) !T {
-    return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try query.front(c.q, c.ts, tr, args), .regions = 0, .constness = .not, .polarity = .positive } });
+    return c.ts.traitGoal(tr, try query.front(c.q, c.ts, tr, args));
 }
 
 /// Whether a trait goal can hold in this scope. Null: no witness is in scope.
