@@ -74,7 +74,7 @@ test "rust.package rejects either script before scheduling even a dependency's h
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         var cache: graph.Cache = .{ .a = a, .io = t.io, .until = null, .src_dir = "", .index_dir = root };
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "Project { .. }" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "main.bl", .data = "fn main() { helper::run(); }" });
         try tmp.dir.createDirPath(t.io, "helper");
         try tmp.dir.writeFile(t.io, .{ .sub_path = "helper/lib.rs", .data = "pub fn run() {}" });

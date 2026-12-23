@@ -38,8 +38,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> OverSim<A, P> {
                 .ok_or(BlockKind::Shape(ShapeError::Queue { queue_depth: shape.queue_depth }))?,
             volatile_cache: shape.volatile_cache,
             size: Blocks(shape.blocks),
-        })
-        .map_err(BlockKind::Facts)?;
+        })?;
         Ok(OverSim { device, facts, name })
     }
 

@@ -34,7 +34,7 @@ pub(crate) fn host_facts(name: Arc<str>, driver_now: Duration) -> Result<HostFac
 }
 
 /// The program's own file, as the kernel names it; `None` when it cannot say or the path is not
-/// UTF-8 ([`crate::host::Host::exe`] then refuses by name). 4,096 bytes is Linux's `PATH_MAX`,
+/// UTF-8 ([`blaze_process::host::Host::exe`] then refuses by name). 4,096 bytes is Linux's `PATH_MAX`,
 /// above macOS's 1,024.
 fn own_exe() -> Option<Arc<str>> {
     let mut path = [0u8; 4096];

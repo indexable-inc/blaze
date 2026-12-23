@@ -1,0 +1,279 @@
+//! Other processes (packages/runtime/std.md, "The rest of the set", `Procs`): list them,
+//! signal one, inspect one. Separate from one's own pid and exit, which are [`Host`]'s; acquired
+//! with [`Procs::of`] and narrowed to one process by [`Procs::only`], which never
+//! widens.
+//!
+//! **Provider.** The simulation only ([`SimProcs`]): blaze-core's one
+//! signal effect is `Kill` of a child it spawned, and it has none that lists or signals
+//! another process.
+//!
+//! [`Host`]: crate::host::Host
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(allocator_ext, custom_inner_attributes, default_field_values, register_tool)]
+#![register_tool(blaze)]
+extern crate alloc;
+
+pub mod host;
+
+/// Process sources used to key confined runs.
+pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
+    include_bytes!("lib.bl"),
+    include_bytes!("linked.bl"),
+    include_bytes!("linked/run.bl"),
+];
+
+#[cfg(test)]
+mod tests;
+
+use core::fmt;
+
+use blaze_mem::Frame;
+use blaze_own::Vec;
+
+use blaze_stop::Stopped;
+use blaze_runtime::{
+    cx::Cx,
+    hosted::{self, Refused},
+    io::Io,
+    narrow::Allowed,
+};
+
+use blaze_process_effects::{ProcId, Signal};
+
+/// What a process is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProcInfo {
+    pub id: ProcId,
+    pub parent: ProcId,
+    pub alive: bool,
+}
+
+/// A process of the simulated host. A `Terminate` or a `Kill` sent to it ends it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SimProc {
+    pub id: ProcId,
+    pub parent: ProcId,
+    pub alive: bool,
+}
+
+/// What a call on other processes was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProcsOp {
+    List,
+    Signal,
+    Inspect,
+    /// Starting a linked child ([`Spawner::start_linked`]).
+    StartLinked,
+    /// Waiting for a linked child ([`Linked::wait_until`]).
+    WaitLinked,
+    /// Killing a linked child's group ([`Linked::kill_group`]).
+    KillGroup,
+}
+
+/// A call on other processes that failed: the call, the process (none for a list) and how.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub struct ProcsError {
+    pub op: ProcsOp,
+    pub proc: Option<ProcId>,
+    pub kind: Refused,
+}
+
+impl fmt::Display for ProcsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.proc {
+            Some(proc) => write!(f, "blaze_process {:?} of process {proc}: {}", self.op, self.kind),
+            None => write!(f, "blaze_process {:?} of the host's processes: {}", self.op, self.kind),
+        }
+    }
+}
+
+impl core::error::Error for ProcsError {}
+
+/// Other processes: from [`Procs::of`].
+#[derive(Clone)]
+pub struct Procs {
+    io: Io,
+    allowed: Allowed<ProcId>,
+}
+
+impl Procs {
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn new(io: Io) -> Procs {
+        Procs { io, allowed: Allowed::Any }
+    }
+
+    /// Only the process `proc`, if this reaches it already.
+    pub fn only(&self, proc: ProcId) -> Procs {
+        Procs { io: self.io.clone(), allowed: self.allowed.one(&proc, self.io.control()) }
+    }
+
+    /// Each process this reaches, in the host's order, in `frame`.
+    pub fn list<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<Vec<ProcInfo, &'a Frame>, ProcsError> {
+        let mut found = Vec::new_in(frame);
+        let listed = hosted::call(&self.io, cx, |host| {
+            let script = host.script::<SimProcs>();
+            for it in script.procs.iter().filter(|it| self.allowed.allows(&it.id)) {
+                found
+                    .try_reserve(1)
+                    .map_err(|_| Stopped::OutOfMemory { arena: "blaze_process list", asked: size_of::<ProcInfo>() })?;
+                found.push(ProcInfo { id: it.id, parent: it.parent, alive: it.alive });
+            }
+            Ok(())
+        });
+        match listed {
+            Ok(()) => Ok(found),
+            Err(kind) => Err(ProcsError { op: ProcsOp::List, proc: None, kind }),
+        }
+    }
+
+    /// `f` on the process `proc`, if this reaches it and the host has it.
+    fn with_proc<R>(
+        &self,
+        cx: &Cx,
+        op: ProcsOp,
+        proc: ProcId,
+        f: impl FnOnce(&mut SimProc) -> R,
+    ) -> Result<R, ProcsError> {
+        let refuse = |kind| ProcsError { op, proc: Some(proc), kind };
+        if !self.allowed.allows(&proc) {
+            return Err(refuse(Refused::NotAllowed));
+        }
+        hosted::call(&self.io, cx, |host| match host.script::<SimProcs>().procs.iter_mut().find(|it| it.id == proc) {
+            Some(found) => Ok(f(found)),
+            None => Err(Refused::NotFound),
+        })
+        .map_err(refuse)
+    }
+
+    /// What the process `proc` is.
+    pub fn inspect(&self, cx: &Cx, proc: ProcId) -> Result<ProcInfo, ProcsError> {
+        self.with_proc(cx, ProcsOp::Inspect, proc, |it| ProcInfo { id: it.id, parent: it.parent, alive: it.alive })
+    }
+
+    /// `signal` sent to the process `proc`.
+    pub fn signal(&self, cx: &Cx, proc: ProcId, signal: Signal) -> Result<(), ProcsError> {
+        self.with_proc(cx, ProcsOp::Signal, proc, |it| {
+            if matches!(signal, Signal::Terminate | Signal::Kill) {
+                it.alive = false;
+            }
+        })?;
+        let _ = self.io.script(|host| host.script::<SimProcs>().signals.push((proc, signal)));
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Procs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Procs({:?})", self.allowed)
+    }
+}
+
+#[cfg(test)]
+mod req;
+
+pub use blaze_core::linked::{Exit, Waited, channel::ChannelError};
+
+/// The authority to start child processes: from [`Spawner::need`].
+#[derive(Clone)]
+pub struct Spawner {
+    #[cfg_attr(not(any(unix, windows)), expect(dead_code, reason = "only Unix and Windows spawners read io"))]
+    io: Io,
+}
+
+impl Spawner {
+    /// The native world's spawner on Unix and Windows; the simulation and other targets refuse it by name.
+    /// Acquire the native child process provider if the host offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        Self::need(io).ok()
+    }
+
+    /// Require a host grant and a native child process provider.
+    pub fn need(io: &Io) -> Result<Spawner, blaze_runtime::io::Missing> {
+        if !io.offered(|it| it.host) {
+            return Err(blaze_runtime::io::Missing { capability: "host" });
+        }
+        #[cfg(any(unix, windows))]
+        {
+            match io.is_sim() {
+                true => Err(blaze_runtime::io::Missing { capability: "spawner" }),
+                false => Ok(Spawner { io: io.clone() }),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = io;
+            Err(blaze_runtime::io::Missing { capability: "spawner" })
+        }
+    }
+}
+
+impl fmt::Debug for Spawner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Spawner")
+    }
+}
+
+// Children started linked to this process (test zygote, run parent): platform-independent
+// value types and traits are shared across all targets; native spawning is Unix-only until
+// Windows linked/served process support lands (issue #1389).
+mod linked;
+#[cfg(target_os = "linux")]
+pub use self::linked::run::{TestSandbox, UNWOUND_FD, UnwoundChannel};
+pub use self::linked::run::{
+    CHILD_FD, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, PollReady,
+    Read, Reaped, Run, RunChild, RunSpec, RunWaited, Served, ServedEnd, Started, Streams, WakePipe, Write,
+    whole_messages,
+};
+#[cfg(any(unix, windows))]
+pub use self::linked::output::{
+    Collect, CollectPlant, Collected, Collector, Got, OutStream, OutputError, OutputFault, OutputOpts, OutputSpec, Part, PartFault,
+    SLICE as OUTPUT_SLICE, Step as CollectStep,
+};
+#[cfg(unix)]
+pub use self::linked::{
+    BorrowedFd, Linked, LinkedSpec,
+    sim_child::{Act, MOST_DELAY, SimChild},
+    sim_term::{OnTerminate, SIGTERM, TermChild},
+};
+/// The run parent's own signals while its program runs (decision D103): SIGINT and SIGQUIT
+/// ignored, SIGTERM forwarded and then the program's end waited for a bounded grace.
+pub use blaze_core::run_signals::{Arrived, GRACE, ParentSignals, Relay, RelayAct, Scripted, SignalError};
+/// A command's own stop and status requests while it works (`blaze engine-check`).
+pub use blaze_core::run_signals::{By, Requests};
+#[cfg(unix)]
+pub use blaze_core::run_signals::{Asked, Held};
+/// Unified DRY command interrupt & cancellation handle across all `blaze` commands (Rule 30).
+pub use blaze_core::interrupt::{
+    CancelToken, ChildPgidGuard, CommandInterrupt, CommandInterruptOpts, EMERGENCY_TTY_RESTORE,
+    FaultReport, ForegroundGuard, InterruptCore, MAX_CHILD_PGIDS, SignalDecision, SignalEvent,
+    SignalMode,
+};
+
+impl Procs {
+    /// Acquire the procs capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        Self::need(io).ok()
+    }
+
+    /// Require the procs capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, blaze_runtime::io::Missing> {
+        if !io.offered(|it| it.host) {
+            return Err(blaze_runtime::io::Missing { capability: "host" });
+        }
+        io.capability(|it| it.procs, Procs::new).ok_or(blaze_runtime::io::Missing { capability: "procs" })
+    }
+}
+
+/// Scripted answers and recorded operations of the simulated procs provider.
+#[derive(Debug, Default)]
+pub struct SimProcs {
+    /// The other processes.
+    pub procs: alloc::vec::Vec<SimProc>,
+    /// Every signal sent, in order.
+    pub signals: alloc::vec::Vec<(ProcId, Signal)>,
+}

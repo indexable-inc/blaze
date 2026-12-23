@@ -499,7 +499,7 @@ fn map_std_leaf(rest: &str) -> (&'static str, String) {
         "collections::HashSet" => ("blaze_hash", "HashSet".to_owned()),
         "collections::BTreeMap" => ("blaze_own", "BTreeMap".to_owned()),
         "collections::BTreeSet" => ("blaze_own", "BTreeSet".to_owned()),
-        "time::Instant" => ("blaze_runtime", "clock::Instant".to_owned()),
+        "time::Instant" => ("blaze_clock", "Instant".to_owned()),
         "sync::Arc" => ("blaze_own", "Arc".to_owned()),
         "rc::Rc" => ("blaze_own", "Rc".to_owned()),
         // In particular, runtime locks have different acquisition and poisoning contracts.
@@ -889,7 +889,7 @@ pub(super) fn rewrite_rust_source_expressions(
                         has_remaining_std = true;
                         continue;
                     }
-                    ("env.get(&blaze_runtime::var!(".to_owned(), "))".to_owned())
+                    ("env.get(&blaze_env::var!(".to_owned(), "))".to_owned())
                 }
                 ("Vec::with_capacity", Some(_)) => {
                     bind_vector(&func);

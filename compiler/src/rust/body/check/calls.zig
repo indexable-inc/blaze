@@ -130,7 +130,7 @@ pub fn alone(q: anytype, d: Def) !bool {
     if (q.kind(d) != .anon_const) return false;
     return switch (q.column(d, .const_context)) {
         .argument, .array_length, .parameter => !try q.enables(d, "generic_const_exprs"),
-        .repeat_count, .condition, .inline_body, .block => false,
+        .repeat_count, .condition, .inline_body, .block, .record_default => false,
     };
 }
 
@@ -900,6 +900,12 @@ fn callUnknown(c: anytype, args: hir.Range(Expr)) anyerror!T {
 }
 
 fn argument(c: anytype, e: Expr, a: Expr, param: T, hint: T) !void {
+    const tracks = @hasField(@TypeOf(c.*), "argument_of");
+    const outer = if (tracks) c.argument_of;
+    if (tracks) c.argument_of = e;
+    defer if (tracks) {
+        c.argument_of = outer;
+    };
     const handled = if (comptime @hasField(@TypeOf(c.*), "keeps")) @import("passing.zig").apply(c, e, a, param, hint) catch |err| if (c.tolerates(err)) true else return err else false;
     if (!handled) try passArgument(c, a, param, hint);
     // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.
@@ -1114,6 +1120,25 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     const receiver = try known(c, try c.expr(x.receiver, null));
     if (receiver == T.err) return callUnknown(c, x.args);
     const sig = try select(c, e, x, receiver);
+    // Receiver lookup selects the declaration. Only retry sites that could
+    // omit fields, and remember the result across retries of the same body.
+    if (comptime @hasField(@TypeOf(c.*), "choices") and @hasDecl(@TypeOf(c.q.*), "source")) {
+        if (c.choices) |choices| {
+            const at = c.b.expr_origins[@backingInt(e)];
+            const target = c.resolution[@backingInt(e)].item.def;
+            if (c.b.editionAt(at).isBlaze() and !target.isMade() and !choices.methods.contains(at.place)) {
+                const parts = c.ts.items(c.ts.get(sig).sig.tys);
+                const partial = for (c.b.list(x.args)) |arg| {
+                    const node = c.b.exprs[@backingInt(arg)];
+                    if (node == .tuple and (node.tuple.labels != .empty or node.tuple.len == 0)) break true;
+                } else false;
+                if (x.args.labels != .empty or ((partial or parts.len > x.args.len + 2) and @import("../../items/methods.zig").hasDefaults(c.q, target))) {
+                    try choices.methods.put(c.a, at.place, target);
+                    return error.RelowerBody;
+                }
+            }
+        }
+    }
     return arguments(c, e, x.args, sig, .{ .receiver = true, .implicit = try given.implicit(c, c.resolution[@backingInt(e)].item.def) }, expected);
 }
 

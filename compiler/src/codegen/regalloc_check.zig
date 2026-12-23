@@ -588,7 +588,7 @@ pub fn For(comptime Isa: type) type {
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    if (!c.own_consts) return c.fail(.wrong_constant, r, NONE, cell);
+                    if (!c.own_consts and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
                 },
                 .addr => blk: {
@@ -599,6 +599,17 @@ pub fn For(comptime Isa: type) type {
             };
             c.seen |= deps;
             return deps;
+        }
+
+        /// SSE2 widens with a zero vector and counts bits with broadcast masks.
+        /// Neither can supply an address or stand in for a missing vector load.
+        fn reductionConstant(c: *const Self, r: u8, bits: u64) bool {
+            if (!c.in.abi.x86 or r < FP or r >= FLAGS or !c.inlineCall(c.first)) return false;
+            return switch (ssa.VectorOp.decode(c.aux[c.first]) orelse return false) {
+                .sum, .vsum_u8x16, .vsum_u32x4 => bits == 0,
+                .vpopcnt128, .vcnt128 => bits == 0 or bits == 0x5555_5555 or bits == 0x3333_3333 or bits == 0x0f0f_0f0f,
+                else => false,
+            };
         }
 
         /// Equal constants are one operand: no code can tell them apart.

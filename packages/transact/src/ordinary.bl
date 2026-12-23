@@ -1,0 +1,158 @@
+#[derive(Clone, Copy)]
+type Bank<'a>(accounts: crate::Map<'a,u64,u64>)
+
+#[derive(Debug, PartialEq, Eq)]
+type Problem { Missing(u64) | Funds(u64) | Overflow | Allocation(own::AllocFailure) }
+
+impl From<own::AllocFailure> for Problem {
+    fn from(move e: own::AllocFailure) -> Self { Self::Allocation(e) }
+}
+
+fn transfer(bank: &mut Bank<'_>, from: u64, to: u64, amount: u64) -> Result<(),Problem> {
+    let left = bank.accounts.get(from).ok_or(Problem::Missing(from))?;
+    if left < amount { return Err(Problem::Funds(left)); }
+    let other = bank.accounts.get(to).ok_or(Problem::Missing(to))?;
+    if from == to { return Ok(()); }
+    let credit = other.checked_add(amount).ok_or(Problem::Overflow)?;
+    let mut accounts = bank.accounts;
+    accounts.insert(from, left - amount)?;
+    accounts.insert(to, credit)?;
+    bank.accounts = accounts;
+    Ok(())
+}
+
+#[test]
+fn bank() {
+    own::testing::with_arena(|arena| {
+        let mut accounts = crate::Map::new(arena);
+        accounts.insert(1, 10).unwrap();
+        accounts.insert(2, 0).unwrap();
+        let mut local = Bank { accounts };
+        let world = crate::World::new(arena);
+        let bank = world.name("bank", local).unwrap();
+        let bank = bank.always_sum("total", |b| b.accounts, 10).unwrap();
+        let mut bank = bank.always("two accounts", |b| b.accounts.len() == 2).unwrap();
+        assert!(matches!(bank.land(|b| b.accounts.insert(3, 0)), Err(crate::LandError::Broken("two accounts"))));
+        assert!(matches!(bank.land(|b| b.accounts.insert(1, 0)), Err(crate::LandError::Broken("total"))));
+        assert_eq!(bank.revision(), 0);
+        transfer(&mut local, 1, 2, 3).unwrap();
+        bank.land(|b| transfer(mut b, 1, 2, 3)).unwrap();
+        assert_eq!(bank.read().accounts.get(1), local.accounts.get(1));
+        let p = bank.preview(|b| transfer(mut b, 1, 2, 3)).unwrap();
+        assert_eq!(p.changes(|b| b.accounts).filter(|c| c.key == 1).count(), 1);
+        assert_eq!(bank.read().accounts.get(1), Some(7));
+        bank.land(|b| transfer(mut b, 1, 2, 6)).unwrap();
+        assert!(matches!(bank.commit(move p), Err(crate::LandError::Body(Problem::Funds(1)))));
+        assert_eq!(bank.read().accounts.get(1), Some(1));
+        bank.undo(1).unwrap();
+        assert_eq!(bank.read().accounts.get(1), Some(7));
+        assert_eq!(bank.at(0).unwrap().accounts.get(1), Some(10));
+        assert_eq!(bank.at(2).unwrap().accounts.get(1), Some(1));
+        assert_eq!(bank.at(3).unwrap().accounts.get(1), Some(7));
+        assert!(bank.at(4).is_none());
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Task(id: u64, priority: u64, owner: Option<u64>)
+
+#[derive(Clone, Copy)]
+type Board<'a>(tasks: crate::Map<'a,u64,Task>)
+
+#[derive(Debug)]
+type Refusal { NothingToDo | Allocation(own::AllocFailure) }
+
+fn take(board: &mut Board<'_>, agent: u64) -> Result<Task,Refusal> {
+    let mut t = board.tasks.values().filter(|t| t.owner.is_none())
+        .min_by_key(|t| t.priority).ok_or(Refusal::NothingToDo)?;
+    t.owner = Some(agent);
+    board.tasks.insert(t.id, t).map_err(Refusal::Allocation)?;
+    Ok(t)
+}
+
+#[test]
+fn board() {
+    own::testing::with_arena(|arena| {
+        let mut tasks = crate::Map::new(arena);
+        for id in 0..50 {
+            tasks.insert(id, Task { id, priority: 50 - id, owner: None }).unwrap();
+        }
+        let world = crate::World::new(arena);
+        let mut board = world.name("board", Board { tasks }).unwrap();
+        let pending = board.preview(|b| take(mut b, 2)).unwrap();
+        assert_eq!(board.land(|b| take(mut b, 1)).unwrap().id, 49);
+        assert_eq!(board.commit(move pending).unwrap().id, 48);
+        assert_eq!(board.read().tasks.get(49).unwrap().owner, Some(1));
+    });
+}
+
+#[test]
+fn independent_names_and_failed_parts() {
+    own::testing::with_arena(|arena| {
+        let world = crate::World::new(arena);
+        let mut accounts = crate::Map::new(arena);
+        accounts.insert(1, 10).unwrap();
+        accounts.insert(2, 0).unwrap();
+        let mut bank = Bank { accounts };
+        let first = world.name("bank", bank).unwrap();
+        let mut second = world.name("bank", bank).unwrap();
+        let p = first.preview(|b| transfer(mut b, 1, 2, 3)).unwrap();
+        second.land(|b| transfer(mut b, 1, 2, 1)).unwrap();
+        assert!(matches!(second.commit(move p), Err(crate::LandError::WrongName)));
+        assert_eq!(second.read().accounts.get(1), Some(9));
+        let result = crate::part(&mut bank, |b| {
+            transfer(mut b, 1, 2, 3)?;
+            transfer(mut b, 1, 2, 10)
+        });
+        assert_eq!(result, Err(Problem::Funds(7)));
+        assert_eq!(bank.accounts.get(1), Some(10));
+    });
+}
+
+#[derive(Clone, Copy)]
+type Shared<'a>(
+    hits: converge::Counter<'a>,
+    log: converge::Log<'a,u64>,
+    seen: converge::Grow<'a,u64>,
+    bag: converge::Bag<'a,u64>,
+    title: converge::Text<'a>,
+    last: converge::Latest<u64>,
+    groups: converge::Map<'a,u64,converge::Counter<'a>>,
+)
+
+#[test]
+fn merge_values_are_ordinary_fields() {
+    own::testing::with_arena(|arena| {
+        let world = crate::World::new(arena);
+        let stamp = converge::Stamp { tick: 1, replica: 1 };
+        let initial = Shared {
+            hits: converge::Counter::new(arena),
+            log: converge::Log::new(arena),
+            seen: converge::Grow::new(arena),
+            bag: converge::Bag::new(arena),
+            title: converge::Text::new(arena),
+            last: converge::Latest { stamp, value: 5 },
+            groups: converge::Map::new(arena),
+        };
+        let mut name = world.name("shared", initial).unwrap();
+        assert!(name.land(|s| s.hits.add(1, 3)).is_ok());
+        name.land(|s| s.log.append(stamp, 5)).unwrap();
+        name.land(|s| s.seen.insert(5)).unwrap();
+        name.land(|s| s.bag.add_item(stamp, 5)).unwrap();
+        assert!(name.land(|s| s.title.insert_after(None, stamp, 'a')).is_ok());
+        name.land(|s| s.groups.put(5, s.hits)).unwrap();
+        let old = name.read();
+        name.land(|s| s.bag.remove(5)).unwrap();
+        assert!(name.land(|s| s.title.erase(stamp)).is_ok());
+        assert_eq!(initial.hits.total(), 0);
+        assert_eq!(old.groups.get(5).unwrap().total(), 3);
+        assert!(old.seen.contains(old.last.value));
+        assert_eq!(old.log.iter().count(), 1);
+        assert_eq!(old.bag.visible().count(), 1);
+        let merged = converge::Merge::joined(&old.bag, &name.read().bag).unwrap();
+        assert_eq!(merged.visible().count(), 0);
+        let mut seen = None;
+        old.title.visit(arena.alloc(), &mut |_, ch| seen = Some(ch)).unwrap();
+        assert_eq!(seen, Some('a'));
+    });
+}

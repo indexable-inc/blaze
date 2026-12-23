@@ -1,10 +1,10 @@
 //! Pure `#![no_std]` Deterministic WAV Encoder (`PCM16` & `IEEE Float32`) and Header Parser.
 //!
-//! Dogfoods [`blaze_runtime::audio::Pcm`] for sample-rate and channel metadata, uses explicit
+//! Dogfoods [`blaze_audio::Pcm`] for sample-rate and channel metadata, uses explicit
 //! [`Alloc`] allocation with zero stored allocators, zero `std::io`, zero `as` casts,
 //! and deterministic IEEE-754 quantization.
 
-use blaze_runtime::audio::Pcm;
+use blaze_audio::Pcm;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::{
@@ -58,7 +58,7 @@ impl WavFormat {
 #[blaze::args]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WavEncodeOpts {
-    /// Sample rate and channel count (`blaze_runtime::audio::Pcm`, default `24_000 Hz` mono).
+    /// Sample rate and channel count (`blaze_audio::Pcm`, default `24_000 Hz` mono).
     pub pcm: Pcm = Pcm { rate: 24_000, channels: 1 },
     /// Sample encoding format (`WavFormat::Pcm16` or `WavFormat::Float32`).
     pub format: WavFormat = WavFormat::Pcm16,

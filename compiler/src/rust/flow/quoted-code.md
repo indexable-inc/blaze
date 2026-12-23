@@ -26,7 +26,7 @@ EXPR   = (int DIGITS TYPE) | (int -DIGITS TYPE) | (float "TEXT" TYPE) | (bool tr
        | (not EXPR) | (neg EXPR) | (OP EXPR EXPR) | (and EXPR EXPR) | (or EXPR EXPR)
        | (if EXPR EXPR EXPR) | (call K "PATH" (ROW) EXPR*) | (opaque "WHY" (ROW))
        | (word K EXPR*)
-ROW    = panic? alloc? block? diverge? io? suspend? positions? unbounded? state?
+ROW    = panic? alloc? block? diverge? io? suspend? positions? unbounded? state? given?
 OP     = add sub mul div rem bitand bitor bitxor shl shr eq ne lt le gt ge
 ```
 
@@ -38,7 +38,8 @@ OP     = add sub mul div rem bitand bitor bitxor shl shr eq ne lt le gt ge
   A library can also write `word` to call function item or closure K in the tuple `P::Words`.
 - Rows list inferred effects of this instance in enum order, e.g. `()` or `(panic alloc)`.
   A cycle contributes `diverge unbounded`. An opaque expression joins its parts' effects.
-  Unknown effects include every word, including calls through `dyn` or pointers without a row.
+  A call through a `dyn` or a pointer without a row is `given`: it can do anything that its maker
+  let it do. Unknown effects include every word.
 - `PATH` is the definition's path as `type_name` prints it, without generic arguments. A trait's
   method is named by the trait, not by the impl.
 - Omit borrows, built-in dereferences, parentheses and blocks containing only a tail.
@@ -60,4 +61,4 @@ gives `bad_code` at the intrinsic with the reason and byte position in `TEXT`.
 For `a && b` and `.where(a).where(b)`, the library may move b before a when b's row is
 within `{alloc}` and a's within `{alloc panic diverge unbounded}`. Then b may run on more
 rows, so it must not panic, loop or touch anything. The library may run a on fewer rows,
-so its panic may never happen. `positions`, `state`, `io`, `block` and `suspend` forbid both.
+so its panic may never happen. `positions`, `state`, `io`, `block`, `suspend` and `given` forbid both.

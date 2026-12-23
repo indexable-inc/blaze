@@ -1,6 +1,8 @@
 const std = @import("std");
-pub const Effect = enum(u4) { panic, alloc, block, diverge, io, @"suspend", positions, unbounded, state };
-pub const Row = u9;
+pub const Effect = enum(u4) { panic, alloc, block, diverge, io, @"suspend", positions, unbounded, state, given };
+/// `given`: a call through a pointer or a `dyn`. It can do what that was made to do, which counts where it was made.
+/// Who moves, merges, remembers or skips calls must take it for anything.
+pub const Row = u10;
 pub const all = std.math.maxInt(Row);
 pub fn bit(e: Effect) Row {
     return @as(Row, 1) << @backingInt(e);

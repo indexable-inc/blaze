@@ -1,0 +1,42 @@
+//! The whole network as a capability a `main` names (D104 B1 piece 2, step 0; decided by the
+//! coordinator 2026-11-16, port27/d104-b1-entries.md): a program that learns where it connects
+//! only at run time (the `blaze` command's cache origin, from `--origin`) takes `Network` in its
+//! signature and narrows it ITSELF, handing down only the narrowed [`Net`]: narrowing in code is
+//! the capability way. A program whose endpoint is known when it is written takes a scoped
+//! [`Net`] instead (`--grant api=host:443`, or the attribute's default).
+//!
+//! `Network` is not a `Net`: it opens no connection itself, so nothing below the entry reaches
+//! an endpoint nobody narrowed to. Its whole grant uses the offer name `net` in
+//! `Offers::NAMES`. Ordinary starts use the process's world and run specs require
+//! `--grant <name>=whole`.
+
+use crate::{Addr, Net};
+
+/// Every endpoint, to connect to or listen on, until narrowed.
+pub struct Network {
+    net: Net,
+}
+
+impl Network {
+    /// Connects only to `at`, and listens nowhere: what the program hands down.
+    pub fn connect_only(&self, at: &Addr) -> Net {
+        self.net.connect_only(at)
+    }
+
+    /// Listens only on `at`, and connects nowhere.
+    pub fn listen_only(&self, at: &Addr) -> Net {
+        self.net.listen_only(at)
+    }
+}
+
+impl Network {
+    /// Acquire the network capability if this world offers it.
+    pub fn of(io: &blaze_runtime::io::Io) -> Option<Self> {
+        Net::of(io).map(|net| Network { net })
+    }
+
+    /// Require the network capability, naming the missing offer on failure.
+    pub fn need(io: &blaze_runtime::io::Io) -> Result<Self, blaze_runtime::io::Missing> {
+        Self::of(io).ok_or(blaze_runtime::io::Missing { capability: "net" })
+    }
+}

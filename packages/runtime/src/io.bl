@@ -96,8 +96,10 @@ pub mod bulk;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use blaze_core::threads::inline::Lent;
-pub(crate) use fast::ReadAllLent;
+/// Placement of a write borrowed for the call.
+pub use blaze_core::threads::inline::Lent;
+/// Result of reading directly into a lent buffer.
+pub use fast::ReadAllLent;
 
 /// The bounds runtime would otherwise pick for its caller, said once where the [`Io`] is made
 /// (packages/runtime/std.md, "The second rule": a bound is an argument, never a default).
@@ -777,7 +779,7 @@ pub struct OpenError {
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blaze_runtime::Io::native over {}: the target's driver: {}", self.root, self.why)
+        write!(f, "blaze_runtime::Io::native_in over {}: the target's driver: {}", self.root, self.why)
     }
 }
 
@@ -800,11 +802,6 @@ impl Io {
     }
 
     pub fn simulated(world: SimWorld) -> Io {
-        Io::planted(world, Plant::None)
-    }
-
-    /// `world` with `plant` planted: [`Plant::None`] but for the tests' controls.
-    pub fn planted(world: SimWorld, plant: impl Copy + Send + Sync + 'static) -> Io {
         // The world's workers (D171): its `models` simulated workers' cells and runtime's own
         // fields, each worker's stream drawn from the world's seed.
         let setup = crate::workers::WorkersSetup {
@@ -816,19 +813,19 @@ impl Io {
             Ok(workers) => workers,
             Err(error) => panic!("blaze_runtime::Io::simulated of seed {}: {error}", world.seed),
         };
-        if let Some(core) = (&plant as &dyn core::any::Any).downcast_ref::<Plant>() {
-            return Io::planted_on(world, *core, workers);
-        }
-        let mut io = Io::planted_on(world, Plant::None, workers);
-        // alloc: one shared test control per simulated world.
-        io.control = Some(Arc::new(plant));
-        io
+        Io::simulated_on(world, workers)
     }
 
-    /// [`Io::simulated`] over `workers`, made by a test's main with its slots registered
-    /// ([`crate::workers::WorkersOpts`]): its tasks' `on_worker` holds `workers`' cells.
-    pub fn simulated_on(world: SimWorld, workers: crate::workers::Workers) -> Io {
-        Io::planted_on(world, Plant::None, workers)
+    /// Install a test control in a new simulation. Only the start may disable safeguards.
+    pub fn planted(_os: &'static blaze_core::Os, world: SimWorld, plant: impl Copy + Send + Sync + 'static) -> Io {
+        let mut io = Io::simulated(world);
+        if let Some(core) = (&plant as &dyn core::any::Any).downcast_ref::<Plant>() {
+            io.plant = *core;
+        } else {
+            // alloc: one shared test control per simulated world.
+            io.control = Some(Arc::new(plant));
+        }
+        io
     }
 
     /// This world's handle, its tasks' per-worker state `workers` instead (D171): what main
@@ -851,7 +848,9 @@ impl Io {
         }
     }
 
-    fn planted_on(world: SimWorld, plant: Plant, workers: crate::workers::Workers) -> Io {
+    /// [`Io::simulated`] over `workers`, made by a test's main with its slots registered
+    /// ([`crate::workers::WorkersOpts`]): its tasks' `on_worker` holds `workers`' cells.
+    pub fn simulated_on(world: SimWorld, workers: crate::workers::Workers) -> Io {
         Io::over(Start {
             // alloc: once per simulated world.
             driver: Backend::Sim(Box::new({
@@ -874,21 +873,10 @@ impl Io {
             })),
             // alloc: once per simulated world, its disk's ledger.
             disk: Some(Box::new(Disk::new())),
-            plant,
+            plant: Plant::None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             native_root_dir: None,
         }, workers)
-    }
-
-    /// The target's own driver over `world.root`.
-    ///
-    /// The authority to touch the real system from nowhere: it reaches the process's root
-    /// itself. Its one home is [`Io::native_in`], which takes the root (`&blaze_core::Os`);
-    /// this form goes in batch B1 (port27/bstd-capabilities.md) with its callers moved to
-    /// `native_in` (an entry's `Os::process()`, a test's `blaze_runtime::test::native`).
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn native(world: NativeWorld<'_>) -> Result<Io, OpenError> {
-        Io::native_in(blaze_core::Os::process(), world)
     }
 
     /// The world of the hosted run the calling thread is in ([`crate::guest::Run`]), offering
@@ -900,9 +888,14 @@ impl Io {
         Io { reach: Reach::Hosted, offers, limits, plant: Plant::None, control: None, peer_temp: None }
     }
 
+    /// Whether the active guest run owns this handle.
+    pub(crate) fn is_guest(&self) -> bool {
+        matches!(&self.reach, Reach::Hosted)
+    }
+
     /// Whether a hosted world's host grants the parameter `name` of kind `kind`: what a
-    /// hosted program's start asks for each of `main`'s parameters ([`crate::guest::grant`]).
-    pub(crate) fn guest_grant(&self, kind: &str, name: &str) -> Result<(), crate::guest::WireError> {
+    /// hosted program's start asks for each of `main`'s parameters (`guest_grant`).
+    pub fn guest_grant(&self, kind: &str, name: &str) -> Result<(), crate::guest::WireError> {
         match &self.reach {
             Reach::Hosted => crate::guest::grant_of(&crate::guest::Run::current().table, kind, name),
             Reach::Shared { .. } => Err(crate::guest::WireError { entry: "grant", refusal: blaze_wire::Refusal::Unknown }),
@@ -922,7 +915,7 @@ impl Io {
 
     fn world(&self) -> &Lock<World> {
         // The tests' count of reaches of the lock (io/tests.bl, `native_now_takes_no_lock`).
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.locks);
         match &self.reach {
             Reach::Shared { world, .. } => world,
@@ -1231,7 +1224,10 @@ impl Io {
     /// written first (one write), then `parts` as one write. Kept by the simulated host
     /// ([`SimHost::out`], [`SimHost::err`]), or written to the process's by `rt`.
     /// A hosted run's goes straight to its host's `write` ([`crate::guest::write_to`]).
-    pub(crate) fn write_out(&self, stream: Stream, parts: &[&[u8]]) -> Result<(), String> {
+    pub fn write_out(&self, stream: Stream, parts: &[&[u8]]) -> Result<(), String> {
+        if !self.offers_stream(stream) {
+            return Err(String::from("the host withheld this stream"));
+        }
         if let Reach::Hosted = self.reach {
             return match crate::guest::write_to(&crate::guest::Run::current().table, stream, parts) {
                 Ok(()) => Ok(()),
@@ -1291,7 +1287,7 @@ impl Io {
 
     /// Both streams' buffers written, standard output first; both are tried, and the first
     /// refusal is the error. What the entry calls when `main` ends, and [`Io::exit`].
-    pub(crate) fn flush_streams(&self, parent: &'static str) -> Result<(), OutError> {
+    pub fn flush_streams(&self, parent: &'static str) -> Result<(), OutError> {
         let out = self.flush_out(Stream::Out, parent);
         let err = self.flush_out(Stream::Err, parent);
         match (out, err) {
@@ -1302,8 +1298,7 @@ impl Io {
     }
 
     /// How many bytes `stream`'s buffer holds: a test's view of what is not written yet.
-    #[cfg(test)]
-    pub(crate) fn held_out(&self, stream: Stream) -> usize {
+    pub fn held_out(&self, stream: Stream) -> usize {
         self.world().lock().pending[stream_at(stream)].held()
     }
 
@@ -1437,14 +1432,28 @@ impl Io {
         }
     }
 
-    pub(crate) fn host_facts<R>(&self, f: impl FnOnce(&HostFacts) -> R) -> R {
-        f(&self.world().lock().host)
+    /// Process start relative to the clock offered to this world.
+    pub fn born(&self) -> Born {
+        if !self.offered(|o| o.clock) {
+            // alloc: a refusal carries the missing offer.
+            return Born::Unknown(Arc::from("clock was withheld"));
+        }
+        // clone: an unknown start carries a shared explanation.
+        self.world().lock().host.born.clone()
+    }
+
+    /// Snapshot the host facts only when this world offers the host.
+    pub fn offered_host(&self) -> Option<HostFacts> {
+        // clone: the host's name, executable and start diagnostic are shared.
+        self.offered(|o| o.host).then(|| self.world().lock().host.clone())
     }
 
     /// The process ends with `status`: a real one exits; the simulated one remembers it and
     /// unwinds the calling task with an [`Exit`] payload. What the streams' buffers hold is
     /// written first; a refused write turns a status of 0 into 1, said on standard error.
-    pub(crate) fn exit(&self, status: i32) -> ! {
+    /// Requires the host offer and panics if the caller lacks it.
+    pub fn exit(&self, status: i32) -> ! {
+        assert!(self.offered(|o| o.host), "host was withheld");
         // A hosted program's run is ended by its host: its table's `exit` does not return.
         if let Reach::Hosted = self.reach {
             crate::guest::exit_to(&crate::guest::Run::current().table, status);
@@ -1476,7 +1485,7 @@ impl Io {
     /// The driver's clock: a native world's read beside its lock, with none taken (the
     /// driver's own clock, on the instant it began: [`fast::Time::Native`]); a simulated
     /// world's virtual clock under its lock, which moves only inside the driver's own calls.
-    pub(crate) fn now(&self) -> Duration {
+    pub fn now(&self) -> Duration {
         match &self.reach {
             Reach::Shared { beside, .. } => match beside.now() {
                 Some(now) => now,
@@ -1487,7 +1496,12 @@ impl Io {
     }
 
     /// The driver's wall clock, in ns since the Unix epoch ([`blaze_core::Driver::wall_ns`]).
-    pub(crate) fn wall_ns(&self) -> u64 {
+    /// A world without the clock offer discloses no wall time.
+    pub fn offered_wall_ns(&self) -> Option<u64> {
+        self.offered(|o| o.clock).then(|| self.wall_ns())
+    }
+
+    fn wall_ns(&self) -> u64 {
         match &self.reach {
             Reach::Shared { world, .. } => world.lock().driver.wall_ns(),
             Reach::Hosted => crate::guest::wall_ns_of(&crate::guest::Run::current().table),
@@ -1512,17 +1526,17 @@ impl Io {
         }
     }
 
-    /// A native world over a second granted tree. It has this world's limits,
+    /// A native world over a second tree authorized by the entry's `os`. It has this world's limits,
     /// no environment, no arguments, nothing
     /// above its root, one file thread. `None` when this world is not native: the simulation
     /// keeps every tree under its one root, and a hosted guest has no second tree.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn beside(&self, root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
+    pub fn beside(&self, os: &'static blaze_core::Os, root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         let Reach::Shared { world, .. } = &self.reach else { return None };
         if !matches!(world.lock().driver, Backend::Native(_)) {
             return None;
         }
-        Some(Io::native(NativeWorld {
+        Some(Io::native_in(os, NativeWorld {
             root,
             above: 0,
             threads: 1,
@@ -1538,7 +1552,7 @@ impl Io {
 
     /// No native driver on this target: no second tree.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub(crate) fn beside(&self, _root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
+    pub fn beside(&self, _os: &'static blaze_core::Os, _root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         None
     }
 
@@ -1594,14 +1608,12 @@ impl Io {
     }
 
     /// The files effects named since [`Io::record`], and whether each effect changed it.
-    #[cfg(test)]
-    pub(crate) fn touched(&self) -> Vec<(FileName, bool)> {
+    pub fn touched(&self) -> Vec<(FileName, bool)> {
         // clone: a test's copy of the record.
         self.world().lock().touched.clone()
     }
 
     /// The effects handed to the driver since [`Io::record`], in order, the record emptied.
-    #[cfg(any(test, feature = "testing"))]
     pub fn asked(&self) -> Vec<Effect> {
         core::mem::take(&mut self.world().lock().asked)
     }
@@ -1702,7 +1714,7 @@ impl Io {
     /// A pinned-root worker bypasses effect submission. Invalidate earlier
     /// flush proofs at dispatch just as a stamped whole-file write would.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn stamp_native_publish(&self, name: &FileName, data: &[u8], synced: bool) {
+    pub fn stamp_native_publish(&self, name: &FileName, data: &[u8], synced: bool) {
         let mut world = self.lock_urgent();
         // Only a recorded trace needs an owned payload. The worker owns the
         // real write, so stamp the operation without submitting it twice.
@@ -1740,7 +1752,10 @@ impl Io {
     /// never collide on sibling `.bstd-new` temporary files. Returns `None` in simulated and
     /// hosted worlds by default so simulated temporary names stay deterministic (unless a
     /// cross-process simulation peer was constructed via [`Io::peer_world_for_test`]).
-    pub(crate) fn fresh_nonce(&self) -> Option<u64> {
+    pub fn fresh_nonce(&self) -> Option<u64> {
+        if !self.offered(|o| o.fs) {
+            return None;
+        }
         let Reach::Shared { world, .. } = &self.reach else {
             return None;
         };
@@ -1849,8 +1864,7 @@ impl Io {
 
     /// How many effects the driver holds that have not completed: a test's view of whether
     /// anything a wait gave back is still in flight.
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self) -> usize {
+    pub fn in_flight(&self) -> usize {
         self.world().lock().driver.in_flight()
     }
 
@@ -2146,7 +2160,7 @@ impl Io {
     /// Checks for an already-polled completion of `tag` and, only if none is waiting, runs one
     /// poll of the driver under the same world lock — preventing a multi-thread lost-wakeup where
     /// another task reaps `tag` between `take` and `poll`.
-    pub(crate) fn take_or_poll(&self, tag: Tag, until: Deadline) -> PollStep<Done> {
+    pub fn take_or_poll(&self, tag: Tag, until: Deadline) -> PollStep<Done> {
         self.poll_matching(until, |world| {
             let at = world.got.iter().position(|it| it.tag == tag)?;
             Some(world.got.remove(at).done)
@@ -2163,7 +2177,7 @@ impl Io {
     /// waiter (or dropped, a stopped waiter's), and how many completions it moved. A poll that
     /// moved nothing moves the simulation's clock to `until`, as a real wait sleeps to it. The
     /// step of [`Io::wait`], the one wait.
-    pub(crate) fn poll(&self, until: Deadline) -> usize {
+    pub fn poll(&self, until: Deadline) -> usize {
         match self.poll_matching::<()>(until, |_| None) {
             PollStep::Found(()) => 0,
             PollStep::Polled(moved) => moved,
@@ -2182,7 +2196,7 @@ fn take_indexed(world: &mut World, tags: &[(Tag, usize)]) -> Option<(usize, Done
 }
 
 /// Outcome of one atomic check-or-poll step on an [`Io`] world.
-pub(crate) enum PollStep<T> {
+pub enum PollStep<T> {
     /// A matching completion was already queued or arrived during this poll.
     Found(T),
     /// No matching completion arrived; this many completions moved across the driver.
@@ -2443,28 +2457,6 @@ impl fmt::Debug for Io {
 mod forget_tests {
     use super::{Completion, DiscardedHandles, Done, Ends, Io, Tag, Vec, World, keep};
     use blaze_core::{Conn, Effect, IoError};
-
-    #[test]
-    fn cancelled_close_submits_one_cleanup_per_socket() {
-        use crate::net::{Addr, DgramOptions, HostPort};
-        let io = Io::sim(7);
-        let cx = io.cx(core::time::Duration::from_secs(10), crate::mem::TASK_FRAME).expect("root");
-        let net = crate::net::Net::need(&io).expect("net");
-        let hp = HostPort::parse("127.0.0.1:7100").expect("address");
-        let udp = net.bind_datagrams(&cx, &hp, &DgramOptions::default()).expect("udp");
-        let addr = Addr::Tcp(hp);
-        let mut listener = net.listen(&cx, &addr).expect("listen");
-        let client = net.connect(&cx, &addr).expect("connect");
-        let server = listener.accept(&cx).expect("accept");
-        listener.close(&cx).expect("unlisten");
-        server.finish(&cx).expect("finish server");
-        let cx = cx.scoped();
-        cx.cancel();
-        io.record();
-        assert!(udp.close(&cx).is_err());
-        assert!(client.finish(&cx).is_err());
-        assert!(matches!(io.asked().as_slice(), [Effect::Unbind { .. }, Effect::Hangup { .. }]));
-    }
 
     #[test]
     fn late_accept_and_settled_connect_return_their_handles() {

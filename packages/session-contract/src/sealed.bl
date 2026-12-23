@@ -1,7 +1,7 @@
 use super::*;
-sealed struct Secret {
+sealed type Secret(
     token: u64,
-}
+)
 
 #[test]
 fn private_fields_are_only_counted() {

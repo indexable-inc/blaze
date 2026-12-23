@@ -1,0 +1,319 @@
+//! Tests for the greenfield `runtime` upgrades:
+//! - Lock-free trace fast-path (`Limits::QUIET` & full-trace `TraceGate`)
+//! - `Cx::scratch` RAII temporary frame rewind
+//! - `Bytes::with_capacity_in`, `capacity`, `as_mut_slice`
+//! - Zero-alloc `Pending<'buf, C>` (`File::{read_into, write_from}`, `Conn::send_vectored`)
+//! - `Resolver::{lookup, lookup_into}` via `Effect::Resolve` and `SimHost::names`
+//! - Cancellation-aware `Lock::lock(cx)`, `read_lock(cx)`, `write_lock(cx)`
+//! - Linear group-commit file transactions (`Dir::txn`)
+
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use super::{path, root, world};
+use blaze_stop::Stopped;
+use blaze_runtime::{
+    Plant,
+    io::{Io, Limits, SimWorld},
+    mem::{Bytes, TASK_FRAME},
+    sync::{Lock, RwLock, read_lock, write_lock},
+};
+use blaze_net::{Addr, HostPort};
+use blaze_file_system::{Content, Unsynced};
+
+#[test]
+fn quiet_limits_and_full_trace_gate_count_drops_without_losing_accuracy() {
+    // 1. Limits::QUIET records nothing and reports 0 dropped / 0 records.
+    let quiet = Io::simulated(SimWorld::new(1, Limits::QUIET));
+    let qcx = root(&quiet);
+    for _ in 0..32 {
+        let s = qcx.span("hot");
+        s.event("tick");
+    }
+    quiet.trace(|t| {
+        assert_eq!(t.records().len(), 0);
+        assert_eq!(t.dropped(), 0);
+    });
+
+    // 2. Small `trace_most` fills up, closes the lock-free `TraceGate`, and folds exact drops.
+    let small = Io::simulated(SimWorld::new(2, Limits { trace_most: 2, ..Limits::USUAL }));
+    let scx = root(&small);
+    // 1 root span ("main") + 10 events = 11 total records: 2 kept, 9 dropped via TraceGate.
+    for _ in 0..10 {
+        scx.event("ping");
+    }
+    small.trace(|t| {
+        assert_eq!(t.records().len(), 2);
+        assert_eq!(t.dropped(), 9);
+    });
+    // A second trace read sees the folded total without double-counting.
+    small.trace(|t| {
+        assert_eq!(t.records().len(), 2);
+        assert_eq!(t.dropped(), 9);
+    });
+}
+
+#[test]
+fn cx_scratch_allocates_in_local_frame_and_inherits_cancellation() {
+    let io = world(3, Plant::None);
+    let cx = root(&io);
+    let sum = cx
+        .scratch(64 * 1024, |scx| {
+            let mut buf = Bytes::with_capacity_in(scx.frame(), "test.scratch", 128).expect("capacity fits");
+            assert!(buf.capacity() >= 128);
+            buf.try_extend(b"hello world").expect("fits in scratch");
+            buf.as_mut_slice()[0] = b'H';
+            assert_eq!(buf.as_slice(), b"Hello world");
+            buf.clear();
+            assert_eq!(buf.len(), 0);
+            assert!(buf.capacity() >= 128);
+            42usize
+        })
+        .expect("scratch succeeds");
+    assert_eq!(sum, 42);
+
+    // Scratch inside a cancelled scope returns `Stopped::Cancelled` without running `f`.
+    let mut ran = false;
+    let outcome = cx.scope_with(|s| {
+        s.cancel();
+        let t = s.may_overlap("cancelled-scratch", TASK_FRAME, |tcx| {
+            let res = tcx.scratch(16 * 1024, |_| {
+                ran = true;
+            });
+            assert!(matches!(res, Err(Stopped::Cancelled { .. })), "expected Cancelled, got {res:?}");
+            Ok::<_, std::convert::Infallible>(())
+        });
+        let _ = t.join(s.cx());
+    });
+    assert!(outcome.is_ok());
+    assert!(!ran, "scratch closure must not run when cx is already cancelled");
+}
+
+#[test]
+fn rwlock_respects_deadlines_and_locks_wake_promptly_on_cancellation() {
+    let io = world(6, Plant::None);
+    let cx = root(&io);
+
+    // 1. `read_lock` and `write_lock` respect finite deadlines.
+    let rw = RwLock::new("test.rw", 10u32);
+    {
+        let _w = write_lock(&rw, &cx).expect("uncontended write lock");
+        let brief = cx.until(blaze_clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
+        assert!(matches!(read_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
+        assert!(matches!(write_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
+    }
+    {
+        let _r = read_lock(&rw, &cx).expect("uncontended read lock");
+        let _r2 = read_lock(&rw, &cx).expect("concurrent readers allowed");
+        let brief = cx.until(blaze_clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
+        assert!(matches!(write_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
+    }
+
+    // 2. Mid-wait cancellation on a held `Lock` and `RwLock` wakes promptly on a real worker
+    // pool instead of waiting for the 30s deadline.
+    let dir = std::env::temp_dir().join(format!("runtime-upgrades-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let native = blaze_runtime::test::native(&dir).expect("native io");
+
+    let lock = Arc::new(Lock::new("test.cancel.lock", 0u32));
+    let rw_arc = Arc::new(RwLock::new("test.cancel.rw", 0u32));
+    let _held_lock = lock.try_lock().expect("hold lock");
+    let _held_rw = rw_arc.try_write().expect("hold rw");
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let lock_res = Arc::new(Lock::new("test.result", None::<Stopped>));
+    let rw_res = Arc::new(Lock::new("test.rw.result", None::<Stopped>));
+
+    let elapsed = native.with_test_workers(NonZeroU32::new(3).expect("3 workers"), |ncx| {
+        let scope = ncx.scope();
+        let l1 = Arc::clone(&lock);
+        let r1 = Arc::clone(&lock_res);
+        let e1 = Arc::clone(&entered);
+        let t_lock = scope.may_overlap("wait-lock", TASK_FRAME, move |tcx| {
+            e1.store(true, Ordering::Release);
+            let res = l1.lock(tcx).err();
+            if let Some(mut g) = r1.try_lock() {
+                *g = res;
+            }
+            Ok::<_, std::convert::Infallible>(())
+        });
+
+        let rw2 = Arc::clone(&rw_arc);
+        let r2 = Arc::clone(&rw_res);
+        let t_rw = scope.may_overlap("wait-rw", TASK_FRAME, move |tcx| {
+            let res = read_lock(&rw2, tcx).err();
+            if let Some(mut g) = r2.try_lock() {
+                *g = res;
+            }
+            Ok::<_, std::convert::Infallible>(())
+        });
+
+        // Wait briefly so the worker tasks enter their lock waits, then cancel the scope.
+        let deadline_spin = Instant::now() + Duration::from_millis(500);
+        while !entered.load(Ordering::Acquire) && Instant::now() < deadline_spin {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let cancel_at = Instant::now();
+        scope.cancel();
+
+        let _ = t_lock.join(ncx);
+        let _ = t_rw.join(ncx);
+        let _ = scope.join(ncx);
+        cancel_at.elapsed()
+    });
+
+    drop(native);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(elapsed < Duration::from_secs(2), "cancellation took too long: {elapsed:?}");
+    assert!(
+        matches!(lock_res.try_lock().and_then(|g| g.clone()), Some(Stopped::Cancelled { .. })),
+        "Lock::lock must wake with Stopped::Cancelled"
+    );
+    assert!(
+        matches!(rw_res.try_lock().and_then(|g| g.clone()), Some(Stopped::Cancelled { .. })),
+        "read_lock must wake with Stopped::Cancelled"
+    );
+}
+
+#[test]
+fn net_connect_with_and_open_native_quiet_limits() {
+    use blaze_net::{Ask, Linger, Tcp, TcpOptions};
+
+    let io = world(10, Plant::None);
+    let cx = root(&io);
+    let net = blaze_net::Net::need(&io).expect("net");
+    let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9092).expect("valid host:port"));
+    let opts = Tcp::new(TcpOptions { linger: Ask::WhereAvailable(Linger::Reset), ..TcpOptions::DEFAULT });
+
+    let mut listener = match net.listen_with(&cx, &addr, opts.clone()) {
+        Ok(l) => l,
+        Err(e) => panic!("listen_with: {e}"),
+    };
+    let client = match net.connect_with(&cx, &addr, opts) {
+        Ok(c) => c,
+        Err(e) => panic!("connect_with: {e}"),
+    };
+    let server = match listener.accept(&cx) {
+        Ok(s) => s,
+        Err(e) => panic!("accept: {e}"),
+    };
+    let _ = client.finish(&cx);
+    let _ = server.finish(&cx);
+    let _ = listener.close(&cx);
+
+    // `open_native` uses `Limits::QUIET` by default and `Limits::USUAL` when `BLAZE_TRACE=1`.
+    let dir = std::env::temp_dir().join(format!("runtime-upgrades-limits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let quiet = blaze_runtime::rt::open_native_heap(
+        blaze_core::testing::os(),
+        blaze_args::ArgList::given(Vec::new()),
+        blaze_env::Vars::given(Vec::new()),
+        &dir,
+        0,
+        blaze_runtime::mem::Heap::of(blaze_own::testing::heap()),
+    )
+    .expect("quiet native world");
+    assert_eq!(quiet.limits().trace_most, 0);
+
+    let traced = blaze_runtime::rt::open_native_heap(
+        blaze_core::testing::os(),
+        blaze_args::ArgList::given(Vec::new()),
+        blaze_env::Vars::given(vec![("BLAZE_TRACE".to_owned(), "1".to_owned())]),
+        &dir,
+        0,
+        blaze_runtime::mem::Heap::of(blaze_own::testing::heap()),
+    )
+    .expect("traced native world");
+    assert_eq!(traced.limits().trace_most, Limits::USUAL.trace_most);
+
+    drop((quiet, traced));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_wait_set_multiplexes_n_ops_and_conn_recv_skips_zero_fill() {
+    use blaze_runtime::pending::WaitSet;
+
+    let io = world(13, Plant::None);
+    let cx = root(&io);
+    let dir = blaze_file_system::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
+
+    // 1. Seed 12 files, open them read-only, push 12 `File::read_into` ops into ONE `WaitSet`.
+    let mut txn = dir.txn();
+    let mut files = Vec::with_capacity(12);
+    for i in 0..12usize {
+        let p = path(&format!("w{i:02}"));
+        let body = format!("waitset-item-{i:02}");
+        txn.publish(&cx, &p, Content::bytes(body.as_bytes())).expect("stage");
+    }
+    txn.commit_unsynced(&cx, Unsynced::No).expect("commit");
+    let ro = dir.read_only();
+    for i in 0..12usize {
+        files.push(ro.open(&cx, &path(&format!("w{i:02}"))).expect("open"));
+    }
+    let mut bufs: Vec<[u8; 32]> = vec![[0u8; 32]; 12];
+    let mut got_len = vec![None::<usize>; 12];
+    {
+        let mut set = WaitSet::new(&cx);
+        for (i, (file, buf)) in files.iter().zip(bufs.iter_mut()).enumerate() {
+            if let Err((stopped, pending)) = set.push(i, file.read_into(buf, 0)) {
+                let _ = pending.wait(&cx);
+                panic!("waitset push failed: {stopped:?}");
+            }
+        }
+        assert_eq!(set.len(), 12);
+        // Pull first 4 via `next`, drain remaining 8 via `drain`.
+        for _ in 0..4 {
+            let (id, res) = set.next(&cx).expect("non-empty").expect("ok");
+            got_len[id] = Some(res.expect("read ok"));
+        }
+        assert_eq!(set.len(), 8);
+        set.drain(&cx, |id, res| {
+            got_len[id] = Some(res.expect("drain read ok"));
+        })
+        .expect("drain succeeds");
+    }
+    for i in 0..12usize {
+        let n = got_len[i].expect("every id completed");
+        let want = format!("waitset-item-{i:02}");
+        assert_eq!(&bufs[i][..n], want.as_bytes());
+    }
+
+    // 2. Verify `Conn::recv` (zero-memset path) round-trips with exact byte budget refund.
+    let net = blaze_net::Net::need(&io).expect("net").limit(64);
+    let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9093).expect("addr"));
+    let mut listener = match net.listen(&cx, &addr) {
+        Ok(l) => l,
+        Err(e) => panic!("listen: {e}"),
+    };
+    let client = match net.connect(&cx, &addr) {
+        Ok(c) => c,
+        Err(e) => panic!("connect: {e}"),
+    };
+    let server = match listener.accept(&cx) {
+        Ok(s) => s,
+        Err(e) => panic!("accept: {e}"),
+    };
+    client.send_vectored(&cx, &[b"hello-", b"recv"]).expect("send");
+    let mut into = cx.bytes();
+    let n = server.recv(&cx, 32, &mut into).expect("recv");
+    assert_eq!(n, 10);
+    assert_eq!(into.as_slice(), b"hello-recv");
+    // 64 total budget - 10 sent - 10 received = 44 remaining (unused 22 refunded accurately!).
+    assert_eq!(net.limit_left(), Some(44));
+    let _ = client.finish(&cx);
+    let _ = server.finish(&cx);
+    let _ = listener.close(&cx);
+}
+
+
+
+

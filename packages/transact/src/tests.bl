@@ -1,0 +1,345 @@
+type Table = crate::fixtures::Table;
+type Work<'a> = crate::fixtures::Work<'a>;
+type Input = crate::fixtures::Input;
+type Error = crate::fixtures::Failure;
+type Problem = crate::fixtures::Problem;
+type Question = crate::fixtures::Question;
+type Name<'a> = crate::Name<'a,Table>;
+
+fn empty() -> Table { Table::new([None; 8]) }
+
+fn set(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
+    tx.put(k, Some(v))
+}
+
+fn reserve(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
+    if tx.query(Question::Equal(v))?.iter().any(Option::is_some) {
+        return Err(Error::Rejected(Problem::Taken));
+    }
+    tx.put(k, Some(v))
+}
+
+#[test]
+fn a_name_taken_twice_at_once() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
+    let first = main.preview(reserve, (1, 0, 4)).unwrap();
+    assert!(main.log().is_empty());
+    assert!(main.land(reserve, (2, 0, 4)).is_ok());
+    assert!(matches!(main.commit(first), Err(Error::Rejected(Problem::Taken))));
+    assert_eq!(main.read().rows()[1], None);
+}
+
+#[test]
+fn no_caller_is_an_answer() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut table = Table::new([Some(1), None, None, None, None, None, None, None]);
+    table.calls[5] = Some(0);
+    let mut main = Name::new(1, table, arena.arena());
+    let p = main.preview(crate::fixtures::move_function, (0, 0, 2)).unwrap();
+    assert!(main.land(set, (6, 0, 3)).is_ok());
+    let i = main.commit(p).unwrap();
+    assert!(!main.log().get(i).unwrap().retried());
+    let q = main.preview(crate::fixtures::move_function, (0, 0, 7)).unwrap();
+    assert!(main.land(set, (5, 0, 2)).is_ok());
+    let j = main.commit(q).unwrap();
+    assert!(main.log().get(j).unwrap().retried());
+    assert_eq!(main.read().rows()[5], Some(7));
+}
+
+fn sort(tx: &mut Work<'_>, move _: Input) -> Result<(), Error> {
+    let mut rows = tx.range(Question::Interval(0, 4))?;
+    rows[..4].sort_unstable();
+    for (i, v) in rows[..4].iter().enumerate() { tx.put(i, *v)?; }
+    Ok(())
+}
+
+#[test]
+fn a_list_sorted_while_the_other_adds() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
+    main.land(set, (0, 0, 3)).unwrap();
+    let sorted = main.preview(sort, (0, 0, 0)).unwrap();
+    main.land(set, (1, 0, 2)).unwrap();
+    main.commit(sorted).unwrap();
+    assert_eq!(main.read().rows()[..4], [None, None, Some(2), Some(3)]);
+}
+
+fn move_folder(tx: &mut Work<'_>, move (child, parent, _): Input) -> Result<(), Error> {
+    let mut at = parent;
+    for _ in 0..=8 {
+        if at == child { return Err(Error::Rejected(Problem::Cycle)); }
+        let Some(next) = tx.get(at)? else {
+            let target = u16::try_from(parent).map_err(|_| Error::Rejected(Problem::Overflow))?;
+            return tx.put(child, Some(target));
+        };
+        at = usize::from(next);
+    }
+    Err(Error::Rejected(Problem::Cycle))
+}
+
+#[test]
+fn moving_a_folder_into_itself_from_two_sides() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
+    let mut branch = main.branch(2);
+    branch.land(move_folder, (0, 1, 0)).unwrap();
+    let reader = branch.read();
+    main.land(set, (4, 0, 3)).unwrap();
+    main.land(move_folder, (1, 0, 0)).unwrap();
+    assert!(matches!(branch.follow(&main), Err(Error::Rejected(Problem::Cycle))));
+    let blocked = branch.blocked().unwrap();
+    assert_eq!(blocked.transaction, 0);
+    assert_eq!(blocked.change, Some((1, 0, 0)));
+    assert!(matches!(blocked.read, Some(crate::Read::Key(1, None))));
+    assert_eq!(reader.rows()[4], None);
+    assert_eq!(branch.read().rows()[4], Some(3));
+    assert_eq!(branch.read().rows()[1], None);
+    branch.pin();
+    main.land(set, (6, 0, 8)).unwrap();
+    assert_eq!(branch.follow(&main).unwrap(), 0);
+    assert_eq!(branch.read().rows()[6], None);
+}
+
+fn attempt(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
+    tx.send((0, 1))?;
+    set(mut tx, input)?;
+    crate::fixtures::take(mut tx, (1, 0, 5))
+}
+
+fn fallback(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
+    match tx.part(attempt, input) {
+        Err(Error::Rejected(Problem::Taken)) => tx.put(2, Some(9)),
+        Ok(()) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[test]
+fn failed_part_keeps_reads_but_discards_mail_and_writes() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
+    main.land(set, (1, 0, 3)).unwrap();
+    let p = main.preview(fallback, (0, 0, 4)).unwrap();
+    assert_eq!(p.read().rows()[0], None);
+    assert_eq!(p.read().rows()[2], Some(9));
+    main.undo(0).unwrap();
+    main.commit(p).unwrap();
+    assert_eq!(main.read().rows()[0], Some(4));
+    assert_eq!(main.read().rows()[2], None);
+    assert!(main.pending().is_some());
+    assert!(matches!(main.undo(1), Err(Error::Dependent(2))));
+}
+
+fn bank() -> Table {
+    let mut t = Table::new([Some(10); 8]);
+    t.bank = true;
+    t
+}
+
+#[test]
+fn each_concurrent_history_has_a_serial_witness() {
+    for seed in 0..128 {
+        let mut tape = rng::SplitMix64::new(seed);
+        let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+        let mut main = Name::new(1, bank(), arena.arena());
+        let mut model = [10u16; 8];
+        let mut pending = [None; 4];
+        for round in 0..4 {
+            for slot in &mut pending {
+                let from = tape.index(3);
+                let to = tape.index(3);
+                let attempt = main.preview(crate::fixtures::transfer, (from, to, 1));
+                if model[from] == 0 {
+                    assert!(matches!(attempt, Err(Error::Rejected(Problem::Funds))));
+                    *slot = None;
+                } else {
+                    *slot = Some(attempt.unwrap());
+                }
+            }
+            for left in (1..=4).rev() {
+                let i = tape.index(left);
+                pending.swap(i, left - 1);
+                let Some(p) = pending[left - 1].take() else { continue };
+                let (from, to, _) = p.input();
+                let landed = main.commit(p).is_ok();
+                assert_eq!(landed, model[from] > 0, "seed {seed}, round {round}");
+                if landed {
+                    model[from] -= 1;
+                    model[to] += 1;
+                }
+                assert_eq!(*main.read().rows(), model.map(Some));
+            }
+        }
+        assert!(matches!(main.preview(set, (7, 0, 7)), Err(Error::Rejected(Problem::Funds))));
+    }
+}
+
+#[derive(Clone, Copy)]
+type Disk<'a>(
+    root: Option<crate::recovery::Root<Table>>,
+    rows: [crate::fixtures::Slot<'a>; 2],
+    arena: own::Arena<'a>,
+)
+
+impl<'a> Disk<'a> {
+    fn write(mut self, main: &Name<'a>, limit: usize) -> Result<(), ()> {
+        let mut remaining = limit; let mut staged = [None; 2];
+        let mut synced = false;
+        main.checkpoint(&mut |write| {
+            if remaining == 0 { return Err(()); }
+            remaining -= 1;
+            match write {
+                crate::recovery::Write::Row(i, r) => staged[i] = Some(r),
+                crate::recovery::Write::Sync => synced = true,
+                crate::recovery::Write::Publish(root) => {
+                    assert!(synced);
+                    self.root = Some(root);
+                    self.rows = staged;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn open(self) -> Name<'a> {
+        self.root.unwrap().open(&self.rows, self.arena).unwrap()
+    }
+}
+
+#[test]
+fn stop_at_each_write_and_between_delivery_and_ack() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut disk = Disk { root: None, rows: [None; 2], arena: arena.arena() };
+    let mut main = Name::new(1, bank(), arena.arena());
+    disk.write(&main, 2).unwrap();
+    main.land(crate::fixtures::transfer, (0, 1, 7)).unwrap();
+    for cut in 0..=3 {
+        let mut image = disk;
+        let landed = image.write(&main, cut).is_ok();
+        assert_eq!(landed, cut == 3);
+        let mut working = image;
+        let mut reopened = working.open();
+        assert_eq!(reopened.read().rows()[0], Some(if landed { 3 } else { 10 }));
+        assert_eq!(reopened.pending().is_some(), landed);
+        if let Some((id, payload)) = reopened.pending() {
+            assert_eq!(payload, (1, 7));
+            reopened.ack(id).unwrap();
+            for stop in 0..=3 {
+                let mut saved = image;
+                let durable = saved.write(&reopened, stop).is_ok();
+                let replay = saved.open().pending();
+                assert_eq!(durable, stop == 3);
+                assert_eq!(replay.is_none(), durable);
+                if let Some((again, value)) = replay {
+                    assert!(again == id);
+                    assert_eq!(value, payload);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+type Register(Option<converge::Latest<u8>>)
+
+impl crate::State for Register {
+    type Key = ();
+    type Value = converge::Latest<u8>;
+    type Input = u8;
+    type Error = ();
+    type Mail = ();
+    type Query = ();
+    type Answer = ();
+
+    fn get(self, move _: ()) -> Option<Self::Value> { self.0 }
+    fn put(mut self, move _: (), move next: Option<Self::Value>) -> Result<(), ()> {
+        self.0 = next;
+        Ok(())
+    }
+    fn query(self, move _: ()) {}
+}
+
+fn publish(tx: &mut crate::Tx<'_,Register>, move value: u8) -> Result<(), crate::Error<Register>> {
+    let stamp = converge::Stamp { tick: u64::from(value), replica: 1 };
+    tx.merge((), converge::Latest { stamp, value })
+}
+
+#[test]
+fn blind_joins_pass_and_the_loser_remains_in_history() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let start = converge::Latest { stamp: converge::Stamp { tick: 1, replica: 1 }, value: 1 };
+    let mut main = crate::Name::new(1, Register(Some(start)), arena.arena());
+    let slow = main.preview(publish, 2).unwrap();
+    main.land(publish, 3).unwrap();
+    let index = main.commit(slow).unwrap();
+    let record = main.log().get(index).unwrap();
+    assert!(!record.retried());
+    assert_eq!(record.input(), 2);
+    assert_eq!(record.read().0.unwrap().value, 3);
+    assert_eq!(record.reads().count(), 0);
+    main.undo(0).unwrap();
+    assert_eq!(main.read().0.unwrap().value, 2);
+}
+
+#[test]
+fn nested_branches_reuse_unchanged_answers() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut root = Name::new(1, empty(), arena.arena());
+    let mut parent = root.branch(2);
+    let mut child = parent.branch(3);
+    parent.land(set, (0, 0, 1)).unwrap();
+    child.land(reserve, (1, 0, 2)).unwrap();
+    root.land(set, (7, 0, 5)).unwrap();
+    assert_eq!(parent.follow(&root).unwrap(), 0);
+    assert_eq!(child.follow(&parent).unwrap(), 0);
+    let view = child.read();
+    assert_eq!(view.rows()[7], Some(5));
+    assert_eq!(view.rows()[0], Some(1));
+    assert_eq!(view.rows()[1], Some(2));
+    assert!(child.log().get(0).unwrap().changes().eq([(1, Some(2))]));
+}
+
+#[derive(Clone, Copy, Debug)]
+type Item(id: u64, package: Option<u16>)
+
+type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool>;
+
+fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
+
+fn rename<'a>(tx: &mut crate::Tx<'_,Snapshot<'a>>, move (id, owner): (u64,u16))
+    -> Result<(), crate::Error<Snapshot<'a>>>
+{
+    tx.put(id, None)?;
+    tx.put(id, Some(owner))
+}
+
+#[test]
+fn overlay_exposes_a_single_final_row_to_the_store() {
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let base = Snapshot::new(arena.arena(), &[Item { id: 2, package: Some(4) }], item);
+    let main = crate::Name::new(1, base, arena.arena());
+    let p = main.preview(rename, (2, 9)).unwrap();
+    assert!(p.changes().eq([(2, Some(9))]));
+    assert!(p.read().visible().eq([(2, 9)]));
+    assert!(base.visible().eq([(2, 4)]));
+}
+
+fn repeat_write(tx: &mut Work<'_>, move (key, count, value): Input) -> Result<(), Error> {
+    for _ in 0..count { tx.put(key, Some(value))?; }
+    Ok(())
+}
+
+#[test]
+fn repeated_writes_have_one_change_and_no_trace_limit() {
+    own::testing::with_arena(|arena| {
+        let mut name = Name::new(1, empty(), arena);
+        let p = name.preview(repeat_write, (1, 256, 9)).unwrap();
+        assert!(p.changes().eq([(1, Some(9))]));
+        assert_eq!(p.reads().count(), 256);
+        for i in 0..128 { name.land(set, (0, 0, i)).unwrap(); }
+        let i = name.commit(p).unwrap();
+        assert_eq!(i, 128);
+        assert!(!name.log().get(i).unwrap().retried());
+    });
+}

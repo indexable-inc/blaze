@@ -201,8 +201,8 @@ mod tests {
 }
 
 // Separate modes keep the blanket impls disjoint even if a reference implements Codec.
-pub enum Owned {}
-pub enum Borrowed {}
+pub type Owned {}
+pub type Borrowed {}
 
 pub trait Encode<Mode> {
     type Row: Codec;
@@ -273,11 +273,11 @@ impl<T: Codec> Codec for Vec<T> {
     }
 }
 
-/// Struct declarations precede the types that use them.
-pub struct RowType {
+/// Record declarations precede the types that use them.
+pub type RowType(
     pub ty: String,
     pub declarations: Vec<String>,
-}
+)
 
 /// Parse only the codec grammar. Never splice arbitrary frame text into a cell.
 pub fn row_type(shape: &str) -> Option<RowType> {
@@ -287,10 +287,10 @@ pub fn row_type(shape: &str) -> Option<RowType> {
     Some(RowType { ty, declarations: parser.records.into_iter().map(|(_, decl)| decl).collect() })
 }
 
-struct Shape<'a> {
+type Shape<'a>(
     rest: &'a str,
     records: Vec<(&'a str, String)>,
-}
+)
 
 impl<'a> Shape<'a> {
     fn eat(mut self, token: char) -> bool {
@@ -336,7 +336,7 @@ impl<'a> Shape<'a> {
             | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => Some(name.to_string()),
             _ => {
                 if !self.eat('{') { return None; }
-                let mut decl = String::from("struct ") + name + "{";
+                let mut decl = String::from("type ") + name + "(";
                 while !self.eat('}') {
                     let field = self.ident()?;
                     if !self.eat(':') { return None; }
@@ -348,7 +348,7 @@ impl<'a> Shape<'a> {
                     if !self.eat(',') { return None; }
                     decl.push(',');
                 }
-                decl.push('}');
+                decl.push(')');
                 for (seen, old) in &self.records {
                     if *seen == name {
                         return (old == &decl).then(|| name.to_string());

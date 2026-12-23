@@ -107,6 +107,7 @@ pub const ConstContext = union(enum) {
     parameter: Def,
     /// Not a constant but a block with items: the closure, the constant or the item right around it.
     block: Def,
+    record_default,
 };
 
 /// One row per definition, in source order; a parent comes before its children.
@@ -246,10 +247,12 @@ pub const Code = enum {
     missing_library,
     /// Valid Rust that blaze does not handle yet. `text` names the construct.
     gap,
+    /// A required environment value is missing, possibly because the crate's script did not run.
+    missing_env,
 
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
-            .gap, .missing_library => .gap,
+            .gap, .missing_library, .missing_env => .gap,
             .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
         };
     }

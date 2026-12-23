@@ -1,7 +1,7 @@
 //! blaze's HTTP, sans-IO: the HTTP/1.1 client, a synchronous state machine ([`Client`]) that
 //! owns no socket, runtime, thread, timer or clock, and its driver on blaze-core's effects
 //! ([`driver`]), which does the IO for it on the native driver (io_uring, kqueue) or the
-//! simulation; and, behind the `h3` feature, HTTP/3 with WebTransport (`h3`), a core of the
+//! simulation; and HTTP/3 with WebTransport (`h3`), a core of the
 //! same shape over blaze-quic with its own driver contract and driver on the same effects.
 //! No runtime is under either: each driver's thread runs one plain blocking loop over its
 //! machine, and a caller waits for an answer with one timed receive ([`mailbox::answer`]).
@@ -100,7 +100,7 @@ mod scratch {
             Self { values: cap::Vec::new(), grant }
         }
 
-        #[cfg(all(test, feature = "h3"))]
+        #[cfg(test)]
         pub(super) fn from_iter_in(iter: impl IntoIterator<Item = T>, grant: SharedAlloc<'a>) -> Self {
             let mut result = Self::new(grant);
             with alloc = grant.local() { result.values.extend_from_iter(iter) };
@@ -373,7 +373,6 @@ impl core::fmt::Debug for NetDone {
 pub mod client;
 pub mod driver;
 mod gzip;
-#[cfg(feature = "h3")]
 pub mod h3;
 pub mod mailbox;
 mod method;

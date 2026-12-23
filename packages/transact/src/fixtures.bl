@@ -1,0 +1,101 @@
+//! Fixed reference model for replay and crash tests.
+
+#[derive(Clone, Copy, Debug)]
+pub type Problem { Missing | Taken | Funds | Overflow | Cycle }
+
+#[derive(Clone, Copy, Debug)]
+pub type Question {
+    Interval(usize, usize) |
+    Equal(u16) |
+    Callers(usize)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub type Table(
+    rows: [Option<u16>; 8],
+    pub calls: [Option<usize>; 8],
+    pub bank: bool,
+    total: u32,
+)
+
+impl Table {
+    pub fn rows(self) -> &[Option<u16>; 8] { &self.rows }
+
+    pub fn new(rows: [Option<u16>; 8]) -> Self {
+        let total = rows.iter().flatten().map(|v| u32::from(*v)).sum();
+        Self { rows, calls: [None; 8], bank: false, total }
+    }
+}
+
+impl crate::State for Table {
+    type Key = usize;
+    type Value = u16;
+    type Input = (usize, usize, u16);
+    type Error = Problem;
+    type Mail = (usize, u16);
+    type Query = Question;
+    type Answer = [Option<u16>; 8];
+
+    fn get(self, move key: usize) -> Option<u16> { self.rows.get(key).copied().flatten() }
+
+    fn put(mut self, move key: usize, move value: Option<u16>) -> Result<(), Problem> {
+        let row = self.rows.get_mut(key).ok_or(Problem::Missing)?;
+        self.total = self.total - u32::from(row.unwrap_or(0)) + u32::from(value.unwrap_or(0));
+        *row = value;
+        Ok(())
+    }
+
+    fn always(self, move before: Self, move _key: usize) -> Result<(), Problem> {
+        if self.bank && self.total != before.total { return Err(Problem::Funds); }
+        Ok(())
+    }
+
+    fn query(self, move q: Question) -> Self::Answer {
+        let mut answer = [None; 8];
+        for (key, row) in self.rows.iter().enumerate() {
+            let keep = match q {
+                Question::Interval(lo, hi) => lo <= key && key < hi,
+                Question::Equal(value) => *row == Some(value),
+                Question::Callers(id) => self.calls[key] == Some(id),
+            };
+            if keep { answer[key] = *row; }
+        }
+        answer
+    }
+}
+
+pub type Work<'a> = crate::Tx<'a,Table>;
+pub type Failure = crate::Error<Table>;
+pub type Slot<'a> = Option<crate::Record<'a,Table>>;
+pub type Input = (usize, usize, u16);
+
+/// Set bank on the initial table. Each debit and credit updates the
+/// materialized sum. The claim sees both at once.
+pub fn transfer(tx: &mut Work<'_>, move (from, to, amount): Input) -> Result<(), Failure> {
+    let balance = tx.get(from)?.ok_or(Failure::Rejected(Problem::Missing))?;
+    let debit = balance.checked_sub(amount).ok_or(Failure::Rejected(Problem::Funds))?;
+    tx.put(from, Some(debit))?;
+    let other = tx.get(to)?.ok_or(Failure::Rejected(Problem::Missing))?;
+    let credit = other.checked_add(amount).ok_or(Failure::Rejected(Problem::Overflow))?;
+    tx.put(to, Some(credit))?;
+    tx.send((to, amount))
+}
+
+/// An absent owner means the task is available. Concurrent claimants
+/// rerun and learn that somebody has already taken it.
+pub fn take(tx: &mut Work<'_>, move (task, _, agent): Input) -> Result<(), Failure> {
+    if tx.get(task)?.is_some() { return Err(Failure::Rejected(Problem::Taken)); }
+    tx.put(task, Some(agent))
+}
+
+/// First four rows are package assignments. The remaining rows are the
+/// import targets of callers. An absent caller may appear during preview.
+pub fn move_function(tx: &mut Work<'_>, move (id, _, package): Input) -> Result<(), Failure> {
+    tx.get(id)?.ok_or(Failure::Rejected(Problem::Missing))?;
+    tx.put(id, Some(package))?;
+    let callers = tx.query(Question::Callers(id))?;
+    for (key, target) in callers.iter().enumerate() {
+        if target.is_some() { tx.put(key, Some(package))?; }
+    }
+    Ok(())
+}

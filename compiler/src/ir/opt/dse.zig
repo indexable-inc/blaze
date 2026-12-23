@@ -1,5 +1,5 @@
 //! Block-local dead store elimination. The window contains only writes
-//! with no intervening potential observer or overlapping write. Eviction
+//! with no intervening potential observer. Only intact writes forward. Eviction
 //! forgets an opportunity, never evidence of an alias.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
@@ -13,6 +13,7 @@ const Write = struct {
     addr: Access,
     id: Id,
     value: Id,
+    overwritten: u8 = 0,
 
     fn forward(w: Write, f: *Function, load: Id) bool {
         const ty = f.insts.items(.ty)[load];
@@ -51,10 +52,21 @@ const Window = struct {
                 continue;
             }
             if (store) {
-                if (addr.covers(old.addr)) self.discard(f, old.id);
-            } else if (addr.ptr == old.addr.ptr and addr.offset == old.addr.offset and addr.width == old.addr.width and old.forward(f, id)) {
-                // The pending writes are pairwise disjoint and the load no
-                // longer reads memory. Keep the store eligible for deletion.
+                // A wide fill can die one narrow store at a time. Only the
+                // same pointer proves coverage. Never count a gap twice or
+                // forward the original value after any partial overwrite.
+                const next = @as(u64, old.addr.offset) + old.overwritten;
+                if (addr.ptr == old.addr.ptr and addr.offset == next) {
+                    const covered = old.overwritten + width;
+                    if (covered < old.addr.width) {
+                        self.pending[k].overwritten = covered;
+                        k += 1;
+                        continue;
+                    }
+                    self.discard(f, old.id);
+                } else if (addr.covers(old.addr)) self.discard(f, old.id);
+            } else if (old.overwritten == 0 and addr.ptr == old.addr.ptr and addr.offset == old.addr.offset and addr.width == old.addr.width and old.forward(f, id)) {
+                // The forwarded load no longer observes memory.
                 self.changed = true;
                 return;
             }
@@ -70,8 +82,9 @@ const Window = struct {
 };
 
 /// Reuse the pass's EscapeScan proof. Only direct, unescaped slots qualify
-/// at return. A call, fence or non-scalar read closes the window.
-pub fn run(f: *Function, forwarding_local: Bits) bool {
+/// at return. Only a total, pure call can neither observe the pending
+/// store nor prevent the later overwrite from executing.
+pub fn run(f: *Function, forwarding_local: Bits, facts: []const ssa.Attributes) bool {
     var window: Window = .{};
     const ops = f.insts.items(.op);
     for (f.blocks.items) |block| {
@@ -86,6 +99,9 @@ pub fn run(f: *Function, forwarding_local: Bits) bool {
                         window.discard(f, w.id);
                 },
                 .memchr, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem => window.len = 0,
+                .call => if (!ssa.Attributes.movable(facts, f, i)) {
+                    window.len = 0;
+                },
                 else => if (ops[i].isSideEffecting()) {
                     window.len = 0;
                 },
@@ -112,7 +128,7 @@ test "DSE forwards across disjoint writes and kills fully covered stores" {
     try b.ret(v);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(run(&f, empty));
+    try std.testing.expect(run(&f, empty, &.{}));
     const ops = f.insts.items(.op);
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .nop));
     try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .copy));
@@ -140,9 +156,13 @@ test "DSE respects pointer aliasing, partial overlap, observers, fences and call
         try b.ret(result);
         var f = try b.finish();
         defer f.deinit(a);
-        try std.testing.expect(!run(&f, empty));
+        try std.testing.expect(!run(&f, empty, &.{}));
         f.param_noalias_mask = 1;
-        try std.testing.expectEqual(case == 0 or case == 2, run(&f, empty));
+        try std.testing.expectEqual(case == 0 or case == 2, run(&f, empty, &.{}));
+        if (case == 4) {
+            try std.testing.expect(!run(&f, empty, &.{.{ .pure = true, .nounwind = true }}));
+            try std.testing.expect(run(&f, empty, &.{.{ .pure = true, .nounwind = true, .removable = true }}));
+        }
     }
 }
 
@@ -165,7 +185,7 @@ test "DSE removes only private return stores and truncates narrow constants" {
     defer slots.deinit(a);
     const ops = f.insts.items(.op);
     slots.set(std.mem.findScalar(ssa.Op, ops, .stack_alloc).?);
-    try std.testing.expect(run(&f, slots));
+    try std.testing.expect(run(&f, slots, &.{}));
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .store64));
     try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .store32));
     try std.testing.expectEqual(0xabcd0123, f.constValueAt(f.insts.items(.lhs)[ops.len - 1]));
@@ -178,14 +198,14 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
         bytes: [32]u8 = @splat(0xa5),
         result: u64 = undefined,
 
-        fn evaluate(f: *const Function, q: usize) !@This() {
+        fn evaluate(f: *const Function, q: usize, x: u64) !@This() {
             var state: @This() = .{};
             var values: [32]u64 = undefined;
             for (0..f.insts.len) |i| {
                 const inst = f.insts.get(i);
                 switch (inst.op) {
                     .block, .nop => {},
-                    .param => values[i] = if (inst.aux == 0) 0 else q,
+                    .param => values[i] = if (inst.aux == 0) 0 else if (inst.aux == 1) q else x,
                     .const_u64 => values[i] = inst.constVal(),
                     .copy => values[i] = values[inst.lhs],
                     .store64 => std.mem.writeInt(u64, state.bytes[values[inst.lhs] + inst.aux ..][0..8], values[inst.rhs], .little),
@@ -203,13 +223,16 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
         }
     };
     const a = std.testing.allocator;
-    var b = try ssa.SsaBuilder.init(a, "alias", &.{ .ptr, .ptr }, .u64);
+    var b = try ssa.SsaBuilder.init(a, "alias", &.{ .ptr, .ptr, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     const p = try b.param(0);
     const q = try b.param(1);
-    const x = try b.constU64(0x12345678_abcdef01);
+    const x = try b.param(2);
     const y = try b.constU64(0xdeadbeef_98765432);
+    try b.store64(p, try b.constU64(0), 9);
+    try b.store32(p, x, 9);
+    try b.store32(p, y, 13);
     try b.store64(p, y, 1);
     try b.store64(p, x, 1);
     try b.store32(q, y, 0);
@@ -220,8 +243,31 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
     try b.ret(result);
     var f = try b.finish();
     defer f.deinit(a);
+    var prng = std.Random.DefaultPrng.init(0x4578);
+    var inputs: [25]u64 = undefined;
+    for (&inputs) |*input| input.* = prng.random().int(u64);
+    inputs[0] = 0;
+    inputs[24] = ~@as(u64, 0);
     var expected: [25]Oracle = undefined;
-    for (&expected, 0..) |*out, k| out.* = try Oracle.evaluate(&f, k);
-    try std.testing.expect(run(&f, empty));
-    for (expected, 0..) |out, k| try std.testing.expectEqualDeep(out, try Oracle.evaluate(&f, k));
+    for (&expected, 0..) |*out, k| out.* = try Oracle.evaluate(&f, k, inputs[k]);
+    try std.testing.expect(run(&f, empty, &.{}));
+    try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
+    for (expected, 0..) |out, k| try std.testing.expectEqualDeep(out, try Oracle.evaluate(&f, k, inputs[k]));
+}
+
+test "DSE keeps a partially overwritten fill visible to a wide read" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "partial", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const x = try b.param(1);
+    try b.store64(p, try b.constU64(0), 0);
+    try b.store32(p, x, 0);
+    const observed = try b.load64(p, 0);
+    try b.store32(p, x, 4);
+    try b.ret(observed);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(!run(&f, empty, &.{}));
 }

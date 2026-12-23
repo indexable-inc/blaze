@@ -1,10 +1,5 @@
 //! Capability-based I/O, tasks and [deterministic simulation](/packages/runtime/std.md).
 //!
-//! [`Io`] drives both native and simulated effects. Check what the host offers with
-//! [`crate::fs::Fs::of`] or require a capability with [`crate::fs::Fs::need`], which names the missing
-//! capability in its error. Derive narrower rights from the supplied handles.
-//! [`fs::Dir::quota`] bounds writes and [`net::Net::limit`] bounds network traffic.
-//!
 //! A call that can wait takes [`Cx`] first. Its deadline can only narrow. A wait
 //! returns the completion or [`blaze_stop::Stopped`]. Spans and events belong to that context's
 //! world, so each simulation records its own trace. [`Io::disk`] counts the cost of
@@ -75,128 +70,51 @@
 // `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
 extern crate alloc;
 
-/// Source bytes of the hermetic runner, process-launch, and async file-read modules in
-/// `blaze-runtime` (AGENTS.md rule 69).
+/// Driver sources checked by the confinement audit.
 pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("cx.bl"),
-    include_bytes!("fs.bl"),
     include_bytes!("io.bl"),
     include_bytes!("io/fast.bl"),
     include_bytes!("io/native_in.bl"),
     include_bytes!("pending.bl"),
-    include_bytes!("procs.bl"),
     include_bytes!("rt.bl"),
-    include_bytes!("procs/linked.bl"),
-    include_bytes!("procs/linked/run.bl"),
-    include_bytes!("procs/hermetic.bl"),
-    include_bytes!("procs/hermetic/execution.bl"),
-    include_bytes!("procs/hermetic/inode_record.bl"),
-    include_bytes!("procs/hermetic/native.bl"),
-    include_bytes!("procs/hermetic/landlock.bl"),
-    include_bytes!("procs/hermetic/seatbelt.bl"),
 ];
 
-pub mod args;
-/// Sound: `AudioOut` and `AudioIn`, PCM streams pulled by the device.
-pub mod audio;
-/// Driving other applications: `Automation`, narrowed to one.
-pub mod automation;
-pub mod clock;
-/// Turning data into instructions: `Code`, executable memory and native modules.
-pub mod code;
 pub mod cx;
-/// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
-/// `Clipboard`, `Notify`.
-pub mod device;
-pub mod entry;
-pub mod env;
-/// Macro-free formatting to text, byte sinks and output streams.
-pub mod fmt;
-pub mod fs;
-#[expect(
-    unsafe_code,
-    reason = "two calls of `Workers::each_made`, whose contract `&mut Gathered` (the only key, lent only to `with`) meets, each with its SAFETY"
-)]
-pub mod gathered;
-pub mod host;
 /// The simulated host behind the capabilities blaze-core has no effect for, and how a call
 /// on one fails.
 pub mod hosted;
-/// Standard input: `In`, the byte stream a program was started with.
-pub mod input;
 pub mod io;
-/// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.
-pub mod keys;
 pub mod mem;
-mod narrow;
-pub mod net;
-/// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
-pub mod network;
-pub mod par;
-/// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
-pub mod opener;
-pub mod out;
+/// Restrictions that only narrow a capability.
+pub mod narrow;
 /// Ownership properties derived by reflection (`Acyclic`, `NoCapability`), the walk they are
 /// instances of, and the handles built on them: `Shared`, `LocalShared`, `Shares`.
 #[expect(unsafe_code, reason = "ownership and allocator assertions for Shared and LocalShared")]
 pub mod own;
-// `main`'s parameters as grants, and the run spec that grants them.
-pub mod gpu;
-pub mod grant;
-pub mod spec;
 #[expect(
     unsafe_code,
     reason = "copies into and out of the host's exchange and calls through its table, each with its SAFETY"
 )]
 pub mod guest;
-#[expect(
-    unsafe_code,
-    reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
-)]
-pub mod hosting;
-// The `dry` and `ask` layers and the `fake` providers, at the host's seam.
-pub mod layers;
+pub mod replay;
+pub use replay::run;
 /// The native backend's reads of its host's facts.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
 pub mod pending;
-/// Power: the battery, and keeping the machine awake.
-pub mod power;
-/// Other processes: `Procs`, from `Host`, narrowed to one.
-pub mod procs;
-/// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
-#[cfg(feature = "requests")]
-pub mod requests;
-/// Name lookup alone: `Resolver`, from a `Net`, with no connect.
-pub mod resolver;
-pub mod rng;
 /// What runtime still takes from Rust's `std`: the one module that names it (S4's ban list).
 #[expect(
     clippy::disallowed_types,
     reason = "`LazyLock` and `OnceLock`, named here once for `blaze_runtime::sync`'s re-export, which carries the ban's reason"
 )]
-pub(crate) mod rt;
-/// Whom TLS trusts: `Roots`, a set of trust anchors.
-pub mod roots;
+pub mod rt;
 /// Checked numbers, relative source spans, slice operations, deterministic map traversal,
 /// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
 pub mod safety;
-/// `#[blaze_runtime::test]`: a test shaped like `main`, run on the simulation under many seeds with its
-/// faults on. Its items are [`test`]'s.
-mod simtest;
-/// Streams to an origin: `Streams`, from the host or a handler.
-pub mod streams;
 pub mod sync;
 pub mod task;
-/// Writing a telemetry report to a granted file or stream.
-pub mod report_sink;
-/// The terminal as a device: `Term`, its size, raw mode, styled text and keys.
-pub mod term;
 pub mod trace;
-/// Who is running: `User`, its name, ids and home directory.
-pub mod user;
-/// The program's windows: `Window`, a surface's size and its events.
-pub mod window;
 /// A worker's state as a value the pool owns, in typed columns (D171): `Workers`, `Slot<T>`,
 /// `cx.on_worker`.
 #[expect(
@@ -205,75 +123,34 @@ pub mod window;
 )]
 pub mod workers;
 
-pub use blaze_wire as wire;
 pub use blaze_text::{Parts, Text};
-pub use out::{eprint, panic, print, todo, unreachable};
 pub use blaze_assert as assert;
 pub use assert::assert;
-#[cfg(test)]
-mod tests;
-
-/// Testing. `#[blaze_runtime::test]` (the attribute, [`test!`]) is the default test of a runtime program:
-/// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
-/// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
-/// seed and the line that replays it ([`test::granted`]; packages/runtime/sim-test.md).
-/// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
-/// completions, failures, crashes), the model checker for lock-free code ([`test::model`], its
-/// shims in [`test::checked`]), and allocation counting (`test::Counting`, `test::measure` with `batteries`).
-/// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
-/// (packages/sim/sim.md), not re-exported here: it is blaze's own tests' engine.
+/// Native test worlds, test assertions and allocation support.
 pub mod test {
-    #[cfg(feature = "batteries")]
-    pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
+    pub use crate::seeded::{Outcome, listed, seeded};
+    pub use crate::controls::{CONTROL_SEEDS, control_case, root, world};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
-    pub use blaze_core::sim::{
-        Faults, Journal, KILLED, Program, Ran, Sim, SimAbove,
-        seeds::{Broke, Counts, Ended, Failed, Fault, Given, Passed, Plan, Replay, Run, Seeds},
-    };
-
-    pub use crate::simtest::{BUDGET, Outcome, seeded};
     /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
     /// on the other (packages/assert/src/test_asserts.bl).
     pub use blaze_assert::test_asserts::{assert_err, expect_err, expect_ok};
     pub use blaze_assert::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
-    /// `#[blaze_runtime::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
-    /// the test entry, and its one-block report.
-    pub use crate::simtest::granted::{
-        ALL_FAULTS, Broken, Endpoint, File, Files, MOST_GRANTS, Planned, Setup, SetupError, Test, Var, bit, granted,
-        one_seed, reach, report, simulated, spec_of,
-    };
-    /// What makes each parameter of a `#[blaze_runtime::test]` (D109): a capability or a drawn value.
-    pub use crate::simtest::param::{
-        Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
-    };
-    /// The drawn half (D109), with runtime's feature `sim-draws`.
-    #[cfg(any(test, feature = "sim-draws"))]
-    pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
-    #[cfg(feature = "sim-draws")]
-    pub use blaze_sim::{Any, AnyIn};
-
     /// A native world over a test's directory, made with a test's root of real-OS authority
     /// (`blaze_core::testing::os()`): the one way a test makes a native world once batch B1
-    /// deletes `Io::native`. Behind the `testing` feature.
-    #[cfg(any(test, feature = "testing"))]
+    /// deletes `Io::native`.
     pub use crate::rt::testing_native::native;
 
     /// Capture a panic as a value with its output suppressed.
-    #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_test_collections::{Disp, List, Text, collect};
     /// The test arena the containers live in: never freed, the test process's (packages/test-collections/src/lib.bl).
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
     /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
     /// for one body, `TestArena::new(TestArenaOpts { .. })` with `reset` for a loop of cases
     /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
     /// Formatting helpers for writing values into test text.
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
 
     /// The model checker's shims, with std's API: a crate's code switches to them under
@@ -285,16 +162,8 @@ pub mod test {
 }
 
 pub use crate::{
-    clock::Clock,
     cx::Cx,
-    env::{EnvVar, VarName},
-    fmt::{
-        ByteSink, DebugVal, FmtArg, FmtArgs, FmtArity, FmtError, FmtInput, FmtSpec, FmtSpecError,
-        PlaceholderKind, PrintError, dbg, format, format_into, format_to, format_to_bytes,
-        println, validate_fmt,
-    },
     io::{Io, Missing, Offers},
-    net::HostPort,
     pending::Pending,
     safety::{
         Align, CheckedLeb128, Depth, DepthExceeded, FileOffset, FiniteF32, FiniteF64, IntNarrowExt,
@@ -305,17 +174,13 @@ pub use crate::{
     },
     task::{Scope, Task},
 };
-#[cfg(feature = "requests")]
-pub use crate::requests::Http;
 pub use blaze_url::{Origin, Url};
 pub use blaze_core::wait::Deadline;
 
 /// Internal simulation control. A test disables a safeguard to check its oracle.
 /// Outside tests the driver always uses [`Plant::None`].
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
-#[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
-pub(crate) enum Plant {
+pub enum Plant {
     #[default]
     None,
     /// A wait polls with no deadline, so it ends when its effect does.
@@ -347,3 +212,8 @@ pub(crate) enum Plant {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use rt::retry_intr;
+
+#[cfg(test)]
+mod tests;
+mod controls;
+mod seeded;
