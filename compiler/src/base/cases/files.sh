@@ -17,3 +17,4 @@ t=`mktemp -d ./tmp.XXXXXX`; test -d "$t"; echo $?; f=$(mktemp ./f.XXXX); test -f
 echo x > sp\ ace; cp "sp ace" 't w o'; cat 't w o'; rm -- "sp ace" 't w o'; ls | sort | head -3
 date -u +%Y >/dev/null; echo end
 (uname -X) 2>/dev/null || echo "no system V $?"
+for x in cp mkdir sed; do $x --version >/dev/null 2>&1 || echo "$x has no version"; done; echo --version; test --version && echo a word

@@ -1,5 +1,6 @@
-//! The grammar of the shell (POSIX, chapter 2). What only bash has is refused by name: a real `sh` may take it, and a
-//! script that asks for it must not get another answer.
+//! The grammar of the shell (POSIX, chapter 2), and what scripts use of bash, which macOS also has as its `sh`: `[[`,
+//! `function`, `+=`, `${!x}`, `${x//a/b}`, `${x:1:2}`. The rest of bash is refused by name: a real `sh` may take it, and
+//! a script that asks for it must not get another answer.
 const std = @import("std");
 const tool = @import("tool.zig");
 const S = tool.S;
@@ -10,14 +11,25 @@ pub const Part = struct {
     quoted: bool,
     kind: union(enum) { text: S, param: Param, command: List, math: Word },
 };
-pub const Op = enum { none, length, otherwise, assign, demand, instead, head, heads, tail, tails };
-pub const Param = struct { name: S, op: Op = .none, colon: bool = false, word: Word = &.{} };
+pub const Op = enum { none, length, otherwise, assign, demand, instead, head, heads, tail, tails, swap, swap_all, swap_start, swap_end, slice };
+/// `second`: what `swap` puts there, or the length of a `slice`. `named`: `${!name}`, the variable that `name` names.
+pub const Param = struct { name: S, op: Op = .none, colon: bool = false, named: bool = false, word: Word = &.{}, second: ?Word = null };
+
+/// What stands in `[[ ]]`.
+pub const Judge = union(enum) {
+    not: *const Judge,
+    both: [2]*const Judge,
+    either: [2]*const Judge,
+    /// `-f x`, or a word alone as `-n x`.
+    one: struct { op: S, word: Word },
+    two: struct { op: S, left: Word, right: Word },
+};
 
 pub const List = []const AndOr;
 pub const AndOr = struct { first: Pipeline, rest: []const Next, background: bool };
 pub const Next = struct { both: bool, pipeline: Pipeline };
 pub const Pipeline = struct { not: bool, commands: []const Command };
-pub const Assign = struct { name: S, value: Word };
+pub const Assign = struct { name: S, value: Word, more: bool = false };
 pub const Redirect = struct {
     fd: i32,
     kind: enum { in, out, more, both, dup, here },
@@ -36,7 +48,9 @@ pub const Command = struct {
         loop: struct { until: bool, cond: List, body: List },
         each: struct { name: S, words: ?[]const Word, body: List },
         pick: struct { word: Word, items: []const Item },
-        function: struct { name: S, body: *const Command },
+        judge: *const Judge,
+        /// `text` is its source from the parentheses on.
+        function: struct { name: S, text: S, body: *const Command },
     },
 };
 
@@ -289,10 +303,93 @@ pub const Parser = struct {
                 } else if (!p.isNext("esac")) return p.bad();
             }
             out.kind = .{ .pick = .{ .word = word, .items = items.items } };
+        } else if (p.take("[[")) {
+            out.kind = .{ .judge = try p.judge(0) };
+            try p.newlines();
+            if (!p.take("]]")) return p.bad();
+        } else if (p.take("function")) {
+            p.blank();
+            const start = p.i;
+            while (!ends(p.at(0))) p.i += 1;
+            const called = p.text[start..p.i];
+            if (called.len == 0) return p.bad();
+            p.blank();
+            if (p.at(0) == '(') {
+                p.i += 1;
+                p.blank();
+                if (p.at(0) != ')') return p.bad();
+                p.i += 1;
+            }
+            return p.define(called, out.line);
         } else return p.simple();
         var redirects: std.ArrayList(Redirect) = .empty;
         while (try p.redirect()) |r| try redirects.append(p.a, r);
         out.redirects = redirects.items;
+        return out;
+    }
+
+    fn define(p: *Parser, called: S, line: usize) Error!Command {
+        try p.newlines();
+        const start = p.i;
+        const inner = try p.a.create(Command);
+        inner.* = try p.command();
+        return .{ .line = line, .kind = .{ .function = .{ .name = called, .text = p.text[start..p.i], .body = inner } } };
+    }
+
+    /// `||` is level 0, `&&` level 1, and `!` and what stands alone level 2.
+    fn judge(p: *Parser, level: usize) Error!*const Judge {
+        const out = try p.a.create(Judge);
+        if (level < 2) {
+            var left = try p.judge(level + 1);
+            while (true) {
+                try p.newlines();
+                const c: u8 = if (level == 0) '|' else '&';
+                if (p.at(0) != c or p.at(1) != c) return left;
+                p.i += 2;
+                const pair: [2]*const Judge = .{ left, try p.judge(level + 1) };
+                const more = try p.a.create(Judge);
+                more.* = if (level == 0) .{ .either = pair } else .{ .both = pair };
+                left = more;
+            }
+        }
+        try p.newlines();
+        if (p.take("!")) {
+            out.* = .{ .not = try p.judge(2) };
+            return out;
+        }
+        if (p.at(0) == '(') {
+            p.i += 1;
+            const inner = try p.judge(0);
+            try p.newlines();
+            if (p.at(0) != ')') return p.bad();
+            p.i += 1;
+            return inner;
+        }
+        if (p.at(0) == '-' and std.ascii.isAlphabetic(p.at(1)) and ends(p.at(2))) {
+            const op = p.text[p.i..][0..2];
+            const before = p.i;
+            p.i += 2;
+            p.blank();
+            if (!p.isNext("]]") and !ends(p.at(0))) {
+                out.* = .{ .one = .{ .op = op, .word = try p.parts(.word, false) } };
+                return out;
+            }
+            p.i = before;
+        }
+        if (ends(p.at(0)) or p.isNext("]]")) return p.bad();
+        const left = try p.parts(.word, false);
+        p.blank();
+        const op = for ([_]S{ "==", "=~", "=", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef" }) |op| {
+            if (std.mem.startsWith(u8, p.text[p.i..], op) and (ends(p.at(op.len)) or op[0] == '<' or op[0] == '>')) break op;
+        } else {
+            out.* = .{ .one = .{ .op = "-n", .word = left } };
+            return out;
+        };
+        p.i += op.len;
+        p.blank();
+        const regex = tool.eql(op, "=~");
+        if (ends(p.at(0)) and !(regex and p.at(0) == '(')) return p.bad();
+        out.* = .{ .two = .{ .op = op, .left = left, .right = try p.parts(if (regex) .regex else .word, false) } };
         return out;
     }
 
@@ -303,7 +400,7 @@ pub const Parser = struct {
     }
 
     fn simple(p: *Parser) Error!Command {
-        for ([_]S{ "[[", "function", "select", "coproc" }) |w| if (p.isNext(w)) return p.refuse(try std.fmt.allocPrint(p.a, "`{s}`", .{w}));
+        for ([_]S{ "select", "coproc" }) |w| if (p.isNext(w)) return p.refuse(try std.fmt.allocPrint(p.a, "`{s}`", .{w}));
         const line = p.line;
         var assigns: std.ArrayList(Assign) = .empty;
         var words: std.ArrayList(Word) = .empty;
@@ -317,10 +414,11 @@ pub const Parser = struct {
             if (words.items.len == 0) {
                 const start = p.i;
                 const to = p.name();
-                if (to.len != 0 and p.at(0) == '=') {
-                    p.i += 1;
+                const more = p.at(0) == '+' and p.at(1) == '=';
+                if (to.len != 0 and (p.at(0) == '=' or more)) {
+                    p.i += @as(usize, 1) + @intFromBool(more);
                     if (p.at(0) == '(') return p.refuse("an array");
-                    try assigns.append(p.a, .{ .name = to, .value = if (ends(p.at(0))) &.{} else try p.parts(.word, false) });
+                    try assigns.append(p.a, .{ .name = to, .more = more, .value = if (ends(p.at(0))) &.{} else try p.parts(.word, false) });
                     continue;
                 }
                 if (to.len != 0 and assigns.items.len == 0 and redirects.items.len == 0) {
@@ -335,10 +433,7 @@ pub const Parser = struct {
                         while (q < p.text.len and (p.text[q] == ' ' or p.text[q] == '\t')) q += 1;
                         if (q == p.text.len or p.text[q] != ')') return p.bad();
                         p.i = q + 1;
-                        try p.newlines();
-                        const inner = try p.a.create(Command);
-                        inner.* = try p.command();
-                        return .{ .line = line, .kind = .{ .function = .{ .name = to, .body = inner } } };
+                        return p.define(to, line);
                     }
                 }
                 p.i = start;
@@ -394,11 +489,13 @@ pub const Parser = struct {
         return to.*;
     }
 
-    const Mode = enum { word, quote, brace, here };
+    /// `cut` ends at the `/` of a swap too, `slice` at a `:`, and `regex` where a blank stands outside of parentheses.
+    const Mode = enum { word, quote, brace, cut, slice, regex, here };
 
     fn parts(p: *Parser, mode: Mode, quoted: bool) Error!Word {
         var out: std.ArrayList(Part) = .empty;
         var text: std.ArrayList(u8) = .empty;
+        var deep: usize = 0;
         const Flush = struct {
             fn run(q: *Parser, to: *std.ArrayList(Part), from: *std.ArrayList(u8), is: bool) Error!void {
                 if (from.items.len == 0) return;
@@ -408,7 +505,7 @@ pub const Parser = struct {
         };
         while (true) {
             if (p.i == p.text.len) {
-                if (mode == .quote or mode == .brace) return p.bad();
+                if (mode == .quote or mode == .brace or mode == .cut or mode == .slice) return p.bad();
                 break;
             }
             const c = p.text[p.i];
@@ -416,6 +513,16 @@ pub const Parser = struct {
                 .word => if (ends(c)) break,
                 .quote => if (c == '"') break,
                 .brace => if (c == '}') break,
+                .cut => if (c == '}' or c == '/') break,
+                .slice => if (c == '}' or c == ':') break,
+                .regex => switch (c) {
+                    '(' => deep += 1,
+                    ')' => if (deep == 0) break else {
+                        deep -= 1;
+                    },
+                    ' ', '\t', '\n' => if (deep == 0) break,
+                    else => {},
+                },
                 .here => {},
             }
             if (c == '\n') p.line += 1;
@@ -562,7 +669,10 @@ pub const Parser = struct {
             p.i += 1;
             out.op = .length;
         }
-        if (p.at(0) == '!' and p.at(1) != '}') return p.refuse("`${!name}`");
+        if (p.at(0) == '!' and (isName(p.at(1)) or std.ascii.isDigit(p.at(1)))) {
+            p.i += 1;
+            out.named = true;
+        }
         const start = p.i;
         if (isName(p.at(0))) out.name = p.name() else if (std.ascii.isDigit(p.at(0))) {
             while (std.ascii.isDigit(p.at(0))) p.i += 1;
@@ -571,14 +681,50 @@ pub const Parser = struct {
             p.i += 1;
             out.name = p.text[start..p.i];
         } else return p.bad();
+        if (p.at(0) == '[') {
+            // The one array that every bash has.
+            const end = std.mem.findScalarPos(u8, p.text, p.i, ']') orelse return p.bad();
+            if (!tool.eql(out.name, "BASH_VERSINFO")) return p.refuse("an array");
+            p.i = end + 1;
+            out.name = p.text[start..p.i];
+        }
         if (p.at(0) == '}') {
             p.i += 1;
             return out;
         }
         if (out.op == .length) return p.bad();
+        if (p.at(0) == '/') {
+            p.i += 1;
+            out.op = switch (p.at(0)) {
+                '/' => .swap_all,
+                '#' => .swap_start,
+                '%' => .swap_end,
+                else => .swap,
+            };
+            if (out.op != .swap) p.i += 1;
+            out.word = try p.parts(.cut, false);
+            if (p.at(0) == '/') {
+                p.i += 1;
+                out.second = try p.parts(.brace, quoted);
+            }
+            p.i += 1;
+            return out;
+        }
         if (p.at(0) == ':') {
             out.colon = true;
             p.i += 1;
+            if (std.mem.findScalar(u8, "-=?+", p.at(0)) == null) {
+                out.op = .slice;
+                out.colon = false;
+                out.word = try p.parts(.slice, true);
+                if (p.at(0) == ':') {
+                    p.i += 1;
+                    out.second = try p.parts(.slice, true);
+                }
+                if (p.at(0) != '}') return p.bad();
+                p.i += 1;
+                return out;
+            }
         }
         const op = p.at(0);
         const twice = p.at(1) == op;

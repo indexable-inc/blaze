@@ -387,7 +387,6 @@ pub fn readlink(t: *Tool) Error!u8 {
     return 0;
 }
 
-
 pub fn resolved(a: tool.A, file: S) ?S {
     var buffer: [4096]u8 = undefined;
     const p = @import("../fast/os_fast.zig").realpath(tool.z(a, file), &buffer) orelse return null;

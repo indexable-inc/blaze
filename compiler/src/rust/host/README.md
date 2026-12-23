@@ -116,8 +116,9 @@ the driver nothing:
   status, because a configure script takes that for an answer.
 - `uname`, `hostname`, `date` and the order of a directory are the same on every machine.
 - their tests hold what the Mac's own programs gave: `base/recorded.zig` for single programs, `base/cases` for scripts.
-- a file that starts with `#!/bin/sh` runs in our shell also when the script starts it directly (`parents.c`).
-- not there: cmake, perl, python, m4, bash. A script then hears of a missing program, as on a machine without it.
+- `bash` is the same shell with the version, `echo` and variables of the Mac's bash 3.2, and without its arrays.
+- a file that starts with `#!/bin/sh` or names bash runs in our shell also when the script starts it directly (`parents.c`).
+- not there: cmake, perl, python, m4. A script then hears of a missing program, as on a machine without it.
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache

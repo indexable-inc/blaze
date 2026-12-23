@@ -5,6 +5,7 @@ pub const all = [_][]const u8{
     "[",
     "awk",
     "basename",
+    "bash",
     "cat",
     "chmod",
     "cmp",

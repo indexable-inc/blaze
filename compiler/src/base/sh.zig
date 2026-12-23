@@ -20,7 +20,9 @@ const Saved = struct { fd: i32, copy: ?c.fd_t, writer: ?c.pid_t = null };
 pub const Shell = struct {
     a: tool.A,
     vars: std.StringArrayHashMapUnmanaged(Var) = .empty,
-    functions: std.StringHashMapUnmanaged(*const ast.Command) = .empty,
+    functions: std.StringHashMapUnmanaged(@FieldType(@FieldType(ast.Command, "kind"), "function")) = .empty,
+    /// Started as `bash`. Then `echo` keeps escapes, and what is set for one builtin does not stay.
+    bash: bool = false,
     args: []const S = &.{},
     name: S = "sh",
     status: u8 = 0,
@@ -73,6 +75,13 @@ pub const Shell = struct {
             const n = std.fmt.parseInt(usize, name, 10) catch return null;
             return if (n == 0) sh.name else if (n <= sh.args.len) sh.args[n - 1] else null;
         }
+        if (std.mem.startsWith(u8, name, "BASH_VERSINFO[")) {
+            if (!sh.bash) return null;
+            if (eql(name, "BASH_VERSINFO[0]")) return "3";
+            if (eql(name, "BASH_VERSINFO[1]")) return "2";
+            sh.refuse(name);
+        }
+        if (eql(name, "BASH_REMATCH")) sh.refuse(name);
         if (eql(name, "LINENO")) return std.fmt.allocPrint(sh.a, "{d}", .{sh.line}) catch @panic("out of memory");
         return if (sh.vars.get(name)) |v| v.value else null;
     }
@@ -240,7 +249,7 @@ pub const Shell = struct {
         if (one.kind == .simple) return sh.simple(one);
         if (one.kind == .function) {
             const f = one.kind.function;
-            try sh.functions.put(sh.a, f.name, f.body);
+            try sh.functions.put(sh.a, f.name, f);
             sh.status = 0;
             return;
         }
@@ -252,6 +261,10 @@ pub const Shell = struct {
         }
         switch (one.kind) {
             .simple, .function => unreachable,
+            .judge => |x| {
+                sh.status = @intFromBool(!try sh.judge(x));
+                try sh.failed();
+            },
             .group => |all| try sh.list(all),
             .subshell => |all| {
                 const pid = try sh.fork();
@@ -295,6 +308,53 @@ pub const Shell = struct {
                 };
             },
         }
+    }
+
+    /// `[[ ]]`. Its words are not split, and what `test` does with one or two of them is the same.
+    fn judge(sh: *Shell, x: *const ast.Judge) Stop!bool {
+        switch (x.*) {
+            .not => |inner| return !try sh.judge(inner),
+            .both => |two| return try sh.judge(two[0]) and try sh.judge(two[1]),
+            .either => |two| return try sh.judge(two[0]) or try sh.judge(two[1]),
+            .one => |one| {
+                const word = try sh.single(one.word);
+                if (eql(one.op, "-n")) return word.len != 0;
+                if (eql(one.op, "-z")) return word.len == 0;
+                return sh.tested(&.{ "test", one.op, word });
+            },
+            .two => |two| {
+                const left = try sh.single(two.left);
+                if (eql(two.op, "=~")) {
+                    var e: Expansion = .{ .sh = sh, .split = false, .pattern = true, .regex = true };
+                    try e.word(two.right);
+                    const re = @import("regex.zig").compile(sh.a, e.now.items, .{ .extended = true }) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return unsupported(sh, "the expression {s}", .{e.now.items}),
+                    };
+                    var caps: [32]?@import("regex.zig").Span = @splat(null);
+                    return re.search(sh.a, left, 0, true, &caps) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else unsupported(sh, "the expression {s}", .{e.now.items});
+                }
+                if (two.op[0] == '=' or two.op[0] == '!') return glob.match(try sh.pattern(two.right), left) == (two.op[0] == '=');
+                const right = try sh.single(two.right);
+                if (two.op[0] == '<') return std.mem.lessThan(u8, left, right);
+                if (two.op[0] == '>') return std.mem.lessThan(u8, right, left);
+                if (eql(two.op, "-nt") or eql(two.op, "-ot") or eql(two.op, "-ef")) return sh.tested(&.{ "test", left, two.op, right });
+                const l = try math.value(sh, left);
+                const r = try math.value(sh, right);
+                return switch (std.meta.stringToEnum(enum { eq, ne, lt, le, gt, ge }, two.op[1..]).?) {
+                    .eq => l == r,
+                    .ne => l != r,
+                    .lt => l < r,
+                    .le => l <= r,
+                    .gt => l > r,
+                    .ge => l >= r,
+                };
+            },
+        }
+    }
+
+    fn tested(sh: *Shell, words: []const S) Stop!bool {
+        return try sh.applet(sh.programOf("test").?, words) == 0;
     }
 
     fn question(sh: *Shell, all: ast.List) Stop!bool {
@@ -410,7 +470,7 @@ pub const Shell = struct {
             var saved: std.ArrayList(Saved) = .empty;
             defer sh.restore(&saved);
             // `$?` still is the last command's here. Afterwards the status is that of the last substitution.
-            for (x.assigns) |v| try sh.set(v.name, try sh.single(v.value));
+            for (x.assigns) |v| try sh.set(v.name, try sh.assigned(v));
             if (!sh.substituted) sh.status = 0;
             if (!try sh.redirect(one.redirects, &saved)) sh.status = 1;
             return sh.failed();
@@ -426,7 +486,7 @@ pub const Shell = struct {
         }
         const name = words[0];
         if (eql(name, "exec")) {
-            for (x.assigns) |v| try sh.set(v.name, try sh.single(v.value));
+            for (x.assigns) |v| try sh.set(v.name, try sh.assigned(v));
             if (!try sh.redirect(one.redirects, null)) {
                 sh.status = 1;
                 return error.Exit;
@@ -445,7 +505,7 @@ pub const Shell = struct {
         }
         var kept: std.ArrayList(Kept) = .empty;
         for (x.assigns) |v| {
-            const value = try sh.single(v.value);
+            const value = try sh.assigned(v);
             try kept.append(sh.a, .{ .name = v.name, .old = sh.vars.get(v.name) });
             try sh.set(v.name, value);
             sh.vars.getPtr(v.name).?.exported = true;
@@ -453,10 +513,15 @@ pub const Shell = struct {
         const special = for ([_]S{ ":", ".", "eval", "export", "readonly", "set", "shift", "unset", "return", "break", "continue", "exit", "trap" }) |w| {
             if (eql(w, name)) break true;
         } else false;
-        defer if (!special) for (kept.items) |k| sh.back(k);
+        defer if (!special or sh.bash) for (kept.items) |k| sh.back(k);
         try sh.call(words, false);
         // What the last command in a group or function said already went through here.
         return sh.failed();
+    }
+
+    fn assigned(sh: *Shell, v: ast.Assign) Stop!S {
+        const value = try sh.single(v.value);
+        return if (v.more) std.mem.concat(sh.a, u8, &.{ sh.get(v.name) orelse "", value }) else value;
     }
 
     fn back(sh: *Shell, k: Kept) void {
@@ -482,7 +547,7 @@ pub const Shell = struct {
                 sh.loops = loops;
                 while (sh.locals.items.len > locals) sh.back(sh.locals.pop().?);
             }
-            sh.command(f) catch |err| if (err != error.Return) return err;
+            sh.command(f.body) catch |err| if (err != error.Return) return err;
             return;
         };
         for (builtins) |b| if (eql(b[0], name)) {
@@ -515,6 +580,14 @@ pub const Shell = struct {
         defer arena.deinit();
         const env = try sh.environment(arena.allocator());
         var t: tool.Tool = .{ .a = arena.allocator(), .name = p.name, .args = words[1..], .env = &env, .shell = nested };
+        // A script asks for it to learn whether it has GNU's program. As with the others of macOS it has not.
+        const options = for ([_]S{ "[", "echo", "expr", "false", "make", "printf", "test", "true" }) |name| {
+            if (eql(p.name, name)) break false;
+        } else true;
+        if (options and t.args.len == 1 and eql(t.args[0], "--version")) {
+            t.say("illegal option -- -", .{});
+            return 1;
+        }
         const code = p.run(&t) catch |err| switch (err) {
             error.Unsupported => sh.refuse(t.why),
             error.OutOfMemory => return error.OutOfMemory,
@@ -642,6 +715,8 @@ pub const Shell = struct {
         split: bool,
         /// Whether a backslash that a variable holds takes the meaning of the byte after it.
         pattern: bool = false,
+        /// The pattern is one of `=~`, so quoted text hides other bytes.
+        regex: bool = false,
         done: std.ArrayList(S) = .empty,
         now: std.ArrayList(u8) = .empty,
         open: bool = false,
@@ -656,7 +731,7 @@ pub const Shell = struct {
 
         fn quoted(x: *Expansion, bytes: S) Stop!void {
             for (bytes) |b| {
-                if (std.mem.findScalar(u8, "*?[]\\-!^", b) != null) try x.now.append(x.sh.a, '\\');
+                if (std.mem.findScalar(u8, if (x.regex) "*?[]\\^$.(){}+|" else "*?[]\\-!^", b) != null) try x.now.append(x.sh.a, '\\');
                 try x.now.append(x.sh.a, b);
             }
             x.open = true;
@@ -716,8 +791,14 @@ pub const Shell = struct {
             if (is) try x.quoted(bytes) else try x.result(bytes);
         }
 
-        fn param(x: *Expansion, p: ast.Param, is: bool) Stop!void {
+        fn param(x: *Expansion, given: ast.Param, is: bool) Stop!void {
             const sh = x.sh;
+            var p = given;
+            if (p.named) {
+                p.name = sh.get(p.name) orelse "";
+                if (p.name.len == 0) return x.either(is, "");
+                for (p.name, 0..) |b, i| if (!ast.isName(b) and !std.ascii.isDigit(b) or i == 0 and std.ascii.isDigit(b)) return unsupported(sh, "`${{!name}}` for `{s}`", .{p.name});
+            }
             const all = p.name[0] == '@' or p.name[0] == '*';
             var value = if (all) (if (sh.args.len == 0) null else try sh.joined()) else sh.get(p.name);
             if (p.colon and value != null and value.?.len == 0) value = null;
@@ -728,7 +809,7 @@ pub const Shell = struct {
                     return x.either(is, try std.fmt.allocPrint(sh.a, "{d}", .{n}));
                 },
                 .otherwise => if (value == null) return x.defaults(p.word, is),
-                .instead => return if (value != null) x.defaults(p.word, is),
+                .instead => return if (value != null) x.defaults(p.word, is) else if (is) x.quoted(""),
                 .assign => if (value == null) {
                     if (!ast.isName(p.name[0])) return error.Usage;
                     value = try sh.single(p.word);
@@ -744,6 +825,21 @@ pub const Shell = struct {
                     const from = value orelse "";
                     const cut = try sh.pattern(p.word);
                     return x.either(is, trimmed(from, cut, p.op));
+                },
+                .swap, .swap_all, .swap_start, .swap_end => {
+                    if (all) return unsupported(sh, "`${{{s}/a/b}}`", .{p.name});
+                    return x.either(is, try swapped(sh.a, value orelse "", try sh.pattern(p.word), if (p.second) |w| try sh.single(w) else "", p.op));
+                },
+                .slice => {
+                    if (all) return unsupported(sh, "`${{{s}:1}}`", .{p.name});
+                    const from = value orelse "";
+                    const n: i64 = @intCast(from.len);
+                    var at = try math.value(sh, try sh.single(p.word));
+                    if (at < 0) at += n;
+                    if (at < 0 or at > n) return x.either(is, "");
+                    const count = if (p.second) |w| try math.value(sh, try sh.single(w)) else n;
+                    if (count < 0) return unsupported(sh, "a length below 0 in `${{{s}:a:b}}`", .{p.name});
+                    return x.either(is, from[@intCast(at)..][0..@intCast(@min(count, n - at))]);
                 },
             }
             if (all) {
@@ -768,6 +864,32 @@ pub const Shell = struct {
         fn defaults(x: *Expansion, w: ast.Word, is: bool) Stop!void {
             if (w.len == 0 and is) return x.quoted("");
             for (w, 0..) |p, i| if (p.kind == .text and !p.quoted) try x.result(p.kind.text) else try x.part(p, i == 0);
+        }
+
+        /// The longest match from the left each time.
+        fn swapped(a: tool.A, from: S, cut: S, to: S, op: ast.Op) Stop!S {
+            var out: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < from.len) {
+                const stop: ?usize = blk: {
+                    if (cut.len == 0) break :blk null;
+                    if (op == .swap_end) break :blk if (glob.match(cut, from[i..])) from.len else null;
+                    var stop = from.len;
+                    while (stop > i) : (stop -= 1) if (glob.match(cut, from[i..stop])) break :blk stop;
+                    break :blk null;
+                };
+                if (stop) |at| {
+                    try out.appendSlice(a, to);
+                    i = at;
+                    if (op == .swap_all) continue;
+                    break;
+                }
+                if (op == .swap_start) break;
+                try out.append(a, from[i]);
+                i += 1;
+            }
+            try out.appendSlice(a, from[i..]);
+            return out.items;
         }
 
         fn trimmed(from: S, cut: S, op: ast.Op) S {
@@ -832,6 +954,22 @@ pub const Shell = struct {
 
     fn output(sh: *Shell, all: ast.List) Stop!S {
         if (all.len == 0) return "";
+        // `$(<file)`
+        if (all.len == 1 and all[0].rest.len == 0 and all[0].first.commands.len == 1) {
+            const one = all[0].first.commands[0];
+            if (one.kind == .simple and one.kind.simple.words.len + one.kind.simple.assigns.len == 0 and one.redirects.len == 1 and one.redirects[0].kind == .in and one.redirects[0].fd == 0) {
+                sh.substituted = true;
+                const file = try sh.single(one.redirects[0].word);
+                const fd = tool.open(sh.a, file, .{}) orelse {
+                    sh.say("{s}: {s}", .{ file, tool.reason() });
+                    sh.status = 1;
+                    return "";
+                };
+                defer _ = c.close(fd);
+                sh.status = 0;
+                return std.mem.trimEnd(u8, tool.slurp(sh.a, fd) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else "", "\n");
+            }
+        }
         const ends = sh.pipe();
         const pid = try sh.fork();
         if (pid == 0) {
@@ -859,6 +997,12 @@ pub fn wait(pid: c.pid_t) u8 {
 pub fn run(a: tool.A, words: []const S, env: *const tool.Env, refuse: *const fn (S) noreturn) u8 {
     var sh = Shell.init(a, env) catch refuse("so much in memory");
     sh.refuse = refuse;
+    sh.bash = eql(std.fs.path.basenamePosix(words[0]), "bash");
+    if (sh.bash) {
+        sh.name = "bash";
+        // The version that macOS has, and a user that is not root.
+        for ([_][2]S{ .{ "BASH_VERSION", "3.2.57(1)-release" }, .{ "BASH", "/bin/bash" }, .{ "UID", "501" }, .{ "EUID", "501" } }) |v| sh.set(v[0], v[1]) catch refuse("so much in memory");
+    }
     var i: usize = 1;
     var line = false;
     while (i < words.len and words[i].len > 1 and (words[i][0] == '-' or words[i][0] == '+')) : (i += 1) {
@@ -942,12 +1086,11 @@ fn option(sh: *Shell, x: u8, on: bool) bool {
 // -- what the shell does itself
 
 const builtins = [_]struct { S, *const fn (*Shell, []const S) Stop!u8 }{
-    .{ ":", nothing },        .{ ".", dot },          .{ "break", leaveLoop }, .{ "continue", nextTurn }, .{ "cd", cd },
-    .{ "command", command_ }, .{ "echo", echo },      .{ "eval", eval },       .{ "exit", exit },         .{ "export", export_ },
-    .{ "getopts", getopts },  .{ "hash", nothing },   .{ "kill", kill },       .{ "local", local },       .{ "read", read },
-    .{ "readonly", fix },     .{ "return", return_ }, .{ "set", set_ },        .{ "shift", shift },       .{ "times", nothing },
-    .{ "trap", trap },        .{ "type", type_ },     .{ "ulimit", ulimit },   .{ "umask", umask },       .{ "unalias", nothing },
-    .{ "unset", unset },      .{ "wait", wait_ },     .{ "alias", aliases },   .{ "pwd", pwd },
+    .{ ":", nothing },        .{ "declare", declare_ }, .{ "source", dot }, .{ ".", dot },         .{ "break", leaveLoop }, .{ "continue", nextTurn }, .{ "cd", cd },
+    .{ "command", command_ }, .{ "echo", echo },        .{ "eval", eval },  .{ "exit", exit },     .{ "export", export_ },  .{ "getopts", getopts },   .{ "hash", nothing },
+    .{ "kill", kill },        .{ "local", local },      .{ "read", read },  .{ "readonly", fix },  .{ "return", return_ },  .{ "set", set_ },          .{ "shift", shift },
+    .{ "times", nothing },    .{ "trap", trap },        .{ "type", type_ }, .{ "ulimit", ulimit }, .{ "umask", umask },     .{ "unalias", nothing },   .{ "unset", unset },
+    .{ "wait", wait_ },       .{ "alias", aliases },    .{ "pwd", pwd },
 };
 
 fn nothing(_: *Shell, _: []const S) Stop!u8 {
@@ -1057,6 +1200,18 @@ fn where(sh: *Shell, name: S) ?S {
     return if (sh.programOf(name) != null or eql(name, "sh")) name else null;
 }
 
+/// Only `-f`, which writes a function so that the shell can read it back.
+fn declare_(sh: *Shell, args: []const S) Stop!u8 {
+    if (args.len < 2 or !eql(args[0], "-f")) return unsupported(sh, "declare {s}", .{try std.mem.join(sh.a, " ", args)});
+    var code: u8 = 0;
+    for (args[1..]) |name| if (sh.functions.get(name)) |f| {
+        try tool.put(1, try std.fmt.allocPrint(sh.a, "{s} () \n{s}\n", .{ name, f.text }));
+    } else {
+        code = 1;
+    };
+    return code;
+}
+
 fn command_(sh: *Shell, args: []const S) Stop!u8 {
     if (args.len == 0) return 0;
     if (eql(args[0], "-v") or eql(args[0], "-V")) {
@@ -1079,17 +1234,29 @@ fn type_(sh: *Shell, args: []const S) Stop!u8 {
     return code;
 }
 
-/// As the `echo` of every `sh`: the escapes count.
+/// As the `echo` of every `sh`: the escapes count. For bash only `-e` makes them.
 fn echo(sh: *Shell, args: []const S) Stop!u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const end = args.len == 0 or !eql(args[0], "-n");
+    var end = true;
+    var escapes = !sh.bash;
+    var skip: usize = 0;
+    while (skip < args.len) : (skip += 1) {
+        const w = args[skip];
+        if (!sh.bash) {
+            if (skip != 0 or !eql(w, "-n")) break;
+        } else if (w.len < 2 or w[0] != '-' or std.mem.findNone(u8, w[1..], "neE") != null) break;
+        for (w[1..]) |x| switch (x) {
+            'n' => end = false,
+            else => escapes = x == 'e',
+        };
+    }
     var ended = false;
     var out: std.ArrayList(u8) = .empty;
-    for (if (end) args else args[1..], 0..) |arg, i| {
+    for (args[skip..], 0..) |arg, i| {
         if (i != 0) try out.append(a, ' ');
-        try out.appendSlice(a, try text.escapes(a, arg, &ended));
+        try out.appendSlice(a, if (escapes) try text.escapes(a, arg, &ended) else arg);
         if (ended) break;
     }
     if (end and !ended) try out.append(a, '\n');

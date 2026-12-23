@@ -56,6 +56,16 @@ const Math = struct {
                 if (m.dead == 0) try m.sh.set(name, try std.fmt.allocPrint(m.sh.a, "{d}", .{v}));
                 return v;
             }
+            for ([_]S{ "++", "--" }) |op| if (std.mem.startsWith(u8, m.text[m.i..], op)) {
+                // `a++`, and not `a + +b`, when nothing that could be added follows.
+                var after = m.i + 2;
+                while (after < m.text.len and std.ascii.isWhitespace(m.text[after])) after += 1;
+                if (after < m.text.len and std.mem.findScalar(u8, ")?:,", m.text[after]) == null) return m.bad();
+                m.i = after;
+                const old = try m.named(name);
+                if (m.dead == 0) try m.sh.set(name, try std.fmt.allocPrint(m.sh.a, "{d}", .{if (op[0] == '+') old +% 1 else old -% 1}));
+                return old;
+            };
             m.i = start;
         }
         const cond = try m.level(0);

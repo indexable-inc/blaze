@@ -56,9 +56,9 @@ pub const all = [_]Program{
     .{ .name = "xargs", .run = files.xargs },
 };
 
-/// The shell is the one that is not in its own table.
+/// The shell, by its two names, is what is not in its own table.
 pub fn find(name: tool.S) ?enum { shell, program } {
-    if (tool.eql(name, "sh")) return .shell;
+    if (tool.eql(name, "sh") or tool.eql(name, "bash")) return .shell;
     for (all) |p| if (tool.eql(p.name, name)) return .program;
     return null;
 }
@@ -68,5 +68,5 @@ test "base.programs every name has its program" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const names = @import("names.zig").all;
     for (names) |name| try std.testing.expect(find(name) != null);
-    try std.testing.expectEqual(names.len, all.len + 1);
+    try std.testing.expectEqual(names.len, all.len + 2);
 }

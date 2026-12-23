@@ -93,4 +93,6 @@ a.b b.c q a.b.c
 got x
 num
 none 8 2 1 0
+unset is one word
+2
 bye
