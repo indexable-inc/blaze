@@ -36,6 +36,7 @@ pub const Fault = struct {
 };
 
 pub const Ready = struct {
+    layout: driver.Layout,
     path: S,
     new_slots: []const Slot,
     bindings: []const Binding,
@@ -64,6 +65,7 @@ const State = struct {
 };
 
 pub const Session = struct {
+    heat: driver.Heat = .{},
     backing: A,
     io: std.Io,
     /// A private directory for this session. The caller removes it after host exit.
@@ -213,7 +215,8 @@ pub const Session = struct {
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io, s.cli);
             const retry_temporary = !transient[old] and src.result != null;
             const repairs: ?driver.Repairs = if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
-            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs);
+            var feedback = driver.Feedback{ .a = a, .heat = &s.heat };
+            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs, &feedback);
             if (errors.len != 0) {
                 if (retry_temporary and errors[0].temporary) {
                     transient[old] = true;
@@ -248,7 +251,7 @@ pub const Session = struct {
             const type_name = if (plan.shown_type) |name| try a.dupe(u8, name) else null;
             results[old] = shown;
             s.pending = .{ .memory = memory, .results = results, .cells = cells, .numbers = numbers, .transient = transient, .record = record };
-            return .{ .ready = .{ .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
+            return .{ .ready = .{ .layout = feedback.layout, .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
         }
     }
 };
