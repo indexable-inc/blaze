@@ -342,6 +342,15 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
         .{ .program = program, .args = &args, .env = &env },
         .{ .program = program, .args = &args, .env = &env, .net = true },
         .{ .program = program, .args = &args, .env = &env, .starts = &.{} },
+        .{ .program = program, .args = &args, .env = &env, .net = true, .probe = .{} },
+        .{ .program = program, .args = &args, .env = &env, .net = true, .probe = .{ .capabilities = &.{"lpacCryptoServices"} } },
+        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .unwatched = true } },
+        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .capabilities = &.{"lpacAppExperience"} } },
+        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .capabilities = &.{"lpacAppExperience"}, .unwatched = true } },
+        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .capabilities = &.{"registryRead"}, .unwatched = true } },
+        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .plain = true, .unwatched = true } },
+        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .console = 8, .unwatched = true } },
+        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .console = 0, .unwatched = true } },
     }) |confined| {
         // One client connects to it and it is gone.
         const server = Win.CreateNamedPipeW(try std.unicode.wtf8ToWtf16LeAllocZ(a, pipe), 3, 0, 1, 64, 64, 0, null);
@@ -362,6 +371,7 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
             break :code (try child.wait(io)).exited;
         };
         const said = try tmp.dir.readFileAlloc(io, "said", a, .limited(1 << 16));
+        if (confined) |b| if (b.probe) |p| std.debug.print("PROBE net={} caps={d} {s} plain={} unwatched={} console={x}\n", .{ b.net, p.capabilities.len, if (p.capabilities.len != 0) p.capabilities[0] else "", p.plain, p.unwatched, p.console });
         const name = if (confined) |b| if (b.net) "with the network" else if (b.starts != null) "with starts" else "confined" else "free";
         if (said.len != 4 * acts.len) {
             std.debug.print("{s}: the program ended with 0x{x} and said {d} bytes\n", .{ name, code, said.len });
