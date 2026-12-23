@@ -192,6 +192,21 @@ test "rust.ext_safe short circuit guards constrain the values actually read" {
     });
 }
 
+test "rust.ext_safe primitive conversions preserve bounds, unrelated calls do not" {
+    const convert =
+        \\trait Convert<T> { #[lang="from"] fn make(x: T) -> Self; }
+        \\impl Convert<bool> for u8 { fn make(x: bool) -> u8 { if x { 1 } else { 0 } } }
+        \\struct Flag(bool);
+        \\impl Convert<Flag> for u8 { fn make(x: Flag) -> u8 { if x.0 { 255 } else { 0 } } }
+    ;
+    try each(.blaze, &.{
+        .{ convert ++ "fn f(x: bool) -> u8 { u8::make(x) + 254 }", null },
+        .{ convert ++ "fn f(x: bool) -> u8 { u8::make(x) + 255 }", "arithmetic_may_overflow" },
+        .{ convert ++ "fn f(x: Flag) -> u8 { u8::make(x) + 1 }", "arithmetic_may_overflow" },
+        .{ "fn make(_: u16) -> u64 { 18446744073709551615 } fn f(x: u16) -> u64 { make(x) + 256 }", "arithmetic_may_overflow" },
+    });
+}
+
 const next =
     \\#[lang="Option"] enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) } use Option::*;
     \\#[lang="iterator"] trait Iterator { type Item; #[lang="next"] fn next(&mut self) -> Option<Self::Item>; }
