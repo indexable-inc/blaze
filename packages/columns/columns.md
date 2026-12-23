@@ -38,7 +38,7 @@ a batch before storing it. Protocols keep their required bytes at the boundary.
 | vt/snapshot | terminal streams and mode bits | VT peers for streams | store private flags separately |
 | git/slab, git/vfs, git/worktree, git/wal, bgit/status_driver | object and ref indexes, overlays, directory cache | no | sorted lookup and transactional updates |
 | bfind/index, search/signals, cli/cache, cli-spec/codec | postings, votes, completions and specs | no | keyed ranges and source stamps |
-| runtime/procs/hermetic/inode_record, core/journal, runtime/fs/journal | executable cache and change cursors | OS supplies identifiers | validate file and volume identity |
+| /packages/sandbox/src/inode_record.bl, core/journal, runtime/fs/journal | executable cache and change cursors | OS supplies identifiers | validate file and volume identity |
 | syntax/image, syntax-tree/flat/image, ids/extent | parse tables and ranges | compiler | versioned layouts and index checks |
 | report/ui, portable-pgo | runs and profile counters | profile consumers | preserve profile keys and merge rules |
 | cert, lir/pack_wire, lir/tenant_cert, lir/simplify, autodiff | proofs, IR and rewrite caches | verifier or compiler | validate graph edges and proof semantics |

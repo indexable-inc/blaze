@@ -128,6 +128,7 @@ pub use blaze_assert as assert;
 pub use assert::assert;
 /// Native test worlds, test assertions and allocation support.
 pub mod test {
+    pub use crate::seeded::{Outcome, listed, seeded};
     pub use crate::controls::{CONTROL_SEEDS, control_case, root, world};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
@@ -215,3 +216,4 @@ pub use rt::retry_intr;
 #[cfg(test)]
 mod tests;
 mod controls;
+mod seeded;

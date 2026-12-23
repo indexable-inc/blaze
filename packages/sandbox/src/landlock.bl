@@ -47,7 +47,7 @@ use blaze_sandbox_plan::{Budget, Fault, HermeticError, HermeticRun, HermeticSpec
 use super::{StartView, native::{Confiner, NativePort, run_spec},
     retry_intr, run_through};
 use blaze_clock::Clock;
-use crate::{procs::{Run, Spawner, Started, Streams}};
+use blaze_process::{Run, Spawner, Started, Streams};
 use blaze_runtime::cx::Cx;
 
 fn open_input(path: &CStr, flags: OpenFlags) -> Result<OwnedFd, blaze_sys::Errno> {
