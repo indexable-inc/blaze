@@ -74,7 +74,7 @@ const timing = @import("../accel/platform.zig").timing;
 // Only the sequential driver enters this scope. Workers receive the pool explicitly.
 threadlocal var active: ?*Persistent = null;
 
-fn testLibrary() ?*Library {
+pub fn testLibrary() ?*Library {
     if (!builtin.is_test) return null;
     const p = active orelse return null;
     return if (p.test_home != null) p.lib.? else null;
@@ -890,7 +890,7 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
 }
 
 /// Ends the use of a library. A process that ends anyway saves itself the time that closing takes.
-fn done(l: *Library, w: *Io.Writer, stays: bool) void {
+pub fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     keep(l, w);
     if (active != null) l.leave() else if (stays) l.close();
 }
@@ -1094,6 +1094,7 @@ pub fn buildWith(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows, 
 }
 
 const grants = @import("grants.zig");
+const loaded = @import("loaded.zig");
 
 const Permissions = struct {
     read: std.ArrayList(S) = .empty,
@@ -1293,6 +1294,7 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     try w.flush();
     var run_options = given;
     run_options.build.sample_run = o.sample_run;
+    if (try loaded.refused(a, io, made.programs[0], w)) return 1;
     return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
 }
 
@@ -1361,6 +1363,16 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
+    if (asked.weak) {
+        if (args.len != 0) {
+            try w.writeAll("--weak runs all tests: take away what is after --\n");
+            return 1;
+        }
+        if (builtin.os.tag == .windows) return error.GapConfinedRunner;
+        var with_rows = asked;
+        with_rows.build = o;
+        return @import("weak.zig").run(a, io, with_rows, lease.pool, w);
+    }
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
@@ -1393,11 +1405,12 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
     return status;
 }
 
-fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer, inventory: ?*passed.Inventory) !u8 {
+pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer, inventory: ?*passed.Inventory) !u8 {
     if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
     var status: u8 = 0;
     var sampled: std.ArrayList(u8) = .empty;
     for (made.programs, 0..) |file, i| {
+        if (asked.trial != null and status != 0) break;
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
         const guard = try passed.lock(a, io, file);
@@ -1417,6 +1430,7 @@ fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *
                 continue;
             }
         };
+        if (try loaded.refused(a, io, file, w)) return 1;
         try w.print("running {s}\n", .{file});
         try w.flush();
         var retries: passed.Retries = .{};
@@ -1425,9 +1439,9 @@ fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *
             defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
             try passed.tell(a, io, file, p, folder, &retries);
             const launch = now();
-            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .deadline = asked.trial, .input = if (asked.trial != null) "" else if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
             var captured: S = "";
-            if (!made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
+            if (asked.trial == null and !made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
             if (inventory != null and asked.capture == null and !asked.quiet) may.output = Io.File.stderr();
             const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
             if (asked.why) {
@@ -1440,7 +1454,7 @@ fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *
                 try w.flush();
                 continue;
             };
-            if (retries.failed or (p == null and said != 0)) {
+            if (asked.trial != null) {} else if (retries.failed or (p == null and said != 0)) {
                 try passed.forget(a, io, file);
             } else if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
                 try passed.forget(a, io, file);
@@ -1497,6 +1511,11 @@ pub const TestOptions = struct {
     rerun: bool = false,
     /// Says why a test runs every time.
     why: bool = false,
+    /// Changes the code instead, and lists what no test notices: `weak.zig`.
+    weak: bool = false,
+    limit: ?u32 = null,
+    /// The code was changed on purpose. The first failure ends the run, and what passes is not recorded.
+    trial: ?*confined.Deadline = null,
     /// Nobody sees what the tests print. For tests, whose runner talks through this process's output.
     quiet: bool = false,
 
@@ -1505,8 +1524,19 @@ pub const TestOptions = struct {
         var o: TestOptions = .{};
         var rest: std.ArrayList(S) = .empty;
         for (args, 0..) |arg, i| {
+            if (i != 0 and std.mem.eql(u8, args[i - 1], "--limit")) {
+                if (o.limit != null) return null;
+                o.limit = std.fmt.parseInt(u32, arg, 10) catch return null;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--limit") and !expectsValue(args, i)) {
+                if (i + 1 == args.len) return null;
+                continue;
+            }
             const flag = if (std.mem.eql(u8, arg, "--rerun"))
                 &o.rerun
+            else if (std.mem.eql(u8, arg, "--weak"))
+                &o.weak
             else if (std.mem.eql(u8, arg, "--why"))
                 &o.why
             else if (std.mem.eql(u8, arg, "--inventory"))
@@ -1523,6 +1553,8 @@ pub const TestOptions = struct {
         if (o.inventory and o.list) return null;
         o.build = BuildOptions.parse(rest.items) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
+        if (!o.weak and o.limit != null) return null;
+        if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null or o.build.source_root != null)) return null;
         return o;
     }
 };
@@ -1540,6 +1572,21 @@ test "rust.check test inventory stays out of the executable identity" {
         try t.expectEqual(null, try TestOptions.parse(a, &.{ flag, flag }));
     }
     try t.expectEqual(null, try TestOptions.parse(a, &.{ "--inventory", "--list" }));
+}
+
+test "rust.check weak takes a limit and none of the words that choose tests" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try TestOptions.parse(a, &.{ "--limit", "7", "app", "--weak" })).?;
+    try t.expect(o.weak and o.limit == 7);
+    try t.expectEqualStrings("app", o.build.dir);
+    for ([_][]const S{
+        &.{ "--limit", "7" },                           &.{ "--weak", "--limit" }, &.{ "--weak", "--limit", "x" },
+        &.{ "--weak", "--limit", "1", "--limit", "2" }, &.{ "--weak", "--weak" },  &.{ "--weak", "--rerun" },
+        &.{ "--weak", "--why" },                        &.{ "--weak", "--list" },  &.{ "--weak", "--bin", "a" },
+    }) |words| try t.expectEqual(null, try TestOptions.parse(a, words));
 }
 
 pub const Made = struct {
@@ -1566,7 +1613,7 @@ pub const Made = struct {
 };
 
 /// Tests keep machine code beside their own package.
-fn store(o: BuildOptions) !S {
+pub fn store(o: BuildOptions) !S {
     return if (builtin.is_test) (if (std.mem.endsWith(u8, o.dir, ".rs")) std.fs.path.dirname(o.dir).? else o.dir) else userHome();
 }
 
@@ -1883,7 +1930,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         return null;
     }
     var q = db.worker(a, 0);
-    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+    if (target != .x86_64_windows) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     const early = dest != null and place != null and !external and policy == null and optimization.inventory == null and root.harness != Def.none;
@@ -1979,9 +2026,12 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     switch (image) {
         inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
+    switch (image) {
+        inline .aarch64_linux, .aarch64_macos, .x86_64_linux => |*machine| machine.libraries = linked.libraries.keys(),
+        .x86_64_windows => {},
+    }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
-        machine.libraries = linked.libraries.keys();
         if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
             if (x.name) |name| {
                 try w.print("not built: `{s}`: `{s}` is in no library that it links\n", .{ root.options.name, name });
