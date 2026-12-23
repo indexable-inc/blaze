@@ -1,6 +1,6 @@
 //! The lexer against `rustc_lexer` alone: the same tokens, checkpoints, long tokens and errors
 //! from [`LexedStr::lex`] with and without the byte classes, on the parser's files in every
-//! edition, on every `.rs` file of the tree's `library/`, `crates/` and `tools/harness/`, and on texts
+//! edition, on every `.rs` file of the tree's `packages/`, and on texts
 //! a mutation fuzzer makes from them.
 
 use std::{
@@ -383,14 +383,13 @@ fn special_tokens_lex_alike_at_every_offset_of_a_window() {
     }
 }
 
-/// Every `.rs` file of the tree's `crates/` and
-/// `tools/harness/` (the harness projects) lexes alike, in the 2015 edition and the current one,
+/// Every `.rs` file of `packages/` lexes alike, in the 2015 edition and the current one,
 /// on as many threads as the machine has.
 #[test]
 fn every_file_of_the_corpus_lexes_alike() {
     let root = manifest_dir().join("../..");
-    let files = rust_files(["crates", "tools/harness"].map(|dir| root.join(dir)));
-    assert!(files.len() > 1000, "{} files in crates/ and tools/harness/", files.len());
+    let files = rust_files(["packages"].map(|dir| root.join(dir)));
+    assert!(files.len() > 1000, "{} files in packages/", files.len());
     let (next, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let workers = std::thread::available_parallelism().map_or(4, |it| it.get());
     std::thread::scope(|scope| {

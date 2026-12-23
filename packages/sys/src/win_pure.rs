@@ -324,7 +324,7 @@ pub enum WhvMapRangeError {
 }
 
 /// Validates that a guest-physical mapping lies strictly within a 4 KiB-aligned slice of an
-/// `AnonymousPrivateGuestRam` allocation (Rule 73, `hvbox.md` host safety).
+/// `AnonymousPrivateGuestRam` allocation.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn whpx_validate_gpa_mapping(

@@ -1,5 +1,5 @@
 //! "A cost or a guarantee the caller should decide is an argument or a type, never a default"
-//! (docs/plan/design/std.md, "The second rule"): one example test for each place bstd used
+//! (packages/bstd/std.md, "The second rule"): one example test for each place bstd used
 //! to decide for its caller, showing that the explicit form does what it says and that what
 //! was implicit is gone. The invariant across crashes is [`super::durable`]'s.
 //!

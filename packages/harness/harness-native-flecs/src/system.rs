@@ -1,4 +1,7 @@
 //! Phased systems and synchronous observers over `blaze-ecs`.
+//!
+//! Put a dependent system in a later phase. Declaring reads or writes does not order systems.
+//! If an observer misses an event, check deferred deletion and the outer flush.
 use crate::engine::{FilterTerm, ObserverEntry, ObserverRunner, PendingObserver, ResolvedId, SystemEntry, WorldCore};
 use crate::query::{Builder, QueryTuple, with_row};
 use crate::{EntityView, IntoId, WorldRef};

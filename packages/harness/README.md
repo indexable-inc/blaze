@@ -7,7 +7,7 @@ on den's flecs stack, libghostty for terminal state). Imported with its history 
 `indexable-inc/harness` repository on 2026-11-03.
 
 Every `harness*` crate here is a member of blaze's one workspace (the root `Cargo.toml` lists each; one
-`Cargo.lock` at the root; docs/plan/decisions.json D223, 2026-11-27). Build it with the
+`Cargo.lock` at the root). Build it with the
 current blaze, on the Mac, from the repository root:
 
     blaze build --release -p harness -p harness-native -p harness-video
@@ -66,7 +66,7 @@ error naming its file. The daemon passes the list to the kernel as `HARNESS_SKIL
 serves are one list, for claude, codex and cursor alike. A topic only some tasks need goes in a skill, not the note.
 
 The daemon finds the TypeScript kernel at `$HARNESS_ROOT/src/mcp.ts`, by default `packages/harness/mcp`
-in the checkout it was built from. UI work: the [harness skill](../../.agents/skills/harness/SKILL.md).
+in the checkout it was built from. For UI work, see [Harness instructions](AGENTS.md).
 
 For offscreen visual checks, `HARNESS_NATIVE_SHOT_CALLS=<file.json>` schedules live native world calls:
 `[{"at": 0.8, "call": {"op": "emotion", "device": "/private/tmp/shot/harnessd.sock", "session": 1,

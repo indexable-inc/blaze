@@ -1,5 +1,5 @@
 //! The worlds a sans-IO core runs against, as reference models
-//! (docs/plan/design/proofs-for-sans-io.md, section 2).
+//! (packages/core/proofs-for-sans-io.md, section 2).
 //!
 //! A core asks for effects and is told how each ended. What may be told is the world's to say:
 //! a clock never runs back, a sync makes durable what was written before it was asked, a power

@@ -1,4 +1,6 @@
 //! Findings drawn on the code, as an editor's inline view draws them, in the terminal.
+//! Group downstream failures under the primary span and count omissions. Parse suggested
+//! edits with the real parser. Check styled rows on narrow terminals with wide characters.
 //!
 //! ```text
 //! error  this build of blaze cannot read the dependency `bstd` yet

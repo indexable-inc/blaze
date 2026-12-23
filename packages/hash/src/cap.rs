@@ -1,5 +1,5 @@
 //! Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator hash tables
-//! (`docs/plan/design/using-alloc-unification.md`, Option A Wave 2).
+//! (`packages/own/using-alloc-unification.md`, Option A Wave 2).
 //!
 //! [`Map<K, V, S>`] and [`Set<T, S>`] store **zero allocator bytes** (`24 B` on 64-bit with a
 //! zero-sized hasher such as [`FixedState`] or [`crate::BuildKeyHasher`], and `24 B` for

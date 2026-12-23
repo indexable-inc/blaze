@@ -1,4 +1,4 @@
-//! A panic inside a poll ([`crate::coroutine::split_with`]; ASYNC.md D-A5), tested as
+//! A panic inside a poll ([`crate::coroutine::split_with`]), tested as
 //! [`super`] tests the pass: random bodies run directly and as the machine, traces equal. A
 //! child of `coroutine_tests`, so it shares its interpreter, whose one invoked callee,
 //! `may_unwind(i64)`, observes its argument and unwinds when it is odd.

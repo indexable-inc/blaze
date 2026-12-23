@@ -1,6 +1,6 @@
 [package]
 name = "blaze-sh"
-description = "bstd::sh: blaze's own structured shell language core (docs/plan/design/sh.md): pipelines of typed values, O(1) copy-on-write forkable engine state, Rust REPL cell protocol, sans-IO, no_std, every allocation in the caller's Alloc"
+description = "bstd::sh: blaze's own structured shell language core: pipelines of typed values, O(1) copy-on-write forkable engine state, Rust REPL cell protocol, sans-IO, no_std, every allocation in the caller's Alloc"
 publish = false
 
 version.workspace = true

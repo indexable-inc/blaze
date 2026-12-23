@@ -50,6 +50,8 @@ pub const Variants = struct {
         const f = &module.functions.items[target];
         if (f.param_count == 0 or f.insts.len > 128 or f.blocks.items.len < 2 or f.blocks.items.len > 16) return;
         const caller = &module.functions.items[id];
+        // A cold edge must not spend a limited clone slot before a hot site.
+        if (f.attrs.cold or caller.attrs.cold) return;
         const args = caller.physicalArgs(i);
         for (args) |arg| {
             if (caller.insts.items(.op)[arg] == .const_u64) break;
@@ -86,3 +88,44 @@ pub const Variants = struct {
         self.count += 1;
     }
 };
+
+test "native samples reserve specialization slots for hot callers and callees" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const names = [_][]const u8{ "common", "rare", "cleanup", "loop" };
+    for (names[0..2]) |name| {
+        var b = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, try b.param(0), try b.constU64(2)), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.syscall(20, &.{}));
+        b.switchToBlock(no);
+        try b.ret(try b.syscall(24, &.{}));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    for (names[2..], 0..) |name, i| {
+        var b = try ssa.SsaBuilder.init(a, name, &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        // The first caller could exhaust both variants of the common callee.
+        _ = try b.call(@intCast(i), .u64, &.{try b.constU64(0)});
+        try b.ret(try b.call(0, .u64, &.{try b.constU64(i + 1)}));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    const program: @import("profile.zig").Program = .{ .module = &m, .target = "arm", .symbols = &names };
+    const header = std.mem.sliceTo(try program.template(a), '\n');
+    const counts = try std.mem.concat(a, u8, &.{ header, "\n9\tcommon\n0\trare\n0\tcleanup\n8\tloop\n" });
+    var view = try program.apply(a, counts);
+    _ = try @import("driver.zig").optimizeModule(a, &view);
+    try @import("validate.zig").validateModule(a, &view);
+    try t.expectEqual(5, view.functions.items.len);
+    const clone = &view.functions.items[4];
+    const call = std.mem.findScalar(ssa.Op, clone.insts.items(.op), .syscall) orelse return error.MissingCall;
+    try t.expectEqual(20, clone.insts.items(.aux)[call]);
+}

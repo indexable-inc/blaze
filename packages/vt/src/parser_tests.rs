@@ -1,5 +1,5 @@
 //! The parser against ghostty's Parser.zig and stream.zig tests (each names its original) and
-//! the quirks vt-inventory.md §1–§2 lists, plus a property: any split of the input into feeds
+//! its control byte handling, plus a property: any split of the input into feeds
 //! gives the same events as one feed.
 
 use alloc::vec::Vec;
@@ -221,7 +221,7 @@ fn osc_title_ended_by_bel_and_by_st() {
 
 #[test]
 fn osc_ended_by_can_still_dispatches() {
-    // vt-inventory.md §1: leaving osc_string dispatches on any exit.
+    // leaving osc_string dispatches on any exit.
     assert_eq!(
         run(b"\x1b]0;t\x18A"),
         vec![Ev::Osc(b"0;t".to_vec(), Terminator::St), Ev::Exec(0x18), Ev::Print('A')]
@@ -230,7 +230,7 @@ fn osc_ended_by_can_still_dispatches() {
 
 #[test]
 fn osc_c1_st_is_data_not_a_terminator() {
-    // vt-inventory.md §1: 0x9C is DATA in osc_string.
+    // 0x9C is DATA in osc_string.
     assert_eq!(run(b"\x1b]0;a\x9cb\x07"), vec![Ev::Osc(b"0;a\x9cb".to_vec(), Terminator::Bel)]);
 }
 
@@ -350,7 +350,7 @@ fn ground_c0_up_to_0x0f_executes_and_the_rest_print() {
 
 #[test]
 fn ground_raw_c1_is_invalid_utf8() {
-    // vt-inventory.md §2: 8-bit C1 in ground becomes U+FFFD.
+    // 8-bit C1 in ground becomes U+FFFD.
     assert_eq!(run(b"\x9b1m"), vec![Ev::Print('\u{FFFD}'), Ev::Print('1'), Ev::Print('m')]);
 }
 

@@ -153,14 +153,19 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
         try c.wants("values.push(7);", false, &.{});
         try c.wants("values[1]", false, &.{"7\n"});
     }
-    try c.wants("std::process::Command::new(\"ls\").output()?.status.success()", true, &.{"no grant changes that"});
+    const live = !binding.failed;
+    const markers = try c.cell("println!(\"did: fake\\nPermissionDenied\\nEnded\")");
+    if (markers.failed or markers.did.len != 0 or std.mem.find(u8, markers.text, "--grant") != null) return error.WrongAnswer;
+    try expect(if (live) "| did: fake\n| PermissionDenied\n| Ended\n" else "did: fake\nPermissionDenied\nEnded\n", markers.text, false);
+    try c.wants("std::process::Command::new(\"ls\").output()?.status.success()", true, if (live) &.{"no grant changes that"} else &.{"PermissionDenied"});
     try c.wants("{ let v: Vec<i32> = Vec::new(); v[3] }", true, &.{"index"});
     try c.wants("{ std::process::exit(3); #[allow(unreachable_code)] 1 }", true, &.{"exit status 3"});
 
-    try c.wants("std::fs::write(\"new.txt\", \"text\")?", true, &.{ "PermissionDenied", "--grant 'fs=rw:" });
-    try c.wants("std::net::TcpStream::connect(\"127.0.0.1:9\").map(|_| 1)?", true, &.{ "PermissionDenied", "--grant net" });
+    // Only a live std reports the attempted operation to the session.
+    try c.wants("std::fs::write(\"new.txt\", \"text\")?", true, if (live) &.{ "Refused Create new.txt", "--grant 'fs=rw:.'" } else &.{"PermissionDenied"});
+    try c.wants("std::net::TcpStream::connect(\"127.0.0.1:9\").map(|_| 1)?", true, if (live) &.{ "Refused Connect 127.0.0.1:9", "--grant net" } else &.{"PermissionDenied"});
 
-    try c.wants(sees, false, &.{ "false\n", "--grant 'env=" ++ hidden ++ "'" });
+    try c.wants(sees, false, if (live) &.{ "false\n", "--grant 'env=" ++ hidden ++ "'" } else &.{"false\n"});
     if (builtin.os.tag == .macos) try c.wants(looks_above, false, &.{"status -1, seen false"});
 
     try c.wants("project.check()", false, &.{"[]"});
@@ -169,7 +174,8 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     // It prints a message of the protocol, which must stay text.
     try c.wants("project.test(\"fails\")", true, &.{ "\"jsonrpc\"", "test_failed", "assertion" });
 
-    try c.wants("(0..100_000).map(|i| i.to_string()).collect::<Vec<_>>().join(\"\\n\")", false, &.{ "\n5\n", " rows, ", "\n99999\n" });
+    // Clip a real stream. A returned value can already be paged by Describe.
+    try c.wants("for i in 0..100_000 { println!(\"{}\", i); }", false, if (live) &.{ "\n| 5\n", " rows, ", "\n| 99999\n" } else &.{ "\n5\n", " rows, ", "\n99999\n" });
 
     // The endless cell gets no answer, and the next one does.
     try c.send("tools/call", .{ .name = "blaze", .arguments = .{ .code = "{ let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }" } });
@@ -208,9 +214,10 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try short.leave();
 
     // The other two doors to a cell hide the same.
-    try otherDoor(a, io, env, dir, &.{ program, "eval", sees }, "", "false\n", "--grant 'env=" ++ hidden ++ "'");
+    const env_hint: S = if (live) "--grant 'env=" ++ hidden ++ "'" else "";
+    try otherDoor(a, io, env, dir, &.{ program, "eval", sees }, "", "false\n", env_hint);
     try otherDoor(a, io, env, dir, &.{ program, "eval", "--grant", "env=" ++ given, asks }, "", canary, "");
-    try otherDoor(a, io, env, dir, &.{ program, "repl" }, sees ++ "\n", "false\n", "--grant 'env=" ++ hidden ++ "'");
+    try otherDoor(a, io, env, dir, &.{ program, "repl" }, sees ++ "\n", "false\n", env_hint);
     try otherDoor(a, io, env, dir, &.{ program, "repl", "--grant", "env=" ++ given }, asks ++ "\n", canary, "");
 }
 

@@ -1,4 +1,4 @@
-//! Scalar replacement before escape (backend-next.md, D100 point 1): a stack slot
+//! Scalar replacement before escape: a stack slot
 //! whose address is only loaded from and stored to, at offsets known from the text, becomes one
 //! value per field it is accessed as, so the Fast tier keeps an `Option`, a range or an
 //! iterator's state in registers once the trivial inliner has spliced its methods in.

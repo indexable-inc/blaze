@@ -508,8 +508,7 @@ pub enum BlockKind {
     Shape(blaze_core::sim::block::ShapeError),
     /// The facts the device gave cannot be a device's.
     Facts(FactsError),
-    /// What the operation needs is not built yet: the effect or call it names
-    /// (docs/plan/design/store-next.md, "D182").
+    /// What the operation needs is not built yet: the effect or call it names.
         Unbuilt { needs: &'static str },
     /// The context stopped the wait.
     Stopped(Stopped),

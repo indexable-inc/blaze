@@ -40,12 +40,12 @@ members = [
     "packages/harness/harness-proto",
     "packages/harness/harness-video",
     "packages/harness/harness-vt",
-    "tools/astlog/cli",
-    "tools/astlog/core",
-    "tools/astlog/edit-applier",
-    "tools/astlog/engine",
-    "tools/astlog/error-chain",
-    "tools/astlog/langs",
+    "packages/astlog/cli",
+    "packages/astlog/core",
+    "packages/astlog/edit-applier",
+    "packages/astlog/engine",
+    "packages/astlog/error-chain",
+    "packages/astlog/langs",
 ]
 exclude = [
     "packages/live",
@@ -56,18 +56,22 @@ exclude = [
     "packages/channel",
     # Holds no manifest itself. Its crates are named above.
     "packages/harness",
-    "tools/harness",
+    # No manifest: apps of several crates, proofs in Lean, the website's files.
+    "packages/astlog",
+    "packages/proofs",
+    "packages/site-web",
+    "packages/bfind",
 ]
 resolver = "2"
 
 [workspace.metadata.blaze]
 # `sandboxed-tests` sandboxes every member's tests on macOS, where tests are sandboxed only on
-# an opt-in (docs/plan/design/test.md), and on the stage 0 at `version` below, which
+# an opt-in (compiler/src/project/test.md), and on the stage 0 at `version` below, which
 # predates sandboxed tests by default. On Linux a blaze since notes that it does nothing there.
 experimental = ["sandboxed-tests"]
 version = "0.20261105.4"
 # A build may not change Cargo.lock or blaze.lock, here as under CI: `blaze lock` changes them,
-# saying what moved (docs/plan/design/lock-policy.md).
+# saying what moved.
 lock = "required"
 # Opt-in workspace warnings-as-errors: Blaze keeps warnings as warnings by default for external
 # users; Blaze's own workspace opts in so `blaze::external_crate_dep` warnings on
@@ -158,7 +162,7 @@ std-vendored-upstream = [
 ]
 
 [workspace.metadata.blaze.native.cef]
-pin = "tools/pins/cef.json"
+pin = "packages/pins/data/cef.json"
 env = "CEF_PATH"
 packages = ["cef-dll-sys"]
 
@@ -331,12 +335,17 @@ blaze-bstd-convert = { path = "packages/bstd-convert" }
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
 blaze-algebra = { path = "packages/algebra" }
 blaze-alloc-count = { path = "packages/alloc-count" }
+blaze-alloc_stacks = { path = "packages/alloc_stacks" }
 blaze-archive = { path = "packages/archive" }
 blaze-arrow-ipc = { path = "packages/arrow-ipc" }
+blaze-assert = { path = "packages/assert" }
+blaze-atomics = { path = "packages/atomics" }
+blaze-autodiff = { path = "packages/autodiff" }
 blaze-automaton = { path = "packages/automaton" }
 blaze-base64 = { path = "packages/base64" }
 blaze-bitflags = { path = "packages/bitflags" }
 blaze-blake3 = { path = "packages/blake3" }
+blaze-budget = { path = "packages/budget" }
 blaze-bytes = { path = "packages/bytes" }
 blaze-bzip2 = { path = "packages/bzip2" }
 blaze-c = { path = "packages/c" }
@@ -353,43 +362,56 @@ blaze-cell = { path = "packages/cell" }
 blaze-cert = { path = "packages/cert" }
 blaze-check = { path = "packages/check" }
 blaze-cidr = { path = "packages/cidr" }
+blaze-cli = { path = "packages/cli" }
 blaze-cli-spec = { path = "packages/cli-spec" }
 blaze-columns = { path = "packages/columns" }
 blaze-comptime = { path = "packages/comptime", features = ["protocol"] }
 blaze-cond = { path = "packages/cond" }
+blaze-cookie = { path = "packages/cookie" }
 blaze-core = { path = "packages/core" }
+blaze-cpu = { path = "packages/cpu" }
 blaze-cron = { path = "packages/cron" }
+blaze-crypto = { path = "packages/crypto" }
 blaze-csv = { path = "packages/csv" }
 blaze-data = { path = "packages/data" }
 blaze-db = { path = "packages/db" }
 blaze-deflate = { path = "packages/deflate" }
+blaze-diff = { path = "packages/diff" }
+blaze-digest = { path = "packages/digest" }
 blaze-dns = { path = "packages/dns" }
 blaze-dotenv = { path = "packages/dotenv" }
 blaze-ecs = { path = "packages/ecs" }
 blaze-ecs-explorer = { path = "packages/ecs-explorer" }
 blaze-ed25519 = { path = "packages/ed25519" }
 blaze-enum_int = { path = "packages/enum_int" }
+blaze-error = { path = "packages/error" }
 blaze-fixed = { path = "packages/fixed" }
+blaze-flat = { path = "packages/flat" }
 blaze-format = { path = "packages/format" }
 blaze-format-core = { path = "packages/format-core" }
 blaze-frame = { path = "packages/frame" }
+blaze-freeze = { path = "packages/freeze" }
 blaze-frost = { path = "packages/frost" }
 blaze-git = { path = "packages/git" }
 blaze-git-fetch = { path = "packages/git-fetch", features = ["fetch"] }
 blaze-glob = { path = "packages/glob" }
 blaze-gpu-emit = { path = "packages/gpu-emit" }
+blaze-graphql = { path = "packages/graphql" }
 blaze-h1 = { path = "packages/h1" }
 blaze-h2 = { path = "packages/h2" }
 blaze-hash = { path = "packages/hash", features = ["shared"] }
 blaze-hashcons = { path = "packages/hashcons" }
 blaze-hex = { path = "packages/hex" }
 blaze-http = { path = "packages/http", default-features = false }
+blaze-hw = { path = "packages/hw" }
 blaze-hw-probe = { path = "packages/hw-probe" }
 blaze-ids = { path = "packages/ids", features = ["data", "roots", "radix", "rng", "meter"] }
+blaze-image = { path = "packages/image" }
 blaze-int = { path = "packages/int" }
 blaze-iter = { path = "packages/iter" }
 blaze-js = { path = "packages/js" }
 blaze-json = { path = "packages/json" }
+blaze-jwt = { path = "packages/jwt" }
 blaze-keyof = { path = "packages/keyof" }
 blaze-kit = { path = "packages/kit" }
 blaze-leb128 = { path = "packages/leb128" }
@@ -397,18 +419,27 @@ blaze-lex = { path = "packages/lex" }
 blaze-lir = { path = "packages/lir" }
 blaze-locale = { path = "packages/locale" }
 blaze-lock = { path = "packages/lock" }
+blaze-logical_table = { path = "packages/logical_table" }
+blaze-lz4 = { path = "packages/lz4" }
+blaze-lz77 = { path = "packages/lz77" }
 blaze-machine = { path = "packages/machine" }
 blaze-manifest = { path = "packages/manifest" }
+blaze-markdown = { path = "packages/markdown" }
+blaze-markup = { path = "packages/markup" }
 blaze-math = { path = "packages/math" }
 blaze-mem = { path = "packages/mem" }
 blaze-memchr = { path = "packages/memchr" }
+blaze-memo = { path = "packages/memo" }
 blaze-meter = { path = "packages/meter" }
+blaze-module_region = { path = "packages/module_region" }
 blaze-name = { path = "packages/name" }
 blaze-newtype = { path = "packages/newtype" }
 blaze-order = { path = "packages/order" }
+blaze-otp = { path = "packages/otp" }
 blaze-own = { path = "packages/own" }
 blaze-ownership = { path = "packages/ownership" }
 blaze-paths = { path = "packages/paths" }
+blaze-pattern_domain = { path = "packages/pattern_domain" }
 blaze-pbr = { path = "packages/pbr" }
 blaze-phf = { path = "packages/phf", version = "0.0.0" }
 blaze-pins = { path = "packages/pins" }
@@ -420,14 +451,19 @@ blaze-queue = { path = "packages/queue" }
 blaze-quic = { path = "packages/quic" }
 blaze-radix = { path = "packages/radix" }
 blaze-rate = { path = "packages/rate" }
+blaze-reach = { path = "packages/reach" }
 blaze-reclaim = { path = "packages/reclaim" }
+blaze-reflect = { path = "packages/reflect" }
 blaze-regex = { path = "packages/regex" }
+blaze-replay_trace = { path = "packages/replay_trace" }
 blaze-report = { path = "packages/report" }
 blaze-rng = { path = "packages/rng" }
 blaze-roots = { path = "packages/roots" }
 blaze-router = { path = "packages/router" }
+blaze-safety = { path = "packages/safety" }
 blaze-script = { path = "packages/script" }
 blaze-search = { path = "packages/search" }
+blaze-secret = { path = "packages/secret" }
 blaze-semver = { path = "packages/semver", features = ["data"] }
 blaze-sha1 = { path = "packages/sha1" }
 blaze-sha256 = { path = "packages/sha256" }
@@ -435,17 +471,22 @@ blaze-silicon = { path = "packages/silicon" }
 blaze-sim = { path = "packages/sim" }
 blaze-site-gen = { path = "packages/site-gen" }
 blaze-site-wasm = { path = "packages/site-wasm" }
+blaze-snappy = { path = "packages/snappy" }
+blaze-soa_reflect = { path = "packages/soa_reflect" }
 blaze-solve = { path = "packages/solve" }
 blaze-sort = { path = "packages/sort" }
 blaze-spin = { path = "packages/spin" }
 blaze-sql = { path = "packages/sql" }
 blaze-sse = { path = "packages/sse" }
 blaze-std = { path = "packages/bstd" }
+blaze-strx = { path = "packages/strx" }
 blaze-swiss = { path = "packages/swiss" }
 blaze-sys = { path = "packages/sys" }
 blaze-tab = { path = "packages/tab" }
 blaze-tar = { path = "packages/tar" }
 blaze-template = { path = "packages/template" }
+blaze-terminal = { path = "packages/terminal" }
+blaze-test_kit = { path = "packages/test_kit" }
 blaze-text = { path = "packages/text" }
 blaze-text-size = { path = "packages/text-size" }
 blaze-time = { path = "packages/time" }
@@ -456,6 +497,8 @@ blaze-tts = { path = "packages/tts" }
 blaze-unicode = { path = "packages/unicode" }
 blaze-units = { path = "packages/units" }
 blaze-url = { path = "packages/url" }
+blaze-uuid = { path = "packages/uuid" }
+blaze-video = { path = "packages/video" }
 blaze-watch = { path = "packages/watch" }
 blaze-wire = { path = "packages/wire" }
 blaze-ws = { path = "packages/ws" }
@@ -474,10 +517,10 @@ parser = { path = "packages/parser", version = "0.0.0", features = ["trace", "me
 rustc_lexer = { path = "packages/rustc_lexer" }
 tar = { version = "0.4.46", default-features = false }
 test-utils = { path = "packages/test-utils", version = "0.0.0" }
-ast-merge-langs = { path = "tools/astlog/langs" }
-astlog = { path = "tools/astlog/cli" }
-astlog-core = { path = "tools/astlog/core" }
-astlog-engine = { path = "tools/astlog/engine" }
+ast-merge-langs = { path = "packages/astlog/langs" }
+astlog = { path = "packages/astlog/cli" }
+astlog-core = { path = "packages/astlog/core" }
+astlog-engine = { path = "packages/astlog/engine" }
 bgit = { path = "packages/bgit" }
 blaze-diag-parse = { path = "packages/diag-parse" }
 blaze-dust = { path = "packages/dust" }
@@ -505,8 +548,8 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 cef = { version = "=156.3.0", default-features = false }
 crossterm = "0.29.0"
 dispatch2 = "0.3.1"
-edit-applier = { path = "tools/astlog/edit-applier" }
-error-chain = { path = "tools/astlog/error-chain" }
+edit-applier = { path = "packages/astlog/edit-applier" }
+error-chain = { path = "packages/astlog/error-chain" }
 gpu = { path = "packages/gpu" }
 gpu-macros = { path = "packages/gpu-macros" }
 harfrust = "=0.14.0"
@@ -615,7 +658,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(mblaze)',
     "cfg(blaze_check)",
     # Set by blaze for every crate it compiles: what needs blaze's extensions (packages/bstd;
-    # docs/plan/design/std.md, "Two builders").
+    # packages/bstd/std.md, "Two builders").
     "cfg(blaze)",
 ] }
 unused_extern_crates = "warn"
@@ -660,8 +703,8 @@ too_many_arguments = "allow"
 type_complexity = "allow"
 wrong_self_convention = "allow"
 
-## deny: allocation, dyn and clones are controlled mechanically
-## (docs/plan.md). The lints marked `no baseline yet` were lowered from deny until their
+## deny: allocation, dyn and clones are controlled mechanically.
+## The lints marked `no baseline yet` were lowered from deny until their
 ## findings are fixed.
 redundant_clone = "warn" # no baseline yet; back to deny at zero findings
 clone_on_ref_ptr = "warn" # no baseline yet; back to deny at zero findings
@@ -680,7 +723,7 @@ useless_vec = "warn" # no baseline yet; back to deny at zero findings
 useless_borrows_in_formatting = "warn" # no baseline yet; back to deny at zero findings
 
 ## deny: every unsafe block says why it is sound, one operation each
-## (docs/plan/design/unsafe.md)
+## (compiler/src/rust/unsafe.md)
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "warn" # no baseline yet; back to deny at zero findings
 

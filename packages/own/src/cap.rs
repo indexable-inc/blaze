@@ -1,5 +1,5 @@
 //! Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator containers
-//! (`docs/plan/design/using-alloc-unification.md`, Option A Wave 1).
+//! (`packages/own/using-alloc-unification.md`, Option A Wave 1).
 //!
 //! The linear containers store **zero allocator bytes**. Vectors and strings share the
 //! indexed buffer implementation in `crate::indexed_vec::RawParts`.

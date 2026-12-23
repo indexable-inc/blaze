@@ -479,7 +479,7 @@ test "rust.mono native callers survive a changed constant but not a changed CPU"
         var cache = try saved.Store.open(a, t.io, try dir.dir.realPathFileAlloc(t.io, ".", a), .{ .name = "dep" }, .aarch64_macos, cpu, &m);
         const expected = try compileModule(a, &m, .native, cpu);
         const actual = try compileStored(a, &m, .native, cpu, &cache);
-        try t.expectEqual(hits, cache.hits);
+        try t.expectEqual(hits, cache.pack.hits);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
     }
@@ -521,7 +521,7 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         var cache = try saved.Store.open(a, t.io, try dir.dir.realPathFileAlloc(t.io, ".", a), .{ .name = "parallel", .goal = case.tier }, .aarch64_macos, .{}, &m);
         const expected = try compileModule(a, &m, .native, .{});
         const actual = try compileStored(a, &m, .native, .{}, &cache);
-        try t.expectEqual(case.hits, cache.hits);
+        try t.expectEqual(case.hits, cache.pack.hits);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
         try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);

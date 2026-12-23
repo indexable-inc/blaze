@@ -21,7 +21,9 @@
 //! tested on a scripted child with a planted bug ([`CollectPlant`]); [`Spawner::output`] is its
 //! thin driver. The two pipes are read in turns of [`SLICE`] each, as the hermetic run's port
 //! reads them (procs/hermetic/native.rs): blaze-core has no wait on two descriptors of a child
-//! at once yet (the report of this piece names it).
+//! at once yet.
+
+// TODO: Accept raw arguments and piped input bytes. Share one wait for both output pipes with hermetic runs.
 
 use core::time::Duration;
 

@@ -1,3 +1,4 @@
+//! A missing source or failed download can succeed on the next command. Never cache either as a package verdict.
 //! Online refresh is explicit. Offline plans never revalidate the index.
 const std = @import("std");
 const stage = @import("gh_fetch.zig").stage;

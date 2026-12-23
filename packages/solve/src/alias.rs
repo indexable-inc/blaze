@@ -1,5 +1,5 @@
 //! Aliases: projection goals, normalizes-to goals, opaque types, associated consts, and the
-//! item bounds of a rigid alias self type (solve.md, "Candidates and merging", helper 2).
+//! item bounds of a rigid alias self type.
 //!
 //! Ported from the pinned reference, `vendor/rustc_next_trait_solver/src/solve`:
 //! - `project_goals/mod.rs`: `compute_projection_goal`, `normalize_associated_term`

@@ -1,6 +1,6 @@
 //! Pure Blaze static site generator (`packages/site-gen`).
 //!
-//! Replaces all legacy TypeScript (`site/gen/*.ts`, `site/client/*.ts`), external Flecs C/WASM
+//! Replaces all legacy TypeScript (`packages/site-web/gen/*.ts`, `site/client/*.ts`), external Flecs C/WASM
 //! (`site/content/*.flecs`, `site/flecs/`, `site/renderer/`), and hand-written `.css`/`.html`
 //! files with one `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` Blaze core built
 //! directly on [`blaze_ecs::World`] (`Parent` hierarchy, prefabs, typed relations, `using alloc`).
@@ -128,7 +128,7 @@ impl Drop for RenderBuffer<'_> {
     }
 }
 
-/// One generated output artifact destined for `site/dist/` or `site/.gen/`.
+/// One generated output artifact destined for `packages/site-web/dist/` or `packages/site-web/.gen/`.
 #[blaze::linear]
 pub struct GeneratedFile {
     pub rel_path: &'static str,

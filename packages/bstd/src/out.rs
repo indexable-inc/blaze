@@ -1,4 +1,4 @@
-//! Standard output and standard error (docs/plan/design/std.md, `Out`): what a program
+//! Standard output and standard error (packages/bstd/std.md, `Out`): what a program
 //! says to whoever started it. A program can write to either only if it was handed its
 //! [`Out`]: [`Io::out`] for standard output, [`Io::err`] for standard error, two capabilities
 //! of one type, so a function that takes `&Out` writes where its caller chose.
@@ -172,6 +172,7 @@ pub enum OutWhy {
     Stopped(Stopped),
     /// The host refused the write, saying this (a closed pipe, a full disk behind a
     /// redirection).
+    // TODO: Preserve errno through write_out so callers can distinguish a closed pipe from other failures.
     Host(String),
     /// A custom [`OutSink`] refused the write, saying this.
     Sink(&'static str),

@@ -1,5 +1,4 @@
-//! The `dry` and `ask` layers and the `fake` providers at the host's seam (run.md, "Dry, ask
-//! and fake"), on the simulation. A plan is any sequence of calls a program can make through
+//! The `dry` and `ask` layers and the `fake` providers at the host's seam, on the simulation. A plan is any sequence of calls a program can make through
 //! the table (output, clocks, randomness, a sleep, and the file effects the escape carries),
 //! made as a hostile program would make them.
 //!

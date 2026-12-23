@@ -1,5 +1,4 @@
-//! Presence conditions (docs/plan/design/conditions.md; bottom.md 11, "One check covers every
-//! configuration"): the boolean function of a request's cfg variables under which an entry of a
+//! Presence conditions (packages/cond/conditions.md): the boolean function of a request's cfg variables under which an entry of a
 //! record exists, as a reduced ordered binary decision diagram, hash-consed, so equal functions
 //! are equal ids.
 //!

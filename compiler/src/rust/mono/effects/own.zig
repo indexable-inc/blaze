@@ -18,9 +18,11 @@ pub const Definitions = struct {
     queue: *Queue,
     effects: reach.Effects,
     roots: Map(Def, reach.Node) = .empty,
-    /// By number in `effects`, once `settle` ran.
-    local: []row.Row = &.{},
-    rows: []const row.Row = &.{},
+    /// Once `settle` ran.
+    whole: View = .{},
+
+    /// What each function does by itself and in all, by number in `effects`.
+    const View = struct { starts: []const usize = &.{}, edges: []const u32 = &.{}, local: []row.Row = &.{}, rows: []const row.Row = &.{} };
 
     pub fn init(queue: *Queue) Definitions {
         return .{ .queue = queue, .effects = .{
@@ -66,6 +68,7 @@ pub const Definitions = struct {
         var rest: std.ArrayList(u32) = .empty;
         var known = true;
         const root = @backingInt(s.roots.get(d).?);
+        const absent = try s.absentIn(d, args);
         seen[root] = true;
         try left.append(e.a, root);
         while (left.pop()) |i| {
@@ -81,13 +84,47 @@ pub const Definitions = struct {
             };
             try rest.append(e.a, i);
             if (own.lost) known = false;
-            for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]]) |to| {
-                if (seen[to]) continue;
+            for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]], e.starts.items[i]..) |to, at| {
+                if (seen[to] or absent.contains(@intCast(at))) continue;
                 seen[to] = true;
                 try left.append(e.a, to);
             }
         }
         return .{ .vertices = if (known) out.items else null, .rest = rest.items };
+    }
+
+    /// The edges to impls that the instance of `d` with `args` does not have, because the program has another one there.
+    fn absentIn(s: *Definitions, d: Def, args: T) !Map(u32, void) {
+        const e = &s.effects;
+        var out: Map(u32, void) = .empty;
+        if (e.choices.items.len == 0) return out;
+        const seen = try e.a.alloc(bool, e.owns.items.len);
+        @memset(seen, false);
+        var left: std.ArrayList(u32) = .empty;
+        const root = @backingInt(s.roots.get(d).?);
+        seen[root] = true;
+        try left.append(e.a, root);
+        while (left.pop()) |i| {
+            const start = e.starts.items[i];
+            const end = e.starts.items[i + 1];
+            for (e.choices.items) |choice| {
+                if (choice.first < start or choice.end > end) continue;
+                var nothing: std.ArrayList(u32) = .empty;
+                var found = false;
+                for (e.edges.items[choice.first..choice.end], choice.first..) |to, at| switch (try s.placed(e.keys.items[to].?.term, args)) {
+                    .nothing => try nothing.append(e.a, @intCast(at)),
+                    .unknown => {},
+                    .vertex => found = true,
+                };
+                if (found) for (nothing.items) |at| try out.put(e.a, at, {});
+            }
+            for (e.edges.items[start..end], start..) |to, at| {
+                if (seen[to] or out.contains(@intCast(at))) continue;
+                seen[to] = true;
+                try left.append(e.a, to);
+            }
+        }
+        return out;
     }
 
     /// Whether each effect of every generic instance is one of its definition or of what its caller gave. For tests.
@@ -107,7 +144,7 @@ pub const Definitions = struct {
             // Two functions that call each other can do so through what was given.
             var sum: row.Row = row.cycle;
             for (given.vertices orelse continue) |v| sum |= rows[v];
-            for (given.rest) |n| sum |= s.local[n];
+            for (given.rest) |n| sum |= s.whole.local[n];
             const left = rows[i] & ~sum;
             if (left == 0) continue;
             queue.out.at = f.def;
@@ -164,39 +201,59 @@ pub const Definitions = struct {
 
     /// `rows` are those of the program, by vertex.
     pub fn settle(s: *Definitions, rows: []const row.Row) !void {
+        s.whole = try s.view(rows, s.effects.starts.items, s.effects.edges.items);
+    }
+    fn view(s: *Definitions, rows: []const row.Row, starts: []const usize, edges: []const u32) !View {
         const e = &s.effects;
         const trusted = try e.a.alloc(row.Row, e.owns.items.len);
-        s.local = try e.a.alloc(row.Row, trusted.len);
-        for (e.owns.items, s.local, trusted) |own, *to, *mask| {
+        const local = try e.a.alloc(row.Row, trusted.len);
+        for (e.owns.items, local, trusted) |own, *to, *mask| {
             to.* = if (own.vertex) |v| rows[v] else own.whole();
             mask.* = own.trusted;
         }
-        s.rows = try graph.settleMasked(row.Row, e.a, e.starts.items, e.edges.items, s.local, row.cycle, trusted);
+        return .{ .starts = starts, .edges = edges, .local = local, .rows = try graph.settleMasked(row.Row, e.a, starts, edges, local, row.cycle, trusted) };
+    }
+    /// The same for one instance, without the impls that others have.
+    pub fn instance(s: *Definitions, d: Def, args: T, rows: []const row.Row) !View {
+        const e = &s.effects;
+        const absent = try s.absentIn(d, args);
+        if (absent.count() == 0) return s.whole;
+        const starts = try e.a.alloc(usize, e.starts.items.len);
+        var edges: std.ArrayList(u32) = .empty;
+        for (starts[0 .. starts.len - 1], 0..) |*start, i| {
+            start.* = edges.items.len;
+            for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]], e.starts.items[i]..) |to, at| {
+                if (!absent.contains(@intCast(at))) try edges.append(e.a, to);
+            }
+        }
+        starts[starts.len - 1] = edges.items.len;
+        return s.view(rows, starts, edges.items);
     }
 
-    pub fn of(s: *const Definitions, d: Def) row.Row {
-        return s.rows[@backingInt(s.roots.get(d).?)];
+    pub fn of(s: *const Definitions, seen: View, d: Def) row.Row {
+        return seen.rows[@backingInt(s.roots.get(d).?)];
     }
 
     /// A way from `d` to what has the effect `mask`: definitions, then maybe a vertex of the program that has it or leads on.
-    pub fn witness(s: *const Definitions, d: Def, mask: row.Row) !struct { defs: []const Def, vertex: ?u32 } {
+    pub fn witness(s: *const Definitions, seen: View, d: Def, mask: row.Row) !struct { defs: []const Def, vertex: ?u32 } {
         const e = &s.effects;
-        const path = try graph.witness(e.a, e.starts.items, e.edges.items, s.local, s.rows, @backingInt(s.roots.get(d).?), mask);
+        const path = try graph.witness(e.a, seen.starts, seen.edges, seen.local, seen.rows, @backingInt(s.roots.get(d).?), mask);
         const vertex = e.owns.items[path[path.len - 1]].vertex;
         var defs: std.ArrayList(Def) = .empty;
         const q = s.queue.q;
-        for (path[0 .. path.len - @intFromBool(vertex != null)]) |i| {
-            const next = e.ts.get(e.keys.items[i].?.term).fn_def.def;
+        for (path, 0..) |i, at| {
+            const next: ?Def = if (e.keys.items[i]) |key| switch (e.ts.tag(key.term) == .fn_def) {
+                true => e.ts.get(key.term).fn_def.def,
+                false => null,
+            } else null;
             // A method of a trait and what an impl has for it are one step.
-            if (defs.items.len > 1) {
-                const last = &defs.items[defs.items.len - 1];
-                const parent = q.parent(last.*);
-                if (parent != null and q.kind(parent.?) == .trait and q.name(last.*) == q.name(next)) {
-                    last.* = next;
-                    continue;
-                }
+            if (next != null and defs.items.len > 1) {
+                const last = defs.items[defs.items.len - 1];
+                const parent = q.parent(last);
+                if (parent != null and q.kind(parent.?) == .trait and q.name(last) == q.name(next.?)) _ = defs.pop();
             }
-            try defs.append(e.a, next);
+            // The caller names the vertex.
+            if (vertex == null or at + 1 != path.len) try defs.append(e.a, next.?);
         }
         return .{ .defs = defs.items, .vertex = vertex };
     }

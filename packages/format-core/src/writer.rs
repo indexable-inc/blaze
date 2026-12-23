@@ -22,7 +22,7 @@ use core::mem::{align_of, size_of};
 use blaze_own::{Erased, cap::Vec};
 
 // The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
-// (tools/switches.txt).
+// (compiler/tools/dev/switches.txt).
 #[cfg(feature = "alloc")]
 use alloc::{alloc::Global, vec::Vec as AllocVec};
 
@@ -401,7 +401,7 @@ impl<A: Allocator> core::fmt::Debug for AlignedIn<A> {
 /// DEPRECATED: [`AlignedIn`] on the global heap, for the callers that held one before the
 /// allocator was named (D170 C1): left in blaze-expand (src/failed.rs and its tests) and
 /// blaze-surface (src/testing.rs and its tests), each moved to [`AlignedIn::copy_from`] with its
-/// own allocator by its crate's conversion (tools/switches.txt). No new caller may use it.
+/// own allocator by its crate's conversion (compiler/tools/dev/switches.txt). No new caller may use it.
 #[cfg(feature = "alloc")]
 #[derive(Clone)]
 pub struct Aligned(AlignedIn<Global>);

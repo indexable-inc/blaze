@@ -1,4 +1,4 @@
-//! Every reply's exact bytes and terminator (vt-inventory.md §12), as pure encoders. Each takes
+//! Every reply's exact bytes and terminator, as pure encoders. Each takes
 //! the terminal state it reports as plain arguments and appends to the caller's buffer; on an
 //! allocation refusal the buffer is left as it was (no half reply) and the
 //! [`AllocFailure`] returned. Nothing here decides *whether* to reply (a mode, a permission,
@@ -24,8 +24,7 @@
 //! | OSC 52 read | [`osc52`] | Surface.zig:5935 |
 //! | ENQ | [`enquiry`] | ST:416 |
 //!
-//! DECXCPR (`CSI ? 6 n`) has no encoder: ghostty sends no reply to it (inventory, "Deliberately
-//! NOT supported").
+//! DECXCPR (`CSI ? 6 n`) has no encoder: ghostty sends no reply to it.
 
 #[cfg(test)]
 mod tests;

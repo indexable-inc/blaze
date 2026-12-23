@@ -1,4 +1,4 @@
-//! blaze's typed SQL, the checker (docs/plan/design/sql.md).
+//! blaze's typed SQL, the checker (packages/sql/sql.md).
 //!
 //! One statement of a SQL subset goes through four pure steps, each its own module:
 //!
