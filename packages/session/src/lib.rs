@@ -1,5 +1,8 @@
 //! What a session says, as data. It never writes for a reader: that is `blaze-view`.
 //! docs/plan/design/session-layers.md
+macro_rules! wire_types {
+    ($($item:item)*) => { $($item)* };
+}
 mod event;
 mod sample;
 

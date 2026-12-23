@@ -1,5 +1,6 @@
 //! The start of a value, as data.
 
+wire_types! {
 /// How much of a value to describe. A sample is never larger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
@@ -21,10 +22,13 @@ pub enum Step {
     Item(u64),
 }
 
+}
 /// Describing a value changes nothing, reads nothing from outside, and takes time by what `ask` allows and not by the size of the value.
 pub trait Describe {
     fn describe(self, ask: Ask) -> Sample;
 }
+
+wire_types! {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sample {
@@ -48,4 +52,5 @@ pub enum Sample {
 pub struct Field {
     pub name: String,
     pub value: Sample,
+}
 }
