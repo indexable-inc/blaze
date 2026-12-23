@@ -3,14 +3,15 @@ const std = @import("std");
 test "rust.ext_types a residual visits each propagation site and success visits none" {
     const run = @import("programs.zig").expectSourceIn;
     try run(.blaze,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
         \\enum Route { #[lang="Continue"] Go(i32), #[lang="Break"] Stop(i32) }
         \\#[lang="branch"] fn split(x:i32)->Route { if x<0 {Route::Stop(x)} else {Route::Go(x)} }
         \\#[lang="from_residual"] fn stop(x:i32)->i32 {x}
-        \\#[rustc_diagnostic_item="blaze_trace_residual"] fn frame(x:i32, name:&'static str)->i32 {x-1}
+        \\#[rustc_diagnostic_item="blaze_trace_residual"] fn frame(x:i32, name:&'static str)->i32 {x << 1}
         \\fn inner(x:i32)->i32 {x?}
         \\fn outer(x:i32)->i32 {inner(x)?}
-        \\fn f()->i32 {outer(10)+outer(-1)}
-    , 7);
+        \\fn f()->i32 {if outer(10)==10 {outer(-1)} else {0}}
+    , -4);
 }
 
 test "rust.ext_types canonical sets and injection paths" {
@@ -210,7 +211,7 @@ test "rust.ext_types only a returned subset widens in blaze-2027" {
         "fn f()->Result<u8,A|B>{let r=a(); return r}",
         "fn f()->Result<u8,_>{if true{return a()} b()}",
         "fn f()->Result<u8,_>{b()?; a()}",
-        "fn f()->Result<u8,_>{b()?; a()} #[rustc_diagnostic_item=\"blaze_trace_residual\"] fn frame<R>(r:R, _: &'static str)->R{r}",
+        "fn f()->Result<u8,_>{b()?; a()} #[rustc_diagnostic_item=\"blaze_trace_residual\"] fn frame<R>(move r:R, _: &'static str)->R{r}",
         "fn f()->Result<u8,_>{loop{if true{break a()} break b()}}",
         "fn f()->Result<u8,A|B>{'outer: loop{loop{break 'outer a()}}}",
         "fn f()->Result<u8,A|B|C>{g()} fn g()->Result<u8,B|A>{loop{}}",

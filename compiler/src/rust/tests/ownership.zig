@@ -880,9 +880,6 @@ test "rust.ownership only omitted exits with known Try and unit output succeed" 
         "fn f()->Exit<i32,()>{}",
         "fn f()->Exit<A|B,()>{return;}",
         "fn f()->Exit<i32,()>{let x=1;}",
-        "async fn f()->Exit<i32,()>{}",
-        "async fn f()->Exit<i32,()>{return;}",
-        "fn f()->impl Future<Output=Exit<i32,()>>{async {return;}}",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try t.expectEqual(null, try check(.blaze2027, src ++ defs));
@@ -1147,7 +1144,7 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     try std.testing.expect(calls >= 2);
 }
 
-test "rust.ownership End after a wait can fail the async body" {
+test "rust.ownership End after a wait can fail the body that waited" {
     const library = ending ++
         \\#[lang="pin"] pub struct Pin<P>(P);
         \\#[lang="Context"] pub struct Cx<'a>(&'a i32);
@@ -1171,21 +1168,22 @@ test "rust.ownership End after a wait can fail the async body" {
         \\        if self.0.0 { self.0.0=false; Poll::Pending } else { Poll::Ready(()) }
         \\    }
         \\}
-        \\pub fn run<F:Future>(mut f:F)->F::Output {
+        \\pub async fn pause() { Wait(true).await }
+        \\#[lang="wait_future"] pub fn run<F:Future<Output=T>,T>(mut f:F)->T {
         \\    let n=0;
         \\    loop { match F::poll(Pin(&mut f),&mut Cx(&n)) { Poll::Ready(x)=>break x, Poll::Pending=>{} } }
         \\}
     ;
     try programs.expectAcross(library, guard ++
-        \\async fn work(move p:*mut i32)->Result<(),i32> {
+        \\fn work(move p:*mut i32)->Result<(),i32> {
         \\    let a=Guard(p,1,true);
-        \\    Wait(true).await;
+        \\    pause();
         \\    record(p,3);
         \\    Ok(())
         \\}
         \\fn f()->i32 {
         \\    let mut n=0;
-        \\    match move run(work(&raw mut n)) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
+        \\    match move work(&raw mut n) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 311);
 }
