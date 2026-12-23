@@ -8,7 +8,7 @@ use crate::dom::{ColorScheme, Document, HtmlLimits, NodeId, NodeKind, Tag, TextA
 
 /// Composable inline text styling flags (supports nested `<b><i>`, `<a><code>`, `<kbd>`, etc.).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InlineStyle {
+pub type InlineStyle(
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
@@ -17,66 +17,66 @@ pub struct InlineStyle {
     pub underline: bool,
     pub mark: bool,
     pub link: bool,
-}
+)
 
 /// One styled inline span inside a rendered HTML block.
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct RenderSpan {
+pub type RenderSpan(
     pub text: String,
     pub style: InlineStyle,
     /// Owned per span. Rejected targets and URLs over 8 KiB remain in the DOM only.
     pub href: Option<String>,
-}
+)
 
 /// Structured HTML table ready for direct grid/column layout.
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct RenderTable {
+pub type RenderTable(
     pub headers: Vec<Vec<RenderSpan>>,
     pub alignments: Vec<TextAlign>,
     pub rows: Vec<Vec<Vec<RenderSpan>>>,
-}
+)
 
 /// One layout-ready visual block emitted by [`render_document`] / [`render_html`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub enum RenderBlock {
-    Heading {
+pub type RenderBlock {
+    Heading(
         level: u8,
         align: TextAlign,
         spans: Vec<RenderSpan>,
-    },
-    Paragraph {
+    ) |
+    Paragraph(
         align: TextAlign,
         spans: Vec<RenderSpan>,
-    },
-    Image {
+    ) |
+    Image(
         src: String,
         alt: String,
         width: Option<u32>,
         height: Option<u32>,
         align: TextAlign,
-    },
-    Bullet {
+    ) |
+    Bullet(
         indent: u8,
         marker: String,
         spans: Vec<RenderSpan>,
-    },
-    Quote {
+    ) |
+    Quote(
         spans: Vec<RenderSpan>,
-    },
-    CodeFence {
+    ) |
+    CodeFence(
         lang: String,
         code: String,
-    },
-    Table(RenderTable),
-    Details {
+    ) |
+    Table(RenderTable) |
+    Details(
         summary: Vec<RenderSpan>,
         open: bool,
-    },
-    Rule,
-    Blank,
+    ) |
+    Rule |
+    Blank
 }
 
 impl<'a> DropWith<Alloc<'a>> for RenderSpan {
@@ -133,15 +133,15 @@ pub fn render_html(
 }
 
 #[derive(Clone, Copy)]
-enum ListKind {
-    Unordered,
-    Ordered(u32),
+type ListKind {
+    Unordered |
+    Ordered(u32)
 }
 
 #[derive(Clone, Copy)]
-enum Frame {
-    Enter(NodeId),
-    Exit {
+type Frame {
+    Enter(NodeId) |
+    Exit(
         tag: Tag,
         prev_align: TextAlign,
         prev_style: InlineStyle,
@@ -151,7 +151,7 @@ enum Frame {
         entered_heading: bool,
         entered_li: bool,
         entered_p: bool,
-    },
+    )
 }
 
 /// Lower an already-parsed [`Document`] into layout-ready [`RenderBlock`]s via an explicit worklist.
@@ -580,11 +580,11 @@ fn render_document_scoped(
     Ok(LinearGuard::dismiss(move blocks))
 }
 
-enum FlushTarget {
-    Heading(u8, TextAlign),
-    Paragraph(TextAlign),
-    Bullet(u8, Option<u32>),
-    Quote,
+type FlushTarget {
+    Heading(u8, TextAlign) |
+    Paragraph(TextAlign) |
+    Bullet(u8, Option<u32>) |
+    Quote
 }
 
 fn flush_open(

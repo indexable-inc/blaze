@@ -10,7 +10,7 @@ pub use languages::*;
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Region {
+pub type Region(
     pub open: &'static str,
     /// Empty for a line comment.
     pub close: &'static str,
@@ -18,19 +18,19 @@ pub struct Region {
     pub multiline: bool,
     pub nested: bool,
     pub escape: Option<char>,
-}
+)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct State {
+pub type State(
     active: Option<Region>,
     depth: usize,
-}
+)
 
 /// Word tables contain space-separated spellings and a capture name.
 /// A prefix or suffix matches punctuation adjacent to a word. A suffix
 /// can also follow horizontal space. Empty captures suppress a match.
 #[derive(Clone, Copy)]
-pub struct Language {
+pub type Language(
     pub regions: &'static [Region],
     pub words: &'static [(&'static str, &'static str)],
     pub following: &'static [(&'static str, &'static str)],
@@ -42,7 +42,7 @@ pub struct Language {
     /// A word after this sigil is a label unless a matching quote ends it.
     pub label: Option<char>,
     pub command_start: bool,
-}
+)
 
 pub const EMPTY: Language = Language {
     regions: &[],

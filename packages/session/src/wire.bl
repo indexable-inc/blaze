@@ -7,12 +7,12 @@ use blaze_data::Value;
 pub(crate) type Json<'a> = Value<Alloc<'a>>;
 
 #[derive(Debug)]
-pub enum WireError {
-    Syntax(blaze_json::Error),
-    Write(String),
-    Expected(&'static str),
-    Missing(&'static str),
-    UnknownVariant(String),
+pub type WireError {
+    Syntax(blaze_json::Error) |
+    Write(String) |
+    Expected(&'static str) |
+    Missing(&'static str) |
+    UnknownVariant(String)
 }
 
 pub trait Wire: Sized {

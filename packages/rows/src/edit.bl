@@ -7,24 +7,24 @@ use crate::{Error, Query, Render, Write};
 use std::io::ErrorKind;
 use std::path::Path;
 
-pub(crate) struct Change {
+pub(crate) type Change(
     pub(crate) path: String,
     pub(crate) before: String,
     pub(crate) after: String,
     pub(crate) replacements: usize,
-}
+)
 
-pub struct Edit<D> {
+pub type Edit<D>(
     disk: D,
     changes: Result<Vec<Change>, Error>,
     skipped: usize,
-}
+)
 
-pub struct Summary {
+pub type Summary(
     pub files: usize,
     pub replacements: usize,
     pub skipped: usize,
-}
+)
 
 pub fn edit(path: &str) -> Edit<RealDisk> {
     Edit::new(RealDisk, path)
@@ -237,7 +237,7 @@ impl Render for Summary {
     }
 }
 
-pub struct Batch<S, P>(Query<S, P>);
+pub type Batch<S, P>(Query<S, P>)
 
 impl<S: FileSource, P: Checks<S>> Query<S, P>
 where
