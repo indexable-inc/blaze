@@ -42,7 +42,9 @@ fn expect(case: Case) !void {
         },
         .fault => |text| {
             try std.testing.expectError(error.EffectViolation, result);
-            try std.testing.expectEqualStrings(text, out.fault.?);
+            // The place of a limit is said behind it. It moves with the lines above.
+            const said = out.fault.?;
+            try std.testing.expectEqualStrings(text, said[0 .. std.mem.find(u8, said, " (limit at ") orelse said.len]);
         },
     }
 }

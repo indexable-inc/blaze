@@ -152,7 +152,7 @@ fn invariant(k: *const Checked, facts: *const loops.Facts, id: Id) bool {
     return facts.doms.dominates(facts.defs[id], k.loop.pre);
 }
 
-/// Whether an instruction can run although the old loop would not come to it.
+/// Whether an instruction can run although the old loop would not come to it. A copy can, once it says nothing.
 fn total(k: *Checked, f: *const F, facts: *const loops.Facts, block: Block, x: ssa.Inst) bool {
     switch (x.op) {
         .nop, .copy => return true,
@@ -317,6 +317,9 @@ fn group(k: *const Checked, e: *loops.Emitter, f: *const F, ids: []Id) !Id {
                     x.rhs = try e.select(zero, try e.constU64(1), x.rhs);
                 }
                 ids[i] = try e.append(x);
+                // The question whether the old loop comes this far is asked after the group, so what a copy says of
+                // its word need not hold here.
+                ssa.unsay(e.f, ids[i]);
             }
             // The last block asks nothing, and what the header asks is one of the limits.
             if (n == 0 or n == k.count or k.limited(f, n)) continue;
@@ -382,7 +385,7 @@ fn emit(k: *const Checked, e: *loops.Emitter, f: *const F, ids: []Id) !void {
     if (op == .branch and out.insts.items(.rhs)[enter] == k.h) out.insts.items(.rhs)[enter] = setup else out.insts.items(.aux)[enter] = setup;
 }
 
-const Probe = enum { sum, difference, product, quotient, pair, mismatch };
+const Probe = enum { sum, difference, product, quotient, known, pair, mismatch };
 
 /// `fn f(xs: &[T], ys: &[T], n: usize) -> u64`, with a loop over the first n elements that checks both lengths.
 /// A loop that stops early returns something else for each check and each position.
@@ -425,13 +428,13 @@ fn probe(a: A, mode: Probe, proved: bool) !F {
         .sum, .pair => try b.add(acc, x),
         .difference => try b.sub(acc, x),
         .product => try b.mul(acc, x),
-        .quotient, .mismatch => acc,
+        .quotient, .known, .mismatch => acc,
     };
     const stop = switch (mode) {
         .sum, .pair => try b.cmp(.cmp_ult, next, acc),
         .difference => try b.cmp(.cmp_ult, acc, x),
         .product => try b.cmp(.cmp_ne, try b.umulh(acc, x), zero),
-        .quotient => try b.cmp(.cmp_eq, x, zero),
+        .quotient, .known => try b.cmp(.cmp_eq, x, zero),
         .mismatch => try b.cmp(.cmp_ne, x, y),
     };
     try b.branch(stop, failure, latch);
@@ -439,6 +442,8 @@ fn probe(a: A, mode: Probe, proved: bool) !F {
     try b.writeVar(0, latch, try b.add(i, one));
     if (mode != .mismatch) try b.writeVar(1, latch, switch (mode) {
         .quotient => try b.binop(.udiv, .u64, acc, x),
+        // As a reference made from a pointer that was tested.
+        .known => try b.add(acc, try b.know(x, .{ .nonzero = true })),
         // The two change places in every turn, so the order in which a turn sets them would show.
         .pair => try b.bitXor(other, y),
         else => next,
@@ -493,7 +498,7 @@ test "joined checks stop at the same turn, for the same reason, and read nothing
         for (0..36) |n| for (0..38) |bad| {
             var data: [2][40]u64 = @splat(@splat(1));
             if (bad < 37) data[0][bad] = switch (mode) {
-                .quotient => 0,
+                .quotient, .known => 0,
                 .mismatch => 7,
                 else => std.math.maxInt(u64),
             };
