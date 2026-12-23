@@ -1,4 +1,3 @@
----
 # One project file
 
 The code is the list of what a package depends on. A file says only what code cannot.
