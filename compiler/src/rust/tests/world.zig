@@ -1151,6 +1151,8 @@ test "rust.world a broken default law belongs to the implementation" {
         return;
     }
     try std.testing.expect(false);
+}
+
 test "rust.world duplicate candidates ignore labels and docs but keep constants" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

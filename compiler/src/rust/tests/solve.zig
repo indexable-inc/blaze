@@ -3107,6 +3107,8 @@ test "rust.calls labels must name the corresponding parameter" {
     cases.row("fn f(){take(1, value: 2)}", error.DuplicateRecordField);
     cases.row("fn f(){take(1, unknown: 2)}", error.UnknownParameter);
     try cases.end();
+}
+
 test "rust.contracts a sampled scalar bound keeps the guard and exports no caller fact" {
     _ = try told(run(.body, .{ .edition = .blaze2027, .sampled_bound = true },
         \\#[blaze::ensures(|out| *out < 3)]
