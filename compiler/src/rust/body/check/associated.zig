@@ -739,7 +739,12 @@ fn supplied(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.
         if (arg != .lifetime) break false;
     } else syntax.infers;
     for (g.own, g.start..) |param, position| {
-        if (param.synthetic or (g.has_self and param.def == def)) continue;
+        if (g.has_self and param.def == def) continue;
+        if (param.synthetic) {
+            // A holder's hidden lifetime accepts an explicit argument.
+            const kind = c.q.kind(def);
+            if (kind != .struct_ and kind != .enum_ and kind != .union_) continue;
+        }
         if (open and param.sort != .region) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
