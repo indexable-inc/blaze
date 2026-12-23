@@ -1188,6 +1188,7 @@ dependencies = [
  "blaze-meter",
  "blaze-own",
  "blaze-phf",
+ "blaze-pool",
  "blaze-pqc",
  "blaze-radix",
  "blaze-reclaim",

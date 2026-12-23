@@ -2518,6 +2518,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pbr",
  "blaze-phf",
+ "blaze-pool",
  "blaze-pqc",
  "blaze-radix",
  "blaze-reclaim",
