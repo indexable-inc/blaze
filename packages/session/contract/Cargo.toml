@@ -1,0 +1,10 @@
+[package]
+name = "session-contract"
+version = "0.1.0"
+edition = "blaze-2027"
+publish = false
+
+[workspace]
+
+[dependencies]
+blaze-session = { path = ".." }

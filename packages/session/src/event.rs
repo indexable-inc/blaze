@@ -2,16 +2,16 @@
 use crate::Sample;
 
 #[derive(Clone, Debug, PartialEq)]
-struct Event {
+pub struct Event {
     /// Counts up over the session, without gaps. A reader that lost its connection asks for all after the last it has.
-    seq: u64,
+    pub seq: u64,
     /// `7` for the cell whose value is `r7`.
-    cell: u32,
-    what: What,
+    pub cell: u32,
+    pub what: What,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum What {
+pub enum What {
     /// `by` names the reader that sent the cell.
     Started { by: String, source: String },
     /// The session changed the cell before it ran.
@@ -31,7 +31,7 @@ enum What {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Ending {
+pub enum Ending {
     Done,
     /// The cell did not compile, so nothing ran.
     Refused,
@@ -44,57 +44,57 @@ enum Ending {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Limit { Time, Memory, Output, Asked }
+pub enum Limit { Time, Memory, Output, Asked }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Problem {
-    level: Level,
+pub struct Problem {
+    pub level: Level,
     /// `E0425`, or the name of a rule. Absent for a mistake in the grammar.
-    code: Option<String>,
-    message: String,
-    at: Place,
+    pub code: Option<String>,
+    pub message: String,
+    pub at: Place,
     /// Other places that the message speaks of, each with what it is.
-    also: Vec<Note>,
-    fixes: Vec<Fix>,
+    pub also: Vec<Note>,
+    pub fixes: Vec<Fix>,
     /// The `seq` of the problem that this one follows from.
-    because: Option<u64>,
+    pub because: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Level { Error, Warning }
+pub enum Level { Error, Warning }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Note { at: Place, text: String }
+pub struct Note { pub at: Place, pub text: String }
 
 /// The compiler has tried it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Fix {
-    says: String,
-    edits: Vec<Edit>,
+pub struct Fix {
+    pub says: String,
+    pub edits: Vec<Edit>,
     /// Problems that remain with it, and new ones.
-    leaves: u32,
-    adds: u32,
+    pub leaves: u32,
+    pub adds: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Edit { at: Place, new: String }
+pub struct Edit { pub at: Place, pub new: String }
 
 /// Bytes `start..end` of a cell or a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Place { source: Source, start: u32, end: u32, line: u32 }
+pub struct Place { pub source: Source, pub start: u32, pub end: u32, pub line: u32 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Source {
+pub enum Source {
     Cell(u32),
     /// Relative to the root of the project, with `/`.
     File(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stream { Out, Err }
+pub enum Stream { Out, Err }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Touch { act: Act, target: String }
+pub struct Touch { pub act: Act, pub target: String }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Act { Read, Write, Create, Remove, Connect, Listen, Start, Env }
+pub enum Act { Read, Write, Create, Remove, Connect, Listen, Start, Env }
