@@ -439,6 +439,13 @@ pub const Member = struct {
 };
 pub const Members = IdMap(Member, Def);
 
+fn conflict(q: anytype, d: Def, other: Def, reason: []const u8) Error {
+    std.debug.assert(d != other);
+    std.debug.assert(other != Def.none);
+    try q.note(.{ .def = d, .other_impl = other, .state = .wrong, .reason = try q.symbol(reason) });
+    return error.Reported;
+}
+
 /// Of a pair, the later one of a crate answers, or the one in the later crate, which sees both and knows of its own
 /// types what no crate below it can.
 pub fn coherence(q: anytype, d: Def) Error!void {
@@ -451,7 +458,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
             const j = try q.impl(other);
             if (!std.meta.eql(key, query.SelfKey.of(q.types, j.self))) return q.fail(d, "impls of one witness are for different types");
             if (i.trait.?.def != j.trait.?.def) continue;
-            if (overlaps(q, d, other) catch |err| return propagate(q, d, err)) return q.fail(d, "duplicate named impl");
+            if (overlaps(q, d, other) catch |err| return propagate(q, d, err)) return conflict(q, d, other, "duplicate named impl");
         }
         return;
     }
@@ -486,9 +493,9 @@ pub fn coherence(q: anytype, d: Def) Error!void {
                 };
             }
             if (!(overlaps(q, d, other) catch |err| return propagate(q, d, err))) continue;
-            if (opposite) return q.fail(d, "E0751");
+            if (opposite) return conflict(q, d, other, "E0751");
             if (undecided) return q.gap(d, "impl specialization");
-            return q.fail(d, "E0119");
+            return conflict(q, d, other, "E0119");
         }
     } else {
         var names: Members = .empty;

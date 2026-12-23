@@ -13,3 +13,4 @@
 {"cell":11,"seq":13,"what":{"Ended":{"how":{"Stopped":{"limit":"Asked"}},"micros":42}}}
 {"cell":12,"seq":14,"what":{"Ended":{"how":{"Crashed":{"signal":9}},"micros":42}}}
 {"cell":7,"seq":15,"what":{"Value":{"name":"r7","sample":"InvalidStep","ty":"Log"}}}
+{"cell":0,"seq":16,"what":{"Compiled":{"digest":"image","functions":[{"digest":"code","name":"start","size_bytes":8}],"size_bytes":4096,"target":"aarch64-unknown-linux-gnu","touches":["clock"]}}}
