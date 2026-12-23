@@ -1,5 +1,5 @@
 //! twin of rank_order.rs: the rank-20 lock taken with the rank-10 token, so it compiles.
-use bstd::sync::{Order, Rank, RankedLock};
+use blaze_runtime::sync::{Order, Rank, RankedLock};
 
 pub enum Store {}
 impl Rank for Store {

@@ -23,7 +23,7 @@ use super::{
 use crate::questions::AllocStrategy;
 
 // Frame implements Headed. Borrow its allocator for exactly the Cx borrow.
-pub(super) const FRAME_ALLOC: &str = "bstd::mem::Alloc::of(cx.frame())";
+pub(super) const FRAME_ALLOC: &str = "blaze_own::Alloc::of(cx.frame())";
 
 /// Capability or explicit allocator parameter threaded across a crate's call graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -39,7 +39,7 @@ fn contains_cap_vector(ty: &ast::Type) -> bool {
     ty.syntax().descendants().filter_map(ast::PathType::cast).any(|ty| {
         ty.path().is_some_and(|path| {
             path.segments().filter_map(|seg| seg.name_ref().map(|name| name.text().to_owned()))
-                .eq(["bstd", "cap", "Vec"])
+                .eq(["blaze_own", "cap", "Vec"])
         })
     })
 }
@@ -58,16 +58,16 @@ impl CapParam {
     fn param_decl(self, alloc_lt: Option<&str>) -> String {
         match self {
             Self::Alloc => match alloc_lt {
-                Some(lt) => format!("alloc: bstd::mem::Alloc<{lt}>"),
-                None => "alloc: bstd::mem::Alloc<'_>".to_owned(),
+                Some(lt) => format!("alloc: blaze_own::Alloc<{lt}>"),
+                None => "alloc: blaze_own::Alloc<'_>".to_owned(),
             },
             Self::Cx => match alloc_lt {
-                Some(lt) => format!("cx: &{lt} bstd::Cx"),
-                None => "cx: &bstd::Cx".to_owned(),
+                Some(lt) => format!("cx: &{lt} blaze_runtime::Cx"),
+                None => "cx: &blaze_runtime::Cx".to_owned(),
             },
-            Self::Clock => "clock: &bstd::clock::Clock".to_owned(),
-            Self::Env => "env: &bstd::env::Env".to_owned(),
-            Self::Rng => "rng: &mut bstd::rng::Rng".to_owned(),
+            Self::Clock => "clock: &blaze_runtime::clock::Clock".to_owned(),
+            Self::Env => "env: &blaze_runtime::env::Env".to_owned(),
+            Self::Rng => "rng: &mut blaze_runtime::rng::Rng".to_owned(),
         }
     }
 }
@@ -134,14 +134,14 @@ fn collect_cross_crate_imports(
 /// 3. Rewrites every affected function's `ParamList`, generic lifetime (`'a` / `'alloc`), and
 ///    owned-heap return types (`String` / `Vec<T>` / `Box<T>` / `HashMap` / `BTreeMap` / etc.),
 /// 4. Forwards the added arguments at every intra-crate and cross-crate call site (passing
-///    `bstd::mem::Alloc::global()` at `main` / `#[test]` root boundaries).
+///    `blaze_own::Alloc::global()` at `main` / `#[test]` root boundaries).
 ///
-/// Invokes `on_crate_edit(summary_idx, edits, needs_std_bridge)` for each modified file and returns the total
+/// Invokes `on_crate_edit(summary_idx, edits)` for each modified file and returns the total
 /// cross-crate call-site rewrites applied.
 pub(super) fn propagate_and_rewrite_workspace_capabilities(
     files: &mut [WorkspaceFile],
     alloc_strategy: AllocStrategy,
-    on_crate_edit: &mut impl FnMut(usize, usize, bool),
+    on_crate_edit: &mut impl FnMut(usize, usize),
 ) -> Option<usize> {
     let known_crates: BTreeSet<String> = files.iter().map(|wf| wf.crate_ident.clone()).collect();
 
@@ -330,7 +330,6 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         let src = &mut wf.src;
         let Some(root) = super::parsed_source(src) else { continue };
         let mut edits: Vec<SpanEdit> = Vec::new();
-        let mut needs_std_bridge = false;
         let shadowed = shadowed_names(&root);
 
         for node in root.syntax().descendants() {
@@ -431,7 +430,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
 
                 let Some(callee_added) = callee_added else { continue };
                 let arg_list = call.arg_list()?;
-                let args_str = format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn, &mut needs_std_bridge)?;
+                let args_str = format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn)?;
                 edits.push(argument_edit(&arg_list, args_str)?);
                 if is_cross_crate {
                     cross_crate_rewrites = cross_crate_rewrites.saturating_add(1);
@@ -442,7 +441,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 let mname = mname_ref.text().to_string();
                 let Some(callee_added) = added_by_method_name.get(&(*summary_idx, mname.as_str())) else { continue };
                 let arg_list = mc.arg_list()?;
-                let args_str = format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn, &mut needs_std_bridge)?;
+                let args_str = format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn)?;
                 edits.push(argument_edit(&arg_list, args_str)?);
             }
         }
@@ -451,13 +450,13 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
             let count = edits.len();
             let rewritten = try_apply_span_edits(src, edits)?;
             super::parsed_source(&rewritten)?;
-            staged.push((src, *summary_idx, count, needs_std_bridge, rewritten));
+            staged.push((src, *summary_idx, count, rewritten));
         }
     }
 
-    for (slot, summary_idx, count, needs_std_bridge, rewritten) in staged {
+    for (slot, summary_idx, count, rewritten) in staged {
         *slot = rewritten;
-        on_crate_edit(summary_idx, count, needs_std_bridge);
+        on_crate_edit(summary_idx, count);
     }
     Some(cross_crate_rewrites)
 }
@@ -511,7 +510,6 @@ fn format_forwarded_args(
     callee_added: &BTreeSet<CapParam>,
     file_idx: usize,
     added_by_fn: &BTreeMap<(usize, usize), BTreeSet<CapParam>>,
-    needs_std_bridge: &mut bool,
 ) -> Option<String> {
     let enclosing = call_node.ancestors().skip(1).find_map(ast::Fn::cast)?;
     let fn_start: usize = enclosing.syntax().text_range().start().into();
@@ -527,8 +525,7 @@ fn format_forwarded_args(
             args.push(cap.param_name());
         } else if !caller_is_threadable && cap == CapParam::Alloc {
             // Root boundary (`main` / `#[test]`): supply explicit global allocator handle.
-            args.push("bstd::mem::Alloc::global()");
-            *needs_std_bridge = true;
+            args.push("blaze_own::Alloc::global()");
         } else {
             // Non-threadable caller missing a non-global capability: do not emit broken syntax.
             return None;
@@ -626,15 +623,15 @@ fn scan_body_caps_and_callees(
             let Some(call) = ast::CallExpr::cast(node.clone()) else { continue };
             let Some(compact) = called_path(&call) else { continue };
             let cleaned = compact.strip_prefix("::").unwrap_or(&compact);
-            if cleaned.starts_with("bstd::vec::Vec::")
-                || cleaned.starts_with("bstd::mem::String::")
-                || cleaned.starts_with("bstd::boxed::Box::new_in")
-                || cleaned.starts_with("bstd::boxed::Arc::new_in")
-                || cleaned.starts_with("bstd::boxed::Rc::new_in")
-                || cleaned.starts_with("bstd::map::BTreeMap::new_in")
-                || cleaned.starts_with("bstd::set::BTreeSet::new_in")
-                || cleaned.starts_with("bstd::map::Map::new")
-                || cleaned.starts_with("bstd::set::Set::new")
+            if cleaned.starts_with("blaze_own::Vec::")
+                || cleaned.starts_with("blaze_own::String::")
+                || cleaned.starts_with("blaze_own::Box::new_in")
+                || cleaned.starts_with("blaze_own::Arc::new_in")
+                || cleaned.starts_with("blaze_own::Rc::new_in")
+                || cleaned.starts_with("blaze_own::BTreeMap::new_in")
+                || cleaned.starts_with("blaze_own::BTreeSet::new_in")
+                || cleaned.starts_with("blaze_hash::Map::new")
+                || cleaned.starts_with("blaze_hash::Set::new")
             {
                 if alloc_strategy != AllocStrategy::KeepAllocForNow {
                     if let Some(arg) = call.arg_list().and_then(|al| al.args().last()) {
@@ -709,7 +706,7 @@ fn scan_body_caps_and_callees(
             let Some(mc) = ast::MacroCall::cast(node.clone()) else { continue };
             let mpath = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
             let compact: String = mpath.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact == "bstd::mem::format_in" || compact == "bstd::vec::vec_in" {
+            if compact == "blaze_own::format_in" || compact == "blaze_own::vec_in" {
                 if let Some(tree) = mc.token_tree() {
                     let raw = tree.syntax().text().to_string();
                     let args = raw.get(1..).unwrap_or("").trim_start();

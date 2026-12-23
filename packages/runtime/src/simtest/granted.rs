@@ -1,9 +1,9 @@
-//! `#[bstd::test]` with grants (D109): a test names what it takes in its signature, as `main`
+//! `#[blaze_runtime::test]` with grants (D109): a test names what it takes in its signature, as `main`
 //! does (D104), and each parameter after `cx` is made for it by its TYPE, through the same
 //! [`Grant`] trait and [`Given`] used by [`main!(@launch_body …)`](crate::main!).
 //!
 //! ```ignore
-//! #[bstd::test(data = files("ledger/head" => b"0\n"))]
+//! #[blaze_runtime::test(data = files("ledger/head" => b"0\n"))]
 //! fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
 //! ```
 //!
@@ -29,8 +29,8 @@
 //!   fn` over the kinds): a test with no `Dir<ReadWrite>` meets no crash, one with nothing but
 //!   `cx`, `Out`, `Args` or `Env` meets no fault at all and is run ONCE, as the pure function
 //!   of its code it is. `without(X)` naming a fault no parameter can meet is a compile error.
-//! - **A test on the machine says so**: `#[bstd::test(real)]` gets its grants beneath a
-//!   directory made for it (`bstd::test::native`), is run once, and its failure says it is not
+//! - **A test on the machine says so**: `#[blaze_runtime::test(real)]` gets its grants beneath a
+//!   directory made for it (`blaze_runtime::test::native`), is run once, and its failure says it is not
 //!   replayable by seed.
 //!
 //! Every argument is checked as the crate compiles ([`Setup::checked`], [`Planned::of`]): a
@@ -75,7 +75,7 @@ impl File {
     /// `..` part is a compile error.
     pub const fn new(path: &'static str, bytes: &'static [u8]) -> File {
         if !relative(path) {
-            panic!("bstd::test: a fixture's path is relative, without empty, `.` or `..` parts: `files(\"a/b\" => ..)`");
+            panic!("runtime::test: a fixture's path is relative, without empty, `.` or `..` parts: `files(\"a/b\" => ..)`");
         }
         File { path, bytes }
     }
@@ -187,7 +187,7 @@ impl Setup {
     #[must_use]
     pub const fn seed(mut self, seed: u64) -> Setup {
         if self.seed.is_some() {
-            panic!("bstd::test: `seed = ..` is given twice");
+            panic!("runtime::test: `seed = ..` is given twice");
         }
         self.seed = Some(seed);
         self
@@ -196,7 +196,7 @@ impl Setup {
     #[must_use]
     pub const fn without(mut self, fault: Fault) -> Setup {
         if self.left_out & bit(fault) != 0 {
-            panic!("bstd::test: `without(..)` names one fault kind twice");
+            panic!("runtime::test: `without(..)` names one fault kind twice");
         }
         self.left_out |= bit(fault);
         self
@@ -206,10 +206,10 @@ impl Setup {
     #[must_use]
     pub const fn cases(mut self, n: u32) -> Setup {
         if self.cases.is_some() {
-            panic!("bstd::test: `cases = ..` is given twice");
+            panic!("runtime::test: `cases = ..` is given twice");
         }
         if n == 0 || n > 4096 {
-            panic!("bstd::test: `cases = N` is 1 to 4096: each case is a whole world run");
+            panic!("runtime::test: `cases = N` is 1 to 4096: each case is a whole world run");
         }
         self.cases = Some(n);
         self
@@ -219,7 +219,7 @@ impl Setup {
     #[must_use]
     pub const fn kept(mut self, text: &'static str, krate: &'static str) -> Setup {
         if self.kept.is_some() {
-            panic!("bstd::test: `kept` is given twice");
+            panic!("runtime::test: `kept` is given twice");
         }
         self.kept = Some((text, krate));
         self
@@ -228,7 +228,7 @@ impl Setup {
     #[must_use]
     pub const fn real(mut self) -> Setup {
         if self.real {
-            panic!("bstd::test: `real` is given twice");
+            panic!("runtime::test: `real` is given twice");
         }
         self.real = true;
         self
@@ -239,7 +239,7 @@ impl Setup {
         let mut at = 0;
         while at < self.dirs_len {
             if same(self.dirs[at].grant, grant) {
-                panic!("bstd::test: `<folder> = files(..)` is given twice for one parameter");
+                panic!("runtime::test: `<folder> = files(..)` is given twice for one parameter");
             }
             at += 1;
         }
@@ -248,14 +248,14 @@ impl Setup {
             let mut b = a + 1;
             while b < files.len() {
                 if same(files[a].path, files[b].path) {
-                    panic!("bstd::test: `files(..)` names one path twice");
+                    panic!("runtime::test: `files(..)` names one path twice");
                 }
                 b += 1;
             }
             a += 1;
         }
         if self.dirs_len == MOST_GRANTS {
-            panic!("bstd::test: more folders set up than MOST_GRANTS (8)");
+            panic!("runtime::test: more folders set up than MOST_GRANTS (8)");
         }
         self.dirs[self.dirs_len] = Files { grant, files };
         self.dirs_len += 1;
@@ -270,12 +270,12 @@ impl Setup {
         let mut i = 0;
         while i < self.nets_len {
             if same(self.nets[i].grant, grant) {
-                panic!("bstd::test: `<net> = connect(..)` or `listen(..)` is given twice for one parameter");
+                panic!("runtime::test: `<net> = connect(..)` or `listen(..)` is given twice for one parameter");
             }
             i += 1;
         }
         if self.nets_len == MOST_GRANTS {
-            panic!("bstd::test: more endpoints set up than MOST_GRANTS (8)");
+            panic!("runtime::test: more endpoints set up than MOST_GRANTS (8)");
         }
         self.nets[self.nets_len] = Endpoint { grant, at, listen };
         self.nets_len += 1;
@@ -285,14 +285,14 @@ impl Setup {
     #[must_use]
     pub const fn env(mut self, vars: &'static [Var]) -> Setup {
         if self.env.is_some() {
-            panic!("bstd::test: `env(..)` is given twice");
+            panic!("runtime::test: `env(..)` is given twice");
         }
         let mut a = 0;
         while a < vars.len() {
             let mut b = a + 1;
             while b < vars.len() {
                 if same(vars[a].name, vars[b].name) {
-                    panic!("bstd::test: `env(..)` sets one variable twice");
+                    panic!("runtime::test: `env(..)` sets one variable twice");
                 }
                 b += 1;
             }
@@ -305,7 +305,7 @@ impl Setup {
     #[must_use]
     pub const fn args(mut self, args: &'static [&'static str]) -> Setup {
         if self.args.is_some() {
-            panic!("bstd::test: `args(..)` is given twice");
+            panic!("runtime::test: `args(..)` is given twice");
         }
         self.args = Some(args);
         self
@@ -314,7 +314,7 @@ impl Setup {
     #[must_use]
     pub const fn input(mut self, bytes: &'static [u8]) -> Setup {
         if self.input.is_some() {
-            panic!("bstd::test: `input = ..` is given twice");
+            panic!("runtime::test: `input = ..` is given twice");
         }
         self.input = Some(bytes);
         self
@@ -346,13 +346,13 @@ impl Setup {
             let param = params[i];
             if same(param.kind.name(), "everything") {
                 panic!(
-                    "bstd::test: a test cannot take a whole `Io` (D109): name what it uses after `cx`, \
+                    "runtime::test: a test cannot take a whole `Io` (D109): name what it uses after `cx`, \
                      e.g. `data: Dir<ReadWrite>, clock: Clock, out: Out, api: Net`"
                 );
             }
             if matches!(param.kind, Kind::Net) && !self.has_net(param.name) {
                 panic!(
-                    "bstd::test: a `Net` parameter needs its endpoint in the attribute: \
+                    "runtime::test: a `Net` parameter needs its endpoint in the attribute: \
                      `<name> = connect(\"host:port\")` or `<name> = listen(\"host:port\")`"
                 );
             }
@@ -361,33 +361,33 @@ impl Setup {
         let mut d = 0;
         while d < self.dirs_len {
             if !has_kind(params, self.dirs[d].grant, KindClass::Dir) {
-                panic!("bstd::test: `<name> = files(..)` names no `Dir<ReadOnly>` or `Dir<ReadWrite>` parameter of the test");
+                panic!("runtime::test: `<name> = files(..)` names no `Dir<ReadOnly>` or `Dir<ReadWrite>` parameter of the test");
             }
             d += 1;
         }
         let mut n = 0;
         while n < self.nets_len {
             if !has_kind(params, self.nets[n].grant, KindClass::Net) {
-                panic!("bstd::test: `<name> = connect(..)` or `listen(..)` names no `Net` parameter of the test");
+                panic!("runtime::test: `<name> = connect(..)` or `listen(..)` names no `Net` parameter of the test");
             }
             n += 1;
         }
         if self.env.is_some() && !has_class(params, KindClass::Env) {
-            panic!("bstd::test: `env(..)` is given and the test takes no `Env`: add `env: Env` or remove it");
+            panic!("runtime::test: `env(..)` is given and the test takes no `Env`: add `env: Env` or remove it");
         }
         if self.args.is_some() && !has_class(params, KindClass::Args) {
-            panic!("bstd::test: `args(..)` is given and the test takes no `Args`: add `args: Args` or remove it");
+            panic!("runtime::test: `args(..)` is given and the test takes no `Args`: add `args: Args` or remove it");
         }
         if self.input.is_some() && !has_class(params, KindClass::In) {
-            panic!("bstd::test: `input = ..` is given and the test takes no `In`: add `input: In` or remove it");
+            panic!("runtime::test: `input = ..` is given and the test takes no `In`: add `input: In` or remove it");
         }
         if self.real && (self.seed.is_some() || self.left_out != 0) {
-            panic!("bstd::test: `real` is the machine: it has no seed and no fault kinds to leave out; remove `seed`/`without`");
+            panic!("runtime::test: `real` is the machine: it has no seed and no fault kinds to leave out; remove `seed`/`without`");
         }
         if self.real && (self.env.is_some() || self.args.is_some() || self.input.is_some()) {
             panic!(
-                "bstd::test: `real` gives an empty environment, command line and input \
-                 (bstd::test::native); `env`, `args` and `input` are the simulated world's"
+                "runtime::test: `real` gives an empty environment, command line and input \
+                 (blaze_runtime::test::native); `env`, `args` and `input` are the simulated world's"
             );
         }
         self
@@ -430,18 +430,18 @@ impl Planned {
             i += 1;
         }
         if setup.left_out & bit(Fault::IoFailures) & !reached != 0 {
-            panic!("bstd::test: `without(IoFailures)`: no parameter of this test can meet a failed effect; remove it");
+            panic!("runtime::test: `without(IoFailures)`: no parameter of this test can meet a failed effect; remove it");
         }
         if setup.left_out & bit(Fault::Delays) & !reached != 0 {
-            panic!("bstd::test: `without(Delays)`: no parameter of this test can meet a late completion; remove it");
+            panic!("runtime::test: `without(Delays)`: no parameter of this test can meet a late completion; remove it");
         }
         if setup.left_out & bit(Fault::Crashes) & !reached != 0 {
-            panic!("bstd::test: `without(Crashes)`: no parameter of this test writes to a folder a power cut can tear; remove it");
+            panic!("runtime::test: `without(Crashes)`: no parameter of this test writes to a folder a power cut can tear; remove it");
         }
         let faults = reached & !setup.left_out;
         let once = faults == 0 || setup.real;
         if once && setup.seed.is_some() {
-            panic!("bstd::test: `seed = ..` on a test no fault can reach: it is run once, with no seed; remove it");
+            panic!("runtime::test: `seed = ..` on a test no fault can reach: it is run once, with no seed; remove it");
         }
         let mut seeds = Seeds::DEFAULT;
         if let Some(seed) = setup.seed {
@@ -465,15 +465,15 @@ impl Planned {
     pub const fn drawing(mut self, setup: &Setup, drawn: u32) -> Planned {
         if drawn == 0 {
             if setup.cases.is_some() {
-                panic!("bstd::test: `cases = N` on a test with no drawn parameter: it has no cases; remove it");
+                panic!("runtime::test: `cases = N` on a test with no drawn parameter: it has no cases; remove it");
             }
             if setup.kept.is_some() {
-                panic!("bstd::test: `kept` on a test with no drawn parameter: it keeps no tape; remove it");
+                panic!("runtime::test: `kept` on a test with no drawn parameter: it keeps no tape; remove it");
             }
             return self;
         }
         if setup.real {
-            panic!("bstd::test: `real` with drawn parameters: a drawn case is replayed by seed and tape, which the machine is not");
+            panic!("runtime::test: `real` with drawn parameters: a drawn case is replayed by seed and tape, which the machine is not");
         }
         self.drawn = drawn;
         self.once = false;
@@ -507,7 +507,7 @@ pub enum SetupError {
     VarName { name: &'static str },
     /// A `real` test's directory could not be made, or its world opened: what was said.
     Real { said: String<LaunchAlloc> },
-    /// A `real` test in a crate whose bstd is built without the `testing` feature.
+    /// A `real` test in a crate whose runtime is built without the `testing` feature.
     RealNeedsTesting,
 }
 
@@ -527,7 +527,7 @@ impl SetupError {
                 out.str("a real test's directory: ").str(said.as_str());
             }
             SetupError::RealNeedsTesting => {
-                out.str("`real` needs bstd's `testing` feature in the crate's dev-dependencies");
+                out.str("`real` needs runtime's `testing` feature in the crate's dev-dependencies");
             }
         }
     }
@@ -640,7 +640,7 @@ fn ended<R: Outcome>(io: &Io, ran: Result<Result<R, Refused>, alloc::boxed::Box<
 /// A refusal of the test's parameters, in a test's words: no `--grant` line, since the
 /// attribute is what grants.
 fn refusal(refused: &Refused, out: &mut String<LaunchAlloc>) {
-    out.str("bstd::test: the test's parameters could not be made:");
+    out.str("runtime::test: the test's parameters could not be made:");
     for problem in refused.problems.iter() {
         match problem {
             Problem::Param { name, kind, want } => {
@@ -666,7 +666,7 @@ fn refusal(refused: &Refused, out: &mut String<LaunchAlloc>) {
 /// `io` and `spec`, and `body` (which fills the parameters and calls the test) under
 /// `catch_unwind`; how it ended ([`ended`]: a power cut's unwind, an exit, a panic, a refusal).
 /// The one start every world of a test goes through, the drawn half's too: a test's entry, so
-/// the heap a `heap: Heap` parameter is handed is the process's, from bstd's entry (D120).
+/// the heap a `heap: Heap` parameter is handed is the process's, from runtime's entry (D120).
 pub(crate) fn start<B, R>(io: &Io, spec: &Spec, manifest: &'static Manifest, alloc: LaunchAlloc, body: &B) -> Ended
 where
     B: Fn(&mut Given<'_>) -> Result<R, Refused>,
@@ -675,7 +675,7 @@ where
     let cx = match io.cx(BUDGET, TASK_FRAME) {
         Ok(cx) => cx,
         // alloc: a failure's message.
-        Err(stopped) => return Ended::Panicked(alloc::format!("bstd::test: a start's root context: {stopped}")),
+        Err(stopped) => return Ended::Panicked(alloc::format!("runtime::test: a start's root context: {stopped}")),
     };
     let ran = {
         let mut given = Given::new(&cx, io, None, spec, Started::WithSpec, manifest, crate::entry::process_heap());
@@ -710,7 +710,7 @@ where
     fn with_sim<T>(&mut self, f: impl FnOnce(&mut Sim) -> T) -> T {
         match self.io.with_sim(f) {
             Some(it) => it,
-            None => unreachable!("a bstd::test's world is Io::simulated's: simulated"),
+            None => unreachable!("a blaze_runtime::test's world is Io::simulated's: simulated"),
         }
     }
 }
@@ -720,7 +720,7 @@ where
 fn entry_env() -> crate::env::Env {
     match crate::rt::process_start() {
         Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None),
-        Err(why) => panic!("bstd::test: {why}"),
+        Err(why) => panic!("runtime::test: {why}"),
     }
 }
 
@@ -729,7 +729,7 @@ fn entry_env() -> crate::env::Env {
 fn given_by_the_person(env: &crate::env::Env) -> SeedsGiven {
     match SeedsGiven::read(var(env, seeds::SEED_VAR), var(env, seeds::SEEDS_VAR)) {
         Ok(given) => given,
-        Err(why) => panic!("bstd::test: {why}"),
+        Err(why) => panic!("runtime::test: {why}"),
     }
 }
 
@@ -755,20 +755,20 @@ where
 /// The variable `name` of the test entry's environment; a panic naming it when it cannot be read.
 fn var<'e>(env: &'e crate::env::Env, name: &'static str) -> Option<&'e str> {
     let Ok(var) = crate::env::VarName::new(name) else {
-        panic!("bstd::test: {name} is no variable's name");
+        panic!("runtime::test: {name} is no variable's name");
     };
     match env.get(&var) {
         Ok(value) => value,
-        Err(why) => panic!("bstd::test: {name} could not be read: {why}"),
+        Err(why) => panic!("runtime::test: {name} could not be read: {why}"),
     }
 }
 
 /// Runs the closure from [`test!(@body …)`](crate::test!) in each seed's world or once.
 /// A failure panics with [`report`]'s block, which the test harness prints. It is the test's
-/// entry, so it takes the process's heap from bstd's entry (`entry::process_heap`, D120): the
+/// entry, so it takes the process's heap from runtime's entry (`entry::process_heap`, D120): the
 /// runner's allocations are in it, and a `heap: Heap` parameter is handed it ([`start`]); the
 /// attribute's expansion names no heap. It takes no `Os`: a simulated test touches no real OS,
-/// and a `real` one is rooted in `bstd::test`'s own native world, so the attribute's expansion
+/// and a `real` one is rooted in `blaze_runtime::test`'s own native world, so the attribute's expansion
 /// names no root of real-OS authority (tests/reach.rs keeps that to the driver's backends).
 pub fn granted<B, R>(test: Test, body: B)
 where
@@ -801,7 +801,7 @@ where
             report(&test, &listed(test.module, test.name), run, (*at, *of), replay, broken.last.as_ref(), &mut text);
         }
         other => {
-            text.str("bstd::test: ");
+            text.str("runtime::test: ");
             blaze_text::PutDisplay::put_display(&mut text, other);
         }
     }
@@ -887,7 +887,7 @@ where
 {
     fn could_not(test: &Test, said: &dyn core::fmt::Display, alloc: LaunchAlloc) -> ! {
         let mut text = String::new_in(alloc);
-        text.str("bstd::test: `").str(test.name).str("` (real) could not be set up: ");
+        text.str("runtime::test: `").str(test.name).str("` (real) could not be set up: ");
         blaze_text::PutDisplay::put_display(&mut text, said);
         panic!("{}", text.as_str());
     }
@@ -902,7 +902,7 @@ where
     };
     let spec = &spec;
     // Ambient until batch P5-temp: TempDir reads TMPDIR itself; then the entry's Env hands it.
-    let dir = match blaze_core::temp::TempDir::new("bstd-test-") {
+    let dir = match blaze_core::temp::TempDir::new("runtime-test-") {
         Ok(dir) => dir,
         Err(why) => could_not(test, &why, alloc),
     };
@@ -950,7 +950,7 @@ where
     R: Outcome,
 {
     let mut text = String::new_in(alloc);
-    text.str("bstd::test: `").str(test.name).str("`: ");
+    text.str("runtime::test: `").str(test.name).str("`: ");
     SetupError::RealNeedsTesting.line(&mut text);
     panic!("{}", text.as_str());
 }

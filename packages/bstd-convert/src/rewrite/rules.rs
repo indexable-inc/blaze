@@ -17,7 +17,7 @@ use super::edits::{SpanEdit, try_apply_span_edits};
 use crate::{analyze::compact_path, catalog::is_std_core_leaf, questions::AllocStrategy};
 
 /// Map a single leaf path under `std::` for `#![no_std]` foundation crates (`core` + `alloc`,
-/// without pulling in `bstd` so crates below `bstd` never create circular dependencies).
+/// without pulling in `runtime` so crates below `runtime` never create circular dependencies).
 pub fn map_std_leaf_no_std_core(rest: &str) -> (&'static str, String) {
     let mod_name = rest.split("::").next().unwrap_or("");
     if path_under(rest, "borrow::Cow") || path_under(rest, "borrow::ToOwned") {
@@ -140,7 +140,7 @@ fn rewrite_use(
             if alias.is_some() {
                 (path.to_owned(), path.trim_start_matches("::").starts_with("std::"), false)
             } else {
-                ("bstd::cap::Vec".to_owned(), false, false)
+                ("blaze_own::cap::Vec".to_owned(), false, false)
             }
         } else {
             map_path(path, strategy, rewrites, budget)
@@ -485,7 +485,7 @@ pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
 }
 
 /// Map a single leaf path under `std::` (e.g. `mem::swap`, `collections::HashMap`, `fs::read`)
-/// into its `(target_root, leaf_path)` (`"core"`, `"bstd"`, or `"std"` if still std-only).
+/// into its `(target_root, leaf_path)` (`"core"`, `"runtime"`, or `"std"` if still std-only).
 fn map_std_leaf(rest: &str) -> (&'static str, String) {
     let mod_name = rest.split("::").next().unwrap_or("");
     if is_std_core_leaf(mod_name, rest) {
@@ -495,20 +495,20 @@ fn map_std_leaf(rest: &str) -> (&'static str, String) {
         return ("core", rest.to_owned());
     }
     match rest {
-        "collections::HashMap" => ("bstd", "map::HashMap".to_owned()),
-        "collections::HashSet" => ("bstd", "set::HashSet".to_owned()),
-        "collections::BTreeMap" => ("bstd", "map::BTreeMap".to_owned()),
-        "collections::BTreeSet" => ("bstd", "set::BTreeSet".to_owned()),
-        "time::Instant" => ("bstd", "clock::Instant".to_owned()),
-        "sync::Arc" => ("bstd", "boxed::Arc".to_owned()),
-        "rc::Rc" => ("bstd", "boxed::Rc".to_owned()),
-        // In particular, bstd locks have different acquisition and poisoning contracts.
+        "collections::HashMap" => ("blaze_hash", "HashMap".to_owned()),
+        "collections::HashSet" => ("blaze_hash", "HashSet".to_owned()),
+        "collections::BTreeMap" => ("blaze_own", "BTreeMap".to_owned()),
+        "collections::BTreeSet" => ("blaze_own", "BTreeSet".to_owned()),
+        "time::Instant" => ("blaze_runtime", "clock::Instant".to_owned()),
+        "sync::Arc" => ("blaze_own", "Arc".to_owned()),
+        "rc::Rc" => ("blaze_own", "Rc".to_owned()),
+        // In particular, runtime locks have different acquisition and poisoning contracts.
         _ => ("std", rest.to_owned()),
     }
 }
 
 /// Flatten a `use` tree into individual `(full_path, alias)` leaves so grouped `use std::{...};`
-/// imports can be cleanly partitioned into `core::`, `bstd::`, and remaining `std::`.
+/// imports can be cleanly partitioned into `core::`, `blaze_own::`, and remaining `std::`.
 pub(super) fn flatten_use_tree(prefix: &str, tree: &ast::UseTree, out: &mut Vec<String>) {
     let mut pending = alloc::vec![(alloc::rc::Rc::new(prefix.to_owned()), tree.clone())];
     while let Some((prefix, tree)) = pending.pop() {
@@ -570,13 +570,13 @@ fn shadows(root: &SourceFile, diagnose: bool) -> BTreeSet<String> {
                 if let Some((_, alias)) = path.split_once(" as ") {
                     shadowed.insert(alias.trim_start_matches("r#").to_owned());
                 } else if diagnose && path.rsplit_once("::").is_some_and(|(owner, name)| {
-                    matches!(owner, "blaze_own" | "bstd::mem" | "bstd::vec")
+                    matches!(owner, "blaze_own")
                         && matches!(name, "Vec" | "FrameVec" | "UnmanagedVec" | "RegionVec")
                 }) {
                     continue;
                 } else if !path.starts_with("std::") && !path.starts_with("alloc::") && !path.starts_with("rand::")
-                    && !matches!(path, "bstd::cap::Vec" | "bstd::map::HashMap" | "bstd::set::HashSet" | "bstd::map::BTreeMap"
-                        | "bstd::set::BTreeSet" | "bstd::boxed::Arc" | "bstd::boxed::Rc")
+                    && !matches!(path, "blaze_own::cap::Vec" | "blaze_hash::HashMap" | "blaze_hash::HashSet" | "blaze_own::BTreeMap"
+                        | "blaze_own::BTreeSet" | "blaze_own::Arc" | "blaze_own::Rc")
                 {
                     if let Some(name) = path.rsplit("::").next() {
                         shadowed.insert(name.trim_start_matches("r#").to_owned());
@@ -614,8 +614,8 @@ fn vector_factory(func: &ast::Fn, src: &str, shadowed: &BTreeSet<String>) -> Opt
         return None;
     }
     let owner = compact_path(path.qualifier()?.syntax());
-    if !matches!(owner.as_str(), "blaze_own" | "bstd::mem")
-        || shadowed.contains("bstd") || shadowed.contains("blaze_own")
+    if !matches!(owner.as_str(), "blaze_own")
+        || shadowed.contains("blaze_own")
     {
         return None;
     }
@@ -631,7 +631,7 @@ fn vector_factory(func: &ast::Fn, src: &str, shadowed: &BTreeSet<String>) -> Opt
     let handle_path = handle_ty.path()?;
     let handle = compact_path(handle.syntax());
     if handle_path.segment()?.name_ref()?.text() != "Alloc"
-        || !matches!(compact_path(handle_path.qualifier()?.syntax()).as_str(), "blaze_own" | "bstd::mem" | "bstd::cap")
+        || !matches!(compact_path(handle_path.qualifier()?.syntax()).as_str(), "blaze_own" | "blaze_own::cap")
         || !func.param_list()?.params().any(|param| {
             param.pat().is_some_and(|pat| compact_path(pat.syntax()) == "alloc")
                 && param.ty().is_some_and(|ty| compact_path(ty.syntax()) == handle)
@@ -653,13 +653,13 @@ fn vector_factory(func: &ast::Fn, src: &str, shadowed: &BTreeSet<String>) -> Opt
     let arguments = call.arg_list()?;
     let mut args = arguments.args();
     let replacement = match method {
-        "new_in" => "bstd::cap::Vec::new()".to_owned(),
+        "new_in" => "blaze_own::cap::Vec::new()".to_owned(),
         "with_capacity_in" => {
             let size = args.next()?;
             if !matches!(size, ast::Expr::Literal(_) | ast::Expr::PathExpr(_)) {
                 return None;
             }
-            format!("with alloc = alloc {{ bstd::cap::Vec::with_capacity({}) }}", size.syntax().text())
+            format!("with alloc = alloc {{ blaze_own::cap::Vec::with_capacity({}) }}", size.syntax().text())
         }
         _ => return None,
     };
@@ -673,13 +673,13 @@ fn vector_factory(func: &ast::Fn, src: &str, shadowed: &BTreeSet<String>) -> Opt
         (!original.contains('/') && !original.contains('#')).then_some(SpanEdit { start, end, replacement })
     };
     Some([
-        span(output.syntax(), format!("bstd::cap::Vec<{}>", element.syntax().text()))?,
+        span(output.syntax(), format!("blaze_own::cap::Vec<{}>", element.syntax().text()))?,
         span(call.syntax(), replacement)?,
     ])
 }
 
 fn collect_vector(element: &str) -> String {
-    let mut method = "fold(bstd::cap::Vec::".to_owned();
+    let mut method = "fold(blaze_own::cap::Vec::".to_owned();
     if element != "_" {
         method.push('<');
         method.push_str(element);
@@ -734,7 +734,7 @@ pub(super) fn rewrite_rust_source_expressions(
     }
     let mut instants = BTreeMap::new();
     let maps_blake3 = !shadowed.contains("blake3")
-        && (lower_hash_bytes || crate_rewrites.contains(&("blake3::hash", "bstd::digest::blake3")));
+        && (lower_hash_bytes || crate_rewrites.contains(&("blake3::hash", "blaze_ids::b3::hash")));
     // Descendants are in source order. Once an expression is replaced,
     // its callee must not receive an independent path edit.
     let mut covered_until = 0usize;
@@ -776,7 +776,7 @@ pub(super) fn rewrite_rust_source_expressions(
                             SyntaxKind::PARAM | SyntaxKind::LET_STMT | SyntaxKind::RET_TYPE | SyntaxKind::FN
                         ));
                         if let Some(position) = position.filter(|p| p.kind() != SyntaxKind::FN) {
-                            edits.push(SpanEdit { start, end: head_end, replacement: "bstd::cap::Vec".to_owned() });
+                            edits.push(SpanEdit { start, end: head_end, replacement: "blaze_own::cap::Vec".to_owned() });
                             if position.kind() != SyntaxKind::RET_TYPE {
                                 bind_vector(&func);
                             }
@@ -820,7 +820,7 @@ pub(super) fn rewrite_rust_source_expressions(
                 if let Some(owner) = callee.path().and_then(|p| p.qualifier()) {
                     if let Some((head_end, _)) = vector_element(src, &owner) {
                         bind_vector(&func);
-                        edits.push(SpanEdit { start, end: head_end, replacement: "bstd::cap::Vec".to_owned() });
+                        edits.push(SpanEdit { start, end: head_end, replacement: "blaze_own::cap::Vec".to_owned() });
                         covered_until = head_end;
                         continue;
                     }
@@ -848,16 +848,16 @@ pub(super) fn rewrite_rust_source_expressions(
                     ("rand::thread_rng" | "rand::rng" | "thread_rng", Some(_) | None) => "rng".to_owned(),
                     ("Vec::new" | "Vec::default", Some(_)) => {
                         bind_vector(&func);
-                        "bstd::cap::Vec::new()".to_owned()
+                        "blaze_own::cap::Vec::new()".to_owned()
                     }
-                    ("String::new", Some(a)) => format!("bstd::mem::String::new_in({a})"),
-                    ("BTreeMap::new", Some(a)) => format!("bstd::map::BTreeMap::new_in({a})"),
-                    ("BTreeSet::new", Some(a)) => format!("bstd::set::BTreeSet::new_in({a})"),
+                    ("String::new", Some(a)) => format!("blaze_own::String::new_in({a})"),
+                    ("BTreeMap::new", Some(a)) => format!("blaze_own::BTreeMap::new_in({a})"),
+                    ("BTreeSet::new", Some(a)) => format!("blaze_own::BTreeSet::new_in({a})"),
                     ("HashMap::new" | "FxHashMap::default", Some(a)) => format!(
-                        "bstd::map::Map::new(bstd::map::MapOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: None }})"
+                        "blaze_hash::Map::new(blaze_hash::MapOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: None }})"
                     ),
                     ("HashSet::new" | "FxHashSet::default", Some(a)) => format!(
-                        "bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: None }})"
+                        "blaze_hash::Set::new(blaze_hash::SetOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: None }})"
                     ),
                     (_, Some(_) | None) => continue,
                 };
@@ -889,23 +889,23 @@ pub(super) fn rewrite_rust_source_expressions(
                         has_remaining_std = true;
                         continue;
                     }
-                    ("env.get(&bstd::var!(".to_owned(), "))".to_owned())
+                    ("env.get(&blaze_runtime::var!(".to_owned(), "))".to_owned())
                 }
                 ("Vec::with_capacity", Some(_)) => {
                     bind_vector(&func);
-                    ("bstd::cap::Vec::with_capacity(".to_owned(), ")".to_owned())
+                    ("blaze_own::cap::Vec::with_capacity(".to_owned(), ")".to_owned())
                 }
-                ("String::with_capacity", Some(a)) => ("bstd::mem::String::with_capacity_in(".to_owned(), format!(", {a})")),
-                ("String::from", Some(a)) if string => ("bstd::mem::String::from_str_in(".to_owned(), format!(", {a})")),
-                ("Box::new", Some(a)) => ("bstd::boxed::Box::new_in(".to_owned(), format!(", {a})")),
-                ("Arc::new", Some(a)) => ("bstd::boxed::Arc::new_in(".to_owned(), format!(", {a})")),
-                ("Rc::new", Some(a)) => ("bstd::boxed::Rc::new_in(".to_owned(), format!(", {a})")),
+                ("String::with_capacity", Some(a)) => ("blaze_own::String::with_capacity_in(".to_owned(), format!(", {a})")),
+                ("String::from", Some(a)) if string => ("blaze_own::String::from_str_in(".to_owned(), format!(", {a})")),
+                ("Box::new", Some(a)) => ("blaze_own::Box::new_in(".to_owned(), format!(", {a})")),
+                ("Arc::new", Some(a)) => ("blaze_own::Arc::new_in(".to_owned(), format!(", {a})")),
+                ("Rc::new", Some(a)) => ("blaze_own::Rc::new_in(".to_owned(), format!(", {a})")),
                 ("HashMap::with_capacity", Some(a)) => (
-                    format!("bstd::map::Map::new(bstd::map::MapOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: Some("),
+                    format!("blaze_hash::Map::new(blaze_hash::MapOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: Some("),
                     ") })".to_owned(),
                 ),
                 ("HashSet::with_capacity", Some(a)) => (
-                    format!("bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: Some("),
+                    format!("blaze_hash::Set::new(blaze_hash::SetOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: Some("),
                     ") })".to_owned(),
                 ),
                 (_, Some(_) | None) => continue,
@@ -925,7 +925,7 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let Some(receiver) = src.get(start..recv_end) else { return (src.to_owned(), 0, true) };
             let method = name.text().to_string();
-            // bstd returns bytes directly. Rewrite the callee and projection
+            // blaze_ids returns bytes directly. Rewrite the callee and projection
             // together, leaving the arguments available for other edits.
             if maps_blake3 && method == "as_bytes" && mc.generic_arg_list().is_none() {
                 if let ast::Expr::CallExpr(call) = &recv {
@@ -933,7 +933,7 @@ pub(super) fn rewrite_rust_source_expressions(
                     let callee_end = usize::from(callee.syntax().text_range().end());
                     if let Some(hash_path @ ("blake3::hash" | "::blake3::hash")) = src.get(start..callee_end) {
                         let absolute = if hash_path.starts_with("::") { "::" } else { "" };
-                        edits.push(SpanEdit { start, end: callee_end, replacement: format!("{absolute}bstd::digest::blake3") });
+                        edits.push(SpanEdit { start, end: callee_end, replacement: format!("{absolute}blaze_ids::b3::hash") });
                         covered_until = callee_end;
                         let deref = node.parent().and_then(ast::PrefixExpr::cast)
                             .filter(|expr| expr.op_kind() == Some(ast::UnaryOp::Deref))
@@ -1004,11 +1004,11 @@ pub(super) fn rewrite_rust_source_expressions(
                 if matches!(method.as_str(), "to_string" | "to_owned")
                     && recv.syntax().kind() == SyntaxKind::LITERAL && receiver.starts_with('"')
                 {
-                    edits.push(SpanEdit { start, end, replacement: format!("bstd::mem::String::from_str_in({}, {a})", receiver) });
+                    edits.push(SpanEdit { start, end, replacement: format!("blaze_own::String::from_str_in({}, {a})", receiver) });
                     covered_until = end;
                 } else if method == "to_vec" && ast::ArrayExpr::cast(recv.syntax().clone()).is_some() {
                     bind_vector(&func);
-                    edits.push(SpanEdit { start, end: start, replacement: "bstd::cap::Vec::from_slice(&(".to_owned() });
+                    edits.push(SpanEdit { start, end: start, replacement: "blaze_own::cap::Vec::from_slice(&(".to_owned() });
                     edits.push(SpanEdit { start: recv_end, end, replacement: "))".to_owned() });
                 }
             }
@@ -1034,20 +1034,20 @@ pub(super) fn rewrite_rust_source_expressions(
                 .or_else(|| payload.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
             else { return (src.to_owned(), 0, true) };
             let replacement = match name.as_str() {
-                "format" | "std::format" | "alloc::format" => format!("bstd::mem::format_in!({a}, {inner})"),
+                "format" | "std::format" | "alloc::format" => format!("blaze_own::format_in!({a}, {inner})"),
                 "vec" | "std::vec" | "alloc::vec" => {
                     bind_vector(&func);
                     // A semicolon inside a nested expression is not the repeat separator.
                     let separator = tt.syntax().children_with_tokens().find(|t| t.kind() == SyntaxKind::SEMICOLON);
                     if inner.trim().is_empty() {
-                        "bstd::cap::Vec::new()".to_owned()
+                        "blaze_own::cap::Vec::new()".to_owned()
                     } else if let Some(semi) = separator {
                         let range = semi.text_range();
                         let (Some(value), Some(count)) = (
                             src.get(open.saturating_add(1)..usize::from(range.start())),
                             src.get(usize::from(range.end())..end.saturating_sub(1)),
                         ) else { return (src.to_owned(), 0, true) };
-                        format!("bstd::cap::Vec::from_elem({value},{count})")
+                        format!("blaze_own::cap::Vec::from_elem({value},{count})")
                     } else {
                         // Move the elements, as vec![...] does, without requiring Clone.
                         format!("[{inner}].into_iter().{}", collect_vector("_"))

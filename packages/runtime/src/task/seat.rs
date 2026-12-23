@@ -52,7 +52,7 @@ impl Seats {
     pub(crate) fn give(&self, seat: u32) {
         let bit = 1u32 << seat;
         let was = self.0.fetch_and(!bit, Ordering::Release);
-        assert!(was & bit != 0, "bstd::task::seat: seat {seat} given back that was not taken");
+        assert!(was & bit != 0, "blaze_runtime::task::seat: seat {seat} given back that was not taken");
     }
 
     /// The seats taken now: for a test.
@@ -159,10 +159,10 @@ mod tests {
     fn a_name_set_is_read_whole_and_the_outer_one_comes_back() {
         let current = Current::new();
         assert_eq!(current.read(), Named::Task(""));
-        let outer = current.set("bstd.task.example");
+        let outer = current.set("runtime.task.example");
         assert_eq!(outer, "");
-        assert_eq!(current.read(), Named::Task("bstd.task.example"));
-        assert_eq!(current.set(outer), "bstd.task.example");
+        assert_eq!(current.read(), Named::Task("runtime.task.example"));
+        assert_eq!(current.set(outer), "runtime.task.example");
         assert_eq!(current.read(), Named::Task(""));
     }
 }

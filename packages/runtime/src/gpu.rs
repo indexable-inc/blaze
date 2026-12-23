@@ -8,7 +8,7 @@
 //!   discrete host/device dirty-range coherence on the CPU). [`Gpu::token`] mints a zero-byte
 //!   `Copy` proof token ([`GpuToken`]) for `using` functions, and [`Gpu::ray_tracing`]
 //!   gates hardware ray tracing explicitly via `Option<GpuRayTracing>` with zero silent fallback.
-//!   Hardware video encoding (`bstd::video::Encoder::hardware`) takes `&Gpu` to prove the
+//!   Hardware video encoding (`video::Encoder::hardware`) takes `&Gpu` to prove the
 //!   program was handed a device.
 //! - **Narrowing**: [`Gpu::with_budget`] and [`Gpu::with_limits`] tighten memory budgets and
 //!   device limits and never widen them; narrowed handles account against both their own limit and
@@ -2489,7 +2489,7 @@ impl GpuDispatchNeed {
 /// Aliasing a buffer as both read-only and read-write in one dispatch is refused at compile time:
 ///
 /// ```compile_fail,E0502
-/// use bstd::gpu::{
+/// use blaze_runtime::gpu::{
 ///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
 ///     SafeKernelRef, SimGpuBackend,
 /// };
@@ -2515,7 +2515,7 @@ impl GpuDispatchNeed {
 /// Binding the same buffer mutably to two slots is also refused at compile time:
 ///
 /// ```compile_fail,E0499
-/// use bstd::gpu::{
+/// use blaze_runtime::gpu::{
 ///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
 ///     SafeKernelRef, SimGpuBackend,
 /// };
@@ -2827,7 +2827,7 @@ impl<'a> DispatchEncoder<'a> {
 /// Freeing a bound buffer while a submission is still in flight is refused at compile time:
 ///
 /// ```compile_fail,E0505
-/// use bstd::gpu::{
+/// use blaze_runtime::gpu::{
 ///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
 ///     SafeKernelRef, SimGpuBackend,
 /// };
@@ -2856,7 +2856,7 @@ impl<'a> DispatchEncoder<'a> {
 /// Mutating / uploading into a bound buffer while a submission is still in flight is also refused:
 ///
 /// ```compile_fail,E0499
-/// use bstd::gpu::{
+/// use blaze_runtime::gpu::{
 ///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
 ///     SafeKernelRef, SimGpuBackend,
 /// };
@@ -3189,7 +3189,7 @@ impl SimGpuBackend {
             ms_per_workgroup: ms_per_workgroup.max(1),
             plant,
             #[blaze::lock_exception(tried = "claimed", why = "SimGpuBackend shares deterministic simulation state across &self GpuBackend trait methods")]
-            state: Lock::new("bstd.gpu.sim_backend", SimGpuState::new()),
+            state: Lock::new("runtime.gpu.sim_backend", SimGpuState::new()),
         }
     }
 

@@ -71,9 +71,9 @@ pub struct InError {
 impl fmt::Display for InError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.why {
-            InWhy::Stopped(stopped) => write!(f, "bstd::In::read_into: standard input: {stopped}"),
-            InWhy::Host(said) => write!(f, "bstd::In::read_into: standard input: the host refused: {}", said.0),
-            InWhy::Answered(done) => write!(f, "bstd::In::read_into: standard input: the driver answered {done:?}, not a read"),
+            InWhy::Stopped(stopped) => write!(f, "blaze_runtime::input::In::read_into: standard input: {stopped}"),
+            InWhy::Host(said) => write!(f, "blaze_runtime::input::In::read_into: standard input: the host refused: {}", said.0),
+            InWhy::Answered(done) => write!(f, "blaze_runtime::input::In::read_into: standard input: the driver answered {done:?}, not a read"),
         }
     }
 }
@@ -127,19 +127,19 @@ impl In {
         // alloc: none here, an empty buffer; the driver grows it to what it reads (one global
         // allocation a read, as `Done::Read`'s every reader pays until the page pool).
         let effect = move |tag| Effect::ReadStdin { most, into: Default::default(), tag };
-        pending::start(&self.io, "bstd::in read_into", into, effect, ReadInto { most })
+        pending::start(&self.io, "blaze_runtime::input read_into", into, effect, ReadInto { most })
     }
 
     /// What standard input holds next, at most `most` bytes (and at most [`RECV_MOST`]), added
     /// to `into`; how many, `0` once the input has ended. Its [`In::read_into`], waited for
-    /// under `cx`'s span `bstd.in.read`, until `cx`'s deadline. `into` is as it was on an error.
+    /// under `cx`'s span `runtime.in.read`, until `cx`'s deadline. `into` is as it was on an error.
     pub fn read(&self, cx: &Cx, most: usize, into: &mut Bytes<'_>) -> Result<usize, InError> {
         self.read_in(cx, most, into, InPlant::None)
     }
 
     /// [`In::read`], with the test's planted bug when `plant` says so.
     pub(crate) fn read_in(&self, cx: &Cx, most: usize, into: &mut Bytes<'_>, plant: InPlant) -> Result<usize, InError> {
-        let cx = cx.span("bstd.in.read");
+        let cx = cx.span("runtime.in.read");
         cx.stopped_by(self.io.now())?;
         let start = into.len();
         let asked = most.min(RECV_MOST);

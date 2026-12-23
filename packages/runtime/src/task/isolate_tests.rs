@@ -88,8 +88,8 @@ fn an_inline_root_is_not_a_worker() {
 #[test]
 fn a_thread_name_is_the_prefix_and_the_index() {
     let worker = PoolWorker::new(12);
-    assert_eq!(worker.thread_name().as_str(), "bstd-worker-12");
-    assert_eq!(PoolWorker::new(u32::MAX).thread_name().as_str(), "bstd-worker-4294967295");
+    assert_eq!(worker.thread_name().as_str(), "runtime-worker-12");
+    assert_eq!(PoolWorker::new(u32::MAX).thread_name().as_str(), "runtime-worker-4294967295");
     assert!(worker.thread_name().as_str().starts_with(THREAD_PREFIX));
 }
 

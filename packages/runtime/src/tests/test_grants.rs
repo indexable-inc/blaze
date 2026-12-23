@@ -1,4 +1,4 @@
-//! `#[bstd::test]` with grants (D109, packages/runtime/src/simtest/granted.rs): a test names
+//! `#[blaze_runtime::test]` with grants (D109, packages/runtime/src/simtest/granted.rs): a test names
 //! what it takes after `cx`, each parameter made by its type from the test's simulated world.
 //!
 //! - A folder is granted with the files the attribute gave it, and nothing beside it is

@@ -25,7 +25,7 @@ use syntax::{AstNode, Edition, SourceFile, ast::{self, HasGenericParams, HasName
 use crate::{analyze::LineIndex, catalog::EffectKind};
 use cfg::{emission_plan, open_block_reached};
 use effects::{contains_effect, supported_effects};
-use emit::{emit_bstd_driver, emit_sans_io_machine, emit_sim_test};
+use emit::{emit_runtime_driver, emit_sans_io_machine, emit_sim_test};
 use lower::lower_fn_to_cfg;
 
 pub use ir::{BasicBlock, BlockId, EffectCall, PureStmt, SmCfg, Terminator, UnwrapMode};
@@ -44,18 +44,18 @@ pub struct CompiledStateMachine {
     pub effect_kinds: BTreeSet<EffectKind>,
     pub liveness: LivenessInfo,
     pub sans_io_code: String,
-    pub bstd_driver_code: String,
+    pub runtime_driver_code: String,
     pub sim_test_code: String,
 }
 
 /// Which allocator representation the emitted sans-IO state machine uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmAllocMode {
-    /// True `bstd`-native explicit allocator: `Machine<'a>` carries `alloc: bstd::mem::Alloc<'a>`,
-    /// strings are `bstd::mem::String<bstd::mem::Alloc<'a>>`, vectors are
-    /// `bstd::cap::Vec<T>`, and formatting uses `bstd::mem::format_in!`.
-    BstdExplicitAlloc,
-    /// Plain `String` / `Vec<T>` (zero `bstd` dependency; useful for standalone verification or
+    /// True `runtime`-native explicit allocator: `Machine<'a>` carries `alloc: blaze_own::Alloc<'a>`,
+    /// strings are `blaze_own::String<blaze_own::Alloc<'a>>`, vectors are
+    /// `blaze_own::cap::Vec<T>`, and formatting uses `blaze_own::format_in!`.
+    ExplicitAlloc,
+    /// Plain `String` / `Vec<T>` (zero `blaze_own` dependency; useful for standalone verification or
     /// incremental pass-1 migration before allocator threading).
     PlainAlloc,
 }
@@ -116,7 +116,7 @@ using alloc: Alloc<'a> {
     compile_file_functions_opts(source, only_fn, None, SmAllocMode::PlainAlloc)
 }
 
-/// Compile functions with explicit prefix disambiguation and allocator mode (`bstd::mem::Alloc<'a>`
+/// Compile functions with explicit prefix disambiguation and allocator mode (`blaze_own::Alloc<'a>`
 /// or plain `alloc`).
 pub fn compile_file_functions_opts<'a>(
     source: &str,
@@ -159,7 +159,7 @@ using alloc: Alloc<'a> {
                     return Err(SmRefusal::unsupported(name, func.ret_type().and_then(|t| t.ty())
                         .map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned())));
                 }
-                for code in [&compiled.sans_io_code, &compiled.bstd_driver_code, &compiled.sim_test_code] {
+                for code in [&compiled.sans_io_code, &compiled.runtime_driver_code, &compiled.sim_test_code] {
                     remaining = remaining.checked_sub(code.len())
                         .ok_or_else(|| SmRefusal::unsupported(name.clone(), String::new()))?;
                 }
@@ -228,7 +228,7 @@ fn compile_fn_with_context(
         .any(|pat| pat.name().is_some_and(|name| {
             let text = name.text();
             let ident = text.trim_start_matches("r#");
-            (alloc_mode == SmAllocMode::BstdExplicitAlloc && ident == "alloc")
+            (alloc_mode == SmAllocMode::ExplicitAlloc && ident == "alloc")
                 || matches!(ident, "__res" | "__effect")
                 || ident.starts_with("__for_item_")
                 || ident.starts_with("__for_items_")
@@ -259,9 +259,9 @@ fn compile_fn_with_context(
 
     let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops)
         .ok_or_else(unsupported)?;
-    let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode).ok_or_else(unsupported)?;
+    let runtime_driver_code = emit_runtime_driver(&cfg, &effect_kinds, alloc_mode).ok_or_else(unsupported)?;
     let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
-    for code in [&sans_io_code, &bstd_driver_code, &sim_test_code] {
+    for code in [&sans_io_code, &runtime_driver_code, &sim_test_code] {
         if !emit::portable_machine(code, alloc_mode) {
             return Err(unsupported());
         }
@@ -274,7 +274,7 @@ fn compile_fn_with_context(
         effect_kinds,
         liveness,
         sans_io_code,
-        bstd_driver_code,
+        runtime_driver_code,
         sim_test_code,
     }))
 }

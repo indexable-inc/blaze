@@ -3006,12 +3006,12 @@ test "rust.names the writer's edition and resolved crate decide which macros may
     };
 }
 
-test "rust.names blaze-2027 refuses the same macros from bstd and other dependencies" {
+test "rust.names blaze-2027 refuses the same macros from blaze_runtime and other dependencies" {
     const t = std.testing;
     const Fake = @import("../names/proc.zig").Fake;
     const S = []const u8;
     const names = [_]S{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne", "id", "newtype", "format_in", "extra" };
-    for ([_]S{ "bstd", "other" }) |provider| {
+    for ([_]S{ "blaze_runtime", "other" }) |provider| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();

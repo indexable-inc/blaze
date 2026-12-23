@@ -78,7 +78,7 @@ fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result
         if let Some(stopped) = stopped {
             let err = FsError::new(FsOp::Publish, key, FsKind::Stopped(stopped));
             let until = Deadline::after(io.now(), TEARDOWN_WAIT);
-            return match io.settle(tag, until, "bstd::fs::Dir::reserve settle") {
+            return match io.settle(tag, until, "blaze_runtime::fs::Dir::reserve settle") {
                 Ok(done @ Done::Renamed) => Ok(done),
                 Ok(_done) => Err(SubmitStop::Settled(err)),
                 Err(_) => Err(SubmitStop::Unsettled(err)),
@@ -97,7 +97,7 @@ fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result
 fn teardown_remove(io: &Io, key: &FileName, cleanup: Effect) -> Result<Done, FsError> {
     let tag = io.submit(|tag| retag(cleanup, tag));
     let until = Deadline::after(io.now(), TEARDOWN_WAIT);
-    io.settle(tag, until, "bstd::fs::Dir::reserve cleanup")
+    io.settle(tag, until, "blaze_runtime::fs::Dir::reserve cleanup")
         .map_err(|s| FsError::new(FsOp::Publish, key, FsKind::Stopped(s)))
 }
 
@@ -640,7 +640,7 @@ mod tests {
         Ok(())
     }
 
-    fn read_bstd_target(io: &Io, dir: &Dir<ReadWrite>, target: &Path) -> Result<Option<Vec<u8>>, String> {
+    fn read_runtime_target(io: &Io, dir: &Dir<ReadWrite>, target: &Path) -> Result<Option<Vec<u8>>, String> {
         for _ in 0..64 {
             let cx = io.cx(BUDGET, TASK_FRAME).map_err(|e| format!("cx: {e}"))?;
             let mut bytes = Bytes::new_in(cx.frame(), "reserve dst read");
@@ -654,7 +654,7 @@ mod tests {
         Err("read_all: exhausted retries on injected fault".into())
     }
 
-    fn run_bstd_crash_check(seed: u64, plant: Plant) -> Result<(), String> {
+    fn run_runtime_crash_check(seed: u64, plant: Plant) -> Result<(), String> {
         let mut world = SimWorld::new(seed, Limits::USUAL);
         world.faults = Faults { max_latency: Duration::from_micros(50), ..Faults::default() };
         let io = Io::planted(world, plant);
@@ -715,7 +715,7 @@ mod tests {
         if dir.sweep_parts(&sweep_cx, |_, _| true).map_err(|e| format!("sweep_parts 2: {e}"))? != 0 {
             return Err("orphan .part- file survived sweep_parts".into());
         }
-        let got = read_bstd_target(&io, &dir, &target)?;
+        let got = read_runtime_target(&io, &dir, &target)?;
         if got.as_ref() != Some(&payload) {
             return Err(format!("crash after Dir::reserve lost/tore durable record (got {:?})", got.as_ref().map(Vec::len)));
         }
@@ -734,13 +734,13 @@ mod tests {
         });
 
         for seed in 1u64..=16 {
-            run_bstd_crash_check(seed, Plant::None).expect("bstd Dir::reserve survives crash whole");
+            run_runtime_crash_check(seed, Plant::None).expect("runtime Dir::reserve survives crash whole");
         }
 
         // Planted-bug control: skipping `Effect::Sync` before `Effect::Rename` must be caught on
         // both the tape-driven interleaving DST and `Dir::reserve`.
         let mut caught_interleave = false;
-        let mut caught_bstd = false;
+        let mut caught_runtime = false;
         for seed in 1u64..=64 {
             let plan = InterleavePlan {
                 seed,
@@ -758,14 +758,14 @@ mod tests {
             if run_interleave_dst(&plan, Plant::SyncSkipped).is_err() {
                 caught_interleave = true;
             }
-            if run_bstd_crash_check(seed, Plant::SyncSkipped).is_err() {
-                caught_bstd = true;
+            if run_runtime_crash_check(seed, Plant::SyncSkipped).is_err() {
+                caught_runtime = true;
             }
-            if caught_interleave && caught_bstd {
+            if caught_interleave && caught_runtime {
                 break;
             }
         }
         assert!(caught_interleave, "planted control Plant::SyncSkipped must be caught by interleave DST");
-        assert!(caught_bstd, "planted control Plant::SyncSkipped must be caught by Dir::reserve DST");
+        assert!(caught_runtime, "planted control Plant::SyncSkipped must be caught by Dir::reserve DST");
     }
 }

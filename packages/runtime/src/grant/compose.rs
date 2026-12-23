@@ -14,7 +14,7 @@
 //!   its name, or a host that does not offer the capability, is `None`; a grant that IS given
 //!   and is wrong (another kind, read only for a writer, a folder that cannot be opened) refuses
 //!   the start as it would for `G`: the granter meant something, and a program that silently
-//!   ran without it would hide the mistake. It is a bstd type, not `Option<G>`: a test's drawn
+//!   ran without it would hide the mistake. It is a runtime type, not `Option<G>`: a test's drawn
 //!   `Option<u32>` is made by the test engine's blanket impl (simtest/param.rs), and an
 //!   `Option<G>` capability beside it would overlap (E0119: `Option` is not a local type), so the
 //!   two would need a second mechanism to tell apart; `Maybe` needs none, and reads as what it is.
@@ -36,7 +36,7 @@
 //!   endpoint's direction is ([`Connect`], [`Listen`]: a grant in the other direction is
 //!   refused). A host or a path in the TYPE waits for a blaze extension (string const generics:
 //!   `adt_const_params` is unstable, and every user crate would have to turn it on); meanwhile
-//!   the endpoint or folder is written in the attribute's default (`#[bstd::main(api =
+//!   the endpoint or folder is written in the attribute's default (`#[blaze_runtime::main(api =
 //!   connect("host:443"))]`), which is in the program's text and its manifest, so nothing adds a
 //!   run-time lookup to fake it.
 //!
@@ -121,12 +121,12 @@ pub(crate) const fn same_kind(a: Kind, b: Kind) -> bool {
 pub const fn maybe_form(form: Form, kind: Kind) -> Form {
     match form {
         Form::One => {}
-        Form::Optional => panic!("bstd::grant: `Maybe<Maybe<..>>` is refused: a grant is optional once; write `Maybe<G>`"),
-        Form::OneOf(_) => panic!("bstd::grant: `Maybe<OneOf<..>>` is refused: a form inside another does not compose; take the alternatives as `OneOf` and the absence as a `Maybe` parameter of its own"),
-        Form::Many => panic!("bstd::grant: `Maybe<Many<..>>` is refused: a `Many` already allows zero grants; write `Many<G>`"),
+        Form::Optional => panic!("runtime::grant: `Maybe<Maybe<..>>` is refused: a grant is optional once; write `Maybe<G>`"),
+        Form::OneOf(_) => panic!("runtime::grant: `Maybe<OneOf<..>>` is refused: a form inside another does not compose; take the alternatives as `OneOf` and the absence as a `Maybe` parameter of its own"),
+        Form::Many => panic!("runtime::grant: `Maybe<Many<..>>` is refused: a `Many` already allows zero grants; write `Many<G>`"),
     }
     if kind.fills_itself() {
-        panic!("bstd::grant: a `Maybe` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always there; take it plain");
+        panic!("runtime::grant: a `Maybe` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always there; take it plain");
     }
     Form::Optional
 }
@@ -134,10 +134,10 @@ pub const fn maybe_form(form: Form, kind: Kind) -> Form {
 /// The form of `Many<G>`.
 pub const fn many_form(form: Form, kind: Kind) -> Form {
     if !matches!(form, Form::One) {
-        panic!("bstd::grant: `Many<Maybe<..>>`, `Many<OneOf<..>>` and `Many<Many<..>>` are refused: a form inside another does not compose; write `Many<G>` of a plain capability");
+        panic!("runtime::grant: `Many<Maybe<..>>`, `Many<OneOf<..>>` and `Many<Many<..>>` are refused: a form inside another does not compose; write `Many<G>` of a plain capability");
     }
     if kind.fills_itself() {
-        panic!("bstd::grant: a `Many` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it takes no grant, so there is nothing to have many of");
+        panic!("runtime::grant: a `Many` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it takes no grant, so there is nothing to have many of");
     }
     Form::Many
 }
@@ -147,18 +147,18 @@ pub const fn one_of_form(kinds: &'static [Kind], forms: &[Form]) -> Form {
     let mut at = 0;
     while at < kinds.len() {
         if !matches!(forms[at], Form::One) {
-            panic!("bstd::grant: a `OneOf` alternative that is a `Maybe`, `OneOf` or `Many` is refused: a form inside another does not compose; each alternative is a plain capability");
+            panic!("runtime::grant: a `OneOf` alternative that is a `Maybe`, `OneOf` or `Many` is refused: a form inside another does not compose; each alternative is a plain capability");
         }
         if kinds[at].fills_itself() {
-            panic!("bstd::grant: a `OneOf` alternative that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always chosen, so the alternatives after it never are");
+            panic!("runtime::grant: a `OneOf` alternative that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always chosen, so the alternatives after it never are");
         }
         let mut before = 0;
         while before < at {
             if same_kind(kinds[before], kinds[at]) {
-                panic!("bstd::grant: a `OneOf` with two alternatives of one kind is refused: no grant tells them apart");
+                panic!("runtime::grant: a `OneOf` with two alternatives of one kind is refused: no grant tells them apart");
             }
             if matches!(kinds[before], Kind::Dir { write: false }) && matches!(kinds[at], Kind::Dir { write: true }) {
-                panic!("bstd::grant: a `OneOf` with `Dir<ReadWrite>` after `Dir<ReadOnly>` is refused: the read-only one takes every folder grant first, so the other is never chosen; write `OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>` (write if granted, else read)");
+                panic!("runtime::grant: a `OneOf` with `Dir<ReadWrite>` after `Dir<ReadOnly>` is refused: the read-only one takes every folder grant first, so the other is never chosen; write `OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>` (write if granted, else read)");
             }
             before += 1;
         }
@@ -553,7 +553,7 @@ pub fn alternative_of<'v>(kinds: &[Kind], value: &'v str) -> Option<(Kind, &'v s
 }
 
 /// A folder grant's path that names the world's start folder itself (`dir(".")`,
-/// `--grant data=.`): `Fs::root()`, which a bstd `Path` cannot name (it has no `.` part). Every
+/// `--grant data=.`): `Fs::root()`, which a runtime `Path` cannot name (it has no `.` part). Every
 /// other folder grant's path is a `Path` beneath it.
 pub const START_FOLDER: &str = ".";
 

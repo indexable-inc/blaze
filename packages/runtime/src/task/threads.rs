@@ -1,5 +1,5 @@
-//! The `Threads` layout (std.md, "`Threads`: the runtime of every bstd program"): a
-//! thread-per-core pool that every bstd program, and the compiler's driver, runs its tasks on.
+//! The `Threads` layout (std.md, "`Threads`: the runtime of every runtime program"): a
+//! thread-per-core pool that every runtime program, and the compiler's driver, runs its tasks on.
 //!
 //! - **Workers.** At most one OS thread per core the [`Topology`] names, started and stopped
 //!   by `crate::rt` (the only module that names std's threads); this module is the pool's
@@ -277,7 +277,7 @@ impl Tally {
         Arc::new_in(
             Tally {
                 running: Padded(AtomicUsize::new(0)),
-                failed: Lock::new("bstd.task.failed", None),
+                failed: Lock::new("runtime.task.failed", None),
                 cancel,
                 policy,
                 owner: Padded(Parker::new()),
@@ -436,20 +436,20 @@ impl<T> Queued<T> {
 
     /// Drops what it made, if it is still held: once [`Queued::done`].
     pub(crate) fn drop_out(&self) {
-        assert!(self.done(), "bstd::task::threads: a task's result dropped before it ended");
+        assert!(self.done(), "blaze_runtime::task::threads: a task's result dropped before it ended");
         // SAFETY: as `take`'s.
         drop(unsafe { (*self.head.as_ref().out.get()).take() });
     }
 
     /// What it made, once [`Queued::done`].
     pub(crate) fn take(&self) -> Ran<T> {
-        assert!(self.done(), "bstd::task::threads: a task's result taken before it ended");
+        assert!(self.done(), "blaze_runtime::task::threads: a task's result taken before it ended");
         // SAFETY: done, so the runner wrote the result before its `Release` store of `DONE`,
         // which `done`'s `Acquire` saw; nothing writes it after, and only this handle reads it.
         let out = unsafe { (*self.head.as_ref().out.get()).take() };
         match out {
             Some(ran) => ran,
-            None => unreachable!("bstd::task::threads: a task's result was taken twice"),
+            None => unreachable!("blaze_runtime::task::threads: a task's result was taken twice"),
         }
     }
 }
@@ -515,7 +515,7 @@ where
     // SAFETY: claimed, so this thread alone touches the body, once.
     let body = unsafe { (*job.body.get()).take() };
     let Some(body) = body else {
-        unreachable!("bstd::task::threads {}: a claimed task had no body", job.head.header.name)
+        unreachable!("blaze_runtime::task::threads {}: a claimed task had no body", job.head.header.name)
     };
     let ran = body(here);
     // SAFETY: claimed and not yet done: this thread alone touches the result until the store
@@ -722,7 +722,7 @@ pub struct Stuck {
 
 impl fmt::Display for Hung {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::task::threads: the pool stopped with workers that did not (rule bounded-progress):")?;
+        write!(f, "blaze_runtime::task::threads: the pool stopped with workers that did not (rule bounded-progress):")?;
         for stuck in &self.stuck {
             match &stuck.broken {
                 Some(why) => write!(f, " worker {} broke: {why};", stuck.worker)?,
@@ -826,7 +826,7 @@ impl Pool {
                     lifo_run: AtomicU32::new(0),
                     deque: Deque::new(plants.deque),
                     mailbox: AtomicPtr::new(ptr::null_mut()),
-                    pinned: Lock::new("bstd.task.pinned", VecDeque::with_capacity_in(PINNED, Global)),
+                    pinned: Lock::new("runtime.task.pinned", VecDeque::with_capacity_in(PINNED, Global)),
                     pinned_count: AtomicU32::new(0),
                     mark: Mark::unstarted(),
                     parker: Parker::new(),
@@ -835,7 +835,7 @@ impl Pool {
                     current: Current::new(),
                     thread: AtomicBool::new(false),
                     exited: AtomicBool::new(false),
-                    broken: Lock::new("bstd.task.broken", None),
+                    broken: Lock::new("runtime.task.broken", None),
                     stole_near: AtomicU64::new(0),
                     stole_far: AtomicU64::new(0),
                     steal_cursor: AtomicU32::new(cpu.wrapping_mul(0x9E37_79B1)),
@@ -847,8 +847,8 @@ impl Pool {
                 class: group.class,
                 fg_len: Padded(AtomicUsize::new(0)),
                 bg_len: Padded(AtomicUsize::new(0)),
-                foreground: Lock::new("bstd.task.inject", VecDeque::with_capacity_in(INJECT, Global)),
-                background: Lock::new("bstd.task.inject.background", VecDeque::with_capacity_in(INJECT, Global)),
+                foreground: Lock::new("runtime.task.inject", VecDeque::with_capacity_in(INJECT, Global)),
+                background: Lock::new("runtime.task.inject.background", VecDeque::with_capacity_in(INJECT, Global)),
             });
             first += len;
         }
@@ -949,7 +949,7 @@ impl Pool {
             if until.passed(lazy.clock.now()) {
                 return Ok(false);
             }
-            lazy.stopper.park("bstd.rt.pool.stop", Some(until), &lazy.clock)?;
+            lazy.stopper.park("runtime.rt.pool.stop", Some(until), &lazy.clock)?;
         }
         Ok(true)
     }
@@ -1413,7 +1413,7 @@ impl Pool {
                 // sleep (avoiding per-park madvise/re-fault thrashing during active parallel waves).
                 blaze_mem::frame::settle_spare();
                 let clock = &self.0.clock;
-                let parked = worker.parker.park_for("bstd.task.worker.idle", PARK_SLICE, clock);
+                let parked = worker.parker.park_for("runtime.task.worker.idle", PARK_SLICE, clock);
                 let woke = shared.idle.back_at(at_idx, &worker.mark);
                 if let Err(why) = parked {
                     *worker.broken.lock() = Some(why);
@@ -1438,7 +1438,7 @@ impl Pool {
         worker.mark.took_mailbox();
         match NonNull::new(job) {
             Some(job) => self.run_job(at, JobPtr(job)),
-            None => unreachable!("bstd::task::threads worker {at}: reserved with an empty mailbox"),
+            None => unreachable!("blaze_runtime::task::threads worker {at}: reserved with an empty mailbox"),
         }
     }
 
@@ -1698,7 +1698,7 @@ impl Drop for Shared {
         for job in left {
             // SAFETY: the queue's reference, taken out of its queue here.
             let head = unsafe { job.0.as_ref() };
-            assert!(!head.claim.by_worker(), "bstd::task::threads: the pool stopped with task {} never run", head.name);
+            assert!(!head.claim.by_worker(), "blaze_runtime::task::threads: the pool stopped with task {} never run", head.name);
             // SAFETY: the queue's reference, given up once.
             unsafe { (head.release)(job.0) };
         }

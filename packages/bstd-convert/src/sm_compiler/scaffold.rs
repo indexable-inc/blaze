@@ -90,8 +90,8 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
             // Pascal conversion never emits underscores.
             variant = format!("{variant}_{}", variants.len());
         }
-        format_into(&mut out, format_args!("    /// Driven by `{fname}: {}` in the thin bstd driver.\n", comment_text(fty)));
-        format_into(&mut out, format_args!("    Io{variant}(bstd::cap::Vec<u8>),\n"));
+        format_into(&mut out, format_args!("    /// Driven by `{fname}: {}` in the thin runtime driver.\n", comment_text(fty)));
+        format_into(&mut out, format_args!("    Io{variant}(blaze_own::cap::Vec<u8>),\n"));
         variants.push(variant);
     }
     out.push_str("    ScheduleTimer { at_ns: u64 },\n");
@@ -101,7 +101,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     format_into(&mut out, format_args!("pub enum {name}Event {{\n"));
     out.push_str("    Tick { now_ns: u64 },\n");
     for variant in &variants {
-        format_into(&mut out, format_args!("    On{variant}(bstd::cap::Vec<u8>),\n"));
+        format_into(&mut out, format_args!("    On{variant}(blaze_own::cap::Vec<u8>),\n"));
     }
     out.push_str("    Close,\n");
     out.push_str("}\n\n");
@@ -112,7 +112,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     out.push_str("}\n\n");
 
     format_into(&mut out, format_args!("impl{core} {name}Core{core} {{\n"));
-    format_into(&mut out, format_args!("    pub fn step(&mut self, event: {name}Event, _out: &mut bstd::cap::Vec<{name}Effect>) using alloc: bstd::mem::Alloc<'_> {{\n"));
+    format_into(&mut out, format_args!("    pub fn step(&mut self, event: {name}Event, _out: &mut blaze_own::cap::Vec<{name}Effect>) using alloc: blaze_own::Alloc<'_> {{\n"));
     out.push_str("        match event {\n");
     format_into(&mut out, format_args!("            {name}Event::Close => self.state = {name}State::Closed,\n"));
     format_into(&mut out, format_args!("            {name}Event::Tick {{ .. }} => {{}}\n"));
@@ -124,7 +124,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     out.push_str("}\n\n");
 
     if !cand.io_fields.is_empty() {
-        format_into(&mut out, format_args!("/// Thin `bstd` driver owning only the live IO handles separated from `{name}Core`.\n"));
+        format_into(&mut out, format_args!("/// Thin `runtime` driver owning only the live IO handles separated from `{name}Core`.\n"));
         // Keep the original handle spelling as guidance only. The source
         // socket/file types can be std-only or depend on private imports.
         let driver = generics(params, cand.io_fields.len());
@@ -135,7 +135,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         }
         format_into(&mut out, format_args!("    pub {core_field}: {name}Core{core},\n"));
         for (index, (fname, fty)) in cand.io_fields.iter().enumerate() {
-            format_into(&mut out, format_args!("    // Migrate `{}` to its `bstd` handle (`bstd::net::Conn`, `bstd::clock::Instant`, `bstd::fs::File`).\n", comment_text(fty)));
+            format_into(&mut out, format_args!("    // Migrate `{}` to its `runtime` handle (`blaze_runtime::net::Conn`, `blaze_runtime::clock::Instant`, `blaze_runtime::fs::File`).\n", comment_text(fty)));
             format_into(&mut out, format_args!("    pub {fname}: H{index},\n"));
         }
         out.push_str("}\n");
@@ -191,9 +191,9 @@ pub fn generate_comptime_scaffold(crate_name: &str, entries: &[ProcMacroEntry]) 
                 out.push_str("}\n\n");
             }
             ProcMacroPattern::VariantReflection => {
-                format_into(&mut out, format_args!("// Use `bstd::enum_tags!` or `bstd::comptime::TaggedEnum` in place of `{label}`.\n"
+                format_into(&mut out, format_args!("// Use `blaze_reflect::comptime::TaggedEnum` in place of `{label}`.\n"
                 ));
-                format_into(&mut out, format_args!("pub use bstd::comptime::TaggedEnum as Comptime{pascal};\n\n"));
+                format_into(&mut out, format_args!("pub use blaze_reflect::comptime::TaggedEnum as Comptime{pascal};\n\n"));
             }
             ProcMacroPattern::TokenDsl => {
                 format_into(&mut out, format_args!("pub const fn eval_{}(input: &str) -> usize {{\n", entry.fn_name));
@@ -331,8 +331,8 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
 }
 
 /// Write a `#![no_std]` `src/newtypes.rs` module promoting bare domain primitives (`offset`/`len`,
-/// `*_id`, `port`, `*_ms`, `align`) into explicit `bstd::newtype::newtype!` / `bstd::id::id!` types
-/// (affine `Offset`/`Len` algebra, zero blanket `Deref`, composable with `bstd::TypeSet!`).
+/// `*_id`, `port`, `*_ms`, `align`) into explicit `blaze_newtype::newtype!` / `blaze_kit::id!` types
+/// (affine `Offset`/`Len` algebra, zero blanket `Deref`, composable with typed bundles).
 /// A rejecting sink stops emission at its first error.
 pub fn write_newtypes_scaffold(
     crate_name: &str,
@@ -342,9 +342,9 @@ pub fn write_newtypes_scaffold(
     let crate_name = comment_text(crate_name);
     if writeln!(
         out,
-        "//! Explicit zero-cost domain newtypes for `{crate_name}` (`bstd::newtype::newtype!`, rules 76 & 85).\n\
+        "//! Explicit zero-cost domain newtypes for `{crate_name}` (`blaze_newtype::newtype!`, rules 76 & 85).\n\
          //! - Affine `Offset` + `Len` → `Offset`, `Offset - Offset` → `Len` (`Offset + Offset` is a compile error).\n\
-         //! - No blanket `Deref` on numeric types; compose bundles order-independently with `bstd::TypeSet!`.\n\
+         //! - No blanket `Deref` on numeric types; compose bundles order-independently with typed bundles.\n\
          #![no_std]\n#![forbid(unsafe_code)]\n"
     ).is_err() {
         return;
@@ -390,19 +390,19 @@ pub fn write_newtypes_scaffold(
 
     if !reexports.is_empty() {
         let list: Vec<&str> = reexports.into_iter().collect();
-        if writeln!(out, "pub use bstd::newtype::{{{}}};\n", list.join(", ")).is_err() {
+        if writeln!(out, "pub use blaze_newtype::{{{}}};\n", list.join(", ")).is_err() {
             return;
         }
     }
 
     for id_name in &id_u32_decls {
-        if writeln!(out, "bstd::id::id! {{\n    pub struct {id_name};\n}}\n").is_err() {
+        if writeln!(out, "blaze_kit::id! {{\n    pub struct {id_name};\n}}\n").is_err() {
             return;
         }
     }
 
     for (id_name, raw_ty) in &id_opaque_decls {
-        if writeln!(out, "bstd::newtype::newtype! {{\n    opaque pub struct {id_name}({raw_ty});\n}}\n").is_err() {
+        if writeln!(out, "blaze_newtype::newtype! {{\n    opaque pub struct {id_name}({raw_ty});\n}}\n").is_err() {
             return;
         }
     }

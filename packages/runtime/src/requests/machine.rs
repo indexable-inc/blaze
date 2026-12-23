@@ -1183,7 +1183,7 @@ pub fn drive_exchange_over_net<'a>(
     let mut handler =
         NetHttpHandler::connect(cx, net, at, handle, wire).map_err(NetExchangeError::Connect)?;
     let driven = cx.drive_machine(
-        "bstd.requests.net_exchange",
+        "runtime.requests.net_exchange",
         &mut handler,
         &mut (),
         machine,
@@ -1226,7 +1226,7 @@ mod tests {
             target: "/pkg/record",
             host: "127.0.0.1:8080",
             range: None,
-            headers: &[("user-agent", "bstd-machine-test")],
+            headers: &[("user-agent", "runtime-machine-test")],
             body_len: None,
             close: true,
         }
@@ -1296,7 +1296,7 @@ mod tests {
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
         let out = cx
             .drive_machine(
-                "bstd.requests.http_exchange",
+                "runtime.requests.http_exchange",
                 &mut script,
                 &mut (),
                 machine,
@@ -1736,7 +1736,7 @@ mod tests {
         let mut recorder = RecordHandler::new(&mut live);
         let live_out = cx
             .drive_machine(
-                "bstd.requests.record",
+                "runtime.requests.record",
                 &mut recorder,
                 &mut (),
                 make_machine(),
@@ -1767,7 +1767,7 @@ mod tests {
         let mut replay = recorder.into_script();
         let replay_out = cx
             .drive_machine(
-                "bstd.requests.replay",
+                "runtime.requests.replay",
                 &mut replay,
                 &mut (),
                 make_machine(),
@@ -1792,7 +1792,7 @@ mod tests {
         assert!(text.contains("RecvOrTimeout("), "missing RecvOrTimeout answer:\n{text}");
     }
 
-    /// Drives [`HttpExchangeMachine`] over a real simulated TCP pair (`Io::sim()` + `bstd::net`)
+    /// Drives [`HttpExchangeMachine`] over a real simulated TCP pair (`Io::sim()` + `blaze_runtime::net`)
     /// through [`NetHttpHandler`] and [`crate::cx::Cx::drive_machine`], verifying request wire
     /// delivery, chunked response parsing, and linear connection teardown.
     #[test]
@@ -1813,7 +1813,7 @@ mod tests {
         server_conn
             .send_all(
                 &cx,
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-bstd!\r\n0\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n9\r\n-runtime!\r\n0\r\n\r\n",
             )
             .expect("server send response");
 
@@ -1839,7 +1839,7 @@ mod tests {
         let mut handler = NetHttpHandler::new(&cx, conn_handle, client_conn, wire.as_slice());
         let out = cx
             .drive_machine(
-                "bstd.requests.net_http_handler",
+                "runtime.requests.net_http_handler",
                 &mut handler,
                 &mut (),
                 machine,
@@ -1852,7 +1852,7 @@ mod tests {
         handler.finish().expect("finish already-closed NetHttpHandler");
 
         assert_eq!(out.status, 200);
-        assert_eq!(out.body.as_slice(), b"hello-bstd!");
+        assert_eq!(out.body.as_slice(), b"hello-runtime!");
         assert_eq!(out.range, None);
 
         // Verify the simulated TCP server received the exact encoded HTTP/1.1 request wire bytes.
@@ -1910,7 +1910,7 @@ mod tests {
 
         let mut handler = NetHttpHandler::new(&cx, conn_handle, client_conn, wire.as_slice());
         let res = cx.drive_machine(
-            "bstd.requests.net_http_timeout",
+            "runtime.requests.net_http_timeout",
             &mut handler,
             &mut (),
             machine,
@@ -1935,7 +1935,7 @@ mod tests {
         let wrong_handle = ConnHandle::new(99, NonZeroU32::new(2).expect("non-zero generation"));
         let mut handler2 = NetHttpHandler::new(&cx, conn_handle, client_conn2, wire.as_slice());
         let bad_res = cx.run_with(
-            "bstd.requests.net_http_bad_handle",
+            "runtime.requests.net_http_bad_handle",
             &mut handler2,
             HttpStepReq::Close { conn: wrong_handle },
             |ans| matches!(ans, HttpStepAns::Closed(Ok(()))),

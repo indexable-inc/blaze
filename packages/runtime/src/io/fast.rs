@@ -346,7 +346,7 @@ impl Io {
     }
 
     /// Lock-free Linux batched `statx` directly into a caller-provided sink (zero `Arc<Names>`,
-    /// zero intermediate heap `Vec`, zero `bstd.io.world` lock). Returns `None` on non-Linux,
+    /// zero intermediate heap `Vec`, zero `runtime.io.world` lock). Returns `None` on non-Linux,
     /// simulated/guest/recording worlds, or batches over `STAMP_MOST`.
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_stamp_each(
@@ -381,7 +381,7 @@ impl Io {
     }
 
     /// Whether read-only `Effect::Stamp` (and inline `Effect::Entries` where the platform uses
-    /// bulk listings) can run directly on the calling worker thread without taking `bstd.io.world`.
+    /// bulk listings) can run directly on the calling worker thread without taking `runtime.io.world`.
     pub(crate) fn has_inline_stamp(&self) -> bool {
         if self.is_recording() {
             return false;
@@ -400,7 +400,7 @@ impl Io {
     }
 
     /// Lock-free Linux inline execution of `Effect::Stat` and `Effect::Lstat` directly against
-    /// the pinned root directory descriptor using `statx`, avoiding `bstd.io.world` lock
+    /// the pinned root directory descriptor using `statx`, avoiding `runtime.io.world` lock
     /// contention across parallel workers.
     #[cfg(target_os = "linux")]
     pub(super) fn call_linux_inline(
@@ -518,18 +518,18 @@ impl Io {
 
     /// `effect`, stamped already, handed to the driver under `world`, which this lets go: the
     /// second half of [`Io::submit`] (the simulated disk's ledger, the driver, and the power
-    /// cut a `bstd::test` arms).
+    /// cut a `blaze_runtime::test` arms).
     pub(super) fn hand_over(&self, mut world: LockGuard<'_, World>, effect: Effect) {
         #[cfg(test)]
         self.counted(|seen| &seen.handoffs);
         let World { driver, effects, disk, .. } = &mut *world;
-        // A machine whose power `bstd::test` cut takes nothing: its ledger is told nothing.
+        // A machine whose power `blaze_runtime::test` cut takes nothing: its ledger is told nothing.
         if let (Some(disk), Some(_)) = (disk.as_deref_mut(), driver.sim().filter(|sim| !sim.is_off())) {
             disk.submitted(&effect);
         }
         effects.push(effect);
         driver.submit(effects);
-        // Under `bstd::test` the armed simulation cuts the power at an effect of its seed's: the
+        // Under `blaze_runtime::test` the armed simulation cuts the power at an effect of its seed's: the
         // world crashes and the program's start ends here, unwound, with the lock let go first.
         let cut = driver.sim().is_some_and(blaze_core::sim::Sim::cut_due);
         drop(world);
@@ -666,7 +666,7 @@ impl Io {
             blaze_core::threads::inline::ConfinedEntries::Listed(listing) => Some(Ok(Ok(Some(listing)))),
             blaze_core::threads::inline::ConfinedEntries::NotFound => Some(Ok(Ok(None))),
             blaze_core::threads::inline::ConfinedEntries::OutOfMemory => {
-                Some(Err(Stopped::OutOfMemory { arena: "bstd::fs entries_confined", asked: 0 }))
+                Some(Err(Stopped::OutOfMemory { arena: "blaze_runtime::fs entries_confined", asked: 0 }))
             }
             blaze_core::threads::inline::ConfinedEntries::Failed(err) => Some(Ok(Err(err))),
         }

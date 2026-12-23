@@ -1,4 +1,4 @@
-//! The drawn half of `#[bstd::test]` (D109), each claim with its control (rule 8):
+//! The drawn half of `#[blaze_runtime::test]` (D109), each claim with its control (rule 8):
 //!
 //! - a property that fails only for a LARGE input is reported with the SHRUNK input, and its
 //!   replay line alone (seed and tape) fails it again with the same value; the same property

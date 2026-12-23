@@ -243,7 +243,7 @@ pub enum RecordRead {
 }
 
 /// Sans-IO filesystem seam for immutable write-once ELF inode records, implemented in production
-/// by [`DirInodeRecordIo`] over `bstd::fs::Dir<ReadWrite>`.
+/// by [`DirInodeRecordIo`] over `blaze_runtime::fs::Dir<ReadWrite>`.
 pub trait InodeRecordIo {
     /// Reads `key_hex` (64 ASCII hex chars), capping size at `max_bytes` BEFORE allocating.
     fn read_bounded(&self, key_hex: &str, max_bytes: usize) -> Result<RecordRead, Fault>;
@@ -550,7 +550,7 @@ pub fn publish_inode_record_capped(
     Ok(true)
 }
 
-/// Production [`InodeRecordIo`] backed by a caller-provided capability `bstd::fs::Dir<ReadWrite>`
+/// Production [`InodeRecordIo`] backed by a caller-provided capability `blaze_runtime::fs::Dir<ReadWrite>`
 /// (zero ambient paths, zero in-process state — relies purely on the kernel page cache, Rule 51).
 pub struct DirInodeRecordIo<'a> {
     dir: &'a crate::fs::Dir<crate::fs::ReadWrite>,
@@ -778,7 +778,7 @@ mod tests {
         let mut runpath = OwnVec::new_in(shared);
         runpath.extend_from_slice(b"/nix/store/demo-toolchain-closure/lib");
         // Make payload span > 1 KiB (multiple simulated disk sectors) so unsynced/direct writes
-        // genuinely tear across power cuts in `bstd::test::seeded`!
+        // genuinely tear across power cuts in `blaze_runtime::test::seeded`!
         let mut needed = OwnVec::new_in(shared);
         for lib_i in 0..48usize {
             let name = std::format!("libblaze_sim_{idx}_{lib_i:02}.so.1\0");
@@ -830,7 +830,7 @@ mod tests {
         );
     }
 
-    /// Production `DirInodeRecordIo` crash/fault/concurrency program driven by `bstd::test::seeded`
+    /// Production `DirInodeRecordIo` crash/fault/concurrency program driven by `blaze_runtime::test::seeded`
     /// (`blaze_core::sim::Sim`): exercises real `Dir::publish(Durable::Yes)` across power cuts,
     /// sync/write/rename faults, and two racing peer worlds sharing the simulated disk.
     fn dir_io_crash_program(io: &Io, plant: InodeRecordPlant) -> Result<(), Fault> {

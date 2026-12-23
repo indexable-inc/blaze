@@ -1,4 +1,4 @@
-//! Catalog of `std` and third-party crate mappings onto `bstd`, `blaze-*`, and `core`,
+//! Catalog of `std` and third-party crate mappings onto `blaze-*`, and `core`,
 //! plus classification of IO / effectful operations for the sans-IO state-machine compiler.
 
 use syntax::{Edition, LexedStr, SyntaxKind};
@@ -8,52 +8,25 @@ pub(crate) const MACRO_RULES_GUIDANCE: &str =
 pub(crate) const DERIVE_GUIDANCE: &str =
     "Review `#[derive(...)]` implementations for `#[blaze::reflect]` and `inline for`. Preserve trait bounds and wire formats when generating types with `comptime fn(...) -> type`.";
 pub(crate) const VECTOR_GUIDANCE: &str =
-    "Use `bstd::cap::Vec<T>` with `using alloc: Alloc<'_>` for growth and `free()` or `DropWith` for teardown. For a scoped brand use `blaze_own::cap::BrandedVec<'id, T>`.";
+    "Use `blaze_own::cap::Vec<T>` with `using alloc: Alloc<'_>` for growth and `free()` or `DropWith` for teardown. For a scoped brand use `blaze_own::cap::BrandedVec<'id, T>`.";
 pub(crate) const WRITE_GUIDANCE: &str =
-    "For atomic publication replace `std::fs::write` with `bstd::fs::write_atomic(cx, dir, path, data)` using `&Cx`, `&Dir<ReadWrite>`, `&Path` and `&[u8]`. Handle `FsError` and review replacement semantics.";
+    "For atomic publication replace `std::fs::write` with `blaze_runtime::fs::write_atomic(cx, dir, path, data)` using `&Cx`, `&Dir<ReadWrite>`, `&Path` and `&[u8]`. Handle `FsError` and review replacement semantics.";
 pub(crate) const JOIN_GUIDANCE: &str =
-    "Validate the relative component with `bstd::path::RelPath::parse(name)?.join_under(root)` using a trusted `&bstd::path::Path`. Check symlink traversal separately.";
+    "Validate the relative component with `blaze_runtime::path::RelPath::parse(name)?.join_under(root)` using a trusted `&blaze_runtime::path::Path`. Check symlink traversal separately.";
 
-/// How a third-party crate can be handled when moving a workspace onto `bstd`.
+/// How a third-party crate can be handled when moving a workspace onto Blaze packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DepDisposition {
-    /// Clean, direct replacement in `bstd` or a zero-dep `blaze-*` workspace crate (or inline `core`).
-    DirectBstd,
+    /// Clean, direct replacement in `runtime` or a zero-dep `blaze-*` workspace crate (or inline `core`).
+    DirectPackage,
     /// Multiple valid strategies exist (replace, wrap behind a sans-IO capability trait, or keep).
     /// Always surfaced as a structured `Question` to the user.
     NeedsDecision,
-    /// Specialized domain, legacy crypto, or C-FFI crate with no drop-in `bstd` replacement yet.
+    /// Specialized domain, legacy crypto, or C-FFI crate with no drop-in `runtime` replacement yet.
     /// Defaults to keeping external (or isolating behind a sans-IO boundary if the user asks).
     KeepExternal,
     /// Crate not yet in the built-in catalog: surfaced as a `Question` so the user decides.
     Unknown,
-}
-
-/// Which `bstd` cargo feature (if any) a replacement activates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BstdFeature {
-    /// Default `bstd` (no extra feature needed).
-    Core,
-    /// `bstd` feature `requests` (HTTP/1.1 sans-IO client over `Net`).
-    Requests,
-    /// `bstd` feature `net` (QUIC + full HTTP client + TLS).
-    Net,
-    /// `bstd` feature `image` (PNG / zlib / deflate).
-    Image,
-    /// `bstd` feature `sim-draws` (property testing with `blaze-sim`, dev-dep only).
-    SimDraws,
-}
-
-impl BstdFeature {
-    pub const fn as_cargo_feature(self) -> Option<&'static str> {
-        match self {
-            Self::Core => None,
-            Self::Requests => Some("requests"),
-            Self::Net => Some("net"),
-            Self::Image => Some("image"),
-            Self::SimDraws => Some("sim-draws"),
-        }
-    }
 }
 
 /// One catalog entry for a third-party crate.
@@ -65,12 +38,8 @@ pub struct CrateMapping {
     pub rust_ident: &'static str,
     /// Disposition tier.
     pub disposition: DepDisposition,
-    /// Primary `bstd` or `blaze-*` target path/crate.
+    /// Primary `blaze-*` target path/crate.
     pub target: &'static str,
-    /// Optional workspace crate to add alongside `bstd` (empty if `bstd` alone covers it).
-    pub extra_blaze_crate: Option<&'static str>,
-    /// `bstd` feature needed (if any).
-    pub bstd_feature: BstdFeature,
     /// Short rationale shown in reports and decision prompts.
     pub summary: &'static str,
     /// Automatic `(old_path_prefix, new_path_prefix)` edits. List only compatible
@@ -80,145 +49,119 @@ pub struct CrateMapping {
 
 /// Complete catalog of common third-party crates, grounded in real workspaces like `hyperion`.
 pub const CRATE_CATALOG: &[CrateMapping] = &[
-    // --- Direct bstd / blaze-* / zero-dep replacements ---
+    // --- Direct runtime / blaze-* / zero-dep replacements ---
     CrateMapping {
         package: "bytes",
         rust_ident: "bytes",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::bytes::Bytes",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Zero-copy reference-counted byte slices live in `bstd::bytes::Bytes` (`blaze-bytes`).",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_bytes::Bytes",
+        summary: "Zero-copy reference-counted byte slices live in `blaze_bytes::Bytes` (`blaze-bytes`).",
         // BytesMut and copy_from_slice have no direct equivalent.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "rustc-hash",
         rust_ident: "rustc_hash",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::map::Map<K, V, bstd::hash::FixedState, A>",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Fast non-cryptographic maps live in `bstd::map::Map` with `bstd::hash::FixedState`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_hash::Map<K, V, blaze_hash::FixedState, A>",
+        summary: "Fast non-cryptographic maps live in `blaze_hash::Map` with `blaze_hash::FixedState`.",
         // FixedHasher changes the hash algorithm. Map and set aliases need allocators.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "foldhash",
         rust_ident: "foldhash",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::hash::FixedState",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "`bstd::hash` already ships foldhash as `FixedState` / `FixedHasher`.",
-        // The bstd unit struct lacks foldhash's seeded state constructors.
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_hash::FixedState",
+        summary: "`blaze_hash` already ships foldhash as `FixedState` / `FixedHasher`.",
+        // The blaze_hash unit struct lacks foldhash's seeded state constructors.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "hashbrown",
         rust_ident: "hashbrown",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::map::Map",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "`bstd::map::Map` / `bstd::set::Set` wrap `blaze-swiss` directly.",
-        // The third HashMap parameter is a hasher here and an allocator in bstd.
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_hash::Map",
+        summary: "`blaze_hash::Map` / `blaze_hash::Set` wrap `blaze-swiss` directly.",
+        // The third HashMap parameter is a hasher here and an allocator in blaze_hash.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "equivalent",
         rust_ident: "equivalent",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::map::Equivalent",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Re-exported directly by `bstd::map::Equivalent`.",
-        path_rewrites: &[("equivalent::Equivalent", "bstd::map::Equivalent")],
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_hash::Equivalent",
+        summary: "Re-exported directly by `blaze_hash::Equivalent`.",
+        path_rewrites: &[("equivalent::Equivalent", "blaze_hash::Equivalent")],
     },
     CrateMapping {
         package: "indexmap",
         rust_ident: "indexmap",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::map::OrderMap",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Insertion-ordered hash maps/sets live in `bstd::map::OrderMap` / `bstd::set::OrderSet`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_hash::OrderMap",
+        summary: "Insertion-ordered hash maps/sets live in `blaze_hash::OrderMap` / `blaze_hash::OrderSet`.",
         // OrderMap and OrderSet require an explicit hasher and allocator.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "smallvec",
         rust_ident: "smallvec",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::vec::InlineVec",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Inline-first vectors with explicit allocator live in `bstd::vec::InlineVec`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_kit::InlineVec",
+        summary: "Inline-first vectors with explicit allocator live in `blaze_kit::InlineVec`.",
         // SmallVec<[T; N]> needs its type arguments rebuilt, not just a rename.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "arrayvec",
         rust_ident: "arrayvec",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::vec::FixedVec",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Fixed-capacity inline vectors/strings live in `bstd::vec::FixedVec` / `bstd::text::FixedString`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_fixed::FixedVec",
+        summary: "Fixed-capacity inline vectors/strings live in `blaze_fixed::FixedVec` / `blaze_own::FixedString`.",
         // FixedVec::push returns a Result and FixedString has no push method.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "blake3",
         rust_ident: "blake3",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::digest::Blake3",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "BLAKE3 hashing is built into `bstd::digest::{Blake3, blake3}`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_blake3::Hasher",
+        summary: "BLAKE3 hashing is built into `blaze_blake3::Hasher` and `blaze_ids::b3::hash`.",
         // hash returns a different type. Only lower direct byte extraction.
-        path_rewrites: &[("blake3::OUT_LEN", "bstd::digest::BLAKE3_LEN")],
+        path_rewrites: &[("blake3::OUT_LEN", "blaze_blake3::OUT_LEN")],
     },
     CrateMapping {
         package: "sha2",
         rust_ident: "sha2",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::digest::Sha256",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "SHA-256 is built into `bstd::digest::{Sha256, sha256}`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_sha256::Sha256",
+        summary: "SHA-256 is built into `blaze_sha256::{Sha256, digest}`.",
         // Sha256 does not implement the external Digest trait.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "rand",
         rust_ident: "rand",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::rng::Rng",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Explicit seeded RNG lives in `bstd::rng::Rng` (no ambient `thread_rng`).",
-        // The bstd Rng is a capability, not a trait or ambient random source.
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::rng::Rng",
+        summary: "Explicit seeded RNG lives in `blaze_runtime::rng::Rng` (no ambient `thread_rng`).",
+        // The runtime Rng is a capability, not a trait or ambient random source.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "fastrand",
         rust_ident: "fastrand",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::rng::Rng",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Explicit seeded RNG lives in `bstd::rng::Rng`.",
-        // Obtaining a bstd Rng requires a capability.
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::rng::Rng",
+        summary: "Explicit seeded RNG lives in `blaze_runtime::rng::Rng`.",
+        // Obtaining a runtime Rng requires a capability.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "rayon",
         rust_ident: "rayon",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "bstd::par",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Deterministic chunked data parallelism lives in `bstd::par::{for_each, map_into, reduce}`.",
         // bstd::par has no parallel-iterator prelude.
         path_rewrites: &[],
@@ -226,54 +169,44 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "tracing",
         rust_ident: "tracing",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::trace",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Spans and events go through `cx: &bstd::Cx` and `bstd::trace` (no ambient global subscriber).",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::trace",
+        summary: "Spans and events go through `cx: &blaze_runtime::Cx` and `blaze_runtime::trace` (no ambient global subscriber).",
         // Events require a context, not ambient logging macros.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "log",
         rust_ident: "log",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::trace",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Structured events go through `bstd::trace` via `Cx`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::trace",
+        summary: "Structured events go through `blaze_runtime::trace` via `Cx`.",
         // Events require a context, not ambient logging macros.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "parking_lot",
         rust_ident: "parking_lot",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::sync::{Lock, RwLock}",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Named, ranked locks live in `bstd::sync::{Lock, RwLock}`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::sync::{Lock, RwLock}",
+        summary: "Named, ranked locks live in `blaze_runtime::sync::{Lock, RwLock}`.",
         // Lock construction needs a name and acquisition needs a context.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "crossbeam-channel",
         rust_ident: "crossbeam_channel",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::sync::Chan",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Bounded channels live in `bstd::sync::Chan`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::sync::Chan",
+        summary: "Bounded channels live in `blaze_runtime::sync::Chan`.",
         // A named Chan is not a (Sender, Receiver) pair.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "serde_json",
         rust_ident: "serde_json",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_json",
-        extra_blaze_crate: Some("blaze-json"),
-        bstd_feature: BstdFeature::Core,
         summary: "Strict RFC 8259 zero-dep JSON reader/writer over `blaze_data::Value` (`blaze-json`).",
         // Typed JSON calls require a second allocator generic and FromValue/ToValue.
         // Renaming alone breaks even from_slice::<T>(bytes).
@@ -283,30 +216,24 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "serde",
         rust_ident: "serde",
         disposition: DepDisposition::NeedsDecision,
-        target: "blaze_data::{FromValue, ToValue} / bstd::comptime",
-        extra_blaze_crate: Some("blaze-data"),
-        bstd_feature: BstdFeature::Core,
-        summary: "Replace `Serialize`/`Deserialize` derives with `blaze_data::{FromValue, ToValue}` or `bstd::record` / comptime reflection, or keep `serde` for external wire types.",
+        target: "blaze_data::{FromValue, ToValue} / blaze_reflect::comptime",
+        summary: "Replace `Serialize`/`Deserialize` derives with `blaze_data::{FromValue, ToValue}` or `blaze_format` / comptime reflection, or keep `serde` for external wire types.",
         // Allocator-parametric value traits cannot stand in for serde traits or derives.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "serde_ignored",
         rust_ident: "serde_ignored",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_data::Cursor::fields",
-        extra_blaze_crate: Some("blaze-data"),
-        bstd_feature: BstdFeature::Core,
         summary: "`blaze_data::Cursor::fields` rejects unknown keys strictly by default (no extra crate needed).",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "toml",
         rust_ident: "toml",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_toml",
-        extra_blaze_crate: Some("blaze-toml"),
-        bstd_feature: BstdFeature::Core,
         summary: "Strict zero-dep TOML 1.0 parser and lossless editor (`blaze-toml`).",
         // Document::parse_in requires explicit limits and allocation.
         path_rewrites: &[],
@@ -314,10 +241,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "toml_edit",
         rust_ident: "toml_edit",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_toml::Edit",
-        extra_blaze_crate: Some("blaze-toml"),
-        bstd_feature: BstdFeature::Core,
         summary: "Use `blaze_toml::Document` for parsing. Enable the `data` feature for `blaze_toml::Edit`.",
         // Document parsing needs explicit limits and allocation.
         path_rewrites: &[],
@@ -325,10 +250,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "base64",
         rust_ident: "base64",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_base64",
-        extra_blaze_crate: Some("blaze-base64"),
-        bstd_feature: BstdFeature::Core,
         summary: "Zero-dep base64 encode/decode lives in `blaze-base64`.",
         // The encoding and decoding methods require an output buffer or allocator.
         path_rewrites: &[],
@@ -336,43 +259,35 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "ureq",
         rust_ident: "ureq",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::requests::Http",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Requests,
-        summary: "Replace blocking `ureq` HTTP calls with sans-IO `bstd::requests::Http` / `bstd::http::Client`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::requests::Http",
+        summary: "Replace blocking `ureq` HTTP calls with sans-IO `blaze_runtime::requests::Http` / `blaze_http::Client`.",
         // Http requests require explicit capabilities.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "reqwest",
         rust_ident: "reqwest",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::requests::Http",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Net,
-        summary: "Replace `reqwest` with sans-IO `bstd::requests::Http` / `bstd::http::Client`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::requests::Http",
+        summary: "Replace `reqwest` with sans-IO `blaze_runtime::requests::Http` / `blaze_http::Client`.",
         // Http requests require explicit capabilities.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "url",
         rust_ident: "url",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::url::Url",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Checked URLs and origins live in `bstd::url::{Url, Origin}`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_url::Url",
+        summary: "Checked URLs and origins live in `blaze_url::{Url, Origin}`.",
         // scheme() and origin() return different types and join() is absent.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "anyhow",
         rust_ident: "anyhow",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "typed Error enum (`core::error::Error`)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace stringly `anyhow::Error` with typed error enums implementing `core::error::Error` (0 deps).",
         // The default error type on anyhow::Result has no core equivalent.
         path_rewrites: &[],
@@ -380,41 +295,33 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "thiserror",
         rust_ident: "thiserror",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "core::error::Error + core::fmt::Display",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Zero-dep hand-written `Display` + `core::error::Error` (or blaze built-in comptime patch).",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "pico-args",
         rust_ident: "pico_args",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::args::Args",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "CLI arguments are a capability (`bstd::args::Args`) parsed without external crates.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::args::Args",
+        summary: "CLI arguments are a capability (`blaze_runtime::args::Args`) parsed without external crates.",
         // Args is a capability, not an argument parser.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "clap",
         rust_ident: "clap",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::args::Args",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "CLI arguments come through `bstd::args::Args` (or typed JSON input).",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::args::Args",
+        summary: "CLI arguments come through `blaze_runtime::args::Args` (or typed JSON input).",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "flate2",
         rust_ident: "flate2",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_deflate",
-        extra_blaze_crate: Some("blaze-deflate"),
-        bstd_feature: BstdFeature::Image,
         summary: "Zero-dep inflate/deflate/zlib lives in `blaze-deflate`.",
         // The codecs use buffers instead of std::io readers and writers.
         path_rewrites: &[],
@@ -422,10 +329,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "miniz_oxide",
         rust_ident: "miniz_oxide",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_deflate",
-        extra_blaze_crate: Some("blaze-deflate"),
-        bstd_feature: BstdFeature::Image,
         summary: "Zero-dep inflate/deflate lives in `blaze-deflate`.",
         // The inflate and deflate functions require allocators.
         path_rewrites: &[],
@@ -435,8 +340,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "libdeflater",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze_deflate",
-        extra_blaze_crate: Some("blaze-deflate"),
-        bstd_feature: BstdFeature::Image,
         summary: "Replace C `libdeflater` with pure-Rust `blaze-deflate` (0 deps), or keep if peak C throughput is benchmark-critical.",
         // The compressor and decompressor APIs differ.
         path_rewrites: &[],
@@ -444,20 +347,16 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "zlib-rs",
         rust_ident: "zlib_rs",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_deflate",
-        extra_blaze_crate: Some("blaze-deflate"),
-        bstd_feature: BstdFeature::Image,
         summary: "Replace with `blaze-deflate`.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "tar",
         rust_ident: "tar",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_tar",
-        extra_blaze_crate: Some("blaze-tar"),
-        bstd_feature: BstdFeature::Core,
         summary: "Zero-dep ustar archive reader/writer lives in `blaze-tar`.",
         // Reader and Writer are not Archive and Builder.
         path_rewrites: &[],
@@ -465,20 +364,16 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "bitflags",
         rust_ident: "bitflags",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_bitflags",
-        extra_blaze_crate: Some("blaze-bitflags"),
-        bstd_feature: BstdFeature::Core,
         summary: "Zero-dep bitflags macro lives in `blaze-bitflags`.",
         path_rewrites: &[("bitflags::bitflags", "blaze_bitflags::bitflags")],
     },
     CrateMapping {
         package: "memchr",
         rust_ident: "memchr",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_memchr",
-        extra_blaze_crate: Some("blaze-memchr"),
-        bstd_feature: BstdFeature::Core,
         summary: "Zero-dep SIMD/SWAR byte search lives in `blaze-memchr`.",
         // Memchr lacks new(). Keep finder and iterator types together with
         // their constructors so annotated results retain their original types.
@@ -495,10 +390,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "semver",
         rust_ident: "semver",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_semver",
-        extra_blaze_crate: Some("blaze-semver"),
-        bstd_feature: BstdFeature::Core,
         summary: "Zero-dep SemVer parser lives in `blaze-semver`.",
         // Version and VersionReq require allocator type parameters.
         path_rewrites: &[],
@@ -506,10 +399,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "glob",
         rust_ident: "glob",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "blaze_glob",
-        extra_blaze_crate: Some("blaze-glob"),
-        bstd_feature: BstdFeature::Core,
         summary: "Zero-dep glob matcher lives in `blaze-glob`.",
         // Pattern requires a lifetime and an allocator.
         path_rewrites: &[],
@@ -517,42 +408,34 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
     CrateMapping {
         package: "bytemuck",
         rust_ident: "bytemuck",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::pod",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Safe POD casts (`Pod`, `Zeroable`, `CheckedBitPattern`) live in `bstd::pod`.",
-        // Derived Pod proofs do not transfer, and bstd cast_slice returns Result.
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_own::pod",
+        summary: "Safe POD casts (`Pod`, `Zeroable`, `CheckedBitPattern`) live in `blaze_own::pod`.",
+        // Derived Pod proofs do not transfer, and blaze_own cast_slice returns Result.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "zerocopy",
         rust_ident: "zerocopy",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::pod",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Safe POD casts live in `bstd::pod` (`blaze-cast`).",
-        // The validity traits and derives differ from bstd::pod.
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_own::pod",
+        summary: "Safe POD casts live in `blaze_own::pod` (`blaze-cast`).",
+        // The validity traits and derives differ from blaze_own::pod.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "hex",
         rust_ident: "hex",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "inline core hex encoder/decoder (0 deps)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Tiny pure-`core` hex encode/decode helper eliminates the `hex` dependency completely.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "crc32fast",
         rust_ident: "crc32fast",
-        disposition: DepDisposition::DirectBstd,
+        disposition: DepDisposition::DirectPackage,
         target: "inline core IEEE CRC32 (0 deps)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Pure-`core` table-driven CRC32 eliminates `crc32fast`.",
         path_rewrites: &[],
     },
@@ -560,42 +443,34 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "rkyv",
         rust_ident: "rkyv",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::record",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Zero-copy on-disk/wire records live in `bstd::record` (`blaze-format`), or keep `rkyv` if binary format compatibility is frozen.",
-        // The archive traits and derive macros differ from bstd::record.
+        target: "blaze_format",
+        summary: "Zero-copy on-disk/wire records live in `blaze_format` (`blaze-format`), or keep `rkyv` if binary format compatibility is frozen.",
+        // The archive traits and derive macros differ from blaze_format.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "hegeltest",
         rust_ident: "hegeltest",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::test (`blaze-sim`)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::SimDraws,
-        summary: "`bstd::test` (`blaze-sim`) replaces `hegeltest` with deterministic tape-shrinking simulation tests.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_sim",
+        summary: "`blaze_runtime::test` (`blaze-sim`) replaces `hegeltest` with deterministic tape-shrinking simulation tests.",
         // Simulation requires a tape and a test harness.
         path_rewrites: &[],
     },
     CrateMapping {
         package: "proptest",
         rust_ident: "proptest",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::test (`blaze-sim`)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::SimDraws,
-        summary: "`bstd::test` (`blaze-sim`) replaces `proptest`.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_sim",
+        summary: "`blaze_runtime::test` (`blaze-sim`) replaces `proptest`.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "tokio",
         rust_ident: "tokio",
         disposition: DepDisposition::NeedsDecision,
-        target: "sans-IO state machine + bstd::{Cx, Scope, Net, Clock}",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Lift `async fn` / `tokio::*` IO into explicit sans-IO state machines driven by `bstd::Net`/`bstd::task::Scope`, or keep `tokio` in the binary driver shell.",
+        target: "sans-IO state machine + blaze_runtime::{Cx, Scope, net::Net, Clock}",
+        summary: "Lift `async fn` / `tokio::*` IO into explicit sans-IO state machines driven by `blaze_runtime::net::Net`/`blaze_runtime::task::Scope`, or keep `tokio` in the binary driver shell.",
         // Conn is obtained from Net, not TcpStream::connect.
         path_rewrites: &[],
     },
@@ -603,10 +478,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "mio",
         rust_ident: "mio",
         disposition: DepDisposition::NeedsDecision,
-        target: "sans-IO core + bstd::net::Net",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Split `mio::Poll` / `mio::net::TcpStream` loops into a sans-IO protocol core + thin `bstd::net` driver.",
+        target: "sans-IO core + blaze_runtime::net::Net",
+        summary: "Split `mio::Poll` / `mio::net::TcpStream` loops into a sans-IO protocol core + thin `blaze_runtime::net` driver.",
         // Conn is obtained from Net, not TcpStream::connect.
         path_rewrites: &[],
     },
@@ -617,9 +490,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "heed",
         disposition: DepDisposition::NeedsDecision,
         target: "bstd::kv::Kv (or sans-IO Store trait)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "LMDB wrapper: replace with `bstd::kv::Kv` / `bstd::record` (0 deps, crash-simulatable), isolate behind a sans-IO `KvStore` trait, or keep `heed`.",
+        summary: "LMDB wrapper: replace with `bstd::kv::Kv` / `blaze_format` (0 deps, crash-simulatable), isolate behind a sans-IO `KvStore` trait, or keep `heed`.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -627,8 +498,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "rusqlite",
         disposition: DepDisposition::NeedsDecision,
         target: "bstd::kv::Kv / blaze_sql (or sans-IO Store trait)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "SQLite wrapper: replace with `bstd::kv::Kv` + `blaze-sql`, isolate behind a sans-IO trait, or keep `rusqlite`.",
         path_rewrites: &[],
     },
@@ -636,10 +505,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "libc",
         rust_ident: "libc",
         disposition: DepDisposition::NeedsDecision,
-        target: "blaze_sys / bstd",
-        extra_blaze_crate: Some("blaze-sys"),
-        bstd_feature: BstdFeature::Core,
-        summary: "Replace OS syscalls with `bstd` / `blaze-sys`, or keep `libc` for C FFI types.",
+        target: "blaze_sys / runtime",
+        summary: "Replace OS syscalls with `runtime` / `blaze-sys`, or keep `libc` for C FFI types.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -647,8 +514,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "zstd",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze_squeeze / keep zstd",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Keep `zstd` for compatibility with existing compressed chunks, or replace with `blaze-deflate` / `blaze-squeeze`.",
         path_rewrites: &[],
     },
@@ -656,60 +521,48 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "rustls",
         rust_ident: "rustls",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::net (feature `net`)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Net,
-        summary: "Route TLS through `bstd::net` / `bstd::roots::Roots` or keep direct `rustls::Connection` (already sans-IO).",
+        target: "blaze_runtime::net",
+        summary: "Route TLS through `blaze_runtime::net` / `blaze_runtime::roots::Roots` or keep direct `rustls::Connection` (already sans-IO).",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "webpki-roots",
         rust_ident: "webpki_roots",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::roots::Roots",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Net,
-        summary: "Trust anchors are injected as `bstd::roots::Roots` capability.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::roots::Roots",
+        summary: "Trust anchors are injected as `blaze_runtime::roots::Roots` capability.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "libmimalloc-sys",
         rust_ident: "libmimalloc_sys",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::mem::{Frame, Heap} (delete global allocator override)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "bstd passes explicit `Frame`/`Heap` allocators; remove `libmimalloc-sys` or keep as host global allocator.",
+        target: "blaze_own::{Frame, Heap} (delete global allocator override)",
+        summary: "runtime passes explicit `Frame`/`Heap` allocators; remove `libmimalloc-sys` or keep as host global allocator.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "syn",
         rust_ident: "syn",
         disposition: DepDisposition::NeedsDecision,
-        target: "syntax / bstd::comptime",
-        extra_blaze_crate: Some("syntax"),
-        bstd_feature: BstdFeature::Core,
-        summary: "Replace `syn` with `bstd::comptime` reflection (for derives) or blaze's zero-dep `syntax` crate, or keep in standalone proc-macro crates.",
+        target: "syntax / blaze_reflect::comptime",
+        summary: "Replace `syn` with `blaze_reflect::comptime` reflection (for derives) or blaze's zero-dep `syntax` crate, or keep in standalone proc-macro crates.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "quote",
         rust_ident: "quote",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::comptime / direct TokenStream writer",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Replace proc-macro codegen with `bstd::comptime` reflection or keep in proc-macro crates.",
+        target: "blaze_reflect::comptime / direct TokenStream writer",
+        summary: "Replace proc-macro codegen with `blaze_reflect::comptime` reflection or keep in proc-macro crates.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "proc-macro2",
         rust_ident: "proc_macro2",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::comptime / core proc_macro",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Replace proc-macro helpers with `bstd::comptime` or keep in proc-macro crates.",
+        target: "blaze_reflect::comptime / core proc_macro",
+        summary: "Replace proc-macro helpers with `blaze_reflect::comptime` or keep in proc-macro crates.",
         path_rewrites: &[],
     },
     // --- C / C++ interop & build-script FFI tools -> blaze::c::import! / blaze::cpp::import! ---
@@ -718,8 +571,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "bindgen",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze::c::import! / blaze::cpp::import! (no build.rs or host libclang)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace `bindgen` in `build.rs` with hermetic `blaze::c::import!` / `blaze::cpp::import!` (record-cached declarations keyed by headers read).",
         path_rewrites: &[],
     },
@@ -728,8 +579,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "cc",
         disposition: DepDisposition::NeedsDecision,
         target: "[package.metadata.blaze.c] declarative C/C++ units (no build.rs)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace `cc::Build` in `build.rs` with `[package.metadata.blaze.c]` (compiled per file, lazily on demand, using blaze's pinned clang).",
         path_rewrites: &[],
     },
@@ -738,8 +587,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "cmake",
         disposition: DepDisposition::NeedsDecision,
         target: "[package.metadata.blaze.c] + blaze::c::import! / blaze::cpp::import!",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace host `cmake` build scripts with declarative `[package.metadata.blaze.c]` source units + `blaze::c::import!` / `blaze::cpp::import!`.",
         path_rewrites: &[],
     },
@@ -748,8 +595,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "cxx",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze::cpp::import! + [package.metadata.blaze.c] (std = \"c++20\")",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace `#[cxx::bridge]` with direct `blaze::cpp::import!` (no bridge file, no build script, on-demand C++ thunks as code records).",
         path_rewrites: &[],
     },
@@ -758,8 +603,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "cxx_build",
         disposition: DepDisposition::NeedsDecision,
         target: "[package.metadata.blaze.c] + blaze::cpp::import!",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace `cxx-build` in `build.rs` with `[package.metadata.blaze.c]` (`std = \"c++20\"`) and `blaze::cpp::import!`.",
         path_rewrites: &[],
     },
@@ -768,8 +611,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "autocxx",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze::cpp::import! + [package.metadata.blaze.c]",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace `autocxx` with `blaze::cpp::import!` (pinned clang declarations + on-demand C++ template/inline compilation).",
         path_rewrites: &[],
     },
@@ -778,8 +619,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "autocxx_build",
         disposition: DepDisposition::NeedsDecision,
         target: "[package.metadata.blaze.c] + blaze::cpp::import!",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace `autocxx-build` in `build.rs` with `[package.metadata.blaze.c]` and `blaze::cpp::import!`.",
         path_rewrites: &[],
     },
@@ -788,8 +627,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "pkg_config",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze::c::import! + [package.metadata.blaze.c] (hermetic vendored headers)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace host `pkg-config` probing with hermetic `blaze::c::import!` and declarative `[package.metadata.blaze.c]` units.",
         path_rewrites: &[],
     },
@@ -798,8 +635,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "clang_sys",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze::c::import! / blaze::cpp::import! (blaze's pinned clang)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Remove host `clang-sys` dependency by using blaze's built-in `blaze::c::import!` / `blaze::cpp::import!`.",
         path_rewrites: &[],
     },
@@ -807,49 +642,39 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "schemars",
         rust_ident: "schemars",
         disposition: DepDisposition::NeedsDecision,
-        target: "blaze_data schema / bstd::comptime",
-        extra_blaze_crate: Some("blaze-data"),
-        bstd_feature: BstdFeature::Core,
-        summary: "Derive JSON Schema via `bstd::comptime` reflection over `blaze-data`, or keep `schemars`.",
+        target: "blaze_data schema / blaze_reflect::comptime",
+        summary: "Derive JSON Schema via `blaze_reflect::comptime` reflection over `blaze-data`, or keep `schemars`.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "hdrhistogram",
         rust_ident: "hdrhistogram",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::telemetry",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Replace latency histograms with `bstd::telemetry` distributions, or keep `hdrhistogram`.",
+        target: "blaze_runtime::telemetry",
+        summary: "Replace latency histograms with `blaze_runtime::telemetry` distributions, or keep `hdrhistogram`.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "prometheus-client",
         rust_ident: "prometheus_client",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::telemetry + bstd::report",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Emit metrics via `bstd::telemetry` / `bstd::report`, or keep Prometheus exporter in the host binary.",
+        target: "blaze_runtime::telemetry + blaze_report",
+        summary: "Emit metrics via `blaze_runtime::telemetry` / `blaze_report`, or keep Prometheus exporter in the host binary.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "pprof",
         rust_ident: "pprof",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::telemetry",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Replace sampling profiler crate with `bstd::telemetry`, or keep in perf tooling.",
+        target: "blaze_runtime::telemetry",
+        summary: "Replace sampling profiler crate with `blaze_runtime::telemetry`, or keep in perf tooling.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "backtrace",
         rust_ident: "backtrace",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::telemetry / bstd::report",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::telemetry / blaze_report",
         summary: "Structured error provenance replaces ambient `backtrace` captures.",
         path_rewrites: &[],
     },
@@ -860,9 +685,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "rsa",
         disposition: DepDisposition::KeepExternal,
         target: "keep external (protocol crypto: PKCS#1 / Minecraft auth)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "RSA public-key crypto has no `bstd` equivalent; keep isolated in a pure crypto leaf crate.",
+        summary: "RSA public-key crypto has no `runtime` equivalent; keep isolated in a pure crypto leaf crate.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -870,8 +693,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "aes",
         disposition: DepDisposition::KeepExternal,
         target: "keep external (protocol crypto: AES-128)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "AES block cipher is pure no_std math; keep isolated in the framing/crypto crate.",
         path_rewrites: &[],
     },
@@ -880,8 +701,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "cfb8",
         disposition: DepDisposition::KeepExternal,
         target: "keep external (protocol crypto: CFB8 mode)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "CFB8 stream cipher mode is pure no_std math; keep isolated in the framing/crypto crate.",
         path_rewrites: &[],
     },
@@ -890,9 +709,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "sha1",
         disposition: DepDisposition::KeepExternal,
         target: "keep external (legacy SHA-1 required by protocol)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "SHA-1 is legacy protocol crypto (not shipped in `bstd::digest`); keep or inline ~80 lines of pure `core`.",
+        summary: "SHA-1 is legacy protocol crypto (not shipped in `blaze_digest`); keep or inline ~80 lines of pure `core`.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -900,8 +717,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "md5",
         disposition: DepDisposition::KeepExternal,
         target: "keep external (legacy MD5 for UUID v3)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "MD5 is legacy protocol crypto; keep or inline ~70 lines of pure `core`.",
         path_rewrites: &[],
     },
@@ -909,9 +724,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "hmac",
         rust_ident: "hmac",
         disposition: DepDisposition::KeepExternal,
-        target: "keep external (or 20-line pure `core` HMAC over `bstd::digest::Sha256`)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
+        target: "keep external (or 20-line pure `core` HMAC over `blaze_sha256::Sha256`)",
         summary: "HMAC over SHA-256 is 20 lines in pure `core` or keep `hmac`.",
         path_rewrites: &[],
     },
@@ -919,10 +732,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "libloading",
         rust_ident: "libloading",
         disposition: DepDisposition::NeedsDecision,
-        target: "bstd::code::Code (or keep `libloading` in host shell)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Dynamic module loading: migrate to `bstd::code::Code` capability or keep `libloading` in the host binary.",
+        target: "blaze_runtime::code::Code (or keep `libloading` in host shell)",
+        summary: "Dynamic module loading: migrate to `blaze_runtime::code::Code` capability or keep `libloading` in the host binary.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -930,8 +741,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "libz_ng_sys",
         disposition: DepDisposition::KeepExternal,
         target: "keep external (benchmark comparison dep)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "C zlib-ng FFI binding (only in benchmark crates).",
         path_rewrites: &[],
     },
@@ -940,28 +749,22 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "regex",
         disposition: DepDisposition::NeedsDecision,
         target: "plain string matcher / small Pike VM (0 deps)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
         summary: "Replace literal/simple regexes with `core::str` matching or a small zero-dep Pike VM, or keep `regex`.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "tempfile",
         rust_ident: "tempfile",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::test::Sim (in-memory simulated FS, zero disk temp dirs)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Tests using `tempfile` run cleanly in-memory under `bstd::test::Sim` without touching disk.",
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_core::sim::Sim (in-memory simulated FS, zero disk temp dirs)",
+        summary: "Tests using `tempfile` run cleanly in-memory under `blaze_core::sim::Sim` without touching disk.",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "trybuild",
         rust_ident: "trybuild",
-        disposition: DepDisposition::DirectBstd,
-        target: "bstd::test compile_fail / blaze refusals",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
+        disposition: DepDisposition::DirectPackage,
+        target: "blaze_runtime::test compile_fail / blaze refusals",
         summary: "Compile-fail tests run through blaze's refusal harness instead of spawning cargo via `trybuild`.",
         path_rewrites: &[],
     },
@@ -1051,7 +854,7 @@ pub(crate) fn is_std_core_leaf(module: &str, rest: &str) -> bool {
 
 /// Classification of an IO / ambient effect operation detected in Rust source code.
 /// Every `EffectKind` corresponds to a suspension point in the sans-IO state-machine compiler
-/// AND a concrete `bstd` capability in the thin driver!
+/// AND a concrete `runtime` capability in the thin driver!
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EffectKind {
     ReadFileString,
@@ -1113,26 +916,26 @@ impl EffectKind {
         }
     }
 
-    /// The `bstd` capability required by a thin driver that executes this effect.
-    pub const fn bstd_capability(self) -> &'static str {
+    /// The `runtime` capability required by a thin driver that executes this effect.
+    pub const fn runtime_capability(self) -> &'static str {
         match self {
             Self::ReadFileString | Self::ReadFileBytes | Self::ReadDir | Self::StatFile => {
-                "fs: &bstd::fs::Dir<bstd::fs::ReadOnly>"
+                "fs: &blaze_runtime::fs::Dir<blaze_runtime::fs::ReadOnly>"
             }
             Self::WriteFile | Self::CreateDir | Self::RemoveFile | Self::RenameFile => {
-                "fs: &bstd::fs::Dir<bstd::fs::ReadWrite>"
+                "fs: &blaze_runtime::fs::Dir<blaze_runtime::fs::ReadWrite>"
             }
-            Self::ReadEnv => "env: &bstd::env::Env",
-            Self::ReadArgs => "args: &bstd::args::Args",
-            Self::ReadClock | Self::ReadWallClock | Self::Sleep => "clock: &bstd::clock::Clock",
-            Self::NetConnect | Self::NetListen | Self::NetRead | Self::NetWrite => "net: &bstd::net::Net",
-            Self::HttpGet | Self::HttpPost => "http: &bstd::requests::Http",
-            Self::RunProcess => "procs: &bstd::procs::Procs",
-            Self::SpawnThread => "scope: &mut bstd::task::Scope",
-            Self::WriteOut => "out: &mut bstd::out::Out",
-            Self::WriteErr => "err: &mut bstd::out::Out",
-            Self::Random => "rng: &mut bstd::rng::Rng",
-            Self::AwaitFuture => "cx: &bstd::Cx",
+            Self::ReadEnv => "env: &blaze_runtime::env::Env",
+            Self::ReadArgs => "args: &blaze_runtime::args::Args",
+            Self::ReadClock | Self::ReadWallClock | Self::Sleep => "clock: &blaze_runtime::clock::Clock",
+            Self::NetConnect | Self::NetListen | Self::NetRead | Self::NetWrite => "net: &blaze_runtime::net::Net",
+            Self::HttpGet | Self::HttpPost => "http: &blaze_runtime::requests::Http",
+            Self::RunProcess => "procs: &blaze_runtime::procs::Procs",
+            Self::SpawnThread => "scope: &mut blaze_runtime::task::Scope",
+            Self::WriteOut => "out: &mut blaze_runtime::out::Out",
+            Self::WriteErr => "err: &mut blaze_runtime::out::Out",
+            Self::Random => "rng: &mut blaze_runtime::rng::Rng",
+            Self::AwaitFuture => "cx: &blaze_runtime::Cx",
         }
     }
 
@@ -1253,7 +1056,7 @@ pub fn classify_macro_effect(name: &str) -> Option<EffectKind> {
 }
 
 /// Types whose presence as a struct field indicates the struct holds live IO/runtime handles
-/// and is a candidate for splitting into a pure sans-IO core + thin bstd driver.
+/// and is a candidate for splitting into a pure sans-IO core + thin runtime driver.
 pub fn is_io_handle_type(ty_text: &str) -> bool {
     if !crate::source_fits(ty_text) {
         return false;

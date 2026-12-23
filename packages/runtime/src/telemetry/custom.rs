@@ -1,7 +1,7 @@
 //! Explicit user instrumentation and dynamic runtime profiling toggles.
 //!
 //! Pure `#![no_std]`, zero-`unsafe`, sans-IO, and bounded (rule 18): works in any Rust program
-//! (standalone AOT, JIT, or `bstd::Workers`) with an explicit allocator and explicit timestamps.
+//! (standalone AOT, JIT, or `blaze_runtime::workers::Workers`) with an explicit allocator and explicit timestamps.
 
 use core::{
     alloc::Allocator,

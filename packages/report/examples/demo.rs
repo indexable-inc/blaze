@@ -73,7 +73,7 @@ fn main() -> Result<(), String> {
     // The manifest as it stood when he ran `blaze check` (the file has since lost the
     // dependency), the same text the spec tests draw.
     let manifest = String::from(
-        "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nbstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/bstd\" }\n",
+        "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nints = { package = \"blaze-int\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/int/\" }\n",
     );
 
     let lint = "fn names(people: &Vec<Person>) -> Vec<String> {\n    let people = people.clone();\n    people.iter().map(|p| p.name.to_string()).collect()\n}\n";
@@ -115,14 +115,14 @@ fn main() -> Result<(), String> {
 
     let mut headline = Buffer::new(heap.alloc());
     let mut label = Buffer::new(heap.alloc());
-    let name = say_into(Area::Cli, 2, &["bstd"], &mut headline, &mut label).map_err(|error| format!("cli rule 2: {error:?}"))?;
+    let name = say_into(Area::Cli, 2, &["ints"], &mut headline, &mut label).map_err(|error| format!("cli rule 2: {error:?}"))?;
     let dependency = Finding {
         severity: Severity::Error,
         rule: name,
         message: headline.as_str(),
         file: 1,
         item: None,
-        primary: span(&manifest, "bstd", 0, label.as_str())?,
+        primary: span(&manifest, "ints", 0, label.as_str())?,
         secondary: &[],
         fix: &[],
     };

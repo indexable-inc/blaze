@@ -1,8 +1,8 @@
-//! What bstd still takes from Rust's `std`, all of it, in one module.
+//! What runtime still takes from Rust's `std`, all of it, in one module.
 //!
-//! bstd is `#![no_std]`: every other module names only `core`, `alloc` and blaze's crates. The
+//! runtime is `#![no_std]`: every other module names only `core`, `alloc` and blaze's crates. The
 //! few things Rust's `std` alone provides today are named here and nowhere else, and this
-//! module is a row of S4's ban list: it shrinks as `bstd::rt` (the
+//! module is a row of S4's ban list: it shrinks as `blaze_runtime::rt` (the
 //! process's entry, unwinding and exit on `blaze-sys`) is built, and is deleted with the row
 //! (packages/sys/sys.md, "Runtime" and "Migration").
 //!
@@ -11,9 +11,9 @@
 //! | [`RootPath`] | `NativeWorld::root`, which blaze-core's drivers take as a `std::path::Path` | a `Dir` handle from the start block, when the drivers open beneath a handle |
 //! | [`panicking`] | the debug check that a one-thread value and a started task end on the thread they began on (`sync::home`, `Cx`; the thread's mark itself is `blaze_sys`'s `thread_id`) | its unwinder's flag |
 //! | [`exit`], [`fatal`] | `Host::exit` on a native `Io`, fatal startup errors | `blaze_sys`'s `exit_group`: `std::process::exit` also flushes Rust std's stdout buffer (`std::rt::cleanup`), which a linked Rust-edition crate's `println!` may still fill, so it moves with `lang_start` |
-//! | [`catch_unwind`], [`resume_unwind`] | a task's panic failing only its task; the simulated exit's unwind | bstd's own unwinder entry (on `library/unwind`) |
-//! | [`LazyLock`], [`OnceLock`] | `bstd::sync`'s `Lazy` and `Once` | the same two on bstd's one wait |
-//! | [`run`], [`Exit`] | the entry of a program of the blaze edition (`bstd::entry`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | bstd's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
+//! | [`catch_unwind`], [`resume_unwind`] | a task's panic failing only its task; the simulated exit's unwind | runtime's own unwinder entry (on `library/unwind`) |
+//! | [`LazyLock`], [`OnceLock`] | `blaze_runtime::sync`'s `Lazy` and `Once` | the same two on runtime's one wait |
+//! | [`run`], [`Exit`] | the entry of a program of the blaze edition (`blaze_runtime::entry`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | runtime's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
 //! | [`write_out`] | `Out` on a native `Io`, both streams | an effect of blaze-core's drivers that writes to a handle the process was started with |
 
 extern crate std;
@@ -44,13 +44,13 @@ pub(crate) mod block;
 pub(crate) mod image;
 // Whether a standard stream is a terminal, and its size.
 pub(crate) mod tty;
-// The launcher of `#[bstd::main]`: the run spec read from file descriptor 3 (crate::grant).
+// The launcher of `#[blaze_runtime::main]`: the run spec read from file descriptor 3 (crate::grant).
 mod launch;
 pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_with};
-// A test's native world, from a test's root of real-OS authority (`bstd::test::native`).
+// A test's native world, from a test's root of real-OS authority (`blaze_runtime::test::native`).
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
-// A test's panic as a value (`bstd::test::catch`, `expect_panic`), its output suppressed.
+// A test's panic as a value (`blaze_runtime::test::catch`, `expect_panic`), its output suppressed.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod caught;
 
@@ -62,8 +62,8 @@ pub(crate) const FILE_THREADS: usize = 4;
 const MAX_FILE_THREADS: usize = 16;
 
 /// What a program of the blaze edition hands Rust std's `lang_start`: its [`Status`], as the
-/// one type of bstd that implements Rust std's `Termination`. Gone with `lang_start`, when
-/// bstd's own entry reads the start block.
+/// one type of runtime that implements Rust std's `Termination`. Gone with `lang_start`, when
+/// runtime's own entry reads the start block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Exit(pub Status);
 
@@ -107,7 +107,7 @@ pub fn run_with<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(&Cx, 
 
 /// [`run_with`] for an entry that is also handed the process's heap as a grant (D102, D120):
 /// the closure form of `fn main(cx: &Cx, .., heap: Heap)` for a plain binary's `main` (the
-/// `blaze` command's). The heap is taken by bstd's entry (`entry::process_heap`), once; nothing
+/// `blaze` command's). The heap is taken by runtime's entry (`entry::process_heap`), once; nothing
 /// below `main` reaches for it, it is handed down.
 pub fn run_with_heap<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(&Cx, Io, Heap) -> R) -> Exit {
     let heap = crate::entry::process_heap();
@@ -219,7 +219,7 @@ impl Reporting {
                 }
             })
             // alloc: an error's message.
-            .map_err(|busy| alloc::format!("bstd::rt: a worker's cell was held at the run's end: {busy:?}"))?;
+            .map_err(|busy| alloc::format!("runtime::rt: a worker's cell was held at the run's end: {busy:?}"))?;
         merged.map_err(|error| error.to_string())?;
         report.finish(exit).map_err(|error| error.to_string())?;
         report.reconcile(now.saturating_sub(self.began_ns), &self.begun, &blaze_meter::Process::now()).map_err(|error| error.to_string())?;
@@ -269,7 +269,7 @@ pub fn run_with_workers<S, R: Outcome>(
     // `keys` is `None` only with the world refused, so `main` never runs without them.
     run_io(world, move |cx, io| match keys {
         Some(keys) => main(cx, io, heap, keys),
-        None => unreachable!("bstd::rt::run_with_workers: main ran over a refused world"),
+        None => unreachable!("blaze_runtime::rt::run_with_workers: main ran over a refused world"),
     })
 }
 
@@ -317,7 +317,7 @@ pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option
                     if !said.is_empty() {
                         said.push_str("; ");
                     }
-                    let _ = write!(said, "bstd::telemetry: the run's report: {why}");
+                    let _ = write!(said, "runtime::telemetry: the run's report: {why}");
                     Status::FAILED
                 }
                 Some(Ok(())) | None => status,
@@ -352,7 +352,7 @@ pub(crate) fn hang(scope: &'static str, task: &'static str) -> ! {
     let mut said = String::new();
     let _ = write!(
         said,
-        "bstd::task {task} of a scope in {scope} is still running past its deadline and the abandon wait, with the \
+        "blaze_runtime::task {task} of a scope in {scope} is still running past its deadline and the abandon wait, with the \
          scope cancelled: a hang (rule bounded-progress); the process stops rather than free what the task borrows"
     );
     error_line(&said);
@@ -389,7 +389,7 @@ pub(crate) struct TopologyError {
 
 impl core::fmt::Display for TopologyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "bstd::rt: the machine's cores ({}): {}", self.what, self.why)
+        write!(f, "runtime::rt: the machine's cores ({}): {}", self.what, self.why)
     }
 }
 
@@ -401,7 +401,7 @@ fn monotonic_clock() -> blaze_core::wait::Monotonic {
 pub(crate) mod pool {
     //! Starting and stopping the pool's threads: the driver of task/threads.rs.
 
-    // `std` is this module's (bstd is `no_std`: rt.rs is where Rust std is named).
+    // `std` is this module's (runtime is `no_std`: rt.rs is where Rust std is named).
     use super::std::{format, string::String, thread};
 
     use alloc::string::ToString as _;
@@ -431,7 +431,7 @@ pub(crate) mod pool {
 
     impl core::fmt::Display for StartError {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "bstd::rt: the pool's worker {} did not start: {}", self.worker, self.why)
+            write!(f, "runtime::rt: the pool's worker {} did not start: {}", self.worker, self.why)
         }
     }
 
@@ -485,7 +485,7 @@ pub(crate) mod pool {
         let mine = pool.clone();
         let spawned = thread::Builder::new()
             // alloc: once per thread, its name.
-            .name(format!("bstd-worker-{at}"))
+            .name(format!("runtime-worker-{at}"))
             .stack_size(WORKER_STACK)
             .spawn(move || {
                 if let Some((cpu, class)) = mine.placement(at) {
@@ -537,7 +537,7 @@ pub(crate) mod pool {
 mod machine {
     //! The machine's cores, and placing a worker on one (rule 45 for macOS's).
 
-    // `std` is this module's (bstd is `no_std`: rt.rs is where Rust std is named).
+    // `std` is this module's (runtime is `no_std`: rt.rs is where Rust std is named).
     #[cfg(target_os = "linux")]
     use super::std::fs;
     use super::std::{self, format, string::String, thread, vec::Vec as StdVec};
@@ -551,7 +551,7 @@ mod machine {
 
     /// Maximum workers placed in one `GroupState`: unified-LLC CPUs (e.g. 128-core Graviton 4/5)
     /// are split into virtual groups of at most 16 workers so all cores do not serialize on a
-    /// single `bstd.task.inject` mutex.
+    /// single `runtime.task.inject` mutex.
     pub(super) const MAX_GROUP_WORKERS: usize = 16;
 
     /// Native file-IO thread count for a host of `cores` logical CPUs, bounded to `4..=16`.
@@ -916,7 +916,7 @@ pub struct StartBlock {
     pub env: &'static [&'static core::ffi::CStr],
 }
 
-/// Returns the process's start block without starting the bstd runtime (`None` if non-UTF-8 args
+/// Returns the process's start block without starting the runtime runtime (`None` if non-UTF-8 args
 /// or unsupported platform).
 pub fn start_block() -> Option<StartBlock> {
     let block = process_start().ok()?;
@@ -1154,7 +1154,7 @@ pub(crate) enum ReaperReserveError {
     SpawnFailed,
 }
 
-/// Reasons an error is dropped on purpose inside `bstd::rt` (`blaze_error::ignored`).
+/// Reasons an error is dropped on purpose inside `blaze_runtime::rt` (`blaze_error::ignored`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 enum RtIgnore {
@@ -1736,7 +1736,7 @@ fn park_on_wake_seq(wake_seq: &core::sync::atomic::AtomicU64, expected_seq: u64)
     let clock = monotonic_clock();
     let deadline = blaze_core::wait::Deadline::after(clock.now(), core::time::Duration::from_secs(60));
     match blaze_core::wait::wait_shared(
-        "bstd.rt.reaper.wake",
+        "runtime.rt.reaper.wake",
         wake_seq,
         expected_seq.truncate_to::<u32>(),
         deadline,
@@ -1767,7 +1767,7 @@ fn reaper_pool_state() -> &'static ReaperPoolState {
 }
 
 /// Atomically reserves a slot in the stalled-reader reaper backlog when admitting a new
-/// [`RootReader`] and pre-spawns a parked standby `bstd-io-reaper` worker if needed so
+/// [`RootReader`] and pre-spawns a parked standby `runtime-io-reaper` worker if needed so
 /// [`retire_stalled_io`] never needs `thread::spawn` and has reserved capacity.
 #[cfg(target_os = "linux")]
 pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
@@ -1780,7 +1780,7 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
     };
     if need_spawn {
         let spawned = self::std::thread::Builder::new()
-            .name(self::std::string::String::from("bstd-io-reaper"))
+            .name(self::std::string::String::from("runtime-io-reaper"))
             .spawn(move || {
                 let state = reaper_pool_state();
                 state.reaper.on_worker_started();
@@ -2040,7 +2040,7 @@ impl AttemptSignal {
         }
         let clock = monotonic_clock();
         let deadline = blaze_core::wait::Deadline::after(clock.now(), timeout);
-        match self.parker.park("bstd.rt.attempt_signal", Some(deadline), &clock) {
+        match self.parker.park("runtime.rt.attempt_signal", Some(deadline), &clock) {
             Ok(blaze_core::wait::Waited::Ready(()) | blaze_core::wait::Waited::Deadline) => {}
             Err(error) => {
                 blaze_error::ignored(error, RtIgnore::AttemptSignalPark);
@@ -2209,7 +2209,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         if need_spawn {
             let rt_w = blaze_own::Share::share(self);
             let backend_w = blaze_own::Share::share(backend);
-            let spawned = backend.spawn_worker("bstd-lock-reaper", move || {
+            let spawned = backend.spawn_worker("runtime-lock-reaper", move || {
                 rt_w.inner.reaper.on_worker_started();
                 rt_w.run_standby_reaper_loop(&*backend_w);
             });
@@ -2271,7 +2271,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             let rt_w = blaze_own::Share::share(self);
             let backend_w = blaze_own::Share::share(backend);
             let plant = self.inner.plant;
-            let spawned = backend.spawn_worker("bstd-lock-op", move || {
+            let spawned = backend.spawn_worker("runtime-lock-op", move || {
                 let res: LockMsg<H> = backend_w.open_and_try_lock();
                 if let Some(abandoned_res) = attempt_w.worker_finish(res, || {}) {
                     if let Ok(Some(h)) = abandoned_res {
@@ -2363,7 +2363,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         let worker_slot = blaze_own::Share::share(&fd_slot);
         let rt_w = blaze_own::Share::share(self);
         let backend_w = blaze_own::Share::share(backend);
-        let spawned = backend.spawn_worker("bstd-unlock-op", move || {
+        let spawned = backend.spawn_worker("runtime-unlock-op", move || {
             let owned = worker_slot.take();
             let res = match owned {
                 Some(h) => backend_w.unlock_and_close(h),
@@ -3228,7 +3228,7 @@ where
     let slot_w = blaze_own::Share::share(&slot);
 
     let spawned = self::std::thread::Builder::new()
-        .name(self::std::string::String::from("bstd-locked-io"))
+        .name(self::std::string::String::from("runtime-locked-io"))
         .spawn(move || {
             let mut guards = WorkerGuards { locked: locked_w, signal: blaze_own::Share::share(&signal_w), armed: true };
             // Publish an unwind through the same handshake. Waking an empty
@@ -3563,7 +3563,7 @@ mod tests {
     fn temporary_cleanup_only_removes_a_name_we_created() {
         use super::{NativeRootDir, TempFileGuard, create_exclusive_file_beneath_no_symlink, std};
 
-        let disk = blaze_core::temp::TempDir::for_test("bstd-exclusive-");
+        let disk = blaze_core::temp::TempDir::for_test("runtime-exclusive-");
         let root = NativeRootDir::open(disk.path(), blaze_own::testing::heap().shared()).expect("pin root");
         let parent = root.opened_fd().expect("root exists");
         std::fs::write(disk.join("existing"), b"keep").expect("existing file");

@@ -1,4 +1,4 @@
-//! What a run used and where its time went, for every program on bstd by default: no crate above bstd adds a line for it.
+//! What a run used and where its time went, for every program on runtime by default: no crate above runtime adds a line for it.
 //!
 //! Each worker keeps one [`Cell`]: aggregates, each bounded and allocation-free on the hot path
 //! (every buffer is reserved when the cell is made and never grows). At exit, after the pool
@@ -8,7 +8,7 @@
 //!
 //! # Where the cell lives
 //!
-//! In bstd's own fields of a worker (`workers.rs` `Own`, beside its `Tally`), not a D171 slot:
+//! In runtime's own fields of a worker (`workers.rs` `Own`, beside its `Tally`), not a D171 slot:
 //! the hooks in `Cx::span`, the pool loop and `Io::call` must reach it without a slot handle,
 //! and a slot cell is at most `CELL_MOST` (4096) bytes. Its shape is a slot's anyway
 //! (`Cell::new(CellOpts, alloc)` is a `make(WorkerId, Alloc)`), so it moves to a slot unchanged
@@ -252,21 +252,21 @@ pub enum TelemetryError {
 impl fmt::Display for TelemetryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TelemetryError::Reserve { what, bytes } => write!(f, "bstd::telemetry: could not reserve {bytes} bytes for {what}"),
-            TelemetryError::MergedTwice { worker } => write!(f, "bstd::telemetry: worker {worker}'s cell was merged twice"),
+            TelemetryError::Reserve { what, bytes } => write!(f, "runtime::telemetry: could not reserve {bytes} bytes for {what}"),
+            TelemetryError::MergedTwice { worker } => write!(f, "runtime::telemetry: worker {worker}'s cell was merged twice"),
             TelemetryError::WorkerPastMost { worker, most } => {
-                write!(f, "bstd::telemetry: worker {worker} is past the report's {most} workers")
+                write!(f, "runtime::telemetry: worker {worker} is past the report's {most} workers")
             }
             TelemetryError::LevelDiffers { cell, report } => {
-                write!(f, "bstd::telemetry: a cell kept at level {} merged into a report of level {}", cell.name(), report.name())
+                write!(f, "runtime::telemetry: a cell kept at level {} merged into a report of level {}", cell.name(), report.name())
             }
             TelemetryError::ClosedElsewhere { worker, opened } => {
-                write!(f, "bstd::telemetry: a span opened on worker {opened} closed on worker {worker}")
+                write!(f, "runtime::telemetry: a span opened on worker {opened} closed on worker {worker}")
             }
             TelemetryError::ChainCycle { task } => {
-                write!(f, "bstd::telemetry: the chain's waits go in a circle through task {task}")
+                write!(f, "runtime::telemetry: the chain's waits go in a circle through task {task}")
             }
-            TelemetryError::Unfinished => f.write_str("bstd::telemetry: the report was read before it was finished"),
+            TelemetryError::Unfinished => f.write_str("runtime::telemetry: the report was read before it was finished"),
         }
     }
 }

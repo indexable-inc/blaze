@@ -1,5 +1,6 @@
 //! twin of shares_join.rs: the result holds both parts, so it compiles.
-use bstd::{cell::Token, own::Shares};
+use blaze_cell::Token;
+use blaze_reach::Shares;
 
 pub fn run() {
     Token::scope(|token| {

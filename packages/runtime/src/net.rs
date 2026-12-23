@@ -187,43 +187,43 @@ impl fmt::Display for NetError {
         let (op, addr) = (self.op, &self.addr);
         match &self.kind {
             NetKind::NotAllowed => {
-                write!(f, "bstd::net {op:?} to {addr}: this Net does not reach it (it was narrowed)")
+                write!(f, "blaze_runtime::net {op:?} to {addr}: this Net does not reach it (it was narrowed)")
             }
             NetKind::PeerNotAllowed { peer } => {
-                write!(f, "bstd::net {op:?} from {addr}: this Net does not reach peer {peer} (it was narrowed)")
+                write!(f, "blaze_runtime::net {op:?} from {addr}: this Net does not reach peer {peer} (it was narrowed)")
             }
             NetKind::NotStream => {
-                write!(f, "bstd::net {op:?} to {addr}: a UDP address cannot be used for a stream socket")
+                write!(f, "blaze_runtime::net {op:?} to {addr}: a UDP address cannot be used for a stream socket")
             }
             NetKind::Unavailable(refused) => {
-                write!(f, "bstd::net {op:?} at {addr}: {refused}")
+                write!(f, "blaze_runtime::net {op:?} at {addr}: {refused}")
             }
             NetKind::Datagrams(failed) => {
-                write!(f, "bstd::net {op:?} at {addr}: {failed}")
+                write!(f, "blaze_runtime::net {op:?} at {addr}: {failed}")
             }
             NetKind::NoLookup => write!(
                 f,
-                "bstd::net {op:?} to {addr}: its host is a name, and blaze-core has no effect that \
+                "blaze_runtime::net {op:?} to {addr}: its host is a name, and blaze-core has no effect that \
                  looks a name up yet: give its IP address"
             ),
-            NetKind::NoSuchName => write!(f, "bstd::net {op:?} of {addr}: the name service has no such name"),
+            NetKind::NoSuchName => write!(f, "blaze_runtime::net {op:?} of {addr}: the name service has no such name"),
             NetKind::OverLimit(over) => {
-                write!(f, "bstd::net {op:?} to {addr}: this Net's byte limit: {over}")
+                write!(f, "blaze_runtime::net {op:?} to {addr}: this Net's byte limit: {over}")
             }
             NetKind::Unending { accepted, most } => write!(
                 f,
-                "bstd::net {op:?} to {addr}: {accepted} connections were made while it closed, more \
+                "blaze_runtime::net {op:?} to {addr}: {accepted} connections were made while it closed, more \
                  than {most} (the world's Limits::close_most), and the listen's end never came \
                  (rule bounded-progress)"
             ),
-            NetKind::Stopped(stopped) => write!(f, "bstd::net {op:?} to {addr}: {stopped}"),
-            NetKind::Driver(said) => write!(f, "bstd::net {op:?} to {addr}: {said}"),
+            NetKind::Stopped(stopped) => write!(f, "blaze_runtime::net {op:?} to {addr}: {stopped}"),
+            NetKind::Driver(said) => write!(f, "blaze_runtime::net {op:?} to {addr}: {said}"),
             #[cfg(feature = "requests")]
             NetKind::Transport(failed) => {
-                write!(f, "bstd::net {op:?} to {addr}: the http exchange's transport: {failed} (no driver error captured)")
+                write!(f, "blaze_runtime::net {op:?} to {addr}: the http exchange's transport: {failed} (no driver error captured)")
             }
             NetKind::Answered(done) => {
-                write!(f, "bstd::net {op:?} to {addr}: the driver answered {done} (a driver's bug)")
+                write!(f, "blaze_runtime::net {op:?} to {addr}: the driver answered {done} (a driver's bug)")
             }
         }
     }
@@ -308,7 +308,7 @@ impl Net {
 
     /// The same reach with a byte limit: every connection made from the `Net` this returns,
     /// and from any narrowed from it, sends and receives at most `bytes` between them, counted
-    /// by bstd. A send or receive with no room left ends in [`NetKind::OverLimit`], and
+    /// by runtime. A send or receive with no room left ends in [`NetKind::OverLimit`], and
     /// nothing of it is sent. A limit set on a `Net` that has one is inside it: both count,
     /// so it never raises what is left (packages/runtime/std.md, "Budgets ride the same
         /// way"). A rate limit is not written yet.
@@ -416,11 +416,11 @@ pub enum RootsError {
 impl fmt::Display for RootsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RootsError::NotAllowed(refused) => write!(f, "bstd::net roots: {refused}"),
-            RootsError::Untrusted(error) => write!(f, "bstd::net roots: {error}"),
-            RootsError::Stopped(stopped) => write!(f, "bstd::net roots: {stopped}"),
-            RootsError::Driver(said) => write!(f, "bstd::net roots: {}", said.0),
-            RootsError::Answered(done) => write!(f, "bstd::net roots: the driver answered {done} (a driver's bug)"),
+            RootsError::NotAllowed(refused) => write!(f, "blaze_runtime::net roots: {refused}"),
+            RootsError::Untrusted(error) => write!(f, "blaze_runtime::net roots: {error}"),
+            RootsError::Stopped(stopped) => write!(f, "blaze_runtime::net roots: {stopped}"),
+            RootsError::Driver(said) => write!(f, "blaze_runtime::net roots: {}", said.0),
+            RootsError::Answered(done) => write!(f, "blaze_runtime::net roots: the driver answered {done} (a driver's bug)"),
         }
     }
 }
@@ -653,12 +653,12 @@ impl Conn {
             Some(_) | None => None,
         };
         if let Some(short) = short {
-            return pending::refused(&self.link.io, "bstd::net write_from", WriteFrom::Refused(error(NetOp::Send, peer, NetKind::OverLimit(short))));
+            return pending::refused(&self.link.io, "blaze_runtime::net write_from", WriteFrom::Refused(error(NetOp::Send, peer, NetKind::OverLimit(short))));
         }
         // alloc: the effect's bytes, which blaze-core's `Effect` owns.
         let bytes = from.to_vec();
         let effect = |tag| Effect::Send { conn, bytes, tag };
-        pending::start(&self.link.io, "bstd::net write_from", &mut [], effect, WriteFrom::InFlight { peer, budget, asked, after })
+        pending::start(&self.link.io, "blaze_runtime::net write_from", &mut [], effect, WriteFrom::InFlight { peer, budget, asked, after })
     }
 
     /// All of `bytes` sent, or an error: never a part said sent. Its [`Conn::write_from`],
@@ -676,7 +676,7 @@ impl Conn {
         cx.stopped_by(self.link.io.now())
             .map_err(|stopped| error(NetOp::Send, &self.peer, NetKind::Stopped(stopped)))?;
         let out_of_memory = |asked| error(NetOp::Send, &self.peer, NetKind::Stopped(
-            Stopped::OutOfMemory { arena: "bstd::net send_vectored", asked },
+            Stopped::OutOfMemory { arena: "blaze_runtime::net send_vectored", asked },
         ));
         let total = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
             .ok_or_else(|| out_of_memory(usize::MAX))?;
@@ -700,7 +700,7 @@ impl Conn {
         let conn = self.link.conn;
         pending::start(
             &self.link.io,
-            "bstd::net send_vectored",
+            "blaze_runtime::net send_vectored",
             &mut [],
             |tag| Effect::Send { conn, bytes, tag },
             WriteFrom::InFlight { peer: &self.peer, budget, asked, after },
@@ -727,12 +727,12 @@ impl Conn {
             };
             if let Some(short) = short {
                 let over = error(NetOp::Recv, peer, NetKind::OverLimit(short));
-                return pending::refused(&self.link.io, "bstd::net read_into", ReadInto::Refused(over));
+                return pending::refused(&self.link.io, "blaze_runtime::net read_into", ReadInto::Refused(over));
             }
         }
         // alloc: the effect's buffer, which blaze-core's `Effect` owns.
         let effect = |tag| Effect::Recv { conn, most, into: Vec::new(), tag };
-        pending::start(&self.link.io, "bstd::net read_into", into, effect, ReadInto::InFlight { peer, budget, most })
+        pending::start(&self.link.io, "blaze_runtime::net read_into", into, effect, ReadInto::InFlight { peer, budget, most })
     }
 
     /// The bytes the peer sent since the last receive, at most `most`, added to `into`; how

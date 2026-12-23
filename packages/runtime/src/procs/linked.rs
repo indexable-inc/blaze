@@ -60,7 +60,7 @@ pub mod sim_term;
 
 /// The span a linked child's wait is named by in a [`Stopped::Deadline`].
 #[cfg(unix)]
-const WAIT_SPAN: &str = "bstd::procs wait_linked";
+const WAIT_SPAN: &str = "blaze_runtime::procs wait_linked";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its arguments, its
 /// whole environment (nothing of this process's is inherited), its directory, the descriptors

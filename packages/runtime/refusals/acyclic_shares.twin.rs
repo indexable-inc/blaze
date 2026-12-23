@@ -1,5 +1,6 @@
 //! twin of acyclic_shares.rs: the counted pointer behind a cell removed, so it compiles.
-use bstd::{cell::Token, own::Shares};
+use blaze_cell::Token;
+use blaze_reach::Shares;
 
 pub struct Node {
     pub value: u32,

@@ -6,7 +6,7 @@
 //! **One spelling.** The attribute spells a default as the test attribute spells a grant:
 //!
 //! ```text
-//! #[bstd::main(data = dir("."), env(HOME, PATH), api = connect("example.com:443"))]
+//! #[blaze_runtime::main(data = dir("."), env(HOME, PATH), api = connect("example.com:443"))]
 //! ```
 //!
 //! | Spelling                     | The parameter's kind      | The `--grant` value it is   |
@@ -18,8 +18,8 @@
 //! | `p = whole`                  | a whole capability        | `whole`                     |
 //! | `p = device("name")`         | a capability of one device | `device:name`              |
 //!
-//! The `@grant_spellings` arm of [`crate::main!`] parses these spellings for `#[bstd::main]`,
-//! which shares the `connect` and `listen` spellings with `#[bstd::test]`. A spelling
+//! The `@grant_spellings` arm of [`crate::main!`] parses these spellings for `#[blaze_runtime::main]`,
+//! which shares the `connect` and `listen` spellings with `#[blaze_runtime::test]`. A spelling
 //! becomes the very `--grant` value text, which spec.rs `grant_arg` reads, so a default and a
 //! command-line grant are read by one reader (rule 30), and a default can always be written out
 //! as the `--grant` line that would replace it.
@@ -92,21 +92,21 @@ impl Manifest {
         while at < defaults.len() {
             let default = defaults[at];
             let Some(param) = param_named(self.params, default.name) else {
-                panic!("bstd::main: a default names no parameter of `main`");
+                panic!("runtime::main: a default names no parameter of `main`");
             };
             if !default.shape.fits(param.kind) {
                 panic!(
-                    "bstd::main: a default's spelling does not fit its parameter: `dir(..)` is a `Dir`'s, \
+                    "runtime::main: a default's spelling does not fit its parameter: `dir(..)` is a `Dir`'s, \
                      `connect(..)`/`listen(..)` a `Net`'s, `env(..)` an `Env`'s, `whole`/`device(..)` a whole capability's"
                 );
             }
             if !matches!(param.form, Form::One | Form::Optional) {
-                panic!("bstd::main: a `OneOf` or `Many` parameter takes no default yet: grant it with `--grant`");
+                panic!("runtime::main: a `OneOf` or `Many` parameter takes no default yet: grant it with `--grant`");
             }
             let mut before = 0;
             while before < at {
                 if super::same(defaults[before].name, default.name) {
-                    panic!("bstd::main: a parameter is given two defaults");
+                    panic!("runtime::main: a parameter is given two defaults");
                 }
                 before += 1;
             }
@@ -196,12 +196,12 @@ pub enum OrdinaryError<'a> {
 impl core::fmt::Display for OrdinaryError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            OrdinaryError::NoValue => f.write_str("bstd: `--grant` wants `<parameter>=<scope>` after it"),
-            OrdinaryError::Argument { grant, why } => write!(f, "bstd: `--grant {grant}`: {why}"),
-            OrdinaryError::Twice { grant } => write!(f, "bstd: `--grant {grant}`: that parameter is granted twice"),
+            OrdinaryError::NoValue => f.write_str("runtime: `--grant` wants `<parameter>=<scope>` after it"),
+            OrdinaryError::Argument { grant, why } => write!(f, "runtime: `--grant {grant}`: {why}"),
+            OrdinaryError::Twice { grant } => write!(f, "runtime: `--grant {grant}`: that parameter is granted twice"),
             OrdinaryError::Default { default, why } => write!(
                 f,
-                "bstd: the default of `{}` in `#[bstd::main(..)]` (`--grant {}={}`): {why}",
+                "runtime: the default of `{}` in `#[blaze_runtime::main(..)]` (`--grant {}={}`): {why}",
                 default.name, default.name, default.value
             ),
         }

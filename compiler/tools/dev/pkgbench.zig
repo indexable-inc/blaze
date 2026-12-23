@@ -7,7 +7,7 @@ pub const usage =
     \\dev pkgbench [--strict] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
     \\  --strict requires fewer median cycles on every selected fixture and full coverage when NAME is absent.
     \\  Inventory verifies source extraction only. See compiler/tools/dev/bench/README.md for reproduction.
-    \\  Local pkg directory and trusted compiler paths. No downloads. BSTD_CRATES overrides this checkout's packages/.
+    \\  Local pkg directory and trusted compiler paths. No downloads. BLAZE_PACKAGES overrides this checkout's packages/.
     \\  Blood --release --opt 3 --lto full, Blaze --opt speed. One build per side.
     \\  Wall microseconds include compiler launch and linking, exclude fixture setup. Caches uncontrolled.
     \\  exe_bytes is the full executable size on disk. Build time and size do not affect --strict.
@@ -62,7 +62,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     while (try it.next(d.io)) |entry| if (entry.kind == .directory) {
         try names.append(d.a, try d.a.dupe(u8, entry.name));
     };
-    const crates = if (d.env.get("BSTD_CRATES")) |path| try d.real(path) else try d.path(&.{ d.root, "packages" });
+    const crates = if (d.env.get("BLAZE_PACKAGES")) |path| try d.real(path) else try d.path(&.{ d.root, "packages" });
     var ready: usize = 0;
     for (r.sorted(names.items)) |name| {
         const candidate = std.meta.stringToEnum(Package, name);

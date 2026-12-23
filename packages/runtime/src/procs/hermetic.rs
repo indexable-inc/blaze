@@ -104,7 +104,7 @@ pub struct VerifiedStamp {
 
 /// A kernel-sealed immutable executable snapshot on Linux (`memfd_create` + `F_SEAL_WRITE |
 /// F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`), populated in a single bounded streaming pass
-/// through `bstd::fs` (`blaze-core`'s deadline-aware async driver) while computing the caller's
+/// through `blaze_runtime::fs` (`blaze-core`'s deadline-aware async driver) while computing the caller's
 /// SHA-256 digest and launched via `execveat(..., AT_EMPTY_PATH)` so neither path replacement
 /// nor in-place writes can ever alter the verified bytes before execution.
 #[cfg(target_os = "linux")]
@@ -131,7 +131,7 @@ pub(super) fn remaining_for_cx(cx: &Cx) -> Result<Duration, crate::Stopped> {
     }
 }
 
-/// Reusable, deadline-aware async file-descriptor reader built on `bstd::fs` (`blaze-core`'s
+/// Reusable, deadline-aware async file-descriptor reader built on `blaze_runtime::fs` (`blaze-core`'s
 /// kernel-probed `Uring`/`Threads` driver + `Cx::wait` / `blaze_core::wait`) rooted at `/`
 /// reading `/proc/self/fd/<fd>` so reads target the exact already-opened inode with zero TOCTOU
 /// and zero bespoke blocking syscalls.
@@ -196,13 +196,13 @@ impl RootReader {
             Ok(()) => {}
             Err(crate::rt::ReaperReserveError::BacklogFull) => {
                 return Err(Fault::Host {
-                    call: "bstd::fs root io (stalled-reader backlog full)",
+                    call: "blaze_runtime::fs root io (stalled-reader backlog full)",
                     code: 11,
                 });
             }
             Err(crate::rt::ReaperReserveError::SpawnFailed) => {
                 return Err(Fault::Host {
-                    call: "bstd::fs root io (reaper worker spawn failed)",
+                    call: "blaze_runtime::fs root io (reaper worker spawn failed)",
                     code: 11,
                 });
             }
@@ -211,12 +211,12 @@ impl RootReader {
         let io = match cx.io().beside(crate::rt::RootPath::new("/")) {
             Some(Ok(io)) => io,
             Some(Err(_)) | None => {
-                return Err(Fault::Host { call: "bstd::fs root io (open /)", code: 5 });
+                return Err(Fault::Host { call: "blaze_runtime::fs root io (open /)", code: 5 });
             }
         };
         let fs = io
             .need_fs()
-            .map_err(|_| Fault::Host { call: "bstd::fs root io (missing fs)", code: 5 })?;
+            .map_err(|_| Fault::Host { call: "blaze_runtime::fs root io (missing fs)", code: 5 })?;
         let root = fs.root().read_only();
         slot_guard.0 = false;
         let inner = blaze_own::Arc::new_in(
@@ -238,11 +238,11 @@ impl RootReader {
     }
 
     fn io_ref(&self) -> Result<&crate::io::Io, Fault> {
-        self.inner.io.as_ref().ok_or(Fault::Host { call: "bstd::fs root io (retired)", code: 5 })
+        self.inner.io.as_ref().ok_or(Fault::Host { call: "blaze_runtime::fs root io (retired)", code: 5 })
     }
 
     fn root_ref(&self) -> Result<&crate::fs::Dir<crate::fs::ReadOnly>, Fault> {
-        self.inner.root.as_ref().ok_or(Fault::Host { call: "bstd::fs root io (retired)", code: 5 })
+        self.inner.root.as_ref().ok_or(Fault::Host { call: "blaze_runtime::fs root io (retired)", code: 5 })
     }
 
     fn fd_rel(fd: blaze_sys::Fd) -> Result<crate::path::Path, Fault> {
@@ -433,7 +433,7 @@ pub(super) fn fs_err_to_fault(call: &'static str, err: crate::fs::FsError) -> Fa
 
 #[cfg(target_os = "linux")]
 impl VerifiedExec {
-    /// Streams `rel` beneath `dir` through `bstd::fs` (`blaze-core`'s deadline-aware, cancellable
+    /// Streams `rel` beneath `dir` through `blaze_runtime::fs` (`blaze-core`'s deadline-aware, cancellable
     /// async driver — never raw blocking `pread`) into an executable `memfd` (selecting `MFD_EXEC`
     /// via `probe_memfd_exec`, or refusing explicitly under `vm.memfd_noexec=2`) while feeding
     /// those exact bytes into `on_chunk`, and permanently seals the `memfd`
@@ -511,11 +511,11 @@ impl VerifiedExec {
         self.len
     }
 
-    /// Streams the sealed snapshot in bounded 64 KiB chunks through `bstd::fs` into `on_chunk`
+    /// Streams the sealed snapshot in bounded 64 KiB chunks through `blaze_runtime::fs` into `on_chunk`
     /// (used by tests to verify immutability of the sealed `memfd`).
     pub fn stream_chunks(&self, cx: &Cx, mut on_chunk: impl FnMut(&[u8])) -> Result<(), VerifiedExecError> {
         let reader = RootReader::new(cx)
-            .map_err(|_| VerifiedExecError::Os { call: "bstd::fs root io", errno: blaze_sys::Errno::Io })?;
+            .map_err(|_| VerifiedExecError::Os { call: "blaze_runtime::fs root io", errno: blaze_sys::Errno::Io })?;
         let _ = reader
             .stream_fd(cx, self.fd.fd(), "read (sealed memfd)", |chunk| on_chunk(chunk))
             .map_err(|_| VerifiedExecError::Os { call: "read (sealed memfd)", errno: blaze_sys::Errno::Io })?;
@@ -565,7 +565,7 @@ impl VerifiedExecError {
             | crate::fs::FsKind::TooLong { .. }
             | crate::fs::FsKind::Confined(_)
             | crate::fs::FsKind::NoRootDescriptor
-            | crate::fs::FsKind::TwoContents { .. } => VerifiedExecError::Os { call: "bstd::fs read", errno: blaze_sys::Errno::Io },
+            | crate::fs::FsKind::TwoContents { .. } => VerifiedExecError::Os { call: "blaze_runtime::fs read", errno: blaze_sys::Errno::Io },
         }
     }
 }
@@ -1383,7 +1383,7 @@ impl Outputs {
         self.rows.iter().map(|&(at, end, digest, size)| {
             let bytes = &self.text[at..end];
             // The text was a `RelPath`'s when pushed: valid by construction.
-            let path = RelPath::from_bytes(bytes, u32::MAX).expect("blaze-std hermetic outputs: a row's text was a `RelPath` when pushed");
+            let path = RelPath::from_bytes(bytes, u32::MAX).expect("blaze-runtime hermetic outputs: a row's text was a `RelPath` when pushed");
             Output { path, digest, len: size }
         })
     }

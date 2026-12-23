@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// The names that reach the system, each matched where it starts a path (not inside a longer
-/// name: `bstd::net` is not `std::net`).
+/// name: `blaze_runtime::net` is not `std::net`).
 ///
 /// What this cannot see: a reach through a name imported under another (`use std::io as x`
 /// and `x::stdout()`), through a macro that builds the path, through another crate's function
@@ -134,7 +134,7 @@ fn a_bypass_put_back_is_found() {
     let planted = "fn f() {\n    let _ = std::io::stdout().write_all(b\"x\");\n}\n";
     assert_eq!(bypasses("out.rs", planted), vec![("out.rs".to_owned(), 2, "std::io::stdout")]);
     assert_eq!(bypasses("rt.rs", planted), vec![], "the runtime is a backend");
-    assert_eq!(bypasses("io.rs", "use bstd::net::Net; // std::fs::read\n"), vec![]);
+    assert_eq!(bypasses("io.rs", "use blaze_runtime::net::Net; // std::fs::read\n"), vec![]);
     assert_eq!(bypasses("guest.rs", "let seed = std::random::random(..);\n"), vec![("guest.rs".to_owned(), 1, "std::random")]);
     // The hermetic native port may name blaze-sys and nothing else; its sans-IO core may not.
     let sys = "let t = blaze_sys::macos::timebase();\n";

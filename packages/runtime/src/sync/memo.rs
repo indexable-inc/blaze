@@ -51,12 +51,12 @@
 //! [`MapLock`]; the model tests (`memo/tests.rs`, `--cfg blaze_check`) with blaze-check's mutex,
 //! and plant the three bugs the oracle must catch ([`MemoPlant`]).
 //!
-//! The bound refuses an impure compute at compile time (not run: bstd has `doctest = false`;
+//! The bound refuses an impure compute at compile time (not run: runtime has `doctest = false`;
 //! `memo/tests.rs` proves the same refusal with a probe of the trait):
 //!
 //! ```compile_fail
 //! use core::{alloc::AllocatorClone, cell::Cell};
-//! fn ask<A: AllocatorClone>(memo: &bstd::sync::Memo<u32, u32, A>, seen: &Cell<u32>) {
+//! fn ask<A: AllocatorClone>(memo: &blaze_runtime::sync::Memo<u32, u32, A>, seen: &Cell<u32>) {
 //!     // `seen` is a `Cell`: the closure is not `Immutable`.
 //!     let _ = memo.get_or_compute(1, |key: &u32| { seen.set(seen.get() + 1); *key });
 //! }
@@ -181,8 +181,8 @@ pub enum MemoTryError<E> {
 impl fmt::Display for MemoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MemoError::Full { memo, most } => write!(f, "bstd::sync::Memo {memo}: it keeps at most {most} keys, and this one is new"),
-            MemoError::Refused { memo, why } => write!(f, "bstd::sync::Memo {memo}: its allocator refused: {why}"),
+            MemoError::Full { memo, most } => write!(f, "blaze_runtime::sync::Memo {memo}: it keeps at most {most} keys, and this one is new"),
+            MemoError::Refused { memo, why } => write!(f, "blaze_runtime::sync::Memo {memo}: its allocator refused: {why}"),
         }
     }
 }
@@ -274,7 +274,7 @@ impl<K: Eq, V, A: AllocatorClone> Table<K, V, A> {
             }
             at = (at + 1) & mask;
         }
-        unreachable!("bstd::sync::Memo: a probe found no empty slot in a table kept under three quarters full")
+        unreachable!("blaze_runtime::sync::Memo: a probe found no empty slot in a table kept under three quarters full")
     }
 }
 
@@ -422,7 +422,7 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
                 if let Agree::By(eq) = &self.agree {
                     if !eq(kept, &ours.value) {
                         panic!(
-                            "bstd::sync::Memo {}: two computations of one key gave different values: its compute is not pure",
+                            "blaze_runtime::sync::Memo {}: two computations of one key gave different values: its compute is not pure",
                             self.name
                         );
                     }
@@ -509,7 +509,7 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
         let wanted: *const Entry<K, V> = entry;
         match table.slots.iter().position(|slot| ptr::eq(slot.load(Ordering::Relaxed), wanted)) {
             Some(at) => at,
-            None => unreachable!("bstd::sync::Memo {}: an entry a probe found is in no slot", self.name),
+            None => unreachable!("blaze_runtime::sync::Memo {}: an entry a probe found is in no slot", self.name),
         }
     }
 

@@ -78,17 +78,16 @@ lock = "required"
 # `edition = "blaze-2026.11"` members escalate to errors.
 warnings-as-errors = true
 # Every internal workspace member's shipped code must name no Rust `std` (blaze-cli units.rs
-# `std_look`): a member on `edition = "blaze-2026.11"` (its `std` is bstd), a pure proc macro, or
-# a LIBRARY on a Rust edition (no `[[bin]]`/`src/main.rs`, below bstd or not) whose root says
+# `std_look`): a member on `edition = "blaze-2026.11"`, a pure proc macro, or
+# a LIBRARY on a Rust edition (no `[[bin]]`/`src/main.rs`) whose root says
 # `#![no_std]` and `#![deny(blaze::std_use)]` before any item and opens no non-test
 # `allow(blaze::std_use)` hatch (a `std` feature's bridge keeps a crate here). Its tests may still
 # name Rust's std (`#[cfg(test)] extern crate std;`) until tests of the edition exist (std.md
 # row S5b). Below: the shrinking ratchet of members
-# that meet neither; a new crate not on it is refused by `std-not-bstd`.
-std = "bstd"
+# that meet neither.
 std-allow-rust = [
     "blaze-alloc-count",
-    # Stage-1 bootstrap compiler binary: thin std OS CLI over #![no_std] core (must not depend on bstd/blaze-std).
+    # Stage-1 bootstrap compiler binary: thin std OS CLI over #![no_std] core (must not depend on blaze-runtime).
     "blaze-bstd-convert",
     "blaze-bytes",
     "blaze-check",
@@ -102,7 +101,7 @@ std-allow-rust = [
     "blaze-lir",
     "blaze-manifest",
     "blaze-mem",
-    # Tiny Git-style mux binary: zero-dep std OS exec dispatcher (must not depend on bstd/blaze-std/compiler).
+    # Tiny Git-style mux binary: zero-dep std OS exec dispatcher (must not depend on blaze-runtime/compiler).
     "blaze-own",
     "blaze-pqc",
     "blaze-queue",

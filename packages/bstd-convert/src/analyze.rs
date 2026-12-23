@@ -119,9 +119,9 @@ pub struct StructSmCandidate {
 impl StructSmCandidate {
     pub fn reason(&self) -> &'static str {
         if !self.io_fields.is_empty() && (!self.phase_fields.is_empty() || !self.bool_flag_fields.is_empty()) {
-            "mixes live IO handles with phase/flag state (split into sans-IO core state enum + thin bstd driver)"
+            "mixes live IO handles with phase/flag state (split into sans-IO core state enum + thin runtime driver)"
         } else if !self.io_fields.is_empty() {
-            "holds live IO/clock handles inside a domain struct (separate sans-IO core from bstd driver)"
+            "holds live IO/clock handles inside a domain struct (separate sans-IO core from runtime driver)"
         } else {
             "implicit state machine via multiple bool/Option/phase fields (encode states in one enum)"
         }
@@ -159,10 +159,10 @@ impl ProcMacroPattern {
     pub const fn comptime_recommendation(self) -> &'static str {
         match self {
             Self::FieldReflection => {
-                "rewrite as `const fn` over `core::mem::type_info::Type::of::<T>()` / `bstd::comptime` (eliminates `syn`/`quote`/`proc-macro2`)"
+                "rewrite as `const fn` over `core::mem::type_info::Type::of::<T>()` / `blaze_reflect::comptime` (eliminates `syn`/`quote`/`proc-macro2`)"
             }
             Self::VariantReflection => {
-                "rewrite with `bstd::comptime::TaggedEnum` / `bstd::enum_tags!` or `core::mem::type_info` enum reflection"
+                "rewrite with `blaze_reflect::comptime::TaggedEnum` / `core::mem::type_info` enum reflection"
             }
             Self::AttributeCodegen => {
                 "use `#[blaze::reflect]` and `inline for` over a typed descriptor"
@@ -252,18 +252,18 @@ impl CInteropInfo {
     }
 }
 
-/// Category of bare primitive that should become an explicit `bstd::newtype` (rules 76 & 85).
+/// Category of bare primitive that should become an explicit `blaze_newtype` (rules 76 & 85).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NewtypeKind {
     /// Affine `Offset` + `Len` pair (`Offset + Len -> Offset`, `Offset - Offset -> Len`, `Offset + Offset` forbidden).
     AffineOffsetLen,
-    /// Opaque typed id (`*_id: u32/u64/usize` -> `bstd::id::id!` or `bstd::newtype::newtype! { opaque ... }`).
+    /// Opaque typed id (`*_id: u32/u64/usize` -> `blaze_kit::id!` or `blaze_newtype::newtype! { opaque ... }`).
     TypedId,
-    /// Network port (`port: u16` -> `bstd::newtype::Port`).
+    /// Network port (`port: u16` -> `blaze_newtype::Port`).
     OpaquePort,
     /// Bare time duration (`*_ms` / `*_ns` / `*_us` / `*_secs` -> `core::time::Duration`).
     DurationUnit,
-    /// Bare alignment (`align` / `alignment` -> `bstd::newtype::Alignment`, validated power of two).
+    /// Bare alignment (`align` / `alignment` -> `blaze_newtype::Alignment`, validated power of two).
     AlignmentPow2,
 }
 
@@ -279,7 +279,7 @@ impl NewtypeKind {
     }
 }
 
-/// One primitive-obsession parameter or struct field that should be promoted to a `bstd::newtype`.
+/// One primitive-obsession parameter or struct field that should be promoted to a `blaze_newtype`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewtypeCandidate {
     pub file: String,
@@ -311,7 +311,7 @@ pub struct CrateAnalysis {
     pub deps: Vec<DepEdge>,
     pub std_modules: BTreeMap<String, usize>,
     pub core_only_std_sites: usize,
-    pub bstd_std_sites: usize,
+    pub non_core_std_sites: usize,
     pub alloc_sites: usize,
     pub map_sites: usize,
     pub lock_sites: usize,
@@ -335,20 +335,20 @@ impl CrateAnalysis {
         self.deps.iter().filter(|d| !d.is_workspace_internal)
     }
 
-    /// True if every external normal dependency of this crate is `DirectBstd` (can hit 0 external
+    /// True if every external normal dependency of this crate is `DirectPackage` (can hit 0 external
     /// normal deps automatically!).
     pub fn can_reach_zero_external_deps_direct(&self) -> bool {
         self.external_normal_deps()
-            .all(|d| d.disposition == Some(DepDisposition::DirectBstd))
+            .all(|d| d.disposition == Some(DepDisposition::DirectPackage))
     }
 
-    /// True if every external normal dependency is either `DirectBstd` or `NeedsDecision` (can hit 0
+    /// True if every external normal dependency is either `DirectPackage` or `NeedsDecision` (can hit 0
     /// external deps if the user chooses replacement on decision crates).
     pub fn can_reach_zero_external_deps_with_decisions(&self) -> bool {
         self.external_normal_deps().all(|d| {
             matches!(
                 d.disposition,
-                Some(DepDisposition::DirectBstd | DepDisposition::NeedsDecision)
+                Some(DepDisposition::DirectPackage | DepDisposition::NeedsDecision)
             )
         })
     }
@@ -374,7 +374,7 @@ pub struct WorkspaceAnalysis {
     pub total_proc_macro_crates: usize,
     /// Total crates using C/C++ build scripts or binding generators (`bindgen`/`cc`/`cmake`/`cxx`/`pkg-config`).
     pub total_c_interop_crates: usize,
-    /// Total primitive-obsession sites recommended for `bstd::newtype::newtype!` / `bstd::id::id!`.
+    /// Total primitive-obsession sites recommended for `blaze_newtype::newtype!` / `blaze_kit::id!`.
     pub total_newtype_candidates: usize,
 }
 
@@ -456,7 +456,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
 
         let mut std_modules: BTreeMap<String, usize> = BTreeMap::new();
         let mut core_only_std_sites = 0usize;
-        let mut bstd_std_sites = 0usize;
+        let mut non_core_std_sites = 0usize;
         let mut alloc_sites = 0usize;
         let mut map_sites = 0usize;
         let mut lock_sites = 0usize;
@@ -517,7 +517,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
                     &lines,
                     &mut std_modules,
                     &mut core_only_std_sites,
-                    &mut bstd_std_sites,
+                    &mut non_core_std_sites,
                     &mut alloc_sites,
                     &mut map_sites,
                     &mut lock_sites,
@@ -574,7 +574,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
             deps,
             std_modules,
             core_only_std_sites,
-            bstd_std_sites,
+            non_core_std_sites,
             alloc_sites,
             map_sites,
             lock_sites,
@@ -744,7 +744,7 @@ pub(crate) fn legacy_vector(path: &ast::Path, shadowed: &BTreeSet<String>) -> bo
             return false;
         }
         if !matches!(owner.trim_start_matches("::"),
-            "blaze_own" | "bstd::mem" | "bstd::vec" | "std::vec" | "alloc::vec")
+            "blaze_own" | "std::vec" | "alloc::vec")
         {
             return false;
         }
@@ -772,7 +772,7 @@ fn analyze_rs_file(
     lines: &LineIndex,
     std_modules: &mut BTreeMap<String, usize>,
     core_only_std_sites: &mut usize,
-    bstd_std_sites: &mut usize,
+    non_core_std_sites: &mut usize,
     alloc_sites: &mut usize,
     map_sites: &mut usize,
     lock_sites: &mut usize,
@@ -906,11 +906,11 @@ fn analyze_rs_file(
                     if is_std_core_leaf(mod_name, rest) {
                         *core_only_std_sites = core_only_std_sites.saturating_add(1);
                     } else {
-                        *bstd_std_sites = bstd_std_sites.saturating_add(1);
+                        *non_core_std_sites = non_core_std_sites.saturating_add(1);
                     }
                 }
             } else if compact.starts_with("alloc::") {
-                *bstd_std_sites = bstd_std_sites.saturating_add(1);
+                *non_core_std_sites = non_core_std_sites.saturating_add(1);
             }
 
             // Count prelude allocation / collection / lock sites.
@@ -949,7 +949,7 @@ fn analyze_rs_file(
                             file: file_path.to_owned(),
                             line: lines.at(off),
                             kind: WallKind::ThreadLocal,
-                            detail: "thread_local! static (replace with bstd::workers::Slot or explicit context)".to_owned(),
+                            detail: "thread_local! static (replace with blaze_runtime::workers::Slot or explicit context)".to_owned(),
                         });
                     }
                     _ => {}
@@ -1542,7 +1542,7 @@ fn is_bare_int_type(ty: &str) -> bool {
 }
 
 /// Detect primitive-obsession parameters and struct fields (`offset`+`len` pairs, `*_id`, `port`,
-/// `*_ms`/`*_ns`, `align`) that should become explicit `bstd::newtype::newtype!` / `bstd::id::id!` types.
+/// `*_ms`/`*_ns`, `align`) that should become explicit `blaze_newtype::newtype!` / `blaze_kit::id!` types.
 fn analyze_newtype_candidates_in_file(
     file_path: &str,
     root: &SourceFile,
@@ -1612,9 +1612,9 @@ fn classify_primitive_pairs(
             .map(|&(_, t)| t)
             .unwrap_or("usize");
         let suggestion = if raw_ty == "u32" {
-            "bstd::newtype::{TextOffset, TextLen, TextSpan}".to_owned()
+            "blaze_newtype::{TextOffset, TextLen, TextSpan}".to_owned()
         } else {
-            "bstd::newtype::{ByteOffset, ByteLen, ByteSpan}".to_owned()
+            "blaze_newtype::{ByteOffset, ByteLen, ByteSpan}".to_owned()
         };
         emit(NewtypeCandidate {
             file: file_path.to_owned(),
@@ -1632,9 +1632,9 @@ fn classify_primitive_pairs(
             let mut pascal = String::with_capacity(name.len().min(crate::MAX_INITIAL_CAPACITY));
             write_pascal_id(name, &mut pascal);
             let suggestion = if ty == "u32" {
-                format!("bstd::id::id! {{ pub struct {pascal}; }}")
+                format!("blaze_kit::id! {{ pub struct {pascal}; }}")
             } else {
-                format!("bstd::newtype::newtype! {{ opaque pub struct {pascal}({ty}); }}")
+                format!("blaze_newtype::newtype! {{ opaque pub struct {pascal}({ty}); }}")
             };
             emit(NewtypeCandidate {
                 file: file_path.to_owned(),
@@ -1653,7 +1653,7 @@ fn classify_primitive_pairs(
                 name: name.to_owned(),
                 raw_type: ty.to_owned(),
                 kind: NewtypeKind::OpaquePort,
-                suggestion: "bstd::newtype::Port".to_owned(),
+                suggestion: "blaze_newtype::Port".to_owned(),
             });
         } else if name.ends_with("_ms")
             || name.ends_with("_ns")
@@ -1678,7 +1678,7 @@ fn classify_primitive_pairs(
                 name: name.to_owned(),
                 raw_type: ty.to_owned(),
                 kind: NewtypeKind::AlignmentPow2,
-                suggestion: "bstd::newtype::Alignment".to_owned(),
+                suggestion: "blaze_newtype::Alignment".to_owned(),
             });
         }
     }
