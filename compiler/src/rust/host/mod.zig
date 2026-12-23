@@ -60,8 +60,8 @@ pub const Limits = struct {
     cpu: u64,
     /// Bytes of one written file.
     file: u64 = 64 << 20,
-    /// Seconds of the clock without the time that tools take, and with it. They only end a run that waits for ever: on
-    /// a loaded machine, probes that need one second of the processor took more than five.
+    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run that
+    /// waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
     /// Resident bytes. The worker waits until the Mac has as many.
@@ -85,7 +85,7 @@ pub const Limits = struct {
     pub fn met(l: Limits, a: A, term: std.process.Child.Term) !?S {
         return switch (term) {
             .exited => |code| switch (code) {
-                73 => try std.fmt.allocPrint(a, "the limit of {d} s of the clock ({d} s with its tools)", .{ l.wall, l.all }),
+                73 => try std.fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{ l.wall, l.all }),
                 74 => try std.fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
                 75 => "this Mac had no room for more processes or memory",
                 76 => "the limit of 16 processes",

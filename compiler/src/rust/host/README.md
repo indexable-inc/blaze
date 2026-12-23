@@ -24,8 +24,8 @@ our shims, which only ask the driver, and what it compiled itself: see "Programs
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
-no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work; the clock (60 s) only ends one that
-sleeps for ever, so a loaded machine refuses nothing.
+no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
+nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.

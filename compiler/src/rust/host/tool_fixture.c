@@ -65,6 +65,8 @@ static int common(const char *what, const char *path) {
         while (wait(NULL) > 0) {}
         return 0;
     }
+    if (!strcmp(what, "sleep")) return pause();
+    if (!strcmp(what, "work")) { while (clock() < CLOCKS_PER_SEC * 3) {} return 0; }
     if (!strcmp(what, "grow")) {
         for (int i = 0; i < 4; i++) if (!fork()) {
             setsid();

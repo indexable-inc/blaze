@@ -280,7 +280,10 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
     EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     if (kevent(queue, &ev, 1, NULL, 0, NULL) < 0 && errno != ESRCH) return 71;
     const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    uint64_t before = start, waited = 0;
+    // A second in which the guest used less than a hundredth of a processor, and no tool ran, is one that it waited. The
+    // clock alone would also end a script that a loaded Mac keeps from running.
+    uint64_t second = start, used = 0, idle = 0;
+    int tools = 0;
     int crowded = 0;
     struct sum sum = {0};
     mach_timebase_info_data_t base;
@@ -306,9 +309,15 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
         if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
         if (result < 0 || stopped || getppid() == 1) return 71;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        if (ask && asking(ask)) waited += now - before;
-        before = now;
-        if (now - start - waited > b->wall || now - start > b->all) return 73;
+        if (ask && asking(ask)) tools = 1;
+        if (now - second >= 1000000000) {
+            const uint64_t cpu = sum.cpu / base.denom * base.numer;
+            if (!tools && cpu - used < (now - second) / 100) idle += now - second;
+            second = now;
+            used = cpu;
+            tools = 0;
+        }
+        if (idle > b->wall || now - start > b->all) return 73;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return 71;
     }

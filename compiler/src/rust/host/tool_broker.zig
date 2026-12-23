@@ -539,6 +539,12 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
     small.cpu = 1;
     f.runner.limits = small;
     try testing.expectError(error.HostTimeExceeded, f.child("burn"));
+    // Only the seconds that nothing works in count for this one.
+    small = host.Limits.program;
+    small.wall = 1;
+    f.runner.limits = small;
+    _ = try f.child("work");
+    try testing.expectError(error.HostTimeExceeded, f.child("sleep"));
     f.runner.limits = null;
 
     // As proc macros run.
