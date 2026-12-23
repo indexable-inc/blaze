@@ -728,13 +728,16 @@ pub const Artifact = struct {
     }
 };
 
-pub const Result = struct { a: A, program: ?Artifact = null };
+pub const FunctionRef = mono.FunctionRef;
+
+pub const Result = struct { a: A, function: FunctionRef, program: ?Artifact = null };
 pub fn sampleProgram(a: A, q: anytype, product: *const mono.Product, target: Target) !samples.Program {
     const symbols = try @import("../rust/mono/symbols.zig").of(a, q, product.owners, product.module.functions.items.len);
     return .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
 }
 
 const Optimization = struct {
+    function: ?FunctionRef = null,
     inventory: ?*native.Inventory = null,
     goal: native.Goal,
     counts: ?S = null,
@@ -1262,7 +1265,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var map: S = "";
     var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
-    var optimization = Optimization{ .inventory = if (o.result != null) &inventory else null, .goal = o.goal, .map = if (o.profile_map != null) &map else null };
+    var optimization = Optimization{ .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else null, .goal = o.goal, .map = if (o.profile_map != null) &map else null };
     if (o.profile != null or o.profile_map != null) {
         if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
         if (o.profile) |file| if (!std.mem.eql(u8, file, "none")) {
@@ -1312,12 +1315,16 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var bins: std.ArrayList(usize) = .empty;
     var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
+        if (o.result != null) {
+            if (ownLibrary(&u, l.dir) and std.mem.eql(u8, u.package.dir, l.dir)) try bins.append(a, i);
+            continue;
+        }
         if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
         if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
         starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
-    var entries: []const Def = if (o.tests or o.bin != null) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
+    var entries: []const Def = if (o.result != null or o.tests or o.bin != null) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
     if (bins.items.len == 0 and entries.len == 0) {
         if (o.module) |name| try w.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, l.dir }) else if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
         // As for cargo, a package without tests has passed them.
@@ -1544,7 +1551,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .test_child = child, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .function = optimization.function, .test_child = child, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
@@ -1573,7 +1580,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
     if (refused) |err| {
-        if (entry != null) {
+        if (entry != null or optimization.function != null) {
             try w.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
             if (product.at != Def.none and !product.at.isMade()) if (try db.crates.unkept[product.at.crate].find(db.crates.unkept[product.at.crate].row(product.at).place, null)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });

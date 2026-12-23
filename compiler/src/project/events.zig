@@ -7,7 +7,7 @@ const Json = std.json.Value;
 
 pub const Request = union(enum) {
     Cell: Started,
-    Compile: struct { function: S, target: S },
+    Compile: struct { function: @import("commands.zig").FunctionRef, target: S },
     Run: struct { digest: S },
     Export: struct { digest: S },
     Sample: struct { ask: Ask, cell: u32 },

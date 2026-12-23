@@ -52,7 +52,7 @@ pub const Pipe = struct {
             if (p.publish) |send| try send(p.context.?, try clock.next(id, what)) else try batch.add(what);
         }
         const response = switch (req) {
-            .Compile => |v| p.compile(io, v.function, v.target, &batch),
+            .Compile => |v| p.compile(io, base.options.build.dir, v.function, v.target, &batch),
             .Run => |v| p.run(io, base.options, v.digest, &batch),
             .Export => |v| p.exportImage(v.digest, &batch),
             .Cell, .Sample, .Undo => p.answer(a, io, base, req, &batch),
@@ -62,18 +62,18 @@ pub const Pipe = struct {
         const ns = start.durationTo(Io.Clock.awake.now(io)).nanoseconds;
         return batch.finish(clock, @intCast(@divTrunc(@max(0, ns), 1000)));
     }
-    fn compile(p: *Pipe, io: Io, function: S, triple: S, b: *Batch) !void {
+    fn compile(p: *Pipe, io: Io, base: S, function: commands.FunctionRef, triple: S, b: *Batch) !void {
         const target = executable.Target.parse(triple) orelse return error.InvalidTarget;
-        const dir = try @import("call.zig").entry(b.a, io, function);
+        const dir = try @import("call.zig").entry(b.a, io, base, function);
         var rows: @import("../project/rows.zig").Rows = .{ .a = b.a };
         var log = Io.Writer.Allocating.init(b.a);
-        var result: commands.Result = .{ .a = b.a };
+        var result: commands.Result = .{ .a = b.a, .function = function };
         const status = try commands.buildRows(io, .{ .dir = dir, .stays = true, .target = target, .result = &result }, &log.writer, &rows);
         if (status != 0) {
             if (rows.items.items.len == 0) {
                 const reason = std.mem.trim(u8, log.written(), " \t\r\n");
                 try rows.add(.{
-                    .file = function,
+                    .file = function.path,
                     .code = if (status == 2) "incomplete" else "compile",
                     .message = if (reason.len == 0) "No program was produced" else reason,
                 });
@@ -198,10 +198,12 @@ test "session compiles one entry twice and exports the first image after the sec
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = comptime @import("../rust/live_source.zig").manifest("example") });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "Project { name: \"example\" }" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() {}" });
-    const function = try std.mem.concat(a, u8, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), ".start" });
-    const base: engine.Cell = .{ .text = "", .options = .{ .build = .{} } };
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("pub fn start() {}", &hash, .{});
+    const function: commands.FunctionRef = .{ .path = "example::start", .digest = &std.fmt.bytesToHex(hash, .lower) };
+    const base: engine.Cell = .{ .text = "", .options = .{ .build = .{ .dir = try tmp.dir.realPathFileAlloc(t.io, ".", a) } } };
     var p: Pipe = .{};
     defer p.deinit();
     var first: S = "";
@@ -214,6 +216,10 @@ test "session compiles one entry twice and exports the first image after the sec
         try t.expect(!std.mem.eql(u8, first, info.digest));
         if (first.len == 0) first = info.digest;
     }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let changed = 1; }" });
+    const stale = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    try t.expect(stale[0].what == .Problem);
+    try t.expect(std.mem.find(u8, stale[0].what.Problem.message, "function changed") != null);
     const exported = try p.submit(a, t.io, base, .{ .Export = .{ .digest = first } });
     try t.expectEqualStrings("\x7fELF", exported[0].what.Output.bytes[0..4]);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let n: Option<u32> = 1u32; }" });

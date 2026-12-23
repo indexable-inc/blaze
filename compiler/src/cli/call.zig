@@ -332,22 +332,16 @@ fn directory(a: A, io: Io, target: Target) !S {
     };
 }
 
-/// Check the entry in the requested target's graph, including cfg.
-pub fn entry(a: A, io: Io, path: S) !S {
-    const target = Target.parse(path) orelse return error.InvalidTarget;
-    if (std.mem.findScalar(u8, target.package, 0) != null) return error.InvalidTarget;
-    const dir = try directory(a, io, target);
-    const m = try about(a, io, dir);
-    var cargo: W.Allocating = .init(a);
-    try cargo.writer.writeAll(comptime generated.manifest("blaze-entry") ++ "[dependencies]\n");
-    try dependency(a, &cargo.writer, "target", m.name, dir);
-    const source = try std.fmt.allocPrint(a, "fn main() {{ let entry: fn() = target::{s}; entry(); }}\n", .{target.function});
-    const files = [_]cell.File{
-        .{ .path = "Cargo.toml", .text = cargo.written() },
-        .{ .path = generated.main_file, .text = source },
-    };
-    const key = @import("../store/bundle.zig").keyedDomainHash("function entry", &.{ cargo.written(), source });
-    return cell.publish(a, io, &files, key);
+/// Resolve a qualified function in this project. Only the project chooses directories.
+pub fn entry(a: A, io: Io, base: S, function: commands.FunctionRef) !S {
+    const end = std.mem.find(u8, function.path, "::") orelse return error.InvalidTarget;
+    if (end == 0 or function.digest.len != 64) return error.InvalidTarget;
+    var cache = try @import("../project/package.zig").registry(a, io, null);
+    const location = try graph.locateProject(a, &cache, base) orelse return error.InvalidTarget;
+    const project = try graph.Project.open(a, &cache, location.root);
+    const member = try @import("command_index.zig").find(a, project.members, function.path[0..end]) orelse return error.InvalidTarget;
+    if (member.lib == null) return error.InvalidTarget;
+    return member.dir;
 }
 
 fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
