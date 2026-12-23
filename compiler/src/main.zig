@@ -122,6 +122,7 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 /// One line a command, so that two branches can each add one.
 const help =
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
+    "blaze lock [DIR]\n" ++
     "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
     pkgs_usage ++ "\n" ++
     run_usage ++ "\n  LIST = none or a comma-separated subset of files,network,clock,environment,process,random\n" ++
@@ -149,6 +150,19 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
+    if (eq(cmd, "lock")) {
+        if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze lock [DIR]", .{});
+        const dir = try std.Io.Dir.cwd().realPathFileAlloc(io, if (args.len == 0) "." else args[0], a);
+        var cache = try @import("project/package.zig").registry(a, io, null);
+        const result = @import("rust/package/mod.zig").updateLock(a, &cache, dir);
+        if (cache.note.len != 0) try stderr.print("{s}\n", .{cache.note});
+        result catch |err| {
+            if (cache.clash.len == 0) return err;
+            try stderr.print("{s}\n", .{cache.clash});
+            return 1;
+        };
+        return 0;
+    }
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
         const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, false);
