@@ -668,37 +668,70 @@ test "rust.safety a function that became unsafe in 2024 is called as before by o
     try each(.rust2024, &.{.{ src ++ "#[blaze::nopanic] fn f() { late() }", "needs_unsafe" }});
 }
 
+// The square of a number leaves 0 or 1 when divided by 4. That is true of every input, but the proof knows only
+// that a mask of 3 gives at most 3.
+const tried = "fn small(n: u32) -> u32 { let x = n & 255; (x * x) & 3 }";
+const panicking =
+    \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    \\
+;
+
 test "rust.contracts slot transfer requires a proved direction" {
-    const caller =
-        \\fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }
-        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
-    ;
+    const caller = "#[blaze::nopanic] fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }" ++ panicking;
     try each(.blaze, &.{
         .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { n }", null },
+        .{ caller ++ "#[blaze::ensures(|out| n <= *out)] fn resize(n: usize) -> usize { n }", null },
         .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
         .{ caller ++ "#[blaze::ensures(|out| *out <= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
     });
 }
 
 test "rust.contracts only a proved return bound removes caller arithmetic checks" {
-    const caller =
-        \\fn caller(n: u8) -> u8 { small(n) + 1 }
-        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
-    ;
+    const caller = "#[blaze::nopanic] fn caller(n: u32) -> u32 { small(n) + 4294967294 }" ++ panicking;
     try each(.blaze, &.{
-        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n % 10 }", null },
-        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n }", "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 2)] fn small(n: u32) -> u32 { n % 2 }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 2)] fn small(n: u32) -> u32 { n }", "arithmetic_may_overflow" },
+        .{ caller ++ tried, "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 2)] " ++ tried, "arithmetic_may_overflow" },
     });
 }
 
-test "rust.contracts a tested return bound leaves caller overflow possible" {
-    const caller =
-        \\fn caller(n: i32) -> i32 { small(n) + 1 }
-        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
-    ;
-    const callee = "fn small(n: i32) -> i32 { if n == 0 { 1 } else { 2 } }";
+test "rust.contracts the proof of subscripts proves a condition, and its caller needs no guard" {
+    const caller = "#[blaze::nopanic] fn caller(t: &[u8; 16], x: u64) -> u8 { t[low(x)] }" ++ panicking;
+    const outside = "index_may_be_outside";
     try each(.blaze, &.{
-        .{ caller ++ callee, "arithmetic_may_overflow" },
-        .{ caller ++ "#[blaze::ensures(|out| *out < 3)] " ++ callee, "arithmetic_may_overflow" },
+        // A cast, a loop, and both parts of `&&`.
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { let mut n = 0usize; let mut y = x; while y != 0 && n < 15 { y = y / 16; n += 1; } n }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { let mut n = 0usize; let mut y = x; while y != 0 && n < 16 { y = y / 16; n += 1; } n }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { let mut n = 0usize; let mut y = x; while y != 0 && n < 15 { y = y / 16; n += 2; } n }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out >= 1 && *out < 16)] fn low(x: u64) -> usize { (x & 7) as usize + 1 }", null },
+        .{ caller ++ "#[blaze::requires(x < 16)] #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { x as usize }", null },
+        // Either part of `||` may be the true one.
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16 || *out < 99)] fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 17)] fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        // Nobody says it, or it is not so.
+        .{ caller ++ "fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 31) as usize }", outside },
+        // A condition that can stop the program is not dropped.
+        .{ caller ++ "#[blaze::ensures(|out| { let k = x + 1; k > 0 } && *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        // The implementation at the call may be another.
+        .{ "#[blaze::nopanic] fn caller<L: Low>(t: &[u8; 16], x: u64) -> u8 { t[L::low(x)] } trait Low { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } }" ++ panicking, outside },
+        .{ "struct Mask; impl Mask { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } } #[blaze::nopanic] fn caller(t: &[u8; 16], x: u64) -> u8 { t[Mask::low(x)] }" ++ panicking, null },
+    });
+}
+
+test "rust.contracts a condition on two values is proved from their order" {
+    const head = panicking;
+    const outside = "index_may_be_outside";
+    const first = "#[blaze::nopanic] fn caller(s: &[u8], i: usize) -> u8 { let n = cut(s, i); if n > 0 { s[n - 1] } else { 0 } }";
+    try each(.blaze, &.{
+        .{ head ++ first ++ "#[blaze::ensures(|out| *out <= s.len())] fn cut(s: &[u8], i: usize) -> usize { if i < s.len() { i } else { s.len() } }", null },
+        .{ head ++ first ++ "#[blaze::ensures(|out| s.len() >= *out)] fn cut(s: &[u8], i: usize) -> usize { let mut k = 0; while k < s.len() && s[k] == 32 { k += 1; } k }", null },
+        .{ head ++ first ++ "#[blaze::ensures(|out| *out <= s.len())] fn cut(s: &[u8], i: usize) -> usize { if i <= s.len() { i } else { i } }", outside },
+        .{ head ++ first ++ "fn cut(s: &[u8], i: usize) -> usize { if i < s.len() { i } else { s.len() } }", outside },
+        // The length is that of the slice at the call, not of another one.
+        .{ head ++ "#[blaze::nopanic] fn caller(s: &[u8], r: &[u8], i: usize) -> u8 { let n = cut(r, i); if n > 0 { s[n - 1] } else { 0 } } #[blaze::ensures(|out| *out <= s.len())] fn cut(s: &[u8], i: usize) -> usize { if i < s.len() { i } else { s.len() } }", outside },
+        .{ head ++ "#[blaze::nopanic] fn caller(s: &[u8], i: usize) -> u8 { let n = cut(s, i); if n > 0 { s[n - 1] } else { 0 } } #[blaze::ensures(|out| *out <= s.len())] fn cut(mut s: &[u8], i: usize) -> usize { let n = s.len(); s = &[]; n }", outside },
     });
 }

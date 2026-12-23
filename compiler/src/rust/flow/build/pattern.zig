@@ -822,32 +822,34 @@ const Matched = struct {
 
     /// Tests `p` in the current block.
     fn decide(s: anytype, subject: Subject, p: hir.Pat, no: g.Block) anyerror!Matched {
-        var entries: @import("std").ArrayList(g.Block) = .empty;
-        try entries.append(s.a, try s.block());
+        // Counted before any block is made: one that nothing ends is not a block.
+        var count: usize = 1;
         if (binds(s, p)) {
             var ways: Ways = .{ .guard = false };
             _ = try ways.choose(s, p);
             while (ways.next()) {
                 _ = try ways.choose(s, p);
-                try entries.append(s.a, try s.block());
-                if (ways.count > most) break;
+                count += 1;
+                if (count > most) break;
             }
             forget(s, p);
-            if (ways.count > most) entries.shrinkRetainingCapacity(1);
+            if (count > most) count = 1;
         }
-        if (entries.items.len == 1) {
-            try subject.decide(s, p, entries.items[0], no, 0);
-            return .{ .entries = entries.items };
+        const entries = try s.a.alloc(g.Block, count);
+        for (entries) |*enter| enter.* = try s.block();
+        if (count == 1) {
+            try subject.decide(s, p, entries[0], no, 0);
+            return .{ .entries = entries };
         }
         var ways: Ways = .{ .guard = false };
-        for (entries.items, 1..) |enter, n| {
+        for (entries, 1..) |enter, n| {
             _ = try ways.choose(s, p);
             const miss = if (ways.next()) try s.block() else no;
             try subject.decide(s, p, enter, miss, 0);
-            if (n != entries.items.len) s.start(miss);
+            if (n != count) s.start(miss);
         }
         forget(s, p);
-        return .{ .entries = entries.items };
+        return .{ .entries = entries };
     }
 
     /// Goes on where `p` has matched, with what it binds.

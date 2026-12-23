@@ -31,6 +31,6 @@ pub const Finding = struct {
     }
 };
 
-/// A proved comparison of the returned scalar with a literal or an input. Never
+/// A proved comparison of the returned scalar with a literal, an input or the length of an input. Never
 /// export a test result, nor a comparison through a user-defined operator.
-pub const Bound = struct { op: h.Op, number: u128 = 0, input: ?u32 = null };
+pub const Bound = struct { op: h.Op, number: u128 = 0, input: ?u32 = null, length: bool = false };

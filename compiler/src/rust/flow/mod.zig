@@ -36,6 +36,23 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     return observed(a, ts, q, cache, h, t, declared, edition, checks, children, part, null);
 }
 
+/// Tells which conditions on the result the body proves, by the walk that proves its subscripts. Every condition is
+/// in the graph, and none of them counts as proved before.
+pub fn clauses(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition) ![]const safe.Clause {
+    if (t.faults.len != 0) return error.GapFaultedBody;
+    if (taskOf(h, t) != null or !safe.proves(q, h.owner, edition)) return &.{};
+    var cache: Cache = .{};
+    var walk = try Reveal.of(a, ts, t);
+    const output = try walk.erased(declared);
+    var facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output, .clauses);
+    var list: std.ArrayList(safe.Clause) = .empty;
+    facts.clauses = &list;
+    const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, @import("../body/written.zig").overflows(q, h.owner), facts);
+    var seen: Observations = .{ .want_checks = false, .want_ranges = false, .clauses = list.items };
+    _ = try safe.guard(a, ts, q, h.owner, edition, &b, &seen);
+    return list.items;
+}
+
 pub const Observations = safe.Observations;
 pub const proves = safe.proves;
 

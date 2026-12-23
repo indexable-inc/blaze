@@ -30,12 +30,14 @@ pub const Part = enum {
     whole,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
+    /// The graph with every condition of the contracts in it, to see which the body proves.
+    clauses,
 
     // Substitution can introduce downstream types. Use the same visibility
     // for their ownership facts and the loans of their teardown calls.
     pub fn tableFor(part: Part, a: std.mem.Allocator, ts: ty.Types, owner: ids.Def) types.infer.Table {
         var table = switch (part) {
-            .whole => types.infer.Table.init(a, ts, owner.owner()),
+            .whole, .clauses => types.infer.Table.init(a, ts, owner.owner()),
             .instance => types.infer.Table.codegen(a, ts),
         };
         table.erased = true;
@@ -48,6 +50,8 @@ pub const Facts = struct {
     contexts: Destructors = .empty,
     contracts: @import("../contracts.zig").Answer = .{},
     contract_panic: ?ids.Def = null,
+    /// Where each condition on the result is in the graph, for who asks.
+    clauses: ?*std.ArrayList(@import("../range/prove.zig").Clause) = null,
     contract_message: ids.Symbol = .empty,
     cache: ?*types.solve.Cache = null,
     endings: IdMap(ty.Ty, Ending) = .empty,
@@ -611,7 +615,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
     var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
     if (comptime @TypeOf(q) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
-        if (h.hasContracts()) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
+        if (h.hasContracts() and part != .clauses) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
     }
     for (h.contracts, 0..) |clause, index| if (clause.native and !facts.contracts.proved(index)) {
         facts.contract_panic = q.lang(.panic);
