@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..67f2362546942803645941d1ed5d192af6ea3718
+index 0000000000000000000000000000000000000000..8783c3dcbe45f3cc83a2abe8669423b00a7926a4
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+a48021be01c8b03580d4f0f56c51fa926efd6ab719e3c73ff2402a91d5baf94f
++559e780f6bd4db030264aed367780a0b3ca772816247f1a6d73be2d3e7453762
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -515,18 +515,43 @@ index 4974f62f15bcd89e391716f51b1b256afb86cbeb..cc0da5ac3671a6299d87370ee8b18288
  pub mod marker;
  pub mod ops;
 diff --git a/core/src/mem/manually_drop.rs b/core/src/mem/manually_drop.rs
-index 3fb844c7c2927876ad082f2ba904e51d520a0f1e..3a5ed5e0eac3e8c46b29f0872a39b69c32274936 100644
+index 3fb844c7c2927876ad082f2ba904e51d520a0f1e..572ee708de6cd707f7ec9db919e3f12a8fa14025 100644
 --- a/core/src/mem/manually_drop.rs
 +++ b/core/src/mem/manually_drop.rs
 @@ -154,6 +154,8 @@ use crate::ptr;
  #[repr(transparent)]
  #[rustc_pub_transparent]
  pub struct ManuallyDrop<T: ?Sized> {
-+    // Whoever holds the wrapper ends the value, so nobody owes it.
++    // `take` and `drop` end the value through a borrow, so a `Drop` around the wrapper can answer for it.
 +    #[blaze::consumes]
      value: T,
  }
  
+diff --git a/core/src/mem/mod.rs b/core/src/mem/mod.rs
+index a22e52f3a3bc72edbdeaa526f3a45f4d0c7a49d7..6f0f8d6e612748e8047c38f2845cc93d2e8f2c6c 100644
+--- a/core/src/mem/mod.rs
++++ b/core/src/mem/mod.rs
+@@ -192,6 +192,20 @@ pub const fn forget<T>(t: T) {
+     let _ = ManuallyDrop::new(t);
+ }
+ 
++/// Gives up a value that must be used up. [`forget`] does so for every other value, in safe code.
++///
++/// # Safety
++///
++/// Nothing may still count on the end of `value`: what it holds is never given back.
++#[inline]
++#[stable(feature = "blaze_linear", since = "1.0.0")]
++pub const unsafe fn abandon<T>(value: T) {
++    const unsafe fn given_up<T>(_: &mut ManuallyDrop<T>) {}
++    let mut value = ManuallyDrop::new(value);
++    // SAFETY: the caller gives the value up, and this body has the only borrow.
++    unsafe { given_up(&mut value) }
++}
++
+ /// Like [`forget`], but also accepts unsized values.
+ ///
+ /// While Rust does not permit unsized locals since its removal in [#111942] it is
 diff --git a/core/src/num/arbitrary.rs b/core/src/num/arbitrary.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a60b45801a
