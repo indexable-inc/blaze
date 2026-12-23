@@ -74,6 +74,7 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     var trusted = ~allowed & limit(attrs.checked);
     const node = q.node(d);
     if (node == .item_fn) {
+        if (node.item_fn.flags.pure) allowed = 0;
         const range = node.item_fn.effects;
         if (range.start != range.end) {
             const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);

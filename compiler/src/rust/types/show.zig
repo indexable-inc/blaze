@@ -112,6 +112,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         },
         .sig => |x| {
             const all = ts.items(x.tys);
+            if (x.flags.pure) try w.writeAll("pure ");
             try w.writeAll("fn(");
             try list(w, ts, q, all[0 .. all.len - 1], n);
             try w.writeByte(')');

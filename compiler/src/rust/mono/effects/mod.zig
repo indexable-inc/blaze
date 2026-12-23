@@ -13,6 +13,8 @@ const Sink = struct {
     ts: @import("../../types/ty.zig").Types,
     drops: *const ends.Table,
     edges: std.ArrayList(u32) = .empty,
+    // Taking an address constrains its target without making it a call edge.
+    pure: std.ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
     fn of(queue: anytype) Sink {
@@ -38,6 +40,19 @@ const Sink = struct {
             .trivial => {},
             .item => |t| try self.call(.{ .constant = .{ .ty = t, .value = .zero_sized } }),
         }
+    }
+    fn purePointer(self: *Sink, t: @import("../../types/ty.zig").Ty) bool {
+        return self.ts.tag(t) == .fn_ptr and self.ts.field(self.ts.field(t, .fn_ptr, .sig), .sig, .flags).pure;
+    }
+    pub fn reify(self: *Sink, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) !void {
+        if (!self.purePointer(c.ty)) return;
+        const key = try g.operandType(self.ts, b.locals, b.projections, c.value);
+        const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
+        try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
+    }
+    pub fn invoke(self: *Sink, b: *const g.Body, op: g.Operand) !void {
+        if (self.purePointer(try g.operandType(self.ts, b.locals, b.projections, op))) return;
+        try self.call(op);
     }
     pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.unknown();
@@ -73,10 +88,10 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
 }
 
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
-pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row } {
+pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, pure: []const u32, bits: row.Row } {
     var sink = Sink.of(queue);
     try sink.body(queue.workOf(i));
-    return .{ .edges = sink.edges.items, .bits = sink.bits };
+    return .{ .edges = sink.edges.items, .pure = sink.pure.items, .bits = sink.bits };
 }
 
 pub fn check(queue: anytype) !void {
@@ -123,6 +138,10 @@ pub fn check(queue: anytype) !void {
         } else {
             if (queue.workOf(i).linked) |linked| {
                 sink.bits |= linked.code.?.effects;
+                for (linked.code.?.pure) |need| {
+                    const p = linked.numbers[need];
+                    try sink.pure.append(a, if (p.foreign) sink.jobs + p.number else p.number);
+                }
                 for (linked.code.?.calls) |need| {
                     const p = linked.numbers[need];
                     try sink.edges.append(a, if (p.foreign) sink.jobs + p.number else p.number);
@@ -139,12 +158,13 @@ pub fn check(queue: anytype) !void {
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;
+    for (sink.pure.items) |target| allowed[target] = 0;
     const rows = try graph.settleMasked(row.Row, a, starts, sink.edges.items, local, row.cycle, trusted);
     queue.out.effects = rows[0..jobs.len];
     for (rows, allowed, 0..) |actual, limit, i| {
         const forbidden = actual & ~limit;
         if (forbidden == 0) continue;
-        queue.out.at = queue.ts.get(jobs[i].key).fn_def.def;
+        queue.out.at = if (i < jobs.len) queue.ts.get(jobs[i].key).fn_def.def else queue.foreign.items[i - jobs.len];
         const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
         const path = try graph.witness(a, starts, sink.edges.items, local, rows, @intCast(i), row.bit(effect));
         var msg: std.ArrayList(u8) = .empty;

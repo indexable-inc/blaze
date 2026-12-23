@@ -20,7 +20,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Arbitrary integers | `u1` through `u128`, `5u3`, in every edition | names, items, body, layout; code refuses them | [rust.ext_types integer literals and shadowing](tests/body/integers.zig) |
 | Plain data and zero bytes | `impl Plain for H {}`, `impl Zeroable for H {}` for the traits marked `#[lang = "plain_data"]` and `#[lang = "zeroable"]`, every edition: the impl is safe to write because the layout proves it, or refuses it at the field at fault. Every field has to implement the trait too. A generic struct is plain data only when its fields are all one type; a generic enum is never proved zeroable. A cast between two types is library code over these traits; `TransmuteFrom` is not answered | items, body, flow, code | [rust.ext_safe the layout proves plain data and zero bytes](tests/safe.zig) |
 | Packed bits | `#[blaze::bits]` | pending | — |
-| Capability parameters | `fn f() using a: A {}`, every edition; a call takes the value from its scope by type, and as a value (`fn(&A)`) the function shows the parameter | syntax, names, items, body, flow, code | [rust.ext_types a using parameter runs with the value in scope](tests/body/given.zig) |
+| Capability parameters | `fn f() using a: A {}`, every edition; a call takes the value from its scope by type, and as a value (`fn(&A)`) the function shows the parameter. Either side of `where` | syntax, names, items, body, flow, code | [rust.ext_types a using parameter runs with the value in scope](tests/body/given.zig) |
 | Capability bindings | `with a = value { f() }`, every edition; two values of one type in one scope are refused | syntax, names, body, flow, code | [rust.ext_types a using parameter comes from its scope or is refused](tests/body/given.zig) |
 | Named implementations | `impl W: Trait for T {}`; impls of one name in one scope form one witness, and supertraits must be written out, not derived | syntax, names, items, body | [rust.ext_types named impls are refused by name](tests/witness.zig) |
 | Witness types | `T via W`; inherent methods and fields need a conversion to `T` first | syntax, names, items, body, flow, code; a trait object made from one is refused (`GapWitnessObject`) | [rust.ext_types a witness runs its own impl](tests/witness.zig) |
@@ -55,6 +55,8 @@ applicable stages work and link the exact Zig test name to its file.
 | Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses](tests/effects.zig) |
 | Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses](tests/effects.zig) |
 | Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses](tests/effects.zig) |
+| Empty effect row | `pure fn(&T) -> U`, also on declarations. A pointer widens to `fn`. Constant reification refused. | syntax, types, instance check | [rust.ext_effects pure pointers check targets and widen only to ordinary pointers](tests/effects.zig) |
+| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic` | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses](tests/effects.zig) |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Caching | `#[blaze::cache]` | pending | — |

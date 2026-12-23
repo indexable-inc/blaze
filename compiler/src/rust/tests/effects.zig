@@ -126,3 +126,41 @@ test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
     try std.testing.expectEqualSlices(row.Row, &.{ panic | alloc | row.cycle, alloc | row.cycle, panic | alloc | row.cycle, panic | alloc }, rows);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, try graph.witness(a, &starts, &edges, &local, rows, 0, panic));
 }
+
+test "rust.ext_effects pure pointers check targets and widen only to ordinary pointers" {
+    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+        "#[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} " ++
+        "fn apply(p:pure fn()->i32)->i32 / {} {p()} fn three()->i32{3} ";
+    const Outcome = enum { accepted, effect, mismatch };
+    for ([_]struct { []const u8, Outcome }{
+        .{ entry ++ "/ {} {apply(three)}", .accepted },
+        .{ entry ++ "/ {} {apply(||3)}", .accepted },
+        .{ "pure fn id(x:&i32)->i32{*x} type P<T> = pure fn(&T)->T; " ++ entry ++ "/ {} {let p:P<i32> = id; p(&3)}", .accepted },
+        .{ entry ++ "/ {} {let p:pure fn()->i32=three; let _q:fn()->i32=p; 3}", .accepted },
+        .{ entry ++ "/ {} {let p:pure fn()->i32=three; let q:fn()->i32=three; let _r=if true {p} else {q}; 3}", .accepted },
+        .{ entry ++ "{let p:fn()->i32=three; apply(p)}", .mismatch },
+        .{ "fn spin()->i32{loop{}} " ++ entry ++ "{apply(spin)}", .effect },
+        .{ "fn spin()->i32{loop{}} " ++ entry ++ "{apply(||spin())}", .effect },
+        .{ "pure fn spin()->i32{loop{}} " ++ entry ++ "{spin()}", .effect },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const src = try std.mem.concat(a, u8, &.{ prelude, case[0] });
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        const result = rust.compile.singleEdition(a, src, null, &out, .blaze);
+        switch (case[1]) {
+            .accepted => try result,
+            .effect => {
+                try std.testing.expectError(error.EffectViolation, result);
+                try std.testing.expect(std.mem.startsWith(u8, out.fault.?, "Forbidden effect diverge"));
+            },
+            .mismatch => {
+                if (result) |_| return error.Accepted else |err| {
+                    if (!std.mem.startsWith(u8, out.fault orelse "", "mismatched_types")) return err;
+                }
+            },
+        }
+    }
+}

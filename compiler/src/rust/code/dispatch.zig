@@ -78,6 +78,8 @@ pub const Functions = struct {
             },
         };
         if (frame.ts.tag(item) != .fn_def or frame.ts.tag(dst.t) != .fn_ptr) return error.GapFunctionItem;
+        // A constant address escapes without a reification site in the instance graph.
+        if (frame.ts.field(frame.ts.field(dst.t, .fn_ptr, .sig), .sig, .flags).pure) return error.GapConstPureFunctionPointer;
         try frame.mem.writePointer(dst.address, dst.by(8), try f.address(frame, item));
     }
     pub fn address(f: *Functions, frame: *eval.Frame, item: ty.Ty) !memory.Pointer {
