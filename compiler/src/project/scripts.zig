@@ -210,7 +210,8 @@ pub const Command = struct {
             }
 
             pub fn refused(s: @This(), index: usize, err: anyerror) !void {
-                if (err == error.MissingHostTranscript) return;
+                // `Live` runs either again.
+                if (err == error.MissingHostTranscript or err == error.ChangedHostOutput) return;
                 try s.w.print("the stored output of {s} is refused\n", .{s.units[index].root});
                 return err;
             }
