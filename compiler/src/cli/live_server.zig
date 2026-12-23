@@ -79,7 +79,7 @@ const Request = struct {
 };
 
 const endpoint = "live.sock";
-extern "c" fn pthread_fchdir_np(fd: c_int) c_int;
+const pthread_fchdir_np = @import("../fast/os_fast.zig").pthread_fchdir_np;
 
 fn socket() !c_int {
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
@@ -106,6 +106,7 @@ fn connect(dir: Io.Dir, io: Io) !?c_int {
     errdefer _ = c.close(fd);
     const status = try address(dir, fd, false);
     if (status == .SUCCESS) return fd;
+    if (status == .ACCES or status == .PERM) return error.LiveUnavailable;
     if (status == .CONNREFUSED) {
         try dir.deleteFile(io, endpoint);
     } else if (status != .NOENT) return error.SessionConnect;
