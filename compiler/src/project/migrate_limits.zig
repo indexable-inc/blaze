@@ -32,8 +32,16 @@ const File = struct {
     fn parse(a: A, bytes: S) !File {
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
-        const view = try tt.lex(a, syms, bytes, .blaze2027);
-        const parsed = try @import("../rust/syntax/parse.zig").parseFull(a, &view.tokens);
+        // Migration starts in the source dialect. Older packages can still
+        // have reference receivers and unnamed unsafe blocks.
+        const parser = @import("../rust/syntax/parse.zig");
+        var view = try tt.lex(a, syms, bytes, .blaze2027);
+        var parsed = try parser.parseFull(a, &view.tokens);
+        for ([_]@import("../rust/ids.zig").Edition{ .rust2024, .blaze }) |edition| {
+            if (parsed.tree.faults().len == 0 and parsed.tree.tag(.none) == .root) break;
+            view = try tt.lex(a, syms, bytes, edition);
+            parsed = try parser.parseFull(a, &view.tokens);
+        }
         const t = &parsed.tree;
         if (t.faults().len != 0 or t.tag(.none) != .root) return error.InvalidSourceEdit;
         var f: File = .{ .view = view, .tree = t.*, .functions = &.{}, .defaults = 0, .closed = true };
@@ -228,4 +236,6 @@ test "migration preserves every checked and trusted effect including exceptions"
     const result = try migrate(arena.allocator(), source);
     try std.testing.expect(std.mem.startsWith(u8, result, "#![blaze::limit(alloc)]"));
     try std.testing.expect(std.mem.indexOf(u8, result, "#[blaze::may(alloc)]") != null);
+    const method = try migrate(arena.allocator(), "impl T {\n    #[blaze::noalloc]\n    fn get(&self) {}\n}\n");
+    try std.testing.expectEqualStrings("#![blaze::limit(alloc)]\nimpl T {\n    fn get(&self) {}\n}\n", method);
 }
