@@ -29,6 +29,8 @@ pub enum Error<S: State> {
     WrongName, Exhausted, Delivery, Allocation(own::AllocFailure),
 }
 
+/// Must be deterministic and free of external effects on every rerun.
+/// A stored function pointer cannot express an allocation-only effect row.
 pub type Body<'a,S> = fn(&mut Tx<'a,S>, <S as State>::Input) -> Result<(), Error<S>>;
 
 #[derive(Clone, Copy)]
@@ -278,7 +280,8 @@ impl<'a, S: State + 'a> Record<'a,S> {
             Err(Conflict::Changed(_)) => {
                 let f = self.body.ok_or(Error::Dependent(0))?;
                 let mut fresh = Self::run(self.tx.steps.arena(), self.owner, base, state, f, self.input)?;
-                fresh.retried = true; return Ok(fresh);
+                fresh.retried = true;
+                return Ok(fresh);
             }
         }
         Ok(self)
@@ -293,7 +296,6 @@ pub struct Name<'a, S: State + 'a> {
     head: S,
     revision: u64,
     journal: Map<'a,usize,Record<'a,S>>,
-    len: usize,
     parent: Option<(u64, u64)>,
     blocked: Option<Blocked<S>>,
     cursor: (usize, usize),
@@ -301,7 +303,7 @@ pub struct Name<'a, S: State + 'a> {
 
 impl<'a, S: State + 'a> Name<'a,S> {
     pub fn new(id: u64, initial: S, arena: own::Arena<'a>) -> Self {
-        Self { id, initial, head: initial, revision: 0, journal: Map::new(arena), len: 0,
+        Self { id, initial, head: initial, revision: 0, journal: Map::new(arena),
             parent: None, blocked: None, cursor: (0, 0) }
     }
 
@@ -314,10 +316,9 @@ impl<'a, S: State + 'a> Name<'a,S> {
 
     fn append(mut self, record: Record<'a,S>) -> Result<usize, Error<S>> {
         let next = self.revision.checked_add(1).ok_or(Error::Exhausted)?;
-        let index = self.len;
+        let index = self.journal.len();
         self.journal.insert(index, record).map_err(Error::Allocation)?;
         self.head = record.read();
-        self.len += 1;
         self.revision = next;
         Ok(index)
     }
@@ -327,7 +328,8 @@ impl<'a, S: State + 'a> Name<'a,S> {
     pub fn commit(mut self, record: Record<'a,S>) -> Result<usize, Error<S>> {
         if record.owner != self.id { return Err(Error::WrongName); }
         if record.base == self.revision { return self.append(record); }
-        let mut pending = record; let ready = pending.refresh(self.revision, self.head)?;
+        let mut pending = record;
+        let ready = pending.refresh(self.revision, self.head)?;
         self.append(ready)
     }
 
@@ -344,7 +346,7 @@ impl<'a, S: State + 'a> Name<'a,S> {
         let mut state = if index == 0 { self.initial } else {
             self.journal.get(index - 1).ok_or(Error::Missing)?.read()
         };
-        for i in index + 1..self.len {
+        for i in index + 1..self.journal.len() {
             let mut later = self.journal.get(i).ok_or(Error::Missing)?;
             let next = later.tx.replay(state).map_err(|e| match e { Conflict::Changed(_) => Error::Dependent(i), Conflict::Storage(a) => Error::Allocation(a) })?;
             let mut check = later.tx;
@@ -353,7 +355,7 @@ impl<'a, S: State + 'a> Name<'a,S> {
             state = next;
         }
         let mut tx = Tx::new(self.head, self.journal.arena());
-        if (0..record.tx.steps.len()).any(|i| record.mail(i).is_some()) { return Err(Error::Delivery); }
+        if !record.tx.mail.is_empty() { return Err(Error::Delivery); }
         for k in record.tx.keys() { tx.put(k, state.get(k))?; }
         let tx = tx.trace;
         tx.check(&self.head)?;
@@ -393,18 +395,19 @@ impl<'a, S: State + 'a> Name<'a,S> {
     pub fn follow(mut self, parent: &Name<'a,S>)
         -> Result<usize, Error<S>>
     {
-        let parent_link = self.parent; let Some((id, since)) = parent_link else { return Ok(0) };
+        let parent_link = self.parent;
+        let Some((id, since)) = parent_link else { return Ok(0) };
         if parent.id != id || parent.revision < since { return Err(Error::WrongName); }
         if parent.revision == since { return Ok(0); }
 
         let result = self.advance(parent.head, id, since, parent.revision,
-            parent.len.checked_sub(1).and_then(|i| parent.log().get(i)).map(|r| r.input));
+            parent.journal.len().checked_sub(1).and_then(|i| parent.log().get(i)).map(|r| r.input));
         if result.is_ok() || parent.revision - since <= 1 { return result; }
         let Ok(count) = usize::try_from(parent.revision - since) else { return result };
-        let Some(start) = parent.len.checked_sub(count) else { return result };
+        let Some(start) = parent.journal.len().checked_sub(count) else { return result };
         let mut runs = 0usize;
         let mut prior = since;
-        for i in start..parent.len {
+        for i in start..parent.journal.len() {
             let r = parent.log().get(i).ok_or(Error::Missing)?;
             if r.base != prior { return result; }
             let n = self.advance(r.read(), id, prior, prior + 1, Some(r.input))?;
@@ -421,12 +424,12 @@ impl<'a, S: State + 'a> Name<'a,S> {
         let mut state = root;
         let mut runs = 0;
         let mut scratch = Map::new(self.journal.arena());
-        for i in 0..self.len {
+        for i in 0..self.journal.len() {
             let mut old = self.journal.get(i).ok_or(Error::Missing)?;
             let attempt = old.refresh(self.revision, state).and_then(|r| {
                 // A branch may already have sent this number. Replay must
                 // preserve both the payload and its slot, even before ack.
-                if (0..old.tx.steps.len().max(r.tx.steps.len())).any(|j| old.mail(j) != r.mail(j)) { return Err(Error::Delivery); }
+                if !old.tx.mail.iter().eq(r.tx.mail.iter()) { return Err(Error::Delivery); }
                 Ok(r)
             });
             match attempt {
@@ -436,7 +439,11 @@ impl<'a, S: State + 'a> Name<'a,S> {
                     scratch.insert(i, r).map_err(Error::Allocation)?;
                 }
                 Err(reason) => {
-                    self.blocked = Some(Blocked { transaction: i, read: match old.tx.replay(state) { Err(Conflict::Changed(r)) => Some(r), Err(Conflict::Storage(_)) | Ok(_) => None },
+                    let read = match old.tx.replay(state) {
+                        Err(Conflict::Changed(r)) => Some(r),
+                        Err(Conflict::Storage(_)) | Ok(_) => None,
+                    };
+                    self.blocked = Some(Blocked { transaction: i, read,
                         parent: id, since, changed_at: revision, change, reason });
                     return Err(reason);
                 }
@@ -469,8 +476,9 @@ impl<'a, S: State + 'a> Name<'a,S> {
     /// Poll only the durable image. The next poll repeats this number
     /// until its acknowledgement is durable too.
     pub fn pending(self) -> Option<(Number, S::Mail)> {
-        let mut i = self.cursor.0; let mut j = self.cursor.1;
-        while i < self.len {
+        let mut i = self.cursor.0;
+        let mut j = self.cursor.1;
+        while i < self.journal.len() {
             let r = self.journal.get(i)?;
             while j < r.tx.steps.len() {
                 if let Some(mail) = r.mail(j) {

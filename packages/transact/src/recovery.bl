@@ -25,7 +25,7 @@ impl<'a,S: crate::State + 'a> crate::Name<'a,S> {
         for (i, row) in self.log().iter() { write(Write::Row(i, row))?; }
         write(Write::Sync)?;
         write(Write::Publish(Root { id: self.id, initial: self.initial,
-            revision: self.revision, len: self.len, parent: self.parent, cursor: self.cursor }))
+            revision: self.revision, len: self.journal.len(), parent: self.parent, cursor: self.cursor }))
     }
 }
 
@@ -43,6 +43,6 @@ impl<S: crate::State> Root<S> {
             head = record.read();
         }
         Ok(crate::Name { id: self.id, initial: self.initial, head, revision: self.revision,
-            journal, len: self.len, parent: self.parent, blocked: None, cursor: self.cursor })
+            journal, parent: self.parent, blocked: None, cursor: self.cursor })
     }
 }

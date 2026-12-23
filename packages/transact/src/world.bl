@@ -133,6 +133,10 @@ impl<'a,S:Copy,C:Claims<S>> Named<'a,S,C> {
         if !core::ptr::eq(self.identity, p.identity) { return Err(LandError::WrongName); }
         if self.history.len() != p.revision { return self.land(move p.body); }
         self.check(p.after)?;
+        self.publish(move p)
+    }
+
+    fn publish<T,E,F>(mut self, move p: Preview<'a,S,F,T>) -> Result<T,LandError<E>> {
         self.history.push(self.head).map_err(LandError::Allocation)?;
         self.head = p.after;
         Ok(p.output)
@@ -140,7 +144,7 @@ impl<'a,S:Copy,C:Claims<S>> Named<'a,S,C> {
 
     pub fn land<T,E,F: Fn(&mut S) -> Result<T,E>>(mut self, move body: F) -> Result<T,LandError<E>> {
         let p = self.preview(move body)?;
-        self.commit(move p)
+        self.publish(move p)
     }
 }
 
