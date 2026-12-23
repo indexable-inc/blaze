@@ -922,3 +922,86 @@ test "sparse private rows become columns on the stack and heap" {
         }
     }
 }
+
+test "line order follows arguments across a jump and distinguishes disjoint stores" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var lines: ssa.SsaBuilder.Lines = .{};
+    defer lines.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const next = try b.createBlock();
+    const x = try b.param(0);
+    const p = try b.stackAlloc(16, 8);
+    const start = b.boundary();
+    try b.store64(p, x, 0);
+    try lines.mark(&b, start, 10);
+    try b.store64(p, x, 8);
+    try lines.mark(&b, lines.original.items.len, 11);
+    const read = try b.load64(p, 0);
+    try lines.mark(&b, lines.original.items.len, 12);
+    try b.jump(next);
+    b.switchToBlock(next);
+    const call_start = b.boundary();
+    const result = try b.call(1, .u64, &.{read});
+    try lines.mark(&b, call_start, 13);
+    try b.ret(result);
+    _ = try m.addFunction(a, try b.finishLocated(&lines));
+    const map = lines.dense.items;
+    try t.expect(try opt.whyOrdered(a, &m, 0, map, 9, 12) == .missing_line);
+    try t.expect(try opt.whyOrdered(a, &m, 0, map, 10, 11) == .independent);
+    const unknown = try opt.whyOrdered(a, &m, 0, map, 11, 13);
+    defer a.free(unknown.ordered);
+    try t.expectEqual(.call, unknown.ordered[0].reason);
+
+    var leaf = try ssa.SsaBuilder.init(a, "twice", &.{.u64}, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    const v = try leaf.param(0);
+    try leaf.ret(try leaf.add(v, v));
+    _ = try m.addFunction(a, try leaf.finish());
+    try opt.validateModule(a, &m);
+    try t.expect(try opt.whyOrdered(a, &m, 0, map, 11, 13) == .independent);
+    const path = (try opt.whyOrdered(a, &m, 0, map, 13, 10)).ordered;
+    defer a.free(path);
+    try t.expectEqual(2, path.len);
+    try t.expectEqual(.overlap, path[0].reason);
+    try t.expectEqual(.value, path[1].reason);
+    try t.expectEqual(path[0].after, path[1].before);
+}
+
+test "ir.effects share a returned quotient but preserve the first possible trap" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |same| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var caller = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        defer caller.deinit();
+        caller.switchToBlock(try caller.createBlock());
+        const x = try caller.param(0);
+        const y = try caller.param(1);
+        _ = try caller.call(1, .u64, &.{ x, y });
+        _ = try caller.call(1, .u64, &.{ x, if (same) y else x });
+        try caller.ret(x);
+        _ = try m.addFunction(a, try caller.finish());
+        var leaf = try ssa.SsaBuilder.init(a, "quotient", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.attrs.inlining = .never;
+        leaf.switchToBlock(try leaf.createBlock());
+        const n = try leaf.param(0);
+        try leaf.ret(try leaf.udiv(n, try leaf.param(1)));
+        _ = try m.addFunction(a, try leaf.finish());
+        try opt.validateModule(a, &m);
+        _ = try opt.optimizeModule(a, &m);
+        try opt.validateModule(a, &m);
+        var count: u32 = 0;
+        for (m.functions.items[0].insts.items(.op)) |op| {
+            if (op == .call) count += 1;
+        }
+        try t.expectEqual(@as(u32, if (same) 1 else 2), count);
+    }
+}
