@@ -373,13 +373,13 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
 }
 
 fn submit(a: A, io: Io, endpoint: S, request: engine.Cell) !engine.Result {
-    if (supported and endpoint.len != 0 and !std.mem.startsWith(u8, request.text, "project.")) {
+    if (supported and endpoint.len != 0) {
         const dir = try Io.Dir.openDirAbsolute(io, endpoint, .{});
         defer dir.close(io);
         if (transport.submit(a, io, dir, request)) |result| return result else |err| {
             if (err != error.LiveUnavailable) return err;
         }
-    } else if (supported and endpoint.len != 0) return engine.evaluate(a, io, request);
+    }
     var runtime: engine.Runtime = .{ .replay = true };
     defer runtime.deinit();
     var legacy = request;

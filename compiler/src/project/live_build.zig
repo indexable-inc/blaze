@@ -15,10 +15,15 @@ const Rows = @import("rows.zig").Rows;
 const Source = @import("../rust/live_source.zig").Source;
 
 // The session root cannot open files. Only dependency modules have this reader.
-fn embedded(_: A, path: S) !S {
+fn embedded(a: A, path: S) !S {
     inline for (.{ "channel", "rows" }) |name| {
         if (std.mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
-            for (@field(sources, name)) |file| if (std.mem.eql(u8, relative, file.name)) return file.text;
+            for (@field(sources, name)) |file| {
+                if (!std.mem.eql(u8, relative, file.name)) continue;
+                if (std.mem.eql(u8, name, "rows") and std.mem.eql(u8, relative, "lib.rs"))
+                    return std.mem.concat(a, u8, &.{ file.text, "\npub mod project;\n" });
+                return file.text;
+            }
         }
     }
     return error.FileNotFound;

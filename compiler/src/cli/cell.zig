@@ -234,8 +234,6 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         };
         announce = active == null and !record.replay;
         record.replay = active == null;
-        // Direct project operations have a separate, single-use stdin grant.
-        if (std.mem.startsWith(u8, input.text, "project.")) active = null;
     }
     defer if (active) |live| live.abandon();
     var result = respond(Native{ .active = active }, a, io, cell, &record, input) catch |err| blk: {
@@ -274,7 +272,7 @@ const Native = struct {
             }
             try hidden(a, &log.writer, expr, if (failed) try live.compiler.previous(a) else "", options.env, failed);
             const output = try std.mem.concat(a, u8, &.{ reply.output, reply.shown, if (reply.shown.len == 0) "" else "\n" });
-            return .{ .status = @intFromBool(failed), .output = output, .diagnostics_text = log.written() };
+            return .{ .status = if (failed) 1 else project_status, .output = output, .diagnostics_text = log.written() };
         }
         return execute(a, io, cell, options, expr, project_status, start);
     }
@@ -303,6 +301,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         if (req.result == .write and run.write.len == 0) return .{ .status = 2, .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n" };
         try @import("../project/confined.zig").supported();
     }
+    const answer_path = if (active != null and request != null) try std.fs.path.join(a, &.{ active.?.compiler.dir, "answer" }) else null;
     const before = try session.restore(a, record.declarations);
     const earlier = std.mem.countScalar(u8, before, 10);
     const body = decl orelse text;
@@ -321,8 +320,8 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
                 plan.skip = text.len - req.chain.len;
                 query.chain = plan.body[plan.skip..];
             } else plan.skip = plan.body.len;
-            const value = try query.expression(a);
-            plan.start = query_prefix.len + before.len + value.len;
+            const value = if (answer_path) |path| try query.liveExpression(a, path) else try query.expression(a);
+            plan.start = if (answer_path != null) value.len - project.Request.live_suffix.len else query_prefix.len + before.len + value.len;
             if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
             break :blk value;
         } else plan.body;
@@ -381,6 +380,8 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         if (project_status == 2) project_log = log.written();
         run.input = result.input;
     }
+    if (answer_path) |path| try publication.write(io, .cwd(), path, &.{run.input.?}, .{ .kind = .private });
+    defer if (answer_path) |path| Io.Dir.cwd().deleteFile(io, path) catch |err| std.debug.print("could not remove project answer ({t})\n", .{err});
     var result = try driver.run(a, io, cell, run, expr, project_status, before.len);
     if (project_log.len != 0) result.diagnostics_text = try std.mem.concat(a, u8, &.{ project_log, result.diagnostics_text });
     if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
