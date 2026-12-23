@@ -67,8 +67,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     slab.reset();
     @import("fast_math.zig").selectDiamonds(func);
     if (trace) |t| try t.record(func, "fast_math");
-    const cfg_changed = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
-    if (trace) |t| try t.record(func, "cfg");
+    const cfg_changed = try cfg.simplifyTracked(allocator, func, slab.allocator(), trace);
     slab.reset();
     // Seven shift/OR pairs plus a block and terminator need at least
     // 16 ops. Smaller bodies can only benefit from stack forwarding.
@@ -81,8 +80,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
         slab.reset();
         // Forwarded loads and pruned phis can make a second branch constant.
         // Remove its dead edge before computing natural loops.
-        _ = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
-        if (trace) |t| try t.record(func, "cfg");
+        _ = try cfg.simplifyTracked(allocator, func, slab.allocator(), trace);
         slab.reset();
     }
     var changed = false;
@@ -249,10 +247,8 @@ fn compactCopy(output: Allocator, f: *Function, scratch: Allocator, trace: ?*Tra
     const clone = @import("../verify_packet.zig").cloneFunction;
     var copy = try clone(scratch, f);
     _ = try optimizePass(.release, scratch, &copy, scratch, null, false, trace);
-    const changed = try cfg.simplifyCfgWithScratch(scratch, &copy, scratch);
-    if (trace) |t| try t.record(&copy, "cfg");
-    if (copy.blocks.items.len > 1) try cfg.joinAdjacent(scratch, &copy);
-    if (trace) |t| try t.record(&copy, "cfg");
+    const changed = try cfg.simplifyTracked(scratch, &copy, scratch, trace);
+    if (copy.blocks.items.len > 1) try cfg.joinTracked(scratch, &copy, trace);
     if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, null, false, trace);
     f.* = try clone(output, &copy);
 }

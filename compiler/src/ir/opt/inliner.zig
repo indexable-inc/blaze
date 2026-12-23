@@ -266,6 +266,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         // Promote before classifying the remaining graphs, since a guard
         // changes both the block count and the caller instruction IDs.
         const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize);
+        if (promoted != 0) if (Trace.get(module, i)) |t| try t.record(f, "devirt");
         if (modified) |mask| {
             mask[i] = promoted != 0;
             total += promoted;
@@ -362,7 +363,7 @@ fn bindParameter(scratch: Allocator, params: *std.ArrayListUnmanaged(Fixup), slo
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     const trace = Trace.get(module, id);
-    if (trace) |t| try t.record(caller, "call simplification");
+    if (trace) |t| try t.record(caller, "specialize");
     var result = caller.*;
     result.insts = .{};
     result.blocks = .empty;
@@ -480,7 +481,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
         result.insts.set(new, inst);
     }
     try @import("cfg.zig").rebuildPreds(allocator, &result);
-    if (trace) |t| try t.expanded(&result, map, starts);
+    if (trace) |t| try t.mapped(&result, map, starts, "inline");
     if (ownership == .owned) caller.deinit(allocator);
     caller.* = result;
 }
@@ -522,7 +523,11 @@ fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent
         cfg.dropPad(f, b.inst_end - 2);
         changed = true;
     }
-    if (changed) _ = try cfg.simplifyCfgWithScratch(a, f, scratch);
+    if (changed) {
+        const trace = Trace.get(module, id);
+        if (trace) |t| try t.record(f, "unwind");
+        _ = try cfg.simplifyTracked(a, f, scratch, trace);
+    }
     return changed;
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const A = std.mem.Allocator;
 const Function = ssa.Function;
@@ -126,6 +127,10 @@ pub fn simplifyCfg(a: A, f: *Function) !bool {
 }
 
 pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
+    return simplifyTracked(a, f, scratch, null);
+}
+
+pub fn simplifyTracked(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
     const n = f.blocks.items.len;
     if (n == 0 or !walk(f, null, null)) return false;
     const terms = try scratch.alloc(Inst, n);
@@ -136,6 +141,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     defer scratch.free(values);
     thread(f, terms, ids, values);
     _ = walk(f, terms, ids);
+    if (trace != null) @memset(values, NONE);
 
     var out: Function = .{ .name = f.name, .attrs = f.attrs, .param_noalias_mask = f.param_noalias_mask, .param_types = f.param_types, .param_count = f.param_count, .ret_type = f.ret_type, .convention = f.convention };
     errdefer out.deinit(a);
@@ -145,6 +151,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     for (f.blocks.items, ids, 0..) |b, id, old| {
         if (id == NONE) continue;
         const start: u32 = @intCast(out.insts.len);
+        if (trace != null) values[b.inst_start] = start;
         out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .aux = id });
         // Emit trivial copies after the full surviving phi group.
         copies.clearRetainingCapacity();
@@ -196,6 +203,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     }
     @import("remap.zig").values(&out, values);
     try rebuildPreds(a, &out);
+    if (trace) |t| try t.mapped(&out, values, ids, "cfg");
     f.deinit(a);
     f.* = out;
     return true;
@@ -204,6 +212,10 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
 /// Coalesce fallthroughs exposed by projection inlining and folded checks.
 /// A single predecessor and no phi keep every instruction in original order.
 pub fn joinAdjacent(a: A, f: *Function) !void {
+    return joinTracked(a, f, null);
+}
+
+pub fn joinTracked(a: A, f: *Function, trace: ?*Trace) !void {
     const blocks = f.blocks.items;
     const ids = try a.alloc(u32, blocks.len);
     defer a.free(ids);
@@ -246,4 +258,12 @@ pub fn joinAdjacent(a: A, f: *Function) !void {
     for (f.phi_incomings.items) |*inc| inc.block = ids[inc.block];
     @import("remap.zig").values(f, values);
     try rebuildPreds(a, f);
+    if (trace) |t| {
+        const old = t.states.getLast().f;
+        for (old.blocks.items, 0..) |b, i| if (i != 0 and ids[i] == ids[i - 1]) {
+            values[b.inst_start] = NONE;
+            values[old.blocks.items[i - 1].inst_end - 1] = NONE;
+        };
+        try t.mapped(f, values, ids, "join");
+    }
 }

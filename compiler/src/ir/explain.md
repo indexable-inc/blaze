@@ -117,3 +117,16 @@ execution order under parameter substitution, and the returned value
 and continuation agree. Maps give the entry block and value indices of
 the caller, empty for identity. Changed callees, graph splits and
 forwarding through another call stay unknown.
+
+## Control flow
+
+For cfg and join, maps are old-to-new as for dce. For ["cfg",stage]
+check the whole corresponding transition before using its equalities.
+Fold branches on literal conditions or identical targets, bypass empty
+jump blocks except entry and edges into phis, retain a self edge in a
+cycle, then recompute reachability from entry. Remove only unreachable
+blocks. Restrict each phi to the surviving edges. A copy may replace it
+only when every remaining input is the copied value. A join removes an
+unconditional jump to the next block when that block has just that
+predecessor and no phi. Verify predecessor lists, target renumbering,
+the surviving instructions and the resulting effect and return order.

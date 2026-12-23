@@ -154,8 +154,8 @@ pub const Trace = struct {
         const orig = m.traces.?[callee].original;
         try t.sites.append(a, .{ .stage = t.states.items.len, .callee = callee, .site = site, .body = try @import("verify_packet.zig").cloneFunction(a, f), .start = start, .end = end, .result = result, .known = linear and orig != null and identical(orig.?, f) });
     }
-    pub fn expanded(t: *Trace, f: *const F, map: []const u32, blocks: []const u32) !void {
-        try t.append(f, "inline");
+    pub fn mapped(t: *Trace, f: *const F, map: []const u32, blocks: []const u32, pass: S) !void {
+        try t.append(f, pass);
         const s = &t.states.items[t.states.items.len - 1];
         const a = t.arena.allocator();
         s.remap = try a.dupe(u32, map);
@@ -319,21 +319,22 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
             return;
         }
     }
-    if (y.compacted) {
+    const cfg = std.mem.eql(u8, y.pass, "cfg") or std.mem.eql(u8, y.pass, "join");
+    if (y.compacted or cfg) {
         const count = if (y.remap.len == 0) y.f.insts.len else y.remap.len;
         for (0..count) |i| {
             const op = x.f.insts.items(.op)[i];
             if (op == .block) continue;
             const dst = if (y.remap.len == 0) i else y.remap[i];
             if (dst == ssa.NONE) {
-                if (op.isSideEffecting()) {
+                if (!cfg and op.isSideEffecting()) {
                     try comma(w, first);
                     try json(w, .{ x.id(i), null, .{ "unknown", "memory" } });
                 }
                 continue;
             }
             try comma(w, first);
-            try json(w, .{ x.id(i), y.id(dst), .{"same"} });
+            if (cfg and (op.isTerminator() or op == .phi)) try json(w, .{ x.id(i), y.id(dst), .{ "cfg", stage } }) else try json(w, .{ x.id(i), y.id(dst), .{"same"} });
         }
         return;
     }
