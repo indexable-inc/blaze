@@ -26,6 +26,11 @@ pub const Statics = struct {
 
     /// `inside` is any address in the image.
     pub fn of(a: A, inside: *const anyopaque) !Statics {
+        if (builtin.os.tag == .linux) {
+            var it: Elf = .{ .a = a, .inside = @intFromPtr(inside) };
+            try std.posix.dl_iterate_phdr(&it, error{OutOfMemory}, Elf.see);
+            return if (it.live.items.len == 0) error.UnknownMacroImage else start(a, it.live.items);
+        }
         if (builtin.os.tag != .macos) return error.UnsupportedMacroSystem;
         const macho = std.macho;
         const header: *const macho.mach_header_64 = @ptrCast(@alignCast(std.c._dyld_get_image_header_containing_address(inside) orelse return error.UnknownMacroImage));
@@ -125,14 +130,44 @@ pub const Statics = struct {
     }
 };
 
+/// Finds the writable segments of the image that has the address `inside`, and the end of the first image, the program.
+const Elf = struct {
+    a: A = undefined,
+    inside: usize = 0,
+    end: usize = 0,
+    live: std.ArrayList([]Word) = .empty,
+
+    fn see(info: *std.posix.dl_phdr_info, _: usize, e: *Elf) error{OutOfMemory}!void {
+        const all = info.phdr[0..info.phnum];
+        const first = e.end == 0;
+        var has = false;
+        for (all) |p| if (p.type == .LOAD) {
+            const from = info.addr +% p.vaddr;
+            if (first) e.end = @max(e.end, from + p.memsz);
+            if (e.inside >= from and e.inside < from + p.memsz) has = true;
+        };
+        if (has) for (all) |p| if (p.type == .LOAD and p.flags.W) {
+            const from = std.mem.alignForward(usize, info.addr +% p.vaddr, @sizeOf(Word));
+            const to = std.mem.alignBackward(usize, info.addr +% p.vaddr + p.memsz, @sizeOf(Word));
+            if (to > from) try e.live.append(e.a, @as([*]Word, @ptrFromInt(from))[0 .. (to - from) / @sizeOf(Word)]);
+        };
+    }
+};
+
 /// Two runs get different addresses for the same thing.
 fn allocated(word: Word) bool {
-    return word % 16 == 0 and word != 0 and std.c.malloc_size(@ptrFromInt(word)) != 0;
+    if (word % 16 != 0 or word == 0) return false;
+    if (builtin.os.tag == .macos) return std.c.malloc_size(@ptrFromInt(word)) != 0;
+    // Nothing says it of any address here. The heap of the first thread starts behind the program and ends at the break. One
+    // elsewhere is taken for state, and then only the key is longer than needed.
+    var program: Elf = .{};
+    std.posix.dl_iterate_phdr(&program, error{OutOfMemory}, Elf.see) catch return false;
+    return word >= program.end and word < @intFromPtr(@import("../../fast/os_fast.zig").sbrk(0));
 }
 
 test "rust.host statics tell state from what is only initialised" {
     const t = std.testing;
-    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const Data = struct {
