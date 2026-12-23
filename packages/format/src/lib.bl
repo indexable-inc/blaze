@@ -17,7 +17,7 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 #[cfg(not(test))]

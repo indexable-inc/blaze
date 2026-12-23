@@ -228,7 +228,7 @@ fn home(name: &str) -> usize {
 }
 
 /// [`b3::context_key`]`(domain)`, memoized while there is space in its probe window.
-#[blaze::pure(
+#[blaze::limit(block, io, suspend, positions, state,
     trusted = "DOMAIN_KEYS memoizes b3::context_key of the domain's text: a slot once set never changes, and a lookup compares the text, so the key is the text's whatever the table holds"
 )]
 fn context_key(domain: &'static str) -> ContextKey {

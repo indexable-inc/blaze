@@ -16,7 +16,7 @@
 //! - Inverse-mass barycentric CCD step clamping (`max_step_fraction`) plus Newton-normalized
 //!   smooth barrier repulsion. This local projection does not certify collision-free trajectories.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::{ClosestTrianglePoint, TriangleRegion};
 use blaze_int::idx;

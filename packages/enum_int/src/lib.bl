@@ -6,7 +6,7 @@
 #![feature(custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![blaze::wire_codec_impl]
 
 use core::fmt;

@@ -38,7 +38,7 @@
 #![register_tool(blaze)]
 // No IO, no clock, no environment: atomics and the allocator it is handed (the spins are
 // blaze-spin's one bounded spin).
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 // Not yet `blaze::std_use`: `extern crate alloc` stays for the deprecated `Global` constructors
 // (`ArrayQueue::new`, `SegQueue::new`) while their callers across the

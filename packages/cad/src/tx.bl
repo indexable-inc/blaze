@@ -5,7 +5,7 @@
 //! compact packed snapshots of `Model::parts()` and `Model::features()` in zero-stored-allocator
 //! [`CompactVec`] buffers grown and released with the same [`Alloc`] capability.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, DropWith, cap::CompactVec};
 use core::ops::Range;

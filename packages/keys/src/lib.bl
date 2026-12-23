@@ -48,20 +48,14 @@ impl blaze_secret::Sensitive for Secret<'_> {}
 
 impl Secret<'_> {
     /// The secret's bytes: every use of them is this call, by name.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn expose(&self) -> &[u8] {
         self.bytes.as_slice()
     }
 }
 
 impl Drop for Secret<'_> {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     fn drop(&mut self) {
         for byte in self.bytes.as_mut_slice() {
             *byte = 0;
@@ -118,9 +112,7 @@ pub struct Keys {
 }
 
 impl Keys {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(io: Io) -> Keys {
         Keys { io, allowed: Allowed::Any }
     }

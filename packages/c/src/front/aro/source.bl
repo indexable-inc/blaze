@@ -6,7 +6,7 @@
 //! line-start index so every logical offset maps back to its exact raw byte offset and 1-based
 //! physical `(line, col)` in `O(log N)` (`O(1)` when a file has no splices).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

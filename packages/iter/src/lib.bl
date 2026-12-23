@@ -21,7 +21,7 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 #![deny(blaze::std_use)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 use core::iter::FusedIterator;

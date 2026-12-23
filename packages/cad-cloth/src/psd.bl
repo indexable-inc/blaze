@@ -10,7 +10,7 @@
 //!   standard glTF 2.0 morph target deltas (`targets: [{"POSITION": ...}]`) blended live in ASTRA's
 //!   Blaze GPU skinning shader!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec3, sqrt};

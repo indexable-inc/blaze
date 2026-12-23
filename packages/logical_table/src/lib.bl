@@ -20,7 +20,7 @@
 //! - [`TableLayoutChoice::BitPacked`] when fields have narrow bit widths (`bool`, small tags/ranges).
 //!
 //! Zero stored allocators (`size_of::<Table<T>>() == 3 * size_of::<usize>()`), `#![no_std]`,
-//! `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, explicit `using alloc: Alloc<'_>`, and full
+//! `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, explicit `using alloc: Alloc<'_>`, and full
 //! [`DropWith`] teardown (`Alloc`, `Bump`, `Arena`).
 
 #![cfg_attr(not(test), no_std)]
@@ -30,7 +30,7 @@
 #![register_tool(blaze)]
 
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 use core::fmt;

@@ -9,7 +9,7 @@
 //!   new optional field reaches an older one unharmed (a change an older reader would misread bumps
 //!   [`crate::SCHEMA`] instead). A field with a default (serde's `default`) reads missing or null as it; any other
 //!   missing field is refused naming its path. A float reads an integer too: dCBOR writes `2.0` as `2`.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

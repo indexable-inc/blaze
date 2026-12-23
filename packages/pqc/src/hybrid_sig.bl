@@ -1,7 +1,7 @@
 //! Hybrid post-quantum digital signatures combining classical RFC 8032 **Ed25519** and
 //! FIPS 204 **ML-DSA-65** (`Ed25519 + ML-DSA-65`).
 //!
-//! Pure `#![no_std]`, safe Rust, `#![blaze::sans_io]`, zero heap allocation,
+//! Pure `#![no_std]`, safe Rust, `#![blaze::limit(io)]`, zero heap allocation,
 //! zero integer narrowing `as` casts, zero panicking slice indexing, and zero ambient RNG.
 //!
 //! # Construction & Security Properties
@@ -17,7 +17,7 @@
 //! - **Strict AND verification:** BOTH classical Ed25519 (`blaze-ed25519` strict RFC 8032 §5.1.7)
 //!   AND FIPS 204 `ML-DSA-65` MUST verify; failure of either component returns a typed error loudly.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

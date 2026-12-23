@@ -228,6 +228,48 @@ test "rust.ext_effects a test footprint requires one known fact and a reason" {
     }
 }
 
+test "rust.ext_effects a module limits private functions and may only lifts inherited bits" {
+    const prefix = "#![blaze::limit(alloc, block)]\n" ++ header ++ "unsafe extern \"C\" { fn leaf()->i32; } ";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "", "Forbidden effect alloc in bridge -> leaf" },
+        .{ "#[blaze::may(alloc)]", "Forbidden effect block in bridge -> leaf" },
+        .{ "#[blaze::may(alloc, block)]", null },
+        .{ "#[blaze::may(alloc, block)] #[blaze::limit(state)]", "Forbidden effect state in bridge -> leaf" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ prefix, case[0], " fn bridge()->i32 {unsafe(ffi){leaf()}} #[blaze::may(alloc, block)] ", entry, "{bridge()}" });
+        var out: mono.Product = .{};
+        const result = rust.compile.singleEdition(a, src, null, &out, .blaze2027);
+        if (case[1]) |expected| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, expected));
+            try std.testing.expect(std.mem.indexOf(u8, out.fault.?, "limit at ") != null);
+        } else try result;
+    }
+}
+
+test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
+    const graph = @import("../mono/effects/graph.zig");
+    const effect = @import("../effect.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const starts = [_]usize{ 0, 1, 3, 3, 4, 4 };
+    const edges = [_]u32{ 1, 0, 2, 4 };
+    var local = [_]effect.Row{ 0, 0, effect.bit(.alloc), 0, effect.bit(.io) };
+    const first = try graph.settle(effect.Row, a, &starts, &edges, &local, effect.cycle);
+    var old: [5]?graph.Previous = undefined;
+    for (&old, first, local) |*x, r, l| x.* = .{ .row = r, .recursive = l & effect.cycle };
+    old[2] = null;
+    local = .{ 0, 0, effect.bit(.panic), 0, effect.bit(.io) };
+    var fresh = local;
+    const result = try graph.solve(effect.Row, a, &starts, &edges, &local, effect.cycle, null, &old);
+    try std.testing.expectEqualSlices(effect.Row, try graph.settle(effect.Row, a, &starts, &edges, &fresh, effect.cycle), result);
+    for (old, 0..) |x, i| try std.testing.expectEqual(i >= 3, x != null);
+}
+
 test "rust.ext_effects source line query follows a call result" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

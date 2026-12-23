@@ -46,7 +46,7 @@
 )]
 #![register_tool(blaze)]
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

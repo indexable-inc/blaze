@@ -21,30 +21,22 @@ pub struct User {
 }
 
 impl User {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(home: Dir<ReadWrite>, facts: UserFacts) -> User {
         User { home, facts }
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &UserName {
         &self.facts.name
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn uid(&self) -> u32 {
         self.facts.uid
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn gid(&self) -> u32 {
         self.facts.gid
     }

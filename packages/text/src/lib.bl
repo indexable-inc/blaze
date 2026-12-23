@@ -143,7 +143,7 @@
 // `ptr_metadata` to call a field's type through its vtable.
 #![feature(type_info, core_intrinsics, intrinsics, rustc_attrs, const_heap, ptr_metadata)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![blaze::trust(
     unsafe,
     reason = "ASCII bytes the crate wrote from its own digit tables viewed as `str` \

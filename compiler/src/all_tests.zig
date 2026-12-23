@@ -203,6 +203,7 @@ comptime {
     _ = @import("project/merge_rust.zig");
     _ = @import("project/merge_toml.zig");
     _ = @import("project/merge_zig.zig");
+    _ = @import("project/migrate_limits.zig");
     _ = @import("project/package.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");

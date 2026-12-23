@@ -61,9 +61,7 @@ pub struct Power {
 }
 
 impl Power {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(io: Io) -> Power {
         Power { io }
     }

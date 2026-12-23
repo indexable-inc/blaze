@@ -143,7 +143,7 @@
 //! changes. The halo (one leaf) is a function of the leaf and the box. Nothing of the machine is
 //! in it.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_blake3::Hasher;
 use blaze_cad_field::{

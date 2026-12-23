@@ -1,6 +1,6 @@
 //! `bfind-expr` — SOTA expressive dual-mode query language & AST for BOTH humans and LLMs.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero third-party
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, zero third-party
 //! dependencies, explicit `SharedAlloc`, functional iterator style with zero manual indexed
 //! slice loops.
 //!
@@ -19,7 +19,7 @@
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

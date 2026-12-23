@@ -31,10 +31,7 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Bytes a sample.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn sample_bytes(self) -> usize {
         match self {
             PixelFormat::Nv12 => 1,
@@ -65,9 +62,7 @@ impl<A: Allocator> Frame<A> {
     /// A frame of `planes` (luma, then CbCr), checked against its format and size: the width
     /// and height are even and at least 2, each plane's stride holds a row and its bytes hold
     /// every row.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn new(
         format: PixelFormat,
         (width, height): (u32, u32),
@@ -104,46 +99,34 @@ impl<A: Allocator> Frame<A> {
         Ok(Frame { format, width, height, planes, time, duration, timescale })
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn format(&self) -> PixelFormat {
         self.format
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
     /// Luma, then CbCr.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn planes(&self) -> &[Plane<A>; 2] {
         &self.planes
     }
 
     /// When it is shown, in ticks of [`Frame::timescale`].
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn time(&self) -> i64 {
         self.time
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn duration(&self) -> u32 {
         self.duration
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn timescale(&self) -> u32 {
         self.timescale
     }
@@ -199,9 +182,7 @@ impl Mastering {
 
     /// The 24 bytes, big-endian, that the `mdcv` box and VideoToolbox's
     /// `MasteringDisplayColorVolume` both hold.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn to_bytes(&self) -> [u8; 24] {
         let mut out = [0u8; 24];
         for (i, (x, y)) in self.primaries.iter().enumerate() {
@@ -226,10 +207,7 @@ pub struct ContentLight {
 impl ContentLight {
     /// The 4 bytes, big-endian, that the `clli` box and VideoToolbox's
     /// `ContentLightLevelInfo` both hold.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn to_bytes(&self) -> [u8; 4] {
         let [a, b] = self.max_cll.to_be_bytes();
         let [c, d] = self.max_fall.to_be_bytes();
@@ -251,10 +229,7 @@ pub struct Colour {
 
 impl Colour {
     /// HDR10: BT.2020 primaries and matrix (9, 9), the PQ transfer (16), limited range.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn hdr10(mastering: Mastering, light: Option<ContentLight>) -> Colour {
         Colour { primaries: 9, transfer: 16, matrix: 9, full_range: false, mastering: Some(mastering), light }
     }

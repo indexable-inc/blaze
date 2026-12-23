@@ -29,7 +29,7 @@
 #![register_tool(blaze)]
 // No IO, no clock, no environment, no process state: atomics, the allocator an `Index` is
 // handed, and backoffs bounded by a `BackoffLimits` value (`sync`).
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(unsafe_code)]

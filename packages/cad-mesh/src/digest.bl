@@ -13,7 +13,7 @@
 //! (keeping its orientation) and the triangles are sorted, so renumbering vertices and reordering
 //! triangles leave it unchanged. Vertices no triangle uses are not in it.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_blake3::{Hasher, context_key};
 use blaze_own::{Alloc, AllocFailure};

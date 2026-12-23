@@ -1,5 +1,5 @@
 //! Where a column of records was written, for the [`Slice`] of a record written after it.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use crate::{Offset, Record, Slice, Unfit, WriteBuffer, Writer, WriterIn};
 

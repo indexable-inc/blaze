@@ -7,14 +7,14 @@
 //! execution-unit model ([`profile`]), a sans-IO microbenchmark calibration core ([`probe`]),
 //! and a constraint-verified schedule & XOR-swizzle synthesizer ([`synth`]).
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero third-party
 //! crates, explicit allocators (`blaze_own::{Alloc, cap::Vec}`).
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 
 /// Round unsigned work counts up without overflowing the numerator.

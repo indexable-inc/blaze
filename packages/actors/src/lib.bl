@@ -61,7 +61,7 @@
 //! [`hot_safepoint`] / `#[blaze::hot_loop]`.
 
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
@@ -189,7 +189,7 @@ impl Show for ActorId {
 /// 16-byte `Copy`, location-transparent typed handle to an actor accepting messages of type `M`.
 ///
 /// Carries zero raw pointers and remains `Copy` regardless of whether `M` itself is `Copy` (for
-/// example, linear entity-handoff messages). Safe to store inside `#![blaze::sans_io]` state
+/// example, linear entity-handoff messages). Safe to store inside `#![blaze::limit(io)]` state
 /// structs and send across actor boundaries.
 #[blaze::handle]
 pub struct ActorRef<M> {
@@ -460,7 +460,7 @@ impl Show for TcpError {
 /// 0-byte `Copy` capability granting authority to spawn actors and receive/send typed messages.
 ///
 /// Declared directly in `fn main() using actors: Actors` (zero TOML wiring). Because it carries
-/// `#[blaze::capability]`, `#![blaze::sans_io]` ADTs cannot store it as a field.
+/// `#[blaze::capability]`, `#![blaze::limit(io)]` ADTs cannot store it as a field.
 #[blaze::capability]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Actors {
@@ -1502,7 +1502,7 @@ impl TimerQueueEntry {
     }
 }
 
-/// Bounded, zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` timer queue
+/// Bounded, zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` timer queue
 /// supporting both one-shot deadlines and drift-free fixed-timestep repeating ticks with
 /// `missed_ticks` coalescing and O(N) bounded cancellation (Rule 18 `bounded-progress`).
 pub struct TimerQueue<const CAP: usize = SIM_DEFAULT_MAX_TIMERS> {

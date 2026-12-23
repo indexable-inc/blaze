@@ -1,7 +1,7 @@
 //! Typed ids (rule 76): a vertex, a triangle, a part and a material role are never bare
 //! integers outside a column's storage.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// A vertex: an index into a mesh's vertex columns.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

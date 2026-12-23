@@ -9,7 +9,7 @@
 //! to [`cap::BrandedVecIdx`] and [`cap::BrandedBox`] for growth and teardown.
 //!
 //! The lower-level [`Vec`], [`String`] and [`Box`] store an explicit allocator and
-//! require it at construction. Keep these out of new `#![blaze::sans_io]` ADTs.
+//! require it at construction. Keep these out of new `#![blaze::limit(io)]` ADTs.
 //!
 //! | type | what |
 //! |---|---|

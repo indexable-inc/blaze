@@ -161,10 +161,7 @@ impl Encoder {
     /// The platform's hardware HEVC encoder on `gpu`'s machine: VideoToolbox on macOS (the media
     /// engine; a software encoder is never taken in its place). Elsewhere
     /// [`VideoError::NoProvider`].
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn hardware(gpu: &Gpu, config: &EncoderConfig) -> Result<Encoder, VideoError> {
         config.check()?;
         Ok(Encoder { provider: hardware(gpu, config)? })
@@ -175,9 +172,7 @@ impl Encoder {
     /// it, this waits for the encoder to finish the oldest (the provider's own completion, which
     /// reads no clock).
     #[cfg_attr(not(target_os = "macos"), expect(unused_variables, reason = "no provider here: no Encoder exists"))]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn send<A: Allocator>(&mut self, frame: &Frame<A>) -> Result<(), VideoError> {
         match self.provider {
             #[cfg(target_os = "macos")]
@@ -188,10 +183,7 @@ impl Encoder {
     /// The next packet the encoder has finished, in decode order, made in `alloc`; `None` when
     /// none is ready yet. Never waits.
     #[cfg_attr(not(target_os = "macos"), expect(unused_variables, reason = "no provider here: no Encoder exists"))]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn receive<A: Allocator>(&mut self, alloc: A) -> Result<Option<Packet<A>>, VideoError> {
         match self.provider {
             #[cfg(target_os = "macos")]
@@ -201,10 +193,7 @@ impl Encoder {
 
     /// Every frame sent is finished: after this, [`Encoder::receive`] gives the rest of the
     /// packets and then `None`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn finish(&mut self) -> Result<(), VideoError> {
         match self.provider {
             #[cfg(target_os = "macos")]
@@ -214,10 +203,7 @@ impl Encoder {
 
     /// The stream's decoder configuration, an `HEVCDecoderConfigurationRecord` (`hvcC`'s
     /// payload, which a [`Track`] takes): known once the first packet has been received.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn hvcc(&self) -> Option<&[u8]> {
         match self.provider {
             #[cfg(target_os = "macos")]

@@ -9,13 +9,13 @@
 //! planner, and a strict typed SQL executor. Format v2 binds each page reference to its block
 //! address, transaction generation, and BLAKE3 tag. Tree pages are verified on traversal.
 //!
-//! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, single-owner `&mut`
+//! Strictly `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, single-owner `&mut`
 //! actor-native (zero `Arc<Mutex>`).
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

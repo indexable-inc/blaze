@@ -513,7 +513,7 @@ mod ordinary;
 #[cfg(test)]
 mod tree;
 pub use persistent::{Tree as Map, Change, List, Set};
-#[blaze::sans_io]
+#[blaze::limit(io)]
 mod world;
 pub use world::{World, Named, Preview, part};
 

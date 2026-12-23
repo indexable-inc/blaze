@@ -2,7 +2,7 @@
 //!
 //! SOTA ping-pong copy-on-write (CoW) `BlockVol` database substrate (`blaze_storage`).
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero heap allocations,
 //! zero stored allocators, zero `Mutex`/`Arc`, zero `core::fmt`, and zero `as` casts:
 //!
 //! 1. **Minimal hardware `BlockVol` primitives**:
@@ -28,7 +28,7 @@
 //!      (drop, tear `[1..4095]` bytes, or early-persist reorder), plus bit-flip and misdirected
 //!      write injection and a [`CowPlant::SkipPreSuperblockBarrier`] planted-bug control.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 #![cfg_attr(not(test), no_std)]
@@ -560,7 +560,7 @@ impl<const CAPACITY_BLOCKS: u64> BlockVol<CAPACITY_BLOCKS> {
 /// Thin block-driver execution seam consuming typed [`BlockVol`] requests.
 ///
 /// Implemented by [`SimBlockVol`] in deterministic simulations and by thin host IO drivers
-/// (`io_uring` / `pread`+`pwrite`+`fsync`+`FALLOC_FL_PUNCH_HOLE`) outside `#![blaze::sans_io]`.
+/// (`io_uring` / `pread`+`pwrite`+`fsync`+`FALLOC_FL_PUNCH_HOLE`) outside `#![blaze::limit(io)]`.
 pub trait BlockDriver {
     /// Total 4 KiB blocks available on the device.
     fn capacity_blocks(&self) -> u64;
@@ -2347,7 +2347,7 @@ pub struct CrashReport {
 }
 
 /// Deterministic simulated NVMe block volume with a separate volatile unsynced write buffer and
-/// durable platter (zero heap allocations, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`).
+/// durable platter (zero heap allocations, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`).
 ///
 /// - `write` stages blocks into `unsynced` and never touches `platter` until `sync()`.
 /// - `crash(seed)` randomly drops, tears (`1..=4095` bytes), or persists each unsynced block

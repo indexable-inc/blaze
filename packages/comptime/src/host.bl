@@ -22,7 +22,7 @@
 //! (where it cannot, its CPU time as [`Event::Cpu`]); kill the child on
 //! [`Effect::Kill`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::cap::Vec;

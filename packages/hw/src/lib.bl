@@ -3,7 +3,7 @@
 //! Hardware-floor capability probes, datapath planners, and zero-C-library RDMA / NVMe wire ring
 //! batchers (`blaze_hw`).
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero heap allocations,
 //! zero stored allocators, zero `core::fmt`, and zero `as` casts:
 //!
 //! 1. **Strong Newtypes & Explicit Policy Enums (Rule 73, Rule 83):**
@@ -46,7 +46,7 @@
 #![feature(allocator_ext, custom_inner_attributes, default_field_values, register_tool)]
 #![register_tool(blaze)]
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::mem::size_of;

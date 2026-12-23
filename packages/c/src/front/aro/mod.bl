@@ -13,10 +13,10 @@
 //!   bounded by [`MOST_DEPTH`]).
 //! - [`parser`]: Parses preprocessed C declarations, statements, and expressions into the AST.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
 //! (compact buffers grow through the allocator capability and release via [`DropWith`]).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, DropWith};
 

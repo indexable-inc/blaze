@@ -9,7 +9,7 @@
 //! tape, delete spans, delete blocks, zero blocks, lower each value, sort neighbours. It keeps
 //! the candidate's record, never the candidate as proposed, and never proposes a tape twice.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::ops::Range;
@@ -35,8 +35,7 @@ pub(crate) enum Plant {
 
 /// Whether tape `a` is simpler than `b`: trailing zeros cut from both, the shorter is simpler,
 /// and of two of one length the one with the smaller value at the first difference.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub fn simpler(a: &[u64], b: &[u64]) -> bool {
     let (a, b) = (trimmed(a), trimmed(b));
     match a.len().cmp(&b.len()) {
@@ -203,12 +202,12 @@ pub struct ShrinkerIn<A: Allocator> {
     plant: Plant,
 }
 
-#[blaze::nonblocking(trusted = "Erased::handle uses Alloc::of to borrow the allocator header without invoking A")]
+#[blaze::limit(block, trusted = "Erased::handle uses Alloc::of to borrow the allocator header without invoking A")]
 fn handle<A: Allocator>(owner: &Erased<A>) -> Alloc<'_> {
     owner.handle()
 }
 
-#[blaze::nonblocking(trusted = "The usize RawParts candidate buffer is reset and filled by copying words with the supplied allocator")]
+#[blaze::limit(block, trusted = "The usize RawParts candidate buffer is reset and filled by copying words with the supplied allocator")]
 fn rebuild<'a>(
     out: &'a mut Vec<u64>,
     left: &[u64],
@@ -234,7 +233,7 @@ impl<A: Allocator> Drop for ShrinkerIn<A> {
 
 impl Shrinker {
     /// `new_in` in the test engine's root: the search's shrinker.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn new(record: &Record, runs: u32) -> Shrinker {
         ShrinkerIn::new_in(record, runs, Root::default())
     }
@@ -251,7 +250,7 @@ impl Shrinker {
 impl<A: Allocator + Clone> ShrinkerIn<A> {
     /// From the failing case's record (its values and spans), with a budget of runs, its
     /// buffers in `alloc`.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn new_in<B: Allocator>(record: &RecordIn<B>, runs: u32, alloc: A) -> ShrinkerIn<A> {
         let mut shrinker = ShrinkerIn {
             alloc: Erased::new(alloc),
@@ -283,7 +282,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     /// The next candidate, or `None` when a whole round of passes kept nothing or the budget is
     /// spent. Never proposes a tape it proposed before, nor one that is not simpler than the best.
     /// Called again before `ran`, it gives the same candidate.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn next(&mut self) -> Option<&[u64]> {
         if self.step() { Some(self.candidate()) } else { None }
     }
@@ -291,11 +290,11 @@ impl<A: Allocator> ShrinkerIn<A> {
     /// The candidate's run. It becomes the best when `same` and its recorded values are simpler
     /// than the best's; its spans replace the best's.
     /// An unsolicited or inconsistent result ends shrinking and keeps the last verified best.
-    #[blaze::nonblocking]
     #[expect(
         blaze::bool_param,
         reason = "public API of the crate, kept as it is: `same` is the caller's comparison of failure origins, and it becomes `Fails` at once"
     )]
+    #[blaze::limit(block)]
     pub fn ran<B: Allocator>(&mut self, record: &RecordIn<B>, same: bool) {
         let fails = if same { Fails::TheSameWay } else { Fails::Otherwise };
         if self.consider(record, fails).is_err() {
@@ -305,7 +304,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// Let the search keep the full trace of exactly the candidate the shrinker accepted.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub(crate) fn consider<B: Allocator>(
         &mut self,
         record: &RecordIn<B>,
@@ -340,25 +339,19 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// The simplest failing tape so far, as recorded, trailing zeros cut.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn best(&self) -> &[u64] {
         cap_slice(&self.best)
     }
 
     /// The runs spent.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn runs(&self) -> u32 {
         self.runs
     }
 
     /// The candidate `step` made ready.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub(crate) fn candidate(&self) -> &[u64] {
         cap_slice(&self.candidate)
     }
@@ -366,7 +359,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     /// Makes the next candidate ready in `candidate`; false when the shrinker is done. Bounded:
     /// every turn of its loop moves the cursor on or starts the one new round a call may start,
     /// so two rounds' positions bound it.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub(crate) fn step(&mut self) -> bool {
         if self.waiting {
             return true;
@@ -416,7 +409,7 @@ impl<A: Allocator> ShrinkerIn<A> {
         Turn::Again
     }
 
-    #[blaze::nonblocking(trusted = "Truncating usize RawParts for u64 only shortens the initialized prefix")]
+    #[blaze::limit(block, trusted = "Truncating usize RawParts for u64 only shortens the initialized prefix")]
     fn trim_candidate(&mut self) {
         let kept = trimmed(self.candidate()).len();
         self.candidate.truncate(kept);
@@ -461,7 +454,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// Adds a fingerprint; false when it was there already.
-    #[blaze::nonblocking(trusted = "Inserting a fingerprint shifts u128 words in usize RawParts using the shrinker's allocator for growth")]
+    #[blaze::limit(block, trusted = "Inserting a fingerprint shifts u128 words in usize RawParts using the shrinker's allocator for growth")]
     fn remember(&mut self, print: u128) -> bool {
         let Err(at) = cap_slice(&self.seen).binary_search(&print) else { return false };
         with alloc = handle(&self.alloc) {
@@ -471,7 +464,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// The record's spans as the best's, longest first, then by start.
-    #[blaze::pure(trusted = "slice::sort_unstable_by on Span with a pure comparator never blocks, suspends, or mutates ambient state")]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "slice::sort_unstable_by on Span with a pure comparator never blocks, suspends, or mutates ambient state")]
     fn take_spans<B: Allocator>(&mut self, record: &RecordIn<B>) {
         self.spans.clear();
         with alloc = handle(&self.alloc) {

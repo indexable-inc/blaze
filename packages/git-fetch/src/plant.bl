@@ -4,7 +4,7 @@
 //! uses [`Index`](crate::Index), the index with `NoPlant`, whose every `has` is `false`, so each
 //! check compiles away. The controls (tests.bl) pass a value.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

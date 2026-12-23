@@ -15,7 +15,7 @@
 //!     power-loss-safe CoW snapshot block driver unlocking read-only SQL time-travel queries at
 //!     any historical committed snapshot.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

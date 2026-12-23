@@ -113,7 +113,7 @@
 #![register_tool(blaze)]
 // Tables and hashers use caller-supplied memory. Only `SipKey::random`, also used by
 // `LazyKey::get`, draws entropy from the operating system.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![blaze::trust(

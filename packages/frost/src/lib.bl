@@ -1,5 +1,5 @@
 //! `blaze-frost`: RFC 9591 `FROST(Ed25519, SHA-512)` Threshold Signing and Pedersen Distributed
-//! Key Generation (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party
+//! Key Generation (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero third-party
 //! dependencies).
 //!
 //! Produces standard 64-byte RFC 8032 Ed25519 signatures verifiable directly by
@@ -28,7 +28,7 @@
 #![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(
     blaze::sans_io_core,
     blaze::std_use,

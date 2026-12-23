@@ -2,7 +2,7 @@
 //! outputs with zero `stdout` inside, zero-copy typed composition ([`Pipeline`]), self-describing
 //! [`ProgramSchema`], and a dual-mode CLI edge adapter ([`run_edge`]).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`:
 //! - **Zero `stdout` inside components:** every [`TypedProgram`] maps a typed `Input` directly to
 //!   a typed `Output` (or typed `Error`). Composing `a.pipe(b)` passes `A::Output` straight into
 //!   `B::Input` by value in memory with zero serialization, zero formatting, and zero string
@@ -22,7 +22,7 @@
 //! [`ProgramOptFacts`] records explicit optimization evidence; neither a capability label nor
 //! implementing this trait proves purity, linearity, region safety, or resumability.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 #![cfg_attr(not(test), no_std)]
@@ -237,7 +237,7 @@ impl OptEvidence {
 /// Explicit contracts for a program invocation, including all state it can observe or mutate.
 ///
 /// Unknown is deliberately distinct from false. These are metadata contracts, not enforcement
-/// of `using`, `#[blaze::linear]`, regions, `machine`, or `#[blaze::sans_io]`. No contract is
+/// of `using`, `#[blaze::linear]`, regions, `machine`, or `#[blaze::limit(io)]`. No contract is
 /// inferred from the by-value calling convention, an empty capability list, or `Pure`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProgramOptFacts {

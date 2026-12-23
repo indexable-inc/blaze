@@ -36,14 +36,14 @@
 //! strict ascending canonical sort order **once**, returning a zero-copy [`VerifiedPortablePgo`]
 //! proof wrapper.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, no production
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, no production
 //! formatting or stored allocators (`cap::Vec` + `BrandedAlloc` + `DropWith`).
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

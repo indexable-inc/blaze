@@ -22,7 +22,7 @@
 //! - Bounded cancellation cleanup: `on_cancel` returns [`CancelAction::Cleanup`] closing any open
 //!   file and releasing the lock within `grace_max_steps = 2`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::fmt;

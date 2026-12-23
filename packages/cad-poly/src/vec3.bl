@@ -1,7 +1,7 @@
 //! Deterministic IEEE-754 `f64` 2D/3D geometry helpers, polygon ear-clipping with hole
 //! bridging. Zero `as` casts, zero recursion, zero `core::fmt`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 use crate::PolyError;

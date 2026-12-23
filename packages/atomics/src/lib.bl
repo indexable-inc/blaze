@@ -54,34 +54,25 @@ enum Plant {
 pub struct Counter(AtomicU64);
 
 impl Counter {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new() -> Counter {
         Counter(AtomicU64::new(0))
     }
 
     /// Adds `n`; the count before.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn add(&self, n: u64) -> u64 {
         self.0.fetch_add(n, Ordering::Relaxed)
     }
 
     /// The count now.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
 
     /// The count, and zero in its place: one step, so no add between the two is lost.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn take(&self) -> u64 {
         self.0.swap(0, Ordering::Relaxed)
     }
@@ -98,34 +89,25 @@ impl Default for Counter {
 pub struct Flag(AtomicBool);
 
 impl Flag {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new() -> Flag {
         Flag(AtomicBool::new(false))
     }
 
     /// Sets it: whether it was set already.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn set(&self) -> bool {
         self.0.swap(true, Ordering::AcqRel)
     }
 
     /// Whether it is set.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn is_set(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 
     /// Clears it, through the only reference: no reader is left to be told.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn reset(&mut self) {
         *self.0.get_mut() = false;
     }
@@ -144,26 +126,19 @@ pub struct Seq(AtomicU64);
 
 impl Seq {
     /// At step 0.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new() -> Seq {
         Seq(AtomicU64::new(0))
     }
 
     /// The next step, taken: unique, and greater than every step taken before it.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn advance(&self) -> u64 {
         self.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
     /// The last step taken.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn now(&self) -> u64 {
         self.0.load(Ordering::Acquire)
     }
@@ -195,16 +170,13 @@ unsafe impl<T: Send + Sync> Sync for PublishOnce<T> {}
 
 impl<T> PublishOnce<T> {
     /// Empty.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new() -> PublishOnce<T> {
         PublishOnce { state: AtomicU8::new(EMPTY), slot: UnsafeCell::new(MaybeUninit::uninit()) }
     }
 
     /// Publishes `value`, or gives it back when a value is set or being set.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn set(&self, value: T) -> Result<(), T> {
         self.set_as(value, Plant::None)
     }
@@ -236,9 +208,7 @@ impl<T> PublishOnce<T> {
     }
 
     /// The value, once it is set.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get(&self) -> Option<&T> {
         match self.state.load(Ordering::Acquire) {
             // SAFETY: `READY` was stored, with release, after the slot was written, and this

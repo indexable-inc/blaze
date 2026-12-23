@@ -180,10 +180,8 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     #[inline]
-    #[blaze::pure(trusted = "core::slice::raw::from_raw_parts constructs a shared slice without mutating state")]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::raw::from_raw_parts constructs a shared slice without mutating state")]
+    #[blaze::limit(panic, alloc, block)]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: the first `len` slots hold values (the invariant); the pointer is aligned and
         // non-null even when nothing is allocated.

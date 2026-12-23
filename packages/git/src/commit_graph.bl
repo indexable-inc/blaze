@@ -6,7 +6,7 @@
 //! (`CDAT` + `EDGE`), and topological generation numbers (`generation >= 1`) so ahead/behind
 //! divergence walks avoid decompressing a single commit object from packfiles.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_git_fetch::Oid;
 use blaze_own::{Alloc, cap::Vec};

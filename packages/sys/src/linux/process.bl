@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Processes, their exits and their signals: what a spawn, a reap and the sandbox's own
 //! setup use.
 
@@ -15,8 +16,6 @@ use crate::{Errno, Fd};
 /// Used by the direct driver's wait for a child's exit.
 /// replaces libc::syscall(libc::SYS_pidfd_open) (flags 0; as blaze_sys::linux::pidfd_open(pid); returns Result<OwnedFd, Errno>, the site's -1 check becomes the Err)
 /// replaces libc::SYS_pidfd_open
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn pidfd_open(pid: i32) -> Result<OwnedFd, Errno> {
     // SAFETY: the call takes a pid and flags and no memory.
     owned(unsafe { raw::syscall2(nr::PIDFD_OPEN, raw::signed(pid), 0) })
@@ -29,8 +28,6 @@ pub fn pidfd_open(pid: i32) -> Result<OwnedFd, Errno> {
 /// once from `KernelFacts` where a caller must run there too).
 /// replaces libc::syscall(libc::SYS_pidfd_send_signal) (with a null siginfo and flags 0; as blaze_sys::linux::pidfd_send_signal(pidfd: Fd, signal: u32); returns Result<(), Errno>, the site's nonzero check becomes the Err)
 /// replaces libc::SYS_pidfd_send_signal (the call; the number as data stays nr::PIDFD_SEND_SIGNAL)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn pidfd_send_signal(pidfd: Fd, signal: u32) -> Result<(), Errno> {
     // SAFETY: a null `siginfo` and no flags: the kernel reads no memory.
     raw::check(unsafe { raw::syscall4(nr::PIDFD_SEND_SIGNAL, arg(pidfd), raw::unsigned(signal), 0, 0) })
@@ -97,8 +94,6 @@ struct SigInfo([i32; 32]);
 /// [`WaitOptions::NO_HANG`] found none ready. [`Errno::Child`] where there is no such child;
 /// [`Errno::Intr`]. Without [`WaitOptions::NO_WAIT`] the child is reaped. The direct
 /// driver's look at a child before and after its pidfd is polled.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn waitid(children: Children, options: WaitOptions) -> Result<Option<Waited>, Errno> {
     let (which, id) = match children {
         Children::Any => (0, 0),
@@ -149,8 +144,6 @@ pub struct Rusage {
 
 /// One `wait4(pid, WNOHANG)`: the child's wait status and what it used, once it has exited
 /// (and it is reaped); `None` while it runs. The direct driver's `reap_now`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn wait4_now(pid: i32) -> Result<Option<(i32, Rusage)>, Errno> {
     /// `WNOHANG`.
     const NO_HANG: usize = 1;
@@ -252,8 +245,6 @@ pub enum Cloned {
 /// output must point to a distinct, exclusively writable i32 in the appropriate process,
 /// outside `args`. For nonzero `set_tid_size`, `set_tid` must name that many readable
 /// i32 values. The parent must take ownership of any returned pidfd.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
     if args.flags & (CLONE_VM | CLONE_FILES | CLONE_SETTLS | CLONE_CHILD_CLEARTID) != 0
         || args.stack != 0 || args.stack_size != 0
@@ -273,8 +264,6 @@ pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
 }
 
 /// `exit`: the calling thread ends with `status`; the process goes on while it has others.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn exit_thread(status: i32) -> ! {
     loop {
         // SAFETY: exit takes only a status and accesses no caller buffers.
@@ -284,8 +273,6 @@ pub fn exit_thread(status: i32) -> ! {
 
 /// `exit_group`: the whole process ends with `status`, no destructor run. `Host::exit`, and
 /// the end of the panic handler's abort.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn exit_group(status: i32) -> ! {
     loop {
         // SAFETY: exit_group takes only a status and accesses no caller buffers.
@@ -294,9 +281,7 @@ pub fn exit_group(status: i32) -> ! {
 }
 
 /// `getpid`: the process's id. `Host`'s pid.
-#[blaze::noalloc]
-#[blaze::nopanic]
-#[blaze::nonblocking]
+#[blaze::limit(block)]
 pub fn getpid() -> i32 {
     // SAFETY: `getpid` takes nothing, cannot fail, and reads `current->tgid` without blocking.
     let word = unsafe { raw::syscall0_nonblocking(nr::GETPID) };
@@ -306,8 +291,6 @@ pub fn getpid() -> i32 {
 }
 
 /// `kill`: `signal` sent to the process `pid`. `Effect::Kill`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn kill(pid: i32, signal: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
     raw::check(unsafe { raw::syscall2(nr::KILL, raw::signed(pid), raw::unsigned(signal)) }).map(|_| ())
@@ -319,8 +302,6 @@ pub fn kill(pid: i32, signal: u32) -> Result<(), Errno> {
 /// the caller's own group and `kill(-1)` every process it may signal, neither of which a group
 /// id names. Used by the sandbox's end of a native build script, and the test runner's end of a
 /// test binary.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn kill_group(group: i32, signal: u32) -> Result<(), Errno> {
     if group <= 1 {
         return Err(Errno::Inval);
@@ -331,8 +312,6 @@ pub fn kill_group(group: i32, signal: u32) -> Result<(), Errno> {
 /// `sched_yield`: the CPU given to another runnable thread, if one is waiting; back at once
 /// otherwise. A spin's back-off before it parks (blaze-core's locks, blaze-spin). Linux's
 /// call returns 0; a filter that refuses it is the error.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn sched_yield() -> Result<(), Errno> {
     // SAFETY: the call takes nothing.
     raw::check(unsafe { raw::syscall0(nr::SCHED_YIELD) }).map(|_| ())
@@ -348,14 +327,10 @@ impl<'a> Arg<'a> {
     /// The null that ends a list.
     pub const END: Arg<'static> = Arg(core::ptr::null(), core::marker::PhantomData);
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn new(text: &'a CStr) -> Arg<'a> {
         Arg(text.as_ptr().cast(), core::marker::PhantomData)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     const fn is_end(self) -> bool {
         self.0.is_null()
     }
@@ -369,8 +344,6 @@ pub struct Args<'a>(&'a [Arg<'a>]);
 impl<'a> Args<'a> {
     /// `list`, or [`Errno::Inval`] where it is empty, does not end in [`Arg::END`] or holds
     /// one before its end.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn new(list: &'a [Arg<'a>]) -> Result<Args<'a>, Errno> {
         let Some((last, before)) = list.split_last() else {
             return Err(Errno::Inval);
@@ -388,8 +361,6 @@ impl<'a> Args<'a> {
 /// nothing of the caller's environment. It returns only when refused, with why. Takes
 /// [`AtFlags::NO_FOLLOW`](super::AtFlags::NO_FOLLOW) and `EMPTY_PATH`. Called in a child
 /// between `clone3` and the program, where only system calls run.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn execveat(dir: Fd, path: crate::Path<'_>, argv: Args<'_>, envp: Args<'_>, flags: super::AtFlags) -> Errno {
     // SAFETY: `path` is a live NUL-terminated string; `argv` and `envp` are live arrays of
     // pointers to live NUL-terminated strings, each ending in a null (`Args`' invariant); the
@@ -437,8 +408,6 @@ pub enum Prctl<'a> {
 
 /// `prctl`, one typed request. Used by a spawned child (its parent-death signal), a thread's
 /// name, and the sandbox before its filter.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn prctl(request: Prctl<'_>) -> Result<(), Errno> {
     /// `PR_THP_DISABLE_EXCEPT_ADVISED` (linux/prctl.h): `PR_SET_THP_DISABLE`'s third argument.
     const THP_DISABLE_EXCEPT_ADVISED: usize = 1 << 1;
@@ -457,8 +426,6 @@ pub fn prctl(request: Prctl<'_>) -> Result<(), Errno> {
 
 /// `prctl(PR_GET_NAME)`: the calling thread's name, NUL-terminated in the kernel's 16 bytes.
 /// replaces libc::PR_GET_NAME (blaze_sys::linux::thread_name())
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn thread_name() -> Result<[u8; 16], Errno> {
     let mut name = [0u8; 16];
     // SAFETY: `PR_GET_NAME` writes at most 16 bytes (TASK_COMM_LEN) into `name`, a live local,
@@ -527,8 +494,6 @@ impl SeccompFlags {
 /// replaces libc::SECCOMP_SET_MODE_FILTER (blaze_sys::linux::seccomp_filter is that operation)
 /// replaces libc::PR_SET_SECCOMP (with prctl and SECCOMP_MODE_FILTER: blaze_sys::linux::seccomp_filter(&filter, SeccompFlags::NONE), the same filter installed by the seccomp call)
 /// replaces libc::SECCOMP_MODE_FILTER (with prctl(PR_SET_SECCOMP): blaze_sys::linux::seccomp_filter)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), Errno> {
     /// `SECCOMP_SET_MODE_FILTER`.
     const SET_MODE_FILTER: usize = 1;
@@ -541,8 +506,6 @@ pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), 
     })
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn filter_length(count: usize, flags: SeccompFlags) -> Result<u16, Errno> {
     const NEW_LISTENER: u32 = 1 << 3;
     match u16::try_from(count) {
@@ -551,8 +514,6 @@ fn filter_length(count: usize, flags: SeccompFlags) -> Result<u16, Errno> {
     }
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn filter_status(result: usize) -> Result<(), Errno> {
     // TSYNC reports the first unsynchronized TID as a positive result.
     // Use the same errno as Linux's TSYNC_ESRCH mode.
@@ -564,6 +525,7 @@ fn filter_status(result: usize) -> Result<(), Errno> {
 
 #[cfg(test)]
 #[test]
+#[blaze::may(panic, alloc)]
 fn synchronized_filter_requires_zero_status() {
     assert_eq!(filter_status(0), Ok(()));
     assert_eq!(filter_status(17), Err(Errno::Srch));
@@ -586,8 +548,6 @@ pub enum MaskHow {
 /// `rt_sigprocmask`: the calling thread's signal mask changed by `set` as `how` says; the
 /// mask before. Used by a worker thread (which blocks the asynchronous signals) and a
 /// spawned child (which unblocks them before its exec).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn rt_sigprocmask(how: MaskHow, set: SigSet) -> Result<SigSet, Errno> {
     let how = match how {
         MaskHow::Block => 0,
@@ -621,8 +581,6 @@ pub enum Disposition {
 /// `rt_sigaction`: `signal`'s action set to `disposition`, with no handler (so no restorer).
 /// A handler is [`super::signal::set_action`]'s, with blaze-sys's own restorer. Used by a
 /// spawned child (its dispositions reset before the exec) and the process's `SIGPIPE`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn rt_sigaction(signal: u32, disposition: Disposition) -> Result<(), Errno> {
     let action = super::signal::SigAction {
         sa_sigaction: match disposition {
@@ -646,6 +604,7 @@ mod pidfd_signal_tests {
     /// Signal 0 through a pidfd of this process asks only whether it is there: it is; a
     /// descriptor that is no pidfd is refused.
     #[test]
+    #[blaze::may(panic, alloc)]
     fn a_pidfd_is_signalled() {
         let me = match pidfd_open(getpid()) {
             Ok(me) => me,

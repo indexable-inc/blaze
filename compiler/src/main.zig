@@ -181,6 +181,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const args = argv[1..];
     const a = init.arena.allocator();
     const io = init.io;
+    if (eq(cmd, "migrate-limits")) return @import("project/migrate_limits.zig").run(io, args, stdout);
     if (eq(cmd, "merge-file") or eq(cmd, "merge-driver")) {
         if (args.len < 3 or args.len > 4) return diagnose("usage: " ++ merge_usage, .{});
         return mergeDriver(a, io, args) catch |err| {

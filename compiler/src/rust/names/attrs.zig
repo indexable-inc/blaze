@@ -424,6 +424,20 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         // Sources written for the older compiler still opt in; the widths are always on.
         const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and word == known("blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
         if (effect) |m| {
+            const effects = @import("../effect.zig");
+            if (c.options.edition == .blaze2027 and effects.limit(m) != effects.all)
+                return c.fault(at, .invalid_attribute, "use blaze::limit with the forbidden effects, for example #[blaze::limit(alloc, panic)]");
+            if (m == .limit or m == .may) {
+                const list = effects.arguments(c.symbols, v.tokens, attr.args, m) catch |err| return c.fault(at, .invalid_attribute, switch (err) {
+                    error.DuplicateEffect => "an effect may appear only once in this list",
+                    error.UnknownEffect => "unknown effect in this list",
+                    error.GapEffectArguments => "expected a list of effects such as (panic, alloc, block)",
+                });
+                if (m == .may and (attr.inner == .inner or t.tag(place.node) != .item_fn))
+                    return c.fault(at, .invalid_attribute, "#[blaze::may] requires a function");
+                if (list.trust != null and attr.inner == .inner)
+                    return c.fault(at, .invalid_attribute, "a module limit must be checked");
+            }
             if (m == .linear or m == .must_handle) c.obligations = true;
             if (m == .drop_with) {
                 if (out.lang != null) return c.fault(at, .duplicate, "lang");
@@ -859,6 +873,8 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
     try symbols.init(a);
     defer symbols.deinit();
     for ([_]struct { Str, []const Str }{
+        .{ "#[blaze::limit(alloc, alloc)] fn f(){}", &.{"an effect may appear only once in this list"} },
+        .{ "#![blaze::may(io)]", &.{"#[blaze::may] requires a function"} },
         .{ "#[blaze::literal(x)] const fn f(){}", &.{"expected #[blaze::literal]"} },
         .{ "#[blaze::literal] #[blaze::literal] const fn f(){}", &.{"#[blaze::literal]"} },
         .{ "#[blaze::literal] struct S;", &.{"#[blaze::literal] requires an inherent fn"} },

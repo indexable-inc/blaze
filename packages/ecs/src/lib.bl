@@ -1,4 +1,4 @@
-//! `blaze_ecs`: zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`
+//! `blaze_ecs`: zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`
 //! Blaze 2040 (`edition = "blaze-2026.11"`, zero stored allocators, `using alloc: Alloc<'_>`)
 //! Flecs 4.2-equivalent archetype Entity-Component-System library.
 //!
@@ -43,7 +43,7 @@
 #![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 
 pub mod column;

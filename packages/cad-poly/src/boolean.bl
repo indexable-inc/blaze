@@ -8,7 +8,7 @@
 //! 5. Deterministic BVH vertex welding, degenerate/duplicate/twin flap cleanup, and
 //!    BVH-accelerated iterative T-junction edge splitting to guarantee watertight manifold output.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::abs;

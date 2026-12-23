@@ -57,9 +57,7 @@ pub struct Module {
 }
 
 impl Module {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &ModuleName {
         &self.name
     }
@@ -73,9 +71,7 @@ pub struct Code {
 }
 
 impl Code {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(io: Io) -> Code {
         Code { io, allowed: Allowed::Any }
     }

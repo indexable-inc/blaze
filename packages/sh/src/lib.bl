@@ -3,14 +3,14 @@
 //! - Structured values ([`Value`]: tables, records, lists, sizes, durations, dates, closures)
 //!   flow through pipelines instead of raw text bytes.
 //! - Persistent copy-on-write state ([`EngineState`], [`PMap`], [`PVec`]): `state.fork()` is O(1).
-//! - Sans-IO (`#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`): IO, clock,
+//! - Sans-IO (`#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`): IO, clock,
 //!   external processes, and `rust { ... }` cells come out as [`Request`]s answered by the host.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![feature(fn_traits, unboxed_closures)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 

@@ -1,4 +1,4 @@
-//! `blaze-ui`: zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`
+//! `blaze-ui`: zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`
 //! relational ECS UI library & Rust-authored WebGPU/Metal SDF renderer.
 //!
 //! Architecture:
@@ -23,7 +23,7 @@
 #![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 
 pub mod components;

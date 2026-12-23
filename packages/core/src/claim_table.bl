@@ -60,7 +60,7 @@
 //! Sans-IO: no clock, no thread, no allocation after `new_in`. Its tests passed before the
 //! linear claim (green b13ac2dcb9, 2026-11-17); the ported tests are not yet run.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, fmt};
 

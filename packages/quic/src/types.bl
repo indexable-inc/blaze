@@ -1,6 +1,6 @@
 //! Core QUIC types, identifiers, errors, and sans-IO event vocabulary (RFC 9000).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 use core::net::SocketAddr;

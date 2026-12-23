@@ -13,13 +13,13 @@
 //! and minimal live shader + `#[comptime]` LUT hot-reload deltas ([`compile_shader_blob`],
 //! [`diff_shader_blobs`], [`diff_shader_and_const_blobs`]).
 //!
-//! The emitter is `#![no_std]`, `#![blaze::sans_io]`, and `#![forbid(unsafe_code)]`.
+//! The emitter is `#![no_std]`, `#![blaze::limit(io)]`, and `#![forbid(unsafe_code)]`.
 //! GPU buffers use [`blaze_own::cap`] collections with an [`blaze_own::Alloc`] capability.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes, allocator_api)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]
@@ -50,7 +50,7 @@ mod numeric;
 
 /// Common ASCII identifier syntax for names inserted verbatim into shader source.
 /// Backend-specific reserved words are outside this lexical check.
-#[blaze::pure]
+#[blaze::limit(block, suspend, positions, state)]
 pub(crate) fn valid_gpu_identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')

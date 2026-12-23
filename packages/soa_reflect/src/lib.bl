@@ -12,7 +12,7 @@
 #![register_tool(blaze)]
 
 #![deny(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 #[cfg(blaze)]
 mod extended;

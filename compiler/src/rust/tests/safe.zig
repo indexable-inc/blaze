@@ -243,7 +243,7 @@ test "rust.ext_safe arithmetic that may overflow keeps its check unless the func
         .{ "fn f(a: i32, b: u32) -> i32 { ((-a * 3 - 1) << b) >> b }", null },
         .{ "fn f(a: i32) -> i32 / {} { a + a }", may },
         .{ "fn f(a: i32) -> i32 / {alloc} { let mut n = a; n -= 1; n }", may },
-        .{ "#[blaze::nopanic] fn f(a: i32) -> i32 { -a }", may },
+        .{ "#[blaze::limit(panic)] fn f(a: i32) -> i32 { -a }", may },
         .{ "fn f(a: u32, b: u32) -> u32 / {} { a << b }", may },
         .{ "fn f(a: u8, b: u8) -> u8 / {} { if a < 100 && b < 100 { a + b } else { 0 } }", null },
         .{ "fn f(n: usize) / {} { let mut i = 0; while i < n { i += 1; } }", null },

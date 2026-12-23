@@ -1274,7 +1274,7 @@ impl Connection {
 }
 
 impl Drop for Connection {
-    #[blaze::nopanic]
+    #[blaze::limit(panic)]
     fn drop(&mut self) {
         // SAFETY: `Connection::db` is open and closed only here (the `# Invariants` of
         // [`Connection`]); upheld by `Connection::open_named`. No statement remains accessible.
@@ -1673,7 +1673,7 @@ impl<'c> Raw<'c> {
 }
 
 impl Drop for Raw<'_> {
-    #[blaze::nopanic]
+    #[blaze::limit(panic)]
     fn drop(&mut self) {
         // SAFETY: `Raw::stmt` is live and finalized only here (the `# Invariants` of [`Raw`]);
         // upheld by `Raw::prepare`. Its answer repeats the last step's failure, which that
@@ -1684,10 +1684,7 @@ impl Drop for Raw<'_> {
 
 impl Statement<'_> {
     /// What binds to each placeholder: `slots()[k - 1]` to placeholder `k`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn slots(&self) -> &[Slot] {
         &self.slots
     }

@@ -269,14 +269,29 @@ pub const Definitions = struct {
         return seen.rows[@backingInt(s.roots.get(d).?)];
     }
 
-    /// A way from `d` to what has the effect `mask`: definitions, then maybe a vertex of the program that has it or leads on.
-    pub fn witness(s: *const Definitions, seen: View, d: Def, mask: row.Row) !struct { defs: []const Def, vertex: ?u32 } {
+    /// Search through the boundary in one pass. The first concrete callee
+    /// reached can itself have a longer path than another callee.
+    pub fn witness(s: *const Definitions, seen: View, d: Def, mask: row.Row, calls: anytype, rows: []const row.Row) !struct { defs: []const Def, vertices: []const u32 } {
         const e = &s.effects;
-        const path = try graph.witness(e.a, seen.starts, seen.edges, seen.local, seen.rows, @backingInt(s.roots.get(d).?), mask);
-        const vertex = e.owns.items[path[path.len - 1]].vertex;
+        const offset: u32 = @intCast(seen.rows.len);
+        const starts = try e.a.alloc(usize, seen.rows.len + calls.starts.len);
+        @memcpy(starts[0..offset], seen.starts[0..offset]);
+        for (starts[offset..], calls.starts) |*to, start| to.* = seen.edges.len + start;
+        const edges = try e.a.alloc(u32, seen.edges.len + calls.edges.len);
+        for (edges[0..seen.edges.len], seen.edges) |*to, target|
+            to.* = if (e.owns.items[target].vertex) |v| offset + v else target;
+        for (edges[seen.edges.len..], calls.edges) |*to, target| to.* = offset + target;
+        const local = try std.mem.concat(e.a, row.Row, &.{ seen.local, calls.local });
+        const all = try std.mem.concat(e.a, row.Row, &.{ seen.rows, rows });
+        const path = try graph.witness(e.a, starts, edges, local, all, @backingInt(s.roots.get(d).?), mask);
+        const boundary = for (path, 0..) |v, i| {
+            if (v >= offset) break i;
+        } else path.len;
+        const vertices = try e.a.alloc(u32, path.len - boundary);
+        for (vertices, path[boundary..]) |*to, v| to.* = v - offset;
         var defs: std.ArrayList(Def) = .empty;
         const q = s.queue.q;
-        for (path, 0..) |i, at| {
+        for (path[0..boundary]) |i| {
             const next: ?Def = if (e.keys.items[i]) |key| switch (e.ts.tag(key.term) == .fn_def) {
                 true => e.ts.get(key.term).fn_def.def,
                 false => null,
@@ -287,9 +302,8 @@ pub const Definitions = struct {
                 const parent = q.parent(last);
                 if (parent != null and q.kind(parent.?) == .trait and q.name(last) == q.name(next.?)) _ = defs.pop();
             }
-            // The caller names the vertex.
-            if (vertex == null or at + 1 != path.len) try defs.append(e.a, next.?);
+            try defs.append(e.a, next.?);
         }
-        return .{ .defs = defs.items, .vertex = vertex };
+        return .{ .defs = defs.items, .vertices = vertices };
     }
 };

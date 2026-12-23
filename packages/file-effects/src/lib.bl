@@ -1,5 +1,5 @@
 //! Zero-alloc typed linear filesystem requests (`blaze_core::request`), typestate handles
-//! (`blaze_core::handle`), and verified `#![blaze::sans_io]` filesystem machines
+//! (`blaze_core::handle`), and verified `#![blaze::limit(io)]` filesystem machines
 //! (`AtomicPublishMachine`).
 
 #![cfg_attr(not(test), no_std)]
@@ -47,7 +47,7 @@
 )]
 #![register_tool(blaze)]
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

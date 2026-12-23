@@ -1,7 +1,7 @@
 //! Depth-bounded C parser over preprocessed tokens. Allocation is explicit, and
 //! a failed parse restores the AST to its previous contents.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

@@ -63,6 +63,7 @@ pub const Options = struct {
     /// The text of `file`, when nobody shall read it.
     source: ?Str = null,
     edition: ids.Edition,
+    limit: @import("../effect.zig").PackageLimit = .{},
     /// It is to run, so it needs a `main`.
     program: bool = false,
     proc_macro_target: bool = false,
