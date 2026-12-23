@@ -88,39 +88,49 @@ const Built = struct {
 /// What `load` does beside loading.
 const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false };
 
-/// The crate of a package that `world` writes, which is chosen before the check: its records are made at the end of that.
+/// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
+/// that.
 const Records = struct {
-    bin: ?S,
-    graphs: bool,
-    /// Null after the reason was written.
-    unit: ?usize = null,
-    asked: rust_world.Asked = undefined,
+    o: *const WorldOptions,
+    /// By unit. None after the reason was written.
+    units: []const usize = &.{},
+    asked: []rust_world.Asked = &.{},
 
     fn choose(x: *Records, a: A, p: *const project.Package, dir: S, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
-        var chosen: ?usize = null;
-        for (p.roots) |i| {
-            if (x.bin) |name| if (!std.mem.eql(u8, units[i].target.name, name)) continue;
-            if (chosen != null) {
-                try w.writeAll("this package has no library and several programs; name one with --bin:");
-                for (p.roots) |root| try w.print(" {s}", .{units[root].target.name});
-                try w.writeByte('\n');
-                return null;
-            }
-            chosen = i;
-        }
-        const i = chosen orelse {
-            try w.print("this package has no program {s}\n", .{x.bin orelse "or library"});
+        var chosen: std.ArrayList(usize) = .empty;
+        const from: []const usize = if (x.o.tests) all: {
+            var some: std.ArrayList(usize) = .empty;
+            for (units, 0..) |u, i| if (u.harness) try some.append(a, i);
+            break :all some.items;
+        } else p.roots;
+        for (from) |i| if (x.o.bin) |name| {
+            if (std.mem.eql(u8, units[i].target.name, name)) try chosen.append(a, i);
+        } else try chosen.append(a, i);
+        if (chosen.items.len == 0) {
+            try w.print("this package has no {s} {s}\n", .{ if (x.o.tests) "tests of" else "program", x.o.bin orelse "or library" });
             return null;
-        };
-        const crate = p.plan.built[i] orelse {
+        }
+        if (chosen.items.len != 1 and !x.o.tests) {
+            try w.writeAll("this package has no library and several programs; name one with --bin:");
+            for (p.roots) |root| try w.print(" {s}", .{units[root].target.name});
+            try w.writeByte('\n');
+            return null;
+        }
+        for (chosen.items) |i| if (p.plan.built[i] == null) {
             try w.print("the crate {s} was not read\n", .{units[i].crate_name});
             return null;
         };
-        x.unit = i;
-        if (x.graphs) return null;
-        x.asked = .{ .a = a, .backing = general, .c = crate, .dir = dir, .read = files.again };
-        return x.asked.also();
+        x.units = chosen.items;
+        if (x.o.graphs) return null;
+        x.asked = try a.alloc(rust_world.Asked, x.units.len);
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = general, .c = p.plan.built[i].?, .dir = dir, .read = files.again };
+        return .{ .of = x, .run = each };
+    }
+
+    fn each(of: *anyopaque, db: *session.Database, keeping: ?reuse.Keeping) A.Error!void {
+        const x: *Records = @ptrCast(@alignCast(of));
+        for (x.asked) |*one| try one.run(db, keeping);
     }
 };
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
@@ -346,6 +356,8 @@ pub const WorldOptions = struct {
     /// Beside the default ones.
     features: []const S = &.{},
     all_features: bool = false,
+    /// Each crate that `test` builds, one record after the other.
+    tests: bool = false,
 
     /// Null for what the usage does not have.
     pub fn parse(a: A, args: []const S) !?WorldOptions {
@@ -356,6 +368,8 @@ pub const WorldOptions = struct {
             const arg = args[i];
             if (std.mem.eql(u8, arg, "--graphs")) {
                 o.graphs = true;
+            } else if (std.mem.eql(u8, arg, "--tests")) {
+                o.tests = true;
             } else if (std.mem.eql(u8, arg, "--all-features")) {
                 o.all_features = true;
             } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
@@ -385,7 +399,7 @@ test "project.commands what blaze world is asked" {
     const a = arena.allocator();
     const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--graphs", "--bin", "p", "--features", "c" })).?;
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .features = &.{ "a", "b", "c" } }, o);
-    try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true }, (try WorldOptions.parse(a, &.{ "--all-features", "x" })).?);
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true, .tests = true }, (try WorldOptions.parse(a, &.{ "--all-features", "--tests", "x" })).?);
     for ([_][]const S{ &.{}, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
 }
 
@@ -398,25 +412,26 @@ pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    var asking: Records = .{ .bin = o.bin, .graphs = o.graphs };
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
+    var asking: Records = .{ .o = &o };
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
         try notDone(a, w, "read", dir, err);
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
-    const chosen = asking.unit orelse return 2;
-    const unit = l.package.plan.units[chosen];
-    if (o.graphs) {
-        try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[chosen].?, l.db, out);
-        try report.flat(a, w, l.dir, l.report);
-        return l.report.status();
+    if (asking.units.len == 0) return 2;
+    for (asking.units, 0..) |i, n| {
+        const unit = l.package.plan.units[i];
+        if (o.graphs) {
+            try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[i].?, l.db, out);
+            continue;
+        }
+        const records = try asking.asked[n].made;
+        if (try records.outline.broken()) |what| {
+            try w.print("blaze world is wrong here: {s}\n", .{what});
+            return 2;
+        }
+        try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple(), .tests = if (o.tests) try testsOf(a, unit.target) else null }, out);
     }
-    const records = try asking.asked.made;
-    if (try records.outline.broken()) |what| {
-        try w.print("blaze world is wrong here: {s}\n", .{what});
-        return 2;
-    }
-    try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple() }, out);
     try report.flat(a, w, l.dir, l.report);
     return l.report.status();
 }

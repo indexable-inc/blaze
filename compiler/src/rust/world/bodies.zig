@@ -39,9 +39,14 @@ pub const Name = enum {
     blocks,
     reaches,
     lifetime,
+    /// The harness runs it. Only in a crate that has one.
+    @"test",
 
     /// The kinds of which a fact that is not there says something.
-    pub const known = std.enums.values(Name);
+    pub fn known(harness: bool) []const Name {
+        const all = std.enums.values(Name);
+        return if (harness) all else all[0 .. all.len - 1];
+    }
 };
 
 pub const Fact = struct {
@@ -144,6 +149,10 @@ pub const Bodies = struct {
             if (hasBody(c, d, kind)) try b.ask(.body, scratch.allocator(), &cache, d);
         }
         try b.reach(try b.effects.finish(backing));
+        for (c.tests) |d| {
+            const ignored = @import("../names/stability.zig").attribute(c, d, "ignore") != null;
+            try b.facts.append(a, .{ .owner = o.index(d), .name = .@"test", .at = null, .value = if (ignored) "ignore" else "", .turn = @intCast(b.facts.items.len) });
+        }
         std.mem.sort(Fact, b.facts.items, {}, Fact.before);
         return b.facts.items;
     }

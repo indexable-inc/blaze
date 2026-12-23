@@ -65,7 +65,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return commands.check(io, o.of, if (o.fresh) .fresh else .kept, stderr);
     }
     if (eq(cmd, "world")) {
-        const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--graphs]", .{});
+        const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests] [--graphs]", .{});
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "build")) {

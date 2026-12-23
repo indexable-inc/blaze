@@ -23,6 +23,9 @@ const Run = struct {
     /// Bodies' heads, bodies and functions that were read.
     made: [3]usize,
 
+    fn run(of_: *anyopaque, db: *@import("../session.zig").Database, keeping: ?reuse.Keeping) std.mem.Allocator.Error!void {
+        return @as(*world.Asked, @ptrCast(@alignCast(of_))).run(db, keeping);
+    }
     /// Null keeps nothing.
     fn of(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -31,13 +34,17 @@ const Run = struct {
         text = src;
         var s = try @import("../session.zig").Session.init(mem, &.{});
         const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = .rust2024 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = .rust2024, .cfg = .{ .flags = &.{"test"} } });
+        // What a harness would run.
+        const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
+        for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
+        @constCast(c).tests = tests;
         var db = try s.queries(1);
         var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
-        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = asked.also() };
+        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
         _ = try check.program(mem, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, if (before == null) null else &past, .flow, null);
-        if (before == null) try past.also.?.run(&asked, &db, null);
+        if (before == null) try asked.run(&db, null);
         const w = try asked.made;
         try std.testing.expectEqual(null, try w.outline.broken());
         var to: std.Io.Writer.Allocating = .init(a);
@@ -64,6 +71,16 @@ const Records = struct {
     fn item(r: *const Records, id: S) !std.json.ObjectMap {
         for (r.lines) |x| if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
         return error.NoSuchItem;
+    }
+
+    /// `word=id` of each ref, or `word=?`.
+    fn refs(r: *const Records, a: std.mem.Allocator, id: S) !S {
+        var out: std.ArrayList(u8) = .empty;
+        for ((try r.item(id)).get("refs").?.array.items) |x| {
+            const row = x.array.items;
+            try out.print(a, "{s}{s}={s}", .{ if (out.items.len == 0) "" else " ", r.src[@intCast(row[0].integer)..@intCast(row[1].integer)], if (row.len == 3) row[2].string else "?" });
+        }
+        return out.items;
     }
 
     /// `fact value why` of each fact, with the text at its place.
@@ -339,6 +356,31 @@ test "rust.world a wrong name in a crate hides none of its impls" {
         \\fn run(p: &P) -> i32 { let x = p.get(); x }
     );
     try std.testing.expectEqualStrings("lifetime @&: its own\ntype @x: i32\n", try r.facts(a, "crate::run"));
+}
+
+test "rust.world a function that the harness runs says so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "#[rustc_builtin_macro(test)] macro test($t:item) {} mod m { macro_rules! two { ($n:ident) => { #[crate::test] fn $n() {} } } two!(one); #[crate::test] #[ignore = \"slow\"] fn off() {} fn no() {} }");
+    for ([_][2]S{ .{ "crate::m::one", "" }, .{ "crate::m::off", "ignore" } }) |case| {
+        const said = for ((try r.item(case[0])).get("facts").?.array.items) |x| {
+            if (std.mem.eql(u8, x.object.get("fact").?.string, "test")) break x.object.get("value").?.string;
+        } else return error.NoTest;
+        try std.testing.expectEqualStrings(case[1], said);
+    }
+    for ((try r.item("crate::m::no")).get("facts").?.array.items) |x| try std.testing.expect(!std.mem.eql(u8, x.object.get("fact").?.string, "test"));
+}
+
+// What its calls made says what the words of a macro mean. Where two calls disagree, nothing does.
+test "rust.world a word in the body of a macro means what its calls say" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "struct A; struct B; struct Q; impl Q { fn get(&self) -> i32 { 1 } } mod x { pub struct P; } mod y { pub struct P; } macro_rules! make { ($n:ident, $m:ident) => { fn $n(q: $crate::Q, a: A, p: $m::P) -> i32 { q.get() } } } make!(f, x); make!(g, y); macro_rules! idle { () => { B } } macro_rules! apart { ($n:ident) => { mod $n { pub struct C; pub fn h(_: C) {} } } } apart!(v); apart!(w);");
+    try std.testing.expectEqualStrings("make=crate::make Q=crate::Q A=crate::A P=? get=crate::<impl Q>::get", try r.refs(a, "crate::make"));
+    try std.testing.expectEqualStrings("idle=crate::idle", try r.refs(a, "crate::idle"));
+    try std.testing.expectEqualStrings("apart=crate::apart C=? h=? C=?", try r.refs(a, "crate::apart"));
 }
 
 test "rust.world an edit makes again what reads it, and nothing else" {

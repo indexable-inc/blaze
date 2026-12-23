@@ -177,6 +177,8 @@ pub const Crate = struct {
     direct: Map(ids.Span, Def) = .empty,
     /// The `main` that runs the tests.
     harness: Def = .none,
+    /// What it runs, by path.
+    tests: []const Def = &.{},
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,

@@ -374,7 +374,7 @@ fn written(a: A, uses: *const Uses) ![]const u128 {
             h.word(@as(u64, @backingInt(tag)) << 40 | @as(u64, @intFromBool(o.hidden(b, token))) << 33 | @as(u64, @intFromBool(own)) << 32 | if (own) token - x.extent.first else token);
             h.word(word.value_ptr.*);
             if (source) continue;
-            for ([_]?ids.Span{ outer, uses.source(b, token) }) |span| if (span) |at| {
+            for ([_]?ids.Span{ outer, uses.written(b, token) }) |span| if (span) |at| {
                 const maker = &o.definitions[o.owner(at.buffer, at.token)];
                 h.bytes(maker.id);
                 h.word(at.token -% maker.extent.first);

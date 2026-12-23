@@ -18,7 +18,8 @@ const S = []const u8;
 
 pub const version = 1;
 
-pub const Header = struct { name: S, version: S, edition: S, target: S };
+/// `tests` is the program that runs those of this crate.
+pub const Header = struct { name: S, version: S, edition: S, target: S, tests: ?S = null };
 
 /// Asks for the records of a crate at the end of its check, which knows what still stands of an earlier run.
 pub const Asked = struct {
@@ -29,11 +30,7 @@ pub const Asked = struct {
     read: Read,
     made: anyerror!World = error.NotAsked,
 
-    pub fn also(x: *Asked) reuse.Also {
-        return .{ .of = x, .run = run };
-    }
-    fn run(of: *anyopaque, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
-        const x: *Asked = @ptrCast(@alignCast(of));
+    pub fn run(x: *Asked, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
         x.made = World.of(x.a, x.backing, db, x.c, x.dir, x.read, keeping);
         _ = x.made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     }
@@ -68,8 +65,12 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, @field(header, f));
         }
+        if (header.tests) |program| {
+            try to.writeAll(",\"tests\":");
+            try string(to, program);
+        }
         try to.writeAll(",\"known\":[");
-        for (bodies.Name.known, 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
+        for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         try to.writeAll("],\"cfg\":");
         try list(to, try active(a, o.c.options.cfg));
         try to.writeAll(",\"files\":[");
