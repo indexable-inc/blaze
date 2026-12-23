@@ -586,7 +586,9 @@ pub const Bodies = struct {
                     const token = @backingInt(block.origin.token);
                     const end = if (v.tokens.tags[token] == .l_brace) v.mate(token) else token;
                     const at: hir.Origin = .{ .place = block.origin.place, .token = @fromBackingInt(end) };
-                    try b.say(owner, .drop, at, what);
+                    if (b.request) |r| {
+                        if (r.wants(.end)) try b.detail(owner, at, .{ .end = .{ .value = what } });
+                    } else try b.say(owner, .drop, at, what);
                     if (env) |known| {
                         const node: ?Node = switch (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) {
                             .nothing => continue,
