@@ -1159,13 +1159,13 @@ test "reduce.printed source parses back to the same tree" {
     }) |src| {
         const first = try tt.lex(a, syms, src, .rust2024);
         const one = try parse.parse(a, &first.tokens, .file, 0);
-        try T.expectEqual(0, one.tree.errors.items.len);
+        try T.expectEqual(0, one.tree.faults().len);
         var r: Render = .init(a, &one.tree, first);
         try r.root();
         const again = try tt.lex(a, syms, r.out.items, .rust2024);
         const two = try parse.parse(a, &again.tokens, .file, 0);
         errdefer std.debug.print("{s}\n", .{r.out.items});
-        try T.expectEqual(0, two.tree.errors.items.len);
-        try T.expectEqualSlices(t.Tag, one.tree.rows.items(.tag), two.tree.rows.items(.tag));
+        try T.expectEqual(0, two.tree.faults().len);
+        try T.expectEqualSlices(t.Tag, one.tree.grown.?.rows.items(.tag), two.tree.grown.?.rows.items(.tag));
     }
 }

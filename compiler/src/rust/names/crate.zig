@@ -801,7 +801,7 @@ pub const Crate = struct {
         // Fragment parsing leaves nested functions as outlines. Complete their
         // bodies in the same tree so every place keeps its buffer and index.
         if (kind == .stmts or kind == .whole_expr or kind == .called_expr or kind == .whole_ty or kind == .whole_pat) {
-            for (0..parsed.tree.rows.len) |i| {
+            for (0..parsed.tree.len()) |i| {
                 const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
                 if (parsed.tree.tag(n) != .lazy_body) continue;
                 const range = parsed.tree.as(.lazy_body, n).body;
@@ -810,14 +810,15 @@ pub const Crate = struct {
                 const body = @import("../syntax/stmts.zig").block(&state, .plain, .none) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Syntax => {
-                        try state.tree.errors.append(a, .{ .token = state.at(), .message = state.message });
+                        try (try state.tree.more(a)).errors.append(a, .{ .token = state.at(), .message = state.message });
                         parsed.tree = state.tree;
                         continue;
                     },
                 };
                 if (state.pos != @backingInt(range.end)) return error.InvalidBodyRange;
-                state.tree.rows.set(i, state.tree.rows.get(@backingInt(body)));
-                state.tree.rows.len -= 1;
+                const rows = &state.tree.grown.?.rows;
+                rows.set(i, rows.get(@backingInt(body)));
+                rows.len -= 1;
                 parsed.tree = state.tree;
             }
         }
@@ -837,7 +838,7 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         c.lost = c.lost or parsed.lost;
-        for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
+        for (kept.faults()) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) {
             try c.outputs.put(c.work, from.call, p);
             try c.called.put(c.a, from.call, {});

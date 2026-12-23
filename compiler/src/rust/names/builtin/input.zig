@@ -149,7 +149,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
                 if (start >= end) return error.MissingPredicate;
                 var parsed = try @import("../../syntax/parse.zig").parse(c.work, &v.tokens, .expr, start);
                 defer parsed.tree.deinit(c.work);
-                if (parsed.tree.errors.items.len != 0 or parsed.end <= start or parsed.end > end or (parsed.end < end and v.tokens.tags[parsed.end] != .comma)) return error.InvalidPredicate;
+                if (parsed.tree.faults().len != 0 or parsed.end <= start or parsed.end > end or (parsed.end < end and v.tokens.tags[parsed.end] != .comma)) return error.InvalidPredicate;
                 predicate_end = parsed.end;
                 msg = if (predicate_end == end) end else predicate_end + 1;
                 try b.one(.kw_if, try c.intern("if"), start);
@@ -212,7 +212,7 @@ fn displayed(a: A, v: tt.View, msg: u32, end: u32) !?u32 {
     if (!std.mem.eql(u8, v.word(msg), "\"{}\"")) return null;
     var parsed = try @import("../../syntax/parse.zig").parse(a, &v.tokens, .expr, msg + 2);
     defer parsed.tree.deinit(a);
-    if (parsed.tree.errors.items.len != 0 or parsed.end <= msg + 2 or parsed.end > end) return null;
+    if (parsed.tree.faults().len != 0 or parsed.end <= msg + 2 or parsed.end > end) return null;
     const last = parsed.end == end or (parsed.end + 1 == end and v.tokens.tags[parsed.end] == .comma);
     return if (last) parsed.end else null;
 }
@@ -393,7 +393,7 @@ pub fn pattern(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     const out = try slice(a, v, start, end);
     var parsed = try parser.parse(a, &out, .whole_ty, 0);
     defer parsed.tree.deinit(a);
-    if (parsed.tree.errors.items.len != 0 or parsed.node == .none or parsed.tree.tag(parsed.node) != .ty_pattern) return error.InvalidPatternType;
+    if (parsed.tree.faults().len != 0 or parsed.node == .none or parsed.tree.tag(parsed.node) != .ty_pattern) return error.InvalidPatternType;
     return out;
 }
 
@@ -424,7 +424,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
     var parsed = try parser.parse(c.work, &v.tokens, .ty, start);
     defer parsed.tree.deinit(c.work);
     const comma = parsed.end;
-    if (parsed.tree.errors.items.len != 0 or comma <= start or comma >= end or tags[comma] != .comma) return error.InvalidOffsetType;
+    if (parsed.tree.faults().len != 0 or comma <= start or comma >= end or tags[comma] != .comma) return error.InvalidOffsetType;
     var fields: std.ArrayList(ids.Symbol) = .empty;
     var i = comma + 1;
     var need = true;

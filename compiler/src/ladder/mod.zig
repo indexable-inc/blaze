@@ -120,8 +120,8 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     }
     const ast = try parser.parseFull(a, &tokens);
     out.parse_ns = now() - lexed_at;
-    if (ast.tree.errors.items.len == 0) return out;
-    const err = ast.tree.errors.items[0];
+    if (ast.tree.faults().len == 0) return out;
+    const err = ast.tree.faults()[0];
     const at = @backingInt(err.token);
     const before: @import("../rust/syntax/tokens.zig").Tag = if (at == 0) .eof else tokens.tags[at - 1];
     const kind = try std.fmt.allocPrint(keep, "{s} after {s}: {s}", .{ @tagName(tokens.tags[at]), @tagName(before), err.message });

@@ -194,8 +194,8 @@ pub const Result = struct {
                 continue;
             }
             self.lexed += 1;
-            if (src.tree.errors.items.len == 0) self.parsed += 1 else {
-                const err = src.tree.errors.items[0];
+            if (src.tree.faults().len == 0) self.parsed += 1 else {
+                const err = src.tree.faults()[0];
                 try self.at(keep, .syntax, .wrong, err.message, c, buffer, @backingInt(err.token));
             }
         }

@@ -171,7 +171,7 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Need
         const close = if (block) v.mate(i) else blk: {
             var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .arm_expr, i);
             defer parsed.tree.deinit(a);
-            if (parsed.tree.errors.items.len != 0 or parsed.end > end) return error.InvalidCfgArmExpression;
+            if (parsed.tree.faults().len != 0 or parsed.end > end) return error.InvalidCfgArmExpression;
             break :blk parsed.end;
         };
         if (close <= i or (block and close >= end)) return error.InvalidCfgArm;

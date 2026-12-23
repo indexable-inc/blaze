@@ -253,7 +253,7 @@ const Projections = struct {
         } else {
             var path = try @import("../../syntax/parse.zig").parse(e.a, &e.v.tokens, .path, start);
             defer path.tree.deinit(e.a);
-            if (path.tree.errors.items.len != 0) return error.DeriveProjectionPath;
+            if (path.tree.faults().len != 0) return error.DeriveProjectionPath;
             try e.range(start, path.end);
             if (path.remainder) |rest| {
                 if (rest != .gt) return error.DeriveProjectionDelimiter;

@@ -278,7 +278,7 @@ test "rust.syntax operator grouping and block continuations" {
         const ts = try @import("source.zig").lex(a, syms, case.source, .rust2024);
         const parsed = try @import("parse.zig").parse(a, &ts, .whole_expr, 0);
         const tree = &parsed.tree;
-        try expect(0, tree.errors.items.len);
+        try expect(0, tree.faults().len);
         try expect(case.root, tree.tag(parsed.node));
         const children: [2]I = switch (tree.get(parsed.node)) {
             .expr_binary => |b| .{ b.lhs, b.rhs },

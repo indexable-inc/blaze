@@ -281,7 +281,7 @@ test "rust.body loop and question sugar preserve origins and nested ranges" {
     const tokens = try @import("../../syntax/source.zig").lex(a, symbols, "fn f() { for _ in 0..3 { while true { break; } } (1?, 0xff_u8, true.g::<_, (bool, u8)>()) }", .rust2024);
     const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
     const tr = &parsed.tree;
-    try testing.expectEqual(0, tr.errors.items.len);
+    try testing.expectEqual(0, tr.faults().len);
     const names = Fixture{ .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } }, .root = tr.list(tr.as(.root, .none).items)[0] };
     const body = try lower(a, &names, ids.Def.fromRaw(0), symbols);
     try testing.expectEqual(body.exprs.len, body.expr_origins.len);
@@ -330,7 +330,7 @@ test "rust.body coroutine frames own nested const definitions" {
         const tokens = try @import("../../syntax/source.zig").lex(a, symbols, case.source, .rust2024);
         const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
         const tr = &parsed.tree;
-        try testing.expectEqual(0, tr.errors.items.len);
+        try testing.expectEqual(0, tr.faults().len);
         const root = tr.list(tr.as(.root, .none).items)[0];
         const outer_expr = tail(tr, tr.as(.item_fn, root).body);
         const frame = if (tr.tag(outer_expr) == .expr_paren) tr.as(.expr_paren, outer_expr).value else outer_expr;

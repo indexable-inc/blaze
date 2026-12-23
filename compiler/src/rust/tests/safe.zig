@@ -28,7 +28,7 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
     const ts: rust.ty.Types = .{ .global = global, .local = local };
     const tokens = try @import("../syntax/source.zig").lex(a, symbols, Input.source, edition);
     const tree = try rust.syntax.parseFull(a, &tokens);
-    if (tree.tree.errors.items.len != 0) return tree.tree.errors.items[0].message;
+    if (tree.tree.faults().len != 0) return tree.tree.faults()[0].message;
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "safe.rs", .read = Input.read, .edition = edition });
     if (names.faults().len != 0) return names.faults()[0].text;
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);

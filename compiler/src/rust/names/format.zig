@@ -464,7 +464,7 @@ pub fn decoded(a: A, v: tt.View, lit: u32, first: u32, end: u32, text: []const u
         if (i >= end) return error.MissingFormatExpression;
         var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .expr, i);
         defer parsed.tree.deinit(a);
-        if (parsed.tree.errors.items.len != 0 or parsed.end <= i or parsed.end > end) return error.InvalidFormatExpression;
+        if (parsed.tree.faults().len != 0 or parsed.end <= i or parsed.end > end) return error.InvalidFormatExpression;
         try args.append(a, .{ .expr = .{ .start = i, .end = parsed.end } });
         i = parsed.end;
     }

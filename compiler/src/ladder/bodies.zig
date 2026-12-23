@@ -158,7 +158,7 @@ pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fal
 fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {
     const i = @backingInt(p.buffer);
     const src = &c.sources()[i];
-    if (src.from != .file or src.tokens.starts == null or src.tree.errors.items.len != 0) return .{};
+    if (src.from != .file or src.tokens.starts == null or src.tree.faults().len != 0) return .{};
     const text = c.texts.getPtr(p.buffer).?;
     if (indexes[i] == null) indexes[i] = try positions(a, src, text);
     const pos = indexes[i].?;

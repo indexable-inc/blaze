@@ -128,7 +128,7 @@ fn generator(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     if (i == limit) return error.ExpectedGeneratorClosure;
     var parsed = try syntax.parse(a, &v.tokens, .expr, i);
     defer parsed.tree.deinit(a);
-    if (parsed.end != limit or parsed.tree.errors.items.len != 0 or parsed.node == .none or
+    if (parsed.end != limit or parsed.tree.faults().len != 0 or parsed.node == .none or
         parsed.tree.tag(parsed.node) != .expr_closure) return error.ExpectedGeneratorClosure;
     const closure = parsed.tree.as(.expr_closure, parsed.node);
     if (closure.flags.is_async or closure.flags.is_gen or closure.flags.is_static or closure.flags.is_const or closure.binder.len != 0)
@@ -141,7 +141,7 @@ fn directConstant(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     if (start == last) return error.ExpectedDirectConstant;
     var parsed = try syntax.parse(a, &v.tokens, .expr, start);
     defer parsed.tree.deinit(a);
-    if (parsed.end != last or parsed.tree.errors.items.len != 0 or parsed.node == .none)
+    if (parsed.end != last or parsed.tree.faults().len != 0 or parsed.node == .none)
         return error.ExpectedDirectConstant;
     return surround(a, v, start, last, &.{
         .{ .ident, try v.symbols.intern("builtin") },
@@ -163,7 +163,7 @@ test "rust.builtin generator closure and direct const retain operand spans" {
         const v = try tt.lex(a, syms, source, .rust2024);
         const out = try generator(a, v, 0, @intCast(v.tokens.tags.len - 1));
         const parsed = try syntax.parse(a, &out, .whole_expr, 0);
-        try t.expectEqual(0, parsed.tree.errors.items.len);
+        try t.expectEqual(0, parsed.tree.faults().len);
         try t.expect(parsed.tree.as(.expr_closure, parsed.node).flags.is_gen);
         try t.expectEqual(v.origin(0), out.origin.at(1));
     }

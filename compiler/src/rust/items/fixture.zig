@@ -23,8 +23,8 @@ pub fn parse(a: A, symbols: *Symbols, source: []const u8) !Crate {
     return fromTree(a, symbols, tokens, parsed.tree);
 }
 pub fn fromTree(a: A, symbols: *Symbols, tokens: @import("../syntax/tokens.zig").Tokens, tree: t.Tree) !Crate {
-    if (tree.errors.items.len != 0) return error.Syntax;
-    var c: Crate = .{ .a = a, .symbols = symbols, .source = .{ .tree = tree, .tokens = tokens, .from = .{ .file = "fixture.rs" } }, .owners = try a.alloc(Def, tree.rows.len) };
+    if (tree.faults().len != 0) return error.Syntax;
+    var c: Crate = .{ .a = a, .symbols = symbols, .source = .{ .tree = tree, .tokens = tokens, .from = .{ .file = "fixture.rs" } }, .owners = try a.alloc(Def, tree.len()) };
     @memset(c.owners, .none);
     try c.visit(.none, .none, false, false);
     return c;

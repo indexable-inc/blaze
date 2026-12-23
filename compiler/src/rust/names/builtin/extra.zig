@@ -139,7 +139,7 @@ fn single(c: *Crate, p: Place, item: Item) !Input {
     const v = c.view(p.buffer);
     var parsed = try parse(c.work, &v.tokens, .ty, start);
     defer parsed.tree.deinit(c.work);
-    if (parsed.tree.errors.items.len != 0 or parsed.end <= start or parsed.end >= v.tokens.tags.len) return error.InvalidFieldType;
+    if (parsed.tree.faults().len != 0 or parsed.end <= start or parsed.end >= v.tokens.tags.len) return error.InvalidFieldType;
     switch (v.tokens.tags[parsed.end]) {
         .eq, .comma, .r_brace, .r_paren => {},
         else => return error.InvalidFieldType,
@@ -165,7 +165,7 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     var parsed = try parse(c.work, &v.tokens, .ty, first + 1);
     defer parsed.tree.deinit(c.work);
     const tr = &parsed.tree;
-    if (tr.errors.items.len != 0 or parsed.end != after - 1 or parsed.node == .none or tr.tag(parsed.node) != .ty_path) return error.InvalidSharedTarget;
+    if (tr.faults().len != 0 or parsed.end != after - 1 or parsed.node == .none or tr.tag(parsed.node) != .ty_path) return error.InvalidSharedTarget;
     const path = tr.as(.path, tr.as(.ty_path, parsed.node).path);
     if (path.segments.len == 0) return error.InvalidSharedTarget;
     const segment = tr.list(path.segments)[path.segments.len - 1];

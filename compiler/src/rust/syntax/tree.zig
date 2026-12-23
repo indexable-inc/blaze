@@ -306,25 +306,65 @@ const long_path = std.math.maxInt(u32);
 const Path = @FieldType(Node, "path");
 
 pub const Tree = struct {
-    /// The nodes of a parsed tree. Those in `rows` came after them.
+    /// The nodes of a parsed tree. Those in `grown` came after them.
     kept: Kept = .{},
-    rows: std.MultiArrayList(Row) = .empty,
-    /// The words of a node that has more than two.
-    payloads: std.ArrayList(u32) = .empty,
     lists: std.ArrayList(Index) = .empty,
-    /// Messages are static text.
-    errors: std.ArrayList(Error) = .empty,
-    /// The functions whose body was replaced after the tree was made, by an edit, and where it is now.
-    bodies: []const Body = &.{},
+    /// A crate has a tree for each macro call, and hardly one of them grows once it is made.
+    grown: ?*Grown = null,
+
+    /// Copies of a tree share it. `fork` gives one its own.
+    pub const Grown = struct {
+        rows: std.MultiArrayList(Row) = .empty,
+        /// The words of a node that has more than two.
+        payloads: std.ArrayList(u32) = .empty,
+        /// Messages are static text.
+        errors: std.ArrayList(Error) = .empty,
+        /// The functions whose body was replaced after the tree was made, by an edit, and where it is now.
+        bodies: []const Body = &.{},
+    };
 
     pub const Body = struct { function: Index, body: Index };
 
     pub fn deinit(self: *Tree, a: A) void {
-        self.rows.deinit(a);
-        self.payloads.deinit(a);
+        if (self.grown) |g| {
+            g.rows.deinit(a);
+            g.payloads.deinit(a);
+            g.errors.deinit(a);
+            a.destroy(g);
+        }
         self.lists.deinit(a);
-        self.errors.deinit(a);
         self.* = undefined;
+    }
+
+    pub fn more(self: *Tree, a: A) A.Error!*Grown {
+        if (self.grown) |g| return g;
+        const g = try a.create(Grown);
+        g.* = .{};
+        self.grown = g;
+        return g;
+    }
+
+    /// What is added to the copy does not show in `self`. `a` is an arena: neither frees what both have.
+    pub fn fork(self: *const Tree, a: A) A.Error!Tree {
+        var out = self.*;
+        out.grown = null;
+        out.lists = try self.lists.clone(a);
+        const g = try out.more(a);
+        if (self.grown) |from| g.* = .{
+            .rows = try from.rows.clone(a),
+            .payloads = try from.payloads.clone(a),
+            .errors = try from.errors.clone(a),
+            .bodies = from.bodies,
+        };
+        return out;
+    }
+
+    pub fn faults(self: *const Tree) []const Error {
+        return if (self.grown) |g| g.errors.items else &.{};
+    }
+
+    fn payloadsGrown(self: *const Tree) []const u32 {
+        return if (self.grown) |g| g.payloads.items else &.{};
     }
 
     const Kept = struct {
@@ -347,12 +387,12 @@ pub const Tree = struct {
     };
 
     pub fn len(self: *const Tree) usize {
-        return self.kept.tags.len + self.rows.len;
+        return self.kept.tags.len + if (self.grown) |g| g.rows.len else 0;
     }
 
     /// How many nodes it can have before it moves.
     pub fn capacity(self: *const Tree) usize {
-        return self.kept.tags.len + self.rows.capacity;
+        return self.kept.tags.len + if (self.grown) |g| g.rows.capacity else 0;
     }
 
     /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
@@ -361,27 +401,27 @@ pub const Tree = struct {
         var lists: std.ArrayList(Index) = try .initCapacity(a, self.lists.items.len + paths);
         lists.appendSliceAssumeCapacity(self.lists.items);
         std.debug.assert(self.kept.tags.len == 0);
-        var rows: std.MultiArrayList(Row) = .empty;
-        if (paths != 0) try rows.setCapacity(a, 3 * paths);
-        return .{
-            .kept = try .of(a, self.rows.slice(), self.payloads.items),
-            .rows = rows,
-            .payloads = try .initCapacity(a, paths * comptime words(@FieldType(Node, "attr"))),
-            .lists = lists,
-            .errors = .fromOwnedSlice(try a.dupe(Error, self.errors.items)),
-        };
+        const from: Grown = if (self.grown) |g| g.* else .{};
+        var out: Tree = .{ .kept = try .of(a, from.rows.slice(), from.payloads.items), .lists = lists };
+        if (paths != 0) {
+            const g = try out.more(a);
+            try g.rows.setCapacity(a, 3 * paths);
+            g.payloads = try .initCapacity(a, paths * comptime words(@FieldType(Node, "attr")));
+        }
+        if (from.errors.items.len != 0) (try out.more(a)).errors = .fromOwnedSlice(try a.dupe(Error, from.errors.items));
+        return out;
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {
         const i = @backingInt(n);
         const kept = self.kept.tags;
-        return if (i < kept.len) kept[i] else self.rows.items(.tag)[i - kept.len];
+        return if (i < kept.len) kept[i] else self.grown.?.rows.items(.tag)[i - kept.len];
     }
 
     pub fn token(self: *const Tree, n: Index) Token {
         const i = @backingInt(n);
         const kept = self.kept.tags.len;
-        return if (i < kept) @fromBackingInt(self.kept.tokens.at(i)) else self.rows.items(.token)[i - kept];
+        return if (i < kept) @fromBackingInt(self.kept.tokens.at(i)) else self.grown.?.rows.items(.token)[i - kept];
     }
 
     /// Whether a type that is written at `n` leaves a part of itself, a `_`, to inference.
@@ -421,7 +461,7 @@ pub const Tree = struct {
     /// The payload of a node whose tag is known.
     pub fn as(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
         std.debug.assert(self.tag(n) == t);
-        if (t == .item_fn and self.bodies.len != 0) for (self.bodies) |x| if (x.function == n) {
+        if (t == .item_fn) if (self.grown) |g| for (g.bodies) |x| if (x.function == n) {
             var out = self.stored(t, n);
             out.body = x.body;
             return out;
@@ -440,7 +480,7 @@ pub const Tree = struct {
         }
         if (n_words > 2) {
             const kept = self.kept.payloads.len();
-            if (a >= kept) return decode(P, self.payloads.items[a - kept ..][0..n_words]);
+            if (a >= kept) return decode(P, self.payloadsGrown()[a - kept ..][0..n_words]);
             var from: [n_words]u32 = undefined;
             for (&from, a..) |*x, i| x.* = self.kept.payloads.at(i);
             return decode(P, &from);
@@ -451,12 +491,13 @@ pub const Tree = struct {
     inline fn word(self: *const Tree, comptime which: enum { a, b }, n: Index) u32 {
         const i = @backingInt(n);
         const kept = self.kept.tags.len;
-        if (i >= kept) return self.rows.items(@field(std.MultiArrayList(Row).Field, @tagName(which)))[i - kept];
+        if (i >= kept) return self.grown.?.rows.items(@field(std.MultiArrayList(Row).Field, @tagName(which)))[i - kept];
         return if (which == .a) self.kept.a.at(i) else self.kept.b.get(i) orelse 0;
     }
 
     pub fn add(self: *Tree, a: A, at: Token, node: Node) A.Error!Index {
         const id: Index = @fromBackingInt(@as(u32, @intCast(self.len())));
+        const g = try self.more(a);
         switch (node) {
             inline else => |payload, t| {
                 const encoded = encode(@TypeOf(payload), payload);
@@ -467,13 +508,13 @@ pub const Tree = struct {
                     row.b = payload.segments.len ^ 1;
                 } else if (encoded.len > 2) {
                     if (t == .path) row.b = long_path;
-                    row.a = @intCast(self.kept.payloads.len() + self.payloads.items.len);
-                    try self.payloads.appendSlice(a, &encoded);
+                    row.a = @intCast(self.kept.payloads.len() + g.payloads.items.len);
+                    try g.payloads.appendSlice(a, &encoded);
                 } else {
                     if (encoded.len > 0) row.a = encoded[0];
                     if (encoded.len > 1) row.b = encoded[1];
                 }
-                try self.rows.append(a, row);
+                try g.rows.append(a, row);
             },
         }
         return id;
@@ -530,7 +571,7 @@ test "rust.syntax every node kind survives a round trip through its words" {
         try t.expectEqual(payload, tree.as(@field(Tag, name), id));
         try t.expectEqual(@field(Tag, name), std.meta.activeTag(tree.get(id)));
     }
-    const full = tree.payloads.items.len;
+    const full = tree.payloadsGrown().len;
     for ([_]Path{
         .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = 7, .len = 2 } },
         .{ .global = .yes, .qself = .none, .trait_len = 0, .segments = .{ .start = 7, .len = 2 } },
@@ -539,10 +580,15 @@ test "rust.syntax every node kind survives a round trip through its words" {
         const id = try tree.add(t.allocator, @fromBackingInt(0), .{ .path = path });
         try t.expectEqual(path, tree.as(.path, id));
     }
-    try t.expectEqual(full + 2 * words(Path), tree.payloads.items.len);
+    try t.expectEqual(full + 2 * words(Path), tree.payloadsGrown().len);
     // A copy has the same nodes, and takes more.
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
+    var other = try tree.fork(arena.allocator());
+    const before = tree.len();
+    try t.expectEqual(before, @backingInt(try other.add(arena.allocator(), @fromBackingInt(1), .{ .invalid = .{} })));
+    try t.expectEqual(before, tree.len());
+    try t.expectEqual(null, (try tree.exact(arena.allocator(), 0)).grown);
     var copy = try tree.exact(arena.allocator(), 1);
     const more: Node = .{ .path = .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = 9, .len = 3 } } };
     const added = try copy.add(arena.allocator(), @fromBackingInt(5), more);

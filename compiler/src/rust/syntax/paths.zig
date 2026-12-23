@@ -145,7 +145,7 @@ fn argument(p: *P) E!t.Index {
     const args = p.tree.as(.segment, segment).args;
     // Arguments precede the segment. Discard only its enclosing
     // segment, path and type, including the one-element segment list.
-    p.tree.rows.len = @backingInt(segment);
+    p.tree.grown.?.rows.len = @backingInt(segment);
     p.tree.lists.shrinkRetainingCapacity(prefix.segments.start);
     return assoc(p, at, args);
 }
@@ -345,7 +345,7 @@ test "rust.syntax qualified paths preserve the trait boundary and associated arg
         const tokens = try @import("source.zig").lex(a, syms, case.source, .rust2024);
         const result = try @import("parse.zig").parse(a, &tokens, .path, 0);
         const tree = &result.tree;
-        try testing.expectEqual(0, tree.errors.items.len);
+        try testing.expectEqual(0, tree.faults().len);
         try testing.expectEqual(tokens.tags.len - 1, result.end);
         const value = tree.as(.path, result.node);
         try testing.expect(value.qself != .none);

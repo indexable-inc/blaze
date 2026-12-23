@@ -130,8 +130,8 @@ pub fn print(a: A, tree: *const t.Tree, tokens: *const Tokens) !Tokens {
 pub fn roundTrip(a: A, symbols: *Symbols, bytes: []const u8, edition: @import("../ids.zig").Edition) !void {
     const input = try @import("source.zig").lex(a, symbols, bytes, edition);
     const parsed = try @import("parse.zig").parseFull(a, &input);
-    if (parsed.tree.errors.items.len > 0) {
-        const fault = parsed.tree.errors.items[0];
+    if (parsed.tree.faults().len > 0) {
+        const fault = parsed.tree.faults()[0];
         std.debug.print("token {d}: {s}\n", .{ @backingInt(fault.token), fault.message });
         return error.ParseFailed;
     }
