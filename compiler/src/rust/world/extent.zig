@@ -69,10 +69,15 @@ pub fn of(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) Error!Exte
     return out;
 }
 
+/// Past a token, or past all that its bracket opens. A closing one is left: what a macro gave can begin inside a group.
+pub fn after(v: tt.View, i: u32) u32 {
+    return @max(v.mate(i), i) + 1;
+}
+
 /// After the first `;` outside of all brackets.
 fn semi(v: tt.View, from: u32) u32 {
     var i = from;
-    while (v.tokens.tags[i] != .semi and v.tokens.tags[i] != .eof) i = v.mate(i) + 1;
+    while (v.tokens.tags[i] != .semi and v.tokens.tags[i] != .eof) i = after(v, i);
     return i + 1;
 }
 
@@ -88,7 +93,7 @@ fn braces(scratch: A, t: *const tree.Tree, v: tt.View, at: u32, first: u32, memb
     if (members.len != 0) {
         const inside = @backingInt(t.token(t.list(members)[0]));
         var i = at;
-        while (i < inside) : (i = v.mate(i) + 1) if (v.tokens.tags[i] == .l_brace and v.mate(i) > inside) return v.mate(i) + 1;
+        while (i < inside) : (i = after(v, i)) if (v.tokens.tags[i] == .l_brace and v.mate(i) > inside) return v.mate(i) + 1;
         return error.ItemDoesNotParse;
     }
     const parsed = try parse.parse(scratch, &v.tokens, .item, first);
