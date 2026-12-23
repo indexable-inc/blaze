@@ -26,6 +26,7 @@ pub const all = [_][]const u8{
     "install",
     "ln",
     "ls",
+    "m4",
     "make",
     "mkdir",
     "mktemp",

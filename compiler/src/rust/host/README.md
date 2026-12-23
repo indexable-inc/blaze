@@ -107,7 +107,7 @@ is native code of its own either way, so it gains nothing:
 - a run without shims has no such grant. Proc macros never have shims.
 Each of these is a case of the test "a script starts programs below its OUT_DIR". macOS only, as are the shims.
 
-The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `sed`, `awk`, `grep`, `cp`, `patch` and
+The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
 the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
 the driver nothing:
 - a run that fails leaves `<out>.log` in the program's directory: every compiler command, what it said, and the script's
@@ -118,7 +118,7 @@ the driver nothing:
 - their tests hold what the Mac's own programs gave: `base/recorded.zig` for single programs, `base/cases` for scripts.
 - `bash` is the same shell with the version, `echo` and variables of the Mac's bash 3.2, and without its arrays.
 - a file that starts with `#!/bin/sh` or names bash runs in our shell also when the script starts it directly (`parents.c`).
-- not there: cmake, perl, python, m4. A script then hears of a missing program, as on a machine without it.
+- not there: cmake, perl, python. A script then hears of a missing program, as on a machine without it.
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache

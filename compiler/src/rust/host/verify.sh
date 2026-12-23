@@ -61,7 +61,7 @@ for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-
     rustc +nightly-2026-11-15 --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
 done
 # Recorded from the Mac's own programs: see base/record.py.
-for case in shell files make patch bash; do
+for case in shell files make patch m4 bash; do
     mkdir "$root/base_$case"
     (cd "$root/base_$case" && env -i HOME=/ PATH="$root/shims" "$root/shims/$([ $case = bash ] && echo bash || echo sh)" "$OLDPWD/src/base/cases/$case.sh" 2>/dev/null) | cmp - "src/base/cases/$case.out"
 done

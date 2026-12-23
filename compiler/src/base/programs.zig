@@ -29,6 +29,7 @@ pub const all = [_]Program{
     .{ .name = "install", .run = files.install },
     .{ .name = "ln", .run = files.ln },
     .{ .name = "ls", .run = files.ls },
+    .{ .name = "m4", .run = @import("m4.zig").run },
     .{ .name = "make", .run = @import("make.zig").run },
     .{ .name = "mkdir", .run = files.mkdir },
     .{ .name = "mktemp", .run = files.mktemp },
