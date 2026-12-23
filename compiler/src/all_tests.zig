@@ -273,6 +273,7 @@ comptime {
     _ = @import("rust/host/probes.zig");
     _ = @import("rust/host/records.zig");
     _ = @import("rust/host/reruns.zig");
+    _ = @import("rust/host/script_inputs.zig");
     _ = @import("rust/host/server.zig");
     _ = @import("rust/host/spawn.zig");
     _ = @import("rust/host/statics.zig");
