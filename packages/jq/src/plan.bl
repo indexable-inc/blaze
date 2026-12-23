@@ -1,0 +1,344 @@
+//! What a filter reads of its input. `.user.id` of a record needs that one place: a filter whose
+//! every use of its input is such a path runs over the text, and the record is not built.
+
+use std::{alloc::Global, rc::Rc};
+
+use blaze_json_pick::{Paths, Picked};
+
+use crate::eval::{Record, Stop};
+use crate::ops::index;
+use crate::syntax::{Ast, Def, Part};
+use crate::value::Value;
+
+/// A filter over the places at some paths of its input, each called by its slot.
+type Plan(ast: Ast, keys: Vec<Vec<Rc<str>>>, paths: Paths<Global>)
+
+type Planner(keys: Vec<Vec<Rc<str>>>)
+
+/// The plan for `ast`, or none if it uses its input as a whole.
+fn plan(ast: Ast) -> Option<Plan> {
+    if !is_plain(ast) {
+        return None;
+    }
+    let mut planner = Planner { keys: Vec::new() };
+    let ast = planner.at(ast, &[]);
+    let mut paths = Paths::new_in(Global);
+    let mut keys = Vec::new();
+    for path in move planner.keys {
+        if path.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = path.iter().map(|key| &**key).collect();
+        let slot = paths.add(&names);
+        debug_assert_eq!(slot, keys.len());
+        keys.push(move path);
+    }
+    Some(Plan { ast, keys, paths })
+}
+
+/// Whether `select` and `empty` mean what they do in jq's own library.
+fn is_plain(ast: Ast) -> bool {
+    let mut plain = true;
+    each_def(ast, &mut |def| plain &= *def.name != *"select" && *def.name != *"empty" && !def.params.iter().any(|param| **param == *"empty"));
+    plain
+}
+
+/// Whether running the filter does nothing but give results, for any input.
+fn is_quiet(ast: Ast) -> bool {
+    let mut quiet = true;
+    each_call(ast, &mut |name| {
+        quiet &= !matches!(name, "input" | "inputs" | "debug" | "stderr" | "halt" | "halt_error" | "input_line_number" | "input_filename");
+    });
+    quiet
+}
+
+fn each_def(ast: Ast, seen: &mut dyn FnMut(&Def)) {
+    if let Ast::Def { def, .. } = ast {
+        seen(def);
+        each_def(&def.body, mut seen);
+    }
+    children(ast, &mut |child| each_def(child, mut seen));
+}
+
+fn each_call(ast: Ast, seen: &mut dyn FnMut(&str)) {
+    if let Ast::Call { name, .. } = ast {
+        seen(name);
+    }
+    if let Ast::Def { def, .. } = ast {
+        each_call(&def.body, mut seen);
+    }
+    children(ast, &mut |child| each_call(child, mut seen));
+}
+
+/// The filters that stand right in `ast`, without those in the bodies of functions.
+fn children(ast: Ast, seen: &mut dyn FnMut(&Ast)) {
+    match ast {
+        Ast::Dot | Ast::Slot(_) | Ast::Const(_) | Ast::Var { .. } | Ast::Format(_) | Ast::Break { .. } => {}
+        Ast::Text { parts, .. } => {
+            for part in parts.iter() {
+                if let Part::Value(value) = part {
+                    seen(value);
+                }
+            }
+        }
+        Ast::Index { of, key } => {
+            seen(of);
+            seen(key);
+        }
+        Ast::Slice { of, from, to } => {
+            seen(of);
+            if let Some(from) = from {
+                seen(from);
+            }
+            if let Some(to) = to {
+                seen(to);
+            }
+        }
+        Ast::Each(of) | Ast::Neg(of) => seen(of),
+        Ast::Try { body, catch } => {
+            seen(body);
+            if let Some(catch) = catch {
+                seen(catch);
+            }
+        }
+        Ast::Pipe(a, b) | Ast::Comma(a, b) | Ast::And(a, b) | Ast::Or(a, b) | Ast::Else(a, b) => {
+            seen(a);
+            seen(b);
+        }
+        Ast::Binary { left, right, .. } => {
+            seen(left);
+            seen(right);
+        }
+        Ast::Update { place, value, .. } => {
+            seen(place);
+            seen(value);
+        }
+        Ast::If { cond, then, other } => {
+            seen(cond);
+            seen(then);
+            if let Some(other) = other {
+                seen(other);
+            }
+        }
+        Ast::Array(items) => {
+            if let Some(items) = items {
+                seen(items);
+            }
+        }
+        Ast::Object(entries) => {
+            for (key, value) in entries.iter() {
+                seen(key);
+                seen(value);
+            }
+        }
+        Ast::Reduce { source, init, update, .. } => {
+            seen(source);
+            seen(init);
+            seen(update);
+        }
+        Ast::Foreach { source, init, update, extract, .. } => {
+            seen(source);
+            seen(init);
+            seen(update);
+            if let Some(extract) = extract {
+                seen(extract);
+            }
+        }
+        Ast::Bind { source, body, .. } => {
+            seen(source);
+            seen(body);
+        }
+        Ast::Label { body, .. } | Ast::Def { body, .. } => seen(body),
+        Ast::Call { args, .. } => {
+            for arg in args.iter() {
+                seen(arg);
+            }
+        }
+    }
+}
+
+/// The keys of a filter that is a path of fixed keys.
+fn keys_of(ast: Ast) -> Option<Vec<Rc<str>>> {
+    match ast {
+        Ast::Dot => Some(Vec::new()),
+        Ast::Index { of, key } => {
+            let mut keys = keys_of(of)?;
+            let Ast::Const(Value::Str(key)) = &*key else { return None };
+            keys.push(key.clone());
+            Some(keys)
+        }
+        Ast::Pipe(first, second) => {
+            let mut keys = keys_of(first)?;
+            keys.extend(keys_of(second)?);
+            Some(keys)
+        }
+        Ast::Slot(_)
+        | Ast::Const(_)
+        | Ast::Var { .. }
+        | Ast::Text { .. }
+        | Ast::Format(_)
+        | Ast::Slice { .. }
+        | Ast::Each(_)
+        | Ast::Try { .. }
+        | Ast::Comma(_, _)
+        | Ast::Neg(_)
+        | Ast::Binary { .. }
+        | Ast::And(_, _)
+        | Ast::Or(_, _)
+        | Ast::Else(_, _)
+        | Ast::Update { .. }
+        | Ast::If { .. }
+        | Ast::Array(_)
+        | Ast::Object(_)
+        | Ast::Reduce { .. }
+        | Ast::Foreach { .. }
+        | Ast::Bind { .. }
+        | Ast::Label { .. }
+        | Ast::Break { .. }
+        | Ast::Def { .. }
+        | Ast::Call { .. } => None,
+    }
+}
+
+fn joined(path: [Rc<str>], more: [Rc<str>]) -> Vec<Rc<str>> {
+    let mut path = path.to_vec();
+    path.extend(more.iter().cloned());
+    path
+}
+
+fn nothing() -> Ast {
+    Ast::Call { name: Rc::from("empty"), args: Vec::new(), at: 0 }
+}
+
+/// The condition of a `select`.
+fn selects(ast: Ast) -> Option<Rc<Ast>> {
+    let Ast::Call { name, args, .. } = ast else { return None };
+    if *name == *"select" && args.len() == 1 { args.first().cloned() } else { None }
+}
+
+impl Planner {
+    fn slot(mut self, path: [Rc<str>]) -> Ast {
+        let known = self.keys.iter().position(|known| known.as_slice() == &path[..]);
+        Ast::Slot(known.unwrap_or_else(|| {
+            self.keys.push(path.to_vec());
+            self.keys.len() - 1
+        }))
+    }
+
+    fn boxed(mut self, ast: Box<Ast>, path: [Rc<str>]) -> Box<Ast> {
+        Box::new(self.at(ast, path))
+    }
+
+    fn maybe(mut self, ast: Option<Box<Ast>>, path: [Rc<str>]) -> Option<Box<Ast>> {
+        match ast {
+            Some(ast) => Some(self.boxed(ast, path)),
+            None => None,
+        }
+    }
+
+    /// `ast` for an input that stands at `path` of the record.
+    fn at(mut self, ast: Ast, path: [Rc<str>]) -> Ast {
+        if let Some(keys) = keys_of(ast) {
+            return self.slot(&joined(path, &keys));
+        }
+        if let Some(cond) = selects(ast) {
+            return Ast::If { cond: Box::new(self.at(&cond, path)), then: Box::new(self.slot(path)), other: Some(Box::new(nothing())) };
+        }
+        match ast {
+            Ast::Pipe(first, second) => {
+                if let Some(keys) = keys_of(first) {
+                    return self.at(second, &joined(path, &keys));
+                }
+                if let Some(cond) = selects(first) {
+                    return Ast::If { cond: Box::new(self.at(&cond, path)), then: self.boxed(second, path), other: Some(Box::new(nothing())) };
+                }
+                Ast::Pipe(self.boxed(first, path), second.clone())
+            }
+            Ast::Const(_) | Ast::Var { .. } | Ast::Break { .. } | Ast::Slot(_) => ast.clone(),
+            Ast::Text { format, parts } => {
+                let mut made = Vec::new();
+                for part in parts.iter() {
+                    made.push(match part {
+                        Part::Plain(text) => Part::Plain(text.clone()),
+                        Part::Value(value) => Part::Value(self.at(value, path)),
+                    });
+                }
+                Ast::Text { format: format.clone(), parts: made }
+            }
+            Ast::Index { of, key } => Ast::Index { of: self.boxed(of, path), key: self.boxed(key, path) },
+            Ast::Slice { of, from, to } => Ast::Slice { of: self.boxed(of, path), from: self.maybe(from, path), to: self.maybe(to, path) },
+            Ast::Each(of) => Ast::Each(self.boxed(of, path)),
+            // At a place, the step to it is not what may fail quietly.
+            Ast::Try { .. } if !path.is_empty() => Ast::Pipe(Box::new(self.slot(path)), Box::new(ast.clone())),
+            Ast::Try { body, catch } => Ast::Try { body: self.boxed(body, path), catch: catch.clone() },
+            Ast::Comma(first, second) => Ast::Comma(self.boxed(first, path), self.boxed(second, path)),
+            Ast::Neg(of) => Ast::Neg(self.boxed(of, path)),
+            Ast::Binary { op, left, right } => Ast::Binary { op: op.clone(), left: self.boxed(left, path), right: self.boxed(right, path) },
+            Ast::And(left, right) => Ast::And(self.boxed(left, path), self.boxed(right, path)),
+            Ast::Or(left, right) => Ast::Or(self.boxed(left, path), self.boxed(right, path)),
+            Ast::Else(left, right) => Ast::Else(self.boxed(left, path), self.boxed(right, path)),
+            Ast::If { cond, then, other } => {
+                let other = match other {
+                    Some(other) => self.boxed(other, path),
+                    None => Box::new(self.slot(path)),
+                };
+                Ast::If { cond: self.boxed(cond, path), then: self.boxed(then, path), other: Some(other) }
+            }
+            Ast::Array(items) => Ast::Array(self.maybe(items, path)),
+            Ast::Object(entries) => {
+                let mut made = Vec::new();
+                for (key, value) in entries.iter() {
+                    let key = if let Ast::Const(_) = key { key.clone() } else { self.at(key, path) };
+                    made.push((key, self.at(value, path)));
+                }
+                Ast::Object(made)
+            }
+            Ast::Reduce { source, pattern, init, update } => {
+                Ast::Reduce { source: self.boxed(source, path), pattern: pattern.clone(), init: self.boxed(init, path), update: update.clone() }
+            }
+            Ast::Foreach { source, pattern, init, update, extract } => Ast::Foreach {
+                source: self.boxed(source, path),
+                pattern: pattern.clone(),
+                init: self.boxed(init, path),
+                update: update.clone(),
+                extract: extract.clone(),
+            },
+            Ast::Bind { source, patterns, body } => {
+                Ast::Bind { source: self.boxed(source, path), patterns: patterns.clone(), body: self.boxed(body, path) }
+            }
+            Ast::Label { name, body } => Ast::Label { name: name.clone(), body: self.boxed(body, path) },
+            Ast::Def { def, body } => Ast::Def { def: def.clone(), body: self.boxed(body, path) },
+            Ast::Call { name, args, .. } if *name == *"empty" && args.is_empty() => ast.clone(),
+            // Everything else is given the value at the path.
+            Ast::Dot | Ast::Format(_) | Ast::Update { .. } | Ast::Call { .. } => Ast::Pipe(Box::new(self.slot(path)), Box::new(ast.clone())),
+        }
+    }
+}
+
+/// The places of one record, as they stand in its text.
+type Slots<'t>(picked: &'t [Picked<'t>], keys: &'t [Vec<Rc<str>>])
+
+impl Record for Slots<'_> {
+    fn slot(self, slot: usize) -> Result<Value, Stop> {
+        let Some((text, plain)) = self.text(slot)? else { return Ok(Value::Null) };
+        if plain {
+            if let Some(inner) = text.strip_prefix('"').and_then(|text| text.strip_suffix('"')) {
+                return Ok(Value::text(inner));
+            }
+        }
+        crate::read::value(text, 0).map(|(value, _)| value).map_err(|_| crate::ops::fail("the record changed".to_string()))
+    }
+
+    fn text(self, slot: usize) -> Result<Option<(&str, bool)>, Stop> {
+        match self.picked.get(slot) {
+            Some(Picked::Found { text, plain }) => Ok(Some((text, *plain))),
+            Some(Picked::Missing) | None => Ok(None),
+            Some(Picked::Blocked { by, keys }) => {
+                let value = crate::read::value(by, 0).map(|(value, _)| value).unwrap_or_default();
+                let key = self.keys.get(slot).and_then(|path| path.get(*keys)).map_or(Value::Null, |key| Value::Str(key.clone()));
+                index(&value, &key)?;
+                Ok(None)
+            }
+        }
+    }
+}
