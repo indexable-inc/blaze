@@ -17,7 +17,7 @@ Every disk pin currently adds a full reachable graph validation.
 | Open | `main.open()` | 1 root and 1 header | disk::index |
 | Read | `state.get(id)` | P and one value | Index::get |
 | Stay | `me.name("trial", main.head())` | one pin | disk::name, owner service missing |
-| Follow | `me.name("trial", main.follow())` | one pin then revalidate affected reads | disk::follow fast-forwards clean branches, edited branches return Retry |
+| Follow | `me.name("trial", main.follow())` | one pin or diff plus bulk snapshot and publication | disk::refresh reapplies hand edits, function replay missing |
 | Fork across machines | `me.name("mine", peer.head())` | S and pin | store.send and receive, transport missing |
 | Discard | `trial.discard()` | one unlink | store.unpin |
 | Preview | `main.preview(change)` | snapshot plus affected edges and checks | Snapshot::propose |

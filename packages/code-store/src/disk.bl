@@ -563,16 +563,6 @@ pub fn name(store: &Store<'_>, target: &super::Name<'_>, at: Digest) -> Result<s
     branch(store, target.label, at)
 }
 
-/// Follow between calls. A local edit returns Retry with the local head
-/// for explicit reconciliation, never overwriting unpublished work.
-pub fn follow(store: &Store<'_>, target: &super::Name<'_>, base: Digest) -> Result<super::Landing, Error> {
-    let local = store.root(target.label)?;
-    if local != Some(base) { return Ok(super::Landing::Retry(local)); }
-    let Some(parent) = target.parent else { return Ok(super::Landing::Published(base)); };
-    let head = store.root(parent)?.ok_or(Error::Name)?;
-    if head != base { store.pin(target.label, head)?; }
-    Ok(super::Landing::Published(head))
-}
 
 pub fn copy(cx: &Cx, store: &Store<'_>, from: Index, id: Id, fresh: Id) -> Result<super::Change, Error> {
     let item = from.get(cx, store, id)?.ok_or(Error::Name)?;
@@ -616,4 +606,48 @@ pub fn land_as(
         if !name.allows(actor, row.id, super::Right::Write) { return Ok(Access::Denied(row.id)); }
     }
     Ok(Access::Allowed(land(cx, store, name.label, request)?))
+}
+
+pub enum Refresh {
+    Current(Digest),
+    Advanced { head: Digest, base: Digest },
+    Diverged,
+    Blocked(super::Error),
+}
+
+/// Carry a hand-edited overlay forward while holding the store lock.
+/// The owner remembers the returned base for next time. A blocked name
+/// stays readable. Reapplied edits are open until the compiler checks
+/// them. Pin the old tip separately to retain its individual messages.
+pub fn refresh(
+    cx: &Cx, store: &Store<'_>, target: &super::Name<'_>, base: Digest,
+    author: Digest, message: Digest, changes: &mut [super::Change],
+    rows: &mut [super::Row], delta: &mut [super::Row],
+) -> Result<Refresh, Error> {
+    let local = store.root(target.label)?.ok_or(Error::Name)?;
+    let Some(parent) = target.parent else { return Ok(Refresh::Current(local)); };
+    let next = store.root(parent)?.ok_or(Error::Name)?;
+    if next == base { return Ok(Refresh::Current(local)); }
+    if local == base {
+        store.pin(target.label, next)?;
+        return Ok(Refresh::Advanced { head: next, base: next });
+    }
+    let mut cursor = Some(local);
+    while cursor != Some(base) {
+        let Some(at) = cursor else { return Ok(Refresh::Diverged); };
+        cursor = record(cx, store, at)?.parent;
+    }
+    let overlay = edits(cx, store, Some(base), Some(local), mut changes)?;
+    let opened = open(cx, store, Some(next), Some(base), mut rows)?;
+    let Open::Ready(state) = opened else { return Ok(Refresh::Diverged); };
+    let tx = super::Transaction { read: Some(base), changes: overlay, author, message };
+    let applied = state.prepare(&tx, mut delta);
+    let ready = match applied {
+        Err(problem) => return Ok(Refresh::Blocked(move problem)),
+        Ok(batch) => batch,
+    };
+    let proposal = super::Proposal { parent: Some(next), transaction: &tx, delta: ready, check: &[] };
+    let head = append(cx, store, &super::Append { proposal: &proposal, open: true })?;
+    store.pin(target.label, head)?;
+    Ok(Refresh::Advanced { head, base: next })
 }
