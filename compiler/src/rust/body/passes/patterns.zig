@@ -94,16 +94,18 @@ pub const Constants = struct {
 
     /// Null when the value depends on a parameter.
     pub fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
-        const item: struct { def: Def, args: ty.List } = switch (b.exprs[@backingInt(e)]) {
+        const item: @FieldType(typed.Resolution, "item") = switch (b.exprs[@backingInt(e)]) {
             .const_block => |d| .{ .def = d, .args = t.args },
             else => switch (t.resolution[@backingInt(e)]) {
-                .item => |r| .{ .def = r.def, .args = r.args },
+                .item => |r| r,
                 else => return null,
             },
         };
         // No value depends on a lifetime.
         const constant = try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
-        return @import("../../types/solve/constant.zig").value(q, constant, ts);
+        const constants = @import("../../types/solve/constant.zig");
+        if (item.left and ts.flags(constant).has_param) return constants.own(q, item.def, ts.get(constant).ct_unevaluated.args);
+        return constants.value(q, constant, ts);
     }
 
     fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {

@@ -24,6 +24,14 @@ pub fn value(q: anytype, term: ty.Term, ts: ty.Types) !?ty.Term {
     return settle(q, v.def, try above.constant(q, v.def, args));
 }
 
+/// Of a trait's constant that the impl for `args` leaves to the trait. Null when its value depends on a parameter.
+pub fn own(q: anytype, d: Def, args: ty.List) !?ty.Term {
+    if (comptime !@hasDecl(@TypeOf(q.*), "typeOf") or !@hasField(@TypeOf(q.*), "db")) return null;
+    const above = q.db.above orelse return null;
+    // The trait's text alone knows nothing of `Self`; the type can have an impl for what it asks.
+    return try settle(q, d, try written(q, d)) orelse settle(q, d, try above.constant(q, d, args));
+}
+
 fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
     return switch (answer) {
         .value => |t| t,

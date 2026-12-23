@@ -472,7 +472,7 @@ pub fn Context(comptime Q: type) type {
                     if (c.q.kind(c.q.parent(r.item.def) orelse return error.MissingAssociatedOwner) != .trait) continue;
                     var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
                     const from = try s.provider(r.item.def, r.item.args) orelse continue;
-                    r.* = .{ .item = .{ .def = from.def, .args = try c.finish(from.args) } };
+                    r.* = .{ .item = .{ .def = from.def, .args = try c.finish(from.args), .left = from.def == r.item.def } };
                     if (pat == .path) whole.* = r.*;
                 }
             }
