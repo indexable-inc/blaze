@@ -10,7 +10,7 @@ const Slot = @import("places.zig").Slot;
 const eval = @import("eval.zig");
 const wide = @import("wide.zig");
 const floats = @import("floats.zig");
-const convention = @import("../../ir/ssa/convention.zig");
+const convention = ssa.convention;
 
 pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");

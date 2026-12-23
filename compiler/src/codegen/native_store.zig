@@ -2,14 +2,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ssa = @import("../ir/ssa/mod.zig");
 const squeeze = @import("../fast/squeeze.zig");
-const add = @import("../ir/ssa/digest.zig").add;
+const add = ssa.digest.add;
 const tables = @import("unwind_tables.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
 
-const pack = @import("../ir/opt/pack.zig");
+const pack = @import("pack.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
 pub const TestFiles = pack.Files;
@@ -97,7 +97,7 @@ pub const Store = struct {
         var h = Hash.init(.{});
         var body = f.*;
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
-        @import("../ir/ssa/digest.zig").nativeBody(&h, body);
+        ssa.digest.nativeBody(&h, body);
         if (masks) |table| {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) {
                 if (id >= table.len) return null;

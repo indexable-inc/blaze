@@ -18,10 +18,10 @@ Paths below start at compiler/src. See also [builds](builds.md) and
   words to targets, including declarations, and marks uncertain words.
   rust/world/digest.zig:33 hashes head and body tokens, member addresses
   and used names. Ordinary comments and space disappear, docs remain.
-- ir/opt/cache.zig:44 drops the function name and reads callee attributes.
+- codegen/optimized.zig drops the function name and reads callee attributes.
   codegen/native_store.zig:58 drops the name and reads register masks.
   Both hash instruction columns including numeric callees (ir/ssa/digest.zig:54).
-  ir/opt/pack.zig:29 separates target, features, compiler and round.
+  codegen/pack.zig separates target, features, compiler and round.
   Output names choose local slots, so a new output can still miss.
 - codegen/native.zig:79 exercises a rename with reordering. The leaf hits
   but the caller misses. codegen/aarch64/module.zig:339 already patches calls

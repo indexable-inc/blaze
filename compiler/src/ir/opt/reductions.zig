@@ -403,7 +403,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
     try e.finishBlock(cur_start);
 
     loops.redirect(out, .{ .pre = k.pre, .header = k.header, .body = k.body, .exit = k.exit, .acc = k.acc, .index = k.index }, setup, cur_block, acc, index);
-    const removed = try cfg.simplifyCfg(a, out);
+    const removed = try cfg.simplify(a, out, a, null);
     std.debug.assert(removed);
 }
 
@@ -421,7 +421,7 @@ fn findEmbedded(a: Allocator, f: *const ssa.Function) Allocator.Error!?EmbeddedK
 fn lowerEmbedded(a: Allocator, f: *const ssa.Function) Allocator.Error!?ssa.Function {
     if (!hasCandidateLoop(f)) return null;
     const first = (try findEmbedded(a, f)) orelse return null;
-    var out = try @import("../verify_packet.zig").cloneFunction(a, f);
+    var out = try f.clone(a);
     errdefer out.deinit(a);
     try spliceEmbedded(a, &out, first);
     for (0..3) |_| {
@@ -748,13 +748,13 @@ test "reductions lowers embedded popcount loop with pre-loop call and post-loop 
 
     var module = ssa.Module{};
     defer module.deinit(a);
-    _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &scalar));
-    _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &callee_fn));
-    try @import("validate.zig").validateFunc(a, &scalar, &module);
+    _ = try module.addFunction(a, try scalar.clone(a));
+    _ = try module.addFunction(a, try callee_fn.clone(a));
+    try ssa.validateFunc(a, &scalar, &module);
 
     var lowered = (try lower(a, &scalar)) orelse return error.ExpectedEmbeddedReduction;
     defer lowered.deinit(a);
-    try @import("validate.zig").validateFunc(a, &lowered, &module);
+    try ssa.validateFunc(a, &lowered, &module);
 
     var neon_sums: usize = 0;
     for (lowered.insts.items(.op), lowered.insts.items(.aux)) |op, aux| {
@@ -815,7 +815,7 @@ test "reductions mix wrapping, widening bytes, widening words and bit counts in 
     defer f.deinit(a);
     var lowered = (try lower(a, &f)) orelse return error.ExpectedEmbeddedReduction;
     defer lowered.deinit(a);
-    try @import("validate.zig").validateFunc(a, &lowered, null);
+    try ssa.validateFunc(a, &lowered, null);
     for ([_]ssa.VectorOp{ .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 }) |op| {
         try std.testing.expect(std.mem.findScalar(u32, lowered.insts.items(.aux), op.encode()) != null);
     }
@@ -875,7 +875,7 @@ test "reductions lowers embedded byte-sum, u32-sum, and byte-count with branch p
 
         var scalar = try b.finish();
         defer scalar.deinit(a);
-        try @import("validate.zig").validateFunc(a, &scalar, null);
+        try ssa.validateFunc(a, &scalar, null);
 
         var lowered = (try lower(a, &scalar)) orelse return error.ExpectedEmbeddedReduction;
         defer lowered.deinit(a);
@@ -885,7 +885,7 @@ test "reductions lowers embedded byte-sum, u32-sum, and byte-count with branch p
             .count_hit, .count_high => .sum,
         };
         try std.testing.expect(std.mem.findScalar(u32, lowered.insts.items(.aux), want.encode()) != null);
-        try @import("validate.zig").validateFunc(a, &lowered, null);
+        try ssa.validateFunc(a, &lowered, null);
 
         const needle_val: u64 = if (kind == .count_high) @as(u64, 0x100) + raw[3] else raw[3];
         for (0..81) |len| {

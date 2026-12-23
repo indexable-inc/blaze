@@ -350,7 +350,7 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (locs[i].tag != .reg) try emitStoreToLoc(allocator, code, locs[i], rd);
 }
 
-const Pattern = @import("../../ir/opt/bit_count.zig");
+const Pattern = @import("../../ir/opt.zig").BitCount;
 
 fn count(p: Pattern, i: u32) ?Unary {
     const c = p.count(i) orelse return null;
@@ -476,7 +476,7 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);
-            if (lowered.* == null) lowered.* = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
+            if (lowered.* == null) lowered.* = try original.clone(scratch);
         }
         kinds[i] = match.kind;
         lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = match.src });

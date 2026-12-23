@@ -1,7 +1,7 @@
 //! Byte-precise forwarding for disjoint memory on little-endian targets.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Memory = @import("memory_ssa.zig");
 const Allocator = std.mem.Allocator;
 const Inst = ssa.Inst;
@@ -549,8 +549,8 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     try b.ret(try b.add(low, try b.load64(slot, 8)));
     var f = try b.finish();
     defer f.deinit(a);
-    _ = try @import("driver.zig").optimizeFunc(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
@@ -568,7 +568,7 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     try b2.ret(try b2.load64(s2, 0));
     var f2 = try b2.finish();
     defer f2.deinit(a);
-    _ = try @import("driver.zig").optimizeFunc(a, &f2);
-    try @import("validate.zig").validateFunc(a, &f2, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f2);
+    try ssa.validateFunc(a, &f2, null);
     try t.expect(std.mem.findScalar(ssa.Op, f2.insts.items(.op), .load64) == null);
 }

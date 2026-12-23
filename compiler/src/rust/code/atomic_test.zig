@@ -3,6 +3,7 @@ const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const native = @import("native_test.zig");
+const calling = @import("../../codegen/tests/calling.zig");
 const lower = @import("lower.zig");
 const intrin = @import("intrinsics.zig");
 const Atomic = intrin.atomic.Spec;
@@ -120,10 +121,10 @@ fn ordered(kind: Kind) !void {
             try table.putAtomic(a, item, atom);
             const body = try graph(a, ts, word, item, kind);
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table, .records = &records }));
-            try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
+            try ssa.validateFunc(a, &module.functions.items[id], &module);
             try cases.append(a, .{ .atom = atom, .id = id, .body = body });
         }
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         for (cases.items) |case| {
             const run = try code.getFn(*const fn (u64, u64, u64) callconv(.c) u64, case.id);

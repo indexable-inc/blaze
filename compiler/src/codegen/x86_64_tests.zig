@@ -3,7 +3,7 @@
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
-const verify_packet = @import("../ir/verify_packet.zig");
+const verify_packet = @import("verify_packet.zig");
 const x = @import("x86_64.zig");
 const a = std.testing.allocator;
 const Builder = ssa.SsaBuilder;
@@ -299,7 +299,7 @@ test "IXTV1 x86 leaf and optimized loop preserve code bytes and reject malformed
         defer m.deinit(a);
         _ = try m.addFunction(a, if (loop) try sumTo() else try compute());
         const post = &m.functions.items[0];
-        var pre = try verify_packet.cloneFunction(a, post);
+        var pre = try post.clone(a);
         defer pre.deinit(a);
         _ = try opt.optimizeFunc(a, post);
         var c = try x.compileModule(a, &m, strict);

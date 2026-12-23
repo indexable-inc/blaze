@@ -75,7 +75,7 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
     product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     const add = "static mut N:u128=0; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let p=&raw mut N; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,1u128<<64|1); let v=atomic_load::<_,{O::Acquire},false>(p); if (o>>64) as u64==o as u64 && (v>>64) as u64==v as u64 {o as i32} else {-1}}}";
     try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, add }), null, &product);
-    var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+    var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     const Shared = struct {
         run: *const fn () callconv(.c) i32,
@@ -177,7 +177,7 @@ test "rust.code whole array copies preserve every byte" {
     const f = out.module.functions.items[out.entry];
     // One word-copy loop, no intermediate array copy or self-assignment.
     try t.expectEqual(1, std.mem.countScalar(@import("../../../ir/ssa/mod.zig").Op, f.insts.items(.op), .store64));
-    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
     defer image.deinit();
     const Buffers = extern struct { dst: [1027]u8, src: [1027]u8 };
     const run = try image.getFn(*const fn (i32, *Buffers) callconv(.c) i32, out.entry);
@@ -203,7 +203,7 @@ test "rust.code array assignment snapshots possibly overlapping pointees" {
     ;
     var out: @import("../../mono/mod.zig").Product = .{};
     try @import("../../compile.zig").single(a, src, null, &out);
-    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
     defer image.deinit();
     const Pair = extern struct { dst: *[17]u8, src: *const [17]u8 };
     const run = try image.getFn(*const fn (i32, *Pair) callconv(.c) i32, out.entry);
@@ -305,7 +305,7 @@ test "rust.code a type's identity does not depend on what else a build holds" {
         var product: mono.Product = .{};
         errdefer std.debug.print("{?s}: {s}\n", .{ product.fault, items });
         try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, items, reflective, main }), null, &product);
-        var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+        var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
         defer code.deinit();
         id.* = (try code.getFn(*const fn () callconv(.c) i32, 0))();
     }

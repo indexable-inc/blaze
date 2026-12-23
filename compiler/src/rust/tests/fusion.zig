@@ -40,13 +40,13 @@ test "rust.mono adjacent byte maps fuse" {
     var maps: usize = 0;
     const ssa = @import("../../ir/ssa/mod.zig");
     for (view.functions.items) |*f| {
-        try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
+        try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
             if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) maps += 1;
         }
     }
     try std.testing.expectEqual(2, maps);
-    var code = try @import("../code/native_test.zig").publish(a, &view);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
     try std.testing.expectEqual(37, run());
@@ -73,7 +73,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
     var stores: usize = 0;
     for (view.functions.items) |*f| {
-        try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
+        try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
             if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) {
                 try std.testing.expectEqual(2, f.param_noalias_mask);
@@ -90,7 +90,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
             try std.testing.expect(op != .vector or ssa.VectorOp.decode(aux) != .vstore128);
         }
     }
-    var code = try @import("../code/native_test.zig").publish(a, &view);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
     try std.testing.expectEqual(24, run());

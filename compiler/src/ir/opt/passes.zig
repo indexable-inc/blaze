@@ -1,0 +1,77 @@
+//! The passes by name. Each leaves a valid function that does the same, so a build may go without any of them, and
+//! halving the list finds the one that makes a program wrong: `blaze build --opt speed --without flow,loads`.
+//! Tests read the names from BLAZE_WITHOUT. What the others need to hold together, such as removing dead code, has no
+//! name here.
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const Pass = enum {
+    // One function.
+    loop_kernels,
+    vector_maps,
+    diamonds,
+    slots,
+    loads,
+    facts,
+    threading,
+    sinking,
+    wanted_bits,
+    private_layout,
+    periodic,
+    unroll,
+    scalar_evolution,
+    divisions,
+    hoisting,
+    // A module.
+    evaluation,
+    inlining,
+    tail_cycles,
+    dispatch,
+    local_slots,
+    heap_layout,
+    /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
+    proofs,
+    // A function that is about to be emitted.
+    reductions,
+    byte_search,
+    rotation,
+};
+
+pub const Set = std.EnumSet(Pass);
+
+/// Set before the first function is optimized, and not changed while workers run. It is part of every key under which
+/// optimized code is kept.
+pub var left_out: Set = .empty;
+
+/// Null when a name is not one of a pass.
+pub fn parse(names: []const u8) ?Set {
+    var set: Set = .empty;
+    var words = std.mem.splitScalar(u8, names, ',');
+    while (words.next()) |word| set.insert(std.meta.stringToEnum(Pass, word) orelse return null);
+    return set;
+}
+
+pub fn runs(pass: Pass) bool {
+    return !leftOut().contains(pass);
+}
+
+pub fn key() u64 {
+    comptime std.debug.assert(std.enums.values(Pass).len <= 64);
+    return leftOut().bits.mask;
+}
+
+fn leftOut() Set {
+    if (builtin.is_test and builtin.os.tag != .windows) if (std.testing.environ.getPosix("BLAZE_WITHOUT")) |names| {
+        return parse(names) orelse @panic("BLAZE_WITHOUT names something that is no pass");
+    };
+    return left_out;
+}
+
+test "passes are left out by name, and a wrong name is no silent whole build" {
+    const t = std.testing;
+    const two = parse("facts,loads").?;
+    try t.expect(two.contains(.facts) and two.contains(.loads) and two.count() == 2);
+    try t.expectEqual(null, parse("facts,"));
+    try t.expectEqual(null, parse("fact"));
+    try t.expectEqual(null, parse(""));
+}

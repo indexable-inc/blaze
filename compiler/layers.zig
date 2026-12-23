@@ -1,4 +1,4 @@
-//! Fails when a part of the compiler imports a part above it, or a line keeps the address of a list
+//! Fails when a part of the compiler imports a part above it or reaches past another part's door, or a line keeps the address of a list
 //! element while a call can move the list (`stale`). Usage: layers SRC
 const std = @import("std");
 const S = []const u8;
@@ -30,11 +30,12 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "bench_tests.zig", "main" },
     .{ "base/laws.zig", "base" },
     .{ "cas.zig", "store" },
+    .{ "codegen_tests.zig", "codegen" },
     .{ "cpu_features.zig", "fast" },
     .{ "dev_lexer.zig", "rust/syntax" },
     .{ "generated.zig", "backend_tests" },
     .{ "host_tool_main.zig", "main" },
-    .{ "l1_frontier.zig", "ir" },
+    .{ "ir_tests.zig", "ir" },
     .{ "ladder_main.zig", "main" },
     .{ "live_host_test.zig", "main" },
     .{ "macro_host_main.zig", "main" },
@@ -64,8 +65,34 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "rust/session.zig", "rust/session" },
     .{ "rust/state.zig", "rust/base" },
     .{ "rust/symbols.zig", "rust/syntax" },
-    .{ "x86_64_tests.zig", "main" },
 });
+
+/// A folder and the one file in it, or beside it, that the rest may import. That file says what the folder offers.
+const Door = struct { inside: S, door: S };
+const doors = [_]Door{
+    .{ .inside = "ir/ssa/", .door = "ir/ssa/mod.zig" },
+    .{ .inside = "ir/opt/", .door = "ir/opt.zig" },
+};
+
+/// The door that `from` goes past when it imports `to`. The lists of tests name every file that has some.
+fn past(from: S, to: S) ?S {
+    if (single.has(from) and std.mem.endsWith(u8, from, "_tests.zig")) return null;
+    for (doors) |d| {
+        if (!std.mem.startsWith(u8, to, d.inside) or std.mem.startsWith(u8, from, d.inside)) continue;
+        if (!std.mem.eql(u8, from, d.door) and !std.mem.eql(u8, to, d.door)) return d.door;
+    }
+    return null;
+}
+
+test past {
+    const t = std.testing;
+    try t.expectEqualStrings("ir/opt.zig", past("codegen/native.zig", "ir/opt/driver.zig").?);
+    try t.expectEqualStrings("ir/ssa/mod.zig", past("ir/opt/driver.zig", "ir/ssa/dom.zig").?);
+    try t.expect(past("codegen/native.zig", "ir/opt.zig") == null);
+    try t.expect(past("ir/opt.zig", "ir/opt/driver.zig") == null);
+    try t.expect(past("ir/opt/pass.zig", "ir/opt/driver.zig") == null);
+    try t.expect(past("ir_tests.zig", "ir/opt/driver.zig") == null);
+}
 
 fn rank(path: S) ?usize {
     const name = single.get(path) orelse name: {
@@ -125,6 +152,10 @@ pub fn main(init: std.process.Init) !u8 {
                 const name = rest[0 .. std.mem.indexOfScalar(u8, rest, '"') orelse break];
                 if (!std.mem.endsWith(u8, name, ".zig")) continue;
                 const full = try std.fs.path.resolvePosix(a, &.{ "/", std.fs.path.dirnamePosix(path) orelse "", name });
+                if (past(path, full[1..])) |door| {
+                    std.debug.print("layers: src/{s} imports {s}: import {s}, and let it offer what is missing\n", .{ path, full[1..], door });
+                    bad = true;
+                }
                 // A target without a place is reported as a file, or does not compile.
                 const to = rank(full[1..]) orelse continue;
                 if (to <= from) continue;

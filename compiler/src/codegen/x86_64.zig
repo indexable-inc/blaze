@@ -280,7 +280,7 @@ pub fn readsSlot(before: []const u8) bool {
     return last[0] & 0xF8 == 0x48 and last[1] == 0x8B and last[2] & 0xC7 == 0x05;
 }
 
-const BitCount = @import("../ir/opt/bit_count.zig");
+const BitCount = @import("../ir/opt.zig").BitCount;
 /// What an instruction becomes that is not what its operation says.
 const Scan = union(enum) { ordinary, dead, count: BitCount.Count };
 
