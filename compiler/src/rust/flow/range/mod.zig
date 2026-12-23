@@ -1,7 +1,8 @@
 //! Rules of the blaze edition that leave no silent fault: `syntax/hazard.zig` names what
 //! `unsafe` allows, `body/passes/arms.zig` keeps enum matches complete, `prove.zig` takes out the
 //! checks of arithmetic and indexing that cannot fail, and refuses the others where a panic is
-//! not allowed. Old editions keep their meaning.
+//! not allowed. Old editions keep their meaning, and an optimized build of one keeps no check that
+//! cannot fail.
 const std = @import("std");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
