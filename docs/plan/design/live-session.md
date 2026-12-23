@@ -3,7 +3,7 @@ status: plan
 summary: "A REPL session is one function that grows at its end, in one process that stays: every value lives on, a cell happens entirely or not at all, and each result has a name. What the front end, the host process and the compiler each do."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/rust/live_session.zig, compiler/src/rust/mono/cell.zig, compiler/src/rust/tests/live_session.zig]
+built: [compiler/src/rust/live_session.zig, compiler/src/rust/mono/cell.zig, compiler/src/rust/tests/live_session.zig, compiler/src/project/live_host.zig, compiler/src/project/live_client.zig]
 ---
 # A session that stays alive
 
@@ -70,7 +70,7 @@ before. If the cell panics, crashes, is stopped or runs out of its limit, the pa
 - What a cell did outside, a file it wrote or a message it sent, stays done. The answer to a failed cell says which of these happened.
 - A fork copies one thread. So the tasks of a cell end with the cell. Work that has to go on runs in its own process and reports
   through a channel.
-- Windows has no fork. There a failed cell makes the bindings that it could change unusable, and the message names them.
+- Windows has no fork. The first host refuses live sessions there with `GapLiveHost`.
 
 ## Each result has a name
 
@@ -106,6 +106,41 @@ struct Slot { id: u32, size: usize, align: usize }                      // new o
 ```
 
 The host never looks inside a slot. Code that drops or shows a value is in the cell that does it.
+At session end the process exits without running destructors. Undo also discards a process without dropping its values.
+
+## Host contract
+
+The [client](../../../compiler/src/project/live_client.zig) starts `blaze __host` through the confined runner.
+Give it the session grants and read access to the directory of compiled modules. Each run supplies a fresh absolute
+library path. The [host](../../../compiler/src/project/live_host.zig) uses `dlopen` for relocation, imports and unwind
+tables. The JIT takes backend instructions and data. Using it would require the compiler to send those before linking.
+An address in an older module can still be in a slot, so all successful loads stay open.
+
+Slot IDs start at zero and grow by one. Alignment is a nonzero power of two. The cell indexes the pointer table by ID.
+`Report` has C layout, in order `ptr: *mut u8`, `capacity: usize`, `len: usize`. The host supplies the buffer and
+sets length to zero. The cell fills it with the shown bytes and sets length. The compiler assigns names such as `r7`.
+
+The [wire format](../../../compiler/src/project/live_wire.zig) has one outstanding request. Each frame starts with a
+little-endian u32 byte count. A run carries the path, new slots, CPU milliseconds, memory bytes and output bytes.
+Undo, state and quit carry only their tag. Replies include status, undo depth, peak resident bytes, slot descriptions,
+shown bytes and combined stdout and stderr. At most 4096 slots and 1 MiB of shown and printed bytes together.
+A malformed frame ends the session. Closing the request stream also ends it.
+
+Only the active process reads commands. The parent drains the trial's output before it agrees to commit.
+Undo exits the child and its parent answers. At depth eight the next commit tells the oldest parent to exit.
+The launcher waits for a supervisor that holds no command stream. On Linux it also reaps orphaned snapshots.
+
+The CPU timer counts user and kernel time. Linux caps address space and requires Landlock signal scopes (ABI 6).
+On macOS the parent samples resident memory and the child checks peak usage before committing. A spike can exceed
+the budget between samples. The host profile allows fork. Ordinary isolated runs keep their existing policy.
+
+Only load compiler-generated cells that obey the ABI. They must leave host descriptors, signals and timers alone.
+The host rejects calls to libc fork from a cell. Linux denies thread creation. On macOS all threads must have
+ended before the cell returns. Avoid Objective-C initialization, Foundation and dispatch work after fork.
+Raw system calls from unsafe code can bypass the fork hooks. The host cannot infer external effects from a return code.
+
+Run `zig build test-live-host` in `compiler/` to exercise the host with hand-written shared libraries.
+Runtime checks on both systems and the three front-end integrations are pending.
 
 ## Fast enough to be the first choice
 

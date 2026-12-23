@@ -198,7 +198,13 @@ pub const Asm = struct {
         label: u32,
     };
 };
-pub const LocalInfo = struct { ty: ty.Ty, mutable: bool, name: ids.Symbol = .empty, origin: Origin };
+pub const LocalInfo = struct {
+    ty: ty.Ty,
+    mutable: bool,
+    name: ids.Symbol = .empty,
+    origin: Origin,
+    head: enum { ordinary, ends, required } = .ordinary,
+};
 pub const BlockInfo = struct {
     statements: Range,
     terminator: Terminator,

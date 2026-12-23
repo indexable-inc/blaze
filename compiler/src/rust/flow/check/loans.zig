@@ -1656,6 +1656,7 @@ fn Analysis(comptime Q: type) type {
             const loan = &s.loans.items[id];
             const u = s.used[0];
             const l = @backingInt(loan.place.local);
+            if (s.b.locals[l].head == .ends) return .{ .code = .head_temporary, .origin = s.b.locals[l].origin };
             const temporary = l > s.b.args and s.b.locals[l].name == .empty;
             // A constant returns nothing.
             const returned = u != none and s.row(u).has(id) and switch (s.q.kind(s.b.owner)) {
