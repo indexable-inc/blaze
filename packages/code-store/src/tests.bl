@@ -301,3 +301,19 @@ fn history_length_does_not_add_index_reads() {
         assert_eq!(super::measure::simulate(changes, growing).index_pages, pages);
     }
 }
+
+#[test]
+fn question_recheck_stops_at_cycles_and_keeps_branches_apart() {
+    let edges = [
+        super::Edge { dependency: 2, caller: 3 },
+        super::Edge { dependency: 1, caller: 2 },
+        super::Edge { dependency: 3, caller: 1 },
+        super::Edge { dependency: 1, caller: 2 },
+    ];
+    let main = super::Calls { head: [1; 32], edges: &edges };
+    let branch = super::Calls { head: [2; 32], edges: &edges[..1] };
+    let mut scratch = [0; 3];
+    assert_eq!(main.recheck(1, mut scratch).unwrap(), &[1, 2, 3]);
+    assert_eq!(branch.recheck(1, mut scratch).unwrap(), &[1]);
+    assert_eq!(main.recheck(1, &mut [0; 2]), Err(super::Error::Scratch));
+}
