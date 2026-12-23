@@ -2751,6 +2751,7 @@ test "rust.names found names leave scoped names and pattern bindings alone" {
     table.row("fn f()->u8{pick()} fn pick()->u8{0}" ++ pair, null);
     table.row("fn f()->u8{pick()}" ++ pair, error.NameFault);
     table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
+    table.row("fn f(_:Array<WIDTH>){} struct Array<const N:usize>; mod a{pub const WIDTH:usize=7;}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
     table.row("fn f()->u8{pick()} mod a{fn pick()->u8{1}}", error.NameFault);
     table.row("fn f()->u8{pick()} mod a{pub(crate) fn pick()->u8{1}}", null);

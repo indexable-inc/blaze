@@ -495,7 +495,7 @@ pub const Walk = struct {
     }
 
     fn argument(w: *Walk, n: Index) anyerror!void {
-        if (d.constPath(w.c, w.owner, .{ .buffer = w.at.buffer, .node = n })) |i| return w.path(i, .values);
+        if (try d.constPath(w.c, w.owner, .{ .buffer = w.at.buffer, .node = n })) |i| return w.path(i, .values);
         try w.visit(n);
     }
     fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
