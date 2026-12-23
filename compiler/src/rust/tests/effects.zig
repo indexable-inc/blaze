@@ -226,3 +226,25 @@ test "rust.ext_effects a test footprint requires one known fact and a reason" {
         try std.testing.expectError(error.GapEffectArguments, rust.compile.single(a, src, null, &out));
     }
 }
+
+test "rust.ext_effects a module limits private functions and may only lifts inherited bits" {
+    const prefix = "#![blaze::limit(alloc, block)]\n" ++ header ++ "unsafe extern \"C\" { fn leaf()->i32; } ";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "", "Forbidden effect alloc in bridge -> leaf" },
+        .{ "#[blaze::may(alloc)]", "Forbidden effect block in bridge -> leaf" },
+        .{ "#[blaze::may(alloc, block)]", null },
+        .{ "#[blaze::may(alloc, block)] #[blaze::limit(state)]", "Forbidden effect state in bridge -> leaf" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ prefix, case[0], " fn bridge()->i32 {unsafe(ffi){leaf()}} #[blaze::may(alloc, block)] ", entry, "{bridge()}" });
+        var out: mono.Product = .{};
+        const result = rust.compile.singleEdition(a, src, null, &out, .blaze2027);
+        if (case[1]) |expected| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, expected));
+            try std.testing.expect(std.mem.indexOf(u8, out.fault.?, "limit at ") != null);
+        } else try result;
+    }
+}

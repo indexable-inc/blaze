@@ -354,6 +354,7 @@ pub fn check(queue: anytype) !void {
             if (from) |v| try follows(queue, &msg, names[v]);
         }
         if (from) |v| for ((try graph.witness(a, calls.starts, calls.edges, calls.local, rows, v, row.bit(effect)))[1..]) |x| try follows(queue, &msg, calls.names[x]);
+        if (!whole and !d.isMade()) try items.describeLimit(queue.q, d, row.bit(effect), &msg, queue.a);
         queue.out.fault = msg.items;
         return error.EffectViolation;
     }

@@ -17,6 +17,9 @@ const Attributes = struct {
     marks: std.EnumSet(Mark) = .empty,
     denied: Row = 0,
     checked: Row = 0,
+    exceptions: Row = 0,
+    limits: Row = 0,
+    origin: ?@import("../names/defs.zig").Place = null,
 };
 
 pub fn footprint(q: anytype, d: Def) !?effect.Footprint {
@@ -24,6 +27,21 @@ pub fn footprint(q: anytype, d: Def) !?effect.Footprint {
 }
 
 fn read(q: anytype, d: Def) !Attributes {
+    return parse(q, d, 0);
+}
+
+pub fn describeLimit(q: anytype, d: Def, bit: Row, msg: *std.ArrayList(u8), a: std.mem.Allocator) !void {
+    var at: ?Def = d;
+    while (at) |owner| : (at = q.parent(owner)) {
+        if (owner != d and q.kind(owner) != .module) continue;
+        const place = (try parse(q, owner, bit)).origin orelse continue;
+        if (try q.db.crates.unkept[owner.crate].find(place, null)) |spot|
+            try msg.print(a, " (limit at {s}:{d})", .{ spot.file, spot.line() });
+        return;
+    }
+}
+
+fn parse(q: anytype, d: Def, sought: Row) !Attributes {
     var result: Attributes = .{};
     for (q.attrs(d)) |place| {
         const tree = &q.src(d, place).tree;
@@ -38,7 +56,7 @@ fn read(q: anytype, d: Def) !Attributes {
         result.marks.insert(m);
         result.denied |= ~effect.limit(m);
         if (attr.args.start == attr.args.end) {
-            if (m == .footprint) return error.GapEffectArguments;
+            if (m == .footprint or m == .limit or m == .may) return error.GapEffectArguments;
             result.checked |= ~effect.limit(m);
             continue;
         }
@@ -46,6 +64,37 @@ fn read(q: anytype, d: Def) !Attributes {
         const tags = q.src(d, place).tokens.tags[i..@backingInt(attr.args.end)];
         if (tags.len == 0 or tags[0] != .l_paren) return error.GapEffectArguments;
         switch (m) {
+            .limit, .may => {
+                if (tags.len < 3 or tags[tags.len - 1] != .r_paren) return error.GapEffectArguments;
+                var bits: Row = 0;
+                var trusted = false;
+                var j: usize = 1;
+                while (j < tags.len - 1) : (j += 2) {
+                    if (tags[j] != .ident) return error.GapEffectArguments;
+                    const name = q.text(words.at(i + j));
+                    if (std.mem.eql(u8, name, "trusted")) {
+                        if (bits == 0 or m == .may or q.kind(d) == .module) return error.GapEffectArguments;
+                        try trustReason(q, words, i + j, tags[j..]);
+                        trusted = true;
+                        break;
+                    }
+                    const e = std.meta.stringToEnum(Effect, name) orelse return error.UnknownEffect;
+                    if (bits & effect.bit(e) != 0) return error.DuplicateEffect;
+                    bits |= effect.bit(e);
+                    if (j + 1 < tags.len - 1 and tags[j + 1] != .comma) return error.GapEffectArguments;
+                }
+                if (m == .may) {
+                    if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return error.GapEffectArguments;
+                    result.exceptions |= bits;
+                } else {
+                    result.denied |= bits;
+                    result.limits |= bits;
+                    if (!trusted) {
+                        result.checked |= bits;
+                        if (bits & sought != 0) result.origin = place;
+                    }
+                }
+            },
             .nopanic, .pure, .noalloc, .nonblocking => try trustReason(q, words, i + 1, tags[1..]),
             .footprint => {
                 if (result.footprint != null or tags.len < 3 or tags[1] != .ident or tags[2] != .comma)
@@ -109,14 +158,14 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     // A crate's rule is about what the crate says. The `main` that runs its tests is not in its text: it reads arguments
     // and prints, and each test it calls still keeps the rule.
     if (!foreign and d != q.db.crates.inReuseKey()[d.crate].harness) if (q.parent(d)) |p| {
-        const inherited = try within(q, p);
+        const inherited = (try within(q, p)) & ~attrs.exceptions;
         allowed &= ~inherited;
         trusted &= ~inherited;
     };
     return .{ .allowed = allowed, .trusted = trusted };
 }
 
-/// Whether `module` or one around it is `sans_io`. Remembered: every function below asks.
+/// Cache the union, replaying the same shell reads on a hit.
 fn within(q: anytype, module: Def) !Row {
     if (q.effect_limits.get(module)) |known| {
         if (reads.from(q)) |r| {
@@ -125,8 +174,10 @@ fn within(q: anytype, module: Def) !Row {
         }
         return known;
     }
-    const here: Row = if ((try attributes(q, module)).contains(.sans_io)) effect.bit(.io) else 0;
-    const result = here | if (q.parent(module)) |p| try within(q, p) else 0;
+    const attrs = try read(q, module);
+    const here: Row = if (q.kind(module) == .module) attrs.limits else 0;
+    const legacy: Row = if (attrs.marks.contains(.sans_io)) effect.bit(.io) else 0;
+    const result = here | legacy | if (q.parent(module)) |p| try within(q, p) else 0;
     try q.effect_limits.put(q.a, module, result);
     return result;
 }
