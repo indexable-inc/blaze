@@ -235,59 +235,49 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         }
         let chars = chars.as_slice();
         let mut meta = false;
-        let mut at = 0;
-        while let Some(&ch) = chars.get(at) {
+        let mut input = chars.iter().copied().enumerate().peekable();
+        while let Some((at, ch)) = input.next() {
             let token = match ch {
                 '?' => {
                     meta = true;
-                    at += 1;
                     Token::AnyChar
                 }
                 '*' => {
                     meta = true;
-                    let first = at;
-                    while chars.get(at) == Some(&'*') {
-                        at += 1;
-                    }
-                    match at - first {
-                        1 => Token::AnySequence,
-                        2 => {
-                            // `**` is a whole component: after a separator or at the start, and
-                            // before a separator (taken with it) or at the end.
-                            if first != 0 && !chars.get(first - 1).copied().is_some_and(is_separator) {
-                                return Err(E::from(PatternError { pos: first - 1, refusal: Refusal::RecursiveWildcards }));
-                            }
-                            if chars.get(at).copied().is_some_and(is_separator) {
-                                at += 1;
-                            } else if at != chars.len() {
-                                return Err(E::from(PatternError { pos: at, refusal: Refusal::RecursiveWildcards }));
-                            }
-                            // Adjacent recursive components match exactly the same runs as one.
-                            if matches!(tokens.last(), Some(Token::AnyRecursiveSequence)) {
-                                continue;
-                            }
-                            Token::AnyRecursiveSequence
+                    if input.next_if(|&(_, c)| c == '*').is_none() {
+                        Token::AnySequence
+                    } else {
+                        if let Some((pos, '*')) = input.peek().copied() {
+                            return Err(E::from(PatternError { pos, refusal: Refusal::Wildcards }));
                         }
-                        _ => return Err(E::from(PatternError { pos: first + 2, refusal: Refusal::Wildcards })),
+                        if let Some(pos) = at.checked_sub(1) {
+                            if !chars.get(pos).copied().is_some_and(is_separator) {
+                                return Err(E::from(PatternError { pos, refusal: Refusal::RecursiveWildcards }));
+                            }
+                        }
+                        if let Some((pos, c)) = input.next() {
+                            if !is_separator(c) {
+                                return Err(E::from(PatternError { pos, refusal: Refusal::RecursiveWildcards }));
+                            }
+                        }
+                        // Adjacent recursive components match exactly the same runs as one.
+                        if matches!(tokens.last(), Some(Token::AnyRecursiveSequence)) {
+                            continue;
+                        }
+                        Token::AnyRecursiveSequence
                     }
                 }
                 '[' => {
                     meta = true;
-                    // The class's first character may be `]`, so the closing one is looked for
-                    // from the one after it.
-                    let negated = chars.get(at + 1) == Some(&'!');
-                    let from = at + 1 + usize::from(negated);
                     let invalid = PatternError { pos: at, refusal: Refusal::InvalidRange };
-                    let tail = chars.get(from + 1..).ok_or(invalid)?;
-                    let close = from + 1 + tail.iter().position(|it| *it == ']').ok_or(invalid)?;
+                    let negated = input.next_if(|&(_, c)| c == '!').is_some();
+                    // A first `]` belongs to the class.
+                    let (from, _) = input.next().ok_or(invalid)?;
+                    let (close, _) = input.find(|&(_, c)| c == ']').ok_or(invalid)?;
                     let range = Class::parse::<E>(chars.get(from..close).ok_or(invalid)?, classes)?;
-                    at = close + 1;
                     if negated { Token::AnyExcept(range) } else { Token::AnyWithin(range) }
                 }
-                c => {
-                    at += 1;
-                    Token::Char(c)
-                }
+                c => Token::Char(c),
             };
             E::push(tokens, token)?;
         }
@@ -364,7 +354,8 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         // One cell per character boundary, including the empty suffix.
         // Scan backwards, keeping the previous value of the next cell.
         let erased = Erased::new(&self.storage);
-        let row = make_row(erased.handle(), middle.chars().count() + 1, free_end)?;
+        let boundaries = middle.char_indices().map(|(at, _)| at).chain(core::iter::once(middle.len()));
+        let row = make_row(erased.handle(), boundaries.count(), free_end)?;
         let mut row = LinearGuard::new(row, |v| v.drop_with_fn(&self.storage, drop));
         let Some(end) = row.last_mut() else { return Ok(false) };
         *end = true;
@@ -523,7 +514,12 @@ fn split_root(pattern: &str) -> (&str, &str, bool) {
     let drive = matches!(pattern.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
     let prefix = if drive { 2 } else { 0 };
     let Some(rest) = pattern.get(prefix..) else { return (".", pattern, false) };
-    let end = prefix + usize::from(rest.starts_with(is_separator));
+    let end = match (drive, rest.starts_with(is_separator)) {
+        (true, true) => 3,
+        (true, false) => 2,
+        (false, true) => 1,
+        (false, false) => 0,
+    };
     match pattern.get(..end) {
         Some(scope) if !scope.is_empty() => (scope, rest.trim_start_matches(is_separator), true),
         Some(_) | None => (".", pattern, false),
@@ -562,6 +558,9 @@ impl<'a> DropWith<Alloc<'a>> for WalkPath {
 }
 
 impl WalkPath {
+    // A successful insertion always has a smaller zero-based index.
+    const ROOT: usize = usize::MAX;
+
     fn prefix(&self) -> Prefix {
         Prefix { len: self.text.len(), id: self.id }
     }
@@ -581,7 +580,7 @@ impl WalkPath {
                 self.id = *id;
                 key.1.free();
             } else {
-                self.id = edges.len() + 1;
+                self.id = edges.len();
                 if let Err(refused) = edges.try_insert(key, self.id) {
                     let ((_, name), _) = refused.value;
                     name.free();
@@ -643,7 +642,7 @@ pub fn glob_in<T: Tree>(
     let path = WalkPath {
         text: cap::String::try_from_str(scope_str)?,
         drive_len,
-        id: 0,
+        id: WalkPath::ROOT,
         edges: overlapping.then(cap::BTreeMap::new),
     };
     let mut path = LinearGuard::new(path, move |p| p.drop_with(alloc));
@@ -659,7 +658,7 @@ pub fn glob_in<T: Tree>(
                     out.push(GlobEntry { path: cap::String::try_from_str(&path.text)?, status: Ok(()) });
                 }
             } else if let Some(part) = parts.get(at) {
-                let parent = if path.text.as_str() == "." { Prefix { len: 0, id: 0 } } else { path.prefix() };
+                let parent = if path.text.as_str() == "." { Prefix { len: 0, id: WalkPath::ROOT } } else { path.prefix() };
                 if !part.meta {
                     let s = part.as_str();
                     path.descend(parent, s)?;
