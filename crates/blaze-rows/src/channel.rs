@@ -162,6 +162,22 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    #[test]
+    fn recover_nested_row_types() {
+        let path = std::path::PathBuf::from(format!("target/nested-{}", std::process::id()));
+        let root = || Disk::new(path.clone(), false);
+        let c = Channel::open(root(), "items").unwrap();
+        let row = vec![Some((4u64, String::from("a"))), None];
+        c.send(&row).unwrap();
+        let shape = blaze_channel::channel_shape(&root(), "items").unwrap().unwrap();
+        assert_eq!(row_type(&shape).unwrap().ty, "Vec<Option<(u64,String,)>>");
+        assert_eq!(c.rows().run().unwrap(), vec![row]);
+        let ty = row_type("(Build{target:String,failed:bool},Option<Build{target:String,failed:bool}>,)").unwrap();
+        assert_eq!(ty.ty, "(Build,Option<Build>,)");
+        assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     // Make the first poll miss even though a row is ready on the next poll.
     struct Delayed<'a>(Disk, &'a Cell<bool>);
     impl Storage for Delayed<'_> {

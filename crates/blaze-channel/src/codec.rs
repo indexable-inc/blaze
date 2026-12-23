@@ -106,6 +106,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_bool_length_and_utf8() {
+        assert!(Vec::<u8>::decode(&mut &[255; 8][..]).is_none());
         assert!(bool::decode(&mut &[2][..]).is_none());
         assert!(String::decode(&mut &[255; 8][..]).is_none());
         assert!(String::decode(&mut &[1, 0, 0, 0, 0, 0, 0, 0, 255][..]).is_none());
@@ -165,14 +166,21 @@ impl<T: Codec> Codec for Vec<T> {
     fn encode(&self, out: &mut Vec<u8>) {
         self.len().encode(out);
         for value in self {
+            let before = out.len();
             value.encode(out);
+            // Even an empty record must cost one byte of vector input.
+            if out.len() == before { out.push(0); }
         }
     }
     fn decode(input: &mut &[u8]) -> Option<Self> {
         let len = usize::decode(input)?;
+        if len > input.len() { return None; }
         let mut values = Vec::new();
         for _ in 0..len {
-            values.push(T::decode(input)?);
+            let before = input.len();
+            let value = T::decode(input)?;
+            if input.len() == before && u8::decode(input)? != 0 { return None; }
+            values.push(value);
         }
         Some(values)
     }
