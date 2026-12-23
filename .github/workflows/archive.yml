@@ -3,7 +3,6 @@
 name: archive
 
 on:
-  pull_request:
   push:
     branches: [main]
     paths: ['compiler/tools/release/**', 'compiler/src/cli/older.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', 'compiler/src/project/confined.zig', 'site/install.ps1', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
