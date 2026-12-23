@@ -108,7 +108,7 @@ fn main() {
         std::process::exit(blaze_shell::term_server::run_cli_api(args.get(2..).unwrap_or_default()));
     }
     #[cfg(target_os = "macos")]
-    macos_app::run(args);
+    blaze_objc::pool(|| macos_app::run(args));
     #[cfg(target_os = "linux")]
     if let Err(error) = headless_repl() {
         eprintln!("blaze-shell: command stream: {error}");
@@ -210,6 +210,9 @@ fn headless_repl() -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+mod app;
+
+#[cfg(target_os = "macos")]
 mod macos_app {
     use core::cell::RefCell;
     use std::path::PathBuf;
@@ -229,21 +232,9 @@ mod macos_app {
     };
     use blaze_vt::input::key::{Key, OptionAsAlt, Platform};
     use blaze_vt::terminal::{Effect, Opts as VtOpts, Terminal};
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-    use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
-        NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
-        NSPasteboard, NSPasteboardTypeString, NSResponder, NSView, NSWindow, NSWindowOcclusionState,
-        NSWindowStyleMask, NSWindowTitleVisibility,
-    };
-    use objc2_core_graphics::CGColor;
-    use objc2_foundation::{
-        NSDate, NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-        NSString,
-    };
-    use objc2_metal::MTLCreateSystemDefaultDevice;
-    use objc2_quartz_core::{CAMetalLayer, CATransaction, kCAGravityTopLeft};
+    use crate::app::{self, App, Window, Size, Layer};
+    use blaze_shell::keys::{Event, Modifiers};
+    use blaze_objc::pool;
 
     use blaze_shell::agent_hub::{
         AgentHub, AgentHubAction, AgentRecord, AgentStatus, layout_agent_hub_pane,
@@ -292,18 +283,6 @@ mod macos_app {
     const RESIZE_CORNER: f32 = 9.0;
 
     #[inline]
-    /// Show or hide the close, minimise and zoom buttons (they live in the sidebar's header).
-    fn set_traffic_lights_visible(window: &NSWindow, visible: bool) {
-        for kind in [
-            objc2_app_kit::NSWindowButton::CloseButton,
-            objc2_app_kit::NSWindowButton::MiniaturizeButton,
-            objc2_app_kit::NSWindowButton::ZoomButton,
-        ] {
-            if let Some(button) = window.standardWindowButton(kind) {
-                button.setHidden(!visible);
-            }
-        }
-    }
 
     fn on_resize_edge(x: f32, y: f32, w: f32, h: f32) -> bool {
         if x <= RESIZE_EDGE || x >= w - RESIZE_EDGE || y <= RESIZE_EDGE || y >= h - RESIZE_EDGE {
@@ -516,14 +495,15 @@ mod macos_app {
         }
         *cur = Some(next);
         let cursor = match next {
-            CursorKind::Arrow => NSCursor::arrowCursor(),
-            CursorKind::Pointer => NSCursor::pointingHandCursor(),
-            CursorKind::IBeam => NSCursor::IBeamCursor(),
-            CursorKind::ClosedHand => NSCursor::closedHandCursor(),
-            CursorKind::ResizeEW => NSCursor::resizeLeftRightCursor(),
-            CursorKind::ResizeNS => NSCursor::resizeUpDownCursor(),
+            CursorKind::Arrow => c"arrowCursor",
+            CursorKind::Pointer => c"pointingHandCursor",
+            CursorKind::IBeam => c"IBeamCursor",
+            CursorKind::ClosedHand => c"closedHandCursor",
+            CursorKind::ResizeEW => c"resizeLeftRightCursor",
+            CursorKind::ResizeNS => c"resizeUpDownCursor",
         };
-        cursor.set();
+        // SAFETY: each selector above is a no-argument NSCursor factory.
+        unsafe { app::cursor(cursor) };
     }
 
     fn cursor_for_point(
@@ -1265,11 +1245,7 @@ mod macos_app {
         if text.is_empty() {
             return;
         }
-        let pb = NSPasteboard::generalPasteboard();
-        // SAFETY: valid static AppKit pasteboard type.
-        let t = unsafe { NSPasteboardTypeString };
-        pb.clearContents();
-        pb.setString_forType(&NSString::from_str(text), t);
+        app::copy(text);
     }
 
     /// Collect all live child PTY and background-job PIDs across every pane & tab so the
@@ -2719,7 +2695,7 @@ mod macos_app {
         )
     }
 
-    fn grid_for(size: NSSize, m: Metrics, scale: f64) -> (u16, u16) {
+    fn grid_for(size: Size, m: Metrics, scale: f64) -> (u16, u16) {
         // Account for horizontal padding + unified `TOP_BAR_H` so full-screen TUIs (`claude`, `vim`)
         // never clip below the bottom edge or collide with session tabs!
         let (cell_w, cell_h) = cell_px_of(m);
@@ -2819,7 +2795,7 @@ mod macos_app {
     fn apply_find_overlay_at(
         scene: &mut Scene,
         fb: &mut blaze_shell::find::FindBar,
-        size: NSSize,
+        size: Size,
         fonts: &mut FontBook,
         font_points: f64,
         cursor_vis: bool,
@@ -3466,99 +3442,10 @@ mod macos_app {
         }
     }
 
-    /// Install standard macOS Application and Window menus so system shortcuts
-    /// (`Cmd+H` Hide, `Cmd+Opt+H` Hide Others, `Cmd+M` Minimize, `Cmd+Q` Quit,
-    /// `Cmd+`` ` window cycling) behave like a first-class native macOS app.
-    fn install_macos_menu(app: &NSApplication, mtm: MainThreadMarker) {
-        let menubar = NSMenu::new(mtm);
 
-        // 1. Application menu ("blaze-shell").
-        let app_menu_item = NSMenuItem::new(mtm);
-        let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("blaze-shell"));
-        // SAFETY: standard AppKit responder selectors (`hide:`, `hideOtherApplications:`,
-        // `unhideAllApplications:`, `terminate:`) are valid Objective-C selectors on NSApplication.
-        unsafe {
-            let hide_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str("Hide blaze-shell"),
-                Some(sel!(hide:)),
-                &NSString::from_str("h"),
-            );
-            app_menu.addItem(&hide_item);
-
-            let hide_others = NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str("Hide Others"),
-                Some(sel!(hideOtherApplications:)),
-                &NSString::from_str("h"),
-            );
-            hide_others.setKeyEquivalentModifierMask(
-                NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-            );
-            app_menu.addItem(&hide_others);
-
-            let show_all = NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str("Show All"),
-                Some(sel!(unhideAllApplications:)),
-                &NSString::from_str(""),
-            );
-            app_menu.addItem(&show_all);
-
-            app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-            let quit_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str("Quit blaze-shell"),
-                Some(sel!(terminate:)),
-                &NSString::from_str("q"),
-            );
-            app_menu.addItem(&quit_item);
-        }
-        app_menu_item.setSubmenu(Some(&app_menu));
-        menubar.addItem(&app_menu_item);
-
-        // 2. Window menu ("Window").
-        let win_menu_item = NSMenuItem::new(mtm);
-        let win_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Window"));
-        // SAFETY: standard AppKit NSWindow/NSApplication selectors.
-        unsafe {
-            let min_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str("Minimize"),
-                Some(sel!(performMiniaturize:)),
-                &NSString::from_str("m"),
-            );
-            win_menu.addItem(&min_item);
-
-            let zoom_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str("Zoom"),
-                Some(sel!(performZoom:)),
-                &NSString::from_str(""),
-            );
-            win_menu.addItem(&zoom_item);
-
-            win_menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-            let front_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str("Bring All to Front"),
-                Some(sel!(arrangeInFront:)),
-                &NSString::from_str(""),
-            );
-            win_menu.addItem(&front_item);
-        }
-        win_menu_item.setSubmenu(Some(&win_menu));
-        menubar.addItem(&win_menu_item);
-
-        app.setMainMenu(Some(&menubar));
-        app.setWindowsMenu(Some(&win_menu));
-    }
-
-    enum ResizeEvent {
+    pub(crate) enum ResizeEvent {
         WillStartLiveResize,
-        FrameSize { size: NSSize, live: bool },
+        FrameSize { size: Size, live: bool },
         DidEndLiveResize,
     }
 
@@ -3566,7 +3453,7 @@ mod macos_app {
         static RESIZE_HOOK: RefCell<Option<*mut dyn FnMut(ResizeEvent)>> = const { RefCell::new(None) };
     }
 
-    fn dispatch_resize_event(ev: ResizeEvent) {
+    pub(crate) fn dispatch_resize_event(ev: ResizeEvent) {
         let ptr = RESIZE_HOOK.with(|c| c.borrow_mut().take());
         if let Some(p) = ptr {
             // SAFETY: `p` is installed on the main thread for the dynamic extent of an AppKit
@@ -3592,61 +3479,11 @@ mod macos_app {
         body()
     }
 
-    define_class!(
-        // SAFETY: `NSView` subclass with empty ivars on the main thread only; forwards to super.
-        #[unsafe(super(NSView, NSResponder, NSObject))]
-        #[thread_kind = MainThreadOnly]
-        #[name = "BlazeMetalView"]
-        struct BlazeMetalView;
-
-        // SAFETY: NSView inherits the full NSObject protocol implementation.
-        unsafe impl NSObjectProtocol for BlazeMetalView {}
-
-        impl BlazeMetalView {
-            // SAFETY: NSView takes an NSSize by value and returns void.
-            #[unsafe(method(setFrameSize:))]
-            fn set_frame_size(&self, size: NSSize) {
-                // SAFETY: NSView implements setFrameSize: with the same ABI.
-                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
-                dispatch_resize_event(ResizeEvent::FrameSize { size, live: self.inLiveResize() });
-            }
-
-            // SAFETY: NSView's notification takes no arguments and returns void.
-            #[unsafe(method(viewWillStartLiveResize))]
-            fn will_start_live_resize(&self) {
-                // SAFETY: forwarding to superclass.
-                let _: () = unsafe { msg_send![super(self), viewWillStartLiveResize] };
-                dispatch_resize_event(ResizeEvent::WillStartLiveResize);
-            }
-
-            // SAFETY: NSView's notification takes no arguments and returns void.
-            #[unsafe(method(viewDidEndLiveResize))]
-            fn did_end_live_resize(&self) {
-                // SAFETY: forwarding to superclass.
-                let _: () = unsafe { msg_send![super(self), viewDidEndLiveResize] };
-                dispatch_resize_event(ResizeEvent::DidEndLiveResize);
-            }
-
-            // SAFETY: NSView accepts a nullable NSEvent and returns BOOL.
-            #[unsafe(method(acceptsFirstMouse:))]
-            fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-                true
-            }
-        }
-    );
-
-    impl BlazeMetalView {
-        fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(());
-            // SAFETY: calling `NSView`'s designated initializer `initWithFrame:` on main thread.
-            unsafe { msg_send![super(this), initWithFrame: frame] }
-        }
-    }
 
     // Keep the rasterized buffers alive through drawing or offscreen PNG capture.
     fn with_frame<R>(
         scene: &Scene,
-        size: NSSize,
+        size: Size,
         scale: f64,
         anim_epoch: Option<Instant>,
         renderer: &Renderer,
@@ -3730,24 +3567,24 @@ mod macos_app {
 
     // Match the renderer's 128 MiB BGRA frame budget on the onscreen Metal layer.
     // The viewport stays in logical points even when the backing texture is smaller.
-    fn drawable_size(size: NSSize, scale: f64) -> NSSize {
+    fn drawable_size(size: Size, scale: f64) -> Size {
         let w = (size.width * scale).round().max(1.0).min(16_384.0);
         let h = (size.height * scale).round().max(1.0).min(16_384.0);
         let factor = (33_554_432.0 / (w * h)).sqrt().min(1.0);
-        NSSize::new((w * factor).floor().max(1.0), (h * factor).floor().max(1.0))
+        Size::new((w * factor).floor().max(1.0), (h * factor).floor().max(1.0))
     }
 
     /// Reflow and present the resized scene inside the active CoreAnimation transaction.
     fn with_window_resize(
-        window: &NSWindow,
-        layer: &CAMetalLayer,
+        window: &Window,
+        layer: &Layer,
         renderer: &Renderer,
         wm: &TileManager<'static>,
         panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         fonts: &mut FontBook,
         icon_atlas: &mut IconAtlas,
         image_atlas: &mut ImageAtlas,
-        size: &mut NSSize,
+        size: &mut Size,
         scale: &mut f64,
         anim_epoch: Instant,
         has_animated_images: &mut bool,
@@ -3762,18 +3599,18 @@ mod macos_app {
     ) {
         with_resize_hook(&mut |ev| match ev {
             ResizeEvent::WillStartLiveResize => {
-                layer.setPresentsWithTransaction(true);
+                layer.presents_with_transaction(true);
             }
             ResizeEvent::DidEndLiveResize => {
-                layer.setPresentsWithTransaction(false);
+                layer.presents_with_transaction(false);
                 *pty_sizes_dirty = true;
                 *dirty = true;
             }
             ResizeEvent::FrameSize { size: new_size, live } => {
-                if new_size.width < 40.0 || new_size.height < 40.0 || !window.isVisible() {
+                if new_size.width < 40.0 || new_size.height < 40.0 || !window.visible() {
                     return;
                 }
-                let new_scale = window.backingScaleFactor().max(1.0);
+                let new_scale = window.scale().max(1.0);
                 if (new_scale - *scale).abs() > f64::EPSILON {
                     *scale = new_scale;
                     *fonts = FontBook::new(FONT_POINTS, *scale);
@@ -3781,17 +3618,13 @@ mod macos_app {
                     image_atlas.set_scale(*scale);
                 }
                 *size = new_size;
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                layer.setContentsScale(*scale);
-                layer.setDrawableSize(drawable_size(*size, *scale));
-                CATransaction::commit();
+                layer.resize(*scale, drawable_size(*size, *scale));
 
                 if !live {
-                    layer.setPresentsWithTransaction(true);
+                    layer.presents_with_transaction(true);
                 }
 
-                let cursor_vis = window.isKeyWindow();
+                let cursor_vis = window.key();
                 let (mut scene, next_tl) = build_window_scene(
                     wm,
                     panes,
@@ -3822,11 +3655,12 @@ mod macos_app {
                 *has_animated_images = with_frame(
                     &scene, *size, *scale, Some(anim_epoch), renderer,
                     (&mut *fonts, &mut *icon_atlas, &mut *image_atlas),
-                    |frame| renderer.draw(layer, frame),
+                    // SAFETY: Layer retains the CAMetalLayer attached to this renderer's device.
+                    |frame| unsafe { renderer.draw(&layer.0, frame) },
                 ).1;
                 if !live {
-                    CATransaction::flush();
-                    layer.setPresentsWithTransaction(false);
+                    layer.flush();
+                    layer.presents_with_transaction(false);
                 }
                 clear_draw_data(&mut scene);
                 *composite_scene = scene;
@@ -3881,7 +3715,7 @@ mod macos_app {
     }
 
     pub fn run(args: Vec<String>) {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if !App::on_main_thread() {
             eprintln!("blaze-shell must run on the main thread");
             return;
         };
@@ -3915,116 +3749,49 @@ mod macos_app {
         let mut last_term_rev = term_server.revision();
         startup.mark("term server");
 
-        let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(if cli.screenshot.is_some() {
-            NSApplicationActivationPolicy::Accessory
-        } else {
-            NSApplicationActivationPolicy::Regular
-        });
-        if cli.screenshot.is_none() {
-            install_macos_menu(&app, mtm);
-        }
-        app.finishLaunching();
+        let Some(app) = App::launch(cli.screenshot.is_some()) else {
+            eprintln!("blaze-shell: could not install AppKit menus");
+            return;
+        };
         startup.mark("appkit launch");
 
         let init_w = 1140.0;
         let init_h = 820.0;
-        let rect = NSRect::new(NSPoint::new(160.0, 120.0), NSSize::new(init_w, init_h));
-        let style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::Miniaturizable
-            | NSWindowStyleMask::Resizable
-            | NSWindowStyleMask::FullSizeContentView;
-        // SAFETY: valid content rect, style mask, and buffered backing store on main thread.
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                rect,
-                style,
-                NSBackingStoreType::Buffered,
-                false,
-            )
+        let Some(window) = Window::new(&app, Size::new(init_w, init_h)) else {
+            eprintln!("blaze-shell: could not create AppKit window and views");
+            return;
         };
-        // SAFETY: `window` stays alive for the duration of `run()`.
-        unsafe { window.setReleasedWhenClosed(false) };
-        window.setTitle(&NSString::from_str("blaze-shell"));
-        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-        window.setTitlebarAppearsTransparent(true);
-        window.setMovableByWindowBackground(false);
-        window.setAcceptsMouseMovedEvents(true);
-        // A see-through window: the sidebar and the margin around the content card show the
-        // blurred desktop through an `NSVisualEffectView`; the content card itself is opaque.
-        window.setOpaque(false);
-        window.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
-        // SAFETY: `NSAppearanceNameDarkAqua` is a valid static AppKit constant.
-        let dark_name = unsafe { objc2_app_kit::NSAppearanceNameDarkAqua };
-        if let Some(app_dark) = objc2_app_kit::NSAppearance::appearanceNamed(dark_name) {
-            use objc2_app_kit::NSAppearanceCustomization as _;
-            window.setAppearance(Some(&app_dark));
-        }
-        window.setMinSize(NSSize::new(420.0, 260.0));
-        let view = BlazeMetalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(init_w, init_h)));
-        view.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-        let backdrop = objc2_app_kit::NSVisualEffectView::initWithFrame(
-            objc2_app_kit::NSVisualEffectView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(init_w, init_h)),
-        );
-        backdrop.setMaterial(objc2_app_kit::NSVisualEffectMaterial::Sidebar);
-        backdrop.setBlendingMode(objc2_app_kit::NSVisualEffectBlendingMode::BehindWindow);
-        backdrop.setState(objc2_app_kit::NSVisualEffectState::Active);
-        backdrop.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-        window.setContentView(Some(&backdrop));
-        backdrop.addSubview(&view);
-        window.makeFirstResponder(Some(&view));
 
         startup.mark("window and view");
-        let Some(device) = MTLCreateSystemDefaultDevice() else {
+        let Some(device) = app::metal_device() else {
             eprintln!("blaze-shell: no Metal GPU device");
             std::process::exit(1);
         };
-        let renderer = Renderer::new(device);
+        // SAFETY: Metal returned a retained MTLDevice.
+        let renderer = unsafe { Renderer::new(device) };
         startup.mark("metal renderer");
-        let layer = CAMetalLayer::new();
-        layer.setDevice(Some(renderer.device()));
-        layer.setPixelFormat(PIXEL_FORMAT);
-        layer.setFramebufferOnly(true);
-        // Disable implicit CoreAnimation stretch/fade actions and anchor contents top-left
-        // (matching `den-native`) so window resizes never stretch old frames or flash white.
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        // SAFETY: `kCAGravityTopLeft` is a valid QuartzCore static NSString constant.
-        layer.setContentsGravity(unsafe { kCAGravityTopLeft });
-        // Transparent where nothing is drawn, so the blurred backdrop shows through.
-        layer.setOpaque(false);
-        let ground = CGColor::new_srgb(0.0, 0.0, 0.0, 0.0);
-        layer.setBackgroundColor(Some(&ground));
-        CATransaction::commit();
-        view.setLayer(Some(&layer));
-        view.setWantsLayer(true);
+        let Some(layer) = Layer::attach(&window, renderer.device(), PIXEL_FORMAT) else {
+            eprintln!("blaze-shell: could not attach Metal layer");
+            return;
+        };
 
         if cli.screenshot.is_none() {
             window.center();
-            window.makeKeyAndOrderFront(None);
-            app.activateIgnoringOtherApps(true);
+            window.front();
+            app.activate();
         }
 
         startup.mark("show window");
-        let mut scale = window.backingScaleFactor().max(1.0);
+        let mut scale = window.scale().max(1.0);
         let mut fonts = FontBook::new(FONT_POINTS, scale);
         // The process's heap, named once at the program's entry (D102); `main` taking `heap: Heap` is listed.
         let heap = blaze_own::Heap::process();
         let mut icon_atlas = IconAtlas::new(scale, heap.alloc());
         let mut image_atlas = ImageAtlas::new(scale);
         startup.mark("fonts and atlases");
-        let mut size = view.bounds().size;
-        layer.setContentsScale(scale);
-        layer.setDrawableSize(drawable_size(size, scale));
+        let mut size = window.size();
+        layer.scale(scale);
+        layer.drawable_size(drawable_size(size, scale));
 
         let (mut wm, _, first_pane_id) = TileManager::new(heap.alloc());
         let mut panes: std::collections::BTreeMap<PaneId, ShellApp> = std::collections::BTreeMap::new();
@@ -4139,7 +3906,7 @@ mod macos_app {
         let mut pty_buf = vec![0u8; 1 << 16];
         let mut keybuf = [0u8; 128];
         let mut dirty = true;
-        let mut was_key_window = window.isKeyWindow();
+        let mut was_key_window = window.key();
         let mut pty_sizes_dirty = false;
         let mut composite_scene = Scene::new();
         let mut sidebar_owners = Vec::new();
@@ -4199,67 +3966,51 @@ mod macos_app {
                 dirty = true;
             }
             let lights = chrome.traffic_lights_visible();
-            autoreleasepool(|_| {
+            pool(|| {
                 if traffic_lights_shown != Some(lights) {
-                    set_traffic_lights_visible(&window, lights);
+                    window.traffic_lights(lights);
                     traffic_lights_shown = Some(lights);
                 }
-                // SAFETY: `NSDefaultRunLoopMode` is a valid Foundation static string.
-                let mode = unsafe { NSDefaultRunLoopMode };
-                let until = NSDate::dateWithTimeIntervalSinceNow(crate::event_poll_timeout_secs(
-                    dirty,
-                    was_hidden,
-                ));
-                let mut events: Vec<Retained<NSEvent>> = Vec::with_capacity(8);
+                let timeout = crate::event_poll_timeout_secs(dirty, was_hidden);
+                let mut events = Vec::with_capacity(8);
                 with_window_resize(
                     &window, &layer, &renderer, &wm, &mut panes, &mut fonts,
                     &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
                     &mut has_animated_images, &mut tile_layout, &mut composite_scene,
                     &mut sidebar_owners, &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
                     || {
-                        if let Some(first) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                            NSEventMask::Any,
-                            Some(&until),
-                            mode,
-                            true,
-                        ) {
+                        if let Some(first) = app.next(Some(timeout)) {
                             events.push(first);
                             // Leave excess events queued in AppKit for the next frame.
                             while events.len() < 1024 {
-                                let Some(more) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                                    NSEventMask::Any,
-                                    None,
-                                    mode,
-                                    true,
-                                ) else { break };
+                                let Some(more) = app.next(None) else { break };
                                 events.push(more);
                             }
                         }
                     },
                 );
                 for ev in events {
-                    match ev.r#type() {
-                        NSEventType::KeyDown if window.isKeyWindow() => {
-                            let flags = ev.modifierFlags();
-                            let key = keys::key_of(ev.keyCode());
-                            let shift = flags.contains(NSEventModifierFlags::Shift);
-                            let ctrl = flags.contains(NSEventModifierFlags::Control);
-                            let alt = flags.contains(NSEventModifierFlags::Option);
+                    match ev.kind() {
+                        Event::KEY_DOWN if window.key() => {
+                            let flags = ev.modifiers();
+                            let key = keys::key_of(ev.key_code());
+                            let shift = flags.contains(Modifiers::SHIFT);
+                            let ctrl = flags.contains(Modifiers::CONTROL);
+                            let alt = flags.contains(Modifiers::OPTION);
                             let chars = ev
-                                .charactersIgnoringModifiers()
-                                .map(|s| s.to_string())
+                                .unmodified()
                                 .unwrap_or_default();
                             let lower = chars.to_ascii_lowercase();
 
                             // Native macOS application & window shortcuts ALWAYS win (never swallowed
                             // by the composer, Command Palette, Yazi, or active PTY).
-                            if flags.contains(NSEventModifierFlags::Command) {
+                            if flags.contains(Modifiers::COMMAND) {
                                 if !ctrl && !alt && !shift && (key == Key::KeyH || lower == "h") {
-                                    app.hide(None);
+                                    app.hide();
                                     continue;
                                 }
                                 if !ctrl && !alt && !shift && (key == Key::KeyM || lower == "m") {
-                                    window.miniaturize(None);
+                                    window.minimize();
                                     continue;
                                 }
                                 if !ctrl && !alt && shift && (key == Key::KeyF || lower == "f") {
@@ -4279,7 +4030,7 @@ mod macos_app {
                                     continue;
                                 }
                                 if ctrl && !alt && !shift && (key == Key::KeyF || lower == "f") {
-                                    window.toggleFullScreen(None);
+                                    window.fullscreen();
                                     continue;
                                 }
                                 if !ctrl && !alt && !shift && (key == Key::KeyQ || lower == "q") {
@@ -4289,7 +4040,7 @@ mod macos_app {
                             }
 
                             // 0. `Cmd+F` / `Cmd+G` / `Cmd+Shift+G` / `Cmd+E`: native Find in Scrollback & Output!
-                            if flags.contains(NSEventModifierFlags::Command) && !ctrl && !alt {
+                            if flags.contains(Modifiers::COMMAND) && !ctrl && !alt {
                                 if !shift && (key == Key::KeyF || lower == "f") {
                                     let initial = overlays.selection.and_then(|doc_sel| {
                                         let sy = panes
@@ -4361,7 +4112,7 @@ mod macos_app {
                                     dirty = true;
                                     continue;
                                 }
-                                if !flags.contains(NSEventModifierFlags::Command)
+                                if !flags.contains(Modifiers::COMMAND)
                                     || key == Key::Backspace
                                     || key == Key::KeyV
                                     || key == Key::ArrowLeft
@@ -4377,7 +4128,7 @@ mod macos_app {
                                         dirty = true;
                                         continue;
                                     } else if key == Key::Backspace {
-                                        if flags.contains(NSEventModifierFlags::Command) {
+                                        if flags.contains(Modifiers::COMMAND) {
                                             fb.kill_to_start();
                                         } else if alt {
                                             fb.delete_word_back();
@@ -4393,7 +4144,7 @@ mod macos_app {
                                         dirty = true;
                                         continue;
                                     } else if key == Key::ArrowLeft {
-                                        if flags.contains(NSEventModifierFlags::Command) {
+                                        if flags.contains(Modifiers::COMMAND) {
                                             fb.move_home();
                                         } else {
                                             fb.move_left();
@@ -4401,7 +4152,7 @@ mod macos_app {
                                         dirty = true;
                                         continue;
                                     } else if key == Key::ArrowRight {
-                                        if flags.contains(NSEventModifierFlags::Command) {
+                                        if flags.contains(Modifiers::COMMAND) {
                                             fb.move_end();
                                         } else {
                                             fb.move_right();
@@ -4416,22 +4167,19 @@ mod macos_app {
                                         fb.move_end();
                                         dirty = true;
                                         continue;
-                                    } else if alt && !ctrl && !flags.contains(NSEventModifierFlags::Command) && (key == Key::KeyC || lower == "c") {
+                                    } else if alt && !ctrl && !flags.contains(Modifiers::COMMAND) && (key == Key::KeyC || lower == "c") {
                                         fb.toggle_case();
                                         find_needs_scroll = true;
                                         dirty = true;
                                         continue;
-                                    } else if flags.contains(NSEventModifierFlags::Command) && key == Key::KeyV {
-                                        let pb = NSPasteboard::generalPasteboard();
-                                        // SAFETY: valid static AppKit pasteboard type.
-                                        let t = unsafe { NSPasteboardTypeString };
-                                        if let Some(s) = pb.stringForType(t) {
-                                            fb.insert_str(&s.to_string());
+                                    } else if flags.contains(Modifiers::COMMAND) && key == Key::KeyV {
+                                        if let Some(s) = app::paste() {
+                                            fb.insert_str(&s);
                                             find_needs_scroll = true;
                                             dirty = true;
                                         }
                                         continue;
-                                    } else if !flags.contains(NSEventModifierFlags::Command) && !ctrl && !alt {
+                                    } else if !flags.contains(Modifiers::COMMAND) && !ctrl && !alt {
                                         let text = keys::text_of(&ev);
                                         if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
                                             fb.insert_str(&text);
@@ -4444,7 +4192,7 @@ mod macos_app {
                             }
 
                             // 0b. `Cmd+Shift+P`: toggle Command Palette, and route keys into it when open.
-                            if flags.contains(NSEventModifierFlags::Command) && shift && !ctrl && !alt && key == Key::KeyP {
+                            if flags.contains(Modifiers::COMMAND) && shift && !ctrl && !alt && key == Key::KeyP {
                                 command_palette = if command_palette.is_some() {
                                     None
                                 } else {
@@ -4480,7 +4228,7 @@ mod macos_app {
                                     pal.move_down();
                                 } else if key == Key::Backspace {
                                     pal.backspace();
-                                } else if !flags.contains(NSEventModifierFlags::Command) && !ctrl && !alt {
+                                } else if !flags.contains(Modifiers::COMMAND) && !ctrl && !alt {
                                     let text = keys::text_of(&ev);
                                     for ch in text.chars() {
                                         if !ch.is_control() {
@@ -4495,7 +4243,7 @@ mod macos_app {
                             // Global tiling & workspace shortcuts (`Cmd+N`, `Cmd+T`, `Cmd+1..9`, `Cmd+D`,
                             // `Cmd+Shift+D`, `Cmd+W`, `Cmd+Opt+Arrow/HJKL`, `Cmd+[/]`, `Cmd+Shift+[/]`,
                             // `Cmd+Shift+Enter` zoom, `Cmd+Ctrl+Arrow` resize, `Ctrl+Tab` cycle tab).
-                            if ctrl && !flags.contains(NSEventModifierFlags::Command) && key == Key::Tab {
+                            if ctrl && !flags.contains(Modifiers::COMMAND) && key == Key::Tab {
                                 let delta = if shift { -1 } else { 1 };
                                 if wm.cycle_tab(delta).is_some() {
                                     overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
@@ -4503,7 +4251,7 @@ mod macos_app {
                                 continue;
                             }
 
-                            if flags.contains(NSEventModifierFlags::Command) {
+                            if flags.contains(Modifiers::COMMAND) {
                                 // 1. `Cmd+N`: auto-tile a new pane internally along the focused pane's
                                 //    longer axis (BSP spiral); `Cmd+Shift+N` spawns a separate OS window.
                                 if key == Key::KeyN && !ctrl && !alt {
@@ -4736,7 +4484,7 @@ mod macos_app {
                             let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
 
                             // Per-pane macOS Command shortcuts (`Cmd+Escape`, `Cmd+K/B/A/C/X/V/Z` & line navigation).
-                            if flags.contains(NSEventModifierFlags::Command) {
+                            if flags.contains(Modifiers::COMMAND) {
                                 // `Cmd+Escape`: pop keyboard focus out of an inline PTY into the shell composer.
                                 if !ctrl
                                     && !alt
@@ -4867,11 +4615,7 @@ mod macos_app {
                                         continue;
                                     }
                                     "v" => {
-                                        let pb = NSPasteboard::generalPasteboard();
-                                        // SAFETY: valid static AppKit pasteboard type.
-                                        let t = unsafe { NSPasteboardTypeString };
-                                        if let Some(s) = pb.stringForType(t) {
-                                            let pasted = s.to_string();
+                                        if let Some(pasted) = app::paste() {
                                             if let Some(ap) = shell.active_pty.as_ref().filter(|_| shell.pty_accepts_input()) {
                                                 if let Some(BlockBody::Terminal { term, .. }) =
                                                     shell.store.block(ap.block_id).map(|blk| &blk.body)
@@ -4901,7 +4645,7 @@ mod macos_app {
                                         // `Cmd+Ctrl+Space`, menu/window manager keys) to AppKit
                                         // instead of swallowing them or leaking stray characters
                                         // into the composer, Yazi, or PTY.
-                                        app.sendEvent(&ev);
+                                        app.send(&ev);
                                         continue;
                                     }
                                 }
@@ -4960,7 +4704,7 @@ mod macos_app {
                                                 true
                                             }
                                             EditKey::Backspace => {
-                                                if flags.contains(NSEventModifierFlags::Command) {
+                                                if flags.contains(Modifiers::COMMAND) {
                                                     sm.clear_filter();
                                                 } else {
                                                     sm.pop_filter_char();
@@ -4977,7 +4721,7 @@ mod macos_app {
                                             }
                                             EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete
                                             | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
-                                            | EditKey::ArrowLeft | EditKey::ArrowRight if !flags.contains(NSEventModifierFlags::Command)
+                                            | EditKey::ArrowLeft | EditKey::ArrowRight if !flags.contains(Modifiers::COMMAND)
                                                 && !ctrl
                                                 && !alt =>
                                             {
@@ -4995,7 +4739,7 @@ mod macos_app {
                                             | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
                                             | EditKey::ArrowLeft | EditKey::ArrowRight => false,
                                         }
-                                    } else if !flags.contains(NSEventModifierFlags::Command) && !alt {
+                                    } else if !flags.contains(Modifiers::COMMAND) && !alt {
                                         let txt = keys::text_of(&ev);
                                         match edit_key(key) {
                                             EditKey::Escape => {
@@ -5709,12 +5453,12 @@ mod macos_app {
                             dirty = true;
                             continue;
                         }
-                        NSEventType::ScrollWheel => {
-                            let pt = ev.locationInWindow();
+                        Event::SCROLL_WHEEL => {
+                            let pt = ev.location();
                             let mx = ui_coord(pt.x);
                             let my = ui_coord(size.height - pt.y);
-                            let dy = ev.scrollingDeltaY();
-                            let step_px = if ev.hasPreciseScrollingDeltas() {
+                            let dy = ev.scroll_y();
+                            let step_px = if ev.precise_scroll() {
                                 ui_coord(dy)
                             } else {
                                 ui_coord(dy) * 24.0
@@ -5815,7 +5559,7 @@ mod macos_app {
                                 let (cell_w, cell_h) = cell_px_of(pane_m);
                                 let cw = ui_coord(f64::from(cell_w) / scale).max(1.0);
                                 let ch = ui_coord(f64::from(cell_h) / scale).max(1.0);
-                                let steps = if ev.hasPreciseScrollingDeltas() {
+                                let steps = if ev.precise_scroll() {
                                     let carried = match pty_wheel_px {
                                         Some((pid, px)) if pid == scroll_pid && (px > 0.0) == (dy > 0.0) => px,
                                         Some(_) | None => 0.0,
@@ -5906,15 +5650,15 @@ mod macos_app {
                                     }
                                 }
                             } else {
-                                let step_y = if ev.hasPreciseScrollingDeltas() {
+                                let step_y = if ev.precise_scroll() {
                                     ui_coord(dy)
                                 } else {
                                     ui_coord(dy) * 24.0
                                 };
-                                let step_x = if ev.hasPreciseScrollingDeltas() {
-                                    ui_coord(ev.scrollingDeltaX())
+                                let step_x = if ev.precise_scroll() {
+                                    ui_coord(ev.scroll_x())
                                 } else {
-                                    ui_coord(ev.scrollingDeltaX()) * 24.0
+                                    ui_coord(ev.scroll_x()) * 24.0
                                 };
                                 if composite_scene.scroll_region_at(mx, my).is_some_and(|reg| {
                                     shell.store.scroll_table(
@@ -5938,10 +5682,10 @@ mod macos_app {
                                 }
                             }
                         }
-                        NSEventType::LeftMouseDown
-                            if ev.windowNumber() == window.windowNumber() =>
+                        Event::LEFT_MOUSE_DOWN
+                            if ev.window_number() == window.window_number() =>
                         {
-                            let pt = ev.locationInWindow();
+                            let pt = ev.location();
                             let x = ui_coord(pt.x);
                             let y = ui_coord(size.height - pt.y);
                             // Always yield native window resize edges/corners (and traffic lights
@@ -5951,10 +5695,10 @@ mod macos_app {
                             // (`NSWindowShouldDragOnGesture`); `NSWindow` runs it from `sendEvent`,
                             // so the shell must not take the click first.
                             let window_drag_gesture = ev
-                                .modifierFlags()
-                                .contains(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+                                .modifiers()
+                                .contains(Modifiers::COMMAND | Modifiers::CONTROL);
                             let yield_to_appkit = on_resize_edge(x, y, ui_coord(size.width), ui_coord(size.height))
-                                || (!window.isKeyWindow() && in_traffic_lights)
+                                || (!window.key() && in_traffic_lights)
                                 || window_drag_gesture;
                             if yield_to_appkit {
                                 cur_cursor = None;
@@ -5962,9 +5706,9 @@ mod macos_app {
                             // Clicking an unfocused window activates it AND immediately focuses the
                             // clicked pane, tab, button, or text cursor in a single click (never
                             // requiring two clicks!).
-                            if !yield_to_appkit && !window.isKeyWindow() {
-                                app.activateIgnoringOtherApps(true);
-                                window.makeKeyAndOrderFront(None);
+                            if !yield_to_appkit && !window.key() {
+                                app.activate();
+                                window.front();
                                 dirty = true;
                             }
                             // 0. If the Command Palette is open, handle row clicks or backdrop dismiss!
@@ -6092,7 +5836,7 @@ mod macos_app {
                                         continue;
                                     }
                                     if !in_traffic_lights {
-                                        window.performWindowDragWithEvent(&ev);
+                                        window.drag(&ev);
                                         continue;
                                     }
                                 }
@@ -6491,8 +6235,8 @@ mod macos_app {
                                         }
                                         HitAction::KillProcessPid(target_pid) => {
                                             let force_sigkill = ev
-                                                .modifierFlags()
-                                                .contains(NSEventModifierFlags::Shift);
+                                                .modifiers()
+                                                .contains(Modifiers::SHIFT);
                                             if let Err(error) = blaze_shell::sysmon_driver::send_process_signal(
                                                 target_pid,
                                                 force_sigkill,
@@ -6773,8 +6517,8 @@ mod macos_app {
                                     let line_step = (m.ch + 2.0).max(1.0);
                                     let line = ui_index((y - oy).max(0.0) / line_step);
                                     let col = ui_index(((x - ox).max(0.0) + m.cw * 0.45) / m.cw);
-                                    let clicks = ev.clickCount();
-                                    let shift = ev.modifierFlags().contains(NSEventModifierFlags::Shift);
+                                    let clicks = ev.click_count();
+                                    let shift = ev.modifiers().contains(Modifiers::SHIFT);
                                     if clicks >= 3 {
                                         shell.editor.select_all();
                                     } else if clicks == 2 {
@@ -6807,7 +6551,7 @@ mod macos_app {
                                 if !chrome.sidebar_contains(x, y, ui_coord(size.height)) {
                                     shell.editor.selection_anchor = None;
                                     let m = fonts.cell_metrics(shell.font_points);
-                                    let clicks = ev.clickCount();
+                                    let clicks = ev.click_count();
                                     if clicks >= 2 {
                                         if let Some(sel) = select_at_point(
                                             &composite_scene.text_runs,
@@ -6834,8 +6578,8 @@ mod macos_app {
                                 }
                             }
                         }
-                        NSEventType::MouseMoved if window.isKeyWindow() => {
-                            let pt = ev.locationInWindow();
+                        Event::MOUSE_MOVED if window.key() => {
+                            let pt = ev.location();
                             let x = ui_coord(pt.x);
                             let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
@@ -6986,7 +6730,7 @@ mod macos_app {
                                 // Keep AppKit's `NSThemeFrame` tracking areas in sync on every
                                 // `MouseMoved` so native resize-border cursors never linger inset
                                 // inside the window, then apply our content cursor on top.
-                                app.sendEvent(&ev);
+                                app.send(&ev);
                                 let next = cursor_for_point(
                                     &composite_scene,
                                     &tile_layout.handles,
@@ -7016,17 +6760,17 @@ mod macos_app {
                             } else {
                                 // Over traffic lights (inside window, not on resize edge): let
                                 // AppKit highlight the buttons and ensure the cursor resets to Arrow.
-                                app.sendEvent(&ev);
+                                app.send(&ev);
                                 apply_cursor(&mut cur_cursor, CursorKind::Arrow);
                                 continue;
                             }
                         }
-                        NSEventType::MouseExited => {
+                        Event::MOUSE_EXITED => {
                             cur_cursor = None;
                             last_mouse = None;
                         }
-                        NSEventType::LeftMouseDragged if window.isKeyWindow() => {
-                            let pt = ev.locationInWindow();
+                        Event::LEFT_MOUSE_DRAGGED if window.key() => {
+                            let pt = ev.location();
                             let x = ui_coord(pt.x);
                             let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
@@ -7120,8 +6864,8 @@ mod macos_app {
                                 continue;
                             }
                         }
-                        NSEventType::LeftMouseUp => {
-                            let pt = ev.locationInWindow();
+                        Event::LEFT_MOUSE_UP => {
+                            let pt = ev.location();
                             let x = ui_coord(pt.x);
                             let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
@@ -7258,7 +7002,7 @@ mod macos_app {
                         &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
                         &mut has_animated_images, &mut tile_layout, &mut composite_scene,
                         &mut sidebar_owners, &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
-                        || app.sendEvent(&ev),
+                        || app.send(&ev),
                     );
                 }
                 with_window_resize(
@@ -7266,18 +7010,18 @@ mod macos_app {
                     &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
                     &mut has_animated_images, &mut tile_layout, &mut composite_scene,
                     &mut sidebar_owners, &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
-                    || app.updateWindows(),
+                    || app.update(),
                 );
             });
 
             // Run the post-event update and render phase inside its own `autoreleasepool` so
             // AppKit/Foundation temporaries (`window.setTitle`, `NSString`, `NSCursor`, Metal
             // calls) drain every iteration instead of accumulating on the main thread's root pool.
-            let should_quit = autoreleasepool(|_| -> bool {
+            let should_quit = pool(|| -> bool {
             // Distinguish user-closed window from `Cmd+H` (app hidden) or `Cmd+M` (minimized to Dock)
             // so hiding/minimizing keeps the shell alive and repaints cleanly on unhide.
-            let is_hidden_or_min = app.isHidden() || window.isMiniaturized();
-            let closed_by_user = !window.isVisible() && !is_hidden_or_min;
+            let is_hidden_or_min = app.hidden() || window.miniaturized();
+            let closed_by_user = !window.visible() && !is_hidden_or_min;
             if quit || closed_by_user {
                 for pane in panes.values_mut() {
                     if let Some(ap) = pane.active_pty.take() {
@@ -7288,9 +7032,7 @@ mod macos_app {
             }
             // Occluded windows (another Space or fully covered) cannot be seen; skip drawing and
             // background folder polling until macOS restores `Visible` so idle instances do not spin.
-            let is_occluded = !window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible);
+            let is_occluded = window.occluded();
             let is_not_shown = is_hidden_or_min || is_occluded;
             if is_not_shown {
                 was_hidden = true;
@@ -7480,11 +7222,11 @@ mod macos_app {
                                     if let Effect::TitleChanged = *eff {
                                         if pid == focused_pid {
                                             let t = String::from_utf8_lossy(term.title()).into_owned();
-                                            window.setTitle(&NSString::from_str(if t.is_empty() {
+                                            window.title(if t.is_empty() {
                                                 "blaze-shell"
                                             } else {
                                                 &t
-                                            }));
+                                            });
                                         }
                                     } else if let Effect::BlazeTermApi(span) = *eff {
                                         let (_mutated, reply) =
@@ -7532,7 +7274,7 @@ mod macos_app {
                         }
                     }
                     if pid == focused_pid {
-                        window.setTitle(&NSString::from_str("blaze-shell"));
+                        window.title("blaze-shell");
                     }
                     if visible {
                         pane.refresh_prompt(code, dur_ns / 1_000_000);
@@ -7612,8 +7354,8 @@ mod macos_app {
             }
 
             // Handle window resize, backing scale changes, and `Cmd+`/`Cmd-`/`Cmd+0` zoom.
-            let new_size = view.bounds().size;
-            let new_scale = window.backingScaleFactor().max(1.0);
+            let new_size = window.size();
+            let new_scale = window.scale().max(1.0);
             if new_size != size || (new_scale - scale).abs() > f64::EPSILON || zoom_changed {
                 if (new_scale - scale).abs() > f64::EPSILON || zoom_changed {
                     scale = new_scale;
@@ -7621,11 +7363,11 @@ mod macos_app {
                     fonts = FontBook::new(FONT_POINTS, scale);
                     icon_atlas.rescale(icon_atlas_scale(&panes, scale));
                     image_atlas.set_scale(scale);
-                    layer.setContentsScale(scale);
+                    layer.scale(scale);
                     zoom_changed = false;
                 }
                 size = new_size;
-                layer.setDrawableSize(drawable_size(size, scale));
+                layer.drawable_size(drawable_size(size, scale));
                 pty_sizes_dirty = true;
                 dirty = true;
             }
@@ -7654,7 +7396,7 @@ mod macos_app {
                 }
             }
 
-            let now_key_window = window.isKeyWindow();
+            let now_key_window = window.key();
             if now_key_window != was_key_window {
                 was_key_window = now_key_window;
                 if !now_key_window {
@@ -7670,7 +7412,7 @@ mod macos_app {
             }
             if dirty && !is_not_shown {
                 // Steady non-blinking cursor (matches Ghostty `cursor-style-blink = false`).
-                let cursor_vis = window.isKeyWindow();
+                let cursor_vis = window.key();
                 let active_drag = pending_drag.as_ref().and_then(|d| {
                     if d.active {
                         Some(ActiveDrag {
@@ -7781,7 +7523,8 @@ mod macos_app {
                 has_animated_images = with_frame(
                     &scene, size, scale, Some(anim_epoch), &renderer,
                     (&mut fonts, &mut icon_atlas, &mut image_atlas),
-                    |frame| renderer.draw(&layer, frame),
+                    // SAFETY: Layer retains the CAMetalLayer attached to this renderer's device.
+                    |frame| unsafe { renderer.draw(&layer.0, frame) },
                 ).1;
                 if !first_frame_drawn {
                     first_frame_drawn = true;
@@ -7792,7 +7535,7 @@ mod macos_app {
                 remember_sidebar_owners(&mut sidebar_owners, &wm);
                 if let Some((mx, my)) = last_mouse {
                     if cur_cursor.is_some()
-                        && window.isKeyWindow()
+                        && window.key()
                         && mx >= 0.0
                         && my >= 0.0
                         && mx <= ui_coord(size.width)
