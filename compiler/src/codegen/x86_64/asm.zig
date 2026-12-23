@@ -1016,7 +1016,7 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
 }
 
 /// The size in memory of the last operand; 0 for the whole register.
-const Sse = struct { []const u8, u8, []const u8, u8, enum { two, three, three_w, implicit_xmm0 } };
+const Sse = struct { []const u8, u8, []const u8, u8, enum { two, three, three_w, three_ymm, implicit_xmm0 } };
 const sse = [_]Sse{
     .{ "sqrtss", 0xf3, "\x0f\x51", 4, .three },      .{ "sqrtsd", 0xf2, "\x0f\x51", 8, .three },         .{ "sqrtps", 0, "\x0f\x51", 0, .two },                    .{ "sqrtpd", 0x66, "\x0f\x51", 0, .two },
     .{ "rsqrtss", 0xf3, "\x0f\x52", 4, .three },     .{ "rcpss", 0xf3, "\x0f\x53", 4, .three },          .{ "andps", 0, "\x0f\x54", 0, .three },                   .{ "andpd", 0x66, "\x0f\x54", 0, .three },
@@ -1046,15 +1046,14 @@ const sse = [_]Sse{
     .{ "maxpd", 0x66, "\x0f\x5f", 0, .three },       .{ "phminposuw", 0x66, "\x0f\x38\x41", 0, .two },   .{ "gf2p8mulb", 0x66, "\x0f\x38\xcf", 0, .three },        .{ "minps", 0, "\x0f\x5d", 0, .three },
     .{ "maxps", 0, "\x0f\x5f", 0, .three },          .{ "rcpps", 0, "\x0f\x53", 0, .two },               .{ "rsqrtps", 0, "\x0f\x52", 0, .two },
 };
-/// Only with VEX, in the map 0f38. `true`: W is set.
-const Wide = struct { []const u8, u8, u8, bool };
-const vexed = [_]Wide{
-    .{ "vpermilps", 0x66, 0x0c, false }, .{ "vpermilpd", 0x66, 0x0d, false }, .{ "vtestps", 0x66, 0x0e, false },   .{ "vtestpd", 0x66, 0x0f, false },
-    .{ "vpermps", 0x66, 0x16, false },   .{ "vpermd", 0x66, 0x36, false },    .{ "vpsrlvd", 0x66, 0x45, false },   .{ "vpsrlvq", 0x66, 0x45, true },
-    .{ "vpsravd", 0x66, 0x46, false },   .{ "vpsllvd", 0x66, 0x47, false },   .{ "vpsllvq", 0x66, 0x47, true },    .{ "vpdpbssd", 0xf2, 0x50, false },
-    .{ "vpdpbssds", 0xf2, 0x51, false }, .{ "vpdpbsud", 0xf3, 0x50, false },  .{ "vpdpbsuds", 0xf3, 0x51, false }, .{ "vpdpbuud", 0, 0x50, false },
-    .{ "vpdpbuuds", 0, 0x51, false },    .{ "vpdpwsud", 0xf3, 0xd2, false },  .{ "vpdpwsuds", 0xf3, 0xd3, false }, .{ "vpdpwusd", 0x66, 0xd2, false },
-    .{ "vpdpwusds", 0x66, 0xd3, false }, .{ "vpdpwuud", 0, 0xd2, false },     .{ "vpdpwuuds", 0, 0xd3, false },
+/// These require the leading v. Cross-lane permutations require YMM registers.
+const vexed = [_]Sse{
+    .{ "vpermilps", 0x66, "\x0f\x38\x0c", 0, .three },   .{ "vpermilpd", 0x66, "\x0f\x38\x0d", 0, .three },  .{ "vtestps", 0x66, "\x0f\x38\x0e", 0, .two },     .{ "vtestpd", 0x66, "\x0f\x38\x0f", 0, .two },
+    .{ "vpermps", 0x66, "\x0f\x38\x16", 0, .three_ymm }, .{ "vpermd", 0x66, "\x0f\x38\x36", 0, .three_ymm }, .{ "vpsrlvd", 0x66, "\x0f\x38\x45", 0, .three },   .{ "vpsrlvq", 0x66, "\x0f\x38\x45", 0, .three_w },
+    .{ "vpsravd", 0x66, "\x0f\x38\x46", 0, .three },     .{ "vpsllvd", 0x66, "\x0f\x38\x47", 0, .three },    .{ "vpsllvq", 0x66, "\x0f\x38\x47", 0, .three_w }, .{ "vpdpbssd", 0xf2, "\x0f\x38\x50", 0, .three },
+    .{ "vpdpbssds", 0xf2, "\x0f\x38\x51", 0, .three },   .{ "vpdpbsud", 0xf3, "\x0f\x38\x50", 0, .three },   .{ "vpdpbsuds", 0xf3, "\x0f\x38\x51", 0, .three }, .{ "vpdpbuud", 0, "\x0f\x38\x50", 0, .three },
+    .{ "vpdpbuuds", 0, "\x0f\x38\x51", 0, .three },      .{ "vpdpwsud", 0xf3, "\x0f\x38\xd2", 0, .three },   .{ "vpdpwsuds", 0xf3, "\x0f\x38\xd3", 0, .three }, .{ "vpdpwusd", 0x66, "\x0f\x38\xd2", 0, .three },
+    .{ "vpdpwusds", 0x66, "\x0f\x38\xd3", 0, .three },   .{ "vpdpwuud", 0, "\x0f\x38\xd2", 0, .three },      .{ "vpdpwuuds", 0, "\x0f\x38\xd3", 0, .three },
 };
 /// Loads by a vector of indices: the opcode, the bytes of an element, those of an index.
 const Gather = struct { []const u8, u8, u8, u8 };
@@ -1086,47 +1085,40 @@ fn sized(v: Operand, size: u8) Error!void {
     try need(v != .mem or v.mem.size == 0 or v.mem.size == size);
 }
 
+fn packedVector(o: *Output, r: Sse, v: []const Operand, vex: bool, comptime kind: enum { plain, shuffle }) Error!bool {
+    const immediate = kind == .shuffle;
+    _, const prefix, const opcode, const memory, const form = r;
+    const count: usize = if (vex and form != .two) 3 else 2;
+    if (!vex and form == .implicit_xmm0 and v.len == 3) {
+        try need(isReg(v[2], .vector) and v[2].reg.n == 0);
+    } else try need(v.len == count + @intFromBool(immediate));
+    if (immediate) try need(v[count] == .imm);
+    try need(isReg(v[0], .vector));
+    const size = v[0].reg.size;
+    const long = size == 32;
+    try need(!long or (vex and memory == 0));
+    if (form == .three_ymm) try need(long);
+    const rm = v[count - 1];
+    try need(rm == .mem or (isReg(rm, .vector) and rm.reg.size == size));
+    try sized(rm, if (memory == 0) size else memory);
+    if (count == 3) try need(isReg(v[1], .vector) and v[1].reg.size == size);
+    try emit(o, .{
+        .prefix = prefix,
+        .op = opcode,
+        .reg = v[0].reg.n,
+        .rm = rm,
+        .imm = if (immediate) .{ .value = v[count].imm, .size = 1 } else null,
+        .vex = if (vex) .{ .v = if (count == 3) v[1].reg.n else 0, .long = long, .w = form == .three_w } else null,
+    });
+    return true;
+}
+
 fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     const vex = name[0] == 'v';
     const bare = if (vex) name[1..] else name;
-    inline for (.{ &sse, &shuffles }, .{ false, true }) |table, immediate| {
-        for (table) |r| if (eql(u8, bare, r[0])) {
-            _, const prefix, const opcode, const memory, const form = r;
-            const count: usize = if (vex and form != .two) 3 else 2;
-            if (!vex and form == .implicit_xmm0 and v.len == 3) {
-                try need(isReg(v[2], .vector) and v[2].reg.n == 0);
-            } else try need(v.len == count + @intFromBool(immediate));
-            if (immediate) try need(v[count] == .imm);
-            try need(isReg(v[0], .vector));
-            const size = v[0].reg.size;
-            const long = size == 32;
-            try need(!long or (vex and memory == 0));
-            const rm = v[count - 1];
-            try need(rm == .mem or (isReg(rm, .vector) and rm.reg.size == size));
-            try sized(rm, if (memory == 0) size else memory);
-            if (count == 3) try need(isReg(v[1], .vector) and v[1].reg.size == size);
-            try emit(o, .{
-                .prefix = prefix,
-                .op = opcode,
-                .reg = v[0].reg.n,
-                .rm = rm,
-                .imm = if (immediate) .{ .value = v[count].imm, .size = 1 } else null,
-                .vex = if (vex) .{ .v = if (count == 3) v[1].reg.n else 0, .long = long, .w = form == .three_w } else null,
-            });
-            return true;
-        };
-    }
-    for (vexed) |r| if (eql(u8, name, r[0])) {
-        const two = eql(u8, bare, "testps") or eql(u8, bare, "testpd");
-        try need(v.len == @as(usize, if (two) 2 else 3));
-        for (v, 0..) |x, i| try need((x == .mem and i != 0 and i == v.len - 1) or (isReg(x, .vector) and x.reg.size == sizeOf(v[0])));
-        const long = v[0].reg.size == 32;
-        // They cross the halves, so there is no form without.
-        try need(long or !(eql(u8, name, "vpermd") or eql(u8, name, "vpermps")));
-        try sized(v[v.len - 1], v[0].reg.size);
-        try emit(o, .{ .prefix = r[1], .op = &.{ 0x0f, 0x38, r[2] }, .reg = v[0].reg.n, .rm = v[v.len - 1], .vex = .{ .v = if (two) 0 else v[1].reg.n, .long = long, .w = r[3] } });
-        return true;
-    };
+    for (sse) |r| if (eql(u8, bare, r[0])) return packedVector(o, r, v, vex, .plain);
+    for (shuffles) |r| if (eql(u8, bare, r[0])) return packedVector(o, r, v, vex, .shuffle);
+    for (vexed) |r| if (eql(u8, name, r[0])) return packedVector(o, r, v, true, .plain);
     for (gathers) |r| if (eql(u8, name, r[0])) {
         try need(v.len == 3 and isReg(v[0], .vector) and v[1] == .mem and isReg(v[2], .vector) and v[2].reg.size == v[0].reg.size);
         const m = v[1].mem;
