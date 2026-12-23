@@ -455,11 +455,16 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector, sum
         .rev16 => enc.neonBinary(0x4e201800, out_reg, n, 0),
         .max => enc.umaxv16B(0, n),
         .min => 0x6e31a800 | (@as(u32, n) << 5),
-        .sum => (switch (reduction) {
-            .bytes => @as(u32, 0x6e303800),
-            .words => @as(u32, 0x6eb03800),
-            .wrapping => @as(u32, 0x4e31b800),
-        }) | (@as(u32, n) << 5),
+        .sum => switch (reduction) {
+            .bytes => 0x6e303800 | (@as(u32, n) << 5),
+            .words => 0x6eb03800 | (@as(u32, n) << 5),
+            .wrapping => 0x4e31b800 | (@as(u32, n) << 5),
+            .bits => bits: {
+                // CNT V0.16B, Vn.16B then ADDV B0, V0.16B. At most 128 bits.
+                try self.code.append(self.allocator, 0x4e205800 | (@as(u32, n) << 5));
+                break :bits 0x4e31b800;
+            },
+        },
         .shrn => blk_shift: {
             if (self.func.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
             const shift = self.func.constValueAt(args[1]);
@@ -477,7 +482,7 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector, sum
         try self.code.append(self.allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else switch (reduction) {
             .bytes => enc.umovHalf(rd),
             .words => enc.fmovDToGpr(rd, 0),
-            .wrapping => if (neon == .vsum_u64x2) enc.fmovDToGpr(rd, 0) else enc.umovW_B0(rd, 0),
+            .bits, .wrapping => if (neon == .vsum_u64x2) enc.fmovDToGpr(rd, 0) else enc.umovW_B0(rd, 0),
         });
         try emitStoreToLoc(self.allocator, self.code, dst, rd);
     }

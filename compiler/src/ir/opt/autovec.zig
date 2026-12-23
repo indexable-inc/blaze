@@ -619,7 +619,7 @@ pub fn mayMapElements(f: *const F) bool {
 
 // Rust lowers indexing to base + index * element_size. After strength
 // reduction the scale is a shift. Strided or offset indexes stay scalar.
-fn scaledIndex(f: *const F, id: u32, iv: u32, width: u8) bool {
+pub fn scaledIndex(f: *const F, id: u32, iv: u32, width: u8) bool {
     if (width == 1) return id == iv;
     const x = f.insts.get(id);
     if (x.ty != .u64 or x.lhs != iv) return false;

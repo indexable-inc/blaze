@@ -24,7 +24,26 @@ pub(crate) fn masked_words(words: &[u64], len: usize) -> impl Iterator<Item = u6
 
 #[inline]
 pub(crate) fn bit_count_ones_in(words: &[u64], len: usize) -> usize {
-    masked_words(words, len).map(|word| idx(word.count_ones())).sum()
+    let full = len / 64;
+    let bits = count_full_words(&words[..full.min(words.len())]);
+    if len & 63 != 0 && full < words.len() {
+        bits + idx((words[full] & tail_mask(len)).count_ones())
+    } else {
+        bits
+    }
+}
+
+// Keeping the tail outside the loop leaves only the slice traversal.
+#[inline(never)]
+fn count_full_words(words: &[u64]) -> usize {
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < words.len() {
+        // At most len / 64 complete words, so both additions fit.
+        total = total.wrapping_add(idx(words[i].count_ones()));
+        i = i.wrapping_add(1);
+    }
+    total
 }
 
 #[inline]
@@ -45,6 +64,9 @@ mod tests {
     #[test]
     fn logical_words_ignore_padding_and_spare_words() {
         let words = [u64::MAX; 3];
+        assert_eq!(bit_count_ones_in(&[], 129), 0);
+        assert_eq!(bit_count_ones_in(&words, usize::MAX), 192);
+        assert_eq!(bit_count_ones_in(&[3, 5, 9], 131), 5);
         for len in [0, 1, 63, 64, 65, 127, 128, 129] {
             assert_eq!(bit_count_ones_in(&words, len), len);
         }
