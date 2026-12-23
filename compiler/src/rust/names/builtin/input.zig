@@ -629,3 +629,27 @@ test "rust.builtin an included file finds its modules beside itself" {
     };
     try t.expectEqual(4, files);
 }
+
+test "rust.builtin a generated call keeps the operand's edition" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    var c = try Crate.empty(a, symbols);
+    for (comptime std.enums.values(ids.Edition)) |edition| {
+        const v = try tt.lex(a, symbols, "consume(x)", edition);
+        var b: Builder = .{ .c = &c, .v = v, .target = @fromBackingInt(1) };
+        try b.one(.ident, try c.intern("wrapper"), 0);
+        try b.one(.l_paren, .empty, 0);
+        try b.operand(.{ .start = 0, .end = 4 });
+        try b.one(.r_paren, .empty, 0);
+        const result = try b.finish(4);
+        const generated = if (edition == .blaze2027) ids.Edition.blaze else edition;
+        for (result.tags, 0..) |_, i| {
+            try t.expectEqual(if (i >= 2 and i < 6) edition else generated, result.editionAt(@intCast(i)));
+        }
+    }
+}

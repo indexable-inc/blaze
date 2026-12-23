@@ -92,8 +92,12 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     }
 }
 
+/// Compiler-written syntax follows Rust ownership rules. Keep hygiene, and leave
+/// each copied operand alone: Tokens.editionAt reads its own origin.
 pub fn generatedOrigin(v: tt.View, at: u32) Tokens.Origin {
-    return v.origin(at);
+    var o = v.origin(at);
+    if (@import("../edition.zig").enabled(.modes, o.edition)) o.edition = .blaze;
+    return o;
 }
 
 pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
