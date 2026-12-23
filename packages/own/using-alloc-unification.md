@@ -2,8 +2,24 @@
 
 ## Today
 
-[`packages/own/src/cap.bl`](src/cap.bl) supplies containers for
-both heaps and arenas. Packages still use types that store the allocator.
+A growing list exists four times: `alloc::vec::Vec`, `own::Vec<T, A>`, which stores
+its allocator, `own::cap::Vec<T>`, which stores none and must be ended by hand, and
+`OwnedVec`, which wraps that one to end by itself. String, map, box, `Rc` and `Arc`
+repeat the pattern.
+
+## The one that stays
+
+`Vec<T>`: pointer, length, capacity. It stores no allocator. What grows takes the
+allocator in scope. What ends takes it too, through `With` of
+[`End`](/compiler/design/end-of-a-value.md), so nobody frees by hand and nobody
+wraps. A function whose value needs an allocator to end, and has none in scope,
+does not compile.
+
+The other three go, with `cap::` in the names and every `Owned...` type. The same
+holds for the other containers. Rust code keeps `alloc::vec::Vec`.
+
+Order: `With` in the compiler, then `Vec` and `String`, then the rest, one type per
+change over all packages at once.
 
 ## What must survive the move
 

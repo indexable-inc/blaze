@@ -26,7 +26,7 @@ a batch before storing it. Protocols keep their required bytes at the boundary.
 | format-core, columns, lir/persist | records, arrays, function tables | no | already records |
 | archive, comptime/types | relative object graphs | no | use Rel, Slice, Text and checked tags |
 | column-codec | first-use codes, delta streams | no | use Dict and packed integers |
-| frame, flat, logical_table | query buffers, address-free values, logical rows | no | in memory only |
+| frame, flat | query buffers, address-free values | no | in memory only |
 | cbor, comptime/wire, session/wire, format/wire_codec | tagged values and messages | protocol peers | preserve wire contracts, split private variants into tags and payloads |
 | storage, block/wal, vfs/block_fs, runtime/bl/wal | snapshots, pages, write logs | no | fixed page budgets, generations and crash recovery |
 | db | SQL rows, catalog, B+tree indexes | no | nullable cells, sortable keys and page updates |
