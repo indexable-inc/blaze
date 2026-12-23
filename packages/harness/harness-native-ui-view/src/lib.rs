@@ -7,7 +7,9 @@
 //! Lists are [`for_each`]: one row per key, made the first time the key is seen, deleted when it goes (or sent out on its
 //! `Transition`, [`leave`]), kept in order. A long list is [`lazy_for_each`]: rows only for the keys in view.
 //!
-//! A plain library linked into each module that uses it: an edit swaps those modules in, as an edit of their own code does.
+//! Give each list its own parent and stable, unique keys. Check row order again after the system flushes.
+//! For missing rows, inspect `ChildOf`, `Unfolded` and `Archived` before layout. For fixed-height lists,
+//! match the `Lazy` row height to the rendered height.
 use std::collections::HashSet;
 
 pub mod field;

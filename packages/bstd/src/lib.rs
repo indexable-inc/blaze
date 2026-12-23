@@ -1157,9 +1157,8 @@ impl core_fmt::Display for Stopped {
 
 impl core::error::Error for Stopped {}
 
-/// A safeguard a test turns off to prove its oracle sees the bug (skill `bstd`, planted-bug
-/// controls). Always [`Plant::None`] outside this crate's tests: only their constructor
-/// (`Io::planted`) sets another.
+/// A test disables a safeguard to check that its oracle catches the bug.
+/// Outside tests the driver always uses [`Plant::None`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
 #[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]

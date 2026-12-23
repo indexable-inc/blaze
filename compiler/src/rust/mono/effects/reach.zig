@@ -168,6 +168,8 @@ pub const Effects = struct {
     exits: std.ArrayList(Signature.Exit) = .empty,
     seen_exits: Map(struct { local: g.Local, method: T }, void) = .empty,
     program: ?Program = null,
+    /// Edges of which an instance has only one: the impls that a specialized trait can have there.
+    choices: std.ArrayList(struct { first: usize, end: usize }) = .empty,
     /// Bodies that traits give, asked about themselves.
     bodies: Map(Node, void) = .empty,
     filter: ?flow.Filter = null,
@@ -710,7 +712,9 @@ const One = struct {
                     // A specialized impl can fit too, once the caller has chosen the types.
                     var several: std.ArrayList(types.solve.Instance) = .empty;
                     const by_trait = try o.solver.providers(f.def, f.args, &several) orelse return err;
+                    const first = o.e.edges.items.len;
                     for (several.items) |x| try o.edge(x.def, x.args);
+                    try o.e.choices.append(o.e.a, .{ .first = first, .end = o.e.edges.items.len });
                     if (by_trait) break :given;
                     return;
                 };

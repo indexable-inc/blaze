@@ -172,6 +172,7 @@ pub enum OutWhy {
     Stopped(Stopped),
     /// The host refused the write, saying this (a closed pipe, a full disk behind a
     /// redirection).
+    // TODO: Preserve errno through write_out so callers can distinguish a closed pipe from other failures.
     Host(String),
     /// A custom [`OutSink`] refused the write, saying this.
     Sink(&'static str),

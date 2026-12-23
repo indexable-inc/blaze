@@ -1,6 +1,7 @@
 //! Native reactive templates (`define_template` / `EntityView::set_props`) and typed prop values.
 //!
-//! Replaces external C Flecs script templates with zero-parser typed Rust template functions over `blaze-ecs`.
+//! To reset a prop, pass its default. Omitting it keeps the last value for that entity and template.
+//! A refused update still applies valid props. See `harness-native/src/scene/widgets/rows.rs` for defaults.
 use crate::EntityView;
 use crate::migrate::{signed_float, unsigned_float};
 use blaze_text::{Put, Show, Shown, Writes};

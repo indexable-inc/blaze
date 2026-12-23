@@ -25,7 +25,7 @@
 //!    `HARNESS_ROOT` moves both and an edit needs no rebuild.
 //! 2. user: `$HARNESS_HOME/skills` (~/.harness/skills): harness's own, never `~/.claude/skills`, which the locked-down
 //!    launch keeps out on purpose (profiles.rs).
-//! 3. project: `.agents/skills` and `.claude/skills` at the git root of the session's directory (blaze's own skills),
+//! 3. project: `.agents/skills` and `.claude/skills` at the git root of the session's directory,
 //!    the same file through both counted once.
 use crate::err::{self, Context, Error};
 use crate::paths;
@@ -102,7 +102,7 @@ impl Skills {
         for (source, dir) in dirs {
             for skill in read_dir(*source, dir, a)? {
                 match by_name.get(&skill.name) {
-                    // The same file through two folders (blaze's .claude/skills links to .agents/skills).
+                    // A project may link both folders to the same files.
                     Some(had) if same_file(&had.path, &skill.path) => {}
                     Some(had) if had.source == skill.source => return Err(Error::msg(format!(
                         "two {source:?} skills named {:?}: {} and {}; a name means one skill, so rename or remove one",
