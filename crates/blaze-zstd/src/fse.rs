@@ -127,59 +127,27 @@ pub(crate) const ML_ENC_PACKED: [u32; 128] = [
     pack_seq(42, 5, 99), pack_seq(42, 5, 99), pack_seq(42, 5, 99), pack_seq(42, 5, 99),
 ];
 
-/// Branchless single-LUT LL encoder for valid `lit_len < 131_072` (no `Option` overhead).
-#[inline(always)]
-pub(crate) fn encode_ll_raw(lit_len: u32) -> (u8, u32, u32) {
-    if lit_len < 64 {
-        let idx = lit_len.widen_to::<usize>() & 63;
-        let packed = LL_ENC_PACKED.get(idx).copied().unwrap_or(0);
-        let code = packed.truncate_to::<u8>();
-        let bits = (packed >> 8) & 0xFF;
-        let base = packed >> 16;
-        return (code, lit_len - base, bits);
-    }
-    if lit_len < 128 {
-        return (25, lit_len - 64, 6);
-    }
-    let bits = 31u32 - lit_len.leading_zeros();
-    let code = (bits + 19).truncate_to::<u8>();
-    let base = 1u32 << bits;
-    (code, lit_len - base, bits)
-}
-
-/// Branchless single-LUT ML encoder for valid `match_len in 3..=131_074` (no `Option` overhead).
-#[inline(always)]
-pub(crate) fn encode_ml_raw(match_len: u32) -> (u8, u32, u32) {
-    let m = match_len.saturating_sub(3);
-    if m < 128 {
-        let idx = m.widen_to::<usize>() & 127;
-        let packed = ML_ENC_PACKED.get(idx).copied().unwrap_or(0);
-        let code = packed.truncate_to::<u8>();
-        let bits = (packed >> 8) & 0xFF;
-        let base = packed >> 16;
-        return (code, match_len - base, bits);
-    }
-    let bits = 31u32 - m.leading_zeros();
-    let code = (bits + 36).truncate_to::<u8>();
-    let base = (1u32 << bits) + 3;
-    (code, match_len - base, bits)
-}
-
-/// Branchless OF encoder for valid `offset_value >= 1` (no `Option` overhead).
-#[inline(always)]
-pub(crate) fn encode_of_raw(offset_value: u32) -> (u8, u32, u32) {
-    let bits = 31u32 - offset_value.leading_zeros();
-    let code = bits.truncate_to::<u8>();
-    (code, offset_value - (1u32 << bits), bits)
-}
-
 /// Fast branchless single-LUT LL encoder for `lit_len: u32` (`0..=131_071`).
 #[inline(always)]
 pub(crate) fn encode_ll_fast(lit_len: u32) -> Option<(u8, u32, u32)> {
     if lit_len >= 131_072 {
         return None;
     }
-    Some(encode_ll_raw(lit_len))
+    if lit_len < 64 {
+        let idx = lit_len.widen_to::<usize>() & 63;
+        let packed = LL_ENC_PACKED.get(idx).copied().unwrap_or(0);
+        let code = packed.truncate_to::<u8>();
+        let bits = (packed >> 8) & 0xFF;
+        let base = packed >> 16;
+        return Some((code, lit_len - base, bits));
+    }
+    if lit_len < 128 {
+        return Some((25, lit_len - 64, 6));
+    }
+    let bits = 31u32 - lit_len.leading_zeros();
+    let code = (bits + 19).truncate_to::<u8>();
+    let base = 1u32 << bits;
+    Some((code, lit_len - base, bits))
 }
 
 /// Fast branchless single-LUT ML encoder for `match_len: u32` (`3..=131_074`).
@@ -188,7 +156,19 @@ pub(crate) fn encode_ml_fast(match_len: u32) -> Option<(u8, u32, u32)> {
     if match_len < 3 || match_len >= 131_075 {
         return None;
     }
-    Some(encode_ml_raw(match_len))
+    let m = match_len.saturating_sub(3);
+    if m < 128 {
+        let idx = m.widen_to::<usize>() & 127;
+        let packed = ML_ENC_PACKED.get(idx).copied().unwrap_or(0);
+        let code = packed.truncate_to::<u8>();
+        let bits = (packed >> 8) & 0xFF;
+        let base = packed >> 16;
+        return Some((code, match_len - base, bits));
+    }
+    let bits = 31u32 - m.leading_zeros();
+    let code = (bits + 36).truncate_to::<u8>();
+    let base = (1u32 << bits) + 3;
+    Some((code, match_len - base, bits))
 }
 
 /// Fast branchless OF encoder for `offset_value: u32` (`>= 1`).
@@ -197,7 +177,9 @@ pub(crate) fn encode_of_fast(offset_value: u32) -> Option<(u8, u32, u32)> {
     if offset_value == 0 {
         return None;
     }
-    Some(encode_of_raw(offset_value))
+    let bits = 31u32 - offset_value.leading_zeros();
+    let code = bits.truncate_to::<u8>();
+    Some((code, offset_value - (1u32 << bits), bits))
 }
 
 /// Encode a literal length (`0..=131_071`) into `(ll_code, extra_val, extra_bits)` in O(1).
