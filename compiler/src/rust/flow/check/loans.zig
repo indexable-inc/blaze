@@ -1430,7 +1430,7 @@ fn Analysis(comptime Q: type) type {
                     if (held and s.scope.has(id)) s.tally(id, .remove);
                     s.scope.put(id, true);
                     s.active.put(id, false);
-                    if (held) s.tally(id, true) else try s.lost.append(s.a, id);
+                    if (held) s.tally(id, .add) else try s.lost.append(s.a, id);
                 },
                 .write, .live, .dead => {
                     try s.settle();
