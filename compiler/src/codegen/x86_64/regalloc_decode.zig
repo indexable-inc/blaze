@@ -430,6 +430,8 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             else => null,
         } else null,
         0x80...0x8f => return .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) },
+        // BSWAP of RAX, the only one that is written.
+        0xc8 => return if (prefix == .none and r.bit(0) == 0) .{ .kind = .op, .rd = RAX, .a = RAX } else null,
         else => {},
     }
     const m = modrm(r) orelse return null;

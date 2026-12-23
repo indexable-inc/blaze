@@ -148,11 +148,19 @@ fn unswapStage(p: Pattern, comptime Word: type, v: u32, s: u6) ?u32 {
 
 /// Recognizes the full log2(width) bit-reversal swap network for u32 or u64.
 pub fn reverseBits(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    return p.reverse(i, Word, 1);
+}
+/// The same down to whole bytes: `swap_bytes`, and so `from_be_bytes`. The result has no bit above the word.
+pub fn reverseBytes(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    return p.reverse(i, Word, 8);
+}
+/// Halves change places, then the halves of each half, down to groups of `last` bits.
+fn reverse(p: Pattern, i: u32, comptime Word: type, last: u6) ?u32 {
     var v = i;
     var s: u6 = @bitSizeOf(Word) / 2;
     while (true) {
         v = unswapStage(p, Word, v, s) orelse return null;
-        if (s == 1) return v;
+        if (s == last) return v;
         s >>= 1;
     }
 }
