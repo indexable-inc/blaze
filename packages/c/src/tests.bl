@@ -1343,6 +1343,14 @@ fn the_grammar_normalizes() {
 }
 
 #[test]
+fn macro_pointer_depth_uses_the_last_mutability_bit() {
+    let r = request(r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut c_int);"#);
+    assert_eq!(r.macro_params.first().map(|p| (p.ty.depth, p.ty.muts)), Some((8, 128)));
+    let e = parse_error(r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut *mut c_int);"#);
+    assert_eq!((e.arg, e.fault), (Some(Arg::MacroFn), GrammarFault::Type));
+}
+
+#[test]
 fn grammar_errors_name_the_argument_and_range() {
     for path in ["C:", "c:local.h", "Z:/absolute.h"] {
         assert_eq!(RelPath::new(path), Err(PlaceError::Absolute));
