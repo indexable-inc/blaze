@@ -173,6 +173,15 @@ const Reader = struct {
             const limit = if (body == .none) end - 1 else r.token(body);
             p.signature = r.text[from..r.start(limit)];
             try r.matchGroups(&p, lo, limit, end);
+            if (body != .none and r.tree.tag(body) == .block and p.children.len == 0) {
+                const stmts = r.tree.list(r.tree.as(.block, body).stmts);
+                const cuts = try r.a.alloc(usize, stmts.len + 3);
+                cuts[0] = 0;
+                for (stmts, 1..) |stmt, i| cuts[i] = r.boundary(r.first(stmt)) - lo;
+                cuts[stmts.len + 1] = r.boundary(end - 1) - lo;
+                cuts[stmts.len + 2] = hi - lo;
+                p.statements = cuts;
+            }
         } else if (tag == .arm) {
             const arm = r.tree.as(.arm, n);
             var arrow = r.token(arm.pat);

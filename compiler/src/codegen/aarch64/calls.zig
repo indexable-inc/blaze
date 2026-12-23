@@ -147,7 +147,7 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
         .direct => |callee| {
             const patch_idx: u32 = @intCast(self.code.items.len);
             try self.code.append(self.allocator, enc.NOP);
-            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
+            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee, .site = i });
         },
     }
     if (self.func.unwinds(i)) {
@@ -445,6 +445,7 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector) Cod
         .vsum_u8x16 => 0x6e303800 | (@as(u32, n) << 5),
         .vsum_u32x4 => 0x6eb03800 | (@as(u32, n) << 5),
         .sum => 0x4e31b800 | (@as(u32, n) << 5),
+        .vcnt128 => 0x4e205800 | (@as(u32, n) << 5) | out_reg,
         .vpopcnt128 => bits: {
             // CNT V0.16B, Vn.16B then ADDV B0, V0.16B. At most 128 bits.
             try self.code.append(self.allocator, 0x4e205800 | (@as(u32, n) << 5));

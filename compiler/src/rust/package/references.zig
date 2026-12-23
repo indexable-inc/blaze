@@ -21,7 +21,11 @@ pub const Place = struct {
     at: u32 = 0,
 
     pub fn format(p: Place, w: *Io.Writer) Io.Writer.Error!void {
-        try w.print("{s}:{d}", .{ p.file, 1 + std.mem.count(u8, p.bytes[0..p.at], "\n") });
+        // A person sees `/` on every system.
+        var parts = std.mem.splitScalar(u8, p.file, path.sep);
+        try w.writeAll(parts.first());
+        while (parts.next()) |part| try w.print("/{s}", .{part});
+        try w.print(":{d}", .{1 + std.mem.count(u8, p.bytes[0..p.at], "\n")});
     }
 };
 /// Each name with the first place that uses it.
