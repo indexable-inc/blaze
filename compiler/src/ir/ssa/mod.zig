@@ -289,6 +289,12 @@ pub const Known = packed struct(u32) {
     }
 };
 
+/// What a copy says holds from where it stands: `if (p != 0) use(know(p))` says nothing of `p` before the test. A pass that
+/// moves one to where its branch is not yet taken must take that away first, and is left with the word.
+pub fn unsay(f: *Function, id: ValueId) void {
+    if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
+}
+
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 

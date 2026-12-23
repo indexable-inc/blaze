@@ -27,6 +27,10 @@ pub fn main(init: std.process.Init) !u8 {
         for (builtin.test_functions, 0..) |t, i| if (std.mem.endsWith(u8, t.name, name)) return @intFromBool(runOne(init, i) != .pass);
         return 2;
     };
+    for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--filter") or std.mem.eql(u8, arg, "--one")) {
+        std.debug.print("write it in one word: --filter=PART runs the tests with PART in their name, --one=NAME runs one\n", .{});
+        return 2;
+    };
     var unmatched = false;
     var filters: std.ArrayList([]const u8) = .empty;
     for (args[1..]) |arg| {
