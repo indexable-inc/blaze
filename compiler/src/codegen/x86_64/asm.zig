@@ -1312,7 +1312,7 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     return false;
 }
 
-// Each line is what LLVM makes of a text: `tools/asm-cases.py` writes the file.
+// Each line is what LLVM makes of a text: `dev asm-cases` writes the file.
 test "codegen.x86_64.asm encodes as LLVM does" {
     try asmr.agree(Target, Target.comments, @embedFile("asm_cases.txt"));
 }

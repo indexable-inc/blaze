@@ -48,7 +48,7 @@ test "rust.flow coroutines are two machines over what they captured" {
             seen += 1;
             errdefer std.debug.print("{s}\n", .{row[0]});
             const h = try rust.body.lower(a, &names, owner, symbols);
-            const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+            const t = try rust.body.check(a, ts, &q, &h);
             const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
             var children: std.ArrayList(g.Body) = .empty;
             var cache: flow.Cache = .{};

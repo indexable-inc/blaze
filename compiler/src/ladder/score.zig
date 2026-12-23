@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const ledger = @import("ledger.zig");
 const Rung = @import("mod.zig").Rung;
 const names = @import("names.zig");
+const united = @import("together.zig");
 const parts = @import("parts.zig");
 const system = @import("system.zig");
 const now = @import("../accel/platform.zig").now;
@@ -256,6 +257,7 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             try w.print("{d} crates that have nothing for {s}: {s}\n", .{ names_here.items.len, opts.target, triple });
             var workers: parts.Workers = try .init(a, io, opts.corpus, try std.fmt.allocPrint(a, "{s}.{s}", .{ file, triple }), opts.stage, opts.limit, names_here.items.len, w);
             workers.target = triple;
+            workers.together = opts.together;
             var part: ledger.Table = .initFill(.empty);
             // The library itself is scored for this machine.
             part.set(.sysroot, table.get(.sysroot));
@@ -397,6 +399,11 @@ pub const Options = struct {
     limit: u32 = 300,
     /// Scores also the crates whose build scripts and macros have not run, which then fail for that.
     without_outputs: bool = false,
+    /// Where the checked bodies and graphs of earlier scores lie, and those of this one go. Null: each is made.
+    bodies: ?S = null,
+    /// A file of together.zig: each package has one build, with the features that all roots ask of it. Such a ledger has
+    /// a name of its own and is compared with no other.
+    together: ?S = null,
 };
 
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
@@ -405,7 +412,10 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const corpus = opts.corpus;
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
     const own = std.mem.eql(u8, opts.target, system.here);
-    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .code) "" else ".", if (stage == .code) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target });
+    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .code) "" else ".", if (stage == .code) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target, if (opts.together == null) "" else ".together" });
+    const together: ?united.Together = if (opts.together) |from| try united.load(a, io, from) else null;
+    const builds: ledger.Builds = if (together) |x| x.id else ledger.own_builds;
+    if (opts.since) |from| if (!std.mem.eql(u8, &builds, &try ledger.buildsOf(io, from))) return error.OtherBuilds;
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
@@ -416,7 +426,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
 
     if (!opts.without_outputs) {
-        const found = try @import("outputs.zig").count(a, io, corpus, chosen, opts.target, opts.jobs);
+        const found = try @import("outputs.zig").count(a, io, corpus, in_ranks[0].base, try @import("outputs.zig").here(a, chosen, opts.target), if (together) |*x| &x.features else null, opts.jobs);
         if (found) |c| try c.print(w) else try w.writeAll("no build script ran with the keys of this source\n");
         if (found == null or !found.?.enough()) {
             try w.writeAll("not scored: those crates would fail for want of the outputs. Run zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus [--all], or score with --without-outputs\n");
@@ -431,6 +441,8 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try w.flush();
     var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.limit, all.len, w);
     workers.target = opts.target;
+    workers.bodies = opts.bodies;
+    workers.together = opts.together;
     if (since) |*s| workers.unless = try choose(a, s, all, covered(stage));
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;
@@ -448,10 +460,11 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     ledger.settle(&report.table);
     const cwd = Io.Dir.cwd();
     const replaced = try files.hasFile(io, file);
-    const previous: ?ledger.Table = since orelse if (replaced) try ledger.load(a, io, file) else null;
+    const previous: ?ledger.Table = since orelse if (replaced and std.mem.eql(u8, &builds, &try ledger.buildsOf(io, file))) try ledger.load(a, io, file) else null;
     if (replaced) try cwd.rename(file, cwd, old, io);
+    if (together) |x| try w.print("One build per package, with features {x}: compare it with no score that has other builds.\n", .{x.id[0..4]});
     try report.summarize(w, if (previous) |*p| p else null);
-    try ledger.save(a, io, file, &report.table);
+    try ledger.save(a, io, file, &report.table, builds);
     if (previous) |*p| {
         _ = try @import("compare.zig").print(a, w, p, &report.table, false);
         try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });

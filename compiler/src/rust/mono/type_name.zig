@@ -8,6 +8,8 @@ const Args = []const ty.Arg;
 const Writer = std.Io.Writer;
 
 pub fn of(queue: anytype, t: T) anyerror![]const u8 {
+    // Nothing records the names that it reads.
+    if (queue.q.reads) |r| r.touch(.faulty);
     var text: Writer.Allocating = .init(queue.scratch);
     var p: Printer(@TypeOf(queue)) = .{ .queue = queue, .ts = queue.ts, .w = &text.writer };
     p.term(t) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;

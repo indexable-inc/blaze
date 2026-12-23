@@ -825,7 +825,7 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
         .a = a,
         .io = io,
         .lib = lib,
-        .rustc = try std.fs.path.join(a, &.{ try @import("oracle.zig").toolchain(a, io), "bin", "rustc" }),
+        .rustc = try std.fs.path.join(a, &.{ try @import("../rust/rustc.zig").toolchain(a, io), "bin", "rustc" }),
         .dir = dir,
         .edition = .rust2024,
         .cfg = .{},

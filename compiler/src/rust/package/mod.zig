@@ -40,6 +40,7 @@ pub const Cache = struct {
     headers: std.StringHashMapUnmanaged([]const index.Record) = .empty,
     missing: std.StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
+    together: ?*const m.Together = null,
     /// What `error.VersionConflict` is about.
     clash: S = "",
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
@@ -138,6 +139,7 @@ fn readLock(a: A, io: std.Io, dir: S) !Lock {
     return Lock.parse(a, src);
 }
 pub const Options = m.Options;
+pub const Together = m.Together;
 pub const resolve = solver.resolve;
 /// Borrows immutable sources and options. Unit emission can move across
 /// workers without retaining solver scratch.
@@ -158,7 +160,7 @@ pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = try readWorkspace(a, c, dir);
-    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";
     if (w.profile.len != 0) for (nodes) |*n| {
         n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));

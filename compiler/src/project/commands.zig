@@ -84,7 +84,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, tests: bool = false, stored_macros: bool = false };
+const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false };
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
     const backing = general;
     const start = now();
@@ -105,7 +105,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
-    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers };
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
     var ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
         // The index here may also be older than the lock file.
@@ -182,7 +182,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         settling = null;
     };
     if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
-    if (all) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
+    if (all) |l| if (l.dependencies) |d| for (d.db.crates, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
     const db = mapped orelse blk: {
@@ -192,7 +192,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     };
     const built = now();
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
-    var relief = if (all) |l| if (l.dependencies) |*d| d.relief(backing) else null else null;
+    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null);
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -233,7 +233,7 @@ fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.
     defer p.release();
     const db = try scratch.create(session.Database);
     db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
-    var relief = if (lib) |l| if (l.dependencies) |*d| d.relief(general) else null else null;
+    var relief = if (lib) |l| if (l.dependencies) |*d| try d.relief(a, general) else null else null;
     const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null);
     if (found.status() != 0) try report.write(scratch, w, dir, name, found);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));
@@ -251,8 +251,11 @@ fn placed(lib: ?*const Library) ?verdicts.At {
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
-    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| if (record) |r| {
-        const n = r.missed.load(.monotonic);
+    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| {
+        var n: u32 = 0;
+        for (record) |file| if (file) |r| {
+            n += r.missed.load(.monotonic);
+        };
         if (n != 0) w.print("{d} bodies of {s} were checked again, because their file does not fit this compiler; it is written again\n", .{ n, c.options.name }) catch {};
     };
     if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
@@ -295,6 +298,50 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     };
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
+}
+
+/// One crate of a package as records for a database, see `rust/world/`. All of it is written even where something is wrong
+/// or was not checked; then the answer is that of `check`.
+pub fn world(io: Io, dir: S, bin: ?S, out: *Io.Writer, w: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(general);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lease = try pool.acquirePool(io, try threads());
+    defer lease.release();
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main }) catch |err| {
+        try notDone(a, w, "read", dir, err);
+        return 2;
+    };
+    defer if (l.library) |x| keep(x, w);
+    var chosen: ?usize = null;
+    for (l.package.roots) |i| {
+        if (bin) |name| if (!std.mem.eql(u8, l.package.plan.units[i].target.name, name)) continue;
+        if (chosen != null) {
+            try w.writeAll("this package has no library and several programs; name one with --bin:");
+            for (l.package.roots) |x| try w.print(" {s}", .{l.package.plan.units[x].target.name});
+            try w.writeByte('\n');
+            return 2;
+        }
+        chosen = i;
+    }
+    const unit = l.package.plan.units[
+        chosen orelse {
+            try w.print("this package has no program {s}\n", .{bin orelse "or library"});
+            return 2;
+        }
+    ];
+    const crate = l.package.plan.built[chosen.?] orelse {
+        try w.print("the crate {s} was not read\n", .{unit.crate_name});
+        return 2;
+    };
+    const records = try @import("../rust/world/mod.zig").World.of(a, general, l.db, crate, l.dir, files.again);
+    if (try records.outline.broken()) |what| {
+        try w.print("blaze world is wrong here: {s}\n", .{what});
+        return 2;
+    }
+    try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple() }, out);
+    try report.flat(a, w, l.dir, l.report);
+    return l.report.status();
 }
 
 pub const BuildOptions = struct {
@@ -666,6 +713,8 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         .{ .src = "pub fn f() {}", .code = 0, .text = "" },
         .{ .src = "pub fn f() -> bool { 1u8 }", .code = 1, .text = "error[E0308]: this has type `u8`, but `bool` is expected here\n --> dep/src/lib.rs:1:22\n" },
         .{ .src = "pub fn f() { let x: u8; let y = x; }", .code = 1, .text = "error[E0381]: " },
+        .{ .src = "pub enum E { A = 1isize, B = -2 } pub fn f() {}", .code = 0, .text = "" },
+        .{ .src = "pub enum E { A = 1i64 } pub fn f() {}", .code = 1, .text = "error[E0308]: " },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
@@ -750,7 +799,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         defer stored.close();
         const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
-        for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
+        for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
         try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null)).status());
     }
 }

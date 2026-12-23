@@ -95,7 +95,7 @@ pub const Place = struct {
     key: heap_image.Key,
     /// Who takes the room, `image_room.builder`.
     owner: u64,
-    kind: enum { names, library, dependencies, program } = .names,
+    kind: enum { names, library, below, dependencies, program } = .names,
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.
@@ -155,21 +155,28 @@ pub const Place = struct {
         return image;
     }
 
-    /// `a` serves all that the library learns from now on.
-    pub fn load(p: Place, a: A) !?Image {
-        return p.map(Image, a);
-    }
-
-    /// `strange` gets the error that a value holds and no source names.
-    pub fn save(p: Place, strange: *?anyerror, backing: A, r: *const Read) !void {
-        // `load` refuses there too, so that nothing below is part of that compiler.
+    /// Writes `root` here and returns the size. `below` are the images that it points into, and `strange` gets the error
+    /// that a value holds and no source names.
+    pub fn save(p: Place, comptime T: type, above: anytype, strange: *?anyerror, below: []const []const u8, backing: A, root: *const Root_(T), expected: usize) !usize {
+        // `map` refuses there too, so that nothing below is part of that compiler.
         if (builtin.os.tag == .windows) return error.GapImageMapping;
         const dir = try p.open();
         defer dir.close(p.io);
         var buf: Name = .{};
-        const root: Root = .{ .symbols = r.front.symbols, .uses = r.uses, .crates = r.front.crates.items };
-        _ = try Image.save({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, &root, if (builtin.is_test) 0 else 192 << 20);
+        const size = try T.save(above, strange, below, backing, p.io, dir, p.name(&buf), p.key, root, expected);
         try image_room.trim(backing, p.io, dir, p.name(&buf), p.owner);
+        return size;
+    }
+
+    fn Root_(comptime T: type) type {
+        return @typeInfo(@FieldType(T, "root")).pointer.child;
+    }
+
+    /// Writes names that were just read, and maps them. The memory that they were read into can go then. `a` serves all
+    /// that they learn from now on.
+    pub fn swap(p: Place, comptime T: type, strange: *?anyerror, below: []const []const u8, a: A, backing: A, root: *const Root_(T), expected: usize) !T {
+        _ = try p.save(T, {}, strange, below, backing, root, expected);
+        return try p.map(T, a) orelse error.FileNotFound;
     }
 };
 

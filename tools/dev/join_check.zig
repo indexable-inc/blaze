@@ -135,7 +135,7 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
     var p: Report = .{ .d = d, .base = base, .out = out, .judge = judge, .ladder = try d.path(&.{ out, "build", "bin", "blaze-ladder" }) };
     try d.env.put("ZIG_SLOT", "1");
     if (judge) return p.scores();
-    try d.env.put("BLAZE_STD", try library(d) orelse return .fail);
+    try standard(d);
     if (try conflict(d)) |file| {
         try p.part(false, try d.fmt("a conflict marker is left in {s}", .{file}));
         return p.end();
@@ -179,26 +179,20 @@ fn first(d: *Dev, steps: []const r.Step, words: S, at_start: bool) !void {
     for (all[0..@min(all.len, 20)]) |line| try d.say("{s}\n", .{line});
 }
 
-/// The pinned standard library. Without it "a program that uses std runs" skips on a Mac, and two failures of it once
-/// reached CI. Null when it is not there, and that is said.
-fn library(d: *Dev) !?S {
-    const key = digest(try d.read(try d.path(&.{ d.compiler, "src", "rust", "front.zig" }))) orelse {
-        try d.note("join-check: src/rust/front.zig names no library\n", .{});
-        return null;
-    };
-    const place = d.env.get("BLAZE_STD") orelse try d.path(&.{ d.home, ".blaze", "library", key, "library" });
-    if (try d.exists(try d.path(&.{ place, "std", "src", "lib.rs" }))) return place;
-    try d.note("join-check: no standard library in {s}\n", .{place});
-    return null;
-}
-
-fn digest(text: S) ?S {
-    const mark = "\"library\", \"";
-    const at = std.mem.find(u8, text, mark) orelse return null;
-    const rest = text[at + mark.len ..];
-    if (rest.len < 65 or rest[64] != '"') return null;
-    for (rest[0..64]) |c| if (!std.ascii.isHex(c)) return null;
-    return rest[0..64];
+/// Without it "a program that uses std runs" skips on a Mac, and two failures of it once reached CI.
+fn standard(d: *Dev) !void {
+    if (!d.isSet("BLAZE_STD")) {
+        const front = try d.path(&.{ d.compiler, "src", "rust", "front.zig" });
+        const digest = r.between(try d.read(front), "\"library\", \"", "\"") orelse {
+            try d.note("join-check: {s} names no library\n", .{front});
+            return error.Refused;
+        };
+        try d.env.put("BLAZE_STD", try d.path(&.{ d.home, ".blaze", "library", digest, "library" }));
+    }
+    const std_ = d.env.get("BLAZE_STD").?;
+    if (try d.exists(try d.path(&.{ std_, "std", "src", "lib.rs" }))) return;
+    try d.note("join-check: no standard library in {s}\n", .{std_});
+    return error.Refused;
 }
 
 fn conflict(d: *Dev) !?S {
@@ -217,10 +211,4 @@ test "a comparison without its last line is no pass" {
     try std.testing.expectEqual(3, summary("LOST flow x\ncompare: 3 lost, 0 gap->wrong\ncompare: 1 crates were not scored").?.lost);
     try std.testing.expectEqual(null, summary("LOST flow x\nthread 1 panic: compare: 3 lost,"));
     try std.testing.expectEqual(null, summary(""));
-}
-
-test "the library's digest is the whole name" {
-    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    try std.testing.expectEqualStrings(key, digest("x(\"library\", \"" ++ key ++ "\")").?);
-    try std.testing.expectEqual(null, digest("x(\"library\", \"0123\")"));
 }

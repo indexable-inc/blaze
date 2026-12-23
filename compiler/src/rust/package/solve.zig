@@ -11,6 +11,7 @@ pub const Inputs = struct {
     opts: m.Options = .{},
     lock: Lock = .{},
     cutoff: ?S = null,
+    together: ?*const m.Together = null,
     /// Set where no version of a package serves all: who asked last, and what the others got.
     clash: ?*S = null,
 };
@@ -82,7 +83,13 @@ const Solver = struct {
             e.value_ptr.* = id;
         }
         try s.enqueue(id);
+        try s.unite(id);
         return id;
+    }
+    fn unite(s: *Solver, id: usize) !void {
+        const all = s.in.together orelse return;
+        const p = s.nodes.items[id].p;
+        if (all.get(try std.fmt.allocPrint(s.a, "{s}-{s}", .{ p.name, p.version }))) |features| try s.request(id, features, false);
     }
     fn domain(s: *Solver, id: usize, host: bool) !usize {
         const n = s.nodes.items[id];
@@ -92,6 +99,7 @@ const Solver = struct {
         s.nodes.items[id].peer = other;
         try s.nodes.append(s.a, .{ .p = n.p, .host = host, .peer = id, .choice = n.choice });
         try s.enqueue(other);
+        try s.unite(other);
         if (s.in.roots[0].resolver == 1) try s.request(other, n.requested.keys(), n.defaults);
         return other;
     }

@@ -14,9 +14,6 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const generic = kind != .enum_ and (try q.generics(d)).count() != 0;
     if (generic and kind != .anon_const) return;
     const queue = mono.Queue.evaluator(q) catch return error.OutOfMemory;
-    // As for any constant: the evaluator of this thread keeps what it read before.
-    if (q.reads) |r| r.open();
-    defer if (q.reads) |r| r.touch(r.pooled());
     switch (kind) {
         .enum_ => return numbers(q, queue, d),
         .anon_const => {

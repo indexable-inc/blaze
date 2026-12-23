@@ -89,12 +89,7 @@ pub fn load(p: Place, below: library_names.Image, a: A, backing: A) !?Image {
 
 /// Nobody may ask the library anything meanwhile. `strange` gets the error that an answer holds and no source names.
 pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: A, root: Root, expected: usize) !usize {
-    const dir = try p.open();
-    defer dir.close(p.io);
-    var buf: Place.Name = .{};
-    const size = try Image.save(Above{ .bodies = true }, strange, &.{below.memory}, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
-    try @import("image_room.zig").trim(backing, p.io, dir, p.name(&buf), p.owner);
-    return size;
+    return p.save(Image, Above{ .bodies = true }, strange, &.{below.memory}, backing, &root, expected);
 }
 
 test "rust.mono an image of the library gives later sessions the same programs" {
@@ -195,11 +190,11 @@ test "rust.mono an image of the library gives later sessions the same programs" 
     for ([_]@FieldType(Place, "kind"){ .names, .library }) |kind| for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
         const store = try place.open();
         defer store.close(io);
-        const lower = (try place.load(a)).?;
+        const lower = (try place.map(library_names.Image, a)).?;
         const at = switch (kind) {
             .names => place,
             .library => placeOf(place, lower),
-            .dependencies, .program => unreachable,
+            .below, .dependencies, .program => unreachable,
         };
         const lower_sum = lower.identity();
         lower.close();
@@ -217,7 +212,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         try t.expectEqualSlices(u8, cold[0].code, torn.code);
         // Answers point into the file of names. They serve again if it was made again with the same bytes, and only then.
         const other = kind == .library or lower_sum != blk: {
-            const now = (try place.load(a)).?;
+            const now = (try place.map(library_names.Image, a)).?;
             defer now.close();
             break :blk now.identity();
         };

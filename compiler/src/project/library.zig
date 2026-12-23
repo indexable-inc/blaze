@@ -33,12 +33,16 @@ pub const Library = struct {
     written: struct { row: []const u64 = &.{}, bodies: u32 = 0 } = .{},
     /// The error in an answer that kept an image from being written, because no source names it.
     strange: ?anyerror = null,
+    /// See `upcoming`.
+    number: ?u64 = null,
     /// The outputs that its scripts have.
     uses: Uses = .{},
     /// What the program of this process has between the library and itself.
     dependencies: ?Dependencies = null,
     /// Of crates that are not in an image.
     memory: ?*std.heap.ArenaAllocator = null,
+    /// Of crates above it that are not in an image either.
+    strays: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
     /// Set by `index`.
     db: ?*session.Database = null,
     graph_ns: u64 = 0,
@@ -118,7 +122,7 @@ pub const Library = struct {
     /// The library whose names lie at `place`. `maker` reads them when none do, or when its scripts have other outputs.
     pub fn on(a: A, backing: A, place: library_names.Place, maker: anytype, lanes: u32) !Library {
         var refused: ?anyerror = null;
-        var names = place.load(a) catch |err| none: {
+        var names = place.map(library_names.Image, a) catch |err| none: {
             refused = err;
             break :none null;
         };
@@ -161,8 +165,8 @@ pub const Library = struct {
 
     fn saved(l: *Library, a: A, backing: A, place: library_names.Place, made: *const library_names.Read) !library_names.Image {
         l.front.lane.release();
-        try place.save(&l.strange, backing, made);
-        return try place.load(a) orelse error.FileNotFound;
+        const root: library_names.Root = .{ .symbols = made.front.symbols, .uses = made.uses, .crates = made.front.crates.items };
+        return place.swap(library_names.Image, &l.strange, &.{}, a, backing, &root, if (@import("builtin").is_test) 0 else 192 << 20);
     }
 
     /// What is known about the crates in `lower`, or nothing yet.
@@ -186,6 +190,17 @@ pub const Library = struct {
     /// Bytes to reserve for a first image. Only those that it fills cost anything, and growing copies all of them again.
     const usual: usize = if (@import("builtin").is_test) 0 else 128 << 20;
 
+    /// What `keep` will add to the row of images. Names that were read above the library can lie on that image before
+    /// there is one: their symbols are in it when it is written, and until then no image has the number.
+    pub fn upcoming(l: *Library, io: std.Io) u64 {
+        if (l.number == null) {
+            var number: u64 = undefined;
+            io.random(std.mem.asBytes(&number));
+            l.number = number;
+        }
+        return l.number.?;
+    }
+
     /// Writes what this build found out for the next one. Returns the size of a new image.
     pub fn keep(l: *Library, backing: A) !?usize {
         if (l.unsaved) |err| return err;
@@ -196,9 +211,11 @@ pub const Library = struct {
         if (old.len != 0 and bodies == l.written.bodies and !more) return null;
         const row = try l.front.a.alloc(u64, old.len + 1);
         @memcpy(row[0..old.len], old);
-        place.io.random(std.mem.asBytes(&row[old.len]));
+        row[old.len] = l.upcoming(place.io);
         const size = try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = row }, if (l.image) |x| x.memory.len else usual);
         l.written = .{ .row = row, .bodies = bodies };
+        // Names from now on can have symbols that this image lacks.
+        l.number = null;
         if (more) try l.dependencies.?.save(l, &l.strange, backing, row);
         return size;
     }
@@ -208,7 +225,7 @@ pub const Library = struct {
         if (l.dependencies) |*d| {
             @import("../rust/body/mod.zig").stored.dismiss(d.db);
             d.bodies.close();
-            if (d.image) |x| x.close();
+            d.close();
         }
         l.dependencies = null;
     }
@@ -219,6 +236,11 @@ pub const Library = struct {
         l.leave();
         if (l.db) |db| dismiss(db);
         l.front.lane.deinit();
+        for (l.strays.items) |memory| {
+            const backing = memory.child_allocator;
+            memory.deinit();
+            backing.destroy(memory);
+        }
         if (l.image) |x| x.close();
         if (l.names) |x| x.close();
         if (l.memory) |memory| {

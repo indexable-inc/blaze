@@ -136,7 +136,7 @@ test "rust.code aggregates of every layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
-    const turn = "#[rustc_intrinsic] unsafe fn transmute<T,U>(x:T)->U; unsafe fn turn<T,U>(x:T)->U{unsafe{transmute(x)}} ";
+    const turn = "#[rustc_intrinsic] unsafe fn transmute_unchecked<T,U>(x:T)->U; unsafe fn turn<T,U>(x:T)->U{unsafe{transmute_unchecked(x)}} ";
     const shape = "enum Shape{Dot,Rect(i32,i32,bool),Ball{r:u64}} ";
     const area_fn = "fn area(s:&Shape)->i32{match s{Shape::Dot=>1,Shape::Rect(w,h,b)=>if *b {*w * *h} else {0},Shape::Ball{r}=>*r as i32}} ";
     var failed: usize = 0;
