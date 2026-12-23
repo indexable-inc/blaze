@@ -12,10 +12,10 @@ use core::fmt;
 use blaze_core::FileName;
 
 use blaze_name::UserName;
+use blaze_path::Path;
 use crate::{
     fs::{Dir, ReadWrite},
     io::Io,
-    path::Path,
 };
 
 /// What a host says of its user.

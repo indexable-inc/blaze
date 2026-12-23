@@ -21,8 +21,9 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, root, world};
 use blaze_int::Int;
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    Plant,
     sync::{
         Flight, FlightError,
         flight::{Ask, Table},

@@ -543,7 +543,7 @@ impl FileName {
         self.join_text(rest.as_str())
     }
 
-    /// `rest`, text a caller was given (the runtime's `Path::join`, a `beneath()` of fs), beneath
+    /// `rest`, text a caller was given (`blaze_path::Path::join`, a `beneath()` of fs), beneath
     /// `self`. Refused by name: an absolute `rest`, a `..` in it (it would climb out of
     /// `self`), an empty part or `.`, a NUL, Windows path syntax on Windows, and a result
     /// past [`FileName::JOINED_MOST`].

@@ -919,7 +919,7 @@ where
         Err(why) => could_not(test, &why, alloc),
     };
     for file in laid.iter() {
-        let path = match crate::path::Path::new(file.name.as_str()) {
+        let path = match blaze_path::Path::new(file.name.as_str()) {
             Ok(path) => path,
             Err(why) => could_not(test, &why, alloc),
         };

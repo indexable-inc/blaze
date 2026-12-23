@@ -17,10 +17,10 @@ use blaze_core::wait::Deadline;
 
 use super::{
     Exit, Waited,
-    run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunError, RunFault, RunStep, RunWaited},
+    run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunWaited},
     sim_child::SimChild,
 };
-use crate::procs::ProcId;
+use blaze_process_effects::{ProcId, RunError, RunFault, RunStep};
 
 /// SIGTERM's number (POSIX: "15 ... SIGTERM"), how a child that heeds it is reported.
 pub const SIGTERM: i32 = 15;

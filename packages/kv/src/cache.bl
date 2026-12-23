@@ -755,7 +755,8 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
-    use blaze_runtime::{io::Io, mem::TASK_FRAME, path::Path};
+    use blaze_path::Path;
+    use blaze_runtime::{io::Io, mem::TASK_FRAME};
 
     const ID: CacheIdentity = CacheIdentity {
         code_hash: [1; 32],

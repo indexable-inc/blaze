@@ -10,11 +10,11 @@
 
 use core::fmt;
 
+use blaze_stop::Unfinished;
 use crate::{
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
-    unfinished::Unfinished,
 };
 
 /// The battery's state.

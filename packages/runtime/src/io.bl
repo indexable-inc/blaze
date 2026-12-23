@@ -58,8 +58,11 @@ use blaze_core::{
 use blaze_rng::SplitMix64;
 
 use blaze_locale::Locale;
+use blaze_stop::Stopped;
+use blaze_gpu_device::Gpu;
+use blaze_disk_ledger::{Disk, DiskCounts};
 use crate::{
-    Plant, Stopped,
+    Plant,
     args::{ArgList, Args},
     audio::Audio,
     automation::Automation,
@@ -67,10 +70,8 @@ use crate::{
     code::Code,
     cx::Cx,
     device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb},
-    disk::{Disk, DiskCounts},
     env::{Env, Vars},
     fs::Fs,
-    gpu::Gpu,
     host::{Exit, Host, HostFacts},
     hosted::SimHost,
     keys::Keys,
@@ -103,10 +104,10 @@ pub use lend::LentDriver;
 mod read_write;
 pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, FileAppend, FileCursor, ReadSome, Unread, Until, WriteAll};
 /// Zero-alloc typed linear standard I/O requests (`ReadStdinReq`, `WriteStdoutReq`,
-/// `WriteStderrReq`) and deterministic [`req::SimStdioHandler`].
+/// `WriteStderrReq`) and deterministic [`blaze_stdio_effects::SimStdioHandler`].
 pub mod req;
 /// Zero-LCD OS bulk slab I/O (`FixedSlabPool`, `BulkReader`, `SliceWriter`, `BulkWriter`,
-/// `BulkIo`, `SealedRoMap`) and deterministic sans-IO [`bulk::SimBulkIo`] for DSTs.
+/// `BulkIo`, `SealedRoMap`) and deterministic sans-IO [`blaze_bulk_io::SimBulkIo`] for DSTs.
 pub mod bulk;
 #[cfg(test)]
 mod tests;
@@ -374,7 +375,7 @@ struct World {
     /// real world, which has no provider for them.
     // alloc: once per simulated world.
     hosted: Option<Box<SimHost>>,
-    /// The simulated disk's ledger ([`crate::disk`]): what was paid. `None` in a real world.
+    /// The simulated disk's ledger ([`blaze_disk_ledger`]): what was paid. `None` in a real world.
     // alloc: once per simulated world.
     disk: Option<Box<Disk>>,
 }

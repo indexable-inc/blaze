@@ -8,15 +8,17 @@ use std::{collections::VecDeque, time::Duration};
 use super::{path, root, world, write_synced};
 use blaze_name::{DeviceName, KeyName, ModuleName};
 use blaze_url::Url;
+use blaze_stop::Stopped;
+use blaze_process_effects::{ProcId, Signal};
 use crate::{
-    Plant, Stopped,
+    Plant,
     audio::{PERIOD, Pcm},
     device::{DeviceKind, Notice, Position, Precision, SimDevice},
     hosted::Refused,
     io::Io,
     keys::{SIGNATURE_LEN, SimKey},
     net::{NetKind, local::Local},
-    procs::{ProcId, Signal, SimProc},
+    procs::SimProc,
     roots::Roots,
     streams::Streams,
     term::{Color, Key, KeyEvent, Size, Style, Styled},

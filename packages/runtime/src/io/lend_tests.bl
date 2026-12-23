@@ -11,7 +11,7 @@ use blaze_core::{Completion, Done, Driver, Effect, FileName, LockMode, Tag};
 
 use super::{LendPlant, LentDriver};
 use crate::io::Io;
-use crate::path::Path;
+use blaze_path::Path;
 
 fn name(text: &str) -> FileName {
     FileName::new(text).expect("a name")

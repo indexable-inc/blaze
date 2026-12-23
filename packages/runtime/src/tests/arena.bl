@@ -8,7 +8,8 @@
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, world};
-use crate::{Plant, Stopped};
+use blaze_stop::Stopped;
+use crate::Plant;
 
 #[derive(Debug)]
 struct Plan {

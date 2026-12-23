@@ -146,13 +146,13 @@ use std::{fmt, time::Duration};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use blaze_path::Path;
 use crate::{
     Plant,
     cx::Cx,
     fs::{Content, Dir, FsError, ReadWrite},
     io::{Io, Limits, SimWorld},
     mem::TASK_FRAME,
-    path::Path,
 };
 
 /// Seeded plans a control runs looking for one its plant breaks.

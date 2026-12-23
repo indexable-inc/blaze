@@ -8,7 +8,8 @@ use core::time::Duration;
 
 use blaze_core::{Done, Effect, wait::Deadline};
 
-use crate::{Stopped, cx::Cx, io::Io};
+use blaze_stop::Stopped;
+use crate::{cx::Cx, io::Io};
 
 /// A moment on the driver's monotonic clock, from when the driver began.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

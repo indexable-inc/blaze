@@ -13,11 +13,11 @@
 use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
 use core::fmt;
 
+use blaze_stop::Unfinished;
 use crate::{
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
-    unfinished::Unfinished,
 };
 
 /// A terminal's size in cells.

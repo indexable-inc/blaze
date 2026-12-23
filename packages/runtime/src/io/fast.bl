@@ -46,7 +46,8 @@ pub(crate) enum ReadAllLent {
 use super::{Backend, Ends, Io, Reach, World, change, touch};
 #[cfg(target_os = "linux")]
 use crate::rt::retry_intr;
-use crate::{Stopped, cx::Cx};
+use blaze_stop::Stopped;
+use crate::cx::Cx;
 
 /// Where a world's clock is read.
 #[derive(Clone, Copy, Debug)]

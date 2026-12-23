@@ -24,8 +24,8 @@ use core::{fmt, num::NonZero};
 
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, Signal, wait_ready},
 };
@@ -245,7 +245,8 @@ mod tests {
     use core::{num::NonZero, time::Duration};
 
     use super::{Arrival, Arrived, Barrier, BarrierCore, BarrierOpts, BarrierPlant, Withdrawal};
-    use crate::{Stopped, cx::Cx, io::Io, mem::TASK_FRAME};
+    use blaze_stop::Stopped;
+    use crate::{cx::Cx, io::Io, mem::TASK_FRAME};
 
     /// Longer than any wait here: only the deadlines the tests set end them.
     const BUDGET: Duration = Duration::from_secs(3600);

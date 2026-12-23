@@ -12,8 +12,8 @@ use blaze_int::Int;
 use core::fmt;
 
 use blaze_name::KeyName;
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     hosted::{self, Refused},
     io::Io,

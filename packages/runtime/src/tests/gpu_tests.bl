@@ -1,13 +1,13 @@
-//! Unit tests for `blaze_runtime::gpu`: capability model, hierarchical budget narrowing, explicit-allocator
+//! Unit tests for `blaze_gpu_device`: capability model, hierarchical budget narrowing, explicit-allocator
 //! `Buffer` / `DeviceBuffer` / `RenderTarget`, unified vs. discrete dirty tracking, deterministic
 //! `Gpu::scope` compute dispatches, and cancellation/deadline aborts.
 
 use std::time::Duration;
 
 use super::{root, world};
+use blaze_gpu_device::{Backend, Gpu, GpuError, Grid, MemoryKind, ThreadId};
 use crate::{
     Deadline, Plant,
-    gpu::{Backend, Gpu, GpuError, Grid, MemoryKind, ThreadId},
     mem::TASK_FRAME,
 };
 
@@ -279,7 +279,7 @@ fn grid_validation_and_deterministic_scoped_compute_dispatch() {
     let mut visited = Vec::new();
     let grid_3d = Grid::new([2, 2, 2], [2, 1, 1]).expect("3d grid");
     let stats = gpu
-        .scope(&cx, |s| {
+        .scope(&|| cx.stopped(cx.io()), |s| {
             // Manually built invalid grid is rejected by dispatch.
             let bad = Grid { groups: [0, 1, 1], threads: [1, 1, 1] };
             assert!(matches!(s.dispatch(bad, |_| {}), Err(GpuError::InvalidGrid { .. })));
@@ -318,7 +318,7 @@ fn grid_validation_and_deterministic_scoped_compute_dispatch() {
     let mut y = gpu.buffer_in(n, 10u32, cx.frame()).expect("y");
     let grid = Grid::cover_1d(u32::try_from(n).expect("50 threads"), 16).expect("saxpy grid");
     let saxpy_stats = gpu
-        .scope(&cx, |s| {
+        .scope(&|| cx.stopped(cx.io()), |s| {
             let x_slice = x.as_slice();
             let y_slice = y.as_mut_slice();
             s.dispatch(grid, |tid| {
@@ -345,7 +345,7 @@ fn scope_dispatch_and_render_target_honor_cancellation_and_deadlines() {
     let _ = cx.scope_with(|s| {
         s.cancel();
         let t = s.may_overlap("gpu-pre-cancel", TASK_FRAME, |tcx| {
-            let res = gpu.scope(tcx, |_| {
+            let res = gpu.scope(&|| tcx.stopped(tcx.io()), |_| {
                 entered = true;
                 Ok(())
             });
@@ -360,7 +360,7 @@ fn scope_dispatch_and_render_target_honor_cancellation_and_deadlines() {
     let mut executed_groups = 0u32;
     let _ = cx.scope_with(|s| {
         let grid = Grid::new([100, 1, 1], [4, 1, 1]).expect("grid");
-        let res = gpu.scope(s.cx(), |gs| {
+        let res = gpu.scope(&|| s.cx().stopped(s.cx().io()), |gs| {
             gs.dispatch(grid, |tid| {
                 if tid.local[0] == 0 {
                     executed_groups += 1;
@@ -379,7 +379,7 @@ fn scope_dispatch_and_render_target_honor_cancellation_and_deadlines() {
     io.with_sim(|sim| {
         sim.advance(Duration::from_millis(10));
     });
-    let deadline_err = gpu.scope(&expired, |_| Ok(())).unwrap_err();
+    let deadline_err = gpu.scope(&|| expired.stopped(expired.io()), |_| Ok(())).unwrap_err();
     assert_eq!(deadline_err, GpuError::Deadline);
 }
 
@@ -435,7 +435,7 @@ fn offscreen_render_target_operations_budget_and_cancellation() {
     assert_eq!(rt.get_pixel(3, 4), Some([255, 0, 128, 255]));
 
     // Deterministic fill_shader pass.
-    rt.fill_shader(&cx, |x, y| [u8::try_from(x * 16).expect("8x8 target"), u8::try_from(y * 16).expect("8x8 target"), 42, 255])
+    rt.fill_shader(&|| cx.stopped(cx.io()), |x, y| [u8::try_from(x * 16).expect("8x8 target"), u8::try_from(y * 16).expect("8x8 target"), 42, 255])
         .expect("fill_shader");
     assert_eq!(rt.get_pixel(3, 5), Some([48, 80, 42, 255]));
     assert_eq!(rt.pixels_mut().len(), 256);
@@ -443,7 +443,7 @@ fn offscreen_render_target_operations_budget_and_cancellation() {
     // Mid-shader cancellation stops between rows.
     let mut rows_touched = 0u32;
     let _ = cx.scope_with(|s| {
-        let res = rt.fill_shader(s.cx(), |x, y| {
+        let res = rt.fill_shader(&|| s.cx().stopped(s.cx().io()), |x, y| {
             if x == 0 {
                 rows_touched += 1;
             }
@@ -458,26 +458,4 @@ fn offscreen_render_target_operations_budget_and_cancellation() {
 
     drop(rt);
     assert_eq!(gpu.used_bytes(), 0);
-}
-
-#[test]
-fn gpu_error_display_and_debug_formatting() {
-    let errors = [
-        GpuError::BudgetExceeded { limit: 100, used: 80, asked: 40 },
-        GpuError::BudgetWidened { current: 100, requested: 200 },
-        GpuError::OutOfMemory { asked: 4096 },
-        GpuError::InvalidGrid { groups: [0, 1, 1], threads: [1, 1, 1] },
-        GpuError::InvalidDimensions { width: 0, height: 10 },
-        GpuError::LengthMismatch { expected: 8, actual: 3 },
-        GpuError::Cancelled,
-        GpuError::Deadline,
-    ];
-    for err in errors {
-        let msg = format!("{err}");
-        assert!(!msg.is_empty());
-        let dbg = format!("{err:?}");
-        assert!(!dbg.is_empty());
-    }
-    let gpu = Gpu::cpu();
-    assert!(format!("{gpu:?}").contains("Cpu"));
 }

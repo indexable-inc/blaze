@@ -246,7 +246,7 @@ pub unsafe fn run_with_argv<R: crate::entry::Outcome>(
     os: &'static blaze_core::Os,
     argc: c_int,
     argv: *const *const c_char,
-    level: fn(&crate::args::Args) -> crate::telemetry::Level,
+    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
     main: impl FnOnce(&crate::cx::Cx, crate::io::Io, crate::mem::Heap) -> R,
 ) -> super::Exit {
     // SAFETY: the caller supplies main's vector. libSystem owns the environment as in raw().

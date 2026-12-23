@@ -25,12 +25,12 @@ pub use pipe::{End, LocalError, LocalKind, LocalOp, Pair, pair};
 
 use core::fmt;
 
+use blaze_path::Path;
 use crate::{
     cx::Cx,
     fs::{Dir, ReadOnly, Rights},
     narrow::Allowed,
     net::{self, Addr, Conn, Listener, Net, NetError, NetKind, NetOp},
-    path::Path,
 };
 
 /// The most bytes a local socket's absolute path may hold, its NUL counted: the size of

@@ -3,7 +3,8 @@
 use blaze_core::{Done, Effect, Extent, FileName, MapAdvice, Mapping};
 
 use super::{Dir, FsError, FsOp, Rights, call, driver_error, unexpected};
-use crate::{cx::Cx, path::Path};
+use blaze_path::Path;
+use crate::cx::Cx;
 
 /// A file mapped read-only into memory (`Dir::open_map_read`, `Dir::map_read_advised`), carrying
 /// its [`FileName`] so [`MapRead::advise`] (`madvise` on Unix) reports errors as typed
@@ -148,7 +149,7 @@ mod tests {
     use crate::fs::{Content, Durable, MapAdvice};
     use crate::io::{Io, Limits, SimWorld};
     use crate::mem::TASK_FRAME;
-    use crate::path::Path;
+    use blaze_path::Path;
     use crate::test::BUDGET;
 
     /// A file mapped is its bytes, and mapping it takes nothing of the task's frame (the bytes

@@ -298,7 +298,7 @@ fn a_cell_held_is_refused_a_second_holder() {
 fn a_wait_under_telemetry_is_in_the_meter_and_the_telemetry() {
     let setup = WorkersSetup { limits: Limits::BARE, seed: None, models: 1 };
     let mut opts = WorkersOpts::new(setup).expect("the workers' reservation");
-    opts.telemetry(crate::telemetry::Level::Spans, blaze_own::testing::heap().shared());
+    opts.telemetry(blaze_telemetry::Level::Spans, blaze_own::testing::heap().shared());
     let workers = Workers::new(opts).expect("the workers");
     let mut held = workers.hold(workers.model(0)).expect("an idle cell");
     let mut w = held.worker();

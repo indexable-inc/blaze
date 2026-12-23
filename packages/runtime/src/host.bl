@@ -15,15 +15,7 @@ use crate::{
     procs::Procs,
 };
 
-/// Another program's linker id from its file's first bytes (`rt::image`): the roster's test that
-/// the file at an entry's path is still the binary it names.
-pub use crate::rt::image::build_id_in;
-
-/// This running image's linker id, read in place from its mapped header (`LC_UUID` on macOS,
-/// GNU build-id note on Linux) without starting a runtime runtime.
-pub fn build_id_self() -> Option<BuildId> {
-    crate::rt::image::build_id()
-}
+use blaze_build_id::BuildId;
 
 /// What a native world offers: everything its target's driver has an effect for
 /// ([`Offers::NATIVE`]).
@@ -43,41 +35,6 @@ pub struct HostFacts {
     /// The running program's own file, as the kernel names it (macOS `_NSGetExecutablePath`,
     /// Linux `/proc/self/exe`); `None` when the host cannot say.
     pub exe: Option<Arc<str>>,
-}
-
-/// This program's identity: the id its linker wrote into the running image from the image's
-/// content, Mach-O's `LC_UUID` on macOS (16 bytes) and the GNU build-id note on Linux (20 with
-/// `--build-id=sha1`). Keys that start from it make a rebuilt program share nothing with the one
-/// before it, with nothing bumped by hand (rules 21, 52). A native world reads it in place from
-/// the image's mapped header (`rt::image`, no file opened); a simulated one holds what its test
-/// set ([`HostFacts::simulated`]'s is fixed).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BuildId {
-    bytes: [u8; 32],
-    len: u8,
-}
-
-impl BuildId {
-    /// `bytes` as an id: `None` when empty or longer than 32 bytes.
-    #[blaze::nonblocking]
-    pub fn of(bytes: &[u8]) -> Option<BuildId> {
-        let mut out = [0; 32];
-        if bytes.is_empty() {
-            return None;
-        }
-        out.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(BuildId { bytes: out, len: u8::try_from(bytes.len()).ok()? })
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-}
-
-impl core::fmt::Debug for BuildId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "BuildId({})", blaze_hex::Hex(self.as_bytes()))
-    }
 }
 
 /// The running image carries no linker id: it was linked without one. Nothing is put in its

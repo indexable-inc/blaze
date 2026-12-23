@@ -60,10 +60,10 @@ use core::fmt;
 pub use blaze_glob::{Pattern, PatternError, Refusal};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 
+use blaze_path::{Path, PathError};
 use blaze_runtime::{
     cx::Cx,
     fs::{Dir, EntryKind, FsError, Rights},
-    path::{Path, PathError},
 };
 
 /// A set of include/exclude glob rules evaluated in order (last matching rule wins, or any

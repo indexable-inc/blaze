@@ -145,7 +145,7 @@ dependencies = [
  "blaze-int",
  "blaze-machine",
  "blaze-own",
- "blaze-runtime",
+ "blaze-path",
  "blaze-safety",
  "blaze-secret",
  "blaze-sha1",
@@ -217,6 +217,7 @@ dependencies = [
  "blaze-machine",
  "blaze-own",
  "blaze-runtime",
+ "blaze-stop",
  "blaze-text",
 ]
 
@@ -330,8 +331,10 @@ dependencies = [
  "blaze-int",
  "blaze-mem",
  "blaze-own",
+ "blaze-path",
  "blaze-runtime",
  "blaze-sim",
+ "blaze-stop",
  "blaze-sys",
 ]
 
@@ -340,13 +343,32 @@ name = "blaze-boot"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
- "blaze-runtime",
  "blaze-sim",
+ "blaze-stop",
 ]
 
 [[package]]
 name = "blaze-budget"
 version = "0.0.0"
+
+[[package]]
+name = "blaze-build-id"
+version = "0.0.0"
+dependencies = [
+ "blaze-error",
+ "blaze-hex",
+ "blaze-sys",
+]
+
+[[package]]
+name = "blaze-bulk-io"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-rng",
+ "blaze-sim",
+ "blaze-sys",
+]
 
 [[package]]
 name = "blaze-bytes"
@@ -616,6 +638,7 @@ dependencies = [
  "blaze-int",
  "blaze-mem",
  "blaze-own",
+ "blaze-path",
  "blaze-runtime",
  "blaze-sim",
 ]
@@ -761,6 +784,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-disk-ledger"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-int",
+]
+
+[[package]]
 name = "blaze-dns"
 version = "0.0.0"
 dependencies = [
@@ -854,6 +885,24 @@ dependencies = [
  "blaze-own",
  "blaze-runtime",
  "blaze-sim",
+ "blaze-stop",
+]
+
+[[package]]
+name = "blaze-file-effects"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-machine",
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-file-options"
+version = "0.0.0"
+dependencies = [
+ "blaze-sim",
+ "blaze-sys",
 ]
 
 [[package]]
@@ -986,6 +1035,7 @@ dependencies = [
  "blaze-core",
  "blaze-git",
  "blaze-own",
+ "blaze-path",
  "blaze-runtime",
  "blaze-sim",
 ]
@@ -1004,7 +1054,21 @@ version = "0.0.0"
 dependencies = [
  "blaze-glob",
  "blaze-own",
+ "blaze-path",
  "blaze-runtime",
+]
+
+[[package]]
+name = "blaze-gpu-device"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-int",
+ "blaze-machine",
+ "blaze-own",
+ "blaze-reach",
+ "blaze-sim",
+ "blaze-stop",
 ]
 
 [[package]]
@@ -1225,9 +1289,11 @@ dependencies = [
  "blaze-ids",
  "blaze-mem",
  "blaze-own",
+ "blaze-path",
  "blaze-reflect",
  "blaze-runtime",
  "blaze-sim",
+ "blaze-stop",
 ]
 
 [[package]]
@@ -1403,6 +1469,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-memo-map"
+version = "0.0.0"
+dependencies = [
+ "blaze-atomics",
+ "blaze-check",
+ "blaze-core",
+ "blaze-hash",
+ "blaze-int",
+ "blaze-own",
+ "blaze-work-queue",
+]
+
+[[package]]
 name = "blaze-meter"
 version = "0.0.0"
 dependencies = [
@@ -1464,6 +1543,16 @@ name = "blaze-ownership"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-path"
+version = "0.0.0"
+dependencies = [
+ "blaze-assert",
+ "blaze-core",
+ "blaze-paths",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -1569,6 +1658,41 @@ dependencies = [
  "blaze-sim",
  "blaze-sniff",
  "blaze-toml",
+]
+
+[[package]]
+name = "blaze-process-effects"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-machine",
+ "blaze-own",
+ "blaze-stop",
+]
+
+[[package]]
+name = "blaze-profile-advice"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-meter",
+ "blaze-own",
+ "blaze-telemetry",
+]
+
+[[package]]
+name = "blaze-profile-rpc"
+version = "0.0.0"
+dependencies = [
+ "blaze-cbor",
+ "blaze-data",
+ "blaze-int",
+ "blaze-json",
+ "blaze-meter",
+ "blaze-own",
+ "blaze-profile-advice",
+ "blaze-safety",
+ "blaze-telemetry",
 ]
 
 [[package]]
@@ -1726,6 +1850,8 @@ dependencies = [
  "blaze-assert",
  "blaze-atomics",
  "blaze-budget",
+ "blaze-build-id",
+ "blaze-bulk-io",
  "blaze-bytes",
  "blaze-cbor",
  "blaze-cell",
@@ -1733,9 +1859,12 @@ dependencies = [
  "blaze-core",
  "blaze-data",
  "blaze-digest",
+ "blaze-disk-ledger",
  "blaze-error",
+ "blaze-file-effects",
  "blaze-flat",
  "blaze-freeze",
+ "blaze-gpu-device",
  "blaze-h1",
  "blaze-hash",
  "blaze-hex",
@@ -1751,23 +1880,30 @@ dependencies = [
  "blaze-module_region",
  "blaze-name",
  "blaze-own",
+ "blaze-path",
  "blaze-paths",
+ "blaze-process-effects",
  "blaze-reach",
  "blaze-reclaim",
  "blaze-rng",
  "blaze-roots",
  "blaze-safety",
+ "blaze-sandbox-plan",
  "blaze-secret",
  "blaze-sha256",
  "blaze-sim",
  "blaze-spin",
+ "blaze-stdio-effects",
+ "blaze-stop",
  "blaze-sys",
+ "blaze-telemetry",
  "blaze-test_kit",
  "blaze-text",
  "blaze-time",
  "blaze-url",
  "blaze-watch",
  "blaze-wire",
+ "blaze-work-queue",
 ]
 
 [[package]]
@@ -1779,6 +1915,20 @@ dependencies = [
  "blaze-leb128",
  "blaze-own",
  "blaze-terminal",
+]
+
+[[package]]
+name = "blaze-sandbox-plan"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-digest",
+ "blaze-int",
+ "blaze-own",
+ "blaze-process-effects",
+ "blaze-roots",
+ "blaze-stop",
+ "blaze-sys",
 ]
 
 [[package]]
@@ -1915,6 +2065,7 @@ dependencies = [
  "blaze-atomics",
  "blaze-core",
  "blaze-error",
+ "blaze-gpu-device",
  "blaze-hw-probe",
  "blaze-int",
  "blaze-machine",
@@ -1951,6 +2102,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-ecs",
  "blaze-own",
+ "blaze-path",
  "blaze-runtime",
  "blaze-safety",
  "blaze-sha256",
@@ -2070,6 +2222,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-stdio-effects"
+version = "0.0.0"
+dependencies = [
+ "blaze-machine",
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-stop"
+version = "0.0.0"
+
+[[package]]
 name = "blaze-storage"
 version = "0.0.0"
 dependencies = [
@@ -2137,6 +2301,22 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "tar",
+]
+
+[[package]]
+name = "blaze-telemetry"
+version = "0.0.0"
+dependencies = [
+ "blaze-build-id",
+ "blaze-cbor",
+ "blaze-core",
+ "blaze-hash",
+ "blaze-int",
+ "blaze-meter",
+ "blaze-own",
+ "blaze-safety",
+ "blaze-sim",
+ "blaze-sys",
 ]
 
 [[package]]
@@ -2240,6 +2420,7 @@ name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
  "blaze-digest",
+ "blaze-gpu-device",
  "blaze-gpu-emit",
  "blaze-machine",
  "blaze-math",
@@ -2299,6 +2480,7 @@ dependencies = [
  "blaze-bytes",
  "blaze-digest",
  "blaze-int",
+ "blaze-path",
  "blaze-runtime",
  "blaze-sim",
  "blaze-storage",
@@ -2319,9 +2501,9 @@ name = "blaze-video-encoder"
 version = "0.0.0"
 dependencies = [
  "blaze-core",
+ "blaze-gpu-device",
  "blaze-int",
  "blaze-own",
- "blaze-runtime",
  "blaze-video",
  "blaze-video-toolbox",
 ]
@@ -2363,6 +2545,16 @@ dependencies = [
 [[package]]
 name = "blaze-wire"
 version = "0.0.0"
+
+[[package]]
+name = "blaze-work-queue"
+version = "0.0.0"
+dependencies = [
+ "blaze-check",
+ "blaze-core",
+ "blaze-int",
+ "blaze-own",
+]
 
 [[package]]
 name = "blaze-ws"
@@ -3631,6 +3823,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-image",
  "blaze-own",
+ "blaze-path",
  "blaze-runtime",
  "blaze-text",
  "block2",

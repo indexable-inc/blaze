@@ -32,8 +32,8 @@
 
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     fs::{File, FsError, ReadWrite, Rights, Unsynced},
     input::{In, InError},

@@ -152,8 +152,8 @@ use blaze_mem::Frame;
 use crate::tests::Plant;
 use blaze_ids::{Hasher as ContentHasher, ContentId};
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_stop::Stopped;
 use blaze_runtime::{
-    Stopped,
     cx::Cx,
     mem::{Arena, Mem},
     sync::{LocalLock, LocalShared},

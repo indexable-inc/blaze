@@ -6,12 +6,12 @@
 #![feature(macro_attr)]
 #![forbid(unsafe_code)]
 
+use blaze_path::Path;
 use blaze_runtime::{
     Cx,
     entry::Error,
     fs::{Dir, ReadOnly},
     out::Out,
-    path::Path,
 };
 
 #[blaze_runtime::main]

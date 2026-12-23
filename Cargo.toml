@@ -346,6 +346,8 @@ blaze-blake3 = { path = "packages/blake3" }
 blaze-block = { path = "packages/block" }
 blaze-boot = { path = "packages/boot" }
 blaze-budget = { path = "packages/budget" }
+blaze-build-id = { path = "packages/build-id" }
+blaze-bulk-io = { path = "packages/bulk-io" }
 blaze-bytes = { path = "packages/bytes" }
 blaze-bzip2 = { path = "packages/bzip2" }
 blaze-c = { path = "packages/c" }
@@ -379,6 +381,7 @@ blaze-db = { path = "packages/db" }
 blaze-deflate = { path = "packages/deflate" }
 blaze-diff = { path = "packages/diff" }
 blaze-digest = { path = "packages/digest" }
+blaze-disk-ledger = { path = "packages/disk-ledger" }
 blaze-dns = { path = "packages/dns" }
 blaze-dotenv = { path = "packages/dotenv" }
 blaze-ecs = { path = "packages/ecs" }
@@ -387,6 +390,8 @@ blaze-ed25519 = { path = "packages/ed25519" }
 blaze-enum_int = { path = "packages/enum_int" }
 blaze-error = { path = "packages/error" }
 blaze-eval = { path = "packages/eval" }
+blaze-file-effects = { path = "packages/file-effects" }
+blaze-file-options = { path = "packages/file-options" }
 blaze-fixed = { path = "packages/fixed" }
 blaze-flat = { path = "packages/flat" }
 blaze-format = { path = "packages/format" }
@@ -399,6 +404,7 @@ blaze-git-fetch = { path = "packages/git-fetch", features = ["fetch"] }
 blaze-git-status = { path = "packages/git-status" }
 blaze-glob = { path = "packages/glob" }
 blaze-glob-dir = { path = "packages/glob-dir" }
+blaze-gpu-device = { path = "packages/gpu-device" }
 blaze-gpu-emit = { path = "packages/gpu-emit" }
 blaze-graphql = { path = "packages/graphql" }
 blaze-h1 = { path = "packages/h1" }
@@ -435,6 +441,7 @@ blaze-math = { path = "packages/math" }
 blaze-mem = { path = "packages/mem" }
 blaze-memchr = { path = "packages/memchr" }
 blaze-memo = { path = "packages/memo" }
+blaze-memo-map = { path = "packages/memo-map" }
 blaze-meter = { path = "packages/meter" }
 blaze-module_region = { path = "packages/module_region" }
 blaze-name = { path = "packages/name" }
@@ -443,6 +450,7 @@ blaze-order = { path = "packages/order" }
 blaze-otp = { path = "packages/otp" }
 blaze-own = { path = "packages/own" }
 blaze-ownership = { path = "packages/ownership" }
+blaze-path = { path = "packages/path" }
 blaze-paths = { path = "packages/paths" }
 blaze-pattern_domain = { path = "packages/pattern_domain" }
 blaze-pbr = { path = "packages/pbr" }
@@ -452,6 +460,9 @@ blaze-pool = { path = "packages/pool" }
 blaze-portable-pgo = { path = "packages/portable-pgo" }
 blaze-pqc = { path = "packages/pqc" }
 blaze-prelude = { path = "packages/prelude" }
+blaze-process-effects = { path = "packages/process-effects" }
+blaze-profile-advice = { path = "packages/profile-advice" }
+blaze-profile-rpc = { path = "packages/profile-rpc" }
 blaze-program = { path = "packages/program" }
 blaze-query = { path = "packages/query" }
 blaze-queue = { path = "packages/queue" }
@@ -469,6 +480,7 @@ blaze-roots = { path = "packages/roots" }
 blaze-router = { path = "packages/router" }
 blaze-runtime = { path = "packages/runtime" }
 blaze-safety = { path = "packages/safety" }
+blaze-sandbox-plan = { path = "packages/sandbox-plan" }
 blaze-script = { path = "packages/script" }
 blaze-search = { path = "packages/search" }
 blaze-secret = { path = "packages/secret" }
@@ -487,12 +499,15 @@ blaze-spin = { path = "packages/spin" }
 blaze-sql = { path = "packages/sql" }
 blaze-sse = { path = "packages/sse" }
 blaze-std-convert = { path = "packages/std-convert" }
+blaze-stdio-effects = { path = "packages/stdio-effects" }
+blaze-stop = { path = "packages/stop" }
 blaze-storage = { path = "packages/storage" }
 blaze-strx = { path = "packages/strx" }
 blaze-swiss = { path = "packages/swiss" }
 blaze-sys = { path = "packages/sys" }
 blaze-tab = { path = "packages/tab" }
 blaze-tar = { path = "packages/tar" }
+blaze-telemetry = { path = "packages/telemetry" }
 blaze-template = { path = "packages/template" }
 blaze-terminal = { path = "packages/terminal" }
 blaze-test_kit = { path = "packages/test_kit" }
@@ -513,6 +528,7 @@ blaze-video-encoder = { path = "packages/video-encoder" }
 blaze-video-toolbox = { path = "packages/video-toolbox" }
 blaze-watch = { path = "packages/watch" }
 blaze-wire = { path = "packages/wire" }
+blaze-work-queue = { path = "packages/work-queue" }
 blaze-ws = { path = "packages/ws" }
 blaze-yaml = { path = "packages/yaml" }
 blaze-zip = { path = "packages/zip" }

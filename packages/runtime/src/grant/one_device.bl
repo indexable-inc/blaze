@@ -24,7 +24,7 @@
 //! | `Location`    | `location`   | whole only            | `coarser(Precision)`              |
 //! | `Clipboard`   | `clipboard`  | whole only            | `read_only()`, `write_only()`     |
 //! | `Notify`      | `notify`     | whole only            | none: it only posts               |
-//! | `Gpu`         | `gpu`        | whole only            | none yet (gpu.bl, a placeholder)  |
+//! | `Gpu`         | `gpu`        | whole only            | none yet (`blaze_gpu_device`)  |
 //!
 //! The four "whole only" rows narrow by something that is not a device name; each wants its own
 //! scope spelling (`clipboard:read`, `location:city`, a display) before a grant can say it.

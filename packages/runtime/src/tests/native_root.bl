@@ -10,9 +10,9 @@
 //! deletes `Io::native` and `blaze_core::native`, these are the only ways to a native driver.
 
 use super::{path, root, write_synced};
+use blaze_path::{Path, PathWhy};
 use crate::{
     io::Io,
-    path::{Path, PathWhy},
 };
 
 /// A world from `blaze_runtime::test::native` is native and over `dir` alone: a file written through

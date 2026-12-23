@@ -22,7 +22,7 @@ use blaze_core::{Boot, Completion, Done, Driver, Effect, FileName, IoError, NoBo
 
 use super::{Ends, Io, PollStep};
 use crate::fs::{Dir, ReadWrite};
-use crate::path::Path;
+use blaze_path::Path;
 
 /// A planted bug of the tests below.
 #[cfg(test)]

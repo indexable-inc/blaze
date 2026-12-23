@@ -65,7 +65,8 @@ use core::fmt;
 use blaze_text::{Show, Text};
 
 pub use crate::fmt::println;
-use crate::{Stopped, cx::Cx, io::Io};
+use blaze_stop::Stopped;
+use crate::{cx::Cx, io::Io};
 
 /// The most bytes one `line` or `write` formats on the stack before appending them to the
 /// world's buffer: a call that says no more than this is appended whole, at once.

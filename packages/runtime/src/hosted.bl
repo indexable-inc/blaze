@@ -14,15 +14,16 @@ use core::{fmt, net::IpAddr};
 use blaze_locale::Locale;
 use blaze_name::{AppName, DeviceName, ModuleName, ServiceName};
 use blaze_url::Url;
+use blaze_stop::Stopped;
+use blaze_process_effects::{ProcId, Signal};
 use crate::{
-    Stopped,
     audio::SimAudio,
     cx::Cx,
     device::{Position, SimDevice},
     io::Io,
     keys::SimKey,
     power::Battery,
-    procs::{ProcId, Signal, SimProc},
+    procs::SimProc,
     roots::Anchor,
     streams::SimStreams,
     term::{KeyEvent, SimTerm},

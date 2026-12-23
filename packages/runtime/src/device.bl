@@ -24,8 +24,9 @@ use core::fmt;
 use blaze_mem::Frame;
 
 use blaze_name::{DeviceName, ServiceName};
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     hosted::{self, Refused, SimHost},
     io::Io,

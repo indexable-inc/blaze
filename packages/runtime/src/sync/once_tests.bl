@@ -81,8 +81,8 @@ mod model {
 mod world {
     use core::{convert::Infallible, time::Duration};
 
+    use blaze_stop::Stopped;
     use crate::{
-        Stopped,
         cx::Cx,
         io::Io,
         mem::TASK_FRAME,

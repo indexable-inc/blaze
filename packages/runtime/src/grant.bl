@@ -39,6 +39,7 @@ use blaze_json::WriteOptions;
 use blaze_own::{SharedAlloc, String, Vec};
 use blaze_text::{Writes as _, text_in};
 
+use blaze_path::Path;
 use crate::{
     cx::Cx,
     entry::{Outcome, Status},
@@ -46,7 +47,6 @@ use crate::{
     io::{Io, Missing},
     net::{Addr, HostPort},
     out::Out,
-    path::Path,
     spec::{Granted, Layers, Provider, RunSpec, Scope},
 };
 
@@ -852,7 +852,7 @@ impl Grant for crate::device::Notify {
     }
 }
 
-impl Grant for crate::gpu::Gpu {
+impl Grant for blaze_gpu_device::Gpu {
     const KIND: Kind = Kind::Whole("gpu");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {

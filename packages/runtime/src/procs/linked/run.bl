@@ -51,8 +51,10 @@ use blaze_core::wait::Deadline;
 use super::DriverClock;
 use super::{Exit, Spawner, Waited};
 #[cfg(any(unix, windows))]
-use crate::{Stopped, io::Io};
-use crate::{cx::Cx, procs::ProcId};
+use blaze_stop::Stopped;
+use crate::io::Io;
+use crate::cx::Cx;
+use blaze_process_effects::ProcId;
 
 /// The span a run child's waits are named by in a [`Stopped::Deadline`].
 #[cfg(any(unix, windows))]
@@ -124,7 +126,7 @@ pub struct DetachedSpec<'a> {
     pub dir: &'a str,
 }
 
-pub use crate::procs::{RunError, RunFault, RunStep};
+use blaze_process_effects::{RunError, RunFault, RunStep};
 
 /// A child's end: how it ended, and what is left of it ([`RunChild::Left`]: a served child's
 /// channel end, still read for what it wrote before its end; nothing for a simulation's).

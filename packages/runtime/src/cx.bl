@@ -43,8 +43,10 @@ use blaze_core::{Done, Tag, wait::Deadline};
 use blaze_mem::Frame;
 use blaze_own::planted::NoPlant;
 
+use blaze_stop::Stopped;
+use blaze_telemetry::{Begun, Slot as OpenSlot, SpanPath};
 use crate::{
-    Plant, Stopped,
+    Plant,
     io::{Ends, Io},
     mem::Bytes,
     task::{
@@ -52,7 +54,6 @@ use crate::{
         threads::{Class, Pool},
     },
     trace::RecordKind,
-    telemetry::{Begun, Slot as OpenSlot, SpanPath},
     workers::{Lease, Worker, WorkerId, Workers, charge_wait_at},
 };
 
@@ -62,7 +63,7 @@ fn ns_of(at: core::time::Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The end of a span opened by [`Cx::span`] (decision 1 of [`crate::telemetry`]'s doc): held
+/// The end of a span opened by [`Cx::span`] (decision 1 of [`blaze_telemetry`]'s doc): held
 /// by the context `span` returned and by nothing else (a child of it, `until`, `scoped`, a
 /// task's context, takes `None`), so the span is exactly that value's life, and its drop is
 /// the close: no close call to forget (rule 76). `Cx` is not `Send`, so it drops on the thread,
@@ -943,7 +944,7 @@ impl Cx {
     /// A child named `name`, inside this one's span: its waits say they are `name`'s, and the
     /// span's opening is recorded.
     ///
-    /// For the telemetry ([`crate::telemetry`], "Spans across tasks") the span is the life of
+    /// For the telemetry ([`blaze_telemetry`], "Spans across tasks") the span is the life of
     /// the value returned: from `Spans` its worker's cell opens it now and its drop closes it;
     /// its children and the tasks it spawns are charged under its path. At `Totals`, or on a
     /// world with no cells, nothing more than the trace's record is done.
@@ -952,7 +953,7 @@ impl Cx {
         io.record_trace(name, RecordKind::Opened { parent: self.span });
         let child = Cx { span: name, ..self.child() };
         let workers = io.workers();
-        if !workers.telemetry_level().is_some_and(|level| level.keeps(crate::telemetry::Level::Spans)) {
+        if !workers.telemetry_level().is_some_and(|level| level.keeps(blaze_telemetry::Level::Spans)) {
             return child;
         }
         let wall = ns_of(io.now());
@@ -1847,8 +1848,9 @@ mod cx_bound_dst {
 
     use blaze_sim::{Broke, Config, Tape, check, control};
 
+    use blaze_stop::Stopped;
     use crate::{
-        Plant, Stopped,
+        Plant,
         io::{Io, Limits, SimWorld},
         mem::format_in,
     };
@@ -2385,8 +2387,9 @@ mod structured_cx_tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{CancelSource, CancelToken, TimeoutError, with_timeout, with_timeout_or_none};
+    use blaze_stop::Stopped;
     use crate::{
-        Plant, Stopped,
+        Plant,
         clock::SleepError,
         io::{Io, Limits, SimWorld},
         mem::{TASK_FRAME, format_in},
