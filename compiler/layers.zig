@@ -31,6 +31,7 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "cas.zig", "store" },
     .{ "cpu_features.zig", "fast" },
     .{ "dev_lexer.zig", "rust/syntax" },
+    .{ "generated.zig", "backend_tests" },
     .{ "host_tool_main.zig", "main" },
     .{ "l1_frontier.zig", "ir" },
     .{ "ladder_main.zig", "main" },
