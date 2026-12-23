@@ -52,7 +52,7 @@ fn every_piece_size_gives_the_same_counts() {
         "\u{3000}".as_bytes(), "\u{a0}".as_bytes(), "\u{2003}".as_bytes(), "🦀".as_bytes(), b"\xE2\x80", b"\xFF\x80",
     ];
     let mut state = 88172645463325252u64;
-    for round in 0..300 {
+    for round in (0..300).chain([20_000, 20_001]) {
         let mut bytes = Vec::new();
         for _ in 0..round {
             state ^= state << 13;
@@ -82,4 +82,23 @@ fn a_locale_names_its_encoding() {
     assert_eq!(Encoding::of_locale("de_DE.utf8@euro"), Encoding::Utf8);
     assert_eq!(Encoding::of_locale("C"), Encoding::Bytes);
     assert_eq!(Encoding::of_locale(""), Encoding::Bytes);
+}
+
+#[test]
+fn columns_are_as_wide_as_the_files_are_large() {
+    let lines = Want { lines: true, ..Want::default() };
+    assert_eq!(table::width(lines, 1, &[.Known(5000)]), 1);
+    assert_eq!(table::width(lines, 2, &[.Known(5000), .Known(5000)]), 5);
+    assert_eq!(table::width(Want::ALL, 1, &[]), 1);
+    assert_eq!(table::width(Want::ALL, 1, &[.Known(0)]), 1);
+    assert_eq!(table::width(Want::ALL, 2, &[.Known(3), .Unknown]), 7);
+}
+
+#[test]
+fn a_row_keeps_its_name_on_one_line() {
+    let counts = Counts { lines: 1, words: 22, chars: 3, bytes: 4, width: 5 };
+    assert_eq!(table::row(&counts, Want::ALL, 3, Some("a b")), "  1  22   3   4   5 a b\n");
+    assert_eq!(table::row(&counts, Want { words: true, ..Want::default() }, 1, None), "22\n");
+    assert_eq!(table::quoted("a\nb'c"), "'a'$'\\n''b'\\''c'");
+    assert_eq!(table::quoted("a\n"), "'a'$'\\n'");
 }
