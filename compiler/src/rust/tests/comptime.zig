@@ -198,6 +198,8 @@ test "rust.ext_comptime each field implements Debug" {
         .{ 1, print_fields, start ++ "forward(p(), &mut out); forward((), &mut out); forward((7u8,), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(Shown { a: 3 }, &mut out); forward((true, 7u8), &mut out);" ++ finish },
         .{ 103, "fn score<T: Struct>(v: T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields_of(v) { n += v.[f].weigh(); } n }", "score(p())" },
+        .{ 103, "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh + Sized { let mut n = 0; inline for f in fields_of(v) { n += v.[f].weigh(); } n }", "score(&p())" },
+        .{ 2, "fn sized<V: Sized>(_: &V) -> i32 { 1 } fn count<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of(v) { n += sized(&v.[f]); } n }", "count((3i32, false))" },
         .{ 5, "#[rustc_intrinsic] fn size_of_val<T: MetaSized>(v: &T) -> usize; fn total<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of::<T>() { n += size_of_val(&v.[f]) as i32; } n }", "total(p())" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -219,6 +221,8 @@ test "rust.ext_comptime field bounds reject the first failing field at the call"
         .{ "unsatisfied_bound", print_fields, "forward(Hidden { a: 3 }, &mut Output(\"\", \"\", \"\")); 0", "" },
         .{ "unsatisfied_bound", print_fields ++ "fn missing<T: Struct>(v: &T, out: &mut Output) { print(v, out); }", "missing(&p(), &mut Output(\"\", \"\", \"\")); 0", "" },
         .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn missing<T: Struct>(v: &T) { inline for f in fields_of::<T>() { need(&v.[f]); } }", "missing(&p()); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn wrong<T: Struct, U: Struct>(_: T, v: U) where each T: Weigh { inline for f in fields_of(v) { need(&v.[f]); } }", "wrong(p(), p()); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn wrong<T: Struct>(v: T) where each T: Weigh { need(&v); }", "wrong((3i32, true)); 0", "" },
         .{ "gap", "fn invalid<T>() where for<F: Weigh> F: Weigh {}", "invalid::<P>(); 0", "" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -229,6 +233,7 @@ test "rust.ext_comptime field bounds reject the first failing field at the call"
         errdefer std.debug.print("{s}\n  {s} {s}\n", .{ case[2], got, out.member });
         try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
         try std.testing.expectEqualStrings(case[3], out.member);
+        if (case[3].len != 0) try std.testing.expect(std.mem.indexOf(u8, got, "Mute") != null);
     }
 }
 

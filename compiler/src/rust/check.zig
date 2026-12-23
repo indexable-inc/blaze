@@ -51,6 +51,7 @@ pub const Fault = struct {
     /// The types that `typed` is about, or why a script has no output.
     left: S = "",
     right: S = "",
+    field: S = "",
     through: S = "",
     look_param: bool = false,
     /// The program is wrong, whatever blaze does not support yet.
@@ -278,6 +279,7 @@ const Lane = struct {
                     .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
                     .left = f.left,
                     .right = f.right,
+                    .field = if (f.member) l.q.text(f.name) else "",
                 });
             },
             .flow => |f| try l.faults.append(l.keep, .{
