@@ -151,6 +151,7 @@ impl<A: Allocator + Copy> ClipStack<A> {
 }
 
 impl<A: Allocator + Copy> Drop for ClipStack<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
@@ -181,6 +182,7 @@ pub struct DrawList<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for DrawList<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.clip_stack.alloc);
         with alloc = storage.handle() {

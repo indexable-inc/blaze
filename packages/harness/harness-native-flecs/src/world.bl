@@ -7,7 +7,7 @@ use crate::script::{PropDef, TemplateApplyFn};
 use crate::system::{ObserverBuilder, SystemBuilder};
 use crate::{Access, ComponentId, Entity, EntityView, Get, IntoId, Query, VarValue, host};
 use blaze_ecs::{Entity as EcsEntity, OnInstantiate};
-use blaze_own::{Alloc, AllocFailure, DropWith, Heap, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, Heap, LinearGuard, cap};
 use core::cell::RefCell;
 use std::rc::Rc;
 
@@ -269,7 +269,7 @@ impl<'a> WorldRef<'a> {
         if let Err(reject) = validate_explorer_http(raw_http) {
             return explorer_reject_response(reject);
         }
-        let (w_alloc, cap, retired) = {
+        let (cap, retired) = {
             let Ok(mut world) = self.core.try_borrow_mut() else {
                 record_error(-1, "Explorer called while world is borrowed");
                 return explorer_http_error(409, "Conflict", "world is currently borrowed");
@@ -287,7 +287,8 @@ impl<'a> WorldRef<'a> {
             let w_alloc = world.alloc;
             let response = with alloc = w_alloc {
                 blaze_ecs_explorer::handle_http_request(world.ecs_mut(), raw_http)
-            };
+            }
+            .map(|cap| LinearGuard::new(cap, move |cap| cap.drop_with(w_alloc)));
             let retired = if world.ecs().live_count() < live_before {
                 world.reap_dead_metadata()
             } else {
@@ -301,12 +302,10 @@ impl<'a> WorldRef<'a> {
                     return Err(error);
                 }
             };
-            (w_alloc, cap, retired)
+            (cap, retired)
         };
         drop(retired);
-        let copied = cap::Vec::try_from_slice(cap.as_slice());
-        cap.drop_with(w_alloc);
-        copied
+        cap::Vec::try_from_slice(cap.as_slice())
     }
 }
 
