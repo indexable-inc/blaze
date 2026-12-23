@@ -16,6 +16,7 @@ const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
 const specialize = @import("specialize.zig");
+const orphan = @import("orphan.zig");
 pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
 const recursion = @import("../../recursion.zig");
@@ -1131,7 +1132,10 @@ pub fn Solver(comptime Q: type) type {
         /// Whether the only impl that can still apply gives another value whatever the variables are:
         /// `<G<?T> as Tr>::X` is an `A<_>`, not a `B`, before anything says that `?T: Tr`.
         fn contradicts(s: *Self, id: Def, tr: Def, trait_args: Term, p: @FieldType(ty.Kind, "is_projection")) anyerror!bool {
-            if (p.term.sort != .ty or s.table.home == null or s.table.intercrate or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
+            const home = s.table.home orelse return false;
+            if (p.term.sort != .ty or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
+            // Two impls are compared for every crate, and an impl that another one adds gives a value of its own.
+            if (s.table.intercrate and !try orphan.knowable(s.q, s.ts, home, tr, try s.table.resolve(trait_args))) return false;
             const imp = try s.q.impl(id);
             if (!imp.settles(s.q, id, imp.provides(s.q, p.def))) return false;
             const snap = s.table.snapshot();
