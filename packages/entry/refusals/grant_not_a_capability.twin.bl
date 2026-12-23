@@ -1,5 +1,4 @@
 // The twin: the same `main` with a capability there.
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
 use blaze_clock::Clock;

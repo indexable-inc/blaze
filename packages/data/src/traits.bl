@@ -24,7 +24,7 @@
 //! }
 //! ```
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

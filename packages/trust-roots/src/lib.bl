@@ -1,3 +1,4 @@
+#![blaze::limit(block)]
 //! Whom TLS trusts (packages/runtime/std.md, "The rest of the set", `Roots`): a set of
 //! trust anchors, chosen explicitly, so no connection trusts the machine's store unasked.
 //! Narrowed to named authorities by [`Roots::only`], which never widens; [`Roots::none`] trusts
@@ -10,8 +11,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 extern crate alloc;
 
 use alloc::{sync::Arc, vec::Vec};
@@ -31,30 +30,24 @@ pub struct Roots {
 }
 
 impl Roots {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     fn new(anchors: Arc<[Anchor]>, plant: Plant) -> Roots {
         Roots { anchors, allowed: Allowed::Any, plant }
     }
 
     /// The empty set: trusts no one. Not authority, so anyone may make it.
-    #[blaze::nonblocking]
     pub fn none() -> Roots {
         // alloc: once per empty set, its count.
         Roots { anchors: Arc::from(Vec::new()), allowed: Allowed::nothing(), plant: Plant::None }
     }
 
     /// Only the authorities of `names` this trusts already: never one more.
-    #[blaze::nonblocking]
     pub fn only(&self, names: &[Authority]) -> Roots {
         Roots { anchors: Arc::clone(&self.anchors), allowed: self.allowed.only(names, self.plant), plant: self.plant }
     }
 
     /// Whether `name` is trusted.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn trusts(&self, name: &Authority) -> bool {
         for anchor in self.anchors.as_ref() {
             if self.allowed.allows(&anchor.name) && &anchor.name == name {
@@ -65,17 +58,13 @@ impl Roots {
     }
 
     /// Each anchor trusted, in the host's order.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn each(&self) -> impl Iterator<Item = &Anchor> {
         self.anchors.iter().filter(|anchor| self.allowed.allows(&anchor.name))
     }
 
     /// Whether it trusts no one.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc)]
     pub fn is_empty(&self) -> bool {
         for anchor in self.anchors.as_ref() {
             if self.allowed.allows(&anchor.name) {
@@ -87,6 +76,7 @@ impl Roots {
 }
 
 impl fmt::Debug for Roots {
+    #[blaze::may(block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.each().map(|anchor| &anchor.name)).finish()
     }
@@ -94,6 +84,7 @@ impl fmt::Debug for Roots {
 
 impl Roots {
     /// Acquire the roots capability if this world offers it.
+    #[blaze::may(block)]
     pub fn of(io: &blaze_runtime::io::Io) -> Option<Self> {
         if !io.offered(|it| it.roots) {
             return None;
@@ -104,6 +95,7 @@ impl Roots {
     }
 
     /// Require the roots capability, naming the missing offer on failure.
+    #[blaze::may(block)]
     pub fn need(io: &blaze_runtime::io::Io) -> Result<Self, blaze_runtime::io::Missing> {
         Self::of(io).ok_or(blaze_runtime::io::Missing { capability: "roots" })
     }

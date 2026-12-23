@@ -4,8 +4,6 @@
 //! borrow their source. All CoreFoundation values built here are immutable.
 #![no_std]
 #![cfg(target_os = "macos")]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::trust(unsafe, reason = "macOS VideoToolbox, CoreMedia, CoreVideo and CoreFoundation ABI")]
 
 use core::{ffi::c_void, ptr::{NonNull, null}};

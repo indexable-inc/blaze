@@ -5,7 +5,7 @@
 //! It names no `std`: its tables, buffers, events and errors are in the endpoint's
 //! `SharedAlloc`. The vocabulary and the rules are [`super::super::request`]'s.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{fmt, time::Duration};
 // Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::` as a bare (std's) head.

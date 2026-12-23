@@ -1,12 +1,10 @@
-//! `blaze-sniff`: `#![no_std]` `#![blaze::sans_io]` `#![forbid(unsafe_code)]` zero-allocation
+//! `blaze-sniff`: `#![no_std]` `#![blaze::limit(io)]` `#![forbid(unsafe_code)]` zero-allocation
 //! file & directory analyzer (magic bytes, Mach-O/ELF/WASM/PNG/Parquet/SQLite/archives,
 //! shebangs, Git worktree links, semantic dotfiles, extensions, and directory markers).
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};

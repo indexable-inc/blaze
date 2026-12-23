@@ -68,8 +68,8 @@ use crate::{FixedHasher, FixedState, fold::folded_multiply};
 /// and other `repr(Rust)` structs are not implemented here: their layout may hold padding.
 /// A `#[repr(transparent)]` wrapper of a plain type, with `Eq` derived, is plain.
 ///
-/// A specialization trait (`#[rustc_specialization_trait]`): a crate implementing it turns on
-/// `#![feature(min_specialization)]`, and every impl is always applicable: no lifetime
+/// A specialization trait (`#[rustc_specialization_trait]`): every impl is
+/// always applicable: no lifetime
 /// parameter or bound, no type parameter twice, bounds only on other `PlainKey`s.
 #[rustc_specialization_trait]
 pub unsafe trait PlainKey: Copy + Eq + Hash {

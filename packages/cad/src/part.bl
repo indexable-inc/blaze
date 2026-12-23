@@ -1,6 +1,6 @@
 //! Parts, assemblies, solved rounding, meshing a part, and mass.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     AtLeastInside, Bound, CadPlant, CompileOpts, Detail, Ex, Graph, GyroidOpts, Join, Name, OffsetOpts, Outside, Placement, Solid,

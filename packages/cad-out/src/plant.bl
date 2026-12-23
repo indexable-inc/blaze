@@ -1,7 +1,7 @@
 //! The planted bugs (D165): each a typed variant a shipped function is generic over, `None` in
 //! every public entry point, and each one an oracle in the tests must catch.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

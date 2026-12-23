@@ -203,6 +203,7 @@ comptime {
     _ = @import("project/merge_rust.zig");
     _ = @import("project/merge_toml.zig");
     _ = @import("project/merge_zig.zig");
+    _ = @import("project/migrate_limits.zig");
     _ = @import("project/package.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
@@ -483,6 +484,7 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
+    _ = @import("rust/world/questions.zig");
     _ = @import("store/artifact_cache.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");

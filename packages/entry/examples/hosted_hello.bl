@@ -5,8 +5,6 @@
 //! calls the program's `blaze_hosted_start` with its table, as `blaze run` does; a debugger
 //! counts every function between that call and its return.
 
-#![feature(macro_attr)]
-
 use blaze_wire::HostTable;
 use blaze_runtime::Io;
 use blaze_entry::hosting::Hosting;

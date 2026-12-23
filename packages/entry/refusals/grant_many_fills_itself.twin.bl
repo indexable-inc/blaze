@@ -1,5 +1,4 @@
 // The twin: many folders.
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
 use blaze_grant::{grant::Many};

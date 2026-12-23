@@ -58,8 +58,7 @@ pub struct Real {
 /// (`__error`, `mmap`, `mprotect`, `dlsym`), so the
 /// imported set does not grow.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn real() -> Real {
     Real {
         errno: crate::macos::ffi::__error,

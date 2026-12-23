@@ -8,7 +8,7 @@
 //! Sans IO: every file is read through the [`Disk`] the caller hands in (disk.bl is the process's, a table in the
 //! tests), and paths are bytes joined with `/`. JSON objects are walked in their keys' sorted order, as serde_json's
 //! `BTreeMap` map walked them.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

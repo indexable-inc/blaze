@@ -2,7 +2,7 @@
 //! type, and the comparison sorts for the rest, the generic ones taking the radix path when the
 //! type is a `RadixKey` (`Spec`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::ptr;
 

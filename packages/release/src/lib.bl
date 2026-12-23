@@ -1,6 +1,5 @@
 //! Consumers supply only verified store objects and locally derived build keys.
 #![forbid(unsafe_code)]
-#![feature(allocator_api)]
 
 pub type Digest = [u8; 32];
 

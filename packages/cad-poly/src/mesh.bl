@@ -4,7 +4,7 @@
 //! and exact-plane polyhedral primitives (`box_poly`, `cylinder_poly`, `cone_poly`,
 //! `prism_poly`, `extrude_polygon_2d`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_blake3::Hasher;
 use blaze_cad_mesh::{

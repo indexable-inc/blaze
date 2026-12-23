@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! macOS: the Mach calls and libproc calls the profilers and the meters read: ports,
 //! `thread_info` and `task_info` (mach/thread_info.h, mach/task_info.h), `mach_task_self`, and
 //! libproc's `proc_pidinfo`, `proc_pidfdinfo` and `proc_pid_rusage` (libproc.h,
@@ -109,40 +110,34 @@ unsafe extern "C" {
     /// `*count` `integer_t`s in and written back out; a `kern_return_t`.
     ///
     /// replaces libc::thread_info
-    #[blaze::noalloc(trusted = "Mach thread_info C syscall")]
-    #[blaze::nopanic(trusted = "Mach thread_info C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "Mach thread_info C syscall")]
     pub fn thread_info(thread: thread_act_t, flavor: thread_flavor_t, info: *mut c_int, count: *mut mach_msg_type_number_t) -> c_int;
 
     /// `task_info` (mach/task.h): the `flavor` answer (a `task_flavor_t`) about `task` into
     /// `info`, of `*count` `integer_t`s in and out; a `kern_return_t`.
     ///
     /// replaces libc::task_info
-    #[blaze::noalloc(trusted = "Mach task_info C syscall")]
-    #[blaze::nopanic(trusted = "Mach task_info C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "Mach task_info C syscall")]
     pub fn task_info(task: mach_port_t, flavor: c_uint, info: *mut c_int, count: *mut mach_msg_type_number_t) -> c_int;
 
     /// `proc_pidinfo` (libproc.h): the `flavor` answer (`PROC_PIDTASKINFO`, ...) about process
     /// `pid` into `buffer` of `size` bytes; the bytes written, or 0 or less and `errno`.
     ///
     /// replaces libc::proc_pidinfo
-    #[blaze::noalloc(trusted = "libproc proc_pidinfo C syscall")]
-    #[blaze::nopanic(trusted = "libproc proc_pidinfo C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "libproc proc_pidinfo C syscall")]
     pub fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, size: c_int) -> c_int;
 
     /// `proc_pidfdinfo` (libproc.h): the `flavor` answer about descriptor `fd` of process
     /// `pid` into `buffer` of `size` bytes; the bytes written, or 0 or less and `errno`.
     ///
     /// replaces libc::proc_pidfdinfo
-    #[blaze::noalloc(trusted = "libproc proc_pidfdinfo C syscall")]
-    #[blaze::nopanic(trusted = "libproc proc_pidfdinfo C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "libproc proc_pidfdinfo C syscall")]
     pub fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buffer: *mut c_void, size: c_int) -> c_int;
 }
 
 /// `mach_task_self()` (mach/mach_init.h): this task's port, `mach_task_self_`. Cannot fail.
 ///
 /// replaces libc::mach_task_self
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn mach_task_self() -> mach_port_t {
     mach_task_self_
 }
@@ -276,8 +271,6 @@ pub struct vnode_info_path {
 
 impl vnode_info_path {
     /// The path's bytes before its NUL (all of them if the kernel wrote none).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn path(&self) -> &[u8] {
         let mut len = 0usize;
         while let Some(&byte) = self.vip_path.get(len) {
@@ -405,8 +398,6 @@ impl socket_info {
     /// The TCP part, for a socket whose `soi_kind` is [`SOCKINFO_TCP`].
     ///
     /// [`SOCKINFO_TCP`]: crate::posix::proc::SOCKINFO_TCP
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn tcp(&self) -> Option<&tcp_sockinfo> {
         if self.soi_kind != crate::posix::proc::SOCKINFO_TCP {
             return None;
@@ -419,8 +410,6 @@ impl socket_info {
     ///
     /// [`SOCKINFO_IN`]: crate::posix::proc::SOCKINFO_IN
     /// [`SOCKINFO_TCP`]: crate::posix::proc::SOCKINFO_TCP
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn inet(&self) -> Option<&in_sockinfo> {
         if self.soi_kind != crate::posix::proc::SOCKINFO_IN && self.soi_kind != crate::posix::proc::SOCKINFO_TCP {
             return None;
@@ -493,8 +482,6 @@ const _: () = {
 /// `proc_pidinfo(PROC_PIDLISTFDS)` with no buffer, which answers the table's length plus 20
 /// entries of slack, in bytes. [`Errno::Srch`] for no such process (or one that has exited),
 /// [`Errno::Perm`] for one of another user.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn proc_fd_list_capacity(pid: c_int) -> Result<usize, Errno> {
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: a null buffer of size 0 asks for the size alone; nothing is written.
@@ -520,8 +507,6 @@ const _: () = assert!(size_of::<proc_fdinfo>() == 8);
 /// past its slack are not listed (the kernel writes what fits), so an answer that fills `into`
 /// may be short of the table. Errors as [`proc_fd_list_capacity`]'s; a process with no open
 /// descriptor answers 0.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errno> {
     // Whole entries, at most `c_int::MAX` bytes of them.
     let entries = c_int::try_from(into.len()).unwrap_or(c_int::MAX).min(const { c_int::MAX / FD_ENTRY_BYTES });
@@ -550,8 +535,6 @@ pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errn
 /// [`Errno::BadF`] for a descriptor closed since it was listed (or no socket), [`Errno::Srch`]
 /// for a process that has exited, [`Errno::Perm`] for one of another user; a short answer is
 /// refused as [`Errno::Inval`].
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn proc_fd_socket_info(pid: c_int, fd: c_int) -> Result<socket_fdinfo, Errno> {
     // `size_of::<socket_fdinfo>()`, which the const block above holds to 792.
     const SIZE: c_int = 792;
@@ -575,8 +558,6 @@ pub fn proc_fd_socket_info(pid: c_int, fd: c_int) -> Result<socket_fdinfo, Errno
 
 /// Descriptor `fd` of process `pid` as a vnode with its path:
 /// `proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)`. Errors as [`proc_fd_socket_info`]'s.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn proc_fd_vnode_path(pid: c_int, fd: c_int) -> Result<vnode_fdinfowithpath, Errno> {
     // `size_of::<vnode_fdinfowithpath>()`, which the const block above holds to 1200.
     const SIZE: c_int = 1200;
@@ -625,8 +606,6 @@ pub type rusage_info_v4 = crate::macos::RusageInfoV4;
 /// selected by `flavor` for this call, not just a pointer-sized slot.
 ///
 /// replaces libc::proc_pid_rusage
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub unsafe fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut rusage_info_t) -> c_int {
     // SAFETY: the caller supplies the full record. Casting to void preserves
     // that address and we pass the same flavor to the synchronous cold entry.
@@ -638,8 +617,6 @@ pub unsafe fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut rusage_inf
 /// [`Errno::Inval`]. Used by the launcher's and the profiler's memory and time readings.
 ///
 /// replaces libc::proc_pidinfo(.., libc::PROC_PIDTASKINFO, ..) (the typed form)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn proc_task_info(pid: c_int) -> Result<proc_taskinfo, Errno> {
     let mut info = proc_taskinfo::default();
     let size = c_int::try_from(size_of::<proc_taskinfo>()).map_err(crate::overflow)?;
@@ -663,8 +640,6 @@ pub fn proc_task_info(pid: c_int) -> Result<proc_taskinfo, Errno> {
 ///
 /// replaces libc::thread_info(.., libc::THREAD_BASIC_INFO, ..) (the typed form)
 #[cfg(target_arch = "aarch64")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn thread_basic_info_of(thread: thread_act_t) -> Result<thread_basic_info, crate::macos_sample::Kern> {
     let zero = time_value_t { seconds: 0, microseconds: 0 };
     let mut info = thread_basic_info {
@@ -698,8 +673,6 @@ pub fn thread_basic_info_of(thread: thread_act_t) -> Result<thread_basic_info, c
 ///
 /// replaces libc::task_info(.., libc::MACH_TASK_BASIC_INFO, ..) (the typed form)
 #[cfg(target_arch = "aarch64")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn task_basic_info_self() -> Result<mach_task_basic_info, crate::macos_sample::Kern> {
     let zero = time_value_t { seconds: 0, microseconds: 0 };
     let mut info = mach_task_basic_info {

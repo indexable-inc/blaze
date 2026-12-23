@@ -18,13 +18,11 @@
 //! another core writes.
 
 // `#![blaze::trust]` below names blaze's tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
     reason = "epoch reclamation: published slot blocks live forever, unpublished candidates stay private, and park words transfer a single live slot claim"
 )]
-// Not yet `#![no_std]`, `#![blaze::sans_io]` or the deny lints: the domain is process state
+// Not yet `#![no_std]`, `#![blaze::limit(io)]` or the deny lints: the domain is process state
 // (`EPOCH`, `FIRST`, the thread-local `LOCAL` and `SCANS`) and `Limbo`, `Passed` and the slot
 // blocks are on the global heap. They go as one port with the four users (blaze-graph's
 // scheduler, blaze-mem, blaze-hash, blaze-std): a `Domain` value the executor owns and hands

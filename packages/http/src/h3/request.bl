@@ -59,7 +59,7 @@
 //! a `SharedAlloc<'a>` the caller names (they cross to the asker's thread); nothing here
 //! allocates on its own: [`Range::header`] is inline and [`Request::object`] a `Display`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::{

@@ -19,47 +19,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 
 extern crate alloc;
 
@@ -93,8 +52,7 @@ pub struct DiskCounts {
 }
 
 /// The directory `name` is in: everything before its last `/`, or the root's empty name.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub fn dir_of(name: &FileName) -> &str {
     let text = name.as_str();
     let bytes = text.as_bytes();
@@ -121,7 +79,7 @@ pub struct Disk {
 
 impl Disk {
     /// Starts with zero counts and no pending operations.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn new() -> Disk {
         Disk {
             counts: DiskCounts::default(),
@@ -135,16 +93,13 @@ impl Disk {
     }
 
     /// Returns a snapshot of cumulative device costs.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn counts(&self) -> DiskCounts {
         self.counts
     }
 
     /// A caller waited for the device: a flush or a name sync it did not return before.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn waited(&mut self) {
         self.counts.device_waits = self.counts.device_waits.saturating_add(1);
     }
@@ -277,7 +232,7 @@ impl Disk {
     }
 
     /// `completion` was polled, for its waiter or for none.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn completed(&mut self, completion: &Completion) {
         let tag = completion.tag;
         if let Some(at) = self.flushing.iter().position(|(it, _, _)| *it == tag) {
@@ -306,8 +261,7 @@ impl Disk {
     }
 
     /// A directory's names synced: counted.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn names_synced(&mut self) {
         self.counts.name_syncs = self.counts.name_syncs.saturating_add(1);
     }
