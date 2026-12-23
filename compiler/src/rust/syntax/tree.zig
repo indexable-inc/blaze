@@ -71,7 +71,7 @@ pub const BoundFlags = packed struct(u32) {
 };
 pub const BindingFlags = packed struct(u32) { by_ref: bool = false, is_mut: bool = false, ref_mut: bool = false, _: u29 = 0 };
 pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, gen, gen_move, async_gen, async_gen_move, try_ };
-pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, _: u27 = 0 };
+pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, row: bool = false, _: u26 = 0 };
 pub const UseKind = enum(u32) { simple, glob, nested };
 pub const VisKind = enum(u32) { public, crate, self, super, in_path };
 /// `dotted` is `...`, which only patterns have.
@@ -284,6 +284,7 @@ pub const Node = union(enum(u8)) {
     expr_paren: struct { value: Index },
     /// `_` on the left of an assignment.
     expr_infer: struct {},
+    expr_row: struct {},
     expr_builtin: struct { name: Token, args: Range },
     expr_macro: struct { path: Index, open: Token, args: Range },
     /// Attributes on an expression that has no attribute list of its own.
