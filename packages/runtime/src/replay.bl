@@ -5,7 +5,7 @@
 
 use core::{any::Any, fmt::Debug};
 use blaze_own::{Box, SharedAlloc, Vec};
-use crate::own::{AnySecret, none};
+use crate::own::{AnyCapability, AnySecret, none};
 
 type Heap = SharedAlloc<'static>;
 
@@ -133,6 +133,8 @@ impl<T> Boundary<T> {
     {
         let () = const { assert!(none::<Q, AnySecret>()) };
         let () = const { assert!(none::<Result<R, E>, AnySecret>()) };
+        let () = const { assert!(none::<Q, AnyCapability>()) };
+        let () = const { assert!(none::<Result<R, E>, AnyCapability>()) };
         let log = &mut self.recording;
         if let Some(stop) = log.failed { return Err(stop.into()) }
         let alloc = *log.events.allocator();

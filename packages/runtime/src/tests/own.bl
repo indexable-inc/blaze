@@ -22,6 +22,17 @@ struct Counted {
 // Decided as the crate compiles: each is the walk's answer for one instance.
 const _: () = assert!(none::<List, AnySecret>());
 
+#[derive(Clone, Copy)]
+struct Credential;
+impl crate::own::Sensitive for Credential {}
+
+const _: () = {
+    use crate::own::{Verdict, reaches};
+    assert!(matches!(reaches::<Option<&Credential>, AnySecret>(), Verdict::Refused(_)));
+    assert!(matches!(reaches::<Result<u64, Credential>, AnySecret>(), Verdict::Refused(_)));
+    assert!(matches!(reaches::<crate::Secret<16>, AnySecret>(), Verdict::Refused(_)));
+};
+
 fn acyclic<T: ?Sized + Acyclic>() {}
 fn no_capability<T: ?Sized + NoCapability>() {}
 

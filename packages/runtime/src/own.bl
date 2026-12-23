@@ -12,13 +12,21 @@ mod shared;
 pub use blaze_reach::*;
 pub use shared::{LocalShared, Released, Shared};
 
-/// Is a [`Secret`](crate::keys::Secret) reachable from the type? For an event or a log record:
+/// Mark a type whose values must never enter an answer stream, including
+/// through a borrowed field or a provider's error.
+pub trait Sensitive {}
+
+impl Sensitive for crate::keys::Secret<'_> {}
+impl<T> Sensitive for blaze_secret::Secret<T> {}
+impl<const N: usize> Sensitive for blaze_secret::SecretBytes<N> {}
+
+/// Is a [`Sensitive`] value reachable from the type? For an event or a log record:
 /// `const _: () = assert!(none::<Event, AnySecret>());`.
 pub struct AnySecret;
 
 impl Question for AnySecret {
     const ASK: Ask = Ask {
-        find: Find::Type(raw::id::<crate::keys::Secret>()),
+        find: Find::Implements(raw::id::<dyn Sensitive>()),
         through: Through::Borrowed,
         noun: "a secret",
         unseen_refuses: true,
