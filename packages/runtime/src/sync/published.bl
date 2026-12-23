@@ -40,8 +40,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::fmt;
 
 use super::once::Wake;
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, PublishOnce, Signal, wait_ready},
 };

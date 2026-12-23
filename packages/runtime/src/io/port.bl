@@ -3,7 +3,7 @@
 use alloc::{string::String, sync::Arc};
 use core::fmt;
 use blaze_name::Authority;
-use crate::Stopped;
+use blaze_stop::Stopped;
 
 /// The bytes a world holds for each of its two streams before writing them: every write to a
 /// pipe or a file but a flush's is exactly this long. Eight KiB: std's `BufWriter`'s size, and

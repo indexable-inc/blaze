@@ -1486,7 +1486,7 @@ kernel void pass3_wave_bias(
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hardware {
-    use blaze_runtime::gpu::{AccelStruct, Backend, DispatchEncoder, Gpu, GpuBackend, GpuBuf, GpuDispatchNeed, GpuDispatchStatus, GpuError, GpuLimits, MemoryKind, SafeKernelDesc, SafeKernelRef};
+    use blaze_gpu_device::{AccelStruct, Backend, DispatchEncoder, Gpu, GpuBackend, GpuBuf, GpuDispatchNeed, GpuDispatchStatus, GpuError, GpuLimits, MemoryKind, SafeKernelDesc, SafeKernelRef};
     use blaze_int::{Cast, idx};
     use blaze_machine::{Handler, Perform};
     use core::mem::size_of;

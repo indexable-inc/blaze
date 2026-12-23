@@ -39,16 +39,17 @@ pub use socket_addr::AddrOfError;
 
 use blaze_int::Cast;
 use blaze_budget::{Budget, Over};
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
+use blaze_path::Path;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     env::{Env, NotAllowed, VarName},
     io::{Ends, Io},
     mem::Bytes,
-    path::Path,
     pending::{self, Pending},
     resolver::Resolver,
-    unfinished::Unfinished,
 };
 
 /// Where to connect or listen.

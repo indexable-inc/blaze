@@ -1,0 +1,31 @@
+[package]
+name = "blaze-memo-map"
+description = "Concurrent memoization and keyed single-flight coordination"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-atomics.workspace = true
+blaze-core.workspace = true
+blaze-hash.workspace = true
+blaze-int.workspace = true
+blaze-own.workspace = true
+blaze-work-queue.workspace = true
+
+[target.'cfg(blaze_check)'.dependencies]
+blaze-check.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

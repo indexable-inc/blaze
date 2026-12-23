@@ -1,66 +1,13 @@
-//! Two small pieces of the pool as one batch (std.md, "End state: efficiency", piece 15).
-//!
-//! **Seats** ([`Seats`]): a joiner outside the pool adopts a thief's identity for its join's
-//! length, so it steals from the workers' deques as a worker does, not only from the injection
-//! queues (task/help.bl `help_one`). The pool has [`SEATS`] of them; a join takes a free one with
-//! one `fetch_or` a try and gives it back at its end; with none free it helps as before (the
-//! injection queues only). A seat bounds how many threads outside the pool steal at once, and
-//! names the thief in a count. A task a seated joiner steals runs on it as `Here::Outside`: a
-//! deque holds only open tasks (a pinned visit is on a pinned queue, a reserved task in a
-//! mailbox), each correct to run on any thread, and a `PerWorker` slot asked for there is refused
-//! by name (`NotAWorker::Outside`), never shared.
-//!
 //! **The running task's name** ([`Current`]): a worker's `current` was a lock taken at each
 //! task's start and end. It is now a sequence lock over an `AtomicPtr` to the name's bytes and
 //! its length: the worker alone writes (no read-modify-write, no lock), and the stop's report
 //! reads a consistent pair or says it was changing.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-
-/// How many joiners outside the pool may steal at once.
-pub(crate) const SEATS: u32 = 8;
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
 /// How many times the stop's report reads a name that is being written before it says so: a
 /// bounded read (rule 18), never a wait.
 const NAME_TRIES: u32 = 4;
-
-/// The pool's seats for joiners outside it: bit `k` set while seat `k` is taken.
-pub(crate) struct Seats(AtomicU32);
-
-impl Seats {
-    pub(crate) const fn new() -> Seats {
-        Seats(AtomicU32::new(0))
-    }
-
-    /// A free seat, taken: `None` when all [`SEATS`] are. One `fetch_or` a seat tried, at most
-    /// [`SEATS`] tries.
-    pub(crate) fn take(&self) -> Option<u32> {
-        for seat in 0..SEATS {
-            let bit = 1u32 << seat;
-            if self.0.load(Ordering::Relaxed) & bit != 0 {
-                continue;
-            }
-            // `Acquire`: pairs with the last holder's `Release` in `give`.
-            if self.0.fetch_or(bit, Ordering::Acquire) & bit == 0 {
-                return Some(seat);
-            }
-        }
-        None
-    }
-
-    /// Gives seat `seat` back.
-    pub(crate) fn give(&self, seat: u32) {
-        let bit = 1u32 << seat;
-        let was = self.0.fetch_and(!bit, Ordering::Release);
-        assert!(was & bit != 0, "blaze_runtime::task::seat: seat {seat} given back that was not taken");
-    }
-
-    /// The seats taken now: for a test.
-    #[cfg(test)]
-    pub(crate) fn taken(&self) -> u32 {
-        self.0.load(Ordering::Relaxed).count_ones()
-    }
-}
 
 /// A worker's running task's name, written by that worker alone, read by the stop's report.
 pub(crate) struct Current {
@@ -138,22 +85,7 @@ impl Default for Current {
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
-    use super::{Current, Named, SEATS, Seats};
-
-    /// Prints `test task::seat::tests::seats_are_taken_up_to_their_count_and_given_back ... ok`.
-    #[test]
-    fn seats_are_taken_up_to_their_count_and_given_back() {
-        let seats = Seats::new();
-        let mut held = [0u32; blaze_int::idx(SEATS)];
-        for slot in held.iter_mut() {
-            *slot = seats.take().expect("a free seat");
-        }
-        assert_eq!(seats.take(), None, "a seat past the count was taken");
-        assert_eq!(seats.taken(), SEATS);
-        seats.give(held[3]);
-        assert_eq!(seats.take(), Some(held[3]), "a given-back seat was not taken again");
-    }
-
+    use super::{Current, Named};
     /// Prints `test task::seat::tests::a_name_set_is_read_whole_and_the_outer_one_comes_back ... ok`.
     #[test]
     fn a_name_set_is_read_whole_and_the_outer_one_comes_back() {

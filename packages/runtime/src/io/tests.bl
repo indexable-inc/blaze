@@ -37,13 +37,13 @@ use blaze_core::{Done, Effect, FileName, Tag, wait::Deadline};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Io, Limits, NativeWorld, Reach, fast::Time};
+use blaze_stop::Stopped;
+use blaze_path::Path;
 use crate::{
-    Stopped,
     clock::SleepError,
     cx::Cx,
     fs::Unsynced,
     mem::TASK_FRAME,
-    path::Path,
 };
 
 mod read_at;

@@ -82,7 +82,8 @@ pub use fast::{
 };
 
 use blaze_own::{AllocFailure, Vec};
-use crate::{Plant, Stopped, io::Io};
+use blaze_stop::Stopped;
+use crate::{Plant, io::Io};
 
 pub(crate) use blaze_own::allocation_bytes;
 
