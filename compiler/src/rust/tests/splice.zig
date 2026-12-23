@@ -41,6 +41,8 @@ test "rust.code splice swaps calls, projects a filter on another row and folds a
     try programs.expectProgram(header,
         \\struct Row { live: bool, size: i32 }
         \\struct Small { size: i32 }
+        \\#[lang="panic_const_div_by_zero"] fn zero() -> ! { loop {} }
+        \\#[lang="panic_const_div_overflow"] fn overflow() -> ! { loop {} }
         \\fn big(n: i32) -> bool { 100 / n > 1 }
         \\fn valid(n: i32) -> bool { n != 0 }
         \\struct Swap;
