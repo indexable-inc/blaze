@@ -1,4 +1,4 @@
-//! Memory the way a game engine manages it (docs/plan/design/memory.md): every byte comes
+//! Memory the way a game engine manages it: every byte comes
 //! from an allocator chosen by how long it lives, and the warm loop never calls the
 //! general-purpose allocator.
 //!
