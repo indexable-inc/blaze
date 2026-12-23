@@ -4,7 +4,6 @@ const effect = @import("../effect.zig");
 const Def = @import("../ids.zig").Def;
 const Row = effect.Row;
 const Mark = effect.Mark;
-const Effect = effect.Effect;
 const data = @import("data.zig");
 const reads = @import("../types/reads.zig");
 
@@ -68,23 +67,11 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
         if (tags.len == 0 or tags[0] != .l_paren) return error.GapEffectArguments;
         switch (m) {
             .limit, .may => {
-                if (tags.len < 3 or tags[tags.len - 1] != .r_paren) return error.GapEffectArguments;
-                var bits: Row = 0;
-                var trusted = false;
-                var j: usize = 1;
-                while (j < tags.len - 1) : (j += 2) {
-                    if (tags[j] != .ident) return error.GapEffectArguments;
-                    const name = q.text(words.at(i + j));
-                    if (std.mem.eql(u8, name, "trusted")) {
-                        if (bits == 0 or m == .may or q.kind(d) == .module) return error.GapEffectArguments;
-                        try trustReason(q, words, i + j, tags[j..]);
-                        trusted = true;
-                        break;
-                    }
-                    const e = std.meta.stringToEnum(Effect, name) orelse return error.UnknownEffect;
-                    if (bits & effect.bit(e) != 0) return error.DuplicateEffect;
-                    bits |= effect.bit(e);
-                    if (j + 1 < tags.len - 1 and tags[j + 1] != .comma) return error.GapEffectArguments;
+                const list = try effect.arguments(q.db.symbols, q.src(d, place).tokens, attr.args, m);
+                const bits = list.bits;
+                if (list.trust) |at| {
+                    if (q.kind(d) == .module) return error.GapEffectArguments;
+                    try trustReason(q, words, at, tags[at - i ..]);
                 }
                 if (m == .may) {
                     if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return error.GapEffectArguments;
@@ -92,7 +79,7 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
                 } else {
                     result.denied |= bits;
                     result.limits |= bits;
-                    if (!trusted) {
+                    if (list.trust == null) {
                         result.checked |= bits;
                         if (bits & sought != 0) result.origin = place;
                     }
@@ -135,12 +122,7 @@ pub fn written(q: anytype, d: Def, range: @import("../syntax/tree.zig").Range) !
     var row: Row = 0;
     var i = @backingInt(range.start) + 2;
     while (i < @backingInt(range.end) - 1) : (i += 2) {
-        const name = v.word(i);
-        const mask = inline for (std.meta.tags(Effect)) |e| {
-            if (std.mem.eql(u8, name, effect.word(e))) break effect.bit(e);
-        } else return error.UnknownEffect;
-        if (row & mask != 0) return error.DuplicateEffect;
-        row |= mask;
+        try effect.addWord(&row, v.word(i));
     }
     return row;
 }

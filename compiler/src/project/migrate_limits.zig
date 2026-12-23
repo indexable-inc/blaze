@@ -68,16 +68,9 @@ const File = struct {
             var bits = ~effects.limit(m);
             var trusted = args.start != args.end;
             if (m == .limit or m == .may) {
-                trusted = false;
-                var j = @backingInt(args.start) + 1;
-                while (j + 1 < @backingInt(args.end)) : (j += 2) {
-                    const word = f.view.word(j);
-                    if (std.mem.eql(u8, word, "trusted")) {
-                        trusted = true;
-                        break;
-                    }
-                    bits |= effects.bit(std.meta.stringToEnum(effects.Effect, word) orelse return error.UnknownEffect);
-                }
+                const list = try effects.arguments(f.view.symbols, f.view.tokens, args, m);
+                bits = list.bits;
+                trusted = list.trust != null;
             }
             if (m == .may) p.exceptions |= bits else if (trusted) p.trusted |= bits else p.checked |= bits;
         }

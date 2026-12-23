@@ -36,9 +36,7 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
                 if (!r.take(.l_bracket)) return error.GapEffectArguments;
                 while (!r.take(.r_bracket)) {
                     const word = r.name() orelse return error.UnknownEffect;
-                    const e = std.meta.stringToEnum(effect.Effect, word) orelse return error.UnknownEffect;
-                    if (out.limit.bits & effect.bit(e) != 0) return error.DuplicateEffect;
-                    out.limit.bits |= effect.bit(e);
+                    try effect.addWord(&out.limit.bits, word);
                     if (r.tag() != .r_bracket and !r.take(.comma)) return error.ExpectedComma;
                 }
             },
