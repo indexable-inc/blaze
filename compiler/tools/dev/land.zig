@@ -12,6 +12,7 @@ pub const usage =
     \\  at the first failure and leaves the branch with main merged in. Landings on one machine take turns, so that what was
     \\  checked is what main becomes. When main moves from elsewhere it starts over, 3 times at most. It says when main
     \\  fails its tests, since the next change may be the one that fixes them.
+    \\  manual-review on a PR or any issue it closes stops the merge. Only a human clears it.
     \\  LAND=merge keeps the commits, for a branch whose author goes on working on it.
     \\
 ;
@@ -61,6 +62,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
             turn = try takeTurn(d);
             continue;
         }
+        if (!try canLand(d, url)) return .fail;
         const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", url, try d.fmt("--{t}", .{how}), "--admin", "--match-head-commit", checked, "--subject", title } };
         merged = try d.runFor(step, &.{ 0, 1 }) == 0;
         if (merged) break;
@@ -125,9 +127,68 @@ fn request(d: *Dev, branch: S, title: S, body: S) !S {
         return made;
     }
     try d.say("{s}\n", .{open});
+    // Editing the body could remove a closing reference to a held issue.
+    if (!try canLand(d, open)) return error.StepFailed;
     // Prints the address again.
     _ = try d.text(.{ .argv = &.{ "gh", "pr", "edit", open, "--title", title, "--body", body } });
     return open;
+}
+
+const Page = struct { hasNextPage: bool };
+const Labels = struct {
+    nodes: []const struct { name: S },
+    pageInfo: Page,
+
+    fn held(labels: Labels) bool {
+        for (labels.nodes) |label| if (std.ascii.eqlIgnoreCase(label.name, "manual-review")) return true;
+        return labels.pageInfo.hasNextPage;
+    }
+};
+const Review = struct {
+    labels: Labels,
+    closingIssuesReferences: struct {
+        pageInfo: Page,
+        nodes: []const struct { url: S, labels: Labels },
+    },
+};
+
+fn hold(a: std.mem.Allocator, url: S, json: S) !?S {
+    const Result = struct { data: struct { resource: Review } };
+    const result = try std.json.parseFromSliceLeaky(Result, a, json, .{});
+    const pr = result.data.resource;
+    if (pr.labels.held() or pr.closingIssuesReferences.pageInfo.hasNextPage) return url;
+    for (pr.closingIssuesReferences.nodes) |issue| if (issue.labels.held()) return issue.url;
+    return null;
+}
+
+fn canLand(d: *Dev, url: S) !bool {
+    const query = "query($url:URI!){resource(url:$url){... on PullRequest{" ++
+        "labels(first:100){nodes{name} pageInfo{hasNextPage}} " ++
+        "closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{url labels(first:100){nodes{name} pageInfo{hasNextPage}}}}}}}";
+    const json = try d.text(.{ .argv = &.{ "gh", "api", "graphql", "-f", "query=" ++ query, "-f", try d.fmt("url={s}", .{url}) } });
+    if (try hold(d.a, url, json)) |link| {
+        try d.note("land: manual-review or incomplete label data on {s}. Leave it for a human maintainer.\n", .{link});
+        return false;
+    }
+    return true;
+}
+
+test "land stops for manual review on the PR, a closing issue or an incomplete answer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = "{\"data\":{\"resource\":{\"labels\":";
+    const between = ",\"closingIssuesReferences\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"url\":\"issue\",\"labels\":";
+    const after = "}]}}}}";
+    const clear = "{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":false}}";
+    const held = "{\"nodes\":[{\"name\":\"Manual-Review\"}],\"pageInfo\":{\"hasNextPage\":false}}";
+    const partial = "{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":true}}";
+    try t.expect(try hold(a, "pr", before ++ clear ++ between ++ clear ++ after) == null);
+    try t.expectEqualStrings("pr", (try hold(a, "pr", before ++ held ++ between ++ clear ++ after)).?);
+    try t.expectEqualStrings("issue", (try hold(a, "pr", before ++ clear ++ between ++ held ++ after)).?);
+    try t.expectEqualStrings("issue", (try hold(a, "pr", before ++ clear ++ between ++ partial ++ after)).?);
+    try t.expectError(error.MissingField, hold(a, "pr", "{}"));
 }
 
 /// Nobody waits for the tests on main, so each landing says when they fail. A run that a newer commit overtook in the

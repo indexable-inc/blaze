@@ -1,4 +1,1 @@
-Package {
-    edition: "blaze-2026.11",
-    ..
-}
+edition: "blaze-2026.11",
