@@ -52,6 +52,8 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 - Do throwaway work (bulk edits, counting, checking) with `blaze eval 'ls("src").where(.size > 10k)'` or `blaze repl` before Python or shell. Writes need `--grant fs=rw:PATH`. If the installed `blaze` refuses `eval`, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Where Blaze is the worse choice, the missing call is a bug in bstd: fix it.
 - Expose a new tool as a typed REPL call first, a command second.
+- Treat the project as a [database](docs/plan/design/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
+- Give each error the fix, tried by the compiler. One right answer: apply it and say so. Several: list them with what each leads to, accepted by one short call. Never offer what only silences the error.
 - Match rustc on frozen Rust editions. Break things only in the [Blaze edition](docs/plan/design/edition.md), and move all internal callers together.
 - Use bstd in new Rust, never std or the global allocator. Pass allocator, files, clock and network explicitly. Keep a pure state machine behind thin I/O.
 - Before you write a new API, example, prototype or library idea, in replies too, read how [bstd](.agents/skills/bstd/SKILL.md) shapes that thing. Files are a relative `Path` under a handed-in `Dir`. There is no current directory.

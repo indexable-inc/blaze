@@ -15,6 +15,9 @@ pub const umovW_B0 = Neon.umovW_B0;
 pub const umovX_D1 = Neon.umovX_D1;
 pub const rbit = Neon.rbit;
 pub const clz = Neon.clz;
+pub inline fn clzW(rd: u5, rn: u5) u32 {
+    return clz(rd, rn) & 0x7FFF_FFFF;
+}
 
 pub const cnt = TwoRegisters(0xDAC0_1C00).encode;
 pub inline fn cntW(rd: u5, rn: u5) u32 {

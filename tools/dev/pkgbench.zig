@@ -7,6 +7,8 @@ pub const usage =
     \\dev pkgbench [--strict] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
     \\  --strict requires fewer median cycles on every selected fixture and full coverage when NAME is absent.
     \\  Local pkg directory and trusted compiler paths. No downloads. BSTD_CRATES overrides this checkout's crates/.
+    \\  One build per side. Wall microseconds include compiler launch and linking, exclude fixture setup. Caches uncontrolled.
+    \\  exe_bytes is the full executable size on disk. Build time and size do not affect --strict.
     \\  Six timed processes per side after warmup, mirrored order. Medians include sandbox launch. Check every answer.
     \\  ANSI controls, dense bitmap, Vec3 cross product, varint length, GCRA, UTC conversion. See tools/dev/bench/.
     \\
@@ -57,7 +59,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     const blood = try d.real(args[1]);
     const blaze = try d.real(args[2]);
     const crates = if (d.env.get("BSTD_CRATES")) |path| try d.real(path) else try d.path(&.{ d.root, "crates" });
-    try d.say("package\tside\tcycles\tinstructions\tpeak_bytes\tanswer\n", .{});
+    try d.say("package\tside\tcycles\tinstructions\tpeak_bytes\tanswer\tbuild_us_once\texe_bytes\n", .{});
     var ran: usize = 0;
     var wins: usize = 0;
     for (std.enums.values(Package)) |c| {
@@ -83,13 +85,23 @@ fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S) !bool {
     const work = try d.scratch();
     defer d.discard(work);
     const fixture = try d.path(&.{ d.root, "tools", "dev", "bench", @tagName(c) });
-    const programs = [_]S{ try d.path(&.{ work, "blood-run" }), try d.path(&.{ work, "blaze-run" }) };
-    try buildBlood(d, c, work, fixture, pkg, blood, programs[0]);
-    try buildBlaze(d, c, work, fixture, crates, blaze, programs[1]);
-    return measure(d, c, work, programs);
+    const a = try buildBlood(d, c, work, fixture, pkg, blood);
+    const b = try buildBlaze(d, c, work, fixture, crates, blaze);
+    return measure(d, c, work, .{ a, b });
 }
 
-fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S, exe: S) !void {
+const Program = struct { exe: S, build_us: i64, bytes: u64 };
+
+fn compile(d: *Dev, exe: S, step: r.Step) !Program {
+    const start = std.Io.Clock.awake.now(d.io);
+    try d.run(step);
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(d.io));
+    const stat = try std.Io.Dir.cwd().statFile(d.io, exe, .{});
+    return .{ .exe = exe, .build_us = elapsed.toMicroseconds(), .bytes = stat.size };
+}
+
+fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
+    const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
     try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
@@ -102,7 +114,7 @@ fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S, exe: S
     try d.copy(try d.fmt("{s}.blood", .{fixture}), try d.path(&.{ app, "main.blood" }));
     const db = try d.path(&.{ work, "db" });
     const tmp = try d.fmt("WORK={s}", .{work});
-    try d.run(.{
+    return compile(d, exe, .{
         .cwd = work,
         .env = &.{.{ "TMPDIR", work }},
         .argv = &.{ "/usr/bin/sandbox-exec", "-D", tmp, "-p", profile ++ "(allow file-write* (subpath (param \"WORK\")) (literal \"/dev/null\"))", blood, "--db", db, "build", "app.main", "--release", "--opt", "3", "--lto", "full", "-o", exe },
@@ -111,11 +123,12 @@ fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S, exe: S
     });
 }
 
-fn buildBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S, blaze: S, exe: S) !void {
+fn buildBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S, blaze: S) !Program {
+    const exe = try d.path(&.{ work, "blaze-run" });
     const main = try d.path(&.{ work, "main.rs" });
     const source = try d.read(try d.fmt("{s}.rs", .{fixture}));
     try d.write(main, try rustSource(d, c, work, crates, source));
-    try d.run(.{ .cwd = work, .argv = &.{ blaze, "build", main, "-o", exe }, .log = try d.path(&.{ work, "blaze.log" }), .tail = 1200 });
+    return compile(d, exe, .{ .cwd = work, .argv = &.{ blaze, "build", main, "-o", exe }, .log = try d.path(&.{ work, "blaze.log" }), .tail = 1200 });
 }
 
 fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
@@ -158,14 +171,14 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
     }
 }
 
-fn measure(d: *Dev, c: Package, work: S, programs: [2]S) !bool {
+fn measure(d: *Dev, c: Package, work: S, programs: [2]Program) !bool {
     const log = try d.path(&.{ work, "time" });
     var stats: [2][3][6]u64 = undefined;
     const labels = [_]S{ "Blood", "Blaze" };
     for (0..7) |round| {
         for (0..2) |slot| {
             const side = slot ^ (round % 2);
-            const result = try d.text(.{ .cwd = work, .argv = &.{ "/usr/bin/time", "-l", "-o", log, "/usr/bin/sandbox-exec", "-p", profile, programs[side] } });
+            const result = try d.text(.{ .cwd = work, .argv = &.{ "/usr/bin/time", "-l", "-o", log, "/usr/bin/sandbox-exec", "-p", profile, programs[side].exe } });
             if (!r.eql(result, c.answer())) {
                 try d.note("{s} {s}: expected {s}, got {s}\n", .{ @tagName(c), labels[side], c.answer(), result });
                 return error.WrongAnswer;
@@ -175,7 +188,9 @@ fn measure(d: *Dev, c: Package, work: S, programs: [2]S) !bool {
             for ([_]S{ "cycles elapsed", "instructions retired", "peak memory footprint" }, 0..) |field, i| stats[side][i][round - 1] = try counter(logtext, field);
         }
     }
-    for (&stats, labels) |*side, label| try d.say("{s}\t{s}\t{d}\t{d}\t{d}\t{s}\n", .{ @tagName(c), label, median(side[0]), median(side[1]), median(side[2]), c.answer() });
+    for (&stats, labels, programs) |*side, label, program| try d.say("{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{d}\t{d}\n", .{
+        @tagName(c), label, median(side[0]), median(side[1]), median(side[2]), c.answer(), program.build_us, program.bytes,
+    });
     return median(stats[1][0]) < median(stats[0][0]);
 }
 
