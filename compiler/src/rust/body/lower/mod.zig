@@ -36,6 +36,7 @@ pub const Error = A.Error || error{
     InvalidLiteral,
     UnknownParameter,
     PatternSyntax,
+    @"remove `ref` or `ref mut` because the pattern already borrows this binding",
     ExpressionSyntax,
     BuiltinExpression,
     BuiltinOperands,
@@ -66,15 +67,27 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
             if (x.flags.variadic) return error.VariadicParameter;
             const nodes = try b.active(x.params);
             params = try a.alloc(P, nodes.len);
-            for (nodes, params) |param, *dest| {
+            const hidden = tr.hidden(x, nodes);
+            var looks: ?[]h.Look = null;
+            for (nodes, params, 0..) |param, *dest, j| {
                 dest.* = switch (tr.get(param)) {
-                    .param => |p| try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, .{ .param = true }),
-                    .param_self => |p| try b.bindSelf(param, p.by_ref == .no and p.mutability == .mut),
+                    .param => |p| binding: {
+                        const look = if (x.flags.is_extern or j >= nodes.len - hidden) h.Look.moves else b.paramLook(p);
+                        const pat = try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, .{ .param = true, .look = look });
+                        if (look != .moves and !b.simple(pat)) {
+                            if (looks == null) {
+                                looks = try a.alloc(h.Look, nodes.len);
+                                @memset(looks.?, .moves);
+                            }
+                            looks.?[j] = look;
+                        }
+                        break :binding pat;
+                    },
+                    .param_self => |p| try b.bindSelf(param, p.by_ref == .no and p.mutability == .mut, p.by_ref == .yes and !x.flags.is_extern and b.modes(param)),
                     else => return error.UnknownParameter,
                 };
             }
-            if (x.flags.is_async) deferred = try sugar.asyncParameters(&b, params);
-            const hidden = tr.hidden(x, nodes);
+            if (looks != null or x.flags.is_async) deferred = try sugar.deferredParameters(&b, params, looks, x.flags.is_async);
             if (hidden != 0) {
                 const values = try a.alloc(h.Local, hidden);
                 for (params[params.len - hidden ..], values) |p, *l| l.* = b.pats.items[@backingInt(p)].bind.local;
@@ -90,7 +103,13 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
-    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+    // Blocks and loops reserve their id before their children. Each operand has one parent.
+    std.mem.sortUnstable(h.Pass, b.passes.items, {}, passBefore);
+    return .{ .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+}
+
+fn passBefore(_: void, x: h.Pass, y: h.Pass) bool {
+    return h.Pass.order(x.expr, y) == .lt;
 }
 
 pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
@@ -114,6 +133,7 @@ fn Builder(comptime Names: type) type {
         exprs: List(h.Node) = .empty,
         origins: List(h.Origin) = .empty,
         edition: ids.Edition = undefined,
+        passes: List(h.Pass) = .empty,
         foreign: List(h.Body.Foreign) = .empty,
         pats: List(h.PatNode) = .empty,
         pat_origins: List(h.Origin) = .empty,
@@ -234,13 +254,19 @@ fn Builder(comptime Names: type) type {
             for (segs, rest) |seg, *dest| dest.* = b.text(tr.token(seg));
             return b.pathStore(.{ .base = .expected, .args = &.{}, .rest = rest });
         }
+        pub fn localUse(b: *B, i: I, local: h.Local) Error!h.Node {
+            const node: h.Node = .{ .local = local };
+            if (!b.locals.items[@backingInt(local)].through) return node;
+            return .{ .unary = .{ .op = .deref, .value = try b.push(i, node) } };
+        }
         fn pathExpr(b: *B, i: I) Error!h.Node {
             if (b.omitted(i)) return .{ .path = try b.named(i) };
             const p = try b.lookup(i);
             if (p.res == .local and p.unresolved == 0) {
                 const tr = b.tree();
                 for (tr.list(tr.as(.path, i).segments)) |segment| if (tr.as(.segment, segment).args != .none) return error.GenericArguments;
-                return .{ .local = b.bindings.get(p.res.local) orelse return error.MissingBinding };
+                const local = b.bindings.get(p.res.local) orelse return error.MissingBinding;
+                return b.localUse(i, local);
             }
             return .{ .path = try b.path(i, p) };
         }
@@ -343,8 +369,26 @@ fn Builder(comptime Names: type) type {
             b.locals.items[id] = .{ .name = name, .origin = b.origin(i), .kind = kind };
             return @fromBackingInt(id);
         }
-        fn bindSelf(b: *B, i: I, mutable: bool) Error!P {
+        fn modes(b: *B, i: I) bool {
+            return @import("../../edition.zig").enabled(.modes, b.source().tokens.editionAt(@backingInt(b.tree().token(i))));
+        }
+        const Paths = struct {
+            b: *B,
+            pub fn path(at: @This(), node: I) ?defs.Partial {
+                return at.b.names.path(at.b.placeOf(node));
+            }
+        };
+        fn paramLook(b: *B, p: @FieldType(t.Node, "param")) h.Look {
+            if (!@import("../../names/modes.zig").through(p.mode, b.tree(), p.ty, Paths{ .b = b })) return .moves;
+            return if (p.mode == .change) .changes else .looks;
+        }
+        pub fn simple(b: *B, p: P) bool {
+            const node = b.pats.items[@backingInt(p)];
+            return node == .bind and !node.bind.mode.by_ref and node.bind.sub == .none;
+        }
+        fn bindSelf(b: *B, i: I, mutable: bool, through: bool) Error!P {
             const l = try b.addLocal(i, @import("../../symbols.zig").known("self"), .self);
+            b.locals.items[@backingInt(l)].through = through;
             try b.bindings.put(b.a, b.placeOf(i), l);
             return b.pushPat(i, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } });
         }
@@ -359,12 +403,68 @@ fn Builder(comptime Names: type) type {
         pub fn active(b: *B, list: t.List) Error![]const I {
             return defs.active(b.a, b.names, b.buffer, b.tree().list(list));
         }
-        const Pattern = struct { param: bool = false };
-        fn sequence(b: *B, comptime T: type, list: t.List, context: if (T == P) Pattern else void) Error!h.Range(T) {
+        const Operand = struct { value: E, mode: t.Mode };
+        fn operand(b: *B, i: I, implicit: t.Mode) Error!Operand {
+            const tr = b.tree();
+            var n = i;
+            while (tr.tag(n) == .expr_attrs) n = tr.as(.expr_attrs, n).value;
+            if (tr.tag(n) == .expr_mode) {
+                const x = tr.as(.expr_mode, n);
+                return .{ .value = try b.expr(x.value), .mode = x.mode };
+            }
+            return .{ .value = try b.expr(i), .mode = implicit };
+        }
+        fn namedPlace(b: *B, value: E) bool {
+            const node = b.exprs.items[@backingInt(value)];
+            if (node == .local or node == .field or node == .index) return true;
+            if (node == .unary) return node.unary.op == .deref;
+            if (node != .path) return false;
+            const p = node.path;
+            return p.rest.len == 0 and p.base == .res and p.base.res == .def and b.names.column(p.base.res.def, .kind) == .static;
+        }
+        fn lookOf(b: *B, input: Operand) h.Look {
+            return switch (input.mode) {
+                .rust, .keep => .moves,
+                .change => .changes,
+                .look => if (b.namedPlace(input.value)) .looks else .moves,
+            };
+        }
+        fn implicitMode(b: *B, i: I) t.Mode {
+            return if (b.modes(i)) .look else .rust;
+        }
+        fn callMode(b: *B, i: I, callee: E) t.Mode {
+            if (!b.modes(i)) return .rust;
+            const node = b.exprs.items[@backingInt(callee)];
+            if (node != .path) return .look;
+            const p = node.path;
+            // An omitted type can name an inherent function. Only resolved constructors are exempt.
+            if (p.rest.len != 0 or p.base != .res) return .look;
+            if (p.base.res == .self_constructor) return .rust;
+            if (p.base.res == .def) {
+                const kind = b.names.column(p.base.res.def, .kind);
+                if (kind == .constructor or kind == .variant) return .rust;
+            }
+            return .look;
+        }
+        fn passed(b: *B, i: I, implicit: t.Mode, iteration: bool) Error!E {
+            const x = try b.operand(i, implicit);
+            const kind: @FieldType(h.Pass, "kind") = switch (x.mode) {
+                .rust, .keep => return x.value,
+                .change => .changed,
+                .look => if (!iteration) .argument else if (b.namedPlace(x.value)) .iterated else return x.value,
+            };
+            try b.passes.append(b.a, .{ .expr = x.value, .kind = kind });
+            return x.value;
+        }
+        pub fn iterable(b: *B, i: I, iter: I) Error!E {
+            return b.passed(iter, b.implicitMode(i), true);
+        }
+        const Pattern = struct { param: bool = false, look: h.Look = .moves };
+        fn sequence(b: *B, comptime T: type, list: t.List, context: if (T == P) Pattern else ?t.Mode) Error!h.Range(T) {
             const nodes = try b.active(list);
             const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
             for (nodes, start..) |n, j| {
-                const v = if (T == P) try b.pat(n, context) else try b.expr(n);
+                const v = if (T == P) try b.pat(n, context) else if (context) |mode| try b.passed(n, mode, false) else try b.expr(n);
                 b.words.items[j] = @backingInt(v);
             }
             return .{ .start = start, .len = @intCast(nodes.len) };
@@ -403,9 +503,11 @@ fn Builder(comptime Names: type) type {
                 .pat_bind => |x| blk: {
                     const r = try b.lookup(i);
                     if (r.res != .local) break :blk try b.unit(i, try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }));
+                    if (context.look != .moves and x.flags.by_ref) return error.@"remove `ref` or `ref mut` because the pattern already borrows this binding";
                     const entry = try b.bindings.getOrPut(b.a, r.res.local);
                     if (!entry.found_existing) entry.value_ptr.* = try b.addLocal(i, b.text(x.name), if (context.param) .param else .binding);
                     const local = entry.value_ptr.*;
+                    b.locals.items[@backingInt(local)].through = context.look != .moves;
                     break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, context)) } };
                 },
                 .pat_path => |x| try b.unit(i, try b.named(x.path)),
@@ -417,7 +519,7 @@ fn Builder(comptime Names: type) type {
                 .pat_tuple => |x| .{ .tuple = try b.sequence(P, x.elems, context) },
                 .pat_slice => |x| .{ .slice = try b.sequence(P, x.elems, context) },
                 .pat_or => |x| .{ .or_ = try b.sequence(P, x.alts, context) },
-                .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, context), .cond = try b.expr(x.cond) } },
+                .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, context), .cond = try b.expression(x.cond, true) } },
                 .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, context) } },
                 .pat_struct => |x| blk: {
                     const enabled = try b.active(x.fields);
@@ -492,11 +594,27 @@ fn Builder(comptime Names: type) type {
                         continue;
                     },
                     .stmt_let => |s| blk: {
-                        var init = try b.opt(s.init);
+                        var init: h.Opt(E) = .none;
+                        var look: h.Look = .moves;
+                        if (s.init != .none) {
+                            const input = try b.operand(s.init, b.implicitMode(n));
+                            init = .of(input.value);
+                            look = b.lookOf(input);
+                        }
                         if (s.is_super == .yes) if (init.unwrap()) |v| {
                             init = .of(try b.push(n, .{ .use_temp = v }));
                         };
-                        break :blk .{ .let = .{ .pat = try b.pat(s.pat, .{}), .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_) } };
+                        const pattern = try b.pat(s.pat, .{ .look = look });
+                        // Only the resolved pattern distinguishes a binding from a constant or a macro's result.
+                        if (look != .moves) {
+                            const root = b.pats.items[@backingInt(pattern)];
+                            if (root == .wild) look = .moves;
+                            if (b.simple(pattern)) {
+                                look = .moves;
+                                b.locals.items[@backingInt(root.bind.local)].through = false;
+                            }
+                        }
+                        break :blk .{ .let = .{ .pat = pattern, .look = look, .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_) } };
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
@@ -557,7 +675,7 @@ fn Builder(comptime Names: type) type {
             const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len - filled));
             var at: usize = start;
             for (nodes, 0..) |n, j| if (!legacy.has(j)) {
-                const v = try b.expr(n);
+                const v = try b.passed(n, b.implicitMode(i), false);
                 b.words.items[at] = @backingInt(v);
                 at += 1;
             };
@@ -595,6 +713,9 @@ fn Builder(comptime Names: type) type {
             return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(n) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = scope } });
         }
         pub fn expr(b: *B, i: I) Error!E {
+            return b.expression(i, false);
+        }
+        fn expression(b: *B, i: I, condition: bool) Error!E {
             if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
@@ -602,16 +723,16 @@ fn Builder(comptime Names: type) type {
             const node: h.Node = switch (tr.get(i)) {
                 .lazy_body => return error.LazyBody,
                 .block => |x| return b.block(i, x),
-                .expr_macro => {
+                .expr_macro, .expr_text => {
                     const saved = b.buffer;
                     defer b.buffer = saved;
-                    return b.expr(try b.expand(i));
+                    return b.expression(try b.expand(i), condition);
                 },
-                .expr_paren => |x| return b.expr(x.value),
-                .expr_attrs => |x| return b.expr(x.value),
+                .expr_paren => |x| return b.expression(x.value, condition),
+                .expr_attrs => |x| return b.expression(x.value, condition),
                 .expr_path => |x| try b.pathExpr(x.path),
                 .lit => .{ .lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i)) },
-                .expr_binary => |x| .{ .binary = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
+                .expr_binary => |x| .{ .binary = .{ .lhs = try b.expression(x.lhs, condition and x.op == .and_), .rhs = try b.expression(x.rhs, condition and x.op == .and_), .op = x.op } },
                 .expr_unary => |x| blk: {
                     const value = try b.expr(x.value);
                     const operand_node = &b.exprs.items[@backingInt(value)];
@@ -624,24 +745,33 @@ fn Builder(comptime Names: type) type {
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
                 .expr_call => |x| {
                     if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
-                    return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, {}) } });
+                    const callee = try b.expr(x.callee);
+                    return b.call(i, .{ .call = .{ .callee = callee, .args = try b.sequence(E, x.args, b.callMode(i, callee)) } });
                 },
-                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, {}) } }),
+                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, b.implicitMode(i)) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
-                .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
-                .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, .{}), .value = try b.expr(x.value) } },
+                .expr_if => |x| .{ .if_ = .{ .cond = try b.expression(x.cond, true), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
+                inline .expr_let, .expr_is => |x, tag| blk: {
+                    if (tag == .expr_let and !b.modes(i)) break :blk .{ .let_ = .{ .pat = try b.pat(x.pat, .{}), .value = try b.expr(x.value) } };
+                    const input = try b.operand(x.value, b.implicitMode(i));
+                    const look = b.lookOf(input);
+                    const pattern = try b.pat(x.pat, .{ .look = look });
+                    if (tag == .expr_is and !condition) break :blk try sugar.isPattern(b, i, input.value, pattern, look);
+                    break :blk .{ .let_ = .{ .pat = pattern, .value = input.value, .look = look } };
+                },
                 .expr_match => |x| blk: {
-                    const value = try b.expr(x.value);
+                    const input = try b.operand(x.value, b.implicitMode(i));
+                    const look = b.lookOf(input);
                     const enabled = try b.active(x.arms);
                     const start = try reserve(h.Arm, b.a, &b.arms, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const arm = tr.as(.arm, n);
-                        const v: h.Arm = .{ .pat = try b.pat(arm.pat, .{}), .guard = try b.opt(arm.guard), .body = try b.expr(arm.body) };
+                        const v: h.Arm = .{ .pat = try b.pat(arm.pat, .{ .look = look }), .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)), .body = try b.expr(arm.body) };
                         b.arms.items[j] = v;
                     }
-                    break :blk .{ .match = .{ .value = value, .arms = .{ .start = start, .len = @intCast(enabled.len) }, .source = .match } };
+                    break :blk .{ .match = .{ .value = input.value, .look = look, .arms = .{ .start = start, .len = @intCast(enabled.len) }, .source = .match } };
                 },
                 inline .expr_loop, .expr_while => |x, tag| {
                     const id = try b.push(i, .err);
@@ -649,7 +779,7 @@ fn Builder(comptime Names: type) type {
                     const old = b.scope.target;
                     b.scope.target = id;
                     defer b.scope.target = old;
-                    const body = if (tag == .expr_loop) try b.expr(x.body) else try b.push(i, .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.body), .else_ = .of(try b.push(i, .{ .break_ = .{ .label = id, .value = .none } })) } });
+                    const body = if (tag == .expr_loop) try b.expr(x.body) else try b.push(i, .{ .if_ = .{ .cond = try b.expression(x.cond, true), .then = try b.expr(x.body), .else_ = .of(try b.push(i, .{ .break_ = .{ .label = id, .value = .none } })) } });
                     b.exprs.items[@backingInt(id)] = .{ .loop = .{ .body = body, .source = if (tag == .expr_loop) .loop else .while_ } };
                     return id;
                 },
@@ -658,8 +788,8 @@ fn Builder(comptime Names: type) type {
                 .expr_break => |x| .{ .break_ = .{ .label = try b.label(i, x.label), .value = try b.opt(x.value) } },
                 .expr_become => |x| .{ .become_ = try b.expr(x.value) },
                 .expr_yield => |x| .{ .yield_ = try b.opt(x.value) },
-                .expr_tuple => |x| .{ .tuple = try b.sequence(E, x.elems, {}) },
-                .expr_array => |x| .{ .array = try b.sequence(E, x.elems, {}) },
+                .expr_tuple => |x| .{ .tuple = try b.sequence(E, x.elems, null) },
+                .expr_array => |x| .{ .array = try b.sequence(E, x.elems, null) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
                     const enabled = try b.active(x.fields);
@@ -674,7 +804,8 @@ fn Builder(comptime Names: type) type {
                 .expr_yeet => return error.YeetExpression,
                 .expr_with => |x| return b.with(i, x),
                 .expr_for => |x| if (x.kind == .@"inline") return @import("comptime.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
-                .expr_try => |x| try sugar.question(b, i, x.value),
+                .expr_try => |x| try sugar.question(b, i, x.value, .none),
+                .expr_default => |x| try sugar.question(b, i, x.value, x.other),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),
                 .expr_row => .{ .local = b.scope.row orelse return error.MissingBinding },
@@ -690,4 +821,5 @@ fn Builder(comptime Names: type) type {
 
 test {
     _ = sugar;
+    _ = @import("modes_test.zig");
 }
