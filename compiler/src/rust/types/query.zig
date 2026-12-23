@@ -120,6 +120,13 @@ pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
     return (try q.generics(def)).count();
 }
 
+/// Keep the description's constant intact until the evaluator that resolves
+/// its reflected type identities can run it with the final arguments.
+pub fn describes(q: anytype, def: Def) bool {
+    const tr = q.lang(.blaze_described) orelse return false;
+    return q.parent(def) == tr;
+}
+
 /// The item that declares an opaque type. Unless it is an alias, its body gives the type its value.
 /// One can be written in a bound of another.
 pub fn definer(q: anytype, def: Def) ?Def {
