@@ -133,7 +133,7 @@ pub fn plan(a: A, io: std.Io, text: S) !?Plan {
         if (m.lib == null) continue;
         if (i == 0 and tags.len == 6 and tags[2] == .ident and tags[3] == .l_paren and tags[4] == .r_paren)
             return .{ .direct = .{ .package = m.dir, .function = lex.slice(text, 2) } };
-        try call.dependency(a, &deps.writer, name, m.name, m.dir);
+        try call.dependency(a, &deps.writer, name, m.dir);
     }
     if (deps.written().len != 0) return .{ .dependencies = deps.written() };
     if (hint.len != 0) return .{ .unknown = hint };

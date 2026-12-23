@@ -124,6 +124,11 @@ fn dependency(r: *Reader, name: S, why: *S) !Use {
             return error.ExpectedFullCommit;
         }
     }
+    // Only what the compiler writes itself has this, for a package that a cell or a call names where it lies.
+    if (std.mem.cutPrefix(u8, dep.version, "path:")) |dir| if (!std.fs.path.isAbsolute(dir)) {
+        why.* = try std.fmt.allocPrint(r.a, "{s}: the code finds a package of this project by its folder's name, so take this line out", .{name});
+        return error.InvalidVersion;
+    };
     return dep;
 }
 
