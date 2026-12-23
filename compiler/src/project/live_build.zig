@@ -232,7 +232,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
         return faults;
     }
     var hits: usize = 0;
-    var image = try @import("../rust/mono/native.zig").compile(a, io, dir, .aarch64_macos, &out.module, &hits);
+    var image = try @import("../codegen/native.zig").compile(a, io, dir, .aarch64_macos, &out.module, &hits);
     defer image.deinit(a);
     try executable.writeCell(&image, a, io, path, out.entry);
     return &.{};
