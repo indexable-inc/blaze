@@ -643,7 +643,7 @@ pub fn refresh(
     let tx = super::Transaction { read: Some(base), changes: overlay, author, message };
     let applied = state.prepare(&tx, mut delta);
     let ready = match applied {
-        Err(problem) => return Ok(Refresh::Blocked(move problem)),
+        Err(problem) => return Ok(Refresh::Blocked(problem)),
         Ok(batch) => batch,
     };
     let proposal = super::Proposal { parent: Some(next), transaction: &tx, delta: ready, check: &[] };

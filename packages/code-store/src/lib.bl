@@ -40,7 +40,7 @@ pub struct Transaction<'a> {
     pub message: Digest,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Conflict(Id),
     Missing(Id),
