@@ -36,7 +36,7 @@ pub const Module = struct {
 fn compiler() [32]u8 {
     const sources = @import("sources");
     var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]S{ &sources.code, &sources.arm64, @import("../../store/pins.zig").library_digest }) |part| h.update(part);
+    for ([_]S{ &sources.code, &sources.native, @import("../../store/pins.zig").library_digest }) |part| h.update(part);
     var out: [16]u8 = undefined;
     h.final(&out);
     return std.fmt.bytesToHex(out, .lower);

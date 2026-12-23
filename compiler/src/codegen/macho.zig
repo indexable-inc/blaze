@@ -482,6 +482,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     // Hash the pages after the first, which holds LC_UUID, derive LC_UUID from
     // identifier + non-header page digests (Merkle commitment), then hash page 0.
     std.debug.assert(w.pos == hash_start);
+    const signing = @import("../accel/platform.zig").Timer.start();
     if (lease) |held| {
         held.pool.parallelForSteal(n_code_slots - header_pages, pages, SigningPages.sign);
     } else {
@@ -492,6 +493,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     wire.writeUuid(uuid, identifier, hashes[wire.CS_HASH_SIZE..]);
 
     Sha256.hash(img[0..@min(wire.CS_PAGE_SIZE, code_limit)], hashes[0..wire.CS_HASH_SIZE], .{});
+    signing.report("sign");
 
     if (capture) |layout| {
         const offsets = compiled.fn_byte_offsets.items;

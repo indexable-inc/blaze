@@ -265,8 +265,12 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
 }
 
 pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) CodegenError!CompiledModule {
+    return compileStored(a, m, mode, null);
+}
+
+pub fn compileStored(a: Allocator, m: *const ssa.Module, mode: CodegenMode, store: ?*@import("native_store.zig").Store) CodegenError!CompiledModule {
     try @import("regalloc_check.zig").signatures(m);
-    return image.compile(a, m, mode, compileFunction);
+    return image.compile(a, m, mode, compileFunction, store);
 }
 
 const common = @import("common.zig");

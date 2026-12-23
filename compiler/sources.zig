@@ -34,7 +34,7 @@ const entries = [_]Entry{
     // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
     // with an `inline for` or linear types, whose crates carry.zig never carries.
     .{ .name = "code", .writer = "rust/mono/mod.zig", .apart = &.{ "rust/body/check/", "rust/body/lower/", "rust/flow/check/", "rust/flow/build/", "deploy/", "ladder/", "know/", "cli/", "main.zig" }, .leaves = &.{ "rust/flow/stored.zig", "rust/body/stored.zig" }, .unseen = &.{ "rust/flow/mod.zig", "rust/body/mod.zig", "rust/flow/held.zig" }, .also = &.{ "rust/body/written.zig", "ladder/carry.zig", "ladder/code.zig", "ladder/keys.zig", "ladder/items.zig", "ladder/names.zig", "project/shared.zig", "project/verdicts.zig", "project/package.zig", "rust/session.zig", "rust/front.zig" } },
-    .{ .name = "arm64", .writer = "rust/mono/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{ .name = "native", .writer = "rust/mono/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
 };
 
 const above_bodies = [_]S{ "rust/mono/", "rust/code/", "rust/session.zig", "rust/front.zig", "codegen/", "ir/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" };
