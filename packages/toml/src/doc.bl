@@ -381,7 +381,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     // and links only name rows already pushed. Keep the infallible view total
     // with the representation of an empty document's root.
     #[inline]
-    fn row(&self) -> &'d Node {
+    pub(crate) fn row(&self) -> &'d Node {
         self.doc.nodes.get(widen(self.id)).unwrap_or(&EMPTY_ROOT)
     }
 
