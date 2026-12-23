@@ -53,6 +53,8 @@ pub const Cache = struct {
     until: ?S,
     /// Opt in with a thread-safe allocator. Each active frontier refreshes once per cache.
     online: ?A = null,
+    configure_registry: ?*const fn (*Cache, S) anyerror!void = null,
+    mirror: ?@import("fetch.zig").Mirror = null,
     headers: std.StringHashMapUnmanaged([]const index.Record) = .empty,
     missing: std.StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
@@ -83,7 +85,7 @@ pub const Cache = struct {
             for (patches) |patch| if (std.mem.eql(u8, patch.package, d.package)) continue :next;
             try names.put(a, d.package, {});
         }
-        try fetch(allocator, c.io, c.index_dir, names.keys());
+        try @import("fetch.zig").batchFrom(allocator, c.io, c.index_dir, names.keys(), c.mirror);
         for (names.keys()) |name| _ = try c.records(name);
     }
     pub fn records(c: *Cache, name: S) ![]const index.Record {
@@ -235,6 +237,7 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     c.options = opts;
     const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
+    if (c.configure_registry) |configure| try configure(c, w.dir);
     for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
     const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";

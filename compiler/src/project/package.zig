@@ -312,6 +312,49 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     };
 }
 
+/// Called once the Cargo workspace root is known, before reading the first index row.
+pub fn configureRegistry(cache: *graph.Cache, root: S) !void {
+    const a = cache.a;
+    const config = try path.join(a, &.{ root, ".cargo", "config.toml" });
+    const bytes = std.Io.Dir.cwd().readFileAlloc(cache.io, config, a, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    const Mirror = @import("../rust/package/mirror.zig");
+    const mirror = try Mirror.parse(a, bytes, cache.online != null, @import("../fast/os_fast.zig").envVar, &cache.note) orelse return;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(mirror.base, &digest, .{});
+    const base = try path.join(a, &.{ try files.corpus(a), "mirrors", &std.fmt.bytesToHex(digest, .lower) });
+    cache.index_dir = try path.join(a, &.{ base, "index" });
+    cache.src_dir = try path.join(a, &.{ base, "src" });
+    cache.mirror = mirror;
+}
+
+fn registryFailure(cache: *const graph.Cache, err: anyerror, w: *std.Io.Writer) anyerror {
+    if (cache.note.len != 0) w.print("{s}", .{cache.note}) catch return error.WriteFailed;
+    if (err == error.RegistryUnauthorized or err == error.RegistryForbidden) {
+        const name = if (cache.mirror) |m| m.name else "crates.io";
+        w.print("{s} for registry {s}\n", .{ if (err == error.RegistryUnauthorized) "401" else "403", name }) catch return error.WriteFailed;
+    }
+    return err;
+}
+
+test "rust.package sparse mirror reports only status and registry name on denial" {
+    const t = std.testing;
+    const cache: graph.Cache = .{
+        .a = t.allocator,
+        .io = t.io,
+        .until = null,
+        .src_dir = "",
+        .index_dir = "",
+        .mirror = .{ .name = "test-mirror", .base = "https://mirror.invalid/", .token = "synthetic" },
+    };
+    var buf: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try t.expect(registryFailure(&cache, error.RegistryUnauthorized, &writer) == error.RegistryUnauthorized);
+    try t.expectEqualStrings("401 for registry test-mirror\n", writer.buffered());
+}
+
 /// Fetches what the plan of `dir` needs and is not here, each source checked against its checksum in the index.
 /// Call it only after a plan failed, so that a command with all of its sources stays offline.
 pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Writer) !void {
@@ -320,13 +363,13 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
     try env.put("GIT_TERMINAL_PROMPT", "0");
     while (true) {
         var cache = try registry(a, io, null);
-        try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
-        try std.Io.Dir.cwd().createDirPath(io, cache.index_dir);
+        cache.configure_registry = configureRegistry;
         cache.online = general;
         cache.download = .{ .allocator = general, .log = w, .env = &env };
-        const missing = try graph.missingSources(a, &cache, dir, o);
+        const missing = graph.missingSources(a, &cache, dir, o) catch |err| return registryFailure(&cache, err, w);
         if (missing.len == 0) return;
-        try corpus.install(a, io, try files.corpus(a), cache.src_dir, &cache, missing, w);
+        try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
+        corpus.install(a, io, path.dirname(cache.src_dir) orelse return error.MissingRegistrySource, cache.src_dir, &cache, missing, w) catch |err| return registryFailure(&cache, err, w);
     }
 }
 
