@@ -12,6 +12,7 @@ Ask before you search: `blaze know <path|words>` for facts, `dev docs WORD...` f
 - Put everything else in a shared layer. **bstd** holds known algorithms, tuned and verified, under names a model would guess. The **language** says what, not how, and keeps facts (ownership, bounds) for the optimizer. The **optimizer** turns plain composition into expert code.
 - Design language, bstd and optimizer as one. The idiomatic form must be the form that the optimizer compiles best. A new feature or call says which fact it hands to the optimizer or which freedom it leaves (order, layout, evaluation), has a test on the emitted code, and costs nothing over the hand-written version. Never add a second, uglier spelling that is faster: teach the optimizer the normal one.
 - Judge a change by two numbers: tokens, and distance from the best known version of the same work on the same input. Lower one without raising the other.
+- Look for the primitive behind a request. Before you add a feature, name three unrelated things that it replaces; if you find one, look for the more general form. If bstd needs what a user's library cannot do, or a ban needs an exception, [a primitive is missing](docs/philosophy.md#3-write-for-a-reader-who-can-see-only-this-function): add that, not the exception.
 - When a program is too long or too slow, do not patch it. Fix the missing call, lost fact or missing rewrite once, and keep the short program as the test.
 
 ## Audience
@@ -85,7 +86,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - When you repeat a lookup, workaround, command or costly retry, improve the tool now. Test it, name it in the skill for that task (here only if every task needs it), delete the old path.
 - Write new tools and checks in Zig, under `tools/dev/` or as build steps. `dev rules` rejects Python and shell files.
 - Fix misleading guidance where you find it, or record a checked fact in `.agents/know.md`.
-- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks Zig duplicates, shared blocks and branching. Review differences before merging copies. `dev reach` finds unimported files.
+- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks clones and nested decisions in Zig and Rust. Default Zig compiler, `--rust` for crates, `--history` adds frequently co-edited files. Review differences before merging copies. `dev reach` finds unimported files.
 - Call code done only when a real command uses it.
 - Replace a wrong requirement openly: say why, define the new behavior, move callers, tests and docs together. Keep promised compatibility or provide a migration.
 
