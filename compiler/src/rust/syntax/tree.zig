@@ -74,7 +74,8 @@ pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, ge
 pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, _: u27 = 0 };
 pub const UseKind = enum(u32) { simple, glob, nested };
 pub const VisKind = enum(u32) { public, crate, self, super, in_path };
-pub const RangeKind = enum(u32) { half_open, closed };
+/// `dotted` is `...`, which only patterns have.
+pub const RangeKind = enum(u32) { half_open, closed, dotted };
 pub const Unary = enum(u32) { neg, not, deref };
 pub const Binary = enum(u32) { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge, and_, or_ };
 

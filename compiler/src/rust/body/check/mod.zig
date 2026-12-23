@@ -149,6 +149,8 @@ pub fn Context(comptime Q: type) type {
         spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
         closure_results: std.ArrayList(h.TyNode) = .empty,
+        /// Written types whose value in `ty_nodes` no longer names their aliases, which have bounds of their own.
+        aliased: std.ArrayList(struct { node: h.TyNode, ty: T }) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
         waits: calls.Waits = .{},
@@ -415,6 +417,11 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            for (c.aliased.items) |*x| {
+                const said = try c.table.resolve(x.ty);
+                if (said.isLocal()) return c.report(c.b.ty_nodes[@backingInt(x.node)], .type_annotations_needed, said, .err);
+                x.ty = said;
+            }
             try c.sizes();
             try c.objects();
             if (comptime @hasField(@TypeOf(c.q.*), "db")) try @import("../../items/wf.zig").writtenIn(c, try calls.environment(c));
@@ -520,24 +527,42 @@ pub fn Context(comptime Q: type) type {
             for (c.b.locals, c.local_ty) |local, v| {
                 // `items/wf.zig` checks a function's, by `unsized_fn_params`.
                 if (local.kind == .param or local.kind == .self) continue;
-                try c.holds(&s, &proven, local.origin, v);
+                try c.holds(&s, &proven, local.origin, v, .unsatisfied_bound);
             }
-            for (c.b.exprs, c.expr_ty, c.b.expr_origins) |node, made, at| switch (node) {
-                .struct_ => try c.holds(&s, &proven, at, made),
-                .path => if (c.ts.tag(made) == .fn_def) {
+            const passed = try c.a.dupe(T, c.expr_ty);
+            defer c.a.free(passed);
+            for (c.changes.items) |ch| passed[@backingInt(ch.expr)] = ch.adjustment.target;
+            for (c.b.exprs, c.expr_ty, c.b.expr_origins, 0..) |node, made, at, i| switch (node) {
+                .call => try c.holds(&s, &proven, at, made, .unsized_move),
+                .method => |x| {
+                    try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.receiver)], passed[@backingInt(x.receiver)], .unsized_move);
+                    try c.holds(&s, &proven, at, made, .unsized_move);
+                },
+                .block => |x| for (c.b.list(x.stmts)) |stmt| switch (stmt) {
+                    .expr => |y| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(y.value)], passed[@backingInt(y.value)], .unsized_move),
+                    .let, .item => {},
+                },
+                .struct_ => try c.holds(&s, &proven, at, made, .unsatisfied_bound),
+                .path => if (c.unproven(i)) |f| {
+                    const sig = (try c.q.signature(f.def)).sig;
+                    const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
+                    const output = tys[tys.len - 1].term();
+                    if (!try c.loose(output)) continue;
+                    try c.holds(&s, &proven, at, try calls.normalized(c, try types.fold.substErase(c.ts, output, try c.table.resolve(f.args))), .unsatisfied_bound);
+                } else if (c.ts.tag(made) == .fn_def) {
                     const f = c.ts.get(made).fn_def;
                     if (c.q.kind(f.def) != .constructor) continue;
                     const owner = try @import("associated.zig").constructorOwner(c.q, f.def);
-                    try c.holds(&s, &proven, at, try c.ts.make(.{ .adt = .{ .def = owner, .args = f.args } }));
+                    try c.holds(&s, &proven, at, try c.ts.make(.{ .adt = .{ .def = owner, .args = f.args } }), .unsatisfied_bound);
                 },
-                .assign => |x| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.lhs)], c.expr_ty[@backingInt(x.lhs)]),
-                .repeat => |x| try c.holds(&s, &proven, at, c.expr_ty[@backingInt(x.value)]),
+                .assign => |x| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.lhs)], c.expr_ty[@backingInt(x.lhs)], .unsatisfied_bound),
+                .repeat => |x| try c.holds(&s, &proven, at, c.expr_ty[@backingInt(x.value)], .unsatisfied_bound),
                 .closure => |x| {
                     const own = try c.lambda.get(x.def);
                     const tys = c.ts.items(c.ts.field(own.signature.sig, .sig, .tys));
-                    for (x.params, tys[0..x.params.len]) |p, input| try c.holds(&s, &proven, c.b.pat_origins[@backingInt(p.pat)], input.term());
-                    try c.holds(&s, &proven, at, tys[tys.len - 1].term());
-                    for (own.captures) |cap| if (cap.mode == .by_value) try c.holds(&s, &proven, at, cap.ty);
+                    for (x.params, tys[0..x.params.len]) |p, input| try c.holds(&s, &proven, c.b.pat_origins[@backingInt(p.pat)], input.term(), .unsatisfied_bound);
+                    try c.holds(&s, &proven, at, tys[tys.len - 1].term(), .unsatisfied_bound);
+                    for (own.captures) |cap| if (cap.mode == .by_value) try c.holds(&s, &proven, at, cap.ty, .unsatisfied_bound);
                 },
                 else => {},
             };
@@ -547,18 +572,39 @@ pub fn Context(comptime Q: type) type {
                 _ = try w.visit(try c.table.resolve(l.ty));
             }
         }
-        fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T) !void {
-            switch (c.ts.get(v)) {
-                .prim => |p| if (p != .str) return,
-                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => return,
-                else => {},
-            }
+        /// The function that this names, if it has no body: `items/wf.zig` asks for the size only where one makes the value.
+        fn unproven(c: *C, i: usize) ?@FieldType(t.Resolution, "item") {
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
+            const f = switch (c.resolution[i]) {
+                .item => |f| f,
+                else => return null,
+            };
+            if (c.q.kind(f.def) != .assoc_fn) return null;
+            const node = c.q.node(f.def);
+            return if (node == .item_fn and node.item_fn.body == .none) f else null;
+        }
+        /// Whether a type may lack a known size, by a look at its outside.
+        fn loose(c: *C, v: T) !bool {
+            return switch (c.ts.get(v)) {
+                .prim => |p| p == .str,
+                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure, .arbitrary_int => false,
+                .tuple => |x| x.elems != T.no_args,
+                .adt => |x| if (comptime @hasField(@TypeOf(c.q.*), "db")) try c.q.unsizedTail(x.def) else true,
+                else => true,
+            };
+        }
+        fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T, code: t.Code) !void {
+            if (!try c.loose(v)) return;
             if ((try proven.getOrPut(c.a, v)).found_existing) return;
             const goal = try s.traitGoal(c.q.lang(.sized).?, try c.ts.list(&.{.of(.ty, v)}));
             const result = try s.prove(goal);
             switch (result.status) {
                 .yes => {},
-                .no => return c.report(at, .unsatisfied_bound, goal, result.failed orelse .err),
+                .no => {
+                    if (code == .unsatisfied_bound) return c.report(at, code, goal, result.failed orelse .err);
+                    // `Box<dyn FnOnce()>` calls what it holds where it is.
+                    if (!try c.q.enables(c.b.owner, "unsized_fn_params")) return c.report(at, code, v, .err);
+                },
                 .ambiguous => return error.GapBindingSize,
                 .overflow => return c.report(at, .endless_goal, goal, .err),
             }
@@ -571,10 +617,10 @@ pub fn Context(comptime Q: type) type {
             at: h.Origin,
             pub fn visit(w: *Held, v: T) anyerror!T {
                 switch (w.c.ts.get(v)) {
-                    inline .array, .slice => |x| try w.c.holds(w.s, w.proven, w.at, x.elem),
+                    inline .array, .slice => |x| try w.c.holds(w.s, w.proven, w.at, x.elem, .unsatisfied_bound),
                     .tuple => |x| {
                         const parts = w.c.ts.items(x.elems);
-                        if (parts.len != 0) for (parts[0 .. parts.len - 1]) |before| try w.c.holds(w.s, w.proven, w.at, before.term());
+                        if (parts.len != 0) for (parts[0 .. parts.len - 1]) |before| try w.c.holds(w.s, w.proven, w.at, before.term(), .unsatisfied_bound);
                     },
                     else => {},
                 }
@@ -631,7 +677,9 @@ pub fn Context(comptime Q: type) type {
             c.q.types = c.ts;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
-            c.ty_nodes[i] = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, raw));
+            const plain = try types.fold.erase(c.ts, raw);
+            c.ty_nodes[i] = try @import("opaque.zig").declared(c, plain);
+            if (c.ty_nodes[i] != plain) try c.aliased.append(c.a, .{ .node = id, .ty = plain });
             return raw;
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
@@ -982,7 +1030,9 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             if (adt.kind != .struct_) return error.VariantDefaultFields;
             for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
         },
-        .value => |base| {
+        .value => |base| if (!try c.q.enables(c.b.owner, "type_changing_struct_update")) {
+            _ = try c.expr(base, result);
+        } else {
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
             // `..BitPtr::DANGLING` has parameters that only the result decides.

@@ -323,10 +323,35 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
                     for (try behind(w.ts, w.q, x)) |b| try w.need(b.subject, b.bound);
                     return t;
                 },
-                .fn_ptr, .dynamic => return t,
+                .dynamic => |x| {
+                    if (comptime supers(Q)) for (w.ts.items(x.preds)) |p| switch (w.ts.get(p.term())) {
+                        .exists_trait => |e| try w.object(e.trait, try @import("solve/root.zig").concat(w.ts, &.{.of(.ty, .err)}, w.ts.items(e.args)), x.region),
+                        else => {},
+                    };
+                    return t;
+                },
+                .fn_ptr => return t,
                 else => {},
             }
             return fold.mapChildren(w.ts, t, w);
+        }
+        /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
+        fn object(w: *@This(), tr: Def, args: ty.List, r: Term) anyerror!void {
+            if (w.depth == 128) return error.FoldOverflow;
+            w.depth += 1;
+            defer w.depth -= 1;
+            for (try w.q.superPredicates(tr)) |p| {
+                const said = try fold.subst(w.ts, p, args);
+                switch (w.ts.get(said)) {
+                    .is_trait => |x| if (x.regions == 0 and w.ts.items(x.args)[0].term() == Term.err) try w.object(x.trait, x.args, r),
+                    .outlives_ty => |x| if (x.regions == 0 and x.ty == Term.err) {
+                        // The object's own binder is around `said`.
+                        const bound = (try read(w.ts, said)).bound;
+                        if (w.ts.flags(bound).outer == 0) try w.need(r, bound);
+                    },
+                    else => {},
+                }
+            }
         }
         fn need(w: *@This(), t: Term, r: Term) !void {
             return divide(w.ts, t, r, &w.found);
@@ -340,10 +365,28 @@ fn divide(ts: ty.Types, t: Term, r: Term, found: *Bounds) !void {
         ts: ty.Types,
         r: Term,
         found: *Bounds,
+        /// Inside an object or a fn pointer, whose own lifetimes constrain nothing.
+        within: bool = false,
+        /// A binder is around something that the parts so far do not say.
+        hidden: bool = false,
+        fn put(p: *@This(), x: Term) !void {
+            try p.found.put(p.ts.allocator(), .{ .subject = x, .bound = p.r }, {});
+        }
         pub fn visit(p: *@This(), x: Term) anyerror!Term {
             if (!holds(p.ts, x) or x == Term.re_static or x == p.r) return x;
             switch (p.ts.tag(x)) {
-                .param, .re_param, .re_bound, .re_placeholder, .placeholder, .alias, .dynamic, .fn_ptr => try p.found.put(p.ts.allocator(), .{ .subject = x, .bound = p.r }, {}),
+                .re_bound, .alias => if (p.within and p.ts.flags(x).outer != 0) {
+                    p.hidden = p.hidden or p.ts.tag(x) == .alias;
+                } else try p.put(x),
+                .param, .re_param, .re_placeholder, .placeholder => try p.put(x),
+                .dynamic, .fn_ptr => {
+                    if (p.within) return fold.mapChildren(p.ts, x, p);
+                    p.within = true;
+                    p.hidden = p.ts.flags(x).outer != 0;
+                    _ = try fold.mapChildren(p.ts, x, p);
+                    p.within = false;
+                    if (p.hidden) try p.put(x);
+                },
                 .ct_param, .ct_unevaluated => {},
                 else => return fold.mapChildren(p.ts, x, p),
             }
@@ -356,6 +399,10 @@ fn divide(ts: ty.Types, t: Term, r: Term, found: *Bounds) !void {
 
 fn infers(comptime Q: type) bool {
     return @hasDecl(if (@typeInfo(Q) == .pointer) std.meta.Child(Q) else Q, "inferredOutlives");
+}
+
+fn supers(comptime Q: type) bool {
+    return @hasDecl(if (@typeInfo(Q) == .pointer) std.meta.Child(Q) else Q, "superPredicates");
 }
 
 /// Where the language infers a bound for a type's parameters: it holds a lifetime and something else.

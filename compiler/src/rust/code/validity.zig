@@ -301,7 +301,7 @@ fn Walk(comptime Cache: type) type {
                 .vtable => {
                     const to = try w.address(im, at + 8, t);
                     const target = to.target orelse return w.wrong(t, .not_a_vtable);
-                    const view = w.pool.image(target).vtable orelse return w.wrong(t, .not_a_vtable);
+                    const view = w.pool.view(w.pool.image(target)) orelse return w.wrong(t, .not_a_vtable);
                     if (to.offset != 0) return w.wrong(t, .not_a_vtable);
                     return .{ .table = view };
                 },
@@ -310,14 +310,14 @@ fn Walk(comptime Cache: type) type {
 
         /// Whether the program may write to what an image stands for.
         fn writable(w: *Self, id: ImageId, im: Image) bool {
-            if (im.static or im.external != null) return im.writable;
-            if (im.function != null or im.vtable != null or im.literal) return false;
+            if (im.static or im.is == .external) return im.writable;
+            if (im.is == .function or im.is == .vtable or im.literal) return false;
             return w.owner == .static_mut and @backingInt(id) >= @backingInt(w.first);
         }
 
         /// How far it goes. Null for a symbol that another part of the program places: only its type says.
-        fn reach(im: Image) ?u64 {
-            if (im.external != null) return im.extent;
+        fn reach(w: *const Self, im: Image) ?u64 {
+            if (w.pool.abroad(im)) |foreign| return foreign.extent;
             if (im.static and im.bytes.len == 0) return null;
             return im.bytes.len;
         }
@@ -336,7 +336,7 @@ fn Walk(comptime Cache: type) type {
                 return;
             };
             const target = w.pool.image(id);
-            const code = target.function != null or target.vtable != null;
+            const code = target.is == .function or target.is == .vtable;
             const known = !target.static or target.bytes.len != 0;
             if (!code and known and (to.offset % size.alignment != 0 or target.alignment < size.alignment)) return w.wrong(t, .unaligned);
             if (w.may_dangle) return;
@@ -344,8 +344,8 @@ fn Walk(comptime Cache: type) type {
             // `&mut []` points at memory without a byte.
             if (p.kind != .shared and !can_write and (size.size != 0 or target.bytes.len != 0)) return w.wrong(t, .mutable_to_read_only);
             if (size.size == 0) return;
-            if (reach(target)) |end| if (to.offset > end or size.size > end - to.offset) return w.wrong(t, .dangling);
-            if (target.external != null) return;
+            if (w.reach(target)) |end| if (to.offset > end or size.size > end - to.offset) return w.wrong(t, .dangling);
+            if (target.is == .external) return;
             if (target.static) {
                 // A static has its own check, but only for its own type, and only a constant looks behind the reference.
                 if (w.owner != .constant or can_write) return;
@@ -404,7 +404,7 @@ fn Walk(comptime Cache: type) type {
                 .function => {
                     const to = try w.address(im, at, t);
                     const target = to.target orelse return w.wrong(t, .not_a_function);
-                    if (w.pool.image(target).function == null or to.offset != 0) return w.wrong(t, .not_a_function);
+                    if (w.pool.image(target).function() == null or to.offset != 0) return w.wrong(t, .not_a_function);
                 },
                 .safe => |r| try w.reference(im, at, r, t),
                 .box => |b| {

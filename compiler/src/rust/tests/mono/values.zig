@@ -40,6 +40,7 @@ test "rust.mono every constant and static has a value, used or not" {
         .{ &.{}, "const A: u8 = 254 + 1; static B: u8 = A; const C: &u8 = &A; const D: (u8, bool) = (A, true); const E: fn() -> u8 = f; fn f() -> u8 { 1 }" },
         .{ &.{80}, "const A: u8 = 255 + 1;" },
         .{ &.{80}, "static A: u8 = 1 / 0;" },
+        .{ &.{80}, "#[lang=\"begin_panic\"] #[rustc_do_not_const_check] const fn begin<M>(m: M) -> ! { report() } fn report() -> ! { loop {} } const A: u8 = begin(\"a\");" },
         .{ &.{80}, "const A: &u8 = &(255 + 1);" },
         .{ &.{80}, "const A: usize = [1usize, 2][3];" },
         .{ &.{80}, "const A: () = stop();" },
@@ -195,6 +196,23 @@ test "rust.mono a constant keeps memory it asked for only when it makes it globa
         const a = arena.allocator();
         const source = try std.fmt.allocPrint(a, "const A: {s} = unsafe {{ {s} }};", .{ case[1], case[2] });
         rows.check(expectCodes(a, more, source, if (case[0]) |code| &.{code} else &.{}));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
+}
+
+test "rust.mono a constant takes what the library computes with the C library, and nothing else that is not const" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "impl Copy for f64 {} impl Copy for f32 {} unsafe extern \"C\" { safe fn slow(x: f64) -> f64; } trait Float: Copy { fn cut(self) -> Self; } impl Float for f64 { fn cut(self) -> f64 { slow(self) } } impl Float for f32 { fn cut(self) -> f32 { self } } " ++
+        "#[rustc_intrinsic] #[rustc_do_not_const_check] const fn floor<T: Float>(x: T) -> T { x.cut() } #[rustc_intrinsic] #[rustc_do_not_const_check] const fn fma<T: Float>(x: T, y: T, z: T) -> T { x.cut() } ";
+    for ([_]struct { []const u16, S }{
+        .{ &.{}, "const A: [u8; floor(2.5f64) as usize] = [0; 2]; const B: [u8; fma(2.0f32, 1.5, 1.0) as usize] = [0; 4];" },
+        .{ &.{15}, "const fn f(x: f64) -> f64 { x.cut() }" },
+    }) |case| {
+        rows.check(expectCodes(arena.allocator(), more, case[1], case[0]));
         _ = arena.reset(.retain_capacity);
     }
     try rows.end();

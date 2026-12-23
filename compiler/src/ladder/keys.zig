@@ -16,7 +16,7 @@ const hash = std.hash.Wyhash.hash;
 pub const unexplained = "uses a refused item";
 
 /// What one unit cost on one rung.
-pub const Spent = struct { def: Def, rung: Rung, instructions: u64 };
+pub const Spent = struct { def: Def, rung: Rung, instructions: u64, n: u32 = 1 };
 
 /// The keys of a session's items: kind, name and parent, never a number that depends on other items.
 pub const Keys = struct {
@@ -122,7 +122,7 @@ pub const Keys = struct {
             const slot = try sums.getOrPut(scratch, .{ .def = s.def, .rung = s.rung });
             if (!slot.found_existing) slot.value_ptr.* = .{};
             slot.value_ptr.instructions += s.instructions;
-            slot.value_ptr.n += 1;
+            slot.value_ptr.n += s.n;
         }
         // The map's own sort inserts one by one, which is quadratic: 20 s for 100,000 functions.
         const order = try scratch.alloc(u32, sums.count());
