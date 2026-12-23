@@ -14,24 +14,36 @@ const Line = struct {
     file: S,
     spot: ?names.Spot,
 
-    fn before(_: void, x: Line, y: Line) bool {
-        switch (std.mem.order(u8, x.file, y.file)) {
-            .lt => return true,
-            .gt => return false,
-            .eq => {},
-        }
-        const a = if (x.spot) |s| s.offset else 0;
-        const b = if (y.spot) |s| s.offset else 0;
-        if (a != b) return a < b;
-        const left = @backingInt(std.meta.activeTag(x.fault.cause));
-        const right = @backingInt(std.meta.activeTag(y.fault.cause));
-        if (left != right) return left < right;
-        return std.mem.lessThan(u8, x.fault.reason, y.fault.reason);
+    /// Which cause it is, and where.
+    fn order(x: Line, y: Line) std.math.Order {
+        const file = std.mem.order(u8, x.file, y.file);
+        if (file != .eq) return file;
+        const place = std.math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
+        if (place != .eq) return place;
+        const cause = std.math.order(@backingInt(std.meta.activeTag(x.fault.cause)), @backingInt(std.meta.activeTag(y.fault.cause)));
+        return if (cause != .eq) cause else std.mem.order(u8, x.fault.reason, y.fault.reason);
     }
 
-    /// The same source can be built twice, as a dependency and for a build script.
+    /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
+    fn before(_: void, x: Line, y: Line) bool {
+        const first = x.order(y);
+        if (first != .eq) return first == .lt;
+        for ([_][2]S{ .{ x.fault.left, y.fault.left }, .{ x.fault.right, y.fault.right } }) |two| {
+            // The shortest type says it best.
+            if (two[0].len != two[1].len) return two[0].len < two[1].len;
+            const text = std.mem.order(u8, two[0], two[1]);
+            if (text != .eq) return text == .lt;
+        }
+        const codes = std.mem.order(u16, x.fault.codes, y.fault.codes);
+        if (codes != .eq) return codes == .lt;
+        const a = x.spot orelse return false;
+        const b = y.spot orelse return false;
+        return if (a.len != b.len) a.len < b.len else !a.expanded and b.expanded;
+    }
+
+    /// The same source can be built twice, as a dependency and for a build script, and a macro can make one fault often.
     fn same(x: Line, y: Line) bool {
-        return !before({}, x, y) and !before({}, y, x);
+        return x.order(y) == .eq;
     }
 };
 
@@ -464,5 +476,18 @@ test "project. a bound that does not hold is told with the one that it comes dow
         var w: Io.Writer = .fixed(&buffer);
         try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = row[0], .right = row[1] });
         try std.testing.expectEqualStrings(row[2], w.buffered());
+    }
+}
+
+test "project. of one fault that a macro makes several times the same one is shown in every order" {
+    const types = [_]S{ "&Map<(T1, T2)>", "&Map<(T1,)>", "&Map<(T1, T2, T3)>", "&Map<(T0,)>" };
+    var faults: [types.len]check.Fault = undefined;
+    for (&faults, types) |*f, left| f.* = .{ .cause = .{ .typed = .no_method }, .state = .wrong, .reason = "no_method", .at = null, .left = left };
+    for (0..types.len) |turn| {
+        var lines: [types.len]Line = undefined;
+        for (&lines, 0..) |*line, i| line.* = .{ .fault = &faults[(i + turn) % types.len], .file = "a.rs", .spot = null };
+        const shown = try sorted(&lines);
+        try std.testing.expectEqual(1, shown.len);
+        try std.testing.expectEqualStrings("&Map<(T0,)>", shown[0].fault.left);
     }
 }
