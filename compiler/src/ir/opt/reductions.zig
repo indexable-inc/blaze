@@ -425,15 +425,7 @@ pub fn matchesEmbeddedLoop(f: *const ssa.Function, header: u32, d: *const dom.Do
 pub fn matches(scratch: Allocator, f: *const ssa.Function) Allocator.Error!bool {
     if (match(f) != null) return true;
     if (!hasCandidateLoop(f)) return false;
-    const def_block = try scratch.alloc(u32, f.insts.len);
-    defer scratch.free(def_block);
-    fillDefBlock(f, def_block);
-    var d = try dom.computeDominators(scratch, f);
-    defer d.deinit(scratch);
-    for (d.rpo_order) |h| {
-        if (matchEmbeddedAt(f, h, &d, def_block) != null) return true;
-    }
-    return false;
+    return try findEmbedded(scratch, f, null) != null;
 }
 
 const Emitter = struct {

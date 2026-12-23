@@ -245,7 +245,7 @@ pub const VectorOp = enum(u8) {
     }
     /// Both targets encode these as one instruction.
     pub fn lanewise(self: VectorOp) bool {
-        return @backingInt(self) >= @backingInt(VectorOp.vor128);
+        return @backingInt(self) >= @backingInt(VectorOp.vor128) and @backingInt(self) <= @backingInt(VectorOp.vhigh_u64x2);
     }
     /// Exchanging the two inputs changes the result.
     pub fn ordered(self: VectorOp) bool {
