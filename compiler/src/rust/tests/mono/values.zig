@@ -322,6 +322,14 @@ test "rust.mono a constant inside the types of an item has a value, whatever par
         .{ &.{80}, "struct S<const M: usize = { 0usize - 1 }>;" },
         .{ &.{80}, "struct S<T = [u8; 0usize - 1]>(T);" },
         .{ &.{}, "trait T<X> { fn f(a: [X; 2 + 1]) -> N<{ 2 + 1 }>; } struct S<T, const M: usize = { 2 + 1 }>([T; M]);" },
+        // A constant inside the constant has the same parameters in scope.
+        .{ &.{}, "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }" },
+        .{ &.{119}, "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 - 1 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }" },
+        .{ &.{}, "trait Le { const L: usize; } unsafe trait Me<const L: usize>: Le {} const fn lol(n: usize) -> usize { if n < 56 { 1 } else { 1 + 8 - n / 8 } } unsafe impl Me<{ { lol(8) + 8 } }> for usize {} impl Le for usize { const L: usize = { lol(8) + 8 }; } unsafe impl Me<{ { <usize as Le>::L } }> for bool {} impl Le for bool { const L: usize = { <usize as Le>::L }; }" },
+        // A borrow in the constant of a header does not ask for the header.
+        .{ &.{}, "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { ln(&Us::MAX.tb()) + ln(&[0; 8]) } }> for Us {}" },
+        .{ &.{}, "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { l8(&Us(9).tb()) } }> for Us {}" },
+        .{ &.{80}, "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { l8(&Us(9).tb()) - 9 } }> for Us {}" },
         // An alias is not evaluated, but its types have to be right.
         .{ &.{}, "type A = [u8; 0usize - 1]; type B<T = [u8; 0usize - 1]> = T;" },
         .{ &.{308}, "type A = [u8; { let x: u8 = 1u16; 1 }];" },

@@ -79,7 +79,7 @@ pub fn clauses(c: anytype, of: Def) !T {
 
 /// A constant inside a type names no parameter, so it does not get the bounds around it either. One in a where clause
 /// would need its own value to know them.
-fn alone(q: anytype, d: Def) !bool {
+pub fn alone(q: anytype, d: Def) !bool {
     if (comptime !@hasField(@TypeOf(q.*), "db")) return false;
     if (q.kind(d) != .anon_const) return false;
     return switch (q.column(d, .const_context)) {
@@ -629,14 +629,11 @@ pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
     return demands(c, at, def, args, true);
 }
 
-/// `T: [const] Tr` binds whoever calls the function. Its name can be a value in a constant without it.
-pub fn named(c: anytype, at: Expr, def: Def, args: T) !void {
-    return demands(c, at, def, args, false);
-}
-
-fn calledConst(c: anytype, at: Expr, def: Def, args: T) !void {
+/// What `demands` left out when the function was named.
+fn calledConst(c: anytype, at: Expr, def: Def, args: T) anyerror!void {
     if (comptime !@hasField(@TypeOf(c.*), "const_context")) return;
     if (c.const_context == .not) return;
+    if (c.q.kind(def) == .assoc_fn) try calledConst(c, at, c.q.parent(def) orelse return error.AssociatedParent, args);
     for (try c.q.predicates(def)) |pred| {
         var k = c.ts.get(pred);
         if (k != .is_trait or k.is_trait.constness != .maybe) continue;
@@ -645,7 +642,8 @@ fn calledConst(c: anytype, at: Expr, def: Def, args: T) !void {
     }
 }
 
-fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
+/// `T: [const] Tr` binds whoever calls the function. Its name can be a value in a constant without it.
+pub fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
     for (try c.q.predicates(def), 0..) |pred, i| {
         if (outlives.is(c.ts, pred)) {
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .{ .predicate = @intCast(i) }, .args = args });

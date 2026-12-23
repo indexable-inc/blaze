@@ -45,7 +45,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
         },
         .expr_closure => |f| {
             c.regions = f.binder.len;
-            c.binder = f.binder;
+            c.binder = .of(q, d, f.binder);
             // What the source leaves out, the body around the closure infers.
             const tr = &q.source(d).tree;
             if (f.ret == .none or tr.inferred(f.ret)) return (try q.callable(d)).signature;
@@ -66,7 +66,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
 
 pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     const f = q.source(d).tree.as(.ty_fn, n);
-    var nested = Context{ .regions = f.binder.len, .binder = f.binder, .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .shut = true };
+    var nested = Context{ .regions = f.binder.len, .binder = .of(q, d, f.binder), .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .shut = true };
     const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret);
     const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
     try constrained.check(q, d, .pointer, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
@@ -181,6 +181,11 @@ pub const Closure = query.Closure;
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     const above = q.db.above orelse return q.fail(owner, "body source unavailable");
     return above.closures(q, owner);
+}
+
+pub fn opaques(q: anytype, d: Def) Error![]const Def {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.opaques(q, d);
 }
 
 pub fn checked(q: anytype, d: Def) Error!query.Stored {

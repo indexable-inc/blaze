@@ -31,7 +31,7 @@ const S = []const u8;
 pub const Key = verdicts.Key;
 
 /// `keeps` and `constant` follow from these.
-pub const Topic = enum(u3) { checked, graph, graph_in_const, revealed, closures, held };
+pub const Topic = enum(u3) { checked, graph, graph_in_const, revealed, closures, opaques, held };
 
 /// One answer about one item of a crate.
 pub const What = packed struct(u32) {
@@ -258,6 +258,7 @@ pub const Watch = struct {
         .checked = &checked,
         .graph = &graph,
         .closures = &closures,
+        .opaques = &opaques,
         .held = &held,
         .revealed = &revealed,
         .constant = real.constant,
@@ -290,6 +291,11 @@ pub const Watch = struct {
     fn closures(q: *Worker, d: Def) query.Error![]const query.Closure {
         const out = real.closures(q, d) catch |err| return refuse(q, d, .closures, err);
         try note(q, d, .closures, out);
+        return out;
+    }
+    fn opaques(q: *Worker, d: Def) query.Error![]const Def {
+        const out = real.opaques(q, d) catch |err| return refuse(q, d, .opaques, err);
+        try note(q, d, .opaques, out);
         return out;
     }
     fn held(q: *Worker, d: Def) query.Error![]const query.Held {
@@ -494,6 +500,7 @@ pub const Watch = struct {
             .graph_in_const => errorOf(q.graphInConst(d)),
             .revealed => errorOf(q.revealed(d)),
             .closures => errorOf(q.closures(d)),
+            .opaques => errorOf(q.opaques(d)),
             .held => errorOf(q.suspended(d)),
         };
         if (refused) |err| if (err == error.OutOfMemory) return error.OutOfMemory;

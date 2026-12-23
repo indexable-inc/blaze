@@ -506,7 +506,7 @@ pub const Bodies = struct {
                     .panics => .panics,
                     .allocates => .allocates,
                     .blocks => .blocks,
-                    .files, .network, .clock, .environment, .process, .random => .reaches,
+                    .files, .network, .clock, .environment, .process, .random, .abort => .reaches,
                 };
                 if (!known and name == .reaches and r.perhaps == effects.all & ~r.yes) {
                     // One line says that it could be anything.

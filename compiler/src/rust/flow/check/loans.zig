@@ -1752,6 +1752,15 @@ fn Analysis(comptime Q: type) type {
             if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());
             return proof;
         }
+
+        /// The proof of a body that `prove` need not check. Where asked, the full check has to find the same.
+        fn shortcut(s: *S) !Proof {
+            if (!@import("builtin").is_test and second == null) return .{};
+            const same = if (s.run()) |p| p.held and p.fault == null and p.loans == .accepted else |_| false;
+            _ = seconds.fetchAdd(1, .monotonic);
+            if (second) |fd| _ = std.c.write(fd, if (same) "." else "X", 1);
+            return if (same) .{} else error.ShortcutDiffers;
+        }
     };
 }
 
@@ -1800,5 +1809,72 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
     if (facts.paid == null) for (b.locals) |l| {
         if (!try s.c.quiet(l.ty)) break;
     } else return .{};
+    if (facts.paid == null and facts.coroutine == null and try chosen(q, b.owner) and try constantData(q, ts, b) and !try s.lend()) {
+        // Nobody else relates the lifetimes of the promoted constants. Each of them lists them all.
+        for (b.promoted) |x| {
+            if (!try constantData(q, ts, x)) break;
+        } else return s.shortcut();
+    }
     return s.run();
+}
+/// A file that gets a character for each body whose shortcut the full check was asked about. Set: ask. Tests always do.
+pub var second: ?std.c.fd_t = null;
+/// How many bodies that was here.
+pub var seconds: std.atomic.Value(u32) = .init(0);
+
+/// Whether no lifetime around the body is one that it cannot choose, as those of its impl or function are.
+fn chosen(q: anytype, owner: ids.Def) !bool {
+    var next: ?*const @import("../../types/query.zig").Generics = try q.generics(owner);
+    while (next) |of| : (next = of.parent) {
+        if (of.late_regions != 0) return false;
+        for (of.own) |p| if (p.sort == .region) return false;
+    }
+    return true;
+}
+/// Whether the body only puts constants together and nothing in it names a lifetime. `'static` for each lifetime of
+/// such a body solves all that `constrain` would ask, so without a loan nothing can fail, whatever the size of the table.
+fn constantData(q: anytype, ts: ty.Types, b: *const g.Body) !bool {
+    if (b.args != 0 or b.claims.len != 0 or b.written.len != 0 or b.annotations.len != 0 or b.asms.len != 0) return false;
+    for (b.blocks) |x| switch (x.terminator) {
+        .goto, .return_ => {},
+        else => return false,
+    };
+    for (b.locals) |l| if (!free(ts, l.ty)) return false;
+    for (b.statements) |st| switch (st) {
+        .storage_live, .storage_dead => {},
+        .assign => |x| switch (x.value) {
+            .use, .repeat, .ref => {},
+            .cast => |v| if (v.kind != .unsize or !slices(ts, v.ty)) return false,
+            .aggregate => |v| switch (v.kind) {
+                .array, .tuple => {},
+                .adt => |of| for (try q.predicates(of.def)) |p| {
+                    // `for<'a> T: Tr<'a>` asks for more than `'static`.
+                    if (ts.tag(p) != .is_trait or ts.field(p, .is_trait, .trait) != q.lang(.sized)) return false;
+                },
+                else => return false,
+            },
+            else => return false,
+        },
+        else => return false,
+    };
+    var last: ty.Ty = .err;
+    for (b.operands) |op| if (op == .constant) {
+        const c = op.constant;
+        if (c.value == .item and c.value.item.args != ty.List.no_args) return false;
+        if (c.ty == last) continue;
+        if (!free(ts, c.ty) or ts.tag(c.ty) == .fn_def and ts.field(c.ty, .fn_def, .args) != ty.List.no_args) return false;
+        last = c.ty;
+    };
+    return true;
+}
+/// Erased lifetimes are the only ones in `t`, and no binder has any.
+fn free(ts: ty.Types, t: ty.Ty) bool {
+    const f = ts.flags(t);
+    return !(f.has_infer or f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_err or f.has_unevaluated or f.has_via) and f.outer == 0;
+}
+fn slices(ts: ty.Types, t: ty.Ty) bool {
+    return switch (ts.get(t)) {
+        inline .ref, .ptr => |x| ts.tag(x.ty) == .slice,
+        else => false,
+    };
 }

@@ -2,6 +2,7 @@
 //! `flow/questions.zig`. Nothing here visits a statement that asks nothing.
 const std = @import("std");
 const cfg = @import("../flow/graph.zig");
+const fold = @import("../types/fold.zig");
 const graphs = @import("../flow/stored.zig");
 const tidy = @import("../flow/drops/tidy.zig");
 const questions = @import("../flow/questions.zig");
@@ -176,9 +177,12 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     return g;
 }
 
-/// A list holds the arguments of an item, which keep their witnesses.
+/// A list holds the arguments of a constant, which keep their witnesses. They may be open: see `Key.complete`.
 fn ask(queue: *Queue, t: T, args: T) !T {
-    return if (queue.ts.tag(t) == .list) queue.concrete(t, args) else queue.represent(t, args);
+    if (queue.ts.tag(t) != .list) return queue.represent(t, args);
+    if (!queue.ts.flags(args).has_param) return queue.concrete(t, args);
+    const given = try fold.forCode(queue.ts, try fold.subst(queue.ts, t, args));
+    return if (queue.ts.flags(given).has_param) given else queue.concrete(given, T.no_args);
 }
 
 /// What ends each of `drops`, null where nothing does.

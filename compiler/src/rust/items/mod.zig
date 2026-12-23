@@ -226,6 +226,7 @@ pub fn Database(comptime Names: type) type {
             graph: *const fn (q: *Worker, d: Def, in_const: bool) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
             held: *const fn (*Worker, Def) Error![]const query.Held,
+            opaques: *const fn (*Worker, Def) Error![]const Def,
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
@@ -442,6 +443,11 @@ pub fn Database(comptime Names: type) type {
             pub fn closures(q: *Q, d: Def) Error![]const @import("signature.zig").Closure {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .closures, @import("signature.zig").closures)).*;
+            }
+            /// The opaque types that the expressions of a body name: all that `flow/endless.zig` asks about other
+            /// bodies. An answer of its own, so that an edit that leaves it as it was does not reach who asked.
+            pub fn opaques(q: *Q, d: Def) Error![]const Def {
+                return (try cache.ask(q, d, .opaques, @import("signature.zig").opaques)).*;
             }
             /// `body/stored.zig` gives it its type.
             pub fn checked(q: *Q, d: Def) Error!*const anyopaque {
@@ -771,11 +777,17 @@ pub fn Database(comptime Names: type) type {
                     // The same checked body supplies closure signatures and
                     // the types inferred for its anonymous constants.
                     var root = owner;
-                    while (q.kind(root) == .closure or q.kind(root) == .anon_const)
+                    // The outermost constant is a body of its own if it is in a type of an item.
+                    var outermost: ?Def = null;
+                    while (q.kind(root) == .closure or q.kind(root) == .anon_const) {
+                        if (q.kind(root) == .anon_const) outermost = root;
                         root = q.parent(root) orelse return q.fail(d, "anonymous constant enclosing body");
+                    }
                     switch (q.kind(root)) {
                         .fn_, .assoc_fn, .const_, .assoc_const, .static, .global_asm => _ = try q.closures(root),
-                        else => {},
+                        else => if (outermost) |body| {
+                            _ = try q.closures(body);
+                        },
                     }
                 }
                 const result = q.expected(d) orelse return q.fail(d, "anonymous constant expected type");
