@@ -382,7 +382,7 @@ impl Io {
 
     /// Whether read-only `Effect::Stamp` (and inline `Effect::Entries` where the platform uses
     /// bulk listings) can run directly on the calling worker thread without taking `runtime.io.world`.
-    pub(crate) fn has_inline_stamp(&self) -> bool {
+    pub fn has_inline_stamp(&self) -> bool {
         if self.is_recording() {
             return false;
         }
@@ -534,7 +534,8 @@ impl Io {
         let cut = driver.sim().is_some_and(blaze_core::sim::Sim::cut_due);
         drop(world);
         if cut {
-            crate::simtest::power_lost(self);
+            self.crash();
+            crate::rt::resume_unwind(alloc::boxed::Box::new(super::Exit { status: blaze_core::sim::KILLED }));
         }
     }
 

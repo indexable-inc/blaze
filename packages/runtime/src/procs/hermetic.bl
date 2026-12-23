@@ -214,8 +214,7 @@ impl RootReader {
                 return Err(Fault::Host { call: "blaze_runtime::fs root io (open /)", code: 5 });
             }
         };
-        let fs = io
-            .need_fs()
+        let fs = crate::fs::Fs::need(&io)
             .map_err(|_| Fault::Host { call: "blaze_runtime::fs root io (missing fs)", code: 5 })?;
         let root = fs.root().read_only();
         slot_guard.0 = false;
@@ -1725,7 +1724,7 @@ pub fn drive<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
 }
 
 /// The capability to run programs hermetically: made from the [`Spawner`] the program's
-/// `main` was granted (`host.spawner()`), and handed down; nothing starts a child without it.
+/// `main` was granted (`crate::procs::Spawner::need(&io)`), and handed down; nothing starts a child without it.
 #[derive(Clone)]
 pub struct Hermetic {
     #[cfg_attr(

@@ -102,7 +102,7 @@ fn publish_bytes_unsynced_emits_single_write_unsynced_effect() {
     use crate::fs::{Content, Durable, FsKind, How};
     let io = world(34, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
     let before = io.disk().expect("sim disk");
     io.record();
     io.asked();
@@ -138,7 +138,7 @@ fn prewarm_and_read_advise_via_runtime_fs() {
     use crate::fs::{Content, Durable, FsOp};
     let io = world(35, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
     dir.publish(&cx, &super::path("old.bin"), Content::bytes(b"old-image"), Durable::No).expect("old");
     dir.publish(&cx, &super::path("new.bin"), Content::bytes(b"new-image"), Durable::No).expect("new");
     let ro = dir.read_only();
@@ -165,7 +165,7 @@ fn preallocate_and_punch_hole_via_runtime_fs() {
     use crate::fs::{Durable, FsKind, FsOp, Unsynced};
     let io = world(36, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
 
     // Preallocate through Dir and File, never shrinking an existing file.
     dir.preallocate(&cx, &super::path("slab.bin"), 8192).expect("dir preallocate");
@@ -213,7 +213,7 @@ fn swap_exchanges_files_and_tracks_dirty_and_stale_flushed() {
     use crate::fs::{Content, Durable, FsKind, FsOp};
     let io = world(37, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
 
     let flushed_a = dir.publish_synced(&cx, &super::path("a"), Content::bytes(b"alpha-flushed")).expect("pub a").file;
     dir.publish(&cx, &super::path("b"), Content::bytes(b"beta-dirty"), Durable::No).expect("pub b");
@@ -256,7 +256,7 @@ fn write_many_at_gathers_chunks_and_respects_durability_and_quota() {
     use crate::fs::{Durable, FsKind, Unsynced};
     let io = world(38, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &super::path("data")).expect("dir");
     let file = match dir.create(&cx, &super::path("gathered.bin")) {
         Ok(f) => f,
         Err(e) => panic!("create: {e}"),

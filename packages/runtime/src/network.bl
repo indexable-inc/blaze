@@ -10,10 +10,7 @@
 //! `Offers::NAMES`. Ordinary starts use the process's world and run specs require
 //! `--grant <name>=whole`.
 
-use crate::{
-    io::{Io, Missing},
-    net::{Addr, Net},
-};
+use crate::net::{Addr, Net};
 
 /// Every endpoint, to connect to or listen on, until narrowed.
 pub struct Network {
@@ -29,14 +26,6 @@ impl Network {
     /// Listens only on `at`, and connects nowhere.
     pub fn listen_only(&self, at: &Addr) -> Net {
         self.net.listen_only(at)
-    }
-}
-
-impl Io {
-    /// The whole network of this world, or what it does not offer: the one way a `Network` is
-    /// made by its grant.
-    pub fn need_network(&self) -> Result<Network, Missing> {
-        self.need_net().map(|net| Network { net })
     }
 }
 
@@ -80,5 +69,17 @@ mod tests {
         let mut said = std::string::String::new();
         let status = launch_in(&MANIFEST, Some(fd3.as_slice()), Io::sim(1), &mut said, crate::main!(@launch_body reach; web: Network));
         assert_eq!(status, Status::REFUSED, "{said}");
+    }
+}
+
+impl Network {
+    /// Acquire the network capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        Net::of(io).map(|net| Network { net })
+    }
+
+    /// Require the network capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "net" })
     }
 }

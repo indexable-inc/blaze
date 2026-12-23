@@ -60,7 +60,7 @@ fn simulated(manifests: &[bool], top: u8, seed: u64, plant: Plant) -> Io {
 }
 
 fn need_fs(io: &Io) -> Result<Fs, String> {
-    io.need_fs().map_err(|e| format!("harness: {e}"))
+    crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {

@@ -25,7 +25,7 @@ fn handed(io: &Io) -> (String, u64) {
 fn lines_to_a_pipe_are_written_a_buffer_at_a_time() {
     let io = Io::sim(41);
     let cx = super::root(&io);
-    let out = io.out().expect("Io::sim offers out");
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
     let mut expected = String::new();
     for n in 0..1000u32 {
         out.line(&cx, format_args!("line {n:04}")).unwrap();
@@ -49,7 +49,7 @@ fn lines_to_a_terminal_are_written_one_a_line() {
     world.ttys = [Tty::Terminal(None), Tty::NotTerminal];
     let io = Io::simulated(world);
     let cx = super::root(&io);
-    let out = io.out().expect("Io::sim offers out");
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
     let mut expected = String::new();
     for n in 0..1000u32 {
         out.line(&cx, format_args!("line {n:04}")).unwrap();
@@ -69,7 +69,7 @@ fn lines_to_a_terminal_are_written_one_a_line() {
 fn a_text_larger_than_the_buffer_goes_through_whole() {
     let io = Io::sim(43);
     let cx = super::root(&io);
-    let out = io.out().expect("Io::sim offers out");
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
     let big: String = (0..3 * BUFFER).map(|at| char::from(b'a' + u8::try_from(at % 26).expect("remainder below 26"))).collect();
     out.line(&cx, "a").unwrap();
     out.line(&cx, "b").unwrap();
@@ -90,7 +90,7 @@ fn nothing_is_lost_when_main_returns_err() {
     let io = Io::sim(44);
     let mut said = String::new();
     let status = run_in(io.clone(), &mut said, |cx, io| -> Result<(), Error> {
-        let out = io.need_out()?;
+        let out = crate::out::Out::need(&io)?;
         for n in 0..3u32 {
             out.line(cx, n)?;
         }
@@ -110,7 +110,7 @@ fn the_integer_writer_agrees_with_core_fmt() {
     use blaze_text::Writes as _;
     let io = Io::sim(45);
     let cx = super::root(&io);
-    let out = io.out().expect("Io::sim offers out");
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
     let mut expected = String::new();
     fn write_pair(
         out: &crate::out::Out,
