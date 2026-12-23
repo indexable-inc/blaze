@@ -155,8 +155,8 @@ const Caller = struct {
 
     fn run(context: *anyopaque, c: *Crate, calls: []const proc.Call, answers: []proc.Answer) anyerror!void {
         const self: *Caller = @ptrCast(@alignCast(context));
-        if (builtin.os.tag != .macos) {
-            @memset(answers, .{ .gap = "macros only run on macOS" });
+        if (builtin.os.tag == .windows) {
+            @memset(answers, .{ .gap = "macros do not run on Windows" });
             return;
         }
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -797,10 +797,10 @@ test "rust.host a macro call without a program is a gap with its reason" {
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var wide: std.atomic.Value(bool) = .init(false);
     var m: Macros = .{ .wide = &wide, .io = t.io, .home = dir, .worker = "/none", .library = "/none/library", .tools = "", .records = tmp.dir, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const mac = builtin.os.tag == .macos;
-    try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct A;", &.{"A"}, &.{if (mac) "Show: MacroProgramNotCompiled" else "Show: macros only run on macOS"});
+    const here = builtin.os.tag != .windows;
+    try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct A;", &.{"A"}, &.{if (here) "Show: MacroProgramNotCompiled" else "Show: macros do not run on Windows"});
     m.ids = &.{ null, null };
-    try Fixture.check(a, &m, dir, "m::same!{}", &.{}, &.{if (mac) "same: MacroCrateWaitsForBuildScript" else "same: macros only run on macOS"});
+    try Fixture.check(a, &m, dir, "m::same!{}", &.{}, &.{if (here) "same: MacroCrateWaitsForBuildScript" else "same: macros do not run on Windows"});
 }
 
 test "rust.host confined macros answer an ordinary crate, once per input" {

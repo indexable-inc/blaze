@@ -419,8 +419,9 @@ pub const Parts = struct {
         return true;
     }
 };
-const macro_library = "libblaze-macro-host.dylib";
-const parents_name = "libblaze-host-parents.dylib";
+const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
+const macro_library = "libblaze-macro-host" ++ suffix;
+const parents_name = "libblaze-host-parents" ++ suffix;
 
 /// Fills the store. Only the holder of HOME/lock has one.
 pub const Builder = struct {

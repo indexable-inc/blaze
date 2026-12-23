@@ -319,7 +319,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
-        try write(a, io, rest[0], comptime pins.zig_macos.file(), try get(a, io, pins.zig_macos_source, pins.zig_macos.sha256));
+        inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {

@@ -91,7 +91,7 @@ pub const Limits = struct {
             .exited => |code| switch (code) {
                 73 => try std.fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{ l.wall, l.all }),
                 74 => try std.fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
-                75 => "this Mac had no room for more processes or memory",
+                75 => "this machine had no room for more processes or memory",
                 76 => "the limit of 16 processes",
                 78 => try std.fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
                 79 => try std.fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
@@ -172,10 +172,10 @@ pub const Runner = struct {
             const real = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
             if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
-            if (i == 0 and builtin.os.tag == .macos) try args.append(a, try limits.text(a));
+            if (i == 0 and builtin.os.tag != .windows) try args.append(a, try limits.text(a));
         }
         if (self.program) |program| {
-            if (builtin.os.tag != .macos) return error.UnsupportedHostProgram;
+            if (builtin.os.tag == .windows) return error.UnsupportedHostProgram;
             try args.append(a, "+exec");
             if (program.library) |path| {
                 self.diagnostic = path;
@@ -200,7 +200,7 @@ pub const Runner = struct {
         }
         for (env) |v| {
             if (v.name.len == 0 or v.name[0] == '/' or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
-            if (self.program != null and std.mem.startsWith(u8, v.name, "DYLD_")) return error.InvalidScriptVariable;
+            if (self.program != null and (std.mem.startsWith(u8, v.name, "DYLD_") or std.mem.startsWith(u8, v.name, "LD_"))) return error.InvalidScriptVariable;
             try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
         }
         var clean = std.process.Environ.Map.init(a);
@@ -246,6 +246,7 @@ pub const Runner = struct {
         switch (term) {
             .exited => |code| switch (code) {
                 0 => {},
+                67 => return error.HostConfinementUnavailable,
                 71 => return error.HostSupervisorFailed,
                 73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,

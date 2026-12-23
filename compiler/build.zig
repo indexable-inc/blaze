@@ -95,6 +95,13 @@ fn buildBlaze(b: *std.Build) void {
     if (target.result.os.tag == .linux) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = .safe, .strip = true }) });
         user_step.dependOn(&b.addInstallArtifact(worker, .{}).step);
+        const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
+        user_step.dependOn(&b.addInstallArtifact(shim, .{}).step);
+        const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
+        parents.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/linux_shells.c") });
+        user_step.dependOn(&b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } }).step);
+        const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
+        user_step.dependOn(&b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } }).step);
     }
 
     try_.addPassthruArgs();
