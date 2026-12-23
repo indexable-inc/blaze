@@ -922,7 +922,7 @@ pub const Walk = struct {
                 try w.many(p.fields);
                 try w.visit(p.base);
             },
-            .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .invalid => {},
+            .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .expr_row, .invalid => {},
             .expr_builtin => |x| if (try @import("builtin.zig").expression(w.c, w.at, x)) |operand| {
                 w.at = operand;
                 try w.visit(operand.node);

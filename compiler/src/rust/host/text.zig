@@ -10,22 +10,6 @@ const S = []const u8;
 const Literal = @FieldType(b.Tree, "literal");
 const max_depth = 256;
 
-fn numericEnd(src: S) usize {
-    var i: usize = 0;
-    if (src.len > 2 and src[0] == '0' and std.mem.findScalar(u8, "xob", src[1]) != null) {
-        i = 2;
-        while (i < src.len and (src[i] == '_' or std.ascii.isDigit(src[i]) or (src[1] == 'x' and std.ascii.isHex(src[i])))) i += 1;
-        return i;
-    }
-    while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '_' or src[i] == '.')) i += 1;
-    if (i < src.len and (src[i] == 'e' or src[i] == 'E')) {
-        i += 1;
-        if (i < src.len and (src[i] == '+' or src[i] == '-')) i += 1;
-        while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '_')) i += 1;
-    }
-    return i;
-}
-
 pub fn literal(src: S, span: b.Span) !Literal {
     if (src.len == 0) return error.InvalidMacroText;
     const negative = src[0] == '-';
@@ -40,7 +24,7 @@ pub fn literal(src: S, span: b.Span) !Literal {
     switch (t.tag) {
         .int_lit, .float_lit => {
             kind = if (t.tag == .int_lit) .integer else .float;
-            end = numericEnd(token) + @as(usize, @intFromBool(negative));
+            end = @import("../syntax/scale.zig").numericEnd(token) + @as(usize, @intFromBool(negative));
             tail = end;
         },
         .char_lit, .byte_lit, .str_lit, .c_str_lit, .byte_str_lit, .raw_str_lit, .raw_c_str_lit, .raw_byte_str_lit => {

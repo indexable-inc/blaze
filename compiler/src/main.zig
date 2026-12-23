@@ -3,6 +3,7 @@ const eq = @import("fast/command.zig").eq;
 const diagnose = @import("fast/command.zig").diagnose;
 const commands = @import("project/commands.zig");
 const older = @import("cli/older.zig");
+const eval_cmd = @import("cli/eval_cmd.zig");
 const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
 
@@ -79,6 +80,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
         return commands.build(io, o, stderr);
     }
+    if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stderr);
     if (eq(cmd, "run")) {
         const end = beforeArguments(args);
         const o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: blaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]", .{});
@@ -96,7 +98,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(init.gpa, io, args, stdout);
-    for ([_]Bytes{ "repl", "eval", "mcp", "climb" }) |name| if (eq(cmd, name)) {
+    for ([_]Bytes{ "repl", "mcp", "climb" }) |name| if (eq(cmd, name)) {
         try stderr.print("blaze {s}: not supported by the new compiler yet\n", .{cmd});
         return 2;
     };
@@ -105,7 +107,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]\nblaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n");
+        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]\n" ++ eval_cmd.usage ++ "\nblaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n");
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});

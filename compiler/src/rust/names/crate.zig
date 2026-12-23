@@ -156,6 +156,8 @@ pub const Crate = struct {
     table: imports.Table,
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
+    /// It declares `blaze_code_of`, which reads the bodies of closures when instances are made.
+    quotes: bool = false,
     bytes: usize = 0,
     /// One of its files has no tree, so what else it seems to lack says nothing.
     lost: bool = false,

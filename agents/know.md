@@ -144,6 +144,11 @@ about: crates/blaze-cli
 seen: 2026-11-26
 Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.
 
+## The homes checker requires a Cargo.toml even for Zig modules
+about: tools/homes.txt compiler
+holds: scripts/src/bin/homes.rs has `root.join(dir).join("Cargo.toml").is_file()`
+For a compiler intrinsic list its consuming crate and put the Zig module path in the last column.
+
 ## Every done extension links to a named Zig test
 about: compiler/src/rust/extensions.md
 holds: compiler/src/rust/extensions.md tests

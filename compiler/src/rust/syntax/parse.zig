@@ -53,6 +53,14 @@ pub const Parser = struct {
     message: []const u8 = undefined,
     current: Tag = .eof,
     depth: u32 = 0,
+    // null outside an argument, true once its own row has been read.
+    row: ?bool = null,
+
+    pub fn setRow(p: *Parser, value: ?bool) ?bool {
+        const saved = p.row;
+        p.row = value;
+        return saved;
+    }
 
     fn read(p: *Parser, entry: en.Entry) Error!t.Index {
         if (p.pos >= p.tokens.tags.len or p.tokens.tags.len > std.math.maxInt(u32) or p.tokens.tags[p.tokens.tags.len - 1] != .eof or p.tokens.tags.len != p.tokens.text.len()) return p.fail("invalid token range");
@@ -200,7 +208,11 @@ pub const Parser = struct {
         return i < p.tokens.tags.len and p.tokens.tags[i] != .raw_ident and p.tokens.text.at(i) == comptime symbols.known(s);
     }
     pub fn ident(p: *const Parser) bool {
-        return p.tag() != .kw_try and p.tag() != .kw_gen and toks.isIdentLike(p.tag());
+        return p.identAt(0);
+    }
+    pub fn identAt(p: *const Parser, offset: u32) bool {
+        const k = p.peek(offset);
+        return k != .kw_try and k != .kw_gen and toks.isIdentLike(k);
     }
     pub fn name(p: *Parser) Error!t.Token {
         if (!p.ident()) return p.fail("expected identifier");

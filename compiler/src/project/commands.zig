@@ -512,6 +512,8 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
+    /// Use the same read-only defaults as a fetched package for generated code.
+    restricted: bool = false,
     build: BuildOptions,
     net: bool = false,
     read: []const S = &.{},
@@ -562,7 +564,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     var o = given.build;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
-    const others = try fetched(a, io, &o, w);
+    const others = (try fetched(a, io, &o, w)) or given.restricted;
     const lease = try pool.acquirePool(io, try threads());
     // `keep` uses it too.
     defer lease.release();

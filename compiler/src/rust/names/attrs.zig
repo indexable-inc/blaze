@@ -363,6 +363,8 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         }
         return;
     }
+    if (word == known("rustc_intrinsic") and t.tag(place.node) == .item_fn and
+        (at.buffer != place.buffer or eq(v.word(@backingInt(t.as(.item_fn, place.node).name)), "blaze_code_of"))) c.quotes = true;
     // What follows relies on it.
     if (@import("shapes.zig").check(v, name, start, end)) |code| return c.fault(at, code, name);
     const transparency = word == known("rustc_macro_transparency");
