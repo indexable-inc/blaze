@@ -1,0 +1,316 @@
+//! State joins. A replica publishes inflationary changes and may receive the
+//! same snapshot in any order. A replica id belongs to one sequential writer.
+//! Allocate a fresh one when forking or restoring an older backup.
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![forbid(unsafe_code)]
+
+pub trait Merge: Clone + PartialEq {
+    fn merge(&mut self, other: &Self);
+
+    fn joined(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        out.merge(other);
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Law {
+    Order,
+    Grouping,
+    Repetition,
+}
+
+/// Executable claims for a simulator. Keep the first failing triple.
+pub fn laws<T: Merge>(a: &T, b: &T, c: &T) -> Result<(), Law> {
+    if a.joined(b) != b.joined(a) { return Err(Law::Order); }
+    if a.joined(b).joined(c) != a.joined(&b.joined(c)) { return Err(Law::Grouping); }
+    if a.joined(a) != *a { return Err(Law::Repetition); }
+    Ok(())
+}
+
+/// A lower bound in the join order is preserved by every subsequent join.
+/// Arbitrary predicates still require contact, even when local checks pass.
+pub enum Claim<T> {
+    Includes(T),
+    Check(fn(&T) -> bool),
+}
+
+impl<T: Merge> Claim<T> {
+    pub fn holds(&self, value: &T) -> bool {
+        match self {
+            Self::Includes(floor) => value.joined(floor) == *value,
+            Self::Check(test) => test(value),
+        }
+    }
+}
+
+/// Ask before running, once per written type. Plain values have no Merge
+/// implementation. Always check the resulting state against the claims too.
+pub fn may_land_without_contact<T: Merge>(claims: &[Claim<T>]) -> bool {
+    claims.iter().all(|claim| matches!(claim, Claim::Includes(_)))
+}
+
+/// Lamport time, then writer id. Advance past every observed tick before
+/// writing. Never reuse a pair, even after restart. No wall clock is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stamp {
+    pub tick: u64,
+    pub replica: u64,
+}
+
+/// The transaction history retains the losing write. Keep a Log when
+/// replicas also need to exchange that history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Latest<T> {
+    pub stamp: Stamp,
+    pub value: T,
+}
+
+impl<T: Clone + Ord> Merge for Latest<T> {
+    fn merge(&mut self, other: &Self) {
+        if *other > *self { *self = other.clone(); }
+    }
+}
+
+#[derive(Clone)]
+pub struct Map<K, V, A: core::alloc::Allocator>(own::BTreeMap<K, V, A>);
+
+impl<K: PartialEq, V: PartialEq, A: core::alloc::Allocator> PartialEq for Map<K, V, A> {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+
+impl<K: Ord, V: Merge, A: core::alloc::Allocator> Map<K, V, A> {
+    pub fn new_in(alloc: A) -> Self { Self(own::BTreeMap::new_in(alloc)) }
+
+    pub fn get(&self, key: &K) -> Option<&V> { self.0.get(key) }
+
+    pub fn put(&mut self, key: K, value: V) {
+        if let Some(old) = self.0.get_mut(&key) {
+            old.merge(&value);
+        } else {
+            _ = self.0.insert(key, value);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> { self.0.iter() }
+}
+
+impl<K: Ord + Clone, V: Merge, A: core::alloc::Allocator + Clone> Merge for Map<K, V, A> {
+    fn merge(&mut self, other: &Self) {
+        for (key, value) in other.iter() { self.put(key.clone(), value.clone()); }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Present;
+
+impl Merge for Present {
+    fn merge(&mut self, _other: &Self) {}
+}
+
+pub type Grow<T, A> = Map<T, Present, A>;
+
+impl<T: Ord, A: core::alloc::Allocator> Map<T, Present, A> {
+    pub fn insert(&mut self, value: T) { self.put(value, Present); }
+
+    pub fn contains(&self, value: &T) -> bool { self.get(value).is_some() }
+}
+
+/// Equal messages at different stamps are distinct. Iterate in stamp order.
+pub type Log<T, A> = Grow<Latest<T>, A>;
+
+impl<T: Ord, A: core::alloc::Allocator> Map<Latest<T>, Present, A> {
+    pub fn append(&mut self, stamp: Stamp, value: T) {
+        self.insert(Latest { stamp, value });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Component(u64);
+
+impl Merge for Component {
+    fn merge(&mut self, other: &Self) { self.0 = self.0.max(other.0); }
+}
+
+/// One high water mark per writer. A million increments at one writer
+/// need one row. Even all 2^64 writers at maximum fit in the total.
+pub type Counter<A> = Map<u64, Component, A>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overflow;
+
+impl<A: core::alloc::Allocator> Map<u64, Component, A> {
+    pub fn add(&mut self, replica: u64, amount: u64) -> Result<(), Overflow> {
+        let old = self.get(&replica).map_or(0, |v| v.0);
+        self.put(replica, Component(old.checked_add(amount).ok_or(Overflow)?));
+        Ok(())
+    }
+
+    pub fn total(&self) -> u128 {
+        self.iter().map(|(_, v)| u128::from(v.0)).sum()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Removed(bool);
+
+impl Merge for Removed {
+    fn merge(&mut self, other: &Self) { self.0 |= other.0; }
+}
+
+/// Tombstones survive disconnected replicas. Removing them needs evidence
+/// that all replicas have advanced, including any restorable backups.
+pub type Bag<T, A> = Map<(T, Stamp), Removed, A>;
+
+impl<T: Ord, A: core::alloc::Allocator> Map<(T, Stamp), Removed, A> {
+    pub fn add_item(&mut self, stamp: Stamp, value: T) {
+        self.put((value, stamp), Removed(false));
+    }
+
+    pub fn remove(&mut self, value: &T) {
+        for ((item, _), dead) in self.0.iter_mut() {
+            if item == value { dead.0 = true; }
+        }
+    }
+
+    pub fn visible(&self) -> impl Iterator<Item = (&T, Stamp)> {
+        self.iter().filter_map(|((item, id), dead)| (!dead.0).then_some((item, *id)))
+    }
+}
+
+/// Each character names the character to its left. A deleted character
+/// remains an anchor. Visit newer siblings first so inserting between two
+/// characters puts the new one before the old successor.
+pub type Text<A> = Map<(Option<Stamp>, Stamp, char), Removed, A>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceError {
+    MissingAnchor,
+    ReusedStamp,
+    EarlierThanAnchor,
+}
+
+impl<A: core::alloc::Allocator> Map<(Option<Stamp>, Stamp, char), Removed, A> {
+    pub fn insert_after(&mut self, after: Option<Stamp>, id: Stamp, ch: char) -> Result<(), PlaceError> {
+        if let Some(anchor) = after {
+            if id.tick <= anchor.tick { return Err(PlaceError::EarlierThanAnchor); }
+            if !self.iter().any(|((_, at, _), _)| *at == anchor) {
+                return Err(PlaceError::MissingAnchor);
+            }
+        }
+        if self.iter().any(|((_, at, _), _)| *at == id) { return Err(PlaceError::ReusedStamp); }
+        self.put((after, id, ch), Removed(false));
+        Ok(())
+    }
+
+    pub fn erase(&mut self, id: Stamp) -> Result<(), PlaceError> {
+        for ((_, at, _), dead) in self.0.iter_mut() {
+            if *at == id {
+                dead.0 = true;
+                return Ok(());
+            }
+        }
+        Err(PlaceError::MissingAnchor)
+    }
+
+    pub fn visit<B: core::alloc::Allocator>(&self, alloc: B, mut emit: impl FnMut(Stamp, char)) {
+        let mut stack = own::Vec::new_in(alloc);
+        let mut parent = None;
+        loop {
+            let first = (parent, Stamp { tick: 0, replica: 0 }, char::MIN);
+            let last = (parent, Stamp { tick: u64::MAX, replica: u64::MAX }, char::MAX);
+            for ((_, id, ch), dead) in self.0.range(first..=last) {
+                if Some(*id) > parent {
+                    stack.push((*id, *ch, dead.0));
+                }
+            }
+            let Some((id, ch, dead)) = stack.pop() else { break };
+            if !dead { emit(id, ch); }
+            parent = Some(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const FIRST: crate::Stamp = crate::Stamp { tick: 1, replica: 1 };
+    const SECOND: crate::Stamp = crate::Stamp { tick: 2, replica: 1 };
+    const OTHER: crate::Stamp = crate::Stamp { tick: 2, replica: 2 };
+
+    #[test]
+    fn clocks_that_are_wrong() {
+        let a = crate::Latest { stamp: SECOND, value: 90 };
+        let b = crate::Latest { stamp: OTHER, value: 10 };
+        let c = crate::Latest { stamp: FIRST, value: 100 };
+        for x in [a, b, c] {
+            for y in [a, b, c] {
+                for z in [a, b, c] {
+                    assert_eq!(crate::laws(&x, &y, &z), Ok(()));
+                }
+            }
+        }
+        assert_eq!(crate::Merge::joined(&a, &b), b);
+        let arena = own::Inline::<16384>::new();
+        let mut log = crate::Log::new_in(&arena);
+        log.append(OTHER, 10);
+        log.append(SECOND, 90);
+        assert!(log.iter().map(|(write, _)| write.value).eq([90, 10]));
+    }
+
+    #[test]
+    fn removal_beside_an_edit_of_the_same_thing() {
+        let arena = own::Inline::<16384>::new();
+        let mut left = crate::Text::new_in(&arena);
+        assert_eq!(left.insert_after(None, FIRST, 'A'), Ok(()));
+        let mut right = left.clone();
+        assert_eq!(left.erase(FIRST), Ok(()));
+        assert_eq!(right.insert_after(Some(FIRST), OTHER, 'B'), Ok(()));
+        let joined = crate::Merge::joined(&left, &right);
+        let mut chars = own::Vec::new_in(&arena);
+        joined.visit(&arena, |_, ch| chars.push(ch));
+        assert_eq!(chars.as_slice(), &['B']);
+        assert!(joined == crate::Merge::joined(&right, &left));
+    }
+
+    #[test]
+    fn copy_that_comes_back_after_a_year() {
+        let arena = own::Inline::<16384>::new();
+        let mut bag = crate::Bag::new_in(&arena);
+        bag.add_item(FIRST, 1);
+        let old = bag.clone();
+        bag.remove(&1);
+        crate::Merge::merge(&mut bag, &old);
+        assert_eq!(bag.visible().count(), 0);
+        let mut remote = old.clone();
+        remote.add_item(OTHER, 1);
+        assert_eq!(crate::laws(&old, &remote, &bag), Ok(()));
+        crate::Merge::merge(&mut bag, &remote);
+        assert!(bag.visible().eq([(&1, OTHER)]));
+    }
+
+    #[test]
+    fn history_that_never_gets_shorter() {
+        let arena = own::Inline::<16384>::new();
+        let mut count = crate::Counter::new_in(&arena);
+        for _ in 0..1000 { assert_eq!(count.add(1, 1), Ok(())); }
+        let mut other = count.clone();
+        assert_eq!(other.add(2, 1), Ok(()));
+        assert_eq!(count.add(1, 2), Ok(()));
+        crate::Merge::merge(&mut count, &other);
+        crate::Merge::merge(&mut count, &other);
+        assert_eq!(count.iter().count(), 2);
+        assert_eq!(count.total(), 1003);
+        assert_eq!(count.add(1, u64::MAX), Err(crate::Overflow));
+        assert_eq!(count.total(), 1003);
+        let floor = crate::Claim::Includes(other);
+        assert!(floor.holds(&count));
+        assert!(crate::may_land_without_contact(&[floor]));
+        let limit = crate::Claim::Check(|x: &crate::Counter<&own::Inline<16384>>| x.total() <= 1003);
+        assert!(limit.holds(&count));
+        assert!(!crate::may_land_without_contact(&[limit]));
+    }
+}
