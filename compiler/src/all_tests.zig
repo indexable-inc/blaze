@@ -244,6 +244,7 @@ comptime {
     _ = @import("rust/layout/shapes.zig");
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
+    _ = @import("rust/live_source.zig");
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/effects/symbols.zig");
     _ = @import("rust/mono/glue.zig");
@@ -358,6 +359,7 @@ comptime {
     _ = @import("rust/tests/kept.zig");
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/linear_library.zig");
+    _ = @import("rust/tests/live_session.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/assembly.zig");
     _ = @import("rust/tests/mono/callable.zig");
