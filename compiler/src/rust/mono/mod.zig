@@ -60,6 +60,7 @@ pub const closure_fixture = @embedFile("closure.rs");
 pub const bounds_fixture = @embedFile("bounds.rs");
 pub const virtual_fixture = @embedFile("virtual.rs");
 pub const fixture = @embedFile("entry.rs");
+pub const fixture_items = fixture[0..std.mem.indexOf(u8, fixture, "fn leaf").?];
 pub const reduced = @embedFile("reduced.rs");
 pub const iterator_fixture = @embedFile("iterator.rs");
 pub const intrinsic_fixture = @embedFile("intrinsics.rs");

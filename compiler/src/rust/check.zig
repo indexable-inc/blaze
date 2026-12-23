@@ -860,7 +860,7 @@ fn checkUnderPressure(backing: A) !void {
     var session = try @import("session.zig").Session.init(a, &.{});
     const input = struct {
         fn read(_: A, _: S) !S {
-            return @import("tests/programs.zig").items ++
+            return @import("mono/mod.zig").fixture_items ++
                 \\#[lang="copy"] trait Copy {}
                 \\#[lang="drop"] trait Drop {}
                 \\struct Point { x: i32 }
