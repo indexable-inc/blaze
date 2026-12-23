@@ -148,7 +148,6 @@ fn metadata(a: std.mem.Allocator, queue: anytype, all: members.Members, step: *c
         .value, .payload => return error.MemberConstructor,
         .tag => {
             const d = all.kind.variants[index].def;
-            q.read(d, .shell);
             return .{ .str = q.fact(d, .shell).metadata.items[d.index].variant_tag orelse q.name(d) };
         },
         .index => return number(index),

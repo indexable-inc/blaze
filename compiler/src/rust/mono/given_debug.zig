@@ -88,7 +88,8 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
     const self = try b.local(sig[0].term());
     const fmt = try b.local(formatter);
     const str = try shared(ts, .prim(.str));
-    const helpers = try derive.formatterHelpers(q.fact(method.def, .shell), method.def);
+    // Any inherent impl in the formatter's crate can supply the helpers.
+    const helpers = try derive.formatterHelpers(q.crateSearch(method.def), method.def);
     var cache = [_]?Helper{ null, null };
     const first = if (adt.kind == .enum_) try b.dispatch(self, adt) else null;
     for (adt.variants, 0..) |variant, v| {

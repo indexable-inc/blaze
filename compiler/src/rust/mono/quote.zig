@@ -78,7 +78,7 @@ fn writeQuote(queue: *Queue, t: T) anyerror!Quote {
     const def = if (kind == .closure) kind.closure.def else kind.coroutine_closure.def;
     var owner = def;
     while (queue.q.kind(owner) == .closure) owner = queue.q.parent(owner) orelse return error.GapClosureOwner;
-    queue.q.whole(owner);
+    _ = queue.q.bodySource(owner);
     const kept = try stored.sound(queue.q, owner);
     const body = try kept.open(queue.scratch, .instances);
     const cl = for (body.h.exprs) |n| {

@@ -146,10 +146,10 @@ pub const Dispatch = struct {
         if (self.indexed) return;
         const q = queue.q;
         // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
-        var n = q.db.crates.len;
+        var n = q.db.offsets.len;
         while (n != 0) {
             n -= 1;
-            const crate = q.db.crates[n];
+            const crate = q.db.crates.unkept[n];
             if (!queue.holds(crate)) continue;
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
