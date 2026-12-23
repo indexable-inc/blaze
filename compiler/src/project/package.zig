@@ -65,16 +65,18 @@ pub const Ready = struct {
         const meter = Meter.start(.thread);
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)}) else try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
-        const main = switch (o.goal) {
+        const requested = switch (o.goal) {
             .main => if (o.file != null) try session.mainUnits(a, units, o.dir) else try mainOf(a, units, try graph.chosenDirs(a, cache, o.dir)),
             .items => if (o.file != null) try session.mainUnits(a, units, o.dir) else try itemRoots(a, units, try graph.chosenDirs(a, cache, o.dir), o.member),
-            .targets => blk: {
-                const all = try a.alloc(usize, units.len);
-                for (all, 0..) |*to, i| to.* = i;
-                break :blk all;
-            },
+            .targets => try targetRoots(a, units, o.graph.testing),
         };
-        var plan = try session.Plan.init(a, units, main);
+        var plan = try session.Plan.init(a, units, requested);
+        // Ready.half also needs roots on the host for the macros the tests use.
+        const main = if (o.goal == .targets and o.graph.testing) blk: {
+            var needed: std.ArrayList(usize) = .empty;
+            for (plan.needed, 0..) |yes, i| if (yes) try needed.append(a, i);
+            break :blk needed.items;
+        } else requested;
         if (o.goal == .targets) {
             // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
             plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
@@ -188,6 +190,71 @@ pub const Package = struct {
         return out.items;
     }
 };
+
+/// A library harness defines the library's items itself. Only a dependency edge
+/// should bring in its ordinary copy. Integration tests also start binaries.
+fn targetRoots(a: A, units: []const Unit, testing: bool) ![]const usize {
+    const roots = try a.alloc(usize, units.len);
+    if (testing) {
+        var n: usize = 0;
+        for (units, 0..) |u, i| if (u.harness or u.target.kind == .bin) {
+            roots[n] = i;
+            n += 1;
+        };
+        if (n != 0) return roots[0..n];
+    }
+    // Keep checking packages with no tests before reporting that fact.
+    for (roots, 0..) |*to, i| to.* = i;
+    return roots;
+}
+
+test "rust.check test roots include only the libraries needed by harnesses and integration binaries" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "" });
+    const manifest = "[package]\nname='leaf'\nversion='1.0.0'\nedition='2021'\n";
+    var o: Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
+    o.graph.testing = true;
+    for ([_]bool{ false, true }) |tests| {
+        const data = if (tests) manifest else manifest ++ "[lib]\ntest=false\n";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = data });
+        var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+        const leaf = try Ready.of(a, &cache, null, o);
+        try t.expectEqual(1, leaf.roots.len);
+        try t.expectEqual(tests, leaf.plan.units[leaf.roots[0]].harness);
+        for (leaf.plan.units, leaf.plan.needed) |u, needed| try t.expectEqual(u.harness == tests, needed);
+    }
+
+    try tmp.dir.createDirPath(t.io, "tests");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tests/start.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "fn main() {}" });
+    try tmp.dir.createDirPath(t.io, "derive/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/Cargo.toml", .data = "[package]\nname='derive'\nversion='1.0.0'\n[lib]\nproc-macro=true\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest ++ "[dev-dependencies]\nderive={path='derive'}\n" });
+    o.graph.host = "x86_64-unknown-linux-gnu";
+    o.graph.target = "aarch64-apple-darwin";
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const all = try Ready.of(a, &cache, null, o);
+    const host = try all.half(a, o.graph.host, &.{});
+    try t.expectEqual(1, host.roots.len);
+    try t.expect(host.plan.units[host.roots[0]].target.kind == .proc_macro);
+    var library = false;
+    var binary = false;
+    for (all.roots) |i| {
+        const u = all.plan.units[i];
+        if (u.harness) continue;
+        library = library or u.target.kind == .lib;
+        binary = binary or u.target.kind == .bin;
+    }
+    try t.expect(library and binary);
+}
 
 /// A binary can have its own definitions even in a package with a library.
 fn itemRoots(a: A, units: []const Unit, dirs: []const S, member: ?S) ![]const usize {
