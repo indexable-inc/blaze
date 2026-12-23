@@ -400,6 +400,23 @@ mod tests {
     struct Source(u32);
 
     #[test]
+    fn measured_calls_return_rows_and_reuse_the_answers() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let input = session.wrap("input", Source(0));
+        let first = session.run(|| draw(&input, 9));
+        assert!(matches!(first.value, Ok(Ok(1))));
+        assert!(first.used.0.is_ok());
+        assert_eq!(first.did.events().len(), 1);
+        let again = session.replay(first.did, || draw(&input, 9));
+        assert!(matches!(again.value, Ok(Ok(1))));
+        assert_eq!(draw(&input, 9), Ok(2));
+        let changed = session.replay(again.did, || draw(&input, 4));
+        assert!(matches!(changed.value, Err(super::Failure::Stopped(Stop::Different { at: 0 }))));
+        let failed = super::run(|| panic!("measured panic"));
+        assert!(matches!(failed.value, Err(super::Failure::Panicked(p)) if p.message() == "measured panic"));
+    }
+
+    #[test]
     fn interleaved_reads_lose_an_update_on_every_play() {
         fn increment(s: &Boundary<blaze_sim::Tape>) -> u32 {
             let mut ready = 3;
@@ -533,6 +550,51 @@ mod tests {
             assert_eq!(again.value, run.value);
             let extra = again.recording.play(|| (draw(s, 9), draw(s, 9), draw(s, 9)));
             assert_eq!(extra.value, Err(Stop::Different { at: 2 }));
+        }
+    }
+}
+
+/// In-process calls retain the caller's captures. Only calls on boundaries
+/// belonging to the active recorder appear in the returned recording.
+pub struct Report<V, D> {
+    pub value: Result<V, Failure>,
+    pub used: blaze_meter::Usage,
+    pub did: D,
+}
+
+pub enum Failure {
+    Panicked(crate::test::Caught),
+    Stopped(Stop),
+}
+
+/// Measure a synchronous call without allocating a recording. This includes
+/// panic handling. It neither installs providers nor confines the closure.
+pub fn run<V>(body: impl FnOnce() -> V) -> Report<V, &'static [Event]> {
+    let (value, used) = blaze_meter::measure(|| crate::test::catch(body));
+    Report { value: value.map_err(Failure::Panicked), used: blaze_meter::Usage(used), did: &[] }
+}
+
+fn measured<V>(call: impl FnOnce() -> Run<Result<V, crate::test::Caught>>) -> Report<V, Recording> {
+    let (ran, used) = blaze_meter::measure(call);
+    let value = match ran.value {
+        Ok(answer) => answer.map_err(Failure::Panicked),
+        Err(stop) => Err(Failure::Stopped(stop)),
+    };
+    Report { value, used: blaze_meter::Usage(used), did: ran.recording }
+}
+
+impl Recorder {
+    /// Measure capture including the cost of storing the answers.
+    pub fn run<V>(&self, body: impl FnOnce() -> V) -> Report<V, Recording> {
+        with recorder = self {
+            measured(|| record_test(body))
+        }
+    }
+
+    /// Measure playback with the same boundaries. No provider is consulted.
+    pub fn replay<V>(&self, did: Recording, body: impl FnOnce() -> V) -> Report<V, Recording> {
+        with recorder = self {
+            measured(|| did.play(|| crate::test::catch(body)))
         }
     }
 }
