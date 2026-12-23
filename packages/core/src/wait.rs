@@ -24,7 +24,7 @@
 //!
 //! On macOS a [`Parker`] waits on its word's address too, through the same core
 //! (`wait/macos.rs`: `os_sync_wait_on_address_with_deadline` to an absolute Mach time and
-//! `os_sync_wake_by_address_any`; docs/macos.md).
+//! `os_sync_wake_by_address_any`).
 //!
 //! A wait on a word other processes map too ([`wait_shared`], [`wake_shared`]: the shared
 //! ledger's file, [`crate::shared`]) is the same futex or address wait without its private
@@ -240,7 +240,7 @@ pub fn until<T>(
     deadline: Option<Deadline>,
     once: impl FnMut(Option<Duration>) -> std::io::Result<Once<T>>,
 ) -> Result<Waited<T>, WaitError> {
-    // The wait-for graph's row for this wait (docs/plan/design/named-locks.md): what this
+    // The wait-for graph's row for this wait: what this
     // thread is blocked on, so a convoy whose head sits in a kernel wait names it.
     let probe = crate::lock::installed();
     let registered = probe.map(|probe| {

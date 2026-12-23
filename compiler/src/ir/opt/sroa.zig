@@ -2,7 +2,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bits = @import("../../l1_frontier.zig").DenseBitset;
-const dom = @import("dom.zig");
+const Memory = @import("memory_ssa.zig");
 const Allocator = std.mem.Allocator;
 const Inst = ssa.Inst;
 const Function = ssa.Function;
@@ -29,40 +29,6 @@ fn directSlots(a: Allocator, f: *Function) !Bits {
 
 const accessWidth = ssa.Op.accessWidth;
 const isStore = ssa.Op.isStore;
-
-// One lookup per touched word, including both halves of unaligned accesses.
-// unique is the only writer in the whole function, latest is block-local.
-const Word = struct {
-    unique: [8]Id = @splat(NONE),
-    latest: [8]Id = @splat(NONE),
-    block: Id = NONE,
-};
-const Table = std.AutoHashMapUnmanaged(u64, Word);
-fn key(slot: Id, off: u32) u64 {
-    return (@as(u64, slot) << 32) | (off >> 3);
-}
-
-fn record(a: Allocator, table: *Table, inst: Inst, i: Id, block: Id, comptime global: bool) !void {
-    var off = inst.aux;
-    const end = off + accessWidth(inst.op);
-    while (off < end) {
-        const entry = try table.getOrPut(a, key(inst.lhs, off));
-        const word = entry.value_ptr;
-        if (!entry.found_existing) word.* = .{};
-        const start = off & 7;
-        const count = @min(8 - start, end - off);
-        if (global) {
-            for (word.unique[start..][0..count]) |*v| v.* = if (v.* == NONE) i else 0;
-        } else {
-            if (word.block != block) {
-                word.latest = @splat(NONE);
-                word.block = block;
-            }
-            @memset(word.latest[start..][0..count], i);
-        }
-        off += count;
-    }
-}
 
 fn smallConst(f: *Function, id: Id) bool {
     return f.insts.items(.op)[id] == .const_u64 and f.constValueAt(id) <= 255;
@@ -103,12 +69,13 @@ const Plan = struct {
         return p.binary(op, lhs, try p.emit(Inst.makeConst(.u64, value)));
     }
 
-    fn apply(p: *Plan, a: Allocator, f: *Function) !void {
+    fn apply(p: *Plan, a: Allocator, f: *Function, memory: ?*Memory) !void {
         const map = try p.a.alloc(Id, p.base + p.code.items.len);
         defer p.a.free(map);
         const len = map.len - p.edits.items.len;
         var out: std.MultiArrayList(Inst) = .{};
         try out.setCapacity(a, len);
+        if (memory) |m| _ = m.discard();
         var prev: usize = 0;
         var generated: usize = 0;
         for (p.edits.items) |edit| {
@@ -155,24 +122,10 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
     }
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs)) |op, ptr| {
-        if ((op == .load8 or op == .load16 or op == .load32 or op == .load64) and local.get(ptr)) break;
-    } else return promoted;
-
-    var table: Table = .empty;
-    defer table.deinit(scratch);
-    const writer_blocks = try scratch.alloc(Id, ops.len);
-    defer scratch.free(writer_blocks);
-    if (f.blocks.items.len > 1) {
-        for (f.blocks.items, 0..) |blk, b| {
-            for (blk.inst_start..blk.inst_end) |i| {
-                if (!isStore(ops[i]) or !local.get(f.insts.items(.lhs)[i])) continue;
-                writer_blocks[i] = @intCast(b);
-                try record(scratch, &table, f.insts.get(i), @intCast(i), @intCast(b), true);
-            }
-        }
-    }
-    var dominance: ?dom.DomInfo = null;
-    defer if (dominance) |*d| d.deinit(scratch);
+        if (op.accessWidth() != 0 and !op.isStore() and local.get(ptr)) break;
+    } else return Memory.sweep(f, local, null) or promoted;
+    var memory = try Memory.init(scratch, f, local);
+    defer memory.deinit();
     var bytes = try byteFacts(scratch, f);
     defer bytes.deinit(scratch);
     const src = try scratch.alloc(ByteSource, ops.len);
@@ -190,66 +143,58 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
             if (width == 0 or !local.get(f.insts.items(.lhs)[i])) continue;
             const inst = f.insts.get(i);
             if (isStore(inst.op)) {
-                try record(scratch, &table, inst, i, block, false);
+                try memory.record(i, block, false);
                 continue;
             }
-            const off = inst.rhs;
-            var latest: [8]Id = @splat(NONE);
-            var unique: [8]Id = @splat(NONE);
-            var k: u32 = 0;
-            while (k < width) {
-                const lane = (off + k) & 7;
-                const count = @min(width - k, 8 - lane);
-                if (table.getPtr(key(inst.lhs, off + k))) |word| {
-                    if (word.block == block) @memcpy(latest[k..][0..count], word.latest[lane..][0..count]);
-                    @memcpy(unique[k..][0..count], word.unique[lane..][0..count]);
-                }
-                k += count;
-            }
-            if (width == 1 and latest[0] != NONE and ops[latest[0]] == .store64) {
-                const store = f.insts.get(latest[0]);
-                // Snapshot the writer before the slot can be reused.
-                src[i] = .{ .word = store.rhs, .lane = @intCast(off - store.aux) };
-                const shift = (off - store.aux) * 8;
-                const shifted = if (shift == 0) store.rhs else try plan.immediate(.lsr, store.rhs, shift);
-                _ = try plan.immediate(.bit_and, shifted, 255);
-            } else if (width == 8 and allBytes(ops, latest)) {
-                var vals: [8]Id = undefined;
-                for (&vals, latest) |*val, writer| val.* = f.insts.items(.rhs)[writer];
-                if (!try tryPackByteEq64(f, src, vals, &plan) and !try tryPackShrn4(f, src, vals, &plan)) {
-                    var packed_value: Id = NONE;
-                    for (vals, 0..) |val, lane| {
-                        var part = val;
-                        if (!bytes.get(part) and lane != 7) part = try plan.immediate(.bit_and, part, 255);
-                        if (lane != 0) part = try plan.immediate(.shl, part, lane * 8);
-                        packed_value = if (lane == 0) part else try plan.binary(.bit_or, packed_value, part);
-                    }
-                }
-            } else {
-                // Zero is always the entry block marker, never a writer.
-                const writer = unique[0];
-                if (writer == NONE or writer == 0 or accessWidth(ops[writer]) != width or f.insts.items(.aux)[writer] != off) continue;
-                if (!std.mem.allEqual(Id, unique[0..width], writer)) continue;
-                const def = writer_blocks[writer];
-                if (def == block) {
-                    if (writer >= i) continue;
-                } else {
-                    if (dominance == null) dominance = try dom.computeDominators(scratch, f);
-                    if (!dominance.?.dominates(def, block)) continue;
-                }
-                const value = f.insts.items(.rhs)[writer];
-                // A narrow store truncates even when its value is a full register.
-                if (width == 8 or bytes.get(value)) {
-                    _ = try plan.emit(.{ .op = .copy, .ty = inst.ty, .lhs = value });
-                } else {
-                    _ = try plan.immediate(.bit_and, value, if (width == 1) 255 else if (width == 2) 65535 else 0xffffffff);
-                }
+            const writers = memory.read(inst, block);
+            if (!try forwardLoad(f, &plan, src, bytes, i, writers)) {
+                memory.retain(writers);
+                continue;
             }
             try plan.edits.append(scratch, .{ .target = i, .end = plan.code.items.len });
         }
     }
-    if (plan.edits.items.len == 0) return promoted;
-    try plan.apply(a, f);
+    if (plan.edits.items.len == 0) return memory.discard() or promoted;
+    try plan.apply(a, f, &memory);
+    return true;
+}
+
+fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id, latest: [8]Id) !bool {
+    const ops = f.insts.items(.op);
+    const inst = f.insts.get(i);
+    const width = accessWidth(inst.op);
+    const off = inst.rhs;
+    if (inst.ty != .u64) return false;
+    for (latest[0..width]) |writer| {
+        if (writer == NONE or f.insts.items(.ty)[f.insts.items(.rhs)[writer]] != .u64) return false;
+    }
+    if (width == 8 and allBytes(ops, latest)) {
+        var vals: [8]Id = undefined;
+        for (&vals, latest) |*val, writer| val.* = f.insts.items(.rhs)[writer];
+        if (!try tryPackByteEq64(f, src, vals, plan) and !try tryPackShrn4(f, src, vals, plan)) {
+            var packed_value: Id = NONE;
+            for (vals, 0..) |val, lane| {
+                var part = val;
+                if (!bytes.get(part) and lane != 7) part = try plan.immediate(.bit_and, part, 255);
+                if (lane != 0) part = try plan.immediate(.shl, part, lane * 8);
+                packed_value = if (lane == 0) part else try plan.binary(.bit_or, packed_value, part);
+            }
+        }
+    } else {
+        if (!std.mem.allEqual(Id, latest[0..width], latest[0])) return false;
+        const store = f.insts.get(latest[0]);
+        const shift = (off - store.aux) * 8;
+        if (width == 1 and store.op == .store64) {
+            src[i] = .{ .word = store.rhs, .lane = @intCast(off - store.aux) };
+        }
+        const value = if (shift == 0) store.rhs else try plan.immediate(.lsr, store.rhs, shift);
+        // A narrow store truncates even when its value is a full register.
+        if (width == 8 or (shift == 0 and bytes.get(value))) {
+            _ = try plan.emit(.{ .op = .copy, .ty = inst.ty, .lhs = value });
+        } else {
+            _ = try plan.immediate(.bit_and, value, if (width == 1) 255 else if (width == 2) 65535 else 0xffffffff);
+        }
+    }
     return true;
 }
 
@@ -316,7 +261,7 @@ fn runSwarPacks(a: Allocator, f: *Function, scratch: Allocator) !bool {
         }
     }
     if (plan.edits.items.len == 0) return false;
-    try plan.apply(a, f);
+    try plan.apply(a, f, null);
     return true;
 }
 

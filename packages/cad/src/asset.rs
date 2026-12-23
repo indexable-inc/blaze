@@ -1780,6 +1780,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             (opt, Some(maps), Some(brole), Some(unwrapped.texels_per_metre))
         } else {
             let pbr_prepared = if let Some(pm) = o.pbr_mesh {
+                // Project after decimation and crease shading so edge collapses cannot stretch a texture across a seam.
                 let uv_mode = part.uv_mode.unwrap_or(pm.uv_mode);
                 let uvd = project_uvs(&base_view, ProjectUvOpts { mode: uv_mode, alloc: s, scratch: s })?;
                 let tanned = if pm.compute_tangents {

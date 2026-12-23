@@ -1,25 +1,17 @@
 ---
 status: plan
-summary: Whole-program devirtualization. A final binary's program lists every vtable it makes, so the set of types behind each object type is closed; a `dyn` call with one possible type becomes a direct call, with two to four a vtable compare per type, keyed by the facts each body read. What makes a set closed, the guarantees relied on, vtable identity and keys. Built - the profile-guided half (speculative devirtualization of hot indirect calls in packages/lir). Not built - the closed-world half.
+phase: partial
+built: [compiler/src/ir/opt/devirt.zig]
+summary: "Prove which trait objects a final program can construct before replacing virtual calls."
 date: 2026-11-02
 ---
 # Whole-program devirtualization (devirt)
 
-blaze compiles the whole program, the standard library included. For a final binary it can
-therefore know every concrete type that is ever unsized to a given `dyn Trait`. A call through
-such a `dyn` with one possible type becomes a direct call, which the inliner can then inline.
-With two to four types it becomes a compare of the vtable pointer against each type's vtable,
-each match a direct call.
+## Today
 
-## Built: the profile-guided half
+Extend [address resolution](../../../compiler/src/ir/opt/devirt.zig) with a proof across the whole executable.
 
-`speculative_devirt` (`packages/lir/src/simplify/devirt.rs`) rewrites an indirect call
-(`Op::CallIndirect`, a `dyn` method or a function pointer) whose profile (`BPG1`) shows one
-dominant target (at least `min_devirt_hit_percent`, default 80) into a guarded direct call with
-the indirect call kept on the cold path. The whole-module LTO pass (`packages/lir/src/lto.rs`)
-runs it before its call-graph condensation, so the new direct edges are inlined bottom-up.
-
-## Not built: the closed-world half
+## Collect possible targets
 
 - **Facts, in the walk.** Every walked body records each vtable its code makes (the one maker
   of vtables), each upcast between principals (dyn to dyn), and each object type a signature at
@@ -32,7 +24,7 @@ runs it before its call-graph condensation, so the new direct edges are inlined 
 - **The pass**, before and after inlining (the run after catches a `Box<dyn Fn>` call, which is
   a `dyn` call only once `<Box<F> as Fn>::call` is inlined): closed with one type, a direct call;
   closed with two to four, a compare per type, each a direct call, with the `dyn` call kept last;
-  open with a profile, the hottest type compared first (the built half); anything else stays
+  open with a profile, the hottest type compared first; anything else stays
   virtual, with a `kept` event saying why. A type whose impl the body's crate cannot see, a
   `#[track_caller]` method behind a declaration without it, and a method a downstream impl may
   specialize are left to the `dyn` call.
@@ -84,7 +76,7 @@ method twice. So the `dyn` call stays as the last arm even for a closed set, and
 image it is never taken. Making vtables unique everywhere would let a closed two-to-four set
 drop it.
 
-## Keys (rule 18)
+## Keys
 
 - The world is an input of the key of every body that takes it, and of nothing else: library
   bodies never take a world, so they stay one for every program. One rule says which body takes

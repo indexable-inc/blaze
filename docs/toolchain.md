@@ -1,48 +1,28 @@
 ---
 status: current
-summary: "blaze's own pinned nightly: what it is, how it is fetched and checked, and how its pin moves."
+summary: "Why every project uses one Rust library pin and how to update it."
 ---
-# blaze's own toolchain
+# Why one toolchain
 
-Each [release](release.md#what-an-archive-holds) ships one compiler. Run `blaze toolchain` to see the
-digest of the standard library it expects. Both `blaze toolchain` and `blaze warm-toolchain` work
-offline. The first command that needs a missing input fetches it.
+Blaze compiles your code and the standard library itself. Following every project's
+Rust pin would mean checking type layout, calling conventions, symbol names and
+the test harness against every release. Instead, each Blaze release targets one
+revision of Rust's library.
 
-## Why one toolchain, and why blaze's
-
-blaze compiles your code and the standard library itself. It needs to know how the pinned Rust nightly
-lays out types, calls functions, names symbols and runs tests. Following each project's pin would
-mean knowing and checking those facts for every release.
-
-## What it is today
-
-The standard library comes from Rust nightly 2026-10-27. The release tool reads the URL and SHA-256
-of `rust-src` from the `UPSTREAM` entry in [library.patch](../compiler/library.patch). It checks
-the download, applies the patch and packs the result. Build scripts that compile C use a pinned
-copy of Zig on macOS and Linux.
-
-[The pins](../compiler/src/store/pins.zig) give the SHA-256 of each archive.
-[The downloader](../compiler/src/project/inputs.zig) checks the bytes before unpacking them and
-only moves a complete directory into place. By default blaze keeps library source under
-`~/.blaze/library/<digest>` and Zig under `~/.blaze/zig/<version>`.
-
-## Moving the pin
-
-When changing nightlies, update the `rust-src` URL and checksum and reapply Blaze's additions to the
-new source. [Rebuild the patch](../compiler/src/store/pins.zig).
-Update both the patch's `DIGEST` and `library_digest` in the pins. From `compiler/`, run
-`zig build release -- library library.patch zig-out/native`. If the archive checksum changes,
-review the inputs, update `library.sha256` and rerun the command.
-
-The repository's Rust tools still have separate pins in [tools/pins](../tools/pins/README.md).
-Changing those alone has no effect on the published library.
+Even a build script's compiler probe must get its answer from Blaze. Using an
+object or metadata from a previous rustc run would make the build depend on
+a second compiler just as surely as invoking it directly.
 
 ## What it means for a project
 
-blaze ignores `rust-toolchain`, `rust-toolchain.toml`, rustup overrides and `RUSTUP_TOOLCHAIN`.
-A project that relies on a library item newer than the pin or a feature that nightly removed may
-fail. Keep testing with the project's own Rust toolchain in CI.
+Blaze ignores rustup overrides and both forms of the Rust toolchain file.
+A project can fail if it needs a newer library item or a feature that nightly
+removed. Keep testing with the project's own Rust toolchain in CI.
 
-## No rustc
+## Moving the pin
 
-blaze compiles Rust itself ([no-rustc.md](no-rustc.md)). Installing it leaves your Rust installation alone.
+Update the Rust source URL and checksum in [the patch](../compiler/library.patch).
+Reapply Blaze's additions to the new source and [rebuild the patch](../compiler/src/store/pins.zig).
+From `compiler/`, run `zig build release -- library library.patch zig-out/native`.
+If the archive checksum changes, review the inputs, update `library.sha256`
+in [the pins](../compiler/src/store/pins.zig) and rerun the command.

@@ -13,7 +13,6 @@
 //!
 //! Safe code only: reading mapped, untrusted bytes in place stays behind the check-then-view
 //! rule of docs/plan/design/unsafe.md, and this never makes a view the checks don't cover.
-//! docs/plan/design/bottom.md section 13 gives the bound.
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 

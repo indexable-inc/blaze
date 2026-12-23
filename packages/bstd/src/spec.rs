@@ -1,4 +1,4 @@
-//! The run spec (docs/plan/design/run.md, "What a program is given"): the one value that
+//! The run spec: the one value that
 //! says everything a started program is given. It is std.md's sandbox spec ("Sandboxes: the
 //! one way to run a program"), so there is one such type: [`RunSpec`].
 //!
@@ -9,7 +9,7 @@
 //! | `env` | every environment variable by name and value: nothing else is in the program's [`crate::env::Env`] |
 //! | `dir` | the directory it is started in, absolute: the root its file names are beneath, and the one every folder grant is relative to |
 //! | `grants` | by name, each a [`Scope`] (a folder with rights, a network endpoint, named variables, or one whole capability: never everything, D104), its [`Provider`] and its [`Layers`] when they differ from the run's |
-//! | `provider`, `layers` | the run-wide defaults of both (run.md, "How a run is held") |
+//! | `provider`, `layers` | the run-wide defaults of both |
 //! | `seed` | what a fake provider's world is seeded from |
 //! | `limits` | memory (bytes) and time (milliseconds), each or none |
 //! | `streams` | where standard input, output and error go |
@@ -132,7 +132,7 @@ impl<A: Allocator> Scope<A> {
     }
 }
 
-/// What answers a grant's effects (run.md, "How a run is held").
+/// What answers a grant's effects.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Provider {
     /// The machine: `blaze run`.
@@ -167,7 +167,7 @@ impl Provider {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Layers(u8);
 
-/// One layer around a provider (run.md, "How a run is held").
+/// One layer around a provider.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Layer {
     /// Every effect and its answer written down: `--record`.

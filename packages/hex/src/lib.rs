@@ -1,6 +1,6 @@
 //! Hexadecimal (RFC 4648 section 8), the one implementation: digests, keys, record names and
 //! tokens written as text and read back. It replaces bstd's `hex` module, blaze-format's `hex`
-//! module and the private copies (`tools/homes.txt` names this crate the home).
+//! module and the private copies (`compiler/tools/dev/homes.txt` names this crate the home).
 //!
 //! Encoding is lowercase unless the name says `upper`, two digits a byte, high nibble first:
 //!

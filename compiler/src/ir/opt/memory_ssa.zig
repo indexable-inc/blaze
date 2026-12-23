@@ -1,0 +1,160 @@
+//! Sparse memory versions for private stack slots. Each byte is an alias
+//! class. A block entry is an implicit memory phi over predecessor exits.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Allocator = std.mem.Allocator;
+const Id = ssa.ValueId;
+const NONE = ssa.NONE;
+const Memory = @This();
+
+const Key = struct { block: Id, slot: Id, word: u32 };
+const Word = struct {
+    exit: [8]Id = @splat(NONE),
+    cursor: [8]Id = @splat(NONE),
+};
+const Visit = struct { block: Id, seen: u64 = 0 };
+
+a: Allocator,
+f: *ssa.Function,
+local: Bits,
+words: std.AutoHashMapUnmanaged(Key, Word) = .empty,
+visits: []Visit,
+live: Bits,
+fuel: usize,
+epoch: u64 = 0,
+
+/// Caller proved every access direct and in bounds and the address unobserved.
+pub fn init(a: Allocator, f: *ssa.Function, local: Bits) !Memory {
+    const visits = try a.alloc(Visit, f.blocks.items.len);
+    errdefer a.free(visits);
+    @memset(visits, .{ .block = undefined });
+    var m: Memory = .{
+        .a = a,
+        .f = f,
+        .local = local,
+        .visits = visits,
+        .live = try Bits.init(a, f.insts.len),
+        .fuel = 32 * (f.insts.len + f.block_preds.items.len),
+    };
+    errdefer m.live.deinit(a);
+    errdefer m.words.deinit(a);
+    if (f.block_preds.items.len != 0) {
+        for (f.blocks.items, 0..) |blk, block| {
+            for (blk.inst_start..blk.inst_end) |i| {
+                if (!f.insts.items(.op)[i].isStore() or !local.get(f.insts.items(.lhs)[i])) continue;
+                try m.record(@intCast(i), @intCast(block), true);
+            }
+        }
+    }
+    return m;
+}
+
+pub fn deinit(m: *Memory) void {
+    m.words.deinit(m.a);
+    m.live.deinit(m.a);
+    m.a.free(m.visits);
+}
+
+pub fn record(m: *Memory, i: Id, block: Id, comptime exit: bool) !void {
+    const inst = m.f.insts.get(i);
+    var off = inst.aux;
+    const end = off + inst.op.accessWidth();
+    while (off < end) {
+        const entry = try m.words.getOrPut(m.a, .{ .block = block, .slot = inst.lhs, .word = off >> 3 });
+        const word = entry.value_ptr;
+        if (!entry.found_existing) word.* = .{};
+        const start = off & 7;
+        const count = @min(8 - start, end - off);
+        const versions = if (exit) &word.exit else &word.cursor;
+        @memset(versions[start..][0..count], i);
+        off += count;
+    }
+}
+
+pub fn read(m: *Memory, inst: ssa.Inst, block: Id) [8]Id {
+    var writers: [8]Id = @splat(NONE);
+    const width = inst.op.accessWidth();
+    var k: u32 = 0;
+    while (k < width) {
+        const off = inst.rhs + k;
+        const lane = off & 7;
+        const count = @min(width - k, 8 - lane);
+        const key: Key = .{ .block = block, .slot = inst.lhs, .word = off >> 3 };
+        const part = writers[k..][0..count];
+        if (m.words.getPtr(key)) |w| @memcpy(part, w.cursor[lane..][0..count]);
+        if (m.f.block_preds.items.len != 0) {
+            for (part, lane..) |*id, byte| {
+                if (id.* == NONE) id.* = m.incoming(key, byte);
+            }
+        }
+        k += count;
+    }
+    return writers;
+}
+
+// Follow only transparent predecessors. A common reaching definition lies
+// on every path from entry to the load, so its operand dominates the use.
+// A cycle contributes only definitions reached from outside or on a backedge.
+fn incoming(m: *Memory, key: Key, lane: usize) Id {
+    m.epoch += 1;
+    m.visits[0].block = key.block;
+    m.visits[key.block].seen = m.epoch;
+    var count: usize = 1;
+    var writer: Id = NONE;
+    var ambiguous = false;
+    while (count != 0) {
+        count -= 1;
+        const block = m.visits[count].block;
+        const preds = m.f.predsOf(block);
+        if (block == 0 or preds.len == 0) ambiguous = true;
+        if (m.fuel <= preds.len) {
+            // An incomplete walk cannot prove a dead store anywhere.
+            m.fuel = 0;
+            return NONE;
+        }
+        m.fuel -= preds.len + 1;
+        for (preds) |p| {
+            if (m.words.getPtr(.{ .block = p, .slot = key.slot, .word = key.word })) |w| {
+                const id = w.exit[lane];
+                if (id != NONE) {
+                    if (writer == NONE) writer = id;
+                    if (id != writer) {
+                        m.live.set(id);
+                        ambiguous = true;
+                    }
+                    continue;
+                }
+            }
+            if (m.visits[p].seen == m.epoch) continue;
+            m.visits[p].seen = m.epoch;
+            m.visits[count].block = p;
+            count += 1;
+        }
+    }
+    if (!ambiguous) return writer;
+    if (writer != NONE) m.live.set(writer);
+    return NONE;
+}
+
+pub fn retain(m: *Memory, writers: [8]Id) void {
+    for (writers) |id| if (id != NONE) {
+        m.live.set(id);
+    };
+}
+
+pub fn discard(m: *Memory) bool {
+    if (m.fuel == 0) return false;
+    return sweep(m.f, m.local, m.live);
+}
+
+pub fn sweep(f: *ssa.Function, local: Bits, live: ?Bits) bool {
+    var changed = false;
+    for (f.insts.items(.op), f.insts.items(.lhs), 0..) |op, ptr, i| {
+        if (!op.isStore() or !local.get(ptr)) continue;
+        if (live) |bits| if (bits.get(i)) continue;
+        f.insts.set(i, .{ .op = .nop, .ty = .void });
+        changed = true;
+    }
+    return changed;
+}

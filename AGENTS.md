@@ -19,7 +19,7 @@ Before searching, use `blaze know <path|words>` for [facts](compiler/know.md), `
 
 Models read and maintain everything internal. Spend the fewest tokens to find, change and verify it.
 
-- Choose one format and one default. Keep a setting only where the right answer differs between users. Drop vendor folders, badges and alternative spellings.
+- **Be highly opinionated.** One way to do each thing, one format, no style options or config files for taste. Choose the best default and delete the knob. Drop what only served human habit (editor and vendor folders, badges, alternative spellings). Keep a setting only where the correct answer differs between users.
 - Keep agent instructions vendor-neutral. Give each concept one home and one unique, searchable name. Check [homes](compiler/tools/dev/homes.txt) before you add one.
 - Comment only why, invariants and traps.
 - Keep instructions that change a decision. Put one-time advice in the tool that needs it. Check incoming links before renaming headings.
@@ -30,7 +30,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 ## Never
 
-- **Never special-case.** The compiler cannot recognize a library type, function or crate by name. Give users the same power through an attribute, trait or general rule. Test each feature with a type the test declares. No rule or check may exempt our code. Replace or report old exceptions.
+- **Never special-case.** The compiler does not know a library type, function or crate by name (`String`, `Vec`, `Result`, bstd), and no rule, ban or check has a list of exceptions for our own code. What ours can do, a user's can do in the same way, through an attribute, a trait or a general rule. Test each language feature with a type that the test declares. If it works only for ours, it is not done. If you need an exception, stop: [find the missing primitive](docs/philosophy.md#3-write-for-a-reader-who-can-see-only-this-function) and build that. Where you meet an old special case, replace it or report it.
 - Never use AWS.
 - Never start Hypervisor.framework or `hvbox` on a Mac. The kernel panics.
 - Never run user code, build scripts or macros outside the sandbox. Report denials. Ask before widening or saving grants.
@@ -110,16 +110,19 @@ Run `zig build dev` in `compiler/`, then `export PATH=<checkout>/compiler/tools/
 - In a pipe, read the final FAIL line and the exit code.
 - Low disk: `dev trim DIR 60` (`du` counts shared blocks twice).
 
+What counts as evidence:
+
 - Test observable behavior and invariants. Require identical bytes only where the contract does (wire format, digest, reproducible build). Ignore incidental layout, order and wording.
 - Claim language support only after Blaze compiled a minimal example in that edition. Mark planned or unverified cases pending.
 - For a verification claim, name the checked representation and trusted steps. Separate proved, compiler-derived, tested and unknown.
 
 ## Map
 
-- `compiler/`: native compiler, Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
-- For pinned tools in `packages/NAME/package.bl` and run selection, read [Blazepkgs](compiler/catalog.zig).
+- `compiler/`: native compiler, Zig 0.17.1. Its tools are in `compiler/tools/`. [Rust front end](compiler/src/rust/README.md) for check and ladder.
+- `packages/NAME/`: every package, one folder each: source kept here, or a `package.bl` that pins a tool outside ([Blazepkgs](compiler/catalog.zig)). The folder has no `blaze-` prefix; the crate inside still does.
+- Keep the root as it is: `compiler`, `packages`, `docs`. A new tool goes to `compiler/tools/` if it serves the compiler, else it is a package.
 - `packages/bstd` is going away: add new code to a package of its own, never to bstd ([plan](docs/plan/design/packages.md)).
-- Before changing Rust’s source or pin, read [rebuild library.patch](compiler/src/store/pins.zig). Preserve Rust’s public API.
+- std is ours: official Rust source plus [`compiler/library.patch`](compiler/src/store/pins.zig). The checkout holds only the patch. Its public API stays Rust's. What is inside is ours to change.
 - For failures, profiling or ladder scores, read [compiler checks](compiler/AGENTS.md).
 - For Harness systems, views and captures, read [Harness UI](packages/harness/AGENTS.md).
 

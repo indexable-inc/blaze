@@ -1,4 +1,4 @@
-//! The host's side of the hosted world (docs/plan/design/run.md, "The hosted world"):
+//! The host's side of the hosted world:
 //! [`Hosting`] takes a world (any driver behind an [`Io`]: the process's real one, a
 //! simulated one) and gives the [`HostTable`] a hosted program is started with. Every entry
 //! answers from that world, so whatever holds the world (a record, a replay, a fake) holds
@@ -24,7 +24,7 @@ use crate::{
     wire::{self, Answer, HostTable, code},
 };
 
-/// What answers a hosted run's calls (run.md, "How a run is held"): a driver the host wraps
+/// What answers a hosted run's calls: a driver the host wraps
 /// around its world, with no change to the program.
 pub enum Hold {
     /// The world answers: `blaze run`.
@@ -38,8 +38,8 @@ pub enum Hold {
 }
 
 /// How a hosted run is held, whole: record or replay ([`Hold`]), the `dry` and `ask` layers
-/// ([`crate::layers::Gate`]) and the stand-in providers ([`Fakes`]). Layers stack as run.md
-/// says: record outside, then dry and ask, then the provider (a fake's or the world). A replay
+/// ([`crate::layers::Gate`]) and the stand-in providers ([`Fakes`]). Layers stack in this order:
+/// record outside, then dry and ask, then the provider (a fake's or the world). A replay
 /// answers from its record alone: no layer and no provider is asked.
 pub struct Holding {
     pub hold: Hold,

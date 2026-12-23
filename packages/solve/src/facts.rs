@@ -1,5 +1,5 @@
 //! `Facts`, the only way the solver learns anything outside the goal, and the recorder that is
-//! the only way to ask it (solve.md, "The seams" and (e), (f)).
+//! the only way to ask it.
 //!
 //! Every method takes a [`Seal`], which only this crate makes ([`Ask`] does, after the question
 //! is noted), so an implementation can write its methods and nothing outside the solver can
@@ -298,7 +298,7 @@ fn impl_header_checks_trait_and_binder_column() -> Result<(), Stop> {
 }
 
 /// The impls of a trait that may apply to a self shape: the shape's bucket, then the blanket
-/// bucket (blaze-impls' `candidates`), with the fingerprint columns (solve.md (d)).
+/// bucket (blaze-impls' `candidates`), with the fingerprint columns.
 #[derive(Clone, Copy, Debug)]
 pub struct ImplSet<'w> {
     pub impls: &'w [Def],

@@ -38,7 +38,7 @@
 //! once and carried out, and a statement's names live as long as the statement.
 //!
 //! The waits here are SQLite's own file IO and locks, inside its calls (`sqlite3_step` above
-//! all); they open no span yet. With `blaze-trace` (docs/plan/design/end-state.md, D178),
+//! all); they open no span yet. With `blaze-trace`,
 //! each step and prepare opens one named by the statement's text (every-wait-says-what). How a
 //! fiber runs a blocking call into C SQLite is bstd's rule for blocking calls, not decided here.
 //!

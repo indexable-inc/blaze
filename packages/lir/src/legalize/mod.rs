@@ -57,7 +57,7 @@ pub fn hash_version(key: &mut blaze_ids::Hasher) {
 }
 
 /// Where the program's own compiler_builtins routines are: the function's `refs` row of each
-/// one the caller bound (`builtins_shim`, INTRINSICS.md 3.5), `None` for one it did not.
+/// one the caller bound (`builtins_shim`), `None` for one it did not.
 pub trait QuadRoutines {
     fn routine(&self, r: SoftFloat) -> Option<RefId>;
 }
@@ -97,8 +97,7 @@ impl fmt::Display for TableFailure {
 pub enum LegalizeError {
     /// The routine an `f128` (or `f16`) operation needs was not bound by the caller.
     NoRoutine(SoftFloat),
-    /// A scalable vector (SVE): the Reference and Fast tiers have no form for one
-    /// (INTRINSICS.md 3.6: "SVE: refused").
+    /// The Reference and Fast tiers cannot represent scalable vectors (SVE).
     Scalable,
     /// Instruction `inst` of the input, of operation `op`, is a form this pass does not take:
     /// `what` says which.

@@ -1,4 +1,4 @@
-//! What the solver costs, measured (solve.md, "Cost"): goals per second for ground and generic
+//! What the solver costs, measured: goals per second for ground and generic
 //! goals, cold (a fresh solver per goal) and warm (the canonical cache); a 10,000-obligation
 //! fulfillment loop with staggered unifications under wake lists and under a rescan; and the
 //! prefilter's vector form against its scalar twin at bucket sizes 8, 64 and 1024.

@@ -1,3 +1,5 @@
+//! Check effect rows against the generic function’s own code. The instance summary
+//! also includes effects of calling or dropping values supplied by the caller.
 const std = @import("std");
 const code = @import("../../code/lower.zig");
 const ends = @import("../../code/dispatch.zig");

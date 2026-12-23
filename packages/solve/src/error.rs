@@ -164,8 +164,7 @@ pub enum SolveError {
     Allocation(blaze_own::AllocFailure),
     Limit(Limit),
     Malformed(Malformed),
-    /// A goal needs a part of Rust's semantics the solver does not port (solve.md,
-    /// "Not ported"): stopped, never answered wrongly (rule 3).
+    /// A goal needs a part of Rust's semantics the solver does not port.
     Unsupported(Unsupported),
     /// A root goal passed [`crate::eval::MAX_STEPS`] solver steps (frames pushed, cycle heads
     /// rerun, candidates run): a COUNT, so the same goal stops at the same step whoever asks
@@ -184,7 +183,7 @@ impl core::fmt::Display for SolveError {
             SolveError::Limit(l) => write!(f, "blaze-solve: bound reached: {l:?} (rule 18)"),
             SolveError::Malformed(m) => write!(f, "blaze-solve: malformed input: {m:?}"),
             SolveError::Unsupported(Unsupported::ClosureCaptureWitness(d)) => write!(f, "the structural trait of closure {d:?} needs its captured-place types and borrow modes"),
-            SolveError::Unsupported(u) => write!(f, "blaze-solve: not ported: {u:?} (solve.md, \"Not ported\")"),
+            SolveError::Unsupported(u) => write!(f, "blaze-solve: not ported: {u:?}"),
             SolveError::Steps { goal, top, depth, most } => {
                 write!(f, "blaze-solve: the goal {goal:?} took more than {most} solver steps (eval.rs `MAX_STEPS`, rule 18); at the bound, {depth} frames deep, on {top:?}")
             }
@@ -195,8 +194,7 @@ impl core::fmt::Display for SolveError {
 
 impl core::error::Error for SolveError {}
 
-/// Why a solve stopped: a fact the world lacks (the caller fetches it and calls again: solve.md
-/// (f)), or the solver's own failure.
+/// Why a solve stopped: a fact the world lacks (the caller fetches it and calls again), or the solver's own failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Need(Question),

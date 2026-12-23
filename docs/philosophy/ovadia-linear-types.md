@@ -17,7 +17,7 @@ safety check. The author concludes that safety in Rust comes from ownership, and
 convenience over it. The price is that observers, back references and other shared designs do not
 fit, so Vale adds a run-time generation check for those.
 
-Blaze uses the same two tools. Values that must be handed on are [linear](../plan/design/linear.md),
+Blaze uses the same two tools. Values that must be handed on are [linear](../../compiler/src/rust/flow/linear.zig),
 and long-lived links are [handles with a generation](../../packages/mem/src/handle.rs).
 
 Vale puts the run-time check under ordinary references. In Blaze it belongs to a type the author

@@ -1,4 +1,4 @@
-//! Overlap of kept slots (ASYNC.md D-A6; the design's D8; a child of [`super`], the coroutine
+//! Overlap of kept slots (a child of [`super`], the coroutine
 //! pass, so it reads the pass's own tables).
 //!
 //! Without overlap a state is the SUM of every slot it ever keeps: an `async fn` awaiting `k`

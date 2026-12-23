@@ -1,5 +1,4 @@
-//! vt-inventory.md §10 (Input encoding): one test per row, named for it, through the public API
-//! only.
+//! Input encoding through the public API.
 
 use super::focus::{self, FocusEvent, FocusOpts};
 use super::key::{

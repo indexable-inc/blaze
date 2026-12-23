@@ -662,7 +662,21 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     if (active != null) l.leave() else if (stays) l.close();
 }
 
+const samples = @import("../ir/opt/profile.zig");
+const Optimization = struct {
+    goal: native.Goal,
+    counts: ?S = null,
+    map: ?*S = null,
+
+    fn identity(opt: Optimization, a: A, key: S) !S {
+        const data = opt.counts orelse return key;
+        return std.fmt.allocPrint(a, "samples {x} {s}", .{ std.hash.Wyhash.hash(0, data), key });
+    }
+};
+
 pub const BuildOptions = struct {
+    profile: ?S = null,
+    profile_map: ?S = null,
     goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
@@ -711,6 +725,12 @@ pub const BuildOptions = struct {
                 o.target = Target.parse(args[i]) orelse return null;
                 continue;
             }
+            if (std.mem.eql(u8, arg, "--profile") or std.mem.eql(u8, arg, "--profile-map")) {
+                i += 1;
+                if (i == args.len or o.profile != null or o.profile_map != null or args[i].len == 0 or args[i][0] == '-') return null;
+                if (std.mem.eql(u8, arg, "--profile")) o.profile = args[i] else o.profile_map = args[i];
+                continue;
+            }
             const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "--module")) &o.module else if (std.mem.eql(u8, arg, "-o")) &o.output else {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
@@ -721,6 +741,7 @@ pub const BuildOptions = struct {
             if (i == args.len or value.* != null) return null;
             value.* = args[i];
         }
+        if ((o.profile != null or o.profile_map != null) and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
     }
 
@@ -832,6 +853,7 @@ pub const RunOptions = struct {
         }
         if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or env.items.len != 0 or member != null)) return null;
         var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
+        if (opts.profile != null or opts.profile_map != null) return null;
         opts.limits = limits.items;
         opts.caps_default = caps_default;
         return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .env = env.items, .stdin = inherit_stdin, .saved = saved };
@@ -1069,6 +1091,7 @@ pub const TestOptions = struct {
             flag.* = true;
         }
         o.build = BuildOptions.parse(rest.items) orelse return null;
+        if (o.build.profile != null or o.build.profile_map != null) return null;
         return o;
     }
 };
@@ -1104,11 +1127,20 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try o.identity(a, target) };
+    var map: S = "";
+    var optimization = Optimization{ .goal = o.goal, .map = if (o.profile_map != null) &map else null };
+    if (o.profile != null or o.profile_map != null) {
+        if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
+        if (o.profile) |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+            try notDone(a, w, "read", file, err);
+            return .{ .status = 2 };
+        };
+    }
+    var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and o.profile_map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
@@ -1149,6 +1181,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
         entries = &.{};
     }
+    if ((o.profile != null or o.profile_map != null) and (asked != 1 or entries.len != 0)) {
+        try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
+        return .{ .status = 1, .library = l.library };
+    }
     if (o.output != null and asked + entries.len != 1) {
         try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
         return .{ .status = 1, .library = l.library };
@@ -1172,7 +1208,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
         };
         var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal };
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, o.goal, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, optimization, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
             status = 2;
             continue;
         };
@@ -1182,6 +1218,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
         if (p.image) |*image| try dest.write(a, io, image, p.product.entry);
+        if (o.profile_map) |file| Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } }) catch |err| {
+            try notDone(a, w, "write", file, err);
+            return .{ .status = 2, .library = l.library };
+        };
         if (at < asked and o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
@@ -1190,7 +1230,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     for (entries) |d| {
         const root = l.db.crates[d.crate];
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
-        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, o.goal, d, null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, .{ .goal = o.goal }, d, null) orelse {
             status = 2;
             continue;
         };
@@ -1296,10 +1336,10 @@ pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: ?
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
-    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, .build, null, null);
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, .{ .goal = .build }, null, null);
 }
 
-fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, goal: native.Goal, entry: ?Def, dest: ?*TestOutput) !?Program {
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, optimization: Optimization, entry: ?Def, dest: ?*TestOutput) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -1351,6 +1391,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
+    const goal = optimization.goal;
     const symbols: []const S = if (goal == .size) &.{} else try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len);
     if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const external = linked.archives.len != 0 or linked.libraries.count() != 0;
@@ -1361,7 +1402,14 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
     };
     var hits: usize = 0;
-    var image = try native.build(a, io, home, target, &product.module, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
+    const measured: samples.Program = .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
+    if (optimization.map) |out| out.* = try measured.template(a);
+    const input = if (optimization.counts) |counts| measured.apply(a, counts) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
+        return null;
+    } else product.module;
+    var image = try native.build(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
         inline else => |*machine| machine.names = symbols,
@@ -1438,6 +1486,24 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
     try t.expectEqualStrings("step", BuildOptions.parse(&.{ "app", "--module", "step" }).?.module.?);
     for ([_][]const S{ &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+}
+
+test "native samples belong to a single speed build and key the whole executable" {
+    const t = std.testing;
+    var mem = std.heap.ArenaAllocator.init(t.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    const args = &.{ "--opt", "speed", "--profile", "counts" };
+    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?);
+    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile_map.?);
+    try t.expectEqual(null, try TestOptions.parse(a, args));
+    try t.expectEqual(null, try RunOptions.parse(a, args));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
+    var opt: Optimization = .{ .goal = .speed, .counts = "first" };
+    const key = try opt.identity(a, "program");
+    opt.counts = "second";
+    try t.expect(!std.mem.eql(u8, key, try opt.identity(a, "program")));
 }
 
 test "native optimization goals select distinct executable records across build, run and test" {

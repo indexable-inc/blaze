@@ -1,14 +1,10 @@
 ---
 status: plan
-summary: Tasks in the agent app. Every agent belongs to a task, the sidebar lists tasks with their agents under them, and a task says what it waits on, what it costs and how it ended.
+summary: "Group agents by the task they share and tell the user which task needs a decision."
 date: 2026-11-09
+phase: unstarted
 ---
 # Tasks in the agent app
-
-The app in `packages/harness/` lists agents: a tree of sessions named after processes. A person
-running twenty agents wants to know what is being done, what is stuck and what needs them. None of
-that is on screen today: there is no task, no "waiting on you" state, no step, no cost and no
-branch. This is the design that puts them there.
 
 ## The model
 
@@ -26,7 +22,7 @@ It is an object in the daemon beside sessions, kept in the same SQLite table (`o
 | `cost_usd`, `started`, `ended` | summed over the task's agents |
 | `result` | one line when it ends: what the check printed, or what blocks it |
 
-Every session has exactly one task (`Request::Spawn` gains `task`):
+Every session has exactly one task (including sessions opened by a person):
 
 - a spawn that names a task joins it;
 - a spawn from an agent with no `task` joins the parent's;
@@ -63,25 +59,3 @@ for. An ended task stays in the list with its result until a person archives it;
 archived on its own.
 
 Nothing moves: rows appear and change in place, with no animation.
-
-## Where it goes in the code
-
-| piece | place |
-|---|---|
-| the task object, its table rows and the three calls | `packages/harness/harness/src/daemon.rs`, `packages/harness/harness/src/object.rs`, `packages/harness/harness-proto/src/msg.rs` |
-| `task` on spawn, inherited from the parent | `Daemon::spawn_full`, `mcp/src/obj.ts` |
-| `Task` entities, `(InTask, task)` on each session, the ordering | `harness-native-model/src/lib.rs` (`rows()`) |
-| the row template, in its own script (Flecs allows 64 reactive inputs per script) | `harness-native/scene/widgets/task_row.flecs` |
-| sync from the daemon's list | `harness-native/src/app.rs` (`sync_view`) |
-| the notification | the macOS driver, on the model's `needs you` edge |
-
-The model is a sans-IO core: it takes the daemon's task and session lists and returns rows, so
-the ordering, the derived states and the grouping are unit tests with no window. The sidebar's
-look is checked by an offscreen shot.
-
-## Order of work
-
-1. The task object, `task` on spawn with inheritance, and the three calls (A1).
-2. The model's grouping and ordering, and the task row (A2).
-3. `needs you` and the notification (A3).
-4. Steps, time, cost, branch and pull request on the row (A4); results and archiving (A5).

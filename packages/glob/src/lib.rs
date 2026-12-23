@@ -1,4 +1,4 @@
-//! Two dialects, the one home of each (`tools/homes.txt`): this module's, for cargo's
+//! Two dialects, the one home of each (`compiler/tools/dev/homes.txt`): this module's, for cargo's
 //! `workspace.members`, and [`path`]'s, for gitignore and a package's declared file patterns,
 //! where no wildcard crosses a `/` and `**` is whole segments.
 //!

@@ -36,12 +36,6 @@ fn f()->i32 {
 }
 ```
 
-- **Look.** `total(cart)` borrows the cart for reading. You can read it again.
-- **Change.** `mut cart` lends the cart exclusively. The caller sees the replacement
-  when the loan ends. The local needs to be mutable.
-- **Keep.** `move item` gives the item to the function. The cart now owns it.
-  Reading the old variable would be an error.
-
 Numbers, booleans, characters, unit, the never type, explicit references, raw pointers
 and function pointers pass directly. The compiler looks at the written type. A type
 alias or a struct still gets a shared borrow by default, even if it implements `Copy`.
@@ -59,13 +53,8 @@ the place itself. Assigning to a change parameter writes through to the caller.
 | `total(&cart)` | `total(cart)` |
 | `fn add(cart: &mut Cart, item: Item)` | `fn add(mut cart: Cart, move item: Item)` |
 | `add(&mut cart, item)` | `add(mut cart, move item)` |
-| `fn reset(x: &mut X)` | `fn reset(mut x: X)` |
-| `change(&mut x)` | `change(mut x)` |
-| `fn keep(x: X) -> i32` | `fn keep(move x: X) -> i32` |
-| `keep(x)` | `keep(move x)` |
 | `fn largest<T: Ord>(items: &[T]) -> &T` | `fn largest<T: Ord>(items: [T]) -> &T` |
 | `largest(&items)` | `largest(items)` |
-| `fn area(x: &dyn Shape) -> i32` | `fn area(x: dyn Shape) -> i32` |
 | `fn select(row: &Row, f: &impl Fn(&Row) -> bool) -> bool` | `fn select(row: Row, f: impl Fn(&Row) -> bool) -> bool` |
 | `fn cmp(&self, other: &Self) -> Ordering` | `fn cmp(self, other: Self) -> Ordering` |
 | `fn next(&mut self) -> Option<i32>` | `fn next(mut self) -> Option<i32>` |
@@ -109,5 +98,4 @@ Use `blaze sig PATH` to inspect the inferred Rust references and lifetimes.
 | E0382 at `read(x)` after `keep(move x)` | Read the value before giving it away. |
 | E0594 in `fn reset(x: X)` | Change the parameter to `mut x: X` and pass `mut x` at the call. |
 
-The [edition rules](../plan/design/look-change-keep.md) have every case. The
-[paired programs](../../compiler/src/rust/tests/ownership.zig) run the Blaze form next to the Rust one.
+The [paired programs](../../compiler/src/rust/tests/ownership.zig) run the Blaze form next to the Rust one.

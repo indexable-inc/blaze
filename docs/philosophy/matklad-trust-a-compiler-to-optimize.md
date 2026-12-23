@@ -21,5 +21,4 @@ Blaze agrees that layout is the author's job, and gives columns and [portable
 vectors](../plan/design/simd.md) to write it with.
 
 The author checks the result by reading assembly or timing it. That knowledge is lost when somebody
-edits the loop. Blaze plans a [report](../plan/design/vecreport.md) that names the loops left scalar
-and the checks that survived; the first prototype was removed and it is not built today.
+edits the loop. Blaze asks for a [test on the emitted code](../../AGENTS.md#ideal).

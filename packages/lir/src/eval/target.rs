@@ -1,4 +1,4 @@
-//! `target_intrinsic` in the reference evaluator (THREADS.md D1).
+//! `target_intrinsic` in the reference evaluator.
 //!
 //! The four target intrinsics blaze builds (blaze-build `intrinsics::target::Target`, the one
 //! home of the set; blaze-lir sits below blaze-build and cannot name it, so the names are

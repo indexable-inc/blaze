@@ -9,7 +9,7 @@ const Lines = struct {
 
     fn init(a: A, text: Text) !Lines {
         const extra: usize = if (text.len == 0 or text[text.len - 1] == '\n') 1 else 2;
-        const offsets = try a.alloc(usize, std.mem.countScalar(u8, text, '\n') + extra);
+        const offsets = try a.alloc(usize, @import("../accel/sme.zig").count(text, '\n') + extra);
         var n: usize = 1;
         offsets[0] = 0;
         for (text, 0..) |c, i| {

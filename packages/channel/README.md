@@ -106,4 +106,4 @@ publication also syncs the file and directory. Use an already durable root
 and enable sync for every producer and reader if power loss matters.
 An error can follow publication. Retrying a send can add another row.
 
-See [format, recovery and test limits](../../docs/plan/design/channels.md).
+See [remaining channel work](../../docs/plan/design/channels.md).

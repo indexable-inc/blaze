@@ -1,4 +1,4 @@
-//! APC: kitty graphics and the glyph protocol (vt-inventory.md section 9; ghostty's
+//! APC: kitty graphics and the glyph protocol (ghostty's
 //! `src/terminal/kitty/graphics_*.zig`, `apc.zig`, `apc/glyph/*`).
 
 pub mod apc;

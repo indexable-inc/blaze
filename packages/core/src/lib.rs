@@ -1,4 +1,4 @@
-//! blaze's sans-IO core (docs/plan.md section 3, docs/plan.md).
+//! blaze's sans-IO core.
 //!
 //! A state machine of blaze's (the build's plane, a journal, the store's index) does no IO,
 //! reads no clock and starts no thread. It asks for IO by pushing [`Effect`]s, each with a
@@ -1131,7 +1131,7 @@ pub enum Effect {
     /// `file` made (or cut, or grown) to exactly `len` zero bytes and mapped read-write and
     /// shared: completes with [`Done::MappedWrite`], whose [`MappingWrite::bytes_mut`] are the
     /// file's bytes. How a task writes a large record once, straight into the file that will
-    /// hold it (docs/plan/design/fetch.md, "Writing a record in place"; [`reserve`] is the
+    /// hold it ([`reserve`] is the
     /// protocol over it).
     ///
     /// What is written through it is the file's, but durable only once a [`Effect::Sync`] of
@@ -1970,7 +1970,7 @@ pub enum Sandbox {
 }
 
 /// What a sandboxed process read, recorded by its sandbox: its result is keyed by exactly
-/// these (docs/plan.md section 6.5), so the paths are as the process named them.
+/// these, so the paths are as the process named them.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Traced(std::sync::Arc<TraceData>);
 
@@ -3009,8 +3009,7 @@ fn some<T>(option: Option<T>) -> T {
 #[cfg(test)]
 mod tests;
 
-/// Counts each test thread's allocations, for the allocation-budget tests
-/// (docs/plan.md).
+/// Counts each test thread's allocations, for the allocation-budget tests.
 #[cfg(test)]
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;

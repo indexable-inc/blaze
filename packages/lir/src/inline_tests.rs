@@ -263,7 +263,7 @@ fn inlining_keeps_what_the_caller_computes() {
 }
 
 /// An `#[inline(always)]` callee with a loop is spliced: the bound's size and acyclicity yield
-/// to the attribute (backend-next.md, C2). `g(x, y)` adds `y` to `x` three times, so
+/// to the attribute. `g(x, y)` adds `y` to `x` three times, so
 /// `f(5, 7) = g(5, 7) = 26`. Expected: passes, `read == [g]`, no call left.
 #[test]
 fn an_always_callee_with_a_loop_is_spliced() {

@@ -620,7 +620,7 @@ mod tests {
         s
     }
 
-    // vt-inventory §6, one assertion a row: each code's effect on a style.
+    // Each code's effect on a style.
     #[test]
     fn inventory_rows() {
         use crate::style::Flags;

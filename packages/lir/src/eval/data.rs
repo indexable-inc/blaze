@@ -1,7 +1,5 @@
 //! The program's data and functions in the reference evaluator: `data_addr`, `tls_addr`,
-//! `func_addr` and `call_indirect` (docs/plan/design/lir.md, "Operations": "`func_addr`,
-//! `data_addr` and `tls_addr` of a reference"; "`call`, `call_indirect`"; "The tables": "the
-//! function's data and its relocations").
+//! `func_addr` and `call_indirect`.
 //!
 //! A datum (a string literal or constant in the running body's own data, `RefKind::Data`; a
 //! static, thread-local or vtable the run's [`Bodies`] give as a [`Datum`]) is placed ONCE per

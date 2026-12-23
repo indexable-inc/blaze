@@ -9,7 +9,7 @@
 //! ```text
 //! error: llvm-sys can't find LLVM  [llvm: pin]
 //!   ┌ build script of llvm-sys 231.0.1  (vendor/llvm-sys)
-//!   │ needs LLVM 23.1.4 (e152d9fa), pinned in tools/pins/llvm.json
+//!   │ needs LLVM 23.1.4 (e152d9fa), pinned in packages/pins/data/llvm.json
 //!   │ LLVM_SYS_231_PREFIX is not set
 //!   └ blocks 247 packages, including blaze-engine
 //!
@@ -193,9 +193,8 @@ impl Report {
     }
 
     /// An error that is words only: the headline `what` as it is (lines and all), `at` as
-    /// plain words. For a caller not yet ported to a structured report; each such call is
-    /// counted in docs/plan/design/structured-output.md's inventory.
-        pub fn text(what: impl Into<String>, at: Option<String>) -> Report {
+    /// plain words. For a caller not yet ported to a structured report.
+    pub fn text(what: impl Into<String>, at: Option<String>) -> Report {
         let mut report = Report::error(Text::plain(what));
         report.at = at.map(Text::plain);
         report

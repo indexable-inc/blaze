@@ -3,7 +3,7 @@
 //! Built on [`ConstPath`]: a compile-time validated, zero-dependency, zero-`unsafe` relative path
 //! with `const fn join`, `const fn parent`, `const fn file_name`, and `const fn as_str`.
 //! The root segment `".blaze"` appears **once** in the entire repository (`ROOT_PATH`); every
-//! checkout and home shelf path is constructed from it via `const fn join` (`tools/homes.txt`,
+//! checkout and home shelf path is constructed from it via `const fn join` (`compiler/tools/dev/homes.txt`,
 //! rule 30 `one-concept-one-home`, rule 73 `type-then-lint-then-rule`).
 
 #![no_std]

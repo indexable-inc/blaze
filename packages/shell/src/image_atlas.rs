@@ -1328,7 +1328,7 @@ impl ImageAtlas {
             return Some(AtlasEntry { slot, anim: None });
         }
 
-        // Multi-frame WebP/GIF animation (animated WebPs, `docs/brand/readme-dark.gif`).
+        // Multi-frame WebP/GIF animation (animated WebPs, `packages/shell/fixtures/readme-dark.gif`).
         let capped = count.min(600);
         let mut frame_ends_ms = Vec::with_capacity(capped);
         let mut total_ms = 0u64;
@@ -1379,7 +1379,7 @@ impl ImageAtlas {
     }
 
     /// Convert visible [`ImageQuad`]s into GPU [`GlyphInst`] quads, culling offscreen images so
-    /// scrolled-away animations (`docs/demo.avif`, etc.) do zero decoding & zero GPU upload!
+    /// scrolled-away animations (`packages/shell/fixtures/demo.avif`, etc.) do zero decoding & zero GPU upload!
     pub fn rasterize_quads(
         &mut self,
         quads: &[ImageQuad],
@@ -1424,8 +1424,8 @@ mod tests {
     #[test]
     fn decodes_animated_gif_and_avif_and_svg_chart() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let fire = root.join("docs/brand/readme-dark.gif");
-        let life = root.join("docs/demo.avif");
+        let fire = root.join("packages/shell/fixtures/readme-dark.gif");
+        let life = root.join("packages/shell/fixtures/demo.avif");
         let chart = root.join("docs/benchmarks/charts/trend-macos-arm64-live-dark.svg");
 
         let mut atlas = ImageAtlas::new(2.0);
@@ -1449,7 +1449,7 @@ mod tests {
         }
         if life.is_file() {
             let dims = probe_image_size(&life);
-            assert!(dims.is_some(), "docs/demo.avif dimensions must probe cleanly");
+            assert!(dims.is_some(), "packages/shell/fixtures/demo.avif dimensions must probe cleanly");
             let q = ImageQuad {
                 x: 0.0,
                 y: 0.0,
@@ -1462,7 +1462,7 @@ mod tests {
             };
             let (insts, anim) = atlas.rasterize_quads(core::slice::from_ref(&q), 0, 1000.0);
             assert_eq!(insts.len(), 1);
-            assert!(anim, "docs/demo.avif must be recognized as animated");
+            assert!(anim, "packages/shell/fixtures/demo.avif must be recognized as animated");
         }
         if chart.is_file() {
             let dims = probe_image_size(&chart);

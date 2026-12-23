@@ -1,4 +1,4 @@
-//! The layers a run is held in besides record and replay (run.md, "Dry, ask and fake"):
+//! The layers a run is held in besides record and replay:
 //! `dry`, `ask` and the `fake` providers. Each is a sans-IO state machine over the effect
 //! stream: it is told an effect and says what to do with it, and never performs one. The
 //! host's seam ([`crate::hosting::Hosting`]) is the one driver today, the same seam record and
@@ -16,8 +16,7 @@
 //! - **Dry**: every changing effect is withheld (reported in [`Gate::withheld`], not
 //!   performed) and answered with the completion it has when it succeeds ([`performed`]), so
 //!   the program goes on as it would. Reads are real: a read after a withheld write sees the
-//!   world as it is, not as the write would have left it (the overlay that would show it is
-//!   owed: run.md).
+//!   world as it is, not as the write would have left it.
 //! - **Ask**: every changing effect waits for a [`Decision`] from the host's [`Decide`]. `Yes`
 //!   performs it, so a run answered `Yes` throughout is the plain run. `No` refuses it: it is
 //!   not performed and the program gets the wire's typed refusal (`Refusal::Refused`, the
