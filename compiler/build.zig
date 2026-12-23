@@ -111,7 +111,8 @@ fn buildBlaze(b: *std.Build) void {
         .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = b.graph.host }) },
         .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = b.graph.host }) },
     } });
-    const releasing = b.addRunArtifact(b.addExecutable(.{ .name = "release", .root_module = release }));
+    const release_tool = b.addExecutable(.{ .name = "release", .root_module = release });
+    const releasing = b.addRunArtifact(release_tool);
     releasing.setCwd(b.path("."));
     releasing.has_side_effects = true;
     releasing.addPassthruArgs();
@@ -147,6 +148,8 @@ fn buildBlaze(b: *std.Build) void {
     quick.dependOn(check);
     quick.dependOn(&b.addRunArtifact(converter_tests).step);
     quick.dependOn(dev_tests);
+    // The tests, installs and archives of main all start with it.
+    quick.dependOn(&release_tool.step);
     const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
     gate.dependOn(quick);
     quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
