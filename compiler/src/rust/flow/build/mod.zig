@@ -148,6 +148,11 @@ const Builder = struct {
         s.finish(.{ .assert = .{ .cond = cond, .expected = expected, .message = msg, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(next);
     }
+    fn bounds(s: *Builder, at: g.Operand, len: g.Operand, o: O) !void {
+        const valid = try s.temp(.bool, o);
+        try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = at, .rhs = len } }, o);
+        try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
+    }
     pub fn temp(s: *Builder, t: T, o: O) !P {
         const l = try s.local(t, true, .empty, o);
         try s.live(l, o);
@@ -573,10 +578,7 @@ const Builder = struct {
                     try s.length(size, root, o);
                     break :blk .{ .copy = size };
                 };
-                const at: g.Operand = .{ .copy = index };
-                const valid = try s.temp(.bool, o);
-                try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = at, .rhs = len } }, o);
-                try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
+                try s.bounds(.{ .copy = index }, len, o);
                 return s.project(root, .{ .index = index.local });
             },
             .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .suspend_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
