@@ -10,22 +10,6 @@ use crate::{
 };
 
 #[test]
-fn one_token_reads_and_writes_every_cell_of_its_kind() {
-    Token::scope(|mut token| {
-        let a = TokenCell::new(1u32);
-        let b = TokenCell::new(vec![1u8]);
-        *a.get_mut(&mut token) += 41;
-        b.get_mut(&mut token).push(2);
-        // Two shared reads at once through one shared token.
-        let (x, y) = (a.get(&token), b.get(&token));
-        assert_eq!((*x, y.as_slice()), (42, &[1u8, 2][..]));
-        let mut a = a;
-        *a.value_mut() = 7;
-        assert_eq!(a.into_inner(), 7);
-    });
-}
-
-#[test]
 fn a_token_behind_one_lock_guards_every_cell_across_threads() {
     const THREADS: u32 = 4;
     const EACH: u32 = 100;

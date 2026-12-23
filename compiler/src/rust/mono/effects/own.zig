@@ -185,18 +185,19 @@ pub const Definitions = struct {
         const vertex = e.owns.items[path[path.len - 1]].vertex;
         var defs: std.ArrayList(Def) = .empty;
         const q = s.queue.q;
-        for (path[0 .. path.len - @intFromBool(vertex != null)]) |i| {
-            const next = e.ts.get(e.keys.items[i].?.term).fn_def.def;
+        for (path, 0..) |i, at| {
+            const next: ?Def = if (e.keys.items[i]) |key| switch (e.ts.tag(key.term) == .fn_def) {
+                true => e.ts.get(key.term).fn_def.def,
+                false => null,
+            } else null;
             // A method of a trait and what an impl has for it are one step.
-            if (defs.items.len > 1) {
-                const last = &defs.items[defs.items.len - 1];
-                const parent = q.parent(last.*);
-                if (parent != null and q.kind(parent.?) == .trait and q.name(last.*) == q.name(next)) {
-                    last.* = next;
-                    continue;
-                }
+            if (next != null and defs.items.len > 1) {
+                const last = defs.items[defs.items.len - 1];
+                const parent = q.parent(last);
+                if (parent != null and q.kind(parent.?) == .trait and q.name(last) == q.name(next.?)) _ = defs.pop();
             }
-            try defs.append(e.a, next);
+            // The caller names the vertex.
+            if (vertex == null or at + 1 != path.len) try defs.append(e.a, next.?);
         }
         return .{ .defs = defs.items, .vertex = vertex };
     }
