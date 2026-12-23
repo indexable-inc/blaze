@@ -3,24 +3,58 @@ name: blazepkgs labels
 # Triage only. Neither label authorizes a merge, a build or access to secrets.
 # No checkout. Treat all paths as data and read metadata only from the base commit.
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+  # The public repo blocks pull_request_target. Use CI only as a notification,
+  # never consuming its checkout, outputs or artifacts.
+  workflow_run:
+    workflows: [ci]
+    types: [requested]
+  # Retargeting and merge conflicts can leave a PR without a new CI run.
+  schedule:
+    - cron: '17 */6 * * *'
 
 permissions:
-  contents: read
-  pull-requests: write
-
-concurrency:
-  group: blazepkgs-labels-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+  pull-requests: read
 
 jobs:
+  candidates:
+    if: github.event_name == 'schedule' || github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      numbers: ${{ steps.select.outputs.numbers }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          # workflow_run.pull_requests can be empty for forks. Resolve live heads instead.
+          if [[ $GITHUB_EVENT_NAME != schedule ]]; then
+            [[ $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]
+          fi
+          numbers=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --paginate --jq 'map({number,sha:.head.sha})|@json' |
+            jq -sc --arg head "$HEAD_SHA" '[.[][] | select($head == "" or .sha == $head) | .number] | unique')
+          echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
+
   labels:
+    needs: candidates
+    if: needs.candidates.outputs.numbers != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.candidates.outputs.numbers) }}
+    concurrency:
+      group: blazepkgs-labels-${{ matrix.pr }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ubuntu-24.04
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
+          PR: ${{ matrix.pr }}
         run: |
           node <<'JS'
           const {execFileSync} = require('node:child_process');
