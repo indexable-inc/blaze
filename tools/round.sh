@@ -31,12 +31,12 @@ corpus=$HOME/.blaze/corpus
 # ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
 ZIG_SLOT=1 zig build ladder-score
 # SCRIPTS=0 scores with the build outputs and macro programs that exist.
-if [ "${SCRIPTS:-1}" != 0 ] && ! "$ladder" --ready "$corpus" ${ALL:+--all}; then
+# A crate that is for another system needs what its scripts say there. The last score knows which.
+systems=
+if [ -f "$out/before/ledger" ]; then systems=--systems=$out/before/ledger; fi
+if [ "${SCRIPTS:-1}" != 0 ] && ! "$ladder" --ready "$corpus" ${ALL:+--all} ${systems:+"$systems"}; then
     ZIG_SLOT=1 zig build host-scripts
     # Exit 1 is a script that was refused: its crates say so.
-    # A crate that is for another system needs what its scripts say there. The last score knows which.
-    systems=
-    if [ -f "$out/before/ledger" ]; then systems=--systems=$out/before/ledger; fi
     "$ladder" --scripts "$corpus" ${ALL:+--all} ${systems:+"$systems"} "$jobs" > "$out/scripts" 2>&1 || [ $? -eq 1 ] || { tail -5 "$out/scripts"; exit 1; }
     tail -1 "$out/scripts"
 fi

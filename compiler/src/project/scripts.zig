@@ -327,12 +327,13 @@ pub const Live = struct {
     /// By the other systems that `prepare` met.
     others: std.StringArrayHashMapUnmanaged(struct { outputs: []const ?host.Output, library: ?*const library.Library = null }) = .empty,
 
-    /// `cache` runs what is missing. `prober` answers what a script asks `rustc`, and `by` names the program it is in.
+    /// `cache` runs what is missing. `prober` answers what a script asks `rustc`. `by` names this program, whose
+    /// refusals to compile a script are its own.
     pub fn open(l: *Live, keep: A, io: Io, published: Place, own: ?Place, cache: *host.Cache, prober: *const Prober, by: [32]u8, w: *Io.Writer, compiles_macros: bool, workers: ?*pool.WorkPool) !void {
         // The library and the unpacked crates never change under a finished path.
         cache.immutable = true;
         l.* = .{ .a = keep, .keep = keep, .io = io, .w = w, .published = published, .own = own, .cache = cache, .base = try session.pinned(keep), .compiles_macros = compiles_macros, .workers = workers, .by = by };
-        cache.runner.probes = .{ .io = io, .dir = published.probes, .compiler = prober.compiler(), .by = by };
+        cache.runner.probes = prober.records(published.probes);
         for ([_]?Place{ published, own }) |place| if (place) |p| for ([_]S{ "locks", "refused" }) |name| try Io.Dir.cwd().createDirPath(io, try path.join(keep, &.{ p.store.home, name }));
     }
 

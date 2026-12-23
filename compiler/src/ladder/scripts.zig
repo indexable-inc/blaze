@@ -1,12 +1,13 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--jobs=4] [--no-macros | --only-macros] [--top=25]
-//! --ready in place of --scripts only says whether the store has what a score of those roots asks for.
+//! --ready in place of --scripts only says whether the store has what a score of those roots asks for, and whether a
+//! script would now get another answer from `rustc` than when it ran.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all, some with --ranks=A-B), for the system that --target names. This compiler compiles
 //! a script that has no program yet, and refuses it by the causes if it cannot.
 //! So it does with the programs that run macro crates, which later rungs start;
 //! --no-macros leaves out those that do not exist yet and that no script calls. --only-macros makes them, and runs only the
 //! scripts that they need.
-//! --systems=LEDGER also runs them for the other systems that the crates of that score are for.
+//! --systems=LEDGER also runs them, or looks at them, for the other systems that the crates of that score are for.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. The scripts of all roots are collected first, and
 //! run in `--jobs` processes, those that most roots wait for first: a script that
@@ -21,6 +22,7 @@ const ledger = @import("ledger.zig");
 const system = @import("system.zig");
 const queued = @import("script_queue.zig");
 const Queue = queued.Queue;
+const outputs = @import("outputs.zig");
 const Ranks = @import("score.zig").Ranks;
 const Spent = queued.Spent;
 const platform = @import("../accel/platform.zig");
@@ -138,16 +140,20 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
 }
 
 /// Whether the store has what the roots at `ranks` ask for. Exit 1 when a score would not start.
-pub fn finished(a: A, io: Io, home: S, ranks: Ranks, target: S, jobs: u32, w: *Io.Writer) !u8 {
+pub fn finished(a: A, io: Io, home: S, ranks: Ranks, target: S, systems: ?S, jobs: u32, w: *Io.Writer) !u8 {
     var packages: std.ArrayList(names.Package) = .empty;
     if (!try names.ranked(a, io, home, ranks.last, &packages)) return error.ExpectedOneCorpus;
     if (packages.items.len < ranks.first) return error.EmptyCorpus;
-    const found = try @import("outputs.zig").count(a, io, home, packages.items[ranks.first - 1 ..], target, jobs) orelse {
+    const chosen = packages.items[ranks.first - 1 ..];
+    var registry: graph.Cache = .{ .a = a, .io = io, .src_dir = chosen[0].base, .index_dir = try path.join(a, &.{ home, "index" }) };
+    const more = if (systems) |file| try elsewhere(a, io, &registry, try ledger.load(a, io, file), chosen) else &.{};
+    const asks = try std.mem.concat(a, outputs.Ask, &.{ try outputs.here(a, chosen, target), more });
+    const found = try outputs.count(a, io, home, chosen[0].base, asks, jobs) orelse {
         try w.writeAll("no build script ran with the keys of this source\n");
         return 1;
     };
     try found.print(w);
-    return @intFromBool(!found.enough());
+    return @intFromBool(!found.enough() or found.changed.len != 0);
 }
 
 pub const Programs = enum { all, scripts, macros };
@@ -173,6 +179,28 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
+/// The plans that a score makes besides those for this system: by what the last one, `table`, found against a crate, for
+/// other systems and with the features of its documentation.
+fn elsewhere(a: A, io: Io, registry: *graph.Cache, table: ledger.Table, chosen: []const names.Package) ![]const outputs.Ask {
+    var list: std.ArrayList(outputs.Ask) = .empty;
+    for (chosen) |pkg| {
+        const root = table.getPtrConst(.corpus).getPtr(path.basename(pkg.root)) orelse continue;
+        // The next score tries those again, and they can bring other crates.
+        const docs = if (root.class == .tried_features) try names.documented(a, registry, pkg.root, try registry.readPublished(pkg.root), .{ .use_lock = false }) else null;
+        if (docs) |options| try list.append(a, .{ .root = pkg.root, .options = options });
+        const manifest = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ pkg.root, "Cargo.toml" }), a, .limited(16 << 20));
+        for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root)) |found| {
+            try list.append(a, .{ .root = pkg.root, .options = .{ .use_lock = false, .target = found } });
+            if (docs) |options| {
+                var there = options;
+                there.target = found;
+                try list.append(a, .{ .root = pkg.root, .options = there });
+            }
+        }
+    }
+    return list.items;
+}
+
 pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize, target: S, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -196,7 +224,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     var builder = try host.images.Builder.install(keep, io, store_dir, try .beside(keep, io, user));
     builder.store.native = try host_program.Compiler.digest(keep);
-    // The answers of a probe belong to the front end that is in this very program, and to its library.
+    // What this very program cannot compile over its library stays refused.
     var h = std.crypto.hash.Blake3.init(.{});
     h.update(&try @import("../rust/host/cache.zig").fileHash(io, Io.Dir.cwd(), try std.process.executablePathAlloc(io, keep)));
     h.update(try session.pinned(keep));
@@ -231,30 +259,12 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
             try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .target = target }, programs);
         }
         if (systems) |ledger_file| {
-            const table = try ledger.load(keep, io, ledger_file);
             const on_here = queue.plans.items.len;
             var met: std.StringArrayHashMapUnmanaged(void) = .empty;
-            for (chosen) |pkg| {
-                const root = table.getPtrConst(.corpus).getPtr(path.basename(pkg.root)) orelse continue;
+            for (try elsewhere(keep, io, &registry, try ledger.load(keep, io, ledger_file), chosen)) |ask| {
                 _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
-                const a = scratch.allocator();
-                // The next score tries those again, and they can bring other crates.
-                const docs = if (root.class == .tried_features) try names.documented(a, &registry, pkg.root, try registry.readPublished(pkg.root), .{ .use_lock = false }) else null;
-                if (docs) |options| try enqueue(&queue, a, &cache, &registry, pkg.root, options, programs);
-                const manifest = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ pkg.root, "Cargo.toml" }), a, .limited(16 << 20));
-                for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root)) |found| {
-                    const seen = try met.getOrPut(keep, found);
-                    if (!seen.found_existing) {
-                        seen.key_ptr.* = try keep.dupe(u8, found);
-                        try live.prepare(seen.key_ptr.*);
-                    }
-                    try enqueue(&queue, a, &cache, &registry, pkg.root, .{ .use_lock = false, .target = seen.key_ptr.* }, programs);
-                    if (docs) |options| {
-                        var there = options;
-                        there.target = seen.key_ptr.*;
-                        try enqueue(&queue, a, &cache, &registry, pkg.root, there, programs);
-                    }
-                }
+                if (!(try met.getOrPut(keep, ask.options.target)).found_existing) try live.prepare(ask.options.target);
+                try enqueue(&queue, scratch.allocator(), &cache, &registry, ask.root, ask.options, programs);
             }
             for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);
             try w.print("{d} more plans for {d} other systems\n", .{ queue.plans.items.len - on_here, met.count() });

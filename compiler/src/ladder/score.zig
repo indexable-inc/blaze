@@ -412,7 +412,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
 
     if (!opts.without_outputs) {
-        const found = try @import("outputs.zig").count(a, io, corpus, chosen, opts.target, opts.jobs);
+        const found = try @import("outputs.zig").count(a, io, corpus, in_ranks[0].base, try @import("outputs.zig").here(a, chosen, opts.target), opts.jobs);
         if (found) |c| try c.print(w) else try w.writeAll("no build script ran with the keys of this source\n");
         if (found == null or !found.?.enough()) {
             try w.writeAll("not scored: those crates would fail for want of the outputs. Run zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus [--all], or score with --without-outputs\n");
