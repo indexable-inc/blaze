@@ -8,7 +8,7 @@ date: 2026-11-22
 ## Design (Rule 32 `library-over-language` + Rule 55 `own-the-language`)
 
 Symbolic differentiation, algebraic simplification, equation solving, Taylor expansion, and CSE
-code generation belong in a **zero-dependency `#![no_std]` library** (`crates/blaze-algebra`,
+code generation belong in a **zero-dependency `#![no_std]` library** (`packages/algebra`,
 re-exported as `bstd::algebra`), backed by two small compiler seams when lifting arbitrary
 `#[blaze::pure]` Rust functions (`docs/future/autodiff.md`):
 
@@ -84,6 +84,6 @@ transformed graph back into AIR for verification and code generation. The user-f
 
 ## Tests
 
-crates/blaze-algebra/src/tests.rs (blaze-sim properties over random DAGs and exact polynomials,
+packages/algebra/src/tests.rs (blaze-sim properties over random DAGs and exact polynomials,
 with planted-bug controls, and the check that `tools/lean/analysis/BlazeDiff/Generated.lean` matches the
 rule tables byte for byte).

@@ -7,7 +7,7 @@ date: 2026-11-10
 
 [std.md](std.md) puts two layers under the drivers: `bstd::sys` (layer 1) and `bstd::rt`. This is
 their design and the order they are built in. Slice 1 is built (written, not yet run): the crate
-`crates/blaze-sys`, the first driver calls on it, and bstd as `#![no_std]`.
+`packages/sys`, the first driver calls on it, and bstd as `#![no_std]`.
 
 ## One home for system calls
 
@@ -171,9 +171,9 @@ the one trusted crate. The JSON list records the remaining migration work.
 
 | slice | what | off the list |
 |---|---|---|
-| 1 (built) | blaze-sys for Linux; the `threads` driver's Read, Append, Sync, Truncate and WriteAt (`crates/blaze-core/src/fs/linux.rs`); the direct wait driver's kernel in `crates/blaze-core/src/wait/direct.rs`; bstd `#![no_std]` with `rt.rs` its one std module | five effects' calls; direct waits; every bstd module but `rt.rs` |
+| 1 (built) | blaze-sys for Linux; the `threads` driver's Read, Append, Sync, Truncate and WriteAt (`packages/core/src/fs/linux.rs`); the direct wait driver's kernel in `packages/core/src/wait/direct.rs`; bstd `#![no_std]` with `rt.rs` its one std module | five effects' calls; direct waits; every bstd module but `rt.rs` |
 | 2 | the rest of Linux: Write and Rename (and all-1110's `WriteUnsynced`, `RenameUnsynced`, `WriteBack` on `sync_file_range`), List, Stat, Clone; sockets; spawn and reap; the ring's calls; inotify and fanotify | `fs`, `net`, `process`, `raw`, `uring`, `watch`, `fanotify`, `wait/ring`, `wait/linux` |
-| 3 | macOS: the typed layer on the declared symbols (declared: `crates/blaze-sys/src/macos.rs`), then `kqueue`, `fsevents`, `wait/macos` | those |
+| 3 | macOS: the typed layer on the declared symbols (declared: `packages/sys/src/macos.rs`), then `kqueue`, `fsevents`, `wait/macos` | those |
 | 4 | Windows, later (out of scope now): the imports, then `iocp` | `iocp/*` |
 | 5 | `bstd::rt`: entry, panic handler, threads, unwinding, the vDSO clock; `threads`, `signal`, `cores`, `busy` move; bstd's `rt.rs` is deleted | the rest of blaze-core and bstd |
 | S3 | every other crate, onto capabilities | the crate rows |
@@ -265,7 +265,7 @@ for blaze's own helper binaries (static, own entry: the runtime pieces of "Runti
 ## Proof
 
 Every Linux wrapper has a real-kernel test with `libc`'s same call as the oracle where one
-exists (`crates/blaze-sys/src/linux/tests.rs`), including a child by `clone3` reaped by `waitid`
+exists (`packages/sys/src/linux/tests.rs`), including a child by `clone3` reaped by `waitid`
 and `io_uring_setup` under a seccomp filter giving the typed `ENOSYS`, with its control. The
 shared script every driver must end as the simulation does gains a cut, a ranged
 read, a sync and an append, and two planted bugs are caught:

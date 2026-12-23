@@ -2,8 +2,8 @@
 # BlazeCrypto.Curve25519 — Formally Verified GF(2^255 - 19) 5x51-Bit Limb Arithmetic
 
 Machine-checked Fiat-Crypto / HACL*-style verification of Blaze's `#![no_std]`
-Curve25519 / Ed25519 / X25519 prime-field representation (`crates/blaze-ed25519/src/field.rs`
-and `crates/blaze-pqc/src/x25519.rs`):
+Curve25519 / Ed25519 / X25519 prime-field representation (`packages/ed25519/src/field.rs`
+and `packages/pqc/src/x25519.rs`):
 
 - Prime modulus `P = 2^255 - 19`
 - 5-limb radix-`2^51` representation (`Limb5`) and integer interpretation `eval5`
@@ -48,11 +48,11 @@ def eval5 (x : Limb5) : Nat :=
 def Limb5.Tight (x : Limb5) : Prop :=
   x.l0 < 2 ^ 51 ∧ x.l1 < 2 ^ 51 ∧ x.l2 < 2 ^ 51 ∧ x.l3 < 2 ^ 51 ∧ x.l4 < 2 ^ 51
 
-/-- Weakly reduced limb bound (`crates/blaze-ed25519/src/field.rs`): every limb `< 2^52`. -/
+/-- Weakly reduced limb bound (`packages/ed25519/src/field.rs`): every limb `< 2^52`. -/
 def Limb5.Weak (x : Limb5) : Prop :=
   x.l0 < 2 ^ 52 ∧ x.l1 < 2 ^ 52 ∧ x.l2 < 2 ^ 52 ∧ x.l3 < 2 ^ 52 ∧ x.l4 < 2 ^ 52
 
-/-- Addition-chain input bound (`crates/blaze-ed25519/src/field.rs`): every limb `< 2^54`. -/
+/-- Addition-chain input bound (`packages/ed25519/src/field.rs`): every limb `< 2^54`. -/
 def Limb5.AddBound (x : Limb5) : Prop :=
   x.l0 < 2 ^ 54 ∧ x.l1 < 2 ^ 54 ∧ x.l2 < 2 ^ 54 ∧ x.l3 < 2 ^ 54 ∧ x.l4 < 2 ^ 54
 
@@ -60,7 +60,7 @@ def Limb5.AddBound (x : Limb5) : Prop :=
 def Limb5.FitsU64 (x : Limb5) : Prop :=
   x.l0 < 2 ^ 64 ∧ x.l1 < 2 ^ 64 ∧ x.l2 < 2 ^ 64 ∧ x.l3 < 2 ^ 64 ∧ x.l4 < 2 ^ 64
 
-/-- Wide accumulator bound (`crates/blaze-ed25519/src/field.rs::carry_wide`): every limb `< 2^121`. -/
+/-- Wide accumulator bound (`packages/ed25519/src/field.rs::carry_wide`): every limb `< 2^121`. -/
 def Limb5.FitsU121 (x : Limb5) : Prop :=
   x.l0 < 2 ^ 121 ∧ x.l1 < 2 ^ 121 ∧ x.l2 < 2 ^ 121 ∧ x.l3 < 2 ^ 121 ∧ x.l4 < 2 ^ 121
 
@@ -86,7 +86,7 @@ theorem fold_high_mod_p (lo hi : Nat) :
 
 /-! ### Carry Propagation (`carryPass`, `carryStep`, `carry`, `carriedParallel`) -/
 
-/-- One sequential carry pass (`crates/blaze-pqc/src/x25519.rs::reduce_weak`):
+/-- One sequential carry pass (`packages/pqc/src/x25519.rs::reduce_weak`):
 propagates `l0 → l1 → l2 → l3 → l4` and wraps `l4 / 2^51` times `19` back into `l0`. -/
 def carryPass (x : Limb5) : Limb5 :=
   let h1 := x.l1 + x.l0 / RADIX
@@ -102,7 +102,7 @@ def carryPass (x : Limb5) : Limb5 :=
   ⟨r0', r1, r2, r3, r4⟩
 
 /-- Wide sequential carry pass with final `r0 → r1` carry
-(`crates/blaze-ed25519/src/field.rs::carry_wide` & `crates/blaze-pqc/src/x25519.rs::mul`). -/
+(`packages/ed25519/src/field.rs::carry_wide` & `packages/pqc/src/x25519.rs::mul`). -/
 def carryStep (x : Limb5) : Limb5 :=
   let h1 := x.l1 + x.l0 / RADIX
   let r0 := x.l0 % RADIX
@@ -118,12 +118,12 @@ def carryStep (x : Limb5) : Limb5 :=
   let r0'' := r0' % RADIX
   ⟨r0'', r1', r2, r3, r4⟩
 
-/-- Full two-pass carry propagation (`crates/blaze-pqc/src/x25519.rs::to_bytes`),
+/-- Full two-pass carry propagation (`packages/pqc/src/x25519.rs::to_bytes`),
 reducing any 64-bit-bounded 5-limb vector to strictly `< 2^51` limbs. -/
 def carry (x : Limb5) : Limb5 :=
   carryPass (carryPass x)
 
-/-- Parallel single-step carry (`crates/blaze-ed25519/src/field.rs::carried`). -/
+/-- Parallel single-step carry (`packages/ed25519/src/field.rs::carried`). -/
 def carriedParallel (x : Limb5) : Limb5 :=
   ⟨ x.l0 % RADIX + (x.l4 / RADIX) * 19
   , x.l1 % RADIX + x.l0 / RADIX
@@ -215,7 +215,7 @@ theorem carry_no_u64_overflow (x : Limb5)
   omega
 
 /-- `carryStep` reduces any `2^121`-bounded 128-bit accumulator vector to weakly reduced
-`< 2^52` limbs (`crates/blaze-ed25519/src/field.rs::carry_wide`). -/
+`< 2^52` limbs (`packages/ed25519/src/field.rs::carry_wide`). -/
 theorem carryStep_weak_of_u121 (x : Limb5) (hx : x.FitsU121) :
     (carryStep x).Weak := by
   rcases hx with ⟨h0, h1, h2, h3, h4⟩
@@ -224,7 +224,7 @@ theorem carryStep_weak_of_u121 (x : Limb5) (hx : x.FitsU121) :
 
 /-! ### Field Addition, Subtraction, Scalar `× 19` / `× A24`, and 5×5 Multiplication -/
 
-/-- Limbwise addition with no carry chain (`crates/blaze-ed25519/src/field.rs::add`). -/
+/-- Limbwise addition with no carry chain (`packages/ed25519/src/field.rs::add`). -/
 def add5 (a b : Limb5) : Limb5 :=
   ⟨a.l0 + b.l0, a.l1 + b.l1, a.l2 + b.l2, a.l3 + b.l3, a.l4 + b.l4⟩
 
@@ -244,7 +244,7 @@ theorem add5_bounds_weak (a b : Limb5) (ha : a.Weak) (hb : b.Weak) :
   dsimp only [add5, Limb5.AddBound, Limb5.FitsU64]
   omega
 
-/-- Bias `16p` limb constants from `crates/blaze-ed25519/src/field.rs::sub`. -/
+/-- Bias `16p` limb constants from `packages/ed25519/src/field.rs::sub`. -/
 abbrev P16_0 : Nat := 16 * (2 ^ 51 - 19)
 abbrev P16_REST : Nat := 16 * (2 ^ 51 - 1)
 
@@ -253,7 +253,7 @@ theorem eval5_bias16p :
   decide
 
 /-- Bias-protected subtraction `a + 16p - b` followed by parallel carry
-(`crates/blaze-ed25519/src/field.rs::sub`). -/
+(`packages/ed25519/src/field.rs::sub`). -/
 def sub5 (a b : Limb5) : Limb5 :=
   carriedParallel
     ⟨ a.l0 + P16_0 - b.l0
@@ -328,7 +328,7 @@ theorem mul19_bounds (x : Limb5) (hx : x.AddBound) :
   omega
 
 /-- Multiplication by RFC 7748 Montgomery constant `A24 = 121665`
-(`crates/blaze-pqc/src/x25519.rs::mul_a24`). -/
+(`packages/pqc/src/x25519.rs::mul_a24`). -/
 def mulA24 (x : Limb5) : Limb5 :=
   carryStep ⟨x.l0 * A24, x.l1 * A24, x.l2 * A24, x.l3 * A24, x.l4 * A24⟩
 
@@ -342,7 +342,7 @@ theorem mulA24_eval_mod (x : Limb5) :
   rw [h]
 
 /-- Full 5×5 schoolbook multiplication with `19`-folding of high limbs
-(`crates/blaze-ed25519/src/field.rs::mul` and `crates/blaze-pqc/src/x25519.rs::mul`). -/
+(`packages/ed25519/src/field.rs::mul` and `packages/pqc/src/x25519.rs::mul`). -/
 def mul5Raw (a b : Limb5) : Limb5 :=
   let b1_19 := b.l1 * 19
   let b2_19 := b.l2 * 19
@@ -439,8 +439,8 @@ theorem mul5_bounds (a b : Limb5) (ha : a.AddBound) (hb : b.AddBound) :
 /-! ### Canonical Branchless Reduction `mod p` (`Fe::to_bytes`) -/
 
 /-- Constant-time conditional subtraction of `p = 2^255 - 19` from a tight (`< 2^51`)
-5-limb vector (`crates/blaze-ed25519/src/field.rs::to_bytes` &
-`crates/blaze-pqc/src/x25519.rs::to_bytes`). -/
+5-limb vector (`packages/ed25519/src/field.rs::to_bytes` &
+`packages/pqc/src/x25519.rs::to_bytes`). -/
 def reduceTight (h : Limb5) : Limb5 :=
   let q0 := (h.l0 + 19) / RADIX
   let q1 := (h.l1 + q0) / RADIX

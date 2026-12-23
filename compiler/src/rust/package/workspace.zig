@@ -207,6 +207,14 @@ const Paths = struct {
         if (!(try self.seen.getOrPut(self.a, dir)).found_existing) try self.list.append(self.a, dir);
     }
 
+    /// A folder of `packages/` with a `package.bl` names a program elsewhere (compiler/catalog.zig). It has no manifest.
+    fn pin(io: Io, dir: Io.Dir, name: S) !bool {
+        var folder = try dir.openDir(io, name, .{});
+        defer folder.close(io);
+        folder.access(io, "package.bl", .{}) catch |err| return if (err == error.FileNotFound) false else err;
+        return true;
+    }
+
     fn expand(self: *Paths, base: S, pattern: S) !void {
         if (std.mem.indexOfAny(u8, pattern, "[]?") != null or std.mem.indexOf(u8, pattern, "**") != null) return error.UnsupportedWorkspaceGlob;
         const star = std.mem.indexOfScalar(u8, pattern, '*') orelse return self.add(try path.resolveAlloc(self.a, &.{ base, pattern }));
@@ -222,6 +230,7 @@ const Paths = struct {
             if (entry.kind != .directory) continue;
             const name = entry.name;
             if (name.len < end - start - 1 or !std.mem.startsWith(u8, name, pattern[start..star]) or !std.mem.endsWith(u8, name, pattern[star + 1 .. end])) continue;
+            if (try pin(self.io, dir, name)) continue;
             const rest = pattern[@min(end + 1, pattern.len)..];
             try self.add(try path.resolveAlloc(self.a, &.{ parent, name, rest }));
         }
@@ -290,6 +299,9 @@ test "rust.package a member listed by name is in the workspace below an excluded
         try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ x[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname = '{s}'\nversion = '1.0.0'\n{s}", .{ path.basename(x[0]), x[1] }) });
     }
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // Nor has `crates/rg`, which pins a program elsewhere.
+    try tmp.dir.createDirPath(io, "crates/rg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "crates/rg/package.bl", .data = "" });
     // `crates/app` matches the glob and has no manifest. What is vendored is a dependency, not a member.
     const roots = try load(a, io, root);
     try t.expectEqual(1, roots.len);

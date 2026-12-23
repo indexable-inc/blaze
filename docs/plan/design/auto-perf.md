@@ -37,11 +37,11 @@ edited item digests rerun.
 | **Capability OS & Comptime IO** | Capsicum, CloudABI, WASI Preview 2 `Dir`, Zig `@embedFile` | **OS in the types** via monotone zero-cost marker axes: `Dir<P: Rights, S: Scope = Subtree>` (`ReadWrite -> ReadOnly`, `Subtree -> Flat` with `Leaf` single-segment names, plus monotone `Budget` quotas). Comptime runs (`blaze-comptime` + `blaze-roots`) bind every read/stat/list—and every `Seen::Absent` lookup—into the incremental `ReadList` automatically. |
 | **Linting** | Clippy, rust-analyzer diagnostics | **Profile-Guided Linting (PGL)** (`crates/blaze-lint/src/pgo.rs`): weights findings by historical runtime `share_ppm`, auto-promotes hot-path perf findings (`Clones`, `Allocs`, `AmbientHeap`, `AmbientHasher`, `SeqCstUnexplained`, `RawSync`, `BlockingOnPool`) to `Error`, optionally suppresses cold perf noise, and suggests `GenMap`/`SmallVec`/`CachePadded`/`interp_search` directly on hot functions. |
 | **Type discipline** | Manual code review, scattered lints | Zero-extra-pass token rules (`126+ MB/s/core` across all 31 rules): `blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`, and `blaze::anon_tuple_return` (denying anonymous stateful tuple returns like `(Option<T>, bool)` in favor of named structs). |
-| **PGO + LTO + JIT** | V8 Maglev/TurboFan, Graal/Truffle partial eval, AutoFDO/BOLT/Propeller | **Closed-loop content-addressed PGO** (`crates/blaze-lir/src/{pgo.rs, lto.rs}`): cold-start static estimator (`estimate_static`) seeds run #1; cross-run exponentially decayed `BPG1` records survive reboots and share across worktrees; bottom-up Tarjan SCC LTO runs `scalar_replace -> propagate -> dead` + PGO-guided `inline_guided` + post-inline SROA/const-fold; and **`blaze build` consumes persisted PGO by default**. |
+| **PGO + LTO + JIT** | V8 Maglev/TurboFan, Graal/Truffle partial eval, AutoFDO/BOLT/Propeller | **Closed-loop content-addressed PGO** (`packages/lir/src/{pgo.rs, lto.rs}`): cold-start static estimator (`estimate_static`) seeds run #1; cross-run exponentially decayed `BPG1` records survive reboots and share across worktrees; bottom-up Tarjan SCC LTO runs `scalar_replace -> propagate -> dead` + PGO-guided `inline_guided` + post-inline SROA/const-fold; and **`blaze build` consumes persisted PGO by default**. |
 
 ## 1. `bstd` Explicit-Allocator Performance Primitives
 
-Located in `crates/blaze-std/src/mem/fast.rs` and `crates/blaze-std/src/sync.rs`:
+Located in `packages/bstd/src/mem/fast.rs` and `packages/bstd/src/sync.rs`:
 
 - **`bstd::mem::SmallVec<T, const N: usize, A: Allocator>`**: inline stack storage up to `N`
   `Copy` items, spilling to explicit allocator `A` only past `N`, with fallible `try_push`
@@ -108,7 +108,7 @@ only blaze-lint's tests call `rank_findings` and `suggest_from_pgo`.
 
 ## 4. Closed-Loop Cross-Run PGO -> LIR SCC LTO -> JIT & `blaze build`
 
-Located in `crates/blaze-lir/src/{pgo.rs, lto.rs, summary.rs, inline.rs}`:
+Located in `packages/lir/src/{pgo.rs, lto.rs, summary.rs, inline.rs}`:
 
 1. **Cold-start static estimate (`PgoSiteTable::estimate_static`)**: on run #1 before any runtime
    samples exist, seeds hot weights for calls inside loops and `0` for `#[cold]` / landing pads.

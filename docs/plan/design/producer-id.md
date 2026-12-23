@@ -50,7 +50,7 @@ step of rule 76, taken when the expansion-key lane next changes that file.
 A FORMAT number (a record's layout, `ENTRY_FORM`, a magic) stays a typed integer constant: it
 names a contract between a writer and a reader, not code.
 
-## The types (crates/blaze-ids/src/producer.rs)
+## The types (packages/ids/src/producer.rs)
 
 blaze-ids is the lowest crate every producer names (it holds `ContentId` and `Hasher`), so it is
 the one home (rule 30).

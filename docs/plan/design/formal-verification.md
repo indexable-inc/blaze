@@ -2,7 +2,7 @@
 status: plan
 summary: "Lean proofs about MIR and sans-IO models, their trusted assumptions, and plans to connect them to compiler output. The analysis package checks real-valued derivative and rewrite rules."
 date: 2026-11-10
-unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
+unbuilt: [packages/diff, packages/diff-mir]
 ---
 # Formal verification: blaze's MIR to Lean
 
@@ -624,7 +624,7 @@ statement is printed in proofs.md so a reader can.
 - Correspondence between the checked models and the source, including front-end lowering.
 - Runtime lowering (drop elaboration, asserts, cleanup, upvars, packed drops), every pass
   without a proof or a validation, and monomorphization.
-- The lowering to LIR (crates/blaze-lir) and from LIR to machine code, with layout, ABI and
+- The lowering to LIR (packages/lir) and from LIR to machine code, with layout, ABI and
   unwinding.
 - Below it: the linker, the loader, the OS, hardware.
 - For the derivative theorems, what ["Derivatives"](#derivatives-2026-11-10) lists: Mathlib,
@@ -633,7 +633,7 @@ statement is printed in proofs.md so a reader can.
 ## Two semantics, one lowering
 
 MIR's semantics, above, is the specification of Rust programs: typed, with places, panics
-and undefined behaviour. LIR ([lir.md](lir.md), `crates/blaze-lir`) will get its
+and undefined behaviour. LIR ([lir.md](lir.md), `packages/lir`) will get its
 own, lower semantics: SSA with block parameters, machine types, bytes and pointers with
 provenance, no Rust types. It is not written now: LIR has no producer yet (code generation
 still builds Cranelift IR from MIR), and a specification nothing runs against rots.

@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Whole-program devirtualization. A final binary's program lists every vtable it makes, so the set of types behind each object type is closed; a `dyn` call with one possible type becomes a direct call, with two to four a vtable compare per type, keyed by the facts each body read. What makes a set closed, the guarantees relied on, vtable identity and keys. Built - the profile-guided half (speculative devirtualization of hot indirect calls in crates/blaze-lir). Not built - the closed-world half.
+summary: Whole-program devirtualization. A final binary's program lists every vtable it makes, so the set of types behind each object type is closed; a `dyn` call with one possible type becomes a direct call, with two to four a vtable compare per type, keyed by the facts each body read. What makes a set closed, the guarantees relied on, vtable identity and keys. Built - the profile-guided half (speculative devirtualization of hot indirect calls in packages/lir). Not built - the closed-world half.
 date: 2026-11-02
 ---
 # Whole-program devirtualization (devirt)
@@ -13,10 +13,10 @@ each match a direct call.
 
 ## Built: the profile-guided half
 
-`speculative_devirt` (`crates/blaze-lir/src/simplify/devirt.rs`) rewrites an indirect call
+`speculative_devirt` (`packages/lir/src/simplify/devirt.rs`) rewrites an indirect call
 (`Op::CallIndirect`, a `dyn` method or a function pointer) whose profile (`BPG1`) shows one
 dominant target (at least `min_devirt_hit_percent`, default 80) into a guarded direct call with
-the indirect call kept on the cold path. The whole-module LTO pass (`crates/blaze-lir/src/lto.rs`)
+the indirect call kept on the cold path. The whole-module LTO pass (`packages/lir/src/lto.rs`)
 runs it before its call-graph condensation, so the new direct edges are inlined bottom-up.
 
 ## Not built: the closed-world half

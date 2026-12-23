@@ -51,7 +51,7 @@ Not working yet: `native_lanes!(T)` of a generic `T` in a const argument
 (`generic_const_exprs`); write the function over `const N: usize`.
 
 **Nothing else.** Construction and indexing exist (`from_array`, `splat`, `Index`); no literal
-syntax. Scalar loops are the optimizing tier's vectorizer (crates/blaze-lir/src/simplify/vectorize.rs;
+syntax. Scalar loops are the optimizing tier's vectorizer (packages/lir/src/simplify/vectorize.rs;
 the dev tier's stencils do not vectorize), and `blaze::vecreport` ([vecreport](vecreport.md)) says why a loop stayed scalar.
 
 **Gaps found and left out.** (a) A width per clone: a type cannot differ between clones, so

@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Specializing functions on constant arguments - a copy of a callee compiled knowing a constant argument it branches on, with the decided branches gone; when a call gets one, the budgets, why `#[inline(never)]` callees get copies and addressed or exported ones do not, the keys and the guarantees relied on. Not built on the item layer; the LIR clone (`specialize_body_const_param` in crates/blaze-lir/src/lto.rs) is built, not wired.
+summary: Specializing functions on constant arguments - a copy of a callee compiled knowing a constant argument it branches on, with the decided branches gone; when a call gets one, the budgets, why `#[inline(never)]` callees get copies and addressed or exported ones do not, the keys and the guarantees relied on. Not built on the item layer; the LIR clone (`specialize_body_const_param` in packages/lir/src/lto.rs) is built, not wired.
 date: 2026-11-02
 ---
 # Specializing functions on constant arguments
@@ -12,7 +12,7 @@ rustc has no such pass. LLVM's interprocedural constant propagation and function
 specialization do part of it, but only within the module they are given.
 
 Not built on the item layer. The clone itself is `specialize_body_const_param` in
-`crates/blaze-lir/src/lto.rs`: a callee with one entry parameter fixed to an integer constant,
+`packages/lir/src/lto.rs`: a callee with one entry parameter fixed to an integer constant,
 the signature kept, run through the whole LIR pipeline. It is built, not wired: nothing calls it.
 The rules below are what the wiring decides.
 

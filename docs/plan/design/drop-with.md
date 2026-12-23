@@ -7,7 +7,7 @@ date: 2026-11-27
 
 In `blaze-2027` this becomes one part of [how a value ends](end-of-a-value.md).
 
-[`blaze_own::DropWith`](../../../crates/blaze-own/src/brand.rs) consumes a value with
+[`blaze_own::DropWith`](../../../packages/own/src/brand.rs) consumes a value with
 an external context. For [canonical vectors](using-alloc-unification.md), growth and
 destruction must use the allocator that owns the block. The rules below specify automatic
 elaboration. Where the linear checker requires explicit consumption, call `drop_with`
@@ -87,7 +87,7 @@ where
   sequentially for each field in declaration order; panic safety runs via MIR unwind edges.
 - **Enums and std wrappers:** `inline for v in variants_of::<T>()` dispatches on the active variant
   and tears down only its payload fields. Until full comptime derivation lands in the front end,
-  `crates/blaze-own/src/brand.rs` ships explicit `DropWith<C>` impls for `Option<T>`, `Result<T, E>`
+  `packages/own/src/brand.rs` ships explicit `DropWith<C>` impls for `Option<T>`, `Result<T, E>`
   (when `E` is non-linear), and panic-safe `(T, U)` (for `C: Copy`).
 
 ## 3. Explicit binding syntax (`with(cx)` / `defer`) vs branded-scope resolution

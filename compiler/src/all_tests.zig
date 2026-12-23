@@ -42,6 +42,7 @@ comptime {
     _ = @import("cli/repl_session.zig");
     _ = @import("cli/repl_store.zig");
     _ = @import("cli/self_cmd.zig");
+    _ = @import("cli/session.zig");
     _ = @import("cli/sig_cmd.zig");
     _ = @import("cli/sig_facts.zig");
     _ = @import("cli/store_cmd.zig");
@@ -58,8 +59,6 @@ comptime {
     _ = @import("codegen/aarch64/tests/peephole.zig");
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/assembler.zig");
-    _ = @import("codegen/dep_fn_cache.zig");
-    _ = @import("codegen/dep_fn_cache_tests.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/glibc.zig");
@@ -170,6 +169,7 @@ comptime {
     _ = @import("project/merge_rust.zig");
     _ = @import("project/merge_toml.zig");
     _ = @import("project/merge_zig.zig");
+    _ = @import("project/package.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
     _ = @import("project/recheck.zig");
@@ -179,6 +179,7 @@ comptime {
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
+    _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("project/wrappers.zig");
     _ = @import("rust/body/check/calls.zig");
@@ -400,6 +401,7 @@ comptime {
     _ = @import("rust/tests/mono/slice_iteration.zig");
     _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/native_edits.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/ownership.zig");
     _ = @import("rust/tests/portable.zig");

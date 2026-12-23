@@ -3,7 +3,7 @@ import BlazeSemantics.Air
 /-!
 # BlazeSemantics.RewriteVerify — Alive2-in-Lean Verified Optimizer Rewrites & Declarative Rule Table
 
-Machine-checked peephole and strength-reduction rewrite verifier for Blaze AIR (`crates/blaze-lir/src/simplify/rules`):
+Machine-checked peephole and strength-reduction rewrite verifier for Blaze AIR (`packages/lir/src/simplify/rules`):
 
 1. **Declarative Pattern Language (`Pat`, `Precond`, `RewriteRule`)**:
    Every rewrite rule is first-class inspectable data (`name`, `category`, `lhs`, `rhs`, `precond`,

@@ -100,7 +100,7 @@ the `const static` block runs blaze-sql's checker with no const checking (non-co
 
 ## What blaze-sql needs from the evaluator
 
-blaze-sql (`crates/blaze-sql` on main) has no `const fn`: every function allocates through `A:
+blaze-sql (`packages/sql` on main) has no `const fn`: every function allocates through `A:
 Allocator`, uses iterators and closures, `fmt::Display` for errors, `str::parse::<f64>` for
 real literals, and `TypeId::of` in `RustTy`. None of it is const-checkable, all of it runs in
 a `const static` block:

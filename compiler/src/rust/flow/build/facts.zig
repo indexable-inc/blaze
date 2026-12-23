@@ -30,6 +30,17 @@ pub const Part = enum {
     whole,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
+
+    // Substitution can introduce downstream types. Use the same visibility
+    // for their ownership facts and the loans of their teardown calls.
+    pub fn tableFor(part: Part, a: std.mem.Allocator, ts: ty.Types, owner: ids.Def) types.infer.Table {
+        var table = switch (part) {
+            .whole => types.infer.Table.init(a, ts, owner.owner()),
+            .instance => types.infer.Table.codegen(a, ts),
+        };
+        table.erased = true;
+        return table;
+    }
 };
 pub const Facts = struct {
     pub const Linear = linear.Facts;
@@ -550,13 +561,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break;
         }
     };
-    // Source can only rely on upstream impls. Substitution can introduce a caller's
-    // type, whose Copy and Drop impls are invisible from the generic definition.
-    var table = switch (part) {
-        .whole => types.infer.Table.init(a, ts, h.owner.owner()),
-        .instance => types.infer.Table.codegen(a, ts),
-    };
-    table.erased = true;
+    var table = part.tableFor(a, ts, h.owner);
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {

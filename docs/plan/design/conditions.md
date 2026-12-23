@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "How records use presence conditions (crates/blaze-cond) so one `blaze check` answers for every target, feature set and switch: an entry carries a `Cond` (a hash-consed decision diagram over atoms with stable keys), a task runs under a path condition and forks only on distinct outcomes of a lookup, a record is stored with the condition it holds under and that condition's support as its cfg read list. crates/blaze-cond is built; left to build is the switch of crates/blaze-drive/src/condition.rs's fork-per-variable `Condition` and its caps (16 atoms, 64 conditions) to it. Also not built: features as conditions in the unit graph, and the reachability lints (`blaze::dead`, `blaze::test_only`, `blaze::cfg_only`) over a record's condition. Open: checking one body under several outcomes."
+summary: "How records use presence conditions (packages/cond) so one `blaze check` answers for every target, feature set and switch: an entry carries a `Cond` (a hash-consed decision diagram over atoms with stable keys), a task runs under a path condition and forks only on distinct outcomes of a lookup, a record is stored with the condition it holds under and that condition's support as its cfg read list. packages/cond is built; left to build is the switch of crates/blaze-drive/src/condition.rs's fork-per-variable `Condition` and its caps (16 atoms, 64 conditions) to it. Also not built: features as conditions in the unit graph, and the reachability lints (`blaze::dead`, `blaze::test_only`, `blaze::cfg_only`) over a record's condition. Open: checking one body under several outcomes."
 date: 2026-11-15
 ---
 # Presence conditions in records
@@ -8,13 +8,13 @@ date: 2026-11-15
 bottom.md 11, "One check covers every configuration". Today's design
 (crates/blaze-drive/src/condition.rs) re-enters a task once per value of each cfg variable it
 reads, and a record's condition is a partial assignment. A module's scope record reads every
-switch that gates one of its items: measured with `crates/blaze-cond/examples/cost.rs`, the
+switch that gates one of its items: measured with `packages/cond/examples/cost.rs`, the
 read list of tokio 1.43's root is 24 variables, rustix 0.38's 47, so the fork design makes up
 to 2^24 and 2^47 records, or refuses past 64. The fix is known from variability-aware analysis
 of C (TypeChef, Kästner et al., OOPSLA 2011; SuperC, Gazzillo and Grimm, PLDI 2012): never fork
 the record; each entry carries its presence condition.
 
-## The values (built: crates/blaze-cond)
+## The values (built: packages/cond)
 
 - A variable is a boolean with a name: `feature:<package>/<feature>`, `cfg:<name>`,
   `cfg:<name>="<value>"`. Stored conditions name it by its `VarKey` (64 bits of BLAKE3's key

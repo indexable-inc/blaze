@@ -81,10 +81,10 @@ edition. The manifests are 796 of 796 read by `Layout` (editions: 2015 55, 2018 
 
 | step | covered | stops it | time |
 |---|---|---|---|
-| outline | 22,309 files (18,005 under src/ or build.rs), 11.9 M lines, 549.4 MB; 3,609,161 items | 0 syntax errors in src/ (was 292, all a `\` before CR LF in a string, fixed by one line-break rule in crates/parser/src/line_break.rs; the expander's lexer refuses 0 files, was 8). 37 more are in docs and ui-test fixtures (derivative's doc/, pin-project's tests/ui), which are not Rust or not meant to be. 0 unhandled forms | 8.0 s on 1 thread, 1.0 s on 18; heap 42 MB |
+| outline | 22,309 files (18,005 under src/ or build.rs), 11.9 M lines, 549.4 MB; 3,609,161 items | 0 syntax errors in src/ (was 292, all a `\` before CR LF in a string, fixed by one line-break rule in packages/parser/src/line_break.rs; the expander's lexer refuses 0 files, was 8). 37 more are in docs and ui-test fixtures (derivative's doc/, pin-project's tests/ui), which are not Rust or not meant to be. 0 unhandled forms | 8.0 s on 1 thread, 1.0 s on 18; heap 42 MB |
 | `macro_rules!` | 5,543 definitions, all prepared; 512,336 outermost calls, 149,492 of the package's own | 140,986 expanded (94.3%), 0 refused. The other 8,506 name two same-named definitions (cfg variants), which needs names. 340 of 474 packages expand every own call. The expander's lexer refused 8 files of the same CRLF class; it now refuses 0 (fixed in `blaze_expand::lex`) | 729.6 ms on 18 |
 
-The outline's CRLF class is in `crates/parser`'s `lexed_str`; it goes to the CRLF lane.
+The outline's CRLF class is in `packages/parser`'s `lexed_str`; it goes to the CRLF lane.
 
 ## Lint findings by adoption step (stage f)
 

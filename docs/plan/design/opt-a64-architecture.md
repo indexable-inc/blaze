@@ -18,7 +18,7 @@ All four V3 architectural pillars are built, wired end-to-end, and verified on A
    - `repeat` and `aggregate` write directly to the AIR assignment destination. Uniform-byte array repeats use `Op::Memset`.
    - `capture_value` snapshots address-represented operands before writing the destination so overlapping assignments preserve the original values.
 
-2. **Unified MemorySSA (`crates/blaze-lir/src/simplify/memssa.rs`)**:
+2. **Unified MemorySSA (`packages/lir/src/simplify/memssa.rs`)**:
    - Single canonical home for alias partitioning (proven non-escaping `Op::Slot` byte intervals `[lo, hi)` + disjoint-base Rust alias proofs vs Escaped/Heap `MemVersion` chain + loop-header `MemPhi` barriers), store-to-load forwarding (exact interval + uniform-byte `Memset` constant folding), Dead-Store Elimination, dead-temp bulk-copy elision + slot compaction, and `DataAddr`/noalias Memory LICM hoisting.
    - Unified forwarding and bulk-copy optimization under MemorySSA.
 
@@ -34,12 +34,12 @@ All four V3 architectural pillars are built, wired end-to-end, and verified on A
 4. **Whole-Program Ephemeral Zero-ABI & PGO (`export_lto.rs` + `abi.rs` + `ifconv.rs` + `opt/mod.rs`)**:
    - **Incremental-cache invariant (Rules 21, 60)**: Portable `CodeStore` records remain strictly item-grain with standard C ABI. Whole-program `InternalFast` (15 GPR / 16 FP args, guarded by `can_use_internal_fast_a64(..., InternalFastRole::{Caller, Callee})` with zero silent C-ABI fallback), `ColdPreserveAll` (`nounwind` cold callees), `ScratchOrder`, bottom-up Tarjan SCC IPRA, and 2-tier hot/cold emission run strictly inside `blaze export`'s ephemeral scratch frame.
    - `extern "C"`, `#[no_mangle]`, address-taken, and unwinding callees remain strictly `CAbi`.
-   - `BPG1` profiles live in `crates/blaze-lir/src/pgo.rs`. The optimizer reads `BPG2` branch counts through `Bpg2View` in `crates/blaze-bpg2/src/lib.rs` for if-conversion and Ext-TSP hot/cold layout.
+   - `BPG1` profiles live in `packages/lir/src/pgo.rs`. The optimizer reads `BPG2` branch counts through `Bpg2View` in `crates/blaze-bpg2/src/lib.rs` for if-conversion and Ext-TSP hot/cold layout.
 
 ## The LIR Mid-End and the Tier
 
-- **Mid-end (`crates/blaze-lir/src/simplify/aegraph.rs`, `licm.rs`, `reg_budget.rs`)**: `aegraph_optimize` runs a single dominator-scoped acyclic e-graph pass (GVN, commutative canonicalization, algebraic identities, constant folding, strength reduction, magic udiv/urem, store-to-load forwarding, integrated DCE) alongside `hoist_loop_invariants` (`licm.rs`) and `RegBudget` (`reg_budget.rs`); `crates/blaze-emit/src/opt/mod.rs` runs it before `misel`.
-- **Cross-function (`crates/blaze-lir/src/lto.rs`, `pgo.rs`, `summary.rs`)**: bottom-up Tarjan SCC inlining, decayed `BPG1` profiles, and PGO-guided speculative devirtualization of `CallIndirect` (`simplify/devirt.rs`, called from `lto.rs`).
+- **Mid-end (`packages/lir/src/simplify/aegraph.rs`, `licm.rs`, `reg_budget.rs`)**: `aegraph_optimize` runs a single dominator-scoped acyclic e-graph pass (GVN, commutative canonicalization, algebraic identities, constant folding, strength reduction, magic udiv/urem, store-to-load forwarding, integrated DCE) alongside `hoist_loop_invariants` (`licm.rs`) and `RegBudget` (`reg_budget.rs`); `crates/blaze-emit/src/opt/mod.rs` runs it before `misel`.
+- **Cross-function (`packages/lir/src/lto.rs`, `pgo.rs`, `summary.rs`)**: bottom-up Tarjan SCC inlining, decayed `BPG1` profiles, and PGO-guided speculative devirtualization of `CallIndirect` (`simplify/devirt.rs`, called from `lto.rs`).
 - **Tier (`TierName::Optimizer`, `crates/blaze-tier/src/seam.rs`)**: `TierName` has three canonical tiers (`Reference`, `Fast`, `Optimizer`), with `FastTier` streaming eligible scalar AArch64 functions through `misel -> DirectEncodeSink` (`crates/blaze-emit/src/tpde_a64.rs`) and `Optimizer` running full mid-end + `misel` + `mra`. In-process one-shot W^X execution lives in `crates/blaze-launch-rt/src/exec.rs`.
 
 ## Verified Results (Apple M5 Max, 1 P-Core, `MB/s/core`)

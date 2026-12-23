@@ -1,13 +1,13 @@
 ---
 status: current
-summary: Full sans-IO, Git-wire-compatible VCS engine (`crates/blaze-git`) with pluggable storage backends, a macOS-optimized native `.bgit` format (mmap'd Zstd/Raw object slabs, binary fanout index, single-file binary reftable, `CGPH` commit-graph), ORT-style O(changed) 3-way merge, Git protocol v2 + v1 push server & client (Smart HTTP + stdio/stream), and `bgit infect` to convert existing `.git` repos in place.
+summary: Full sans-IO, Git-wire-compatible VCS engine (`packages/git`) with pluggable storage backends, a macOS-optimized native `.bgit` format (mmap'd Zstd/Raw object slabs, binary fanout index, single-file binary reftable, `CGPH` commit-graph), ORT-style O(changed) 3-way merge, Git protocol v2 + v1 push server & client (Smart HTTP + stdio/stream), and `bgit infect` to convert existing `.git` repos in place.
 date: 2026-11-26
 ---
 # Sans-IO Git Engine, Native `.bgit` Store, 3-Way Merge, Wire Server/Client, and `infect`
 
 ## Goal
 
-Extend `crates/blaze-git` (pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`,
+Extend `packages/git` (pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`,
 explicit allocator, zero third-party crates) into a full Git-wire-compatible engine that is
 dramatically faster than `git` on macOS (APFS / Apple Silicon), works over **any** storage backend
 (`ObjectStore` + `RefStore` traits), speaks Git wire protocol as **both server and client**
@@ -17,10 +17,10 @@ repositories into our native `.bgit` format (plus `disinfect` to export back to 
 
 ## Chosen design vs losing alternative
 
-- **Chosen: Pluggable sans-IO traits (`ObjectStore` / `RefStore`) + native `.bgit` mmap slabs (`BGOB`/`BGIX`/`BGRF`/`CGPH`) + thin native driver (`crates/bgit`).**
+- **Chosen: Pluggable sans-IO traits (`ObjectStore` / `RefStore`) + native `.bgit` mmap slabs (`BGOB`/`BGIX`/`BGRF`/`CGPH`) + thin native driver (`packages/bgit`).**
   All object encoding, pack v2 writing/delta encoding, thin-pack unpacking, protocol v2/v1 server
   and client state machines, Smart HTTP framing, ORT 3-way merge, and `infect` conversion live in
-  `crates/blaze-git` (`#![blaze::sans_io]`), tested under `blaze_sim::check` with planted-bug
+  `packages/git` (`#![blaze::sans_io]`), tested under `blaze_sim::check` with planted-bug
   controls and verified end-to-end against real `git`.
 - **Losing alternative: Wrapping loose `.git/objects/ab/cdef...` + loose `.git/refs/**` directly.**
   On macOS APFS, creating/opening/fsyncing thousands of loose files and ref directories hits

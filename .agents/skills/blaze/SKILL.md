@@ -5,7 +5,7 @@ description: Start any Blaze task here. Select a toolchain, focus checks, isolat
 
 # Start here
 
-Releases use the native compiler in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)). Check [remaining Rust dependencies](../../../docs/plan/design/one-compiler.md) before changing the older compiler or its library.
+Releases use the native compiler in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig))..
 Write no `use` lines in new `blaze-2027` code: [names are found](../../../docs/plan/design/found-names.md). Qualify a name that several items have.
 A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
@@ -21,6 +21,9 @@ In the REPL leave out `use` and `?`. Blaze reports tried edits with `did:`.
 Preview individually checked fixes with `blaze eval 'project.check().fix()'` or [select one choice and grant writes](../../../docs/repl.md#preview-and-write-fixes).
 
 ## Focus a run
+
+- From `compiler/` on Apple silicon, build as in `.github/workflows/archive.yml` with `zig libc > .zig-cache/libc.txt` (create `.zig-cache` first) and `zig build user -j4 -Dtarget=aarch64-macos -Dversion=0.0.0 --libc "$PWD/.zig-cache/libc.txt"`. The host libraries need the SDK headers.
+- After that build, `BLAZE_JOBS=4 zig test tools/session.zig` compares answers after 200 edits with fresh commands and checks the memory footprint through request 1,000.
 
 [Check](../../../AGENTS.md#check) has the usual commands. Here is the rest.
 

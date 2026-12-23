@@ -6,9 +6,9 @@ date: 2026-11-02
 # Ray tracing
 
 This builds on [plan.md](plan.md): the same `#[gpu::kernel]`, the same one-session compile, the
-same `Device` backends. Built: `crates/gpu/src/ray.rs` runs `Tlas::trace`, `Tlas::occluded`
+same `Device` backends. Built: `packages/gpu/src/ray.rs` runs `Tlas::trace`, `Tlas::occluded`
 and the iterative `RayQuery` on the CPU, over slice-backed acceleration structures; the MSL
-emitter (`crates/gpu/src/emit.rs`) includes `<metal_raytracing>` for a kernel that takes a
+emitter (`packages/gpu/src/emit.rs`) includes `<metal_raytracing>` for a kernel that takes a
 `Tlas`. No device runs a query yet.
 
 ## What each API offers

@@ -30,7 +30,7 @@
       "action": "SCMP_ACT_ALLOW"
     },
     {
-      "comment": "Blaze additions for `blaze test` Linux test sandbox (crates/blaze-sys/src/linux/confine.rs): unprivileged user/net/ipc/mount namespaces, detached read-only mount isolation, and pivot_root for CARGO_BIN_EXE_* test binaries.",
+      "comment": "Blaze additions for `blaze test` Linux test sandbox (packages/sys/src/linux/confine.rs): unprivileged user/net/ipc/mount namespaces, detached read-only mount isolation, and pivot_root for CARGO_BIN_EXE_* test binaries.",
       "names": [
         "unshare",
         "mount",
