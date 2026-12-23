@@ -260,3 +260,34 @@ test "rust.session a procedural macro crate sees the proc_macro library, another
         try t.expectEqual(macros, c.faults().len == 0);
     }
 }
+
+test "rust.session allocation failure never registers an incomplete crate" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return "pub struct Item;";
+        }
+
+        fn run(backing: A) !void {
+            var arena = std.heap.ArenaAllocator.init(backing);
+            defer arena.deinit();
+            var session = try Session.init(arena.allocator(), &.{});
+            const crate = session.add(.{
+                .symbols = session.symbols,
+                .id = @fromBackingInt(0),
+                .name = "client",
+                .file = "lib.rs",
+                .read = read,
+                .edition = .rust2021,
+            }) catch |err| {
+                try t.expectEqual(0, session.crates.items.len);
+                return err;
+            };
+            try t.expectEqual(0, crate.faults().len);
+            const db = try session.queries(1);
+            try t.expectEqual(1, db.offsets.len);
+            try t.expectEqual(crate.count(), db.definitions.len);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Fixture.run, .{});
+}
