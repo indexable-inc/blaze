@@ -208,22 +208,50 @@ const Builder = struct {
     projections: std.ArrayList(g.Projection) = .empty,
     operands: std.ArrayList(g.Operand) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
+    targets: std.ArrayList(g.Target) = .empty,
     blocks: std.ArrayList(g.BlockInfo) = .empty,
     /// How a call that owes nothing on the way out unwinds. `unreachable_` where a panic aborts.
     unwind: g.Unwind,
 
-    fn local(b: *Builder, t: T) !g.Local {
+    pub fn local(b: *Builder, t: T) !g.Local {
         try b.locals.append(b.a, .{ .ty = t, .mutable = true, .origin = b.origin });
         return @fromBackingInt(@intCast(b.locals.items.len - 1));
     }
 
-    fn project(b: *Builder, l: g.Local, p: g.Projection) !g.Place {
+    pub fn project(b: *Builder, l: g.Local, p: g.Projection) !g.Place {
         try b.projections.append(b.a, p);
         return .{ .local = l, .path = .{ .start = @intCast(b.projections.items.len - 1), .len = 1 } };
     }
 
+    pub fn borrow(b: *Builder, self: g.Local, variant: ?u32, index: u32, field: T, ts: ty.Types) !g.Local {
+        const ref = try b.local(try ts.make(.{ .ref = .{ .ty = field, .mutability = .not, .region = .re_erased } }));
+        const at = b.projections.items.len;
+        try b.projections.append(b.a, .deref);
+        if (variant) |v| try b.projections.append(b.a, .{ .downcast = v });
+        try b.projections.append(b.a, .{ .field = .{ .index = index, .ty = field } });
+        const place: g.Place = .{ .local = self, .path = .{ .start = @intCast(at), .len = @intCast(b.projections.items.len - at) } };
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = place } } } });
+        return ref;
+    }
+
+    /// The caller fills in the first block of each variant as it emits it.
+    pub fn dispatch(b: *Builder, _: anytype, self: g.Local, _: T, adt: *const query.Adt) !usize {
+        const base = b.targets.items.len;
+        if (adt.variants.len == 0) {
+            try b.end(.unreachable_);
+            return base;
+        }
+        const tag: T = .prim(adt.repr.int orelse .isize);
+        const value = g.Place.of(try b.local(tag));
+        const place = try b.project(self, .deref);
+        try b.statements.append(b.a, .{ .assign = .{ .place = value, .value = .{ .discriminant = place } } });
+        for (0..adt.variants.len) |v| try b.targets.append(b.a, .{ .value = v, .block = undefined });
+        try b.end(.{ .switch_int = .{ .value = .{ .copy = value }, .ty = tag, .targets = .{ .start = @intCast(base), .len = @intCast(adt.variants.len) }, .otherwise = null, .names = .variants } });
+        return base;
+    }
+
     /// Ends a block that holds every statement since the last one.
-    fn end(b: *Builder, terminator: g.Terminator) !void {
+    pub fn end(b: *Builder, terminator: g.Terminator) !void {
         const from = if (b.blocks.items.len == 0) 0 else blk: {
             const last = b.blocks.items[b.blocks.items.len - 1].statements;
             break :blk last.start + last.len;
@@ -232,25 +260,25 @@ const Builder = struct {
     }
 
     /// Ends a program point that only a panic reaches: drops `l`, then goes on with the panic at `next`.
-    fn dropUnwinding(b: *Builder, l: g.Local, next: usize) !void {
+    pub fn dropUnwinding(b: *Builder, l: g.Local, next: usize) !void {
         try b.end(.{ .drop = .{ .place = .of(l), .target = @fromBackingInt(@intCast(next)), .unwind = .terminate } });
         b.blocks.items[b.blocks.items.len - 1].cleanup = true;
     }
 
-    fn resumeUnwinding(b: *Builder) !void {
+    pub fn resumeUnwinding(b: *Builder) !void {
         try b.end(.unwind_resume);
         b.blocks.items[b.blocks.items.len - 1].cleanup = true;
     }
 
-    fn finish(b: *Builder, queue: anytype, key: T, args: u32) !void {
+    pub fn finish(b: *Builder, queue: anytype, key: T, args: u32) !void {
         return b.finishAs(queue, key, args, .{});
     }
 
-    fn finishAs(b: *Builder, queue: anytype, key: T, args: u32, flags: ty.SigFlags) !void {
+    pub fn finishAs(b: *Builder, queue: anytype, key: T, args: u32, flags: ty.SigFlags) !void {
         try made(queue, key, try b.body(queue, key, args), flags);
     }
 
-    fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
+    pub fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
         return .{
             .phase = .lowered,
             .owner = queue.ts.get(key).fn_def.def,
@@ -261,7 +289,7 @@ const Builder = struct {
             .statement_origins = &.{},
             .projections = b.projections.items,
             .operands = b.operands.items,
-            .targets = &.{},
+            .targets = b.targets.items,
             .promoted = &.{},
             .asms = &.{},
             .annotations = &.{},
@@ -447,32 +475,10 @@ fn clone(queue: anytype, key: T) !bool {
         try b.finish(queue, key, 1);
         return true;
     }
-    const values = try queue.scratch.alloc(g.Operand, fields.len);
-    for (fields, values, 0..) |field, *value, i| {
-        const ref = try b.local(try ts.make(.{ .ref = .{ .ty = field, .mutability = .not, .region = .re_erased } }));
-        const at: u32 = @intCast(b.projections.items.len);
-        try b.projections.appendSlice(b.a, &.{ .deref, .{ .field = .{ .index = @intCast(i), .ty = field } } });
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .{ .local = self, .path = .{ .start = at, .len = 2 } } } } } });
-        const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(&.{.of(.ty, field)}) } });
-        const new = try b.local(field);
-        value.* = .{ .move = .of(new) };
-        try b.operands.append(b.a, .{ .copy = .of(ref) });
-        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = @intCast(i), .len = 1 }, .dest = .of(new), .target = @fromBackingInt(@intCast(i + 1)), .unwind = if (b.unwind == .resume_ and i != 0) .{ .cleanup = @fromBackingInt(@intCast(fields.len + i)) } else b.unwind } });
-    }
-    try b.operands.appendSlice(b.a, values);
-    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
-        .kind = switch (ts.get(t)) {
-            inline .closure, .coroutine_closure => |c| .{ .closure = .{ .def = c.def, .args = c.args } },
-            else => .tuple,
-        },
-        .fields = .{ .start = @intCast(fields.len), .len = @intCast(fields.len) },
-    } } } });
-    try b.end(.return_);
-    // The clones made before the one that panics, last first. Block `fields.len + i` drops clone `i - 1`.
-    if (b.unwind == .resume_ and fields.len > 1) {
-        for (values[0 .. fields.len - 1], 0..) |value, i| try b.dropUnwinding(value.move.local, if (i == 0) 2 * fields.len else fields.len + i);
-        try b.resumeUnwinding();
-    }
+    try @import("given_clone.zig").fields(&b, queue, key, out, self, fields, null, switch (ts.get(t)) {
+        inline .closure, .coroutine_closure => |c| .{ .closure = .{ .def = c.def, .args = c.args } },
+        else => .tuple,
+    });
     try b.finish(queue, key, 1);
     return true;
 }
