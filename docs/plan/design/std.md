@@ -5,6 +5,11 @@ date: 2026-11-10
 ---
 # bstd: blaze's standard library
 
+bstd is the library part of [the goal](../../philosophy.md#the-goal): an algorithm, its limits and its
+tuning are worked out once, and a program names them in one call. The cost is what a call must still
+say: its allocator, its authority, how durable a write is. Those change the answer, the safety or a
+limit on resources, so bstd never leaves them out.
+
 bstd targets every blaze crate and eventually the blaze edition’s `std`.
 `crates/blaze-core` implements drivers and `crates/blaze-std` the S1 interface.
 [std-bstd-bridge.md](std-bstd-bridge.md) covers incremental Rust-edition adoption via a shared
@@ -157,7 +162,7 @@ Each layer uses only the ones below it.
 
 | layer | module | what it is |
 |---|---|---|
-| 4 | `bstd::{fs, net, env, clock, rng, task, process, out}` | the capability types people use |
+| 4 | `bstd::{fs, net, env, clock, rng, task, process, out}` | the capability types a program is handed |
 | 3 | `bstd::io` | `Io`: one handle to the process's driver; turns a call into an effect and parks the caller until its completion |
 | 2 | `bstd::driver` | `Effect`, `Completion`, `Driver`, and the drivers: `Uring`, `Kqueue`, `Sim` (today's `blaze-core`); Windows's later |
 | 1 | `bstd::sys` | raw system calls per target, the only home of `unsafe`; Linux by syscall number with no libc, macOS through libSystem, Windows through ntdll and kernel32 ([sys](sys.md); today the crate `crates/blaze-sys`) |
@@ -1517,12 +1522,12 @@ contracts (blaze-std; see its row), fn_delegation (blaze-fmt).
 | `default_field_values` | plain unstable | `Opts { x: 1, .. }` with defaults at the field | options whose defaults are decisions; not bounds the caller must choose (`Limits` stays without) | use now | right (ergonomics.rs) |
 | `deref_patterns` | plain unstable | match through an interned handle | the front end's interned types | use now; the type needs `unsafe impl DerefPure` (`deref_pure_trait`), an obligation to state | right through a user `Deref` (ergonomics.rs) |
 | `arbitrary_self_types` | plain unstable | methods on a handle (`self: Handle<'_, Node>`) through `Receiver` | arena and table handles | use now | right (ergonomics.rs) |
-| `super_let`, `try_blocks`, `impl_trait_in_assoc_type` | plain unstable | a borrowed temporary from a block; `?` without a closure; an unboxed iterator type in a trait | everywhere they read better | use now | right (ergonomics.rs) |
+| `super_let`, `try_blocks`, `impl_trait_in_assoc_type` | plain unstable | a borrowed temporary from a block; `?` without a closure; an unboxed iterator type in a trait | wherever they save a closure, a box or a name | use now | right (ergonomics.rs) |
 | `const_closures` | plain unstable | closures called at compile time | `const` tables built by a function | use now; the bound needs `[const] Destruct` (`const_destruct`) | right (ergonomics.rs) |
 | `step_trait` | plain unstable | `a..b` of typed ids iterates ids | blaze-kit's `id!` types | use now (five methods to write, `forward_overflowing` and `backward_overflowing` among them) | `ItemId(3)..ItemId(7)` gives four ids (ids.rs) |
 | `pattern_types` | internal | a niche without a transform | ids | not yet: no gain | `Option` of a `u32 is 0..=0xFFFF_FFFE` is 4 bytes and sums 16M at 0.998 of blaze-kit's complement `NonMax`; `#[rustc_layout_scalar_valid_range_end]` is gone at the pin ("cannot find attribute") (ids.rs) |
 | `unsafe_fields` | incomplete | a field whose every write is an `unsafe` block: an obligation the type states (rule 76) | lengths and counts that memory safety rests on (blaze-own, blaze-kit's `InlineVec`) | try in one crate | right (incomplete.rs) |
-| `generic_const_items`, `sized_hierarchy` | incomplete; plain unstable | `const SLOTS<T>`; a `MetaSized` bound | per-type constants; size-of-value bounds | try where it reads better | right (incomplete.rs) |
+| `generic_const_items`, `sized_hierarchy` | incomplete; plain unstable | `const SLOTS<T>`; a `MetaSized` bound | per-type constants; size-of-value bounds | try where it saves repeating a constant or a bound | right (incomplete.rs) |
 | `ergonomic_clones` | incomplete | `.use` and `use ||` | none | not yet: blaze keeps each clone explicit with its reason | right (incomplete.rs) |
 | `coroutines` | plain unstable | resumable functions | none | not yet: blaze writes sans-IO machines by hand (rule 14), `gen` covers iterators | right (incomplete.rs) |
 | `guard_patterns` | incomplete | a guard inside an or-pattern | none | **never at this pin: wrong code** | `(b'"' if !in_string) \| b'\''` matched every byte (`'7'` and `'x'` too) and the guard's variable was reported unused, with and without `-O`; the arm-guard twin is right (guard_patterns_bug.rs) |
@@ -1642,7 +1647,7 @@ Instruction counts and folded functions are read from the `.s` files in `out/rou
 | `link_llvm_intrinsics` | `llvm.prefetch.p0` write/keep on a scatter into 256 MB: 3.52 against 3.46 ns (1.017); read/no-locality (`pldl1strm`) 4.90 (1.416, worse); `llvm.expect.with.probability` at 0.999: same instructions, LLVM folded the two functions into one (llvm_intrinsics.log) | never: `core::intrinsics::prefetch_*` emit the same instructions | none |
 | `hint::assert_unchecked` | a gather by ids into a 64K table: the bounds check and its panic call go, the loop unrolls (21 to 46 instructions), 0.359 to 0.343 ns (0.955) (intrinsics2.log) | behind a measured twin, where the assembly shows a check | typed-id table lookups |
 | `raw_eq`, `compare_bytes`, `carrying_mul_add`, `disjoint_bitor` | each compiled to the same instructions as `==`, `Ord`, the `u128` form and `\|`: 0.995, 1.001, 1.003, and one `orr` (intrinsics2.log) | never: no gain on arm64 | none |
-| `three_way_compare`, `typed_swap_nonoverlapping`, `unchecked_add` | right answers (intrinsics2.log) | use where they read better | |
+| `three_way_compare`, `typed_swap_nonoverlapping`, `unchecked_add` | right answers (intrinsics2.log) | use where they replace several lines | |
 | `const_eval_select` | a byte count with a `while` loop in `const` and a 16-lane `portable_simd` path at run time: 3 in a `const`, 143 at run time, both right (intrinsics2.log) | use now for `const fn`s with a vector path | blaze-text, blaze-hash |
 | `adt_const_params` | a `SizeClass { bytes, align }` as a pool's const parameter, 30 classes: right; compile 0.248 against 0.238 s for the `u32, u32` twin (const_params_time.log) | use now | blaze-own's size classes |
 | `generic_const_exprs` | `[u64; (W * N).div_ceil(64)]` columns: right and exactly sized, but the crate falls back from the next trait solver: "`generic_const_exprs` is not supported with the next-generation trait solver ... reverted the setting to `-Znext-solver=coherence`" (const_params.log) | not yet | |
