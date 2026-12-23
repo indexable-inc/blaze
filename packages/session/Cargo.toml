@@ -6,6 +6,7 @@ publish = false
 description = "What a Blaze session says: events and samples of values"
 
 [dependencies]
+blaze-rows = { path = "../rows" }
 blaze-hash = { path = "../hash" }
 blaze-data = { path = "../data" }
 blaze-json = { path = "../json" }
@@ -13,4 +14,3 @@ blaze-own = { path = "../own" }
 
 [dev-dependencies]
 blaze-own = { path = "../own", features = ["testing"] }
-blaze-rows = { path = "../rows" }
