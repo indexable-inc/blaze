@@ -51,6 +51,7 @@ pub fn wait<F: Future>(future: F) -> Result<F::Output, Cancelled> {
 // A Rust future promises exactly T. Only a fallible wait can report cancellation.
 #[cfg_attr(blaze, lang = "wait_future")]
 pub fn wait_future<F: Future<Output = T>, T>(future: F) -> T {
+    drive(future, core::convert::identity, None)
 }
 
 fn drive<F: Future, R>(future: F, done: impl FnOnce(F::Output) -> R, cancelled: Option<R>) -> R {

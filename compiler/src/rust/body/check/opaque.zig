@@ -43,6 +43,7 @@ pub fn futureOutput(c: anytype, result: T) anyerror!T {
         const args = c.ts.items(p.args);
         if (p.regions != 0 or p.term.sort != .ty or args.len != 1 or args[0].term() != result)
             return error.AsyncOutputProjection;
+        return p.term.term();
     }
     return error.MissingAsyncProjection;
 }
