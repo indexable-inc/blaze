@@ -374,7 +374,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         settling = null;
     };
     if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
-    if (all) |l| if (l.dependencies) |d| for (d.db.crates, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
+    if (all) |l| if (l.dependencies) |d| for (d.db.crates.unkept, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
     const db = mapped orelse blk: {
@@ -439,7 +439,7 @@ fn placed(lib: ?*const Library) ?verdicts.At {
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
-    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| {
+    if (l.dependencies) |d| for (d.db.records, d.db.crates.unkept) |record, c| {
         var n: u32 = 0;
         for (record) |file| if (file) |r| {
             n += r.missed.load(.monotonic);
@@ -1185,7 +1185,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const asked = bins.items.len;
     if (starts) for (l.package.plan.units, 0..) |u, i| if (u.target.kind == .bin and !u.harness) try bins.append(a, i);
     if (entries.len != 0 and !executable.loads(target)) {
-        try w.print("not built: `{s}`: a module can be built for {s} only\n", .{ l.db.crates[entries[0].crate].text(l.db.crates[entries[0].crate].row(entries[0]).name), Target.aarch64_macos.triple() });
+        try w.print("not built: `{s}`: a module can be built for {s} only\n", .{ l.db.crates.unkept[entries[0].crate].text(l.db.crates.unkept[entries[0].crate].row(entries[0]).name), Target.aarch64_macos.triple() });
         // Its programs do not need it: they load the module while they run.
         if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
         entries = &.{};
@@ -1251,7 +1251,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     }
     var modules: std.ArrayList(S) = .empty;
     for (entries) |d| {
-        const root = l.db.crates[d.crate];
+        const root = l.db.crates.unkept[d.crate];
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
         const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal }, d, null) orelse {
             status = 2;
@@ -1393,7 +1393,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     if (refused) |err| {
         if (entry != null) {
             try w.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
-            if (product.at != Def.none and !product.at.isMade()) if (try db.crates[product.at.crate].find(db.crates[product.at.crate].row(product.at).place, null)) |at| {
+            if (product.at != Def.none and !product.at.isMade()) if (try db.crates.unkept[product.at.crate].find(db.crates.unkept[product.at.crate].row(product.at).place, null)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 try w.print(" --> {s}:{d}\n", .{ at.file, at.line() });
             };
@@ -1485,7 +1485,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
             const d = location.def;
             try w.writeAll("    ");
             if (d.isMade()) try w.writeAll("in a function that the compiler makes") else try path(w, &q, d);
-            if (try location.find(db.crates)) |at| {
+            if (try location.find(db.crates.unkept)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
@@ -1496,7 +1496,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
 }
 
 fn path(w: *Io.Writer, q: *session.Database.Worker, d: ids.Def) !void {
-    const home = q.db.crates[d.crate];
+    const home = q.db.crates.unkept[d.crate];
     const row = home.row(d);
     if (d.index == 0) return w.writeAll(home.options.name);
     try path(w, q, row.parent);

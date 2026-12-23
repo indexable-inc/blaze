@@ -231,7 +231,7 @@ pub fn inlineConstant(q: anytype, d: Def) Error!?ty.Ty {
 
 fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     if (depth >= 128) return q.gap(d, "inline constant expansion depth");
-    const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.gap(d, "inline constant macro tail");
+    const out = q.fact(d, .body).output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.gap(d, "inline constant macro tail");
     const saved = q.expansion;
     defer q.expansion = saved;
     q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -263,7 +263,7 @@ fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
         },
         .expr_assign, .expr_assign_op, .expr_while, .expr_for => return .unit,
         .expr_builtin => {
-            const cr = q.db.crates[d.crate];
+            const cr = q.fact(d, .body);
             if (comptime @hasField(@TypeOf(cr.*), "builtins")) {
                 if (cr.builtins.offsets.contains(.{ .buffer = q.bufferOf(d), .node = tail })) return .usize;
             }
