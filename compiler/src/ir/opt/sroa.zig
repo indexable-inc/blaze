@@ -93,7 +93,8 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 
 const Trace = @import("../explain.zig").Trace;
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
-    var forwarded = try forwardSlots(a, f, scratch, trace);
+    const settled = runs(.aligned_slots) and try @import("aligned_slots.zig").run(f, scratch);
+    var forwarded = try forwardSlots(a, f, scratch, trace) or settled;
     forwarded = runs(.halves) and try halves.join(a, f, scratch) or forwarded;
     if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;

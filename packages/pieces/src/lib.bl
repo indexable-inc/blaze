@@ -1,0 +1,140 @@
+//! Read a stream in pieces that end where the reader wants them to, and write one in large pieces.
+//!
+//! [`Pieces`] lends what it read. Nothing is copied but the start of a record that the next read has to
+//! finish, so a program that takes whole lines sees each line once and in one place. A record longer than
+//! the buffer makes the buffer grow; everything else stays the size it was asked to be.
+//!
+//! [`Gather`] collects short writes. A long one goes to the sink as it is.
+
+use std::io::{Read, Result, Write};
+
+#[cfg(test)]
+mod tests;
+
+/// Bytes asked of the system at once. They stay in the second level cache.
+pub const SIZE: usize = 256 << 10;
+
+/// A stream, and the bytes of it that were read and not yet taken.
+pub type Pieces<R>(source: R, buffer: Vec<u8>, start: usize, end: usize, ended: bool)
+
+impl<R: Read> Pieces<R> {
+    pub fn new(move source: R) -> Pieces<R> {
+        Pieces::of_size(move source, SIZE)
+    }
+
+    /// Reads at most `size` bytes at once.
+    pub fn of_size(move source: R, size: usize) -> Pieces<R> {
+        Pieces { source, buffer: vec![0; size.max(1)], start: 0, end: 0, ended: false }
+    }
+
+    /// The bytes read and not yet taken.
+    pub fn held(self) -> &[u8] {
+        &self.buffer[self.start..self.end]
+    }
+
+    /// Takes the first `count` held bytes, or all of them if there are fewer.
+    pub fn take(mut self, count: usize) {
+        self.start = self.end.min(self.start.saturating_add(count));
+    }
+
+    /// Reads once, behind the bytes that are held. False at the end of the stream.
+    pub fn more(mut self) -> Result<bool> {
+        if self.ended {
+            return Ok(false);
+        }
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        } else if self.end == self.buffer.len() {
+            if self.start == 0 {
+                // One record fills the buffer.
+                self.buffer.resize(self.buffer.len() * 2, 0);
+            } else {
+                self.buffer.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            }
+        }
+        loop {
+            let read = self.source.read(&mut self.buffer[self.end..]);
+            match move read {
+                Ok(0) => {
+                    self.ended = true;
+                    return Ok(false);
+                }
+                Ok(count) => {
+                    self.end += count;
+                    return Ok(true);
+                }
+                Err(error) if error.kind() == .Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// As many whole records as are held, at least one: each ends with `last`, but for the very last one,
+    /// which may not. Empty at the end of the stream. They are taken.
+    pub fn records(mut self, last: u8) -> Result<&[u8]> {
+        // Bytes at the front that are known to hold no `last`.
+        let mut seen = 0;
+        loop {
+            let from = self.start;
+            let end = memchr::memrchr(last, &self.held()[seen..]).map(|at| from + seen + at + 1);
+            if let Some(end) = end {
+                self.start = end;
+                return Ok(&self.buffer[from..end]);
+            }
+            seen = self.end - self.start;
+            if !self.more()? {
+                let (from, end) = (self.start, self.end);
+                self.start = end;
+                return Ok(&self.buffer[from..end]);
+            }
+        }
+    }
+
+    /// As many whole lines as are held, with their newlines. See [`Pieces::records`].
+    pub fn lines(mut self) -> Result<&[u8]> {
+        self.records(b'\n')
+    }
+}
+
+/// A sink, and short writes that wait for company. [`Gather::finish`] writes what is left: a program that
+/// forgets it loses the end of its output, so the type says that it must be used.
+#[must_use]
+pub type Gather<W>(sink: W, buffer: Vec<u8>)
+
+impl<W: Write> Gather<W> {
+    pub fn new(move sink: W) -> Gather<W> {
+        Gather::of_size(move sink, SIZE)
+    }
+
+    pub fn of_size(move sink: W, size: usize) -> Gather<W> {
+        Gather { sink, buffer: Vec::with_capacity(size) }
+    }
+
+    pub fn put(mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > self.buffer.capacity() - self.buffer.len() {
+            self.flush()?;
+            if bytes.len() >= self.buffer.capacity() {
+                return self.sink.write_all(bytes);
+            }
+        }
+        self.buffer.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Writes what waits.
+    pub fn flush(mut self) -> Result<()> {
+        let written = self.sink.write_all(&self.buffer);
+        self.buffer.clear();
+        written
+    }
+
+    /// Writes what waits and gives the sink back.
+    pub fn finish(move mut self) -> Result<W> {
+        self.flush()?;
+        self.sink.flush()?;
+        Ok(self.sink)
+    }
+}

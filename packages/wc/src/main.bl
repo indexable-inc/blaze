@@ -1,0 +1,89 @@
+//! The program `wc`.
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 1 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "wc",
+    about: "Count the lines, words and bytes of files, or of the standard input.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "lines", short: Some('l'), help: "count newlines", .. },
+        cli::FlagSpec { long: "words", short: Some('w'), help: "count words", .. },
+        cli::FlagSpec { long: "chars", short: Some('m'), help: "count characters", .. },
+        cli::FlagSpec { long: "bytes", short: Some('c'), help: "count bytes", .. },
+        cli::FlagSpec { long: "max-line-length", short: Some('L'), help: "say how wide the widest line is", .. },
+    ],
+    positionals: &[cli::PositionalSpec { name: "FILE", multiple: true, help: "a file; `-` is the standard input", .. }],
+    after_help: "Without options: -l -w -c. The order of the columns is always lines, words, characters, bytes, width.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> std::io::Result<u8> {
+    let mut want = wc::Want {
+        lines: matches.flag("lines"),
+        words: matches.flag("words"),
+        chars: matches.flag("chars"),
+        bytes: matches.flag("bytes"),
+        width: matches.flag("max-line-length"),
+    };
+    if want == wc::Want::default() {
+        want = wc::Want { lines: true, words: true, bytes: true, ..want };
+    }
+    let mut names: Vec<Option<&str>> = matches.positionals().iter().map(|&name| Some(name)).collect();
+    if names.is_empty() {
+        names.push(None);
+    }
+    let sizes: Vec<wc::table::Size> = names.iter().filter_map(|&name| size(name)).collect();
+    let width = wc::table::width(want, names.len(), &sizes);
+
+    let encoding = encoding();
+    let mut out = pieces::Gather::new(std::io::stdout().lock());
+    let mut total = wc::Counts::default();
+    let mut status = 0;
+    for &name in &names {
+        let opened = tool::open(name);
+        let (row, error) = match move opened {
+            Ok(file) => match wc::files::count_file(move file, want, encoding) {
+                Ok(counts) => (Some(counts), None),
+                // What can be opened and not read, such as a directory, still has its row.
+                Err(error) => (Some(wc::Counts::default()), Some(tool::why(&error))),
+            },
+            Err(error) => (None, Some(tool::why(&error))),
+        };
+        if let Some(why) = error {
+            status = 1;
+            out.flush()?;
+            tool.complain(&format!("{}: {why}", tool::quoted(name.unwrap_or("standard input"))));
+        }
+        if let Some(counts) = row {
+            total = total.plus(counts);
+            out.put(wc::table::row(&counts, want, width, name).as_bytes())?;
+        }
+    }
+    if names.len() > 1 {
+        out.put(wc::table::row(&total, want, width, Some("total")).as_bytes())?;
+    }
+    out.finish()?;
+    Ok(status)
+}
+
+/// How much there is to read, if the system knows it.
+fn size(name: Option<&str>) -> Option<wc::table::Size> {
+    let facts = match name {
+        None | Some("-") => tool::open(None).ok()?.metadata().ok()?,
+        Some(name) => std::fs::metadata(name).ok()?,
+    };
+    Some(if facts.is_file() { .Known(facts.len()) } else { .Unknown })
+}
+
+/// The locale that the user chose for characters.
+fn encoding() -> wc::Encoding {
+    let chosen = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
+    wc::Encoding::of_locale(&chosen.unwrap_or_default())
+}
