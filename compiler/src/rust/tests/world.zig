@@ -708,3 +708,99 @@ test "rust.world reached bodies distinguish two versions of the same crate" {
         try std.testing.expect(std.mem.indexOf(u8, line, expected) != null);
     }
 }
+
+// For each copied package in BLAZE_WORLD_SAMPLE, save blaze world DIR >DIR/world.jsonl.
+// Count source spellings once, including macro input and inactive code in loaded files.
+// A missing receiver type alone cannot distinguish bounds, projections or closures.
+// Attribute those only when recorded, never from a variable's spelling.
+const Cause = enum {
+    resolved,
+    bound,
+    closure,
+    macro,
+    associated,
+    deref,
+    impl_trait,
+    cfg,
+    unread,
+    other,
+
+    fn reason(s: S) Cause {
+        if (std.mem.eql(u8, s, "macro tokens")) return .macro;
+        if (std.mem.eql(u8, s, "cfg off")) return .cfg;
+        if (std.mem.startsWith(u8, s, "body: ")) return .unread;
+        return std.meta.stringToEnum(Cause, s) orelse .other;
+    }
+};
+
+test "rust.world sample dot names" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const path = std.testing.environ.getPosix("BLAZE_WORLD_SAMPLE") orelse return error.SkipZigTest;
+    const io = std.testing.io;
+    const root = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer root.close(io);
+    var it = root.iterate();
+    var counts: [std.enums.values(Cause).len][2]usize = @splat(.{ 0, 0 });
+    var crates: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const dir = try root.openDir(io, entry.name, .{});
+        defer dir.close(io);
+        const data = try dir.readFileAlloc(io, "world.jsonl", a, .limited(128 << 20));
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        var rows: std.ArrayList(std.json.Value) = .empty;
+        while (lines.next()) |line| try rows.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+        const header_row = rows.items[0].object;
+        const unread = rows.items[rows.items.len - 1].object.get("unread").?.array.items;
+        const symbols = try a.create(rust.names.Symbols);
+        try symbols.init(a);
+        defer symbols.deinit();
+        for (header_row.get("files").?.array.items) |file| {
+            const name = file.object.get("path").?.string;
+            const src = try dir.readFileAlloc(io, name, a, .limited(16 << 20));
+            const tokens = try @import("../syntax/source.zig").lex(a, symbols, src, .fromString(header_row.get("edition").?.string));
+            const marks = try a.alloc(Cause, src.len);
+            @memset(marks, .other);
+            for (rows.items[1 .. rows.items.len - 1]) |row| {
+                const f = row.object.get("file").?;
+                if (f == .null or !std.mem.eql(u8, f.string, name)) continue;
+                for (unread) |u| {
+                    if (Cause.reason(u.object.get("why").?.string) != .unread or !std.mem.eql(u8, u.object.get("id").?.string, row.object.get("id").?.string)) continue;
+                    const span = row.object.get("span").?.array.items;
+                    @memset(marks[@intCast(span[0].integer)..@intCast(span[1].integer)], .unread);
+                }
+                for (row.object.get("refs").?.array.items) |ref| {
+                    const x = ref.array.items;
+                    const mark = &marks[@intCast(x[0].integer)];
+                    if (!std.mem.eql(u8, x[2].string, "unresolved")) mark.* = .resolved else if (mark.* != .unread) mark.* = Cause.reason(x[3].string);
+                }
+            }
+            for (unread) |u| {
+                const f = u.object.get("file") orelse continue;
+                if (!std.mem.eql(u8, f.string, name) or Cause.reason(u.object.get("why").?.string) != .cfg) continue;
+                const span = u.object.get("span").?.array.items;
+                @memset(marks[@intCast(span[0].integer)..@intCast(span[1].integer)], .cfg);
+            }
+            const tree = (try rust.syntax.parseFull(a, &tokens)).tree;
+            const parsed = try a.alloc(bool, tokens.tags.len);
+            @memset(parsed, false);
+            for (0..tree.len()) |i| switch (tree.get(@fromBackingInt(@as(u32, @intCast(i))))) {
+                inline .expr_method, .expr_field => |x| parsed[@backingInt(x.name)] = true,
+                else => {},
+            };
+            for (tokens.tags, 0..) |tag, i| {
+                if (i == 0 or tokens.tags[i - 1] != .dot or (tag != .ident and tag != .raw_ident)) continue;
+                const cause = marks[tokens.starts.?.at(@intCast(i))];
+                const method = tokens.tags[i + 1] == .l_paren or tokens.tags[i + 1] == .colon_colon;
+                counts[@backingInt(if (!parsed[i] and cause == .other) Cause.macro else cause)][@intFromBool(!method)] += 1;
+            }
+        }
+        crates += 1;
+    }
+    std.debug.print("{d} crates: methods fields\n", .{crates});
+    for (std.enums.values(Cause), counts) |cause, pair| std.debug.print("{t} {d} {d}\n", .{ cause, pair[0], pair[1] });
+    try std.testing.expect(crates >= 12);
+}
