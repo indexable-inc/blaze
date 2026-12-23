@@ -3603,8 +3603,8 @@ test "rust.check a test program has empty folders of its own, and a refused writ
         \\path='src/main.rs'
         \\test=false
     });
-    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}\n" });
-    // The first is in a world of its own. A program that the second one starts sees the folders too.
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() { for name in [\"HOME\", \"XDG_CACHE_HOME\"] { std::fs::read(std::path::Path::new(&std::env::var_os(name).unwrap()).join(\"a/b/left\")).unwrap(); } }\n" });
+    // The first is in a world of its own. The program that the second one starts sees the folders too.
     try dir.writeFile(t.io, .{ .sub_path = "app/tests/folders.rs", .data =
         \\use std::{env, fs, path::Path, process::Command};
         \\const NAMES: [&str; 6] = ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"];
@@ -3619,7 +3619,7 @@ test "rust.check a test program has empty folders of its own, and a refused writ
         \\#[test] fn folders_fixed() { all(); }
         \\#[test] fn folders_free() {
         \\    all();
-        \\    assert!(Command::new("/bin/sh").arg("-c").arg("cat ~/a/b/left && cat \"$XDG_CACHE_HOME/a/b/left\"").status().unwrap().success());
+        \\    assert!(Command::new(env!("CARGO_BIN_EXE_app")).status().unwrap().success());
         \\}
         \\#[test] fn folders_target() { used(Path::new(env!("CARGO_TARGET_TMPDIR"))); }
         \\#[test] fn folders_declared() { fs::write("../shared/made/x", "x").unwrap(); fs::write("made", "x").unwrap(); }
