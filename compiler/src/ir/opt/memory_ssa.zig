@@ -142,11 +142,15 @@ pub const Access = struct {
         return a.ptr == b.ptr and a.ptr != NONE and a.offset <= b.offset and a.end() >= b.end();
     }
 
-    /// An input `&T` without a cell inside promises that nobody writes these bytes while the function runs. The
-    /// borrow of an inlined call promises it for that call only, and nothing here says where it ends.
+    /// An input `&T` without a cell inside promises that nobody writes the bytes of that T while the function runs,
+    /// not even through a raw pointer. It promises nothing of what lies behind them, which an address made from it
+    /// can reach, and of a slice no byte is known to be there. The borrow of an inlined call promises it for that call
+    /// only, and nothing here says where it ends.
     pub fn frozen(self: Access, f: *const ssa.Function) bool {
-        if (f.insts.items(.op)[self.origin.from] != .param) return false;
-        return (f.borrow(self.origin.from) orelse return false).frozen;
+        const from = self.origin.from;
+        if (!self.origin.known or f.insts.items(.op)[from] != .param) return false;
+        const proof = f.borrow(from) orelse return false;
+        return proof.frozen and self.origin.at <= proof.whole() and self.width <= proof.whole() - self.origin.at;
     }
 };
 
