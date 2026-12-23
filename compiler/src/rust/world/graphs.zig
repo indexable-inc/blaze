@@ -358,7 +358,7 @@ fn bitsOf(n: anytype) u128 {
 }
 
 /// A constant as a number with its sign.
-fn signed(n: anytype) !i128 {
+pub fn signed(n: anytype) !i128 {
     const value = bitsOf(n);
     const bits: u7 = switch (n.ty) {
         ty.Ty.prim(.i8) => 8,
