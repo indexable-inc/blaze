@@ -79,10 +79,13 @@ pub const Keep = struct {
         return k;
     }
 
-    pub fn key(k: *const Keep, what: What, d: Def) u128 {
+    pub fn key(k: *const Keep, what: What, d: Def, request: ?@import("fact.zig").Request) u128 {
         var h: Quick = .{};
         h.word(@backingInt(what));
-        if (what == .body) h.bytes("record labels");
+        if (request) |r| {
+            h.bytes("typed world v1");
+            if (r.kind) |kind| h.bytes(@tagName(kind));
+        } else if (what == .body) h.bytes("record labels");
         h.wide(k.reuse.facts.name(d));
         return h.end();
     }

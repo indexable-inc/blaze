@@ -223,7 +223,7 @@ const Records = struct {
         x.units = chosen.items;
         if (x.o.graphs) return null;
         x.asked = try a.alloc(rust_world.Asked, x.units.len);
-        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again, .request = x.o.facts };
         return .{ .of = x, .run = each };
     }
 
@@ -585,6 +585,7 @@ pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,
     graphs: bool = false,
+    facts: ?rust_world.fact.Request = null,
     /// Follow references to bodies outside the selected crate.
     reached: bool = false,
     /// Beside the default ones.
@@ -601,7 +602,15 @@ pub const WorldOptions = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            if (std.mem.eql(u8, arg, "--graphs")) {
+            if (std.mem.eql(u8, arg, "--facts") or std.mem.startsWith(u8, arg, "--facts=")) {
+                if (o.facts != null) return null;
+                o.facts = .{ .kind = if (arg.len == "--facts".len) null else std.meta.stringToEnum(rust_world.fact.Kind, arg["--facts=".len..]) orelse return null };
+            } else if (std.mem.eql(u8, arg, "--definition")) {
+                const r = if (o.facts) |*r| r else return null;
+                i += 1;
+                if (r.definition != null or i == args.len or args[i].len == 0) return null;
+                r.definition = args[i];
+            } else if (std.mem.eql(u8, arg, "--graphs")) {
                 o.graphs = true;
             } else if (std.mem.eql(u8, arg, "--reached")) {
                 o.reached = true;
@@ -626,6 +635,7 @@ pub const WorldOptions = struct {
                 o.dir = arg;
             }
         }
+        if (o.facts != null and o.graphs) return null;
         o.features = features.items;
         return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
     }
@@ -688,6 +698,10 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
         if (try records.outline.broken()) |what| {
             try w.print("blaze world is wrong here: {s}\n", .{what});
             return 2;
+        }
+        if (o.facts != null) {
+            try records.writeFacts(out);
+            continue;
         }
         try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple(), .program = if (unit.target.kind == .bin and !o.tests) unit.target.name else null, .tests = if (o.tests) try testsOf(a, unit.target) else null }, out);
     }

@@ -32,6 +32,10 @@ const Run = struct {
         return inEdition(a, src, before, .rust2024);
     }
     fn inEdition(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
+        return query(a, src, before, edition, null);
+    }
+
+    fn query(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -44,7 +48,7 @@ const Run = struct {
         for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
         @constCast(c).tests = tests;
         var db = try s.queries(1);
-        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
+        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read, .request = request };
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
         _ = try check.program(mem, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, if (before == null) null else &past, .flow, null);
@@ -52,7 +56,7 @@ const Run = struct {
         const w = try asked.made;
         try std.testing.expectEqual(null, try w.outline.broken());
         var to: std.Io.Writer.Allocating = .init(a);
-        try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
+        if (request != null) try w.writeFacts(&to.writer) else try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
         const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
         @memcpy(left, past.left orelse past.bytes);
         var named_edits: usize = 0;
@@ -62,6 +66,25 @@ const Run = struct {
         return .{ .text = to.written(), .named_edits = named_edits, .left = left, .made = w.made orelse @splat(0) };
     }
 };
+
+test "rust.world typed facts survive moving a definition and invalidate on type change" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: world.fact.Request = .{ .definition = "crate::f", .kind = .type };
+    const body = "fn f(x: u32) -> u32 { let y = x; y }";
+    const cold = try Run.query(a, header ++ body, &.{}, .rust2024, r);
+    try std.testing.expect(std.mem.indexOf(u8, cold.text, "u32") != null);
+    const warm = try Run.query(a, header ++ body, cold.left, .rust2024, r);
+    try std.testing.expectEqualStrings(cold.text, warm.text);
+    try std.testing.expectEqual(0, warm.made[1]);
+    const moved = try Run.query(a, header ++ "fn g() {} " ++ body, warm.left, .rust2024, r);
+    try std.testing.expectEqualStrings(cold.text, moved.text);
+    const fresh = try Run.query(a, header ++ "fn g() {} " ++ body, null, .rust2024, r);
+    try std.testing.expectEqualStrings(fresh.text, moved.text);
+    const changed = try Run.query(a, header ++ "fn f(x: u64) -> u64 { x }", moved.left, .rust2024, r);
+    try std.testing.expect(std.mem.indexOf(u8, changed.text, "u64") != null);
+}
 
 const Records = struct {
     lines: []const std.json.Value,

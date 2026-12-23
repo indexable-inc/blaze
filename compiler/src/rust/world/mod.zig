@@ -16,6 +16,8 @@ const Writer = std.Io.Writer;
 const A = std.mem.Allocator;
 const S = []const u8;
 
+pub const fact = @import("fact.zig");
+
 pub const version = 1;
 
 /// `program` is the name of one, `tests` of the one that runs those of this crate.
@@ -28,10 +30,11 @@ pub const Asked = struct {
     c: *const Crate,
     dir: S,
     read: Read,
+    request: ?fact.Request = null,
     made: anyerror!World = error.NotAsked,
 
     pub fn run(x: *Asked, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
-        x.made = World.of(x.a, x.backing, db, x.c, x.dir, x.read, keeping);
+        x.made = World.query(x.a, x.backing, db, x.c, x.dir, x.read, keeping, x.request);
         _ = x.made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     }
 };
@@ -43,18 +46,24 @@ pub const World = struct {
     digests: []const digest.Pair,
     /// By definition, then by place.
     facts: []const bodies.Fact,
+    table: []const fact.Row = &.{},
     /// By `keep.What`, how many bodies and functions were read, and not taken from an earlier run. Null where nothing is kept.
     made: ?@FieldType(Keep, "made") = null,
 
     /// `a` keeps all of it, and `backing` has what one body needs. Files are shown from `dir`.
     pub fn of(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping) !World {
+        return query(a, backing, db, c, dir, read, keeping, null);
+    }
+
+    pub fn query(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping, request: ?fact.Request) !World {
         const o = try a.create(outline.Outline);
         o.* = try .of(a, c, dir, read);
         var uses: Uses = try .of(a, o);
         var kept: ?Keep = if (keeping) |x| try .of(a, undefined, db.symbols, x, &uses) else null;
-        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null);
+        var table: std.ArrayList(fact.Row) = .empty;
+        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null, request, &table);
         const used = try grouped(a, o, &uses);
-        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .made = if (kept) |*k| k.made else null };
+        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .table = table.items, .made = if (kept) |*k| k.made else null };
     }
 
     /// One proposal covering every direct call in this
@@ -120,6 +129,17 @@ pub const World = struct {
         }
         if (calls == 0 or calls != refs) return null;
         return .{ .kind = .choice, .name = "name the arguments at all calls", .edits = edits.items };
+    }
+
+    pub fn writeFacts(w: *const World, to: *Writer) !void {
+        for (w.table) |row| {
+            try std.json.Stringify.value(row, .{}, to);
+            try to.writeByte('\n');
+        }
+        for (w.outline.unread.items) |x| {
+            try std.json.Stringify.value(.{ .unread = x }, .{}, to);
+            try to.writeByte('\n');
+        }
     }
 
     pub fn write(w: *const World, a: A, header: Header, to: *Writer) !void {

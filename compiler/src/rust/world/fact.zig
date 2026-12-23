@@ -56,6 +56,15 @@ pub const Value = union(enum) {
 };
 pub const Kind = std.meta.Tag(Value);
 
+pub const Request = struct {
+    definition: ?S = null,
+    kind: ?Kind = null,
+
+    pub fn wants(r: Request, k: Kind) bool {
+        return r.kind == null or r.kind == k;
+    }
+};
+
 pub const Row = struct {
     definition: S,
     place: Place,

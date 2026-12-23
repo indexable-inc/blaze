@@ -1,5 +1,6 @@
 //! What each body of a crate says by itself: the types that its source leaves out, what it moves and ends and where, its
 //! unsafe parts and the foreign functions it names. It also finds the items whose names only types explain.
+const table = @import("fact.zig");
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
@@ -92,6 +93,7 @@ const Row = union(enum) {
     uses: struct { owner: Item, hidden: bool, target: Def },
     word: struct { owner: Item, token: u32, means: Def, shorthand: bool },
     unread: struct { owner: Item, why: S },
+    detail: struct { owner: Item, place: table.Place, value: table.Value },
 };
 
 pub const Bodies = struct {
@@ -106,6 +108,9 @@ pub const Bodies = struct {
     calls: std.ArrayList(Call) = .empty,
     facts: std.ArrayList(Fact) = .empty,
     keep: ?*Keep,
+    request: ?table.Request,
+    result: *std.ArrayList(table.Row),
+    ordinals: std.AutoHashMapUnmanaged(struct { owner: u32, place: table.Place, kind: table.Kind }, u32) = .empty,
     /// Of what is read now.
     rows: std.ArrayList(Row) = .empty,
     /// It has a place that only this run knows.
@@ -114,7 +119,7 @@ pub const Bodies = struct {
 
     /// Reads every body of the crate, one after the other, but for those that an earlier run says the same of. `a` keeps
     /// the facts.
-    pub fn of(a: A, backing: A, db: *Database, uses: *Uses, kept: ?*Keep) ![]Fact {
+    pub fn of(a: A, backing: A, db: *Database, uses: *Uses, kept: ?*Keep, request: ?table.Request, result: *std.ArrayList(table.Row)) ![]Fact {
         const o = uses.o;
         const c = o.c;
         var q = db.worker(a, 0);
@@ -133,17 +138,23 @@ pub const Bodies = struct {
             k.walk.ts = ts;
             q.reads = k.reads;
         }
-        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = if (kept) |k| k.memo() else null } };
+        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .request = request, .result = result, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = if (kept) |k| k.memo() else null } };
         q.current = c.options.id;
         q.buildWholeIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
             // Each body that needs what is missing says so.
             else => {},
         };
-        try @import("associated.zig").all(&q, uses);
+        if (request == null) try @import("associated.zig").all(&q, uses);
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
             _ = scratch.reset(.retain_capacity);
+            if (request) |r| {
+                if (!hasBody(c, d, kind)) continue;
+                if (r.definition) |name| if (!std.mem.eql(u8, name, o.definitions[o.index(d)].id)) continue;
+                try b.ask(.body, scratch.allocator(), &cache, d);
+                continue;
+            }
             switch (kind) {
                 .struct_, .union_, .enum_ => if (o.by_def.contains(d) and @import("../items/generics.zig").modes(&q, d)) try b.ask(.head, scratch.allocator(), &cache, d),
                 .fn_, .assoc_fn, .impl, .const_, .assoc_const, .static, .trait, .foreign_mod => if (o.by_def.contains(d)) try b.ask(.head, scratch.allocator(), &cache, d),
@@ -152,6 +163,7 @@ pub const Bodies = struct {
             if (hasBody(c, d, kind)) try b.ask(.body, scratch.allocator(), &cache, d);
         }
         try b.reach(try b.effects.finish(backing));
+        if (request != null) return b.facts.items;
         for (c.tests) |d| {
             const ignored = @import("../names/stability.zig").attribute(c, d, "ignore") != null;
             try b.facts.append(a, .{ .owner = o.index(d), .name = .@"test", .at = null, .value = if (ignored) "ignore" else "", .turn = @intCast(b.facts.items.len) });
@@ -171,7 +183,7 @@ pub const Bodies = struct {
         const outer = b.o.homes[@backingInt(b.o.c.column(d, .place).buffer)].outer;
         const around = [_]u32{ owner, if (outer) |x| b.o.owner(x.buffer, @backingInt(b.o.c.ast(x.buffer).token(x.node))) else owner };
         const list = around[0..if (around[0] == around[1]) 1 else 2];
-        const name = k.key(what, d);
+        const name = k.key(what, d, b.request);
         if (try k.take([]const Row, name, list, &b.effects)) |rows| return b.apply(rows);
         b.rows = .empty;
         b.loose = false;
@@ -238,8 +250,26 @@ pub const Bodies = struct {
                 const span: ids.Span = .{ .buffer = at.place.buffer, .token = at.extent.first + x.token };
                 try b.uses.mark(span, if (x.means == Def.none) null else x.means, x.shorthand);
             },
+            .detail => |x| try b.publish(@backingInt(x.owner), x.place, x.value),
             .unread => |x| try o.unread.append(b.a, .{ .id = o.definitions[@backingInt(x.owner)].id, .why = x.why }),
         };
+    }
+
+    fn publish(b: *Bodies, owner: u32, place: table.Place, v: table.Value) !void {
+        const count = try b.ordinals.getOrPut(b.a, .{ .owner = owner, .place = place, .kind = v });
+        if (!count.found_existing) count.value_ptr.* = 0;
+        try b.result.append(b.a, .{ .definition = b.o.definitions[owner].id, .place = place, .value = v, .ordinal = count.value_ptr.* });
+        count.value_ptr.* += 1;
+    }
+
+    fn site(b: *const Bodies, owner: u32, at: hir.Origin) table.Place {
+        const root = b.o.definitions[owner].place;
+        const node = if (root.buffer == at.place.buffer) at.place.node else (b.o.homes[@backingInt(at.place.buffer)].outer orelse return .{}).node;
+        return .{ .node = @as(i64, @backingInt(node)) - @backingInt(root.node), .token = b.position(owner, at.place.buffer, @backingInt(at.token)) };
+    }
+
+    fn detail(b: *Bodies, owner: u32, at: hir.Origin, v: table.Value) !void {
+        try b.rows.append(b.a, .{ .detail = .{ .owner = @fromBackingInt(owner), .place = b.site(owner, at), .value = v } });
     }
 
     fn shown(b: *Bodies, x: Text) !S {
@@ -283,8 +313,16 @@ pub const Bodies = struct {
         };
         const x = try kept.take(scratch, q.db, .judge);
         const owner = b.o.index(d);
-        try b.words(&x.h, &x.t);
-        try b.written(owner, &x.h, &x.t);
+        if (b.request) |r| {
+            if (r.wants(.type)) {
+                for (x.h.expr_origins, x.t.expr_ty) |at, t| try b.typeAt(owner, at, t);
+                for (x.h.pat_origins, x.t.pat_ty) |at, t| try b.typeAt(owner, at, t);
+            }
+            if (r.kind == .type) return;
+        } else {
+            try b.words(&x.h, &x.t);
+            try b.written(owner, &x.h, &x.t);
+        }
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const parts = b.ts.items(b.ts.get((try q.signature(d)).sig).sig.tys);
@@ -617,6 +655,11 @@ pub const Bodies = struct {
             .downcast => {},
         };
         return text.items;
+    }
+
+    fn typeAt(b: *Bodies, owner: u32, at: hir.Origin, t: ty.Ty) !void {
+        if (b.ts.flags(t).has_err) return;
+        try b.detail(owner, at, .{ .type = .{ .name = try b.typeText(t) } });
     }
 
     fn typeText(b: *Bodies, t: ty.Ty) !S {
