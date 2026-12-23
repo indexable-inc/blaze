@@ -14,8 +14,9 @@ dev pkgbench "$BLOOD_TREE/pkg" >coverage.tsv
 dev pkgbench --strict "$BLOOD_TREE/pkg" "$BLOOD" "$BLAZE" >results.tsv 2>run.log
 ```
 
-Each side has a driver in its own language: `NAME.blood` and `NAME.bl`. `dev pkgbench --ours "$BLAZE"` builds and
-checks ours alone, without Blood.
+Each fixture pairs `NAME.blood` with `NAME.bl`. After an edition change, run
+`dev pkgbench --ours "$BLAZE"` to build and check the Blaze drivers without Blood.
+For syntax or indexing errors, compare `Package.older` with the source package's edition in the root `project.bl`.
 
 Inventory stages the drivers from `packages/` (override with `BLAZE_PACKAGES`) without compiling.
 A fixture covers just its input and operation. Color compares six- and eight-digit CSS hex,
