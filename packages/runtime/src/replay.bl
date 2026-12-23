@@ -171,6 +171,30 @@ pub struct Run<V> {
     pub recording: Recording,
 }
 
+/// Make up answers without running a provider. A script has the same
+/// question checks, storage limits and secret checks as a captured run.
+pub struct Script {
+    recording: Recording,
+}
+
+impl Script {
+    pub fn new(alloc: Heap) -> Self {
+        Self { recording: Recording::empty(alloc) }
+    }
+
+    /// Supply the whole argument tuple, even for a single argument.
+    pub fn answer<Q, R>(&mut self, source: &'static str, method: &'static str, question: Q, result: R) -> Result<(), Stop>
+    where
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
+    {
+        if let Some(stop) = self.recording.failed { return Err(stop) }
+        self.recording.append(source, method, question, result)
+    }
+
+    pub fn finish(self) -> Recording { self.recording }
+}
+
 /// Use #[blaze::intercept(Boundary)] on the provider trait. A single
 /// cursor orders shared and mutable calls on this task.
 pub struct Boundary<T> {
@@ -410,6 +434,23 @@ mod tests {
             s.0 = s.0.wrapping_add(1);
             Ok(s.0.min(n))
         })
+    }
+
+    #[test]
+    fn made_up_answers_replay_without_advancing_the_provider() {
+        let alloc = blaze_own::testing::heap().shared();
+        let session = super::Recorder::new(alloc).unwrap();
+        let input = session.wrap("input", Source(0));
+        let mut script = super::Script::new(alloc);
+        script.answer("input", "Source::draw", (9u32,), Ok::<u32, Stop>(8)).unwrap();
+        let saved = script.finish();
+        with recorder = &session {
+            let simulated = saved.play(|| draw(&input, 9));
+            assert_eq!(simulated.value, Ok(Ok(8)));
+            let changed = simulated.recording.play(|| draw(&input, 8));
+            assert_eq!(changed.value, Err(Stop::Different { at: 0 }));
+        }
+        assert_eq!(draw(&input, 9), Ok(1));
     }
 
     #[test]

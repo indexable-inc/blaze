@@ -38,6 +38,12 @@ body panics. These stops require unwinding. A provider that panics before
 answering leaves an incomplete capture. Wrap the outermost providers only.
 Nested calls through the same recorder stop the run.
 
+To simulate a provider, make a `Script::new(alloc)`. For each expected
+question call `script.answer(source, method, arguments, answer)?`.
+Use the same source and qualified method as the event, and a tuple for
+the arguments. `script.finish().play(body)` checks these answers exactly
+as it checks a captured run. The wrapped provider is never consulted.
+
 Recordings stay in memory. A recording can move to a task with a fresh
 recorder and the same provider names. Each event lists its method, source
 and types. `storage_bytes()` counts direct storage, including spare
