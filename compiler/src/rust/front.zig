@@ -531,6 +531,7 @@ pub const Plan = struct {
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
             .again = p.again,
+            .shown = if (p.again) .kept else .read,
             .libraries = try s.preludes(deps.items),
             .file = u.root,
             .printed = p.printed,

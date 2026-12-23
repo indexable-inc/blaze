@@ -35,12 +35,13 @@ pub const Dir = struct {
 
     /// The caller supplies the unescaped path attribute after cfg expansion.
     /// read returns FileNotFound only if this candidate does not exist.
-    pub fn child(self: Dir, a: A, name: Str, path: ?Str, inline_: bool, read: Read) !Child {
+    /// `texts` holds the source.
+    pub fn child(self: Dir, a: A, texts: A, name: Str, path: ?Str, inline_: bool, read: Read) !Child {
         if (path) |p| {
             if (std.mem.findScalar(u8, p, 0) != null) return error.InvalidModulePath;
             const target = try join(a, self.explicit, p);
             if (inline_) return .{ .dir = both(target) };
-            return .{ .dir = root(target), .file = target, .source = try read(a, target) };
+            return .{ .dir = root(target), .file = target, .source = try read(texts, target) };
         }
 
         const stem = try join(a, self.implicit, name);
@@ -48,8 +49,8 @@ pub const Dir = struct {
 
         const plain = try std.mem.concat(a, u8, &.{ stem, ".rs" });
         const nested = try join(a, stem, "mod.rs");
-        const one = try candidate(a, read, plain);
-        const two = try candidate(a, read, nested);
+        const one = try candidate(texts, read, plain);
+        const two = try candidate(texts, read, nested);
         if (one) |src| {
             if (two != null) return error.AmbiguousModuleFile;
             return .{
@@ -95,12 +96,12 @@ test "rust.names modules distinguish file, inline, path and default directories"
     }.open;
 
     const root = Dir.root("entry.rs");
-    const plain = try root.child(a, "plain", null, false, read);
-    const nested = try plain.dir.child(a, "nested", null, false, read);
-    const block = try plain.dir.child(a, "block", null, true, read);
+    const plain = try root.child(a, a, "plain", null, false, read);
+    const nested = try plain.dir.child(a, a, "nested", null, false, read);
+    const block = try plain.dir.child(a, a, "block", null, true, read);
     try t.expect(block.file == null and block.source == null);
-    const chosen = try plain.dir.child(a, "alias", "alt/chosen.rs", false, read);
-    const alt = try root.child(a, "outer", "alt", true, read);
+    const chosen = try plain.dir.child(a, a, "alias", "alt/chosen.rs", false, read);
+    const alt = try root.child(a, a, "outer", "alt", true, read);
     const Case = struct { dir: Dir, path: ?Str = null, want: Str };
     for ([_]Case{
         .{ .dir = nested.dir, .want = "plain/nested/leaf.rs" },
@@ -108,13 +109,13 @@ test "rust.names modules distinguish file, inline, path and default directories"
         .{ .dir = chosen.dir, .want = "alt/leaf.rs" },
         .{ .dir = alt.dir, .want = "alt/leaf.rs" },
     }) |case| {
-        const leaf = try case.dir.child(a, "leaf", case.path, false, read);
+        const leaf = try case.dir.child(a, a, "leaf", case.path, false, read);
         try t.expectEqualStrings(case.want, leaf.file.?);
         try t.expectEqualStrings(case.want, leaf.source.?);
     }
 
-    try t.expectError(error.FileNotFound, root.child(a, "plain", "missing.rs", false, read));
-    try t.expectError(error.FileNotFound, root.child(a, "missing", null, false, read));
-    try t.expectError(error.AmbiguousModuleFile, root.child(a, "both", null, false, read));
-    try t.expectError(error.AccessDenied, root.child(a, "locked", null, false, read));
+    try t.expectError(error.FileNotFound, root.child(a, a, "plain", "missing.rs", false, read));
+    try t.expectError(error.FileNotFound, root.child(a, a, "missing", null, false, read));
+    try t.expectError(error.AmbiguousModuleFile, root.child(a, a, "both", null, false, read));
+    try t.expectError(error.AccessDenied, root.child(a, a, "locked", null, false, read));
 }

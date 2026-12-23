@@ -11,6 +11,7 @@ const tt = @import("tt.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Scratch = @import("../scratch.zig").Scratch;
 const known = @import("../symbols.zig").known;
+const Arena = @import("../../fast/arena.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Dir = modules.Dir;
@@ -73,15 +74,44 @@ const File = struct {
     result: anyerror!Loaded = undefined,
 
     pub fn run(f: *File, scratch: *Scratch) void {
+        if (!f.files.texts.enter()) return;
+        defer f.files.texts.leave();
         if (f.files.over.load(.monotonic) or f.claimed.swap(true, .monotonic)) return;
         f.result = f.files.load(scratch, f.dir, f.name, f.path);
         f.done.set(parking);
     }
 };
 
+/// The text of a crate's files. It ends with the crate's own work, but another thread may then still read a file that
+/// nobody wanted, so the last one to leave frees it.
+pub const Texts = union(enum) {
+    /// They stay as long as the crate.
+    kept: A,
+    own: struct { arena: Arena, users: std.atomic.Value(u32) = .init(1) },
+
+    pub fn allocator(t: *Texts) A {
+        return switch (t.*) {
+            .kept => |a| a,
+            .own => |*o| o.arena.allocator(),
+        };
+    }
+    /// No, where the memory is gone.
+    fn enter(t: *Texts) bool {
+        if (t.* == .kept) return true;
+        const users = &t.own.users;
+        var n = users.load(.monotonic);
+        while (n != 0) n = users.cmpxchgWeak(n, n + 1, .acquire, .monotonic) orelse return true;
+        return false;
+    }
+    pub fn leave(t: *Texts) void {
+        if (t.* == .own and t.own.users.fetchSub(1, .acq_rel) == 1) t.own.arena.deinit();
+    }
+};
+
 pub const Files = struct {
     /// Shared by the threads.
     a: A,
+    texts: Texts,
     symbols: *tt.Symbols,
     edition: ids.Edition,
     cfg: cfg.Set,
@@ -111,7 +141,7 @@ pub const Files = struct {
     }
 
     fn load(f: *Files, scratch: *Scratch, dir: Dir, name: Str, path: ?Str) anyerror!Loaded {
-        const child = try dir.child(f.a, name, path, false, f.read);
+        const child = try dir.child(f.a, f.texts.allocator(), name, path, false, f.read);
         const parsed = parse(f.a, scratch, f.symbols, child.source.?, f.edition);
         if (parsed) |*p| try f.ask(scratch, p, child.dir) else |_| {}
         return .{ .child = child, .parsed = parsed };
@@ -171,7 +201,7 @@ pub const Files = struct {
             }
             const name = p.view.word(@backingInt(x.name));
             if (x.inline_ == .inline_) {
-                const child = dir.child(f.a, name, path, true, f.read) catch |err| switch (err) {
+                const child = dir.child(f.a, f.a, name, path, true, f.read) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };

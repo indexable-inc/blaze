@@ -442,7 +442,7 @@ const Walk = struct {
         if (node == .item_mod) {
             const x = node.item_mod;
             if (x.inline_ == .inline_) {
-                const child = ctx.dir.child(c.a, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
+                const child = ctx.dir.child(c.a, c.a, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
                 sub.dir = child.dir;
                 module_items = x.items;
             } else {
