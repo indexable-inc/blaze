@@ -23,7 +23,7 @@ pub const library_digest = "35143ce95bbf549748e19f842c241cdd210304bd9496d8bdee4f
 /// Made by `release library`, which refuses another checksum.
 pub const library: Input = .{
     .name = "library-" ++ library_digest[0..16],
-    .sha256 = "50ca9af456d8d209f03d9a7cc1458c0c6e74509446fd0134d3bc69028c144ce5",
+    .sha256 = "83ece8bed62ca6b2f8c7cd7cc332453a1912d7fa23f033b67bbb6a4120ded694",
     .form = .gz,
     .says = "the source of the standard library",
     .read_only = true,
