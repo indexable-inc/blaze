@@ -192,3 +192,31 @@ test "a Blaze build runs a Rust dependency script and refuses a new root script"
     try t.expect(std.mem.find(u8, text, "build.rs is a build script") != null);
     try t.expect(std.mem.find(u8, text, "script ran") == null);
 }
+
+test "a Blaze constant parses package data again after an edit of equal length" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "Project { name: \"records\", .. }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.bl", .data =
+        \\const fn columns(row: &[u8]) -> usize {
+        \\    let mut i = 0;
+        \\    let mut n = 1;
+        \\    while i < row.len() {
+        \\        if row[i] == b',' { n += 1; }
+        \\        i += 1;
+        \\    }
+        \\    n
+        \\}
+        \\pub const ROW: [u8; columns(include_bytes!("row.csv"))] = [0; 2];
+    });
+    for ([_]S{ "1,234", "1,2,3", "1,234" }, [_]u8{ 0, 1, 0 }) |data, expected| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "row.csv", .data = data });
+        const result = try std.process.run(a, io, .{ .argv = &.{ exe, "check", root } });
+        errdefer std.debug.print("{s}{s}", .{ result.stderr, result.stdout });
+        try t.expectEqual(expected, result.term.exited);
+    }
+}
