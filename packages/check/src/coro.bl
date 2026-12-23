@@ -690,3 +690,53 @@ impl Host {
         Ok(Host)
     }
 }
+
+/// A guarded stack on the calling thread. It has no model thread number and
+/// can only yield to its owner. Drain suspended work before dropping the host.
+pub mod stack {
+    use super::{Coroutine, Job, Ran};
+    use core::task::Poll;
+
+    pub struct Host(super::Host);
+
+    impl Host {
+        pub fn new() -> Result<Self, String> {
+            if super::inside() {
+                return Err(String::from("cannot start a stack host inside a running stack"));
+            }
+            super::Host::new().map(Self)
+        }
+
+        pub fn start(&self, bytes: usize, body: impl FnOnce() + 'static) -> Result<Stack<'_>, String> {
+            let mut task = Coroutine::allocate(bytes, usize::MAX)?;
+            // alloc: the job lives until its stack first runs.
+            task.start(Job::Spawned(Box::new(body)))?;
+            Ok(Stack { task, _host: self })
+        }
+    }
+
+    pub struct Stack<'host> {
+        task: Coroutine,
+        _host: &'host Host,
+    }
+
+    impl Stack<'_> {
+        pub fn resume(&mut self) -> Poll<Result<(), super::Panic>> {
+            match self.task.resume().1 {
+                Ran::Suspended => Poll::Pending,
+                Ran::Finished(result) => Poll::Ready(result),
+            }
+        }
+    }
+
+    /// Outside a hosted job there is no owner to yield to.
+    pub fn suspend() -> bool {
+        let running = super::RUNNING.with(core::cell::Cell::get);
+        // SAFETY: on the running thread RUNNING holds the live stack or null.
+        if running.is_null() || unsafe { (*running).index } != usize::MAX {
+            return false;
+        }
+        super::suspend();
+        true
+    }
+}

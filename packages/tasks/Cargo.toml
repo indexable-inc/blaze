@@ -5,6 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
-blaze-sys = { path = "../sys" }
-
-[workspace]
+blaze-sys.workspace = true
+blaze-check.workspace = true
