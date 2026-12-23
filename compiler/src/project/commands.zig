@@ -2803,7 +2803,7 @@ test "rust.check a confined program changes a file by its path only where it may
         try t.expectEqual(0o700, (try tmp.dir.statFile(t.io, "app/own", .{})).permissions.toMode() & 0o7777);
         // Linux refuses the right to run as another user, and macOS leaves it out.
         try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
-        for (inside) |path| Io.Dir.cwd().deleteFile(t.io, path) catch |err| if (err != error.FileNotFound) return err;
+        for (inside) |made| Io.Dir.cwd().deleteFile(t.io, made) catch |err| if (err != error.FileNotFound) return err;
     }
 }
 
