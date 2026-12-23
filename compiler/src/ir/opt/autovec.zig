@@ -131,6 +131,7 @@ fn search(f: *F, access: enum { bounded, page_safe }) bool {
     return true;
 }
 
+const loops = @import("loops.zig");
 const std = @import("std");
 const scev = @import("scev.zig");
 const none = ssa.NONE;
@@ -900,65 +901,12 @@ const EmbeddedUnroll = struct {
     }
 };
 
-fn fillDefBlock(f: *const F, def_block: []u32) void {
-    @memset(def_block, none);
-    for (f.blocks.items, 0..) |blk, b_idx| {
-        @memset(def_block[blk.inst_start..blk.inst_end], @intCast(b_idx));
-    }
-}
-
-fn isInvariantValue(f: *const F, id: u32, header: u32, body: u32, pre: u32, d: *const @import("dom.zig").DomInfo, def_block: []const u32) bool {
-    if (id >= f.insts.len) return false;
-    const blk = def_block[id];
-    return blk != none and blk != header and blk != body and d.dominates(blk, pre);
-}
-
 fn isAllowedBodyOperand(f: *const F, id: u32, cur_id: usize, header: u32, body: u32, pre: u32, iv: u32, acc: u32, d: *const @import("dom.zig").DomInfo, def_block: []const u32) bool {
     if (id == iv or id == acc) return true;
     const b_blk = f.blocks.items[body];
     if (id > b_blk.inst_start and id < cur_id) return true;
-    if (isInvariantValue(f, id, header, body, pre, d, def_block)) return true;
+    if (loops.isInvariant(f, id, header, body, pre, d, def_block)) return true;
     return id < f.insts.len and def_block[id] == header and f.insts.items(.op)[id] == .const_u64;
-}
-
-fn isBadEmbeddedExternal(v: u32, header: u32, body: u32, iv: u32, acc: u32, def_block: []const u32) bool {
-    if (v == none or v == acc or v == iv) return false;
-    const blk = def_block[v];
-    return blk == header or blk == body;
-}
-
-fn hasBadEmbeddedExternalUse(f: *const F, header: u32, body: u32, iv: u32, acc: u32, def_block: []const u32) bool {
-    for (f.blocks.items, 0..) |blk, b_idx| {
-        if (b_idx == header or b_idx == body) continue;
-        for (blk.inst_start + 1..blk.inst_end) |id| {
-            const inst = f.insts.get(id);
-            if (inst.op == .phi) {
-                for (f.phiArgsOf(id)) |inc| {
-                    if (isBadEmbeddedExternal(inc.value, header, body, iv, acc, def_block)) return true;
-                }
-                continue;
-            }
-            switch (inst.op.operands()) {
-                .none => {},
-                .lhs => if (isBadEmbeddedExternal(inst.lhs, header, body, iv, acc, def_block)) return true,
-                .pair => if (isBadEmbeddedExternal(inst.lhs, header, body, iv, acc, def_block) or
-                    isBadEmbeddedExternal(inst.rhs, header, body, iv, acc, def_block)) return true,
-                .triple => if (isBadEmbeddedExternal(inst.lhs, header, body, iv, acc, def_block) or
-                    isBadEmbeddedExternal(inst.rhs, header, body, iv, acc, def_block) or
-                    isBadEmbeddedExternal(inst.aux, header, body, iv, acc, def_block)) return true,
-                .arguments => for (f.callArgsOf(id)) |arg| {
-                    if (isBadEmbeddedExternal(arg, header, body, iv, acc, def_block)) return true;
-                },
-                .indirect => {
-                    if (isBadEmbeddedExternal(inst.aux, header, body, iv, acc, def_block)) return true;
-                    for (f.callArgsOf(id)) |arg| {
-                        if (isBadEmbeddedExternal(arg, header, body, iv, acc, def_block)) return true;
-                    }
-                },
-            }
-        }
-    }
-    return false;
 }
 
 fn matchEmbeddedUnroll(f: *const F, h: u32, loop: scev.Loop, d: *const @import("dom.zig").DomInfo, def_block: []const u32) ?EmbeddedUnroll {
@@ -981,7 +929,7 @@ fn matchEmbeddedUnroll(f: *const F, h: u32, loop: scev.Loop, d: *const @import("
     const bound_const: ?u64 = if (f.insts.items(.op)[loop.bound] == .const_u64) f.constValueAt(loop.bound) else null;
     if (bound_const) |n| {
         if (n < 4) return null;
-    } else if (!isInvariantValue(f, loop.bound, h, loop.body, loop.pre, d, def_block)) return null;
+    } else if (!loops.isInvariant(f, loop.bound, h, loop.body, loop.pre, d, def_block)) return null;
 
     // Defer to NEON reductions so AArch64 native codegen gets 4x16B vector loops.
     if (@import("reductions.zig").matchesEmbeddedLoop(f, h, d, def_block)) return null;
@@ -1006,7 +954,7 @@ fn matchEmbeddedUnroll(f: *const F, h: u32, loop: scev.Loop, d: *const @import("
             if (arg.block == loop.body) update = arg.value;
         }
         if (init_acc == none or update <= body.inst_start or update >= body.inst_end - 1) return null;
-        if (!isInvariantValue(f, init_acc, h, loop.body, loop.pre, d, def_block)) return null;
+        if (!loops.isInvariant(f, init_acc, h, loop.body, loop.pre, d, def_block)) return null;
     }
     if (acc == none) return null;
 
@@ -1036,7 +984,7 @@ fn matchEmbeddedUnroll(f: *const F, h: u32, loop: scev.Loop, d: *const @import("
         refs += uses(x, acc);
     }
 
-    if (hasBadEmbeddedExternalUse(f, h, loop.body, loop.iv, acc, def_block)) return null;
+    if (loops.hasBadExternalUse(f, h, loop.body, loop.iv, acc, def_block)) return null;
 
     const k_view: Kernel = .{
         .pre = loop.pre,
@@ -1065,120 +1013,73 @@ fn matchEmbeddedUnroll(f: *const F, h: u32, loop: scev.Loop, d: *const @import("
     };
 }
 
-const UnrollEmit = struct {
-    a: Allocator,
-    f: *F,
-
-    fn append(e: *UnrollEmit, inst: ssa.Inst) Allocator.Error!u32 {
-        const id: u32 = @intCast(e.f.insts.len);
-        try e.f.insts.append(e.a, inst);
-        return id;
-    }
-
-    fn beginBlock(e: *UnrollEmit, block_id: u32) Allocator.Error!u32 {
-        const start: u32 = @intCast(e.f.insts.len);
-        _ = try e.append(.{ .op = .block, .ty = .void, .aux = block_id });
-        return start;
-    }
-
-    fn finishBlock(e: *UnrollEmit, start: u32) Allocator.Error!void {
-        try e.f.blocks.append(e.a, .{ .inst_start = start, .inst_end = @intCast(e.f.insts.len) });
-    }
-
-    fn constU64(e: *UnrollEmit, v: u64) Allocator.Error!u32 {
-        return e.append(ssa.Inst.makeConst(.u64, v));
-    }
-
-    fn binop(e: *UnrollEmit, op: ssa.Op, ty: ssa.IrType, lhs: u32, rhs: u32) Allocator.Error!u32 {
-        return e.append(.{ .op = op, .ty = ty, .lhs = lhs, .rhs = rhs });
-    }
-
-    fn phi2(e: *UnrollEmit, block_id: u32, ty: ssa.IrType, p0: u32, v0: u32) Allocator.Error!struct { id: u32, back_slot: u32 } {
-        const start: u32 = @intCast(e.f.phi_incomings.items.len);
-        try e.f.phi_incomings.append(e.a, .{ .block = p0, .value = v0 });
-        try e.f.phi_incomings.append(e.a, .{ .block = none, .value = none });
-        const id = try e.append(.{ .op = .phi, .ty = ty, .lhs = start, .rhs = 2, .aux = block_id });
-        return .{ .id = id, .back_slot = start + 1 };
-    }
-
-    fn mergeMonoid(e: *UnrollEmit, kind: Combine, lhs: u32, rhs: u32) Allocator.Error!u32 {
-        return switch (kind) {
-            .sum => e.binop(.add, .u64, lhs, rhs),
-            .bit_xor => e.binop(.bit_xor, .u64, lhs, rhs),
-            .bit_or => e.binop(.bit_or, .u64, lhs, rhs),
-            .bit_and => e.binop(.bit_and, .u64, lhs, rhs),
-            .min => blk: {
-                const c = try e.binop(.cmp_ult, .i1, lhs, rhs);
-                break :blk e.append(.{ .op = .select, .ty = .u64, .lhs = c, .rhs = lhs, .aux = rhs });
-            },
-            .max => blk: {
-                const c = try e.binop(.cmp_ult, .i1, lhs, rhs);
-                break :blk e.append(.{ .op = .select, .ty = .u64, .lhs = c, .rhs = rhs, .aux = lhs });
-            },
-            .ordered => unreachable,
-        };
-    }
-
-    fn mapOperand(e: *UnrollEmit, id: u32, body_start: u32, body_end: u32, header_start: u32, header_end: u32, iv: u32, cur_iv: u32, acc: u32, cur_acc: u32, local: []const u32) Allocator.Error!u32 {
-        if (id == iv) return cur_iv;
-        if (id == acc) return cur_acc;
-        if (id > body_start and id < body_end) return local[id - body_start];
-        if (id > header_start and id < header_end) {
-            const lit = e.f.insts.get(id);
-            std.debug.assert(lit.op == .const_u64);
-            return e.append(lit);
-        }
-        return id;
-    }
-
-    fn cloneBody(e: *UnrollEmit, k: EmbeddedUnroll, cur_iv: u32, cur_acc: u32) Allocator.Error!u32 {
-        const body = e.f.blocks.items[k.body];
-        const header = e.f.blocks.items[k.header];
-        var local: [max_embedded_body + 2]u32 = @splat(none);
-        for (body.inst_start + 1..body.inst_end - 1) |id| {
-            var x = e.f.insts.get(id);
-            switch (x.op.operands()) {
-                .none => {},
-                .lhs => x.lhs = try e.mapOperand(x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local),
-                .pair => {
-                    x.lhs = try e.mapOperand(x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                    x.rhs = try e.mapOperand(x.rhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                },
-                .triple => {
-                    x.lhs = try e.mapOperand(x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                    x.rhs = try e.mapOperand(x.rhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                    x.aux = try e.mapOperand(x.aux, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                },
-                .arguments, .indirect => unreachable,
-            }
-            local[id - body.inst_start] = try e.append(x);
-        }
-        const updated = local[k.update - body.inst_start];
-        std.debug.assert(updated != none);
-        return updated;
-    }
-};
-
-fn remapEmbeddedId(v: *u32, old_acc: u32, new_acc: u32, old_iv: u32, new_iv: u32) void {
-    if (v.* == old_acc) {
-        v.* = new_acc;
-    } else if (v.* == old_iv) {
-        v.* = new_iv;
-    }
+fn mergeMonoid(e: *loops.Emitter, kind: Combine, lhs: u32, rhs: u32) Allocator.Error!u32 {
+    return switch (kind) {
+        .sum => e.binop(.add, .u64, lhs, rhs),
+        .bit_xor => e.binop(.bit_xor, .u64, lhs, rhs),
+        .bit_or => e.binop(.bit_or, .u64, lhs, rhs),
+        .bit_and => e.binop(.bit_and, .u64, lhs, rhs),
+        .min => blk: {
+            const c = try e.binop(.cmp_ult, .i1, lhs, rhs);
+            break :blk e.append(.{ .op = .select, .ty = .u64, .lhs = c, .rhs = lhs, .aux = rhs });
+        },
+        .max => blk: {
+            const c = try e.binop(.cmp_ult, .i1, lhs, rhs);
+            break :blk e.append(.{ .op = .select, .ty = .u64, .lhs = c, .rhs = rhs, .aux = lhs });
+        },
+        .ordered => unreachable,
+    };
 }
 
+fn mapOperand(e: *loops.Emitter, id: u32, body_start: u32, body_end: u32, header_start: u32, header_end: u32, iv: u32, cur_iv: u32, acc: u32, cur_acc: u32, local: []const u32) Allocator.Error!u32 {
+    if (id == iv) return cur_iv;
+    if (id == acc) return cur_acc;
+    if (id > body_start and id < body_end) return local[id - body_start];
+    if (id > header_start and id < header_end) {
+        const lit = e.f.insts.get(id);
+        std.debug.assert(lit.op == .const_u64);
+        return e.append(lit);
+    }
+    return id;
+}
+
+fn cloneBody(e: *loops.Emitter, k: EmbeddedUnroll, cur_iv: u32, cur_acc: u32) Allocator.Error!u32 {
+    const body = e.f.blocks.items[k.body];
+    const header = e.f.blocks.items[k.header];
+    var local: [max_embedded_body + 2]u32 = @splat(none);
+    for (body.inst_start + 1..body.inst_end - 1) |id| {
+        var x = e.f.insts.get(id);
+        switch (x.op.operands()) {
+            .none => {},
+            .lhs => x.lhs = try mapOperand(e, x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local),
+            .pair => {
+                x.lhs = try mapOperand(e, x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
+                x.rhs = try mapOperand(e, x.rhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
+            },
+            .triple => {
+                x.lhs = try mapOperand(e, x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
+                x.rhs = try mapOperand(e, x.rhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
+                x.aux = try mapOperand(e, x.aux, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
+            },
+            .arguments, .indirect => unreachable,
+        }
+        local[id - body.inst_start] = try e.append(x);
+    }
+    const updated = local[k.update - body.inst_start];
+    std.debug.assert(updated != none);
+    return updated;
+}
 fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnroll) Allocator.Error!void {
     var out = try @import("../verify_packet.zig").cloneFunction(a, f);
     errdefer out.deinit(a);
-    const orig_blocks: u32 = @intCast(out.blocks.items.len);
-    const setup: u32 = orig_blocks;
+    const setup: u32 = @intCast(out.blocks.items.len);
     const wide_head = setup + 1;
     const wide_body = setup + 2;
     const wide_done = setup + 3;
     const tail_head = setup + 4;
     const tail_body = setup + 5;
     const tail_done = setup + 6;
-    var e: UnrollEmit = .{ .a = a, .f = &out };
+    var e: loops.Emitter = .{ .a = a, .f = &out };
 
     // Setup block: compute aligned 4x bound and constants.
     const setup_start = try e.beginBlock(setup);
@@ -1215,7 +1116,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     for (0..4) |j| {
         const cur_iv = if (j == 0) iv_w.id else try e.binop(.add, .u64, iv_w.id, steps[j]);
         const lane = if (lanes == 4) j else 0;
-        cur_acc[lane] = try e.cloneBody(k, cur_iv, cur_acc[lane]);
+        cur_acc[lane] = try cloneBody(&e, k, cur_iv, cur_acc[lane]);
     }
     const iv_w_next = try e.binop(.add, .u64, iv_w.id, four);
     out.phi_incomings.items[iv_w.back_slot] = .{ .block = wide_body, .value = iv_w_next };
@@ -1228,7 +1129,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     // Wide done: merge the 4 independent accumulators.
     const wide_done_start = try e.beginBlock(wide_done);
     const merged = if (lanes == 4)
-        try e.mergeMonoid(k.kind, try e.mergeMonoid(k.kind, acc_w[0], acc_w[1]), try e.mergeMonoid(k.kind, acc_w[2], acc_w[3]))
+        try mergeMonoid(&e, k.kind, try mergeMonoid(&e, k.kind, acc_w[0], acc_w[1]), try mergeMonoid(&e, k.kind, acc_w[2], acc_w[3]))
     else
         acc_w[0];
     _ = try e.append(.{ .op = .jump, .ty = .void, .aux = tail_head });
@@ -1244,7 +1145,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
 
     // Scalar tail loop body.
     const tail_body_start = try e.beginBlock(tail_body);
-    const acc_t_next = try e.cloneBody(k, iv_t.id, acc_t.id);
+    const acc_t_next = try cloneBody(&e, k, iv_t.id, acc_t.id);
     const iv_t_next = try e.binop(.add, .u64, iv_t.id, one);
     out.phi_incomings.items[iv_t.back_slot] = .{ .block = tail_body, .value = iv_t_next };
     out.phi_incomings.items[acc_t.back_slot] = .{ .block = tail_body, .value = acc_t_next };
@@ -1256,52 +1157,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     _ = try e.append(.{ .op = .jump, .ty = .void, .aux = k.exit });
     try e.finishBlock(tail_done_start);
 
-    // Redirect preheader edge to setup.
-    const pre_term_id = out.blocks.items[k.pre].inst_end - 1;
-    var pre_term = out.insts.get(pre_term_id);
-    for (pre_term.targets()) |target| if (target) |dst| {
-        if (dst.* == k.header) dst.* = setup;
-    };
-    out.insts.set(pre_term_id, pre_term);
-
-    // Remap uses of old acc/iv outside the replaced loop and fix exit phis.
-    for (out.blocks.items[0..orig_blocks], 0..) |blk, b_idx| {
-        if (b_idx == k.header or b_idx == k.body) continue;
-        for (blk.inst_start + 1..blk.inst_end) |id| {
-            var inst = out.insts.get(id);
-            if (inst.op == .phi) {
-                for (out.phi_incomings.items[inst.lhs..][0..inst.rhs]) |*inc| {
-                    if (b_idx == k.exit and inc.block == k.header) inc.block = tail_done;
-                    remapEmbeddedId(&inc.value, k.acc, acc_t.id, k.iv, iv_t.id);
-                }
-                continue;
-            }
-            switch (inst.op.operands()) {
-                .none => {},
-                .lhs => remapEmbeddedId(&inst.lhs, k.acc, acc_t.id, k.iv, iv_t.id),
-                .pair => {
-                    remapEmbeddedId(&inst.lhs, k.acc, acc_t.id, k.iv, iv_t.id);
-                    remapEmbeddedId(&inst.rhs, k.acc, acc_t.id, k.iv, iv_t.id);
-                },
-                .triple => {
-                    remapEmbeddedId(&inst.lhs, k.acc, acc_t.id, k.iv, iv_t.id);
-                    remapEmbeddedId(&inst.rhs, k.acc, acc_t.id, k.iv, iv_t.id);
-                    remapEmbeddedId(&inst.aux, k.acc, acc_t.id, k.iv, iv_t.id);
-                },
-                .arguments => for (out.call_args.items[inst.lhs..][0..inst.rhs]) |*arg| {
-                    remapEmbeddedId(arg, k.acc, acc_t.id, k.iv, iv_t.id);
-                },
-                .indirect => {
-                    remapEmbeddedId(&inst.aux, k.acc, acc_t.id, k.iv, iv_t.id);
-                    for (out.call_args.items[inst.lhs..][0..inst.rhs]) |*arg| {
-                        remapEmbeddedId(arg, k.acc, acc_t.id, k.iv, iv_t.id);
-                    }
-                },
-            }
-            out.insts.set(id, inst);
-        }
-    }
-
+    loops.redirect(&out, .{ .pre = k.pre, .header = k.header, .body = k.body, .exit = k.exit, .acc = k.acc, .index = k.iv }, setup, tail_done, acc_t.id, iv_t.id);
     const removed = try @import("cfg.zig").simplifyCfgWithScratch(a, &out, scratch);
     std.debug.assert(removed);
     f.deinit(a);
@@ -1319,7 +1175,7 @@ fn unrollOneEmbedded(a: Allocator, f: *F, scratch: Allocator) Allocator.Error!bo
 
     const def_block = try scratch.alloc(u32, f.insts.len);
     defer scratch.free(def_block);
-    fillDefBlock(f, def_block);
+    loops.fillDefBlock(f, def_block);
 
     var d = try @import("dom.zig").computeDominators(scratch, f);
     defer d.deinit(scratch);

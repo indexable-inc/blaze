@@ -1,4 +1,5 @@
 //! Isolated kernels can have one contiguous fill store or read-only reductions.
+const loops = @import("loops.zig");
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Allocator = std.mem.Allocator;
@@ -149,12 +150,6 @@ fn hasNeonSum(f: *const ssa.Function) bool {
     return false;
 }
 
-fn isInvariant(f: *const ssa.Function, id: Id, header: u32, body: u32, pre: u32, d: *const dom.DomInfo, def_block: []const u32) bool {
-    if (id >= f.insts.len) return false;
-    const blk = def_block[id];
-    return blk != none and blk != header and blk != body and d.dominates(blk, pre);
-}
-
 fn indexedBase(
     f: *const ssa.Function,
     addr: Id,
@@ -170,13 +165,13 @@ fn indexedBase(
     const ptr = f.insts.get(addr);
     const autovec = @import("autovec.zig");
     if (ptr.op == .gep) {
-        if (ptr.aux == scale and ptr.rhs == index and isInvariant(f, ptr.lhs, header, body, pre, d, def_block)) return ptr.lhs;
-        if (ptr.aux == 1 and isInvariant(f, ptr.lhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
+        if (ptr.aux == scale and ptr.rhs == index and loops.isInvariant(f, ptr.lhs, header, body, pre, d, def_block)) return ptr.lhs;
+        if (ptr.aux == 1 and loops.isInvariant(f, ptr.lhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
         return null;
     }
     if (ptr.op == .add and (ptr.ty == .u64 or ptr.ty == .ptr)) {
-        if (isInvariant(f, ptr.lhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
-        if (isInvariant(f, ptr.rhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.lhs, index, @intCast(scale))) return ptr.rhs;
+        if (loops.isInvariant(f, ptr.lhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
+        if (loops.isInvariant(f, ptr.rhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.lhs, index, @intCast(scale))) return ptr.rhs;
     }
     return null;
 }
@@ -198,46 +193,6 @@ fn addStep(f: *const ssa.Function, phi_id: Id, pre: u32, body: u32, require_zero
     if (next.lhs == phi_id and next.rhs != phi_id) return .{ .init = init_val, .item = next.rhs };
     if (next.rhs == phi_id and next.lhs != phi_id) return .{ .init = init_val, .item = next.lhs };
     return null;
-}
-
-fn isBadExternal(v: Id, header: u32, body: u32, index: Id, acc: Id, def_block: []const u32) bool {
-    if (v == none or v == acc or v == index) return false;
-    const blk = def_block[v];
-    return blk == header or blk == body;
-}
-
-fn hasBadExternalUse(f: *const ssa.Function, header: u32, body: u32, index: Id, acc: Id, def_block: []const u32) bool {
-    for (f.blocks.items, 0..) |blk, b_idx| {
-        if (b_idx == header or b_idx == body) continue;
-        for (blk.inst_start + 1..blk.inst_end) |id| {
-            const inst = f.insts.get(id);
-            if (inst.op == .phi) {
-                for (f.phiArgsOf(id)) |inc| {
-                    if (isBadExternal(inc.value, header, body, index, acc, def_block)) return true;
-                }
-                continue;
-            }
-            switch (inst.op.operands()) {
-                .none => {},
-                .lhs => if (isBadExternal(inst.lhs, header, body, index, acc, def_block)) return true,
-                .pair => if (isBadExternal(inst.lhs, header, body, index, acc, def_block) or
-                    isBadExternal(inst.rhs, header, body, index, acc, def_block)) return true,
-                .triple => if (isBadExternal(inst.lhs, header, body, index, acc, def_block) or
-                    isBadExternal(inst.rhs, header, body, index, acc, def_block) or
-                    isBadExternal(inst.aux, header, body, index, acc, def_block)) return true,
-                .arguments => for (f.callArgsOf(id)) |arg| {
-                    if (isBadExternal(arg, header, body, index, acc, def_block)) return true;
-                },
-                .indirect => {
-                    if (isBadExternal(inst.aux, header, body, index, acc, def_block)) return true;
-                    for (f.callArgsOf(id)) |arg| {
-                        if (isBadExternal(arg, header, body, index, acc, def_block)) return true;
-                    }
-                },
-            }
-        }
-    }
-    return false;
 }
 
 fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, def_block: []const u32) ?EmbeddedKernel {
@@ -294,7 +249,7 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
 
     if (len >= ops.len or f.insts.items(.ty)[len] != .u64) return null;
     const len_const: ?u64 = if (ops[len] == .const_u64) f.constValueAt(len) else null;
-    if (len_const == null and !isInvariant(f, len, header, body, pre, d, def_block)) return null;
+    if (len_const == null and !loops.isInvariant(f, len, header, body, pre, d, def_block)) return null;
 
     // Header may contain only index phi, one accumulator phi, the guard, and literals.
     var acc: Id = none;
@@ -314,7 +269,7 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
     const idx_step = addStep(f, index, pre, body, true) orelse return null;
     if (!constant(f, idx_step.item, 1)) return null;
     const acc_step = addStep(f, acc, pre, body, false) orelse return null;
-    if (!isInvariant(f, acc_step.init, header, body, pre, d, def_block)) return null;
+    if (!loops.isInvariant(f, acc_step.init, header, body, pre, d, def_block)) return null;
 
     var item = acc_step.item;
     if (item <= b_blk.inst_start or item >= b_blk.inst_end - 1) return null;
@@ -338,7 +293,7 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
         } else if (peer_id < ops.len and ops[peer_id] == .const_u64) {
             needle = peer_id;
             needle_const = f.constValueAt(peer_id);
-        } else if (isInvariant(f, peer_id, header, body, pre, d, def_block) and f.insts.items(.ty)[peer_id].isInt()) {
+        } else if (loops.isInvariant(f, peer_id, header, body, pre, d, def_block) and f.insts.items(.ty)[peer_id].isInt()) {
             needle = peer_id;
         } else return null;
     }
@@ -371,7 +326,7 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
         }
     }
 
-    if (hasBadExternalUse(f, header, body, index, acc, def_block)) return null;
+    if (loops.hasBadExternalUse(f, header, body, index, acc, def_block)) return null;
 
     return .{
         .pre = pre,
@@ -390,13 +345,6 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
         .scale = scale,
         .population = population,
     };
-}
-
-fn fillDefBlock(f: *const ssa.Function, def_block: []u32) void {
-    @memset(def_block, none);
-    for (f.blocks.items, 0..) |blk, b_idx| {
-        @memset(def_block[blk.inst_start..blk.inst_end], @intCast(b_idx));
-    }
 }
 
 fn hasCandidateLoop(f: *const ssa.Function) bool {
@@ -427,7 +375,7 @@ pub fn matches(scratch: Allocator, f: *const ssa.Function) Allocator.Error!bool 
     if (!hasCandidateLoop(f)) return false;
     const def_block = try scratch.alloc(u32, f.insts.len);
     defer scratch.free(def_block);
-    fillDefBlock(f, def_block);
+    loops.fillDefBlock(f, def_block);
     var d = try dom.computeDominators(scratch, f);
     defer d.deinit(scratch);
     for (d.rpo_order) |h| {
@@ -436,88 +384,9 @@ pub fn matches(scratch: Allocator, f: *const ssa.Function) Allocator.Error!bool 
     return false;
 }
 
-const Emitter = struct {
-    a: Allocator,
-    f: *ssa.Function,
-
-    fn append(e: *Emitter, inst: ssa.Inst) Allocator.Error!Id {
-        const id: Id = @intCast(e.f.insts.len);
-        try e.f.insts.append(e.a, inst);
-        return id;
-    }
-
-    fn beginBlock(e: *Emitter, block_id: u32) Allocator.Error!u32 {
-        const start: u32 = @intCast(e.f.insts.len);
-        _ = try e.append(.{ .op = .block, .ty = .void, .aux = block_id });
-        return start;
-    }
-
-    fn finishBlock(e: *Emitter, start: u32) Allocator.Error!void {
-        try e.f.blocks.append(e.a, .{ .inst_start = start, .inst_end = @intCast(e.f.insts.len) });
-    }
-
-    fn constU64(e: *Emitter, v: u64) Allocator.Error!Id {
-        return e.append(ssa.Inst.makeConst(.u64, v));
-    }
-
-    fn stackAlloc(e: *Emitter, size: u32, alignment: u32) Allocator.Error!Id {
-        return e.append(.{ .op = .stack_alloc, .ty = .ptr, .lhs = size, .rhs = alignment });
-    }
-
-    fn binop(e: *Emitter, op: ssa.Op, ty: ssa.IrType, lhs: Id, rhs: Id) Allocator.Error!Id {
-        return e.append(.{ .op = op, .ty = ty, .lhs = lhs, .rhs = rhs });
-    }
-
-    fn gep(e: *Emitter, base: Id, index: Id, scale: u32) Allocator.Error!Id {
-        return e.append(.{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = index, .aux = scale });
-    }
-
-    fn load(e: *Emitter, op: ssa.Op, ptr: Id) Allocator.Error!Id {
-        return e.append(.{ .op = op, .ty = .u64, .lhs = ptr, .rhs = 0 });
-    }
-
-    fn select(e: *Emitter, cond: Id, t_val: Id, f_val: Id) Allocator.Error!Id {
-        return e.append(.{ .op = .select, .ty = .u64, .lhs = cond, .rhs = t_val, .aux = f_val });
-    }
-
-    fn vector(e: *Emitter, op: ssa.VectorOp, a_val: Id, b_val: Id, dest: Id) Allocator.Error!Id {
-        std.debug.assert(a_val != none);
-        std.debug.assert((b_val != none) == (op.binary() or op == .shrn));
-        std.debug.assert((dest != none) == op.vectorResult());
-        var args = [3]Id{ a_val, b_val, dest };
-        if (b_val == none) args[1] = dest;
-        const count = op.arity();
-        const start: u32 = @intCast(e.f.call_args.items.len);
-        try e.f.call_args.appendSlice(e.a, args[0..count]);
-        const result = try e.append(.{ .op = .vector, .ty = op.resultType(), .lhs = start, .rhs = count, .aux = op.encode() });
-        return if (dest == none) result else dest;
-    }
-
-    fn neon(e: *Emitter, op: ssa.Neon, a_val: Id, b_val: Id, dest: Id) Allocator.Error!Id {
-        return e.vector(op.vectorOp(), a_val, b_val, dest);
-    }
-
-    fn phi2(e: *Emitter, block_id: u32, p0: u32, v0: Id) Allocator.Error!struct { id: Id, back_slot: u32 } {
-        const start: u32 = @intCast(e.f.phi_incomings.items.len);
-        try e.f.phi_incomings.append(e.a, .{ .block = p0, .value = v0 });
-        try e.f.phi_incomings.append(e.a, .{ .block = none, .value = none });
-        const id = try e.append(.{ .op = .phi, .ty = .u64, .lhs = start, .rhs = 2, .aux = block_id });
-        return .{ .id = id, .back_slot = start + 1 };
-    }
-};
-
-fn remapId(v: *Id, old_acc: Id, new_acc: Id, old_idx: Id, new_idx: Id) void {
-    if (v.* == old_acc) {
-        v.* = new_acc;
-    } else if (v.* == old_idx) {
-        v.* = new_idx;
-    }
-}
-
 fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator.Error!void {
-    const orig_blocks: u32 = @intCast(out.blocks.items.len);
-    const setup: u32 = orig_blocks;
-    var e: Emitter = .{ .a = a, .f = out };
+    const setup: u32 = @intCast(out.blocks.items.len);
+    var e: loops.Emitter = .{ .a = a, .f = out };
 
     const setup_start = try e.beginBlock(setup);
     const len_val = if (k.len_const) |c| try e.constU64(c) else k.len;
@@ -553,12 +422,12 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
         try e.finishBlock(cur_start);
 
         const head_start = try e.beginBlock(head);
-        const idx_phi = try e.phi2(head, cur_block, index);
+        const idx_phi = try e.phi2(head, .u64, cur_block, index);
         const accumulators: usize = if (count) 1 else @max(width, 1);
         var sums: [4]Id = undefined;
         var sum_slots: [4]u32 = undefined;
         for (0..accumulators) |j| {
-            const p = try e.phi2(head, cur_block, if (j == 0) acc else zero);
+            const p = try e.phi2(head, .u64, cur_block, if (j == 0) acc else zero);
             sums[j] = p.id;
             sum_slots[j] = p.back_slot;
         }
@@ -618,52 +487,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
     _ = try e.append(.{ .op = .jump, .ty = .void, .aux = k.exit });
     try e.finishBlock(cur_start);
 
-    // Redirect preheader edge from old header to setup.
-    const pre_term_id = out.blocks.items[k.pre].inst_end - 1;
-    var pre_term = out.insts.get(pre_term_id);
-    for (pre_term.targets()) |target| if (target) |dst| {
-        if (dst.* == k.header) dst.* = setup;
-    };
-    out.insts.set(pre_term_id, pre_term);
-
-    // Remap uses of old acc/index outside the replaced loop and fix exit phis.
-    for (out.blocks.items[0..orig_blocks], 0..) |blk, b_idx| {
-        if (b_idx == k.header or b_idx == k.body) continue;
-        for (blk.inst_start + 1..blk.inst_end) |id| {
-            var inst = out.insts.get(id);
-            if (inst.op == .phi) {
-                for (out.phi_incomings.items[inst.lhs..][0..inst.rhs]) |*inc| {
-                    if (b_idx == k.exit and inc.block == k.header) inc.block = cur_block;
-                    remapId(&inc.value, k.acc, acc, k.index, index);
-                }
-                continue;
-            }
-            switch (inst.op.operands()) {
-                .none => {},
-                .lhs => remapId(&inst.lhs, k.acc, acc, k.index, index),
-                .pair => {
-                    remapId(&inst.lhs, k.acc, acc, k.index, index);
-                    remapId(&inst.rhs, k.acc, acc, k.index, index);
-                },
-                .triple => {
-                    remapId(&inst.lhs, k.acc, acc, k.index, index);
-                    remapId(&inst.rhs, k.acc, acc, k.index, index);
-                    remapId(&inst.aux, k.acc, acc, k.index, index);
-                },
-                .arguments => for (out.call_args.items[inst.lhs..][0..inst.rhs]) |*arg| {
-                    remapId(arg, k.acc, acc, k.index, index);
-                },
-                .indirect => {
-                    remapId(&inst.aux, k.acc, acc, k.index, index);
-                    for (out.call_args.items[inst.lhs..][0..inst.rhs]) |*arg| {
-                        remapId(arg, k.acc, acc, k.index, index);
-                    }
-                },
-            }
-            out.insts.set(id, inst);
-        }
-    }
-
+    loops.redirect(out, .{ .pre = k.pre, .header = k.header, .body = k.body, .exit = k.exit, .acc = k.acc, .index = k.index }, setup, cur_block, acc, index);
     const removed = try cfg.simplifyCfg(a, out);
     std.debug.assert(removed);
 }
@@ -671,7 +495,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
 fn findEmbedded(a: Allocator, f: *const ssa.Function, required_mode: ?Sum) Allocator.Error!?EmbeddedKernel {
     const def_block = try a.alloc(u32, f.insts.len);
     defer a.free(def_block);
-    fillDefBlock(f, def_block);
+    loops.fillDefBlock(f, def_block);
     var d = try dom.computeDominators(a, f);
     defer d.deinit(a);
     for (d.rpo_order) |h| {
