@@ -297,5 +297,6 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         else => {},
     }
     try @import("wf.zig").check(q, d);
+    @import("leaks.zig").check(q, d) catch |err| return propagate(q, d, err);
     @import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err);
 }
