@@ -30,7 +30,7 @@ Splice in record order (call and pointer indices). Keep borrows within the lifet
 
 ## Measure work
 
-- Native Rust `build`, `run` and `test` accept `--opt build` (default), `--opt speed` (inline small calls and simplify) or `--opt size` (skip expansion and omit local names). Check equal answers before comparing cycles. Report text and file bytes separately.
+- Native Rust `build`, `run` and `test` accept `--opt build` (default), `--opt speed` (inline small calls and simplify) or `--opt size` (inline tiny marked leaves and omit local names). Check equal answers before comparing cycles. Report text and file bytes separately.
 - [dev pkgbench](../../../AGENTS.md#fast) prints `exe_bytes` and `build_us_once` per side. The latter includes linking with uncontrolled caches. Repeat with fixed caches to compare compile times.
 - Profile a phase that takes over 5 s, or over 100 ms warm. On a Mac run `sample <pid> 8` on the compiler, through cleanup when it hangs after its output. Look for deferred compilation before you call it a stall.
 - Save both streams of `zig-out/bin/blaze check DIR` cold, unchanged and after one edit. Alternate the two builds in both orders, with fixed workers and cache state.

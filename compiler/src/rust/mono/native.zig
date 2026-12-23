@@ -33,9 +33,12 @@ pub const Goal = enum { build, speed, size };
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
 fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
-    if (goal == .build) return prepare(a, temp, input);
-    var view = if (goal == .speed) try prepare(a, temp, input) else input.*;
-    if (goal == .size) view.functions = try input.functions.clone(a);
+    var view = switch (goal) {
+        .build => return prepare(a, temp, input),
+        .speed => try prepare(a, temp, input),
+        // Substituting tiny marked leaves often removes a whole call sequence.
+        .size => try inlineSingle(a, input),
+    };
     const clone = @import("../../ir/verify_packet.zig").cloneFunction;
     for (view.functions.items) |*f| f.* = try clone(a, f);
     if (goal == .speed) {
@@ -208,4 +211,12 @@ test "rust.mono optimization goals keep the stored program intact" {
         try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
         try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
     }
+
+    m.functions.items[0].attrs.inlining = .hint;
+    const small = try optimized(a, t.allocator, &m, .size);
+    try @import("../../ir/opt/validate.zig").validateModule(a, &small);
+    const folded = small.functions.items[1];
+    const result = folded.terminator(0).lhs;
+    try t.expectEqual(ssa.Op.const_u64, folded.insts.items(.op)[result]);
+    try t.expectEqual(42, folded.constValueAt(result));
 }
