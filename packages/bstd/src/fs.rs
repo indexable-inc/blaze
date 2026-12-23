@@ -1,4 +1,4 @@
-//! Files (docs/plan/design/std.md, "Capabilities" and "Files: whether bytes reached the
+//! Files (packages/bstd/std.md, "Capabilities" and "Files: whether bytes reached the
 //! disk is in the type"): [`Fs`] gives directories, a [`Dir<P>`] gives files beneath it by
 //! relative [`Path`] only, a [`File<P>`] gives positional reads and writes. `P` is
 //! [`ReadOnly`] or [`ReadWrite`]; the methods that change anything are on `Dir<ReadWrite>`
@@ -716,7 +716,7 @@ impl Drop for FileLock {
 }
 
 /// How durable a change must be when its call returns. A required argument: no file call has
-/// a default (docs/plan/design/std.md, "Files").
+/// a default (packages/bstd/std.md, "Files").
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Durable {
     /// Nothing is asked of the device: derived data, lost or torn by a power failure and
@@ -1762,7 +1762,7 @@ impl<S: Scope> Dir<ReadWrite, S> {
     /// this returns, through its subdirectories and through the files opened from them,
     /// counted by bstd. A write with no room left ends in [`FsKind::OverQuota`], and nothing
     /// of it is written. A quota set on a directory that has one is inside it: both count,
-    /// so it never raises what is left (docs/plan/design/std.md, "Budgets ride the same
+    /// so it never raises what is left (packages/bstd/std.md, "Budgets ride the same
         /// way").
     ///
     /// What it counts is bytes handed to the driver: an append's, a positional write's, a
@@ -1886,7 +1886,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let base = match self.io.plant() {
             // clone: the planted bug keeps the parent's name, a refcount.
             Plant::SubdirKeepsParent => self.base.clone(),
-            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => DirName::Named(self.beneath(path)),
+            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => DirName::Named(self.beneath(path)),
         };
         // clone: the quota shared, a refcount.
         Dir { io: self.io.clone(), base, quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }

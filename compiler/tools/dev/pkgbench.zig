@@ -12,7 +12,8 @@ pub const usage =
     \\  Wall microseconds include compiler launch and linking, exclude fixture setup. Caches uncontrolled.
     \\  exe_bytes is the full executable size on disk. Build time and size do not affect --strict.
     \\  Six timed processes per side after warmup, mirrored order. Medians include sandbox launch. Check every answer.
-    \\  ANSI controls, dense bitmap, hex RGBA, Vec3 cross product, varint length, GCRA, UTC conversion. See compiler/tools/dev/bench/.
+    \\  ANSI, bitmap, hex RGBA, Huffman reversal, XXH32, Vec3 cross, varint length, GCRA, ASCII word,
+    \\  Snappy checksum mask, UTC conversion and private-use glyphs. See compiler/tools/dev/bench/.
     \\
 ;
 
@@ -20,20 +21,30 @@ const Package = enum {
     ansi,
     bitmap,
     color,
+    image,
+    lz4,
     math,
     proto,
     time,
     ratelimit,
+    regex,
+    snappy,
+    vt,
 
     fn answer(pkg: Package) S {
         return switch (pkg) {
             .ansi => "2102000000",
             .bitmap => "2457650000",
             .color => "9515870008000000",
+            .image => "140929676869632",
+            .lz4 => "3997987513000000",
             .math => "238751353382153728",
             .proto => "331878421",
             .time => "19739056139210",
             .ratelimit => "6500031 90852601217",
+            .regex => "2874146816",
+            .snappy => "144114824580694016",
+            .vt => "4410305310912",
         };
     }
 };
@@ -151,7 +162,17 @@ fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Progr
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
-    try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
+    if (c == .vt) {
+        // The full terminal depends on a newer zstd interface than Blood 0.0.19.
+        // Extract both sides' predicates verbatim from their package sources.
+        const vt = try d.makeDir(try d.path(&.{ deps, "vt" }));
+        const glyph = try d.read(try d.path(&.{ pkg, "vt", "protocol", "glyph.blood" }));
+        const predicate = try section(glyph, "pub fn glyph_is_pua(", "\n}\n", .through);
+        try d.write(try d.path(&.{ vt, "package.blood" }), "Package { name: \"vt\", src: \".\" }\n");
+        try d.write(try d.path(&.{ vt, "glyph.blood" }), try std.mem.concat(d.a, u8, &.{ "namespace vt\n", predicate }));
+    } else {
+        try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
+    }
     try d.write(try d.path(&.{ work, "workspace.blood" }), "Workspace { members: [\"app\", \"pkg/*\"] }\n");
     // The time package declares filesystem access for its zone loader, even for UTC.
     const caps: S = if (c == .time) "caps: [.Fs, .Stdio], " else "";
@@ -188,6 +209,11 @@ fn standalone(d: *Dev, crates: S, file: S) !S {
     return section(try d.read(try d.path(&.{ crates, file })), "use core::fmt;", "#[cfg(test)]", .before);
 }
 
+fn withFunction(d: *Dev, crates: S, file: S, start: S, driver: S) !S {
+    const library = try d.read(try d.path(&.{ crates, file }));
+    return std.mem.concat(d.a, u8, &.{ try section(library, start, "\n}\n", .through), driver });
+}
+
 fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
     switch (c) {
         .time => {
@@ -203,15 +229,14 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
             return std.mem.concat(d.a, u8, &.{
                 "use core::marker::PhantomData;\n",
                 try section(int, "pub struct Cast<", ";\n", .through),
-                try section(int, "#[inline(always)]\nconst fn resize_le<", "\n}\n", .through),
                 try section(widen, "impl Cast<u32, usize> {", "\n}\n", .through),
                 try section(leb, "#[inline]\n#[must_use]\npub const fn len_u64(", "\n}\n", .through),
                 source,
             });
         },
         .ansi => {
-            const ansi = try d.read(try d.path(&.{ crates, "bstd/src/ansi.rs" }));
-            const scanner = try section(ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum EscapeMode", "/// Return `true` if `input` contains any ANSI", .before);
+            const ansi = try d.read(try d.path(&.{ crates, "terminal/src/ansi.rs" }));
+            const scanner = try section(ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub enum EscapeMode", "/// Return `true` if `input` contains any ANSI", .before);
             return std.mem.concat(d.a, u8, &.{ scanner, source });
         },
         .math => {
@@ -230,6 +255,15 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
                 try section(term, "pub fn parse_hex_color(", "\n}\n", .through),
                 source,
             });
+        },
+        .image => return withFunction(d, crates, "deflate/src/tables.rs", "pub(crate) const fn reverse(", source),
+        .regex => return withFunction(d, crates, "regex/src/nfa.rs", "#[inline]\nfn is_word_byte(", source),
+        .snappy => return withFunction(d, crates, "snappy/src/lib.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
+        .vt => return withFunction(d, crates, "vt/src/kitty/glyph/glossary.rs", "pub fn is_private_use(", source),
+        .lz4 => {
+            const digest = try d.read(try d.path(&.{ crates, "digest/src/lib.rs" }));
+            const xxh = try section(digest, "const XXH32_P1:", "pub use blaze_zstd::xxh64", .before);
+            return std.mem.concat(d.a, u8, &.{ xxh, source });
         },
         .bitmap => {
             try d.copy(try d.path(&.{ crates, "own/src/bit_col.rs" }), try d.path(&.{ work, "bit_col.rs" }));
@@ -322,4 +356,33 @@ test "pkgbench source extraction ends at the first marker after the start" {
     try std.testing.expectEqualStrings("ab", try section(src, "ab", "}", .before));
     try std.testing.expectEqualStrings("ab}", try section(src, "ab", "}", .through));
     try std.testing.expectError(error.MissingSection, section(src, "cd", "ab", .through));
+}
+
+fn checkAnswer(c: Package, sum: u64) !void {
+    try std.testing.expectEqual(sum, try std.fmt.parseInt(u64, c.answer(), 10));
+}
+
+test "pkgbench answers from one input period and published XXH32 vectors" {
+    var images: u64 = 0;
+    var masks: u64 = 0;
+    for (0..65536) |i| {
+        const bits: u16 = @intCast(i / 16);
+        const skip: u4 = @intCast(15 - i % 16);
+        images += @as(u64, @bitReverse(bits) >> skip) * (bits + 1);
+        const word: u32 = @intCast(i);
+        masks += (std.math.rotl(u32, word * 65537, 17) +% 0xa282ead8) ^ word;
+    }
+    try checkAnswer(.image, images * 256);
+    try checkAnswer(.snappy, masks * 1024);
+    try checkAnswer(.lz4, (0x02cc5d05 + 0x550d7456 + 0x32d153ff + 0x63a14d5f) * 1000000);
+
+    var ascii: u64 = 0;
+    for ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz") |c| ascii += c;
+    try checkAnswer(.regex, ascii * 524288);
+
+    var private: u64 = 0;
+    for (0xe000..0xf900) |cp| private += cp;
+    for (0xf0000..0xffffe) |cp| private += cp;
+    for (0x100000..0x10fffe) |cp| private += cp;
+    try checkAnswer(.vt, private * 32);
 }

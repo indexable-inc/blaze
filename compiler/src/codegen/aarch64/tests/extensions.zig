@@ -499,3 +499,60 @@ test "native MFunc FP bank materializes shared results and keeps vector slots di
     try t.expect(load.vector.dst >= 16 and store.vector.lhs == load.vector.dst);
     try t.expectEqual(0, store.vector.rhs);
 }
+
+test "native vector population reduction counts whole words and never includes padding" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]u64{ 0xffff_ffff, 63 }) |mask| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "population", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        const zero = try b.constU64(0);
+        try b.writeVar(0, entry, zero);
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const sum = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+        b.switchToBlock(body);
+        const x = try b.load64(try b.gep(ptr, i, 8), 0);
+        const bits = try b.bitAnd(try portableCount(&b, x), try b.constU64(mask));
+        try b.writeVar(1, body, try b.add(sum, bits));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(sum);
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        var vectors: usize = 0;
+        for (image.words.items[0..image.code_words]) |word| {
+            if (word & 0xffff_fc00 == 0x4e20_5800) vectors += 1;
+        }
+        // A mask that drops the 64th bit count must stay scalar.
+        try t.expectEqual(mask != 63, vectors != 0);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../../jit.zig").JitArena.load(a, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn ([*]const u64, usize) callconv(.c) u64, 0);
+            var words: [35]u64 = @splat(std.math.maxInt(u64));
+            for (&words, 0..) |*word, j| {
+                if (j % 3 == 0) word.* = j * 0x0123_4567_89ab;
+            }
+            var expected: u64 = 0;
+            for (0..words.len) |n| {
+                try t.expectEqual(expected, run(&words, n));
+                expected += @as(u64, @popCount(words[n])) & mask;
+            }
+        }
+    }
+}

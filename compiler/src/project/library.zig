@@ -56,6 +56,11 @@ pub const Library = struct {
         return of(try library_names.read(a, backing, io, dir, o, home, pool), o.target);
     }
 
+    pub fn openLive(a: A, backing: A, io: std.Io, dir: S, o: graph.Options) !Library {
+        const units = try library_names.plan(a, io, dir, o);
+        return of(try library_names.fromReader(a, backing, units, .{ .io = io, .roots = &.{dir}, .transform = @import("live_effects.zig").source }, null), o.target);
+    }
+
     /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
     pub fn build(a: A, backing: A, io: std.Io, given: session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
         // The last unit is what the others are for.

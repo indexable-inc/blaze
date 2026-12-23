@@ -45,7 +45,7 @@
 //!
 //! Unsafe code is confined to [`os`] (the kernel's virtual memory), [`racy`], the few lines in each
 //! allocator that turn a committed address into a typed place; every block says which
-//! invariant holds and where it is upheld (docs/plan/design/unsafe.md).
+//! invariant holds and where it is upheld (compiler/src/rust/unsafe.md).
 
 #![feature(allocator_ext)]
 // Each allocator's own account of a refusal (`blaze_own::alloc_ref::Describe` for `Frame`,

@@ -2,7 +2,7 @@
 //! runs. An [`Interned`]'s handle is a `Copy` pointer compared by address. A [`Symbol`]'s is a
 //! `u32` ID into the process's symbol table.
 //!
-//! Unsafe code lives in two modules with safe APIs (docs/plan/design/unsafe.md): `space`, the
+//! Unsafe code lives in two modules with safe APIs (compiler/src/rust/unsafe.md): `space`, the
 //! raw region memory (claims, zeroed tables, placed values, published pointers, the ID column's
 //! words), and `typed`, the typed values of a store (a `T`, a header and items, a table's
 //! record). The symbol table's one view of its bytes as text is `symbol`'s `text` module.

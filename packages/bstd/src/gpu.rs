@@ -1,4 +1,4 @@
-//! `Gpu`, the capability to use a graphics/compute device (docs/plan/design/std.md, "Gpu, video and
+//! `Gpu`, the capability to use a graphics/compute device (packages/bstd/std.md, "Gpu, video and
 //! images"):
 //!
 //! - **Capability authority (`#[blaze::capability]`)**: a hardware device comes only from

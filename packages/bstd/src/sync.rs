@@ -1,4 +1,4 @@
-//! Shared mutation across threads, and its cheaper one-thread versions (docs/plan/design/std.md,
+//! Shared mutation across threads, and its cheaper one-thread versions (packages/bstd/std.md,
 //! "Shared mutation" and "Concurrency: what to reach for"): the plain name is safe across
 //! threads, `Local` marks the version for one thread.
 //!
@@ -50,13 +50,11 @@
               one home, and the ban stays on every use of them"
 )]
 
-#[expect(unsafe_code, reason = "`PublishOnce`'s one slot, written once before it is published, with its SAFETY")]
-mod atomics;
 // `parties` tasks wait for each other, each under its own `Cx`.
 mod barrier;
 pub mod chan;
 pub mod flight;
-pub mod freeze;
+pub use blaze_freeze as freeze;
 pub mod home;
 pub mod ranks;
 pub mod sharded_flight;
@@ -69,13 +67,14 @@ mod once_tests;
 // A value one owner fills once while readers read it in place or wait through their `Cx`
 // (D179's PUBLISHED).
 mod published;
-mod publication;
 // A value per key computed by a pure function outside every lock, the first publish kept,
 // read lock-free in place.
 #[expect(unsafe_code, reason = "`Memo`'s published entry and table pointers and its `Send`/`Sync`/`Immutable` impls, with their SAFETY")]
 mod memo;
 
-pub use atomics::{Counter, Flag, PublishOnce, Seq};
+pub use blaze_atomics::{
+    Counter, Flag, MonotonicCounter, PublishOnce, PublishedBool, PublishedU64, PublishedUsize, Seq,
+};
 pub use memo::{Agree, AssumedPure, Immutable, MEMO_SHARDS, Memo, MemoError, MemoOpts, MemoTryError};
 pub use barrier::{Arrived, Barrier, BarrierError, BarrierOpts};
 pub use chan::{Chan, Closed, RecvError, SendError};
@@ -85,7 +84,6 @@ pub use home::{LocalLazy, LocalLock, LocalOnce};
 pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use once::{Once, OnceError};
 pub use published::{Published, PublishedError, Publisher};
-pub use publication::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
 pub use sharded_flight::{ClaimResult, FlightGuard, ShardedFlight};
 pub use swap::Swap;
 
@@ -116,7 +114,7 @@ pub mod raw {
 /// so a cancelled scope with a long or infinite deadline wakes promptly instead of hanging.
 const CANCEL_SLICE: core::time::Duration = core::time::Duration::from_millis(2);
 
-/// The one lock, named. Taking it is a wait like any other (docs/plan/design/std.md, "One
+/// The one lock, named. Taking it is a wait like any other (packages/bstd/std.md, "One
 /// wait"): [`Lock::lock`] takes the task's `Cx`, so the wait has a deadline and a span, and
 /// [`Lock::try_lock`] never waits. There is no `lock()` that waits for ever.
 ///

@@ -67,7 +67,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // HARNESS_NATIVE_APPEARANCE=light: the light appearance (the window follows the system's or NSApp's).
     app.dark = !cfg.is(Var::Appearance, "light");
     // HARNESS_NATIVE_SHOT_REDUCE_MOTION: drawn under Reduce Motion, as the window is when AppKit asks for it: Kip rests
-    // still, blinking only, so two builds' frames of him compare pixel for pixel (docs/future/gpu/shaders.md, "Verifying
+    // still, blinking only, so two builds' frames of him compare pixel for pixel (packages/gpu-emit/shaders.md, "Verifying
     // the port").
     if cfg.is_set(Var::ShotReduceMotion) {
         app.set_reduce_motion(true);

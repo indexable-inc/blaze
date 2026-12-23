@@ -57,7 +57,7 @@
    ],
    "synthetic": true,
    "target_spec_json": {
-    "*": "{\n  \"arch\": \"naga\",\n  \"data-layout\": \"e-m:e-p:32:32-i64:64-n32-S128\",\n  \"dynamic-linking\": false,\n  \"executables\": false,\n  \"llvm-target\": \"naga-unknown-unknown\",\n  \"max-atomic-width\": 64,\n  \"metadata\": {\n    \"description\": \"A GPU device build (docs/future/gpu/shaders.md): MIR lowered to naga's IR by blaze-shader and written as MSL, SPIR-V or WGSL; nothing is linked. 32-bit usize, little endian, panic=abort, std's unsupported platform layer: blaze's own target\",\n    \"host_tools\": false,\n    \"std\": true,\n    \"tier\": null\n  },\n  \"only-cdylib\": false,\n  \"os\": \"unknown\",\n  \"panic-strategy\": \"abort\",\n  \"singlethread\": true,\n  \"target-pointer-width\": 32,\n  \"vendor\": \"unknown\"\n}\n"
+    "*": "{\n  \"arch\": \"naga\",\n  \"data-layout\": \"e-m:e-p:32:32-i64:64-n32-S128\",\n  \"dynamic-linking\": false,\n  \"executables\": false,\n  \"llvm-target\": \"naga-unknown-unknown\",\n  \"max-atomic-width\": 64,\n  \"metadata\": {\n    \"description\": \"A GPU device build (packages/gpu-emit/shaders.md): MIR lowered to naga's IR by blaze-shader and written as MSL, SPIR-V or WGSL; nothing is linked. 32-bit usize, little endian, panic=abort, std's unsupported platform layer: blaze's own target\",\n    \"host_tools\": false,\n    \"std\": true,\n    \"tier\": null\n  },\n  \"only-cdylib\": false,\n  \"os\": \"unknown\",\n  \"panic-strategy\": \"abort\",\n  \"singlethread\": true,\n  \"target-pointer-width\": 32,\n  \"vendor\": \"unknown\"\n}\n"
    }
   },
   "wasm64-blaze-wasip1": {

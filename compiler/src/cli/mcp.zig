@@ -185,7 +185,7 @@ pub const Machine = struct {
     }
 
     fn result(m: *Machine, id: S, text: S, failed: bool, did: []const Did) !void {
-        try m.reply(id, .{ .content = .{.{ .type = "text", .text = text }}, .isError = failed, .structuredContent = .{ .did = did } });
+        try m.reply(id, .{ .content = .{.{ .type = "text", .text = text }}, .isError = failed, .structuredContent = .{ .did = @import("render.zig").Edits{ .items = did } } });
     }
 
     fn reply(m: *Machine, id: S, value: anytype) !void {

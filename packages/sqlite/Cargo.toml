@@ -1,6 +1,6 @@
 [package]
 name = "blaze-sqlite"
-description = "blaze's C SQLite driver (docs/plan/design/sql.md): runs statements blaze-sql checked on the bundled amalgamation through libsqlite3-sys's raw FFI, and compares every answer SQLite gives with the checker's description"
+description = "blaze's C SQLite driver (packages/sql/sql.md): runs statements blaze-sql checked on the bundled amalgamation through libsqlite3-sys's raw FFI, and compares every answer SQLite gives with the checker's description"
 publish = false
 
 version.workspace = true
