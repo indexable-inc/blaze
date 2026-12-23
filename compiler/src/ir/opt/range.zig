@@ -12,6 +12,37 @@ const Op = ssa.Op;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 
+test "range needs the guarded edge to reach a masked induction increment" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |guarded| {
+        var b = try ssa.SsaBuilder.init(a, "masked", &.{}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.writeVar(0, entry, try b.constU64(7));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const raw = try b.readVar(0, head);
+        const i = try b.bitAnd(raw, try b.constU64(255));
+        // With the false edge back to the loop the mask makes 256 wrap to zero.
+        const limit = try b.constU64(if (guarded) 8 else 7);
+        try b.branch(try b.cmp(.cmp_ult, i, limit), if (guarded) body else exit, if (guarded) exit else body);
+        b.switchToBlock(body);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(i);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try narrow(a, &f, a);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        try std.testing.expectEqual(guarded, std.mem.findScalar(Op, f.insts.items(.op), .bit_and) == null);
+    }
+}
+
 pub const Fact = struct {
     umin: u64 = 0,
     umax: u64 = std.math.maxInt(u64),
@@ -340,12 +371,26 @@ fn accStepMax(f: *const F, facts: []const Fact, acc: Id, val: Id, depth: u8) ?u6
     }
 }
 
-fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
+fn proveFlag(op: Op, a: Fact, b: Fact) ?bool {
+    return switch (op) {
+        .cmp_ult, .subs_b => if (a.umax < b.umin) true else if (a.umin >= b.umax) false else null,
+        .cmp_ule => if (a.umax <= b.umin) true else if (a.umin > b.umax) false else null,
+        .adds_c => if (@as(u128, a.umax) + b.umax <= std.math.maxInt(u64)) false else if (@as(u128, a.umin) + b.umin > std.math.maxInt(u64)) true else null,
+        .cmp_eq, .cmp_ne => blk: {
+            if (a.umax < b.umin or b.umax < a.umin or (a.ones & b.zeros) != 0 or (a.zeros & b.ones) != 0) return op == .cmp_ne;
+            if (a.umin == a.umax and b.umin == b.umax) return op == .cmp_eq;
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn evalInst(f: *const F, scope: Scope, block: u32, id: u32) Fact {
     const x = f.insts.get(id);
     var r: Fact = .top;
     switch (x.op) {
         .const_u64 => return Fact.exact(x.constVal()),
-        .copy => return facts[x.lhs],
+        .copy => return scope.at(block, x.lhs),
         .load8 => {
             r.umax = 0xff;
             r.zeros = ~@as(u64, 0xff);
@@ -358,36 +403,14 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
             r.umax = 0xffffffff;
             r.zeros = ~@as(u64, 0xffffffff);
         },
-        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .adds_c, .subs_b => {
+            if (proveFlag(x.op, scope.at(block, x.lhs), scope.at(block, x.rhs))) |known| return Fact.exact(@intFromBool(known));
             r.umax = 1;
-            r.zeros = ~@as(u64, 1);
-            if (x.op == .cmp_ult or x.op == .cmp_ule or x.op == .cmp_eq or x.op == .cmp_ne) {
-                const a = facts[x.lhs];
-                const b = facts[x.rhs];
-                const known: ?u64 = switch (x.op) {
-                    .cmp_ult => if (a.umax < b.umin) 1 else if (a.umin >= b.umax) 0 else null,
-                    .cmp_ule => if (a.umax <= b.umin) 1 else if (a.umin > b.umax) 0 else null,
-                    .cmp_eq => if (a.umax < b.umin or b.umax < a.umin or (a.ones & b.zeros) != 0 or (a.zeros & b.ones) != 0)
-                        0
-                    else if (a.umin == a.umax and b.umin == b.umax and a.umin == b.umin)
-                        1
-                    else
-                        null,
-                    .cmp_ne => if (a.umax < b.umin or b.umax < a.umin or (a.ones & b.zeros) != 0 or (a.zeros & b.ones) != 0)
-                        1
-                    else if (a.umin == a.umax and b.umin == b.umax and a.umin == b.umin)
-                        0
-                    else
-                        null,
-                    else => null,
-                };
-                if (known) |k| return Fact.exact(k);
-            }
         },
         .bit_and => {
             if (x.ty != .u64 and x.ty != .i1 and x.ty != .u32) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             r.zeros = a.zeros | b.zeros;
             r.ones = a.ones & b.ones;
             r.umin = r.ones;
@@ -395,8 +418,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .bit_or => {
             if (x.ty != .u64 and x.ty != .i1 and x.ty != .u32) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             r.ones = a.ones | b.ones;
             r.zeros = a.zeros & b.zeros;
             r.umin = @max(a.umin, @max(b.umin, r.ones));
@@ -404,8 +427,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .bit_xor => {
             if (x.ty != .u64 and x.ty != .i1 and x.ty != .u32) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             r.zeros = (a.zeros & b.zeros) | (a.ones & b.ones);
             r.ones = (a.zeros & b.ones) | (a.ones & b.zeros);
             r.umin = r.ones;
@@ -413,8 +436,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .lsr => {
             if (x.ty != .u64) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             if (b.umin == b.umax) {
                 const k: u6 = @truncate(b.umin);
                 r.umin = a.umin >> k;
@@ -430,8 +453,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .shl => {
             if (x.ty != .u64) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             if (b.umin == b.umax) {
                 const k: u6 = @truncate(b.umin);
                 r.zeros = (a.zeros << k) | ((@as(u64, 1) << k) - 1);
@@ -447,8 +470,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .add => {
             if (x.ty != .u64) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             const sum_max: u128 = @as(u128, a.umax) + b.umax;
             if (sum_max <= std.math.maxInt(u64)) {
                 r.umin = a.umin + b.umin;
@@ -457,8 +480,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .sub => {
             if (x.ty != .u64) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             if (a.umin >= b.umax) {
                 r.umin = a.umin - b.umax;
                 r.umax = a.umax - b.umin;
@@ -466,8 +489,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .mul => {
             if (x.ty != .u64) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             const prod_max: u128 = @as(u128, a.umax) * b.umax;
             if (prod_max <= std.math.maxInt(u64)) {
                 r.umin = a.umin * b.umin;
@@ -475,31 +498,15 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
             }
         },
         .umulh => {
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             r.umin = @intCast((@as(u128, a.umin) * b.umin) >> 64);
             r.umax = @intCast((@as(u128, a.umax) * b.umax) >> 64);
         },
-        .adds_c => {
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
-            if (@as(u128, a.umax) + b.umax <= std.math.maxInt(u64)) return Fact.exact(0);
-            if (@as(u128, a.umin) + b.umin > std.math.maxInt(u64)) return Fact.exact(1);
-            r.umax = 1;
-            r.zeros = ~@as(u64, 1);
-        },
-        .subs_b => {
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
-            if (a.umin >= b.umax) return Fact.exact(0);
-            if (a.umax < b.umin) return Fact.exact(1);
-            r.umax = 1;
-            r.zeros = ~@as(u64, 1);
-        },
         .udiv => {
             if (x.ty != .u64) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             if (b.umin > 0) {
                 r.umin = a.umin / b.umax;
                 r.umax = a.umax / b.umin;
@@ -507,8 +514,8 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .urem => {
             if (x.ty != .u64) return .top;
-            const a = facts[x.lhs];
-            const b = facts[x.rhs];
+            const a = scope.at(block, x.lhs);
+            const b = scope.at(block, x.rhs);
             if (b.umin > 0) {
                 r.umin = 0;
                 r.umax = @min(a.umax, b.umax - 1);
@@ -516,7 +523,7 @@ fn evalInst(f: *const F, facts: []const Fact, id: u32) Fact {
         },
         .select => {
             if (x.ty != .u64 and x.ty != .i1 and x.ty != .u32) return .top;
-            return Fact.join(facts[x.rhs], facts[x.aux]);
+            return Fact.join(scope.at(block, x.rhs), scope.at(block, x.aux));
         },
         .reinterpret => {
             if (x.ty == .u64 and f.insts.items(.ty)[x.lhs] == .f32) {
@@ -552,22 +559,50 @@ const BodyBound = struct {
     umax: u64,
 };
 
-fn factAt(facts: []const Fact, bounds: []const BodyBound, tree: *const dom.DomInfo, block: u32, id: Id) Fact {
-    var f = facts[id];
-    for (bounds) |bb| {
-        if (bb.val == id and tree.dominates(bb.body, block)) {
-            if (bb.umax < f.umax) {
-                f.umax = bb.umax;
-                f.tighten();
+const Scope = struct {
+    facts: []Fact,
+    bounds: []const BodyBound,
+    tree: *const dom.DomInfo,
+
+    fn at(self: Scope, block: u32, id: Id) Fact {
+        var result = self.facts[id];
+        for (self.bounds) |bb| {
+            if (bb.val != id or bb.umax >= result.umax) continue;
+            if (!self.tree.dominates(bb.body, block)) continue;
+            result.umax = bb.umax;
+            result.tighten();
+        }
+        return result;
+    }
+
+    fn propagate(self: Scope, f: *const F) void {
+        for (self.tree.rpo_order) |b| {
+            const blk = f.blocks.items[b];
+            for (blk.inst_start + 1..blk.inst_end) |i| {
+                const id: Id = @intCast(i);
+                if (f.insts.items(.op)[i] != .phi) {
+                    self.facts[id] = evalInst(f, self, b, id);
+                    continue;
+                }
+                // A back edge preserves the induction or accumulator proof.
+                var joined: ?Fact = null;
+                for (f.phiArgsOf(id)) |inc| {
+                    if (self.tree.rpo_num[inc.block] >= self.tree.rpo_num[b]) break;
+                    const value = self.at(inc.block, inc.value);
+                    joined = if (joined) |prior| Fact.join(prior, value) else value;
+                } else if (joined) |value| {
+                    self.facts[id] = value;
+                }
             }
         }
     }
-    return f;
-}
+};
 
 const CountedLoop = struct {
     header: u32,
     iv: Id,
+    tested: Id,
+    mask: u64,
     init: Id,
     bound: Id,
     predicate: Op,
@@ -583,8 +618,19 @@ fn findCountedLoop(f: *const F, h: u32, tree: *const dom.DomInfo) ?CountedLoop {
     if (br.op != .branch or br.rhs == br.aux) return null;
     const guard = f.insts.get(br.lhs);
     if (guard.op != .cmp_ult and guard.op != .cmp_ule) return null;
-    const iv = guard.lhs;
-    if (iv >= f.insts.len) return null;
+    const tested = guard.lhs;
+    if (tested >= f.insts.len) return null;
+    var iv = tested;
+    var mask: u64 = std.math.maxInt(u64);
+    const test_value = f.insts.get(tested);
+    if (test_value.op == .bit_and) {
+        if (guard.op != .cmp_ult or test_value.ty != .u64) return null;
+        if (test_value.rhs >= f.insts.len or f.insts.items(.op)[test_value.rhs] != .const_u64) return null;
+        mask = f.constValueAt(test_value.rhs);
+        if (mask == 0 or mask & (mask +% 1) != 0) return null;
+        iv = test_value.lhs;
+        if (iv >= f.insts.len) return null;
+    }
     const p = f.insts.get(iv);
     if (p.op != .phi or p.aux != h or p.rhs != 2 or p.ty != .u64) return null;
     if (blocks[br.rhs].preds_len != 1 or f.predsOf(br.rhs)[0] != h) return null;
@@ -593,14 +639,16 @@ fn findCountedLoop(f: *const F, h: u32, tree: *const dom.DomInfo) ?CountedLoop {
         const latch = args[bi].block;
         const pre = args[1 - bi].block;
         if (tree.rpo_num[pre] == NONE or tree.dominates(h, pre)) continue;
-        if (tree.rpo_num[latch] == NONE or !tree.dominates(h, latch)) continue;
+        if (tree.rpo_num[latch] == NONE or !tree.dominates(br.rhs, latch)) continue;
         const step = f.insts.get(args[bi].value);
         if (step.op != .add or step.ty != .u64) continue;
-        const other = if (step.lhs == iv) step.rhs else if (step.rhs == iv) step.lhs else continue;
+        const other = if (step.lhs == tested) step.rhs else if (step.rhs == tested) step.lhs else continue;
         if (other >= f.insts.len or f.insts.items(.op)[other] != .const_u64 or f.constValueAt(other) != 1) continue;
         return .{
             .header = h,
             .iv = iv,
+            .tested = tested,
+            .mask = mask,
             .init = args[1 - bi].value,
             .bound = guard.rhs,
             .predicate = guard.op,
@@ -612,50 +660,46 @@ fn findCountedLoop(f: *const F, h: u32, tree: *const dom.DomInfo) ?CountedLoop {
     return null;
 }
 
-const MaskedIv = struct { phi: Id, masked: Id, init: Id, bound: Id, mask: u64, body: u32 };
+fn proveInduction(l: CountedLoop, facts: []Fact, bounds: *std.ArrayList(BodyBound), scratch: A) !void {
+    const init = facts[l.init];
+    const limit = facts[l.bound].umax;
+    if (limit == std.math.maxInt(u64) or init.umax > limit or limit > l.mask) return;
+    const inclusive = l.predicate == .cmp_ule;
+    var header: Fact = .{ .umin = init.umin, .umax = limit + @as(u64, @intFromBool(inclusive)) };
+    header.tighten();
+    facts[l.iv] = header;
+    const last = if (inclusive) limit else limit -| 1;
+    try bounds.append(scratch, .{ .body = l.body, .val = l.iv, .umax = last });
+    if (l.tested != l.iv) try bounds.append(scratch, .{ .body = l.body, .val = l.tested, .umax = last });
+}
 
-fn findMasked(f: *const F, tree: *const dom.DomInfo, scratch: A, masked_ivs: *std.ArrayList(MaskedIv)) !void {
-    const n = f.insts.len;
+fn proveAccumulators(l: CountedLoop, f: *const F, facts: []Fact, body_bounds: *std.ArrayList(BodyBound), scratch: A) !void {
+    if (l.tested != l.iv) return;
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
-    const lhss = f.insts.items(.lhs);
     const rhss = f.insts.items(.rhs);
     const tys = f.insts.items(.ty);
-    for (tree.rpo_order[1..]) |h| {
-        const hblk = blocks[h];
-        if (hblk.preds_len != 2) continue;
-        const br = f.terminator(h);
-        if (br.op != .branch or br.rhs == br.aux) continue;
-        const guard = f.insts.get(br.lhs);
-        if (guard.op != .cmp_ult) continue;
-        const masked = guard.lhs;
-        if (masked >= n or ops[masked] != .bit_and or tys[masked] != .u64) continue;
-        const raw_phi = lhss[masked];
-        const mask_id = rhss[masked];
-        if (raw_phi >= n or ops[raw_phi] != .phi or f.insts.items(.aux)[raw_phi] != h or rhss[raw_phi] != 2 or tys[raw_phi] != .u64) continue;
-        if (mask_id >= n or ops[mask_id] != .const_u64) continue;
-        const mask_val = f.constValueAt(mask_id);
-        if (mask_val == 0 or (mask_val & (mask_val +% 1)) != 0) continue;
-        const args = f.phiArgsOf(raw_phi);
-        for ([_]usize{ 0, 1 }) |back_i| {
-            const back_blk = args[back_i].block;
-            const pre_blk = args[1 - back_i].block;
-            if (tree.rpo_num[pre_blk] == NONE or tree.dominates(h, pre_blk)) continue;
-            if (!tree.dominates(h, back_blk)) continue;
-            const step = f.insts.get(args[back_i].value);
-            if (step.op != .add or step.ty != .u64) continue;
-            const inc_c = if (step.lhs == masked) step.rhs else if (step.rhs == masked) step.lhs else continue;
-            if (inc_c >= n or ops[inc_c] != .const_u64 or f.constValueAt(inc_c) != 1) continue;
-            try masked_ivs.append(scratch, .{
-                .phi = raw_phi,
-                .masked = masked,
-                .init = args[1 - back_i].value,
-                .bound = guard.rhs,
-                .mask = mask_val,
-                .body = br.rhs,
-            });
-            break;
-        }
+    const init_iv = facts[l.init];
+    const bound_iv = facts[l.bound];
+    if (bound_iv.umax == std.math.maxInt(u64) or init_iv.umin > bound_iv.umax) return;
+    const trips: u128 = @as(u128, bound_iv.umax - init_iv.umin) + @as(u128, @intFromBool(l.predicate == .cmp_ule));
+    const hblk = blocks[l.header];
+    var pid = hblk.inst_start + 1;
+    while (pid < hblk.inst_end and ops[pid] == .phi) : (pid += 1) {
+        if (pid == l.iv or tys[pid] != .u64 or rhss[pid] != 2) continue;
+        const args = f.phiArgsOf(pid);
+        const back_idx: usize = @intFromBool(args[0].block != l.latch);
+        if (args[back_idx].block != l.latch or args[1 - back_idx].block != l.pre) continue;
+        const acc_init = facts[args[1 - back_idx].value];
+        const step = accStepMax(f, facts, pid, args[back_idx].value, 4) orelse continue;
+        if (step == std.math.maxInt(u64)) continue;
+        const total: u128 = @as(u128, acc_init.umax) + trips * @as(u128, step);
+        if (total > std.math.maxInt(u64)) continue;
+        var acc_f = Fact{ .umin = acc_init.umin, .umax = @intCast(total) };
+        acc_f.tighten();
+        facts[pid] = acc_f;
+        const before_last: u64 = if (trips == 0) acc_init.umax else acc_f.umax - step;
+        try body_bounds.append(scratch, .{ .body = l.body, .val = pid, .umax = before_last });
     }
 }
 
@@ -678,228 +722,73 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
         if (findCountedLoop(f, h, &tree)) |cl| try loops.append(scratch, cl);
     }
 
-    var masked_ivs: std.ArrayList(MaskedIv) = .empty;
-    defer masked_ivs.deinit(scratch);
-    try findMasked(f, &tree, scratch, &masked_ivs);
-    var body_bounds: std.ArrayList(BodyBound) = .empty;
-    defer body_bounds.deinit(scratch);
-    try propagate(f, scratch, &tree, loops.items, masked_ivs.items, facts, &body_bounds);
-    return simplify(a, f, scratch, &tree, facts, body_bounds.items);
-}
-
-fn propagate(f: *const F, scratch: A, tree: *const dom.DomInfo, loops: []const CountedLoop, masked_ivs: []const MaskedIv, facts: []Fact, body_bounds: *std.ArrayList(BodyBound)) !void {
-    const n = f.insts.len;
-    const blocks = f.blocks.items;
-    const ops = f.insts.items(.op);
-    const lhss = f.insts.items(.lhs);
-    const rhss = f.insts.items(.rhs);
-    const tys = f.insts.items(.ty);
-    // Seed constants first.
-    for (0..n) |i| {
-        if (ops[i] == .const_u64) facts[i] = Fact.exact(f.constValueAt(@intCast(i)));
+    var bounds: std.ArrayList(BodyBound) = .empty;
+    defer bounds.deinit(scratch);
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op == .const_u64) facts[i] = Fact.exact(f.constValueAt(@intCast(i)));
     }
-
-    // Two-stage monotone evaluation:
-    // Pass 1 computes acyclic + IV bounds (leaving accumulator phis at TOP so
-    // `accStepMax` only reads bounds that do not depend on the accumulator itself).
-    // Pass 2 refines bounded loop accumulators and re-propagates.
+    // Establish independent step bounds before using them on back edges.
+    var scope: Scope = .{ .facts = facts, .tree = &tree, .bounds = &.{} };
     for (0..3) |round| {
-        body_bounds.clearRetainingCapacity();
-        for (loops) |l| {
-            const init_f = facts[l.init];
-            const bound_f = facts[l.bound];
-            if (bound_f.umax < std.math.maxInt(u64) and init_f.umax <= bound_f.umax) {
-                var hdr_iv = Fact{ .umin = init_f.umin, .umax = if (l.predicate == .cmp_ule) bound_f.umax +| 1 else bound_f.umax };
-                hdr_iv.tighten();
-                facts[l.iv] = hdr_iv;
-                const body_max = if (l.predicate == .cmp_ult) (if (bound_f.umax > 0) bound_f.umax - 1 else 0) else bound_f.umax;
-                try body_bounds.append(scratch, .{ .body = l.body, .val = l.iv, .umax = body_max });
-            }
+        bounds.clearRetainingCapacity();
+        for (loops.items) |loop| try proveInduction(loop, facts, &bounds, scratch);
+        scope.bounds = bounds.items;
+        scope.propagate(f);
+        if (round != 0) {
+            for (loops.items) |loop| try proveAccumulators(loop, f, facts, &bounds, scratch);
         }
-        for (masked_ivs) |miv| {
-            const init_f = facts[miv.init];
-            const bound_f = facts[miv.bound];
-            if (bound_f.umax <= miv.mask and init_f.umax <= bound_f.umax) {
-                var hdr_iv = Fact{ .umin = init_f.umin, .umax = bound_f.umax };
-                hdr_iv.tighten();
-                facts[miv.phi] = hdr_iv;
-                const body_max = if (bound_f.umax > 0) bound_f.umax - 1 else 0;
-                try body_bounds.append(scratch, .{ .body = miv.body, .val = miv.masked, .umax = body_max });
-                try body_bounds.append(scratch, .{ .body = miv.body, .val = miv.phi, .umax = body_max });
-            }
-        }
-        // Propagate facts in RPO (respecting body-scoped bounds).
-        for (tree.rpo_order) |b| {
-            const blk = blocks[b];
-            for (blk.inst_start + 1..blk.inst_end) |id_usize| {
-                const id: u32 = @intCast(id_usize);
-                const op = ops[id];
-                if (op == .phi) {
-                    // Check if already tightened as a counted-loop or masked IV.
-                    var is_loop_phi = false;
-                    for (loops) |lm| {
-                        if (lm.header == b) {
-                            is_loop_phi = true;
-                            break;
-                        }
-                    }
-                    if (!is_loop_phi) for (masked_ivs) |miv| {
-                        if (miv.phi == id) {
-                            is_loop_phi = true;
-                            break;
-                        }
-                    };
-                    if (is_loop_phi) continue;
-                    // Acyclic join phi: join incoming facts if all predecessors dominate or precede in RPO.
-                    const args = f.phiArgsOf(id);
-                    if (args.len == 0) continue;
-                    var all_prior = true;
-                    for (args) |inc| {
-                        if (tree.rpo_num[inc.block] == NONE or tree.rpo_num[inc.block] >= tree.rpo_num[b]) {
-                            all_prior = false;
-                            break;
-                        }
-                    }
-                    if (!all_prior) continue;
-                    var joined = factAt(facts, body_bounds.items, tree, args[0].block, args[0].value);
-                    for (args[1..]) |inc| {
-                        joined = Fact.join(joined, factAt(facts, body_bounds.items, tree, inc.block, inc.value));
-                    }
-                    facts[id] = joined;
-                    continue;
-                }
-                // Temporarily use body-scoped facts for operands of `id`.
-                const saved_l = if (op.operands() != .none and lhss[id] < n) facts[lhss[id]] else Fact.top;
-                const saved_r = if ((op.operands() == .pair or op.operands() == .triple) and rhss[id] < n) facts[rhss[id]] else Fact.top;
-                if (op.operands() != .none and lhss[id] < n) facts[lhss[id]] = factAt(facts, body_bounds.items, tree, b, lhss[id]);
-                if ((op.operands() == .pair or op.operands() == .triple) and rhss[id] < n) facts[rhss[id]] = factAt(facts, body_bounds.items, tree, b, rhss[id]);
-                const computed = evalInst(f, facts, id);
-                if (op.operands() != .none and lhss[id] < n) facts[lhss[id]] = saved_l;
-                if ((op.operands() == .pair or op.operands() == .triple) and rhss[id] < n) facts[rhss[id]] = saved_r;
-                facts[id] = computed;
-            }
-        }
+    }
+    scope.bounds = bounds.items;
+    return simplify(a, f, scratch, scope);
+}
 
-        // After round 0, tighten monotonic additive accumulator phis in counted loops.
-        if (round >= 1) {
-            for (loops) |l| {
-                const init_iv = facts[l.init];
-                const bound_iv = facts[l.bound];
-                if (bound_iv.umax == std.math.maxInt(u64) or init_iv.umin > bound_iv.umax) continue;
-                const trips: u128 = @as(u128, bound_iv.umax - init_iv.umin) + @as(u128, @intFromBool(l.predicate == .cmp_ule));
-                const hblk = blocks[l.header];
-                var pid = hblk.inst_start + 1;
-                while (pid < hblk.inst_end and ops[pid] == .phi) : (pid += 1) {
-                    if (pid == l.iv or tys[pid] != .u64 or rhss[pid] != 2) continue;
-                    const args = f.phiArgsOf(pid);
-                    const back_idx: usize = @intFromBool(args[0].block != l.latch);
-                    if (args[back_idx].block != l.latch or args[1 - back_idx].block != l.pre) continue;
-                    const acc_init = facts[args[1 - back_idx].value];
-                    const step = accStepMax(f, facts, pid, args[back_idx].value, 4) orelse continue;
-                    if (step == std.math.maxInt(u64)) continue;
-                    const total: u128 = @as(u128, acc_init.umax) + trips * @as(u128, step);
-                    if (total > std.math.maxInt(u64)) continue;
-                    var acc_f = Fact{ .umin = acc_init.umin, .umax = @intCast(total) };
-                    acc_f.tighten();
-                    facts[pid] = acc_f;
-                    const before_last: u64 = if (trips == 0) acc_init.umax else @intCast(@as(u128, acc_init.umax) + (trips - 1) * @as(u128, step));
-                    try body_bounds.append(scratch, .{ .body = l.body, .val = pid, .umax = before_last });
-                }
-            }
-        }
+fn provenResult(f: *const F, scope: Scope, block: u32, id: Id) ?ssa.Inst {
+    const x = f.insts.get(id);
+    switch (x.op) {
+        .bit_and => {
+            if (x.ty != .u64 or f.insts.items(.ty)[x.lhs] != x.ty or f.insts.items(.op)[x.rhs] != .const_u64) return null;
+            const zeros = scope.at(block, x.lhs).zeros;
+            if (zeros | f.constValueAt(x.rhs) != std.math.maxInt(u64)) return null;
+            return .{ .op = .copy, .ty = x.ty, .lhs = x.lhs };
+        },
+        .cmp_ult, .cmp_ule, .cmp_eq, .cmp_ne, .umulh, .adds_c, .subs_b => {
+            const result = evalInst(f, scope, block, id);
+            if (result.umin == result.umax) return ssa.Inst.makeConst(x.ty, result.umin);
+            // Rust emits sum < addend to check unsigned carry.
+            if (x.op != .cmp_ult) return null;
+            const sum = f.insts.get(x.lhs);
+            if (sum.op != .add or sum.ty != .u64 or (sum.lhs != x.rhs and sum.rhs != x.rhs)) return null;
+            const carry = proveFlag(.adds_c, scope.at(block, sum.lhs), scope.at(block, sum.rhs)) orelse return null;
+            return ssa.Inst.makeConst(x.ty, @intFromBool(carry));
+        },
+        else => return null,
     }
 }
 
-fn simplify(a: A, f: *F, scratch: A, tree: *const dom.DomInfo, facts: []const Fact, body_bounds: []const BodyBound) !bool {
-    const n = f.insts.len;
-    const blocks = f.blocks.items;
-    const ops = f.insts.items(.op);
-    const tys = f.insts.items(.ty);
-    // Apply proven simplifications.
-    var changed = false;
-    var plan = Plan{ .a = scratch, .base = n };
-    defer plan.deinit();
+fn rewriteDivision(plan: *Plan, f: *const F, scope: Scope, block: u32, id: Id) !bool {
+    const div = f.insts.get(id);
+    if (div.ty != .u64 or f.insts.items(.op)[div.rhs] != .const_u64) return false;
+    const max = scope.at(block, div.lhs).umax;
+    const magic = narrowMagicDiv(max, f.constValueAt(div.rhs)) orelse return false;
+    const product = try plan.immediate(.mul, div.lhs, magic.mul);
+    _ = try plan.immediate(.lsr, product, magic.shift);
+    try plan.stage(id, .replace);
+    return true;
+}
 
-    for (tree.rpo_order) |b| {
-        const blk = blocks[b];
-        for (blk.inst_start + 1..blk.inst_end) |id_usize| {
-            const id: u32 = @intCast(id_usize);
-            const x = f.insts.get(id);
-            switch (x.op) {
-                .cmp_ult, .cmp_ule, .cmp_eq, .cmp_ne => {
-                    const fa = factAt(facts, body_bounds, tree, b, x.lhs);
-                    const fb = factAt(facts, body_bounds, tree, b, x.rhs);
-                    var folded: ?u64 = switch (x.op) {
-                        .cmp_ult => if (fa.umax < fb.umin) 1 else if (fa.umin >= fb.umax) 0 else null,
-                        .cmp_ule => if (fa.umax <= fb.umin) 1 else if (fa.umin > fb.umax) 0 else null,
-                        .cmp_eq => if (fa.umax < fb.umin or fb.umax < fa.umin or (fa.ones & fb.zeros) != 0 or (fa.zeros & fb.ones) != 0)
-                            0
-                        else if (fa.umin == fa.umax and fb.umin == fb.umax and fa.umin == fb.umin)
-                            1
-                        else
-                            null,
-                        .cmp_ne => if (fa.umax < fb.umin or fb.umax < fa.umin or (fa.ones & fb.zeros) != 0 or (fa.zeros & fb.ones) != 0)
-                            1
-                        else if (fa.umin == fa.umax and fb.umin == fb.umax and fa.umin == fb.umin)
-                            0
-                        else
-                            null,
-                        else => null,
-                    };
-                    // Unsigned add overflow check: `cmp_ult(add(u, v), u)` or `cmp_ult(add(u, v), v)`
-                    if (folded == null and x.op == .cmp_ult and x.lhs < n and ops[x.lhs] == .add and tys[x.lhs] == .u64) {
-                        const add_inst = f.insts.get(x.lhs);
-                        if (add_inst.lhs == x.rhs or add_inst.rhs == x.rhs) {
-                            const fu = factAt(facts, body_bounds, tree, b, add_inst.lhs);
-                            const fv = factAt(facts, body_bounds, tree, b, add_inst.rhs);
-                            if (@as(u128, fu.umax) + fv.umax <= std.math.maxInt(u64)) folded = 0;
-                        }
-                    }
-                    if (folded) |val| {
-                        f.insts.set(id, ssa.Inst.makeConst(x.ty, val));
-                        changed = true;
-                    }
-                },
-                .umulh, .adds_c, .subs_b => {
-                    const fa = factAt(facts, body_bounds, tree, b, x.lhs);
-                    const fb = factAt(facts, body_bounds, tree, b, x.rhs);
-                    const folded: ?u64 = switch (x.op) {
-                        .umulh => if ((@as(u128, fa.umax) * fb.umax) >> 64 == (@as(u128, fa.umin) * fb.umin) >> 64)
-                            @intCast((@as(u128, fa.umax) * fb.umax) >> 64)
-                        else
-                            null,
-                        .adds_c => if (@as(u128, fa.umax) + fb.umax <= std.math.maxInt(u64)) 0 else if (@as(u128, fa.umin) + fb.umin > std.math.maxInt(u64)) 1 else null,
-                        .subs_b => if (fa.umin >= fb.umax) 0 else if (fa.umax < fb.umin) 1 else null,
-                        else => unreachable,
-                    };
-                    if (folded) |val| {
-                        f.insts.set(id, ssa.Inst.makeConst(x.ty, val));
-                        changed = true;
-                    }
-                },
-                .bit_and => {
-                    if (x.ty == .u64 and x.rhs < n and ops[x.rhs] == .const_u64) {
-                        const mask = f.constValueAt(x.rhs);
-                        const fa = factAt(facts, body_bounds, tree, b, x.lhs);
-                        if ((fa.zeros | mask) == std.math.maxInt(u64) and tys[x.lhs] == x.ty) {
-                            f.insts.set(id, .{ .op = .copy, .ty = x.ty, .lhs = x.lhs });
-                            changed = true;
-                        }
-                    }
-                },
-                .udiv => {
-                    if (x.ty == .u64 and x.rhs < n and ops[x.rhs] == .const_u64) {
-                        const d = f.constValueAt(x.rhs);
-                        const fa = factAt(facts, body_bounds, tree, b, x.lhs);
-                        if (narrowMagicDiv(fa.umax, d)) |magic| {
-                            const prod = try plan.immediate(.mul, x.lhs, magic.mul);
-                            _ = try plan.immediate(.lsr, prod, magic.shift);
-                            try plan.stage(id, .replace);
-                            changed = true;
-                        }
-                    }
-                },
-                else => {},
+fn simplify(a: A, f: *F, scratch: A, scope: Scope) !bool {
+    var changed = false;
+    var plan = Plan{ .a = scratch, .base = f.insts.len };
+    defer plan.deinit();
+    for (scope.tree.rpo_order) |b| {
+        const blk = f.blocks.items[b];
+        for (blk.inst_start + 1..blk.inst_end) |i| {
+            const id: Id = @intCast(i);
+            if (f.insts.items(.op)[i] == .udiv) {
+                if (try rewriteDivision(&plan, f, scope, b, id)) changed = true;
+            } else if (provenResult(f, scope, b, id)) |result| {
+                f.insts.set(id, result);
+                changed = true;
             }
         }
     }
