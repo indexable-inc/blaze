@@ -23,7 +23,7 @@ blaze-hash = { path = "../hash", default-features = false }
 
 [features]
 # The test language, its arena and its in-memory world (src/testing/), on `std`: for this crate's
-# tests (always on under `cfg(test)`) and `examples/cost.rs`.
+# tests (always on under `cfg(test)`) and `examples/cost.bl`.
 testing = ["blaze-own/std", "blaze-own/testing"]
 
 [dev-dependencies]

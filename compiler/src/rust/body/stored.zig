@@ -346,12 +346,23 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
     };
 }
 
+fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
+    if (f.code == .sealed_field) return q.text(f.name);
+    const shown = try text(q, ts, f.a);
+    if (f.code == .unsatisfied_bound and ts.tag(f.a) == .each_field) {
+        const base = ts.items(ts.get(f.a).each_field.args)[0].term();
+        if (ts.tag(base) == .param and ts.get(base).param.name != .empty)
+            return std.mem.concat(q.a, u8, &.{ "add `where ", shown, "` to the caller" });
+    }
+    return shown;
+}
+
 fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
     for (out, faults) |*to, f| to.* = .{
         .origin = f.origin,
         .code = f.code,
-        .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a),
+        .left = try leftText(q, ts, f),
         .implied_by = f.implied_by,
         .right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b),
         .name = f.name,
@@ -363,9 +374,8 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
 }
 
 fn leave(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Left {
-    q.whole(d);
     const h = try a.create(hir.Body);
-    h.* = try lower(a, q.db.crates[d.crate], d, q.db.crates[d.crate].symbols);
+    h.* = try lower(a, q.bodySource(d), d, q.db.symbols);
     return leaving(a, ts, q, h, solved);
 }
 
@@ -447,8 +457,8 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
 }
 
 pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
-    const home = q.db.crates[d.crate];
-    q.whole(d);
+    const home = q.bodySource(d);
+
     const h = try a.create(hir.Body);
     // Each retry fixes at least one source site. Check the expansion from scratch
     // so only the chosen calls leave obligations.
@@ -486,7 +496,7 @@ pub const Wrapper = enum {
         const output = containerKind(q, ts, f.output);
         // The generated entry point returns an io::Result. A missing Option
         // there becomes a cell error. A nested function keeps its own residual.
-        if (actual == .some and output == .ok and !f.closure and q.parent(d) == q.db.crates[d.crate].table.root and std.mem.eql(u8, q.text(q.name(d)), "main")) return .cell_option;
+        if (actual == .some and output == .ok and !f.closure and q.parent(d) == q.db.crates.inReuseKey()[d.crate].table.root and std.mem.eql(u8, q.text(q.name(d)), "main")) return .cell_option;
         if (output != actual) return if (mismatch) .file_only else .none;
         // The trial checks FromResidual and the operation on the payload.
         return if (mismatch) .propagate else .receiver;
@@ -553,12 +563,11 @@ fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Che
 /// The constants inside `d` that have a type from their use, in the order of the source.
 fn expected(q: *Worker, a: A, d: Def, out: *std.ArrayList(Checked.Kept.Expect)) A.Error!void {
     // The library's have none: see `expectOf`.
-    if (q.db.base) |b| if (d.crate < b.crates.len) return;
-    const home = q.db.crates[d.crate];
-    for (home.children(d)) |x| switch (home.row(x).kind) {
+    if (q.db.base) |b| if (d.crate < b.offsets.len) return;
+    for (q.children(d)) |x| switch (q.kind(x)) {
         .closure, .anon_const => {
             const t: ty.Ty = @fromBackingInt(q.db.expected[q.db.position(x)].load(.acquire));
-            if (home.row(x).kind == .anon_const and t != ty.Term.err) try out.append(a, .{ .def = x, .ty = t });
+            if (q.kind(x) == .anon_const and t != ty.Term.err) try out.append(a, .{ .def = x, .ty = t });
             try expected(q, a, x, out);
         },
         else => {},

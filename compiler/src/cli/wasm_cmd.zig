@@ -47,7 +47,7 @@ fn parse(a: A, args: []const S) !?Options {
                 try names.append(a, args[i]);
             }
         } else {
-            if (input != null or !std.mem.endsWith(u8, arg, ".rs") or arg[0] == '-') return null;
+            if (input != null or !@import("../rust/paths.zig").isSource(arg) or arg[0] == '-') return null;
             input = arg;
         }
     }

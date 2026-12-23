@@ -8,9 +8,20 @@ should report the stale word as well as a missing one.
 
 ## What a caller gives
 
-Apply exactness to the [definition's own effects](../src/rust/tests/effects_own.zig).
+Apply exactness to the [definition's own effects](/compiler/src/rust/tests/effects_own.zig).
 Charging a generic function for every callback would force it to list effects
 that most callers never supply.
+
+What a value of a type parameter does belongs to the caller: a call of it, a
+method that a bound promises, and its drop. A closure belongs to the function
+that wrote it, also when a method that the caller chose calls it. A pointer or
+a `dyn` hides who made it, so a call through one counts as anything unless its
+type is `pure fn`. Trust covers the function's own code only.
+
+Each instance keeps one row of all that it does, which its callers see. Read
+the [definition](/compiler/src/rust/mono/effects/own.zig) only where that row goes
+beyond the written one. If the definition cannot be followed, the whole row is
+the function's own. A specialized impl counts only if the instance leads to it.
 
 ## What is declared, and where it comes from
 

@@ -16,15 +16,52 @@ const Replacement = union(enum) { none, operation, param: u8, forward };
 fn nativeResult(f: *const ssa.Function) ?Inst {
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return null;
     const n: usize = f.param_count;
+    if (f.insts.len < n + 2 or f.insts.len > n + 10) return null;
+    return linearResult(f, f.ret_type);
+}
+
+fn linearResult(f: *const ssa.Function, result_type: ssa.IrType) ?Inst {
     const blocks = f.blocks.items;
-    if (blocks.len == 0 or f.insts.len < n + 2 or f.insts.len > n + 10) return null;
+    if (blocks.len == 0) return null;
     const end = f.insts.get(f.insts.len - 1);
-    if (end.op != .ret or end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != f.ret_type) return null;
+    if (end.op != .ret or end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != result_type) return null;
     for (blocks[0 .. blocks.len - 1], 1..) |block, next| {
         const jump = f.insts.get(block.inst_end - 1);
         if (jump.op != .jump or jump.aux != next) return null;
     }
     return end;
+}
+
+/// The pair ABI passes the caller's destination before the real arguments.
+/// Write there only at return, after any possibly aliasing argument access.
+fn pairLeaf(f: *const ssa.Function) bool {
+    const end = f.insts.len;
+    // Same budget as nativeResult plus the slot and two output stores.
+    // A zero literal can use the zero register when selecting either word.
+    if (f.ret_type != .pair64 or f.attrs.cold or f.attrs.noreturn_ or end < 5 or end > @as(usize, f.param_count) + 14) return false;
+    var cost = end;
+    const slot = (linearResult(f, .ptr) orelse return false).lhs;
+    if (!f.pairSlot(slot, f.ret_type) or f.insts.items(.aux)[slot] != NONE) return false;
+    for (0..2) |word| {
+        const store = f.insts.get(end - 3 + word);
+        if (store.op != .store64 or store.lhs != slot or store.aux != 8 * word or store.rhs == slot) return false;
+    }
+    // The private slot must not be observed or escape before its final stores.
+    for (1..end - 3) |i| {
+        if (i == slot) continue;
+        const x = f.insts.get(i);
+        if (x.op == .const_u64 and x.constVal() == 0) cost -= 1;
+        if (x.op == .block or x.op == .jump or x.op == .param) continue;
+        if (!substitutable(x.op) and !x.op.isStore()) return false;
+        switch (x.op.operands()) {
+            .none => {},
+            .lhs => if (x.lhs == slot) return false,
+            .pair => if (x.lhs == slot or x.rhs == slot) return false,
+            .triple => if (x.lhs == slot or x.rhs == slot or x.aux == slot) return false,
+            .arguments, .indirect => return false,
+        }
+    }
+    return cost <= @as(usize, f.param_count) + 13;
 }
 
 /// Plain reads stay at their original call site, once and in order. This
@@ -138,7 +175,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
         var added: usize = 0;
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         while (edges.next(false)) |site| {
-            if (!canInline(id, caller, site, leaves, graphs)) continue;
+            if (!canInline(id, funcs, site, leaves, graphs)) continue;
             const f = &funcs[caller.insts.items(.aux)[site]];
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue :callers;
@@ -181,6 +218,10 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             .auto, .never => max_insts,
         };
         var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= limit and f.insts.len >= 2;
+        if (f.ret_type.isPair()) {
+            if (ok and pairLeaf(f)) eligible.set(fi);
+            continue;
+        }
         if (ok) {
             const ops = f.insts.items(.op);
             const lhs = f.insts.items(.lhs);
@@ -294,7 +335,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
-            if (!canInline(id, &module.functions.items[id], i, eligible, graphs)) {
+            if (!canInline(id, module.functions.items, i, eligible, graphs)) {
                 if (specialize and id != target and target < n_fns) try variants.redirect(allocator, module, id, i, target);
                 continue;
             }
@@ -378,7 +419,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
         var run: usize = blk.inst_start;
         var calls = @import("remap.zig").Edges{ .ops = caller.insts.items(.op)[0..blk.inst_end], .cursor = run };
         while (calls.next(false)) |i| {
-            if (!canInline(id, caller, i, eligible, graphs)) continue;
+            if (!canInline(id, module.functions.items, i, eligible, graphs)) continue;
             try expansion.reserve(allocator, &result, run, i);
             run = i + 1;
             const inst = caller.insts.get(i);
@@ -394,13 +435,14 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                     for (cb.inst_start + 1..cb.inst_end - 1) |ci| {
                         var clone = f.insts.get(ci);
                         local[ci] = @intCast(result.insts.len);
-                        if (clone.op == .param) {
-                            const known = map[args[clone.aux]];
+                        if (clone.op == .param or (f.ret_type.isPair() and clone.op == .stack_alloc)) {
+                            const arg = if (clone.op == .stack_alloc) args[0] else args[clone.aux + @intFromBool(f.ret_type.isPair())];
+                            const known = map[arg];
                             if (known != NONE) {
                                 local[ci] = known;
                                 continue;
                             }
-                            try bindParameter(scratch, &params, local[ci], args[clone.aux], &clone);
+                            try bindParameter(scratch, &params, local[ci], arg, &clone);
                         } else operands(&clone, local);
                         try result.insts.append(allocator, clone);
                     }
@@ -468,7 +510,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     for (params.items) |p| result.insts.items(.lhs)[p.dst] = map[p.src];
     for (map, 0..) |new, i| {
         var inst = caller.insts.get(i);
-        if (inst.op == .call and canInline(id, caller, i, eligible, graphs)) continue;
+        if (inst.op == .call and canInline(id, module.functions.items, i, eligible, graphs)) continue;
         try relocate(allocator, &result, caller, i, &inst, map, .{ .starts = starts, .ends = ends });
         result.insts.set(new, inst);
     }
@@ -480,13 +522,22 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
 const operands = @import("remap.zig").operands;
 const Graph = struct { call: u32 = NONE };
 
-fn canInline(id: usize, caller: *const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
+fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
+    const caller = &funcs[id];
     const target = caller.insts.items(.aux)[site];
     if (target == id or target >= graphs.len) return false;
     // `dropPads` took the pad from every callee that cannot unwind. The calls of any other body
     // would each need an edge to this pad, which has one predecessor.
     if (caller.unwinds(site)) return false;
-    if (leaves.get(target)) return true;
+    if (leaves.get(target)) {
+        const f = &funcs[target];
+        const ty = caller.insts.items(.ty)[site];
+        if (!f.ret_type.isPair()) return !ty.isPair();
+        const args = caller.callArgsOf(site);
+        if (ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return false;
+        for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return false;
+        return true;
+    }
     const graph = graphs[target] orelse return false;
     return graph.call != id;
 }
@@ -691,4 +742,75 @@ test "inliner keeps caller IDs through two graph splits without parameter copies
     const incoming = f.phiArgsOf(result.lhs);
     try std.testing.expectEqual(42, f.constValueAt(incoming[0].value));
     try std.testing.expectEqual(result.rhs, f.insts.get(incoming[1].value).lhs);
+}
+
+test "inliner maps two-word returns after argument side effects and keeps escaping slots local" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var leaf = try ssa.SsaBuilder.init(a, "words", &.{.ptr}, .pair64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    const p = try leaf.param(0);
+    const first = try leaf.load64(p, 0);
+    const second = try leaf.load64(p, 8);
+    try leaf.store64(p, second, 0);
+    const pair = try leaf.stackAlloc(16, 16);
+    try leaf.store64(pair, first, 0);
+    try leaf.store64(pair, second, 8);
+    try leaf.ret(pair);
+    const target = try m.addFunction(a, try leaf.finish());
+    var b = try ssa.SsaBuilder.init(a, "use", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const input = try b.param(0);
+    const output = try b.stackAlloc(16, 16);
+    _ = try b.call(target, .pair64, &.{ output, input });
+    try b.ret(try b.load64(output, 8));
+    const caller = try m.addFunction(a, try b.finish());
+    const insts = m.functions.items[caller].insts;
+    const site = std.mem.findScalar(ssa.Op, insts.items(.op), .call).?;
+    insts.items(.rhs)[site] = 1;
+    try std.testing.expectEqual(0, try inlineSmallFunctions(a, &m, 64));
+    insts.items(.rhs)[site] = 2;
+    try std.testing.expectEqual(1, try inlineSmallFunctions(a, &m, 64));
+    try @import("validate.zig").validateModule(a, &m);
+    const f = &m.functions.items[caller];
+    var stores: usize = 0;
+    for (f.insts.items(.op), 0..) |op, i| {
+        try std.testing.expect(op != .call);
+        if (op != .store64) continue;
+        const inst = f.insts.get(i);
+        try std.testing.expectEqual(if (stores == 0) ssa.Op.param else ssa.Op.stack_alloc, f.insts.get(inst.lhs).op);
+        const load = f.insts.get(inst.rhs);
+        try std.testing.expectEqual(ssa.Op.param, f.insts.get(load.lhs).op);
+        try std.testing.expectEqual(if (stores == 1) @as(u32, 0) else 8, load.rhs);
+        stores += 1;
+    }
+    try std.testing.expectEqual(3, stores);
+    const g = &m.functions.items[target];
+    g.insts.items(.rhs)[g.insts.len - 2] = g.insts.get(g.insts.len - 1).lhs;
+    try std.testing.expect(!pairLeaf(g));
+}
+
+test "inliner admits a two-word conditional update with a zero result" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "advance", &.{.ptr}, .pair64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const x = try b.load64(p, 0);
+    const limit = try b.load64(p, 8);
+    const more = try b.cmp(.cmp_ult, x, limit);
+    const zero = try b.constU64(0);
+    const flag = try b.select(.u64, more, try b.constU64(1), zero);
+    const payload = try b.select(.u64, more, x, zero);
+    try b.store64(p, try b.add(x, flag), 0);
+    const slot = try b.stackAlloc(16, 16);
+    try b.store64(slot, flag, 0);
+    try b.store64(slot, payload, 8);
+    try b.ret(slot);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(pairLeaf(&f));
 }

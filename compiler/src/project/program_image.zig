@@ -104,7 +104,7 @@ pub const Program = struct {
     fn edit(p: *Program, compared: Settled.Compared, a: A, backing: A, root: *Root, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !void {
         const db = root.db;
         const lower = front.base.?;
-        const own = db.crates[lower.crates.len..];
+        const own = db.crates.unkept[lower.crates.unkept.len..];
         if (root.files.len != compared.files.count()) return error.NotSpliced;
         var texts: std.StringHashMapUnmanaged(S) = .empty;
         var witness: files.Witness = .{ .a = a, .io = reader.io };
@@ -170,7 +170,7 @@ pub const Program = struct {
         var new: std.AutoHashMapUnmanaged(session.Def, void) = .empty;
         for (added.items) |d| try new.put(a, d, {});
         for (added.items) |d| {
-            const row = db.crates[d.crate].row(d);
+            const row = db.crates.unkept[d.crate].row(d);
             if (row.kind == .assoc_fn and !new.contains(row.parent)) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
         }
         const named = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
@@ -207,7 +207,7 @@ pub const Program = struct {
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
         const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
-        const own = db.crates[front.base.?.crates.len..];
+        const own = db.crates.unkept[front.base.?.crates.unkept.len..];
         var raw: std.StringHashMapUnmanaged(void) = .empty;
         for (own) |c| for (c.raw.items) |file| try raw.put(a, file, {});
         for (own) |c| try splice.prepare(backing, @constCast(c), &raw);
@@ -697,6 +697,42 @@ test "rust.reuse an edit of a method that hides its type leaves the callers of i
         .{ .lib = head ++ "let n=3; n}}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "let f=|x:i32| x; f(4)}}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "true}}", .part = part, .edited = 1, .faults = true },
+    });
+}
+
+// The rig has a miniature core. Supply its slice coercion here and use the
+// second fixture file as raw data, without declaring a module for it.
+const parseWidth =
+    \\#![feature(rustc_attrs,lang_items)]
+    \\#[rustc_builtin_macro] macro_rules! include_bytes {()=>{}}
+    \\use core::PointeeSized;
+    \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {}
+    \\#[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized>:Sized {}
+    \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
+    \\const fn width(pair: &[u8]) -> usize {
+    \\    let mut i = 0usize;
+    \\    let mut n = 0usize;
+    \\    while i < 2 {
+    \\        n = n * 10 + (pair[i] - b'0') as usize;
+    \\        i = i + 1;
+    \\    }
+    \\    n
+    \\}
+    \\const WIDTH: usize = width(include_bytes!("part.rs"));
+;
+
+test "rust.reuse a constant parses included digits through a slice for an array bound" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const lib = parseWidth ++ "pub const ROW: [i32; WIDTH] = [0; 23];";
+    try compareSteps(0, &.{.{ .lib = lib, .part = "23", .edited = null, .faults = false }});
+}
+
+test "rust.reuse an equal length edit of included data changes the computed bound" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const lib = parseWidth ++ "pub const ROW: [i32; WIDTH] = [0; 14];";
+    try compareSteps(0, &.{
+        .{ .lib = lib, .part = "14", .edited = null, .faults = false },
+        .{ .lib = lib, .part = "15", .edited = null, .faults = true },
     });
 }
 

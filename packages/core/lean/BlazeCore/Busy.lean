@@ -3,7 +3,7 @@ import BlazeModel.blaze_core.busy.next_is_bounded
 import BlazeModel.blaze_core.busy.next_is_the_doubling_schedule
 
 /-!
-`blaze_core::busy` (packages/core/src/busy.rs): the waits of an exec that met `ETXTBSY`.
+`blaze_core::busy` (packages/core/src/busy.bl): the waits of an exec that met `ETXTBSY`.
 
 - `next_is_bounded`: from any state the wait `next` gives is positive, at most the cap and at
   most what is left of the bound, so the waits end, on the bound exactly; and nothing in

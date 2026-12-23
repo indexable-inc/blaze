@@ -15,7 +15,7 @@ const behavior = @import("behavior.zig");
 const Rows = @import("../project/rows.zig").Rows;
 const project = @import("repl_project.zig");
 const session = @import("repl_session.zig");
-const File = struct { path: S, text: S };
+pub const File = struct { path: S, text: S };
 const channel_manifest = 3 + sources.rows.len;
 const file_count = channel_manifest + 1 + sources.channel.len;
 const Files = [file_count]File;
@@ -37,7 +37,7 @@ fn package(a: A, expr: S, query: bool) !Files {
     files[1] = .{ .path = "src/main.rs", .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
     files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows", "2024") ++ "[dependencies]\nblaze-channel = { path = \"../blaze-channel\" }\n" };
     for (sources.rows, files[3..channel_manifest]) |row, *file| {
-        file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = if (query and common.eq(row.name, "lib.rs")) try std.mem.concat(a, u8, &.{ row.text, "\npub mod project;\n" }) else row.text };
+        file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = if (query and common.eq(row.name, "lib.bl")) try std.mem.concat(a, u8, &.{ row.text, "\npub mod project;\n" }) else row.text };
     }
     files[channel_manifest] = .{ .path = "blaze-channel/Cargo.toml", .text = comptime manifest("blaze-channel", "2024") };
     for (sources.channel, files[channel_manifest + 1 ..]) |source, *file| {
@@ -59,7 +59,11 @@ fn key(files: *const Files, version: S) [32]u8 {
 fn prepare(a: A, io: Io, expr: S, query: bool) !S {
     const files = try package(a, expr, query);
     if (files[1].text.len > 64 << 20) return error.SessionTooLarge;
-    const dir = try std.fs.path.join(a, &.{ try commands.userHome(), ".blaze/eval", &std.fmt.bytesToHex(key(&files, sources.version), .lower), "cell" });
+    return publish(a, io, &files, key(&files, sources.version));
+}
+
+pub fn publish(a: A, io: Io, files: []const File, digest: [32]u8) !S {
+    const dir = try std.fs.path.join(a, &.{ try commands.userHome(), ".blaze/eval", &std.fmt.bytesToHex(digest, .lower), "cell" });
     for (files) |file| {
         const path = try std.fs.path.join(a, &.{ dir, file.path });
         // Preserve the build's input stamps on a hit.
@@ -126,6 +130,20 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     var record = try behavior.Record.load(a, cell.snapshot orelse "");
     const text = std.mem.trim(u8, cell.text, " \r\n\t");
     if (text.len > limit) return error.CellTooLarge;
+    if (std.mem.cutPrefix(u8, text, "call ")) |line| {
+        const result = try @import("call.zig").session(a, io, cell, line);
+        if (cell.batch) |batch| {
+            try batch.output(.Out, result.output);
+            if (result.status == 2) {
+                try batch.problem(result.diagnostics_text);
+                batch.ending = .Refused;
+            } else {
+                try batch.output(.Err, result.diagnostics_text);
+                if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = result.output } };
+            }
+        }
+        return result;
+    }
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
     const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
@@ -198,7 +216,7 @@ const Native = struct {
             try cell.batch.?.reply(reply, live.ready.?.type_name orelse "()", false);
             return .{ .status = if (reply.status == .ok) project_status else 1, .diagnostics_text = "" };
         }
-        return execute(a, io, cell, options, project_status);
+        return execute(a, io, cell, options, project_status, &.{});
     }
 };
 
@@ -313,9 +331,18 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
         project_status = result.status;
+        // The log has what the test programs printed, which is a part of the answer.
+        const tested = req.call == .@"test";
         // An incomplete row carries the error name. The log has the remedy.
-        if (project_status == 2) {
-            if (cell.batch) |batch| try batch.problem("IncompleteProjectQuery") else project_log = log.written();
+        if (cell.batch) |batch| {
+            if (tested) try batch.output(.Out, log.written());
+            if (project_status == 2) try batch.problem("IncompleteProjectQuery");
+        } else if (project_status == 2) {
+            project_log = log.written();
+        } else if (tested) {
+            const to = cell.stream_writer orelse &answer.writer;
+            try to.writeAll(log.written());
+            try to.flush();
         }
         run.input = result.input;
     }
@@ -329,17 +356,21 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     return result;
 }
 
-fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, project_status: u8) !Result {
+pub fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, project_status: u8, args: []const S) !Result {
     var rendered = Io.Writer.Allocating.init(a);
     var run = options;
     const captured = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     run.output = captured orelse options.output;
     defer if (captured) |file| file.close(io);
-    const status = commands.run(io, run, &.{}, &rendered.writer) catch |err| blk: {
+    const errors = if (captured != null) try capture(a, io, run.build.dir) else null;
+    defer if (errors) |file| file.close(io);
+    run.errors = errors orelse options.errors;
+    const status = commands.run(io, run, args, &rendered.writer) catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
         break :blk @as(u8, 2);
     };
+    if (errors) |file| try rendered.writer.writeAll(try readOutput(a, io, file));
     return .{
         .status = if (status != 0) status else project_status,
         .diagnostics_text = rendered.written(),

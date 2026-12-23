@@ -17,8 +17,8 @@ check again or hope. A function that returns a narrower type keeps the fact, and
 check no longer compiles. Do this at the edge of the program, before acting on any of the input.
 
 Blaze aims to encode the proof in a value only the check can make. [Pattern
-types](../../../compiler/design/refined-values.md) let the language do it for a range or a variant.
+types](/compiler/design/refined-values.md) let the language do it for a range or a variant.
 
 When a fact does not fit the types, the article suggests a private constructor. Blaze adds a step
-there, a [contract](../../../compiler/design/contracts.md) between two values, such as an index and the length
+there, a [contract](/compiler/design/contracts.md) between two values, such as an index and the length
 it must stay below.

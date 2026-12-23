@@ -23,7 +23,7 @@ Silicon memory with `Unified: CpuAccess + GpuAccess`, and RDMA memory with
 ## 2. Compiler-Synthesized `comptime` Function Reflection (`reflect::fn_info::<F>()` + `CodeDigest`)
 
 Have the compiler supply the function name, parameters, return type, purity and digest
-at compile time. Include transitive callees in the [producer identity](../src/store/producer-id.md)
+at compile time. Include transitive callees in the [producer identity](/compiler/src/store/producer-id.md)
 and runtime captures in input equality and hashing. Record reads of item heads,
 bodies, constants and impl buckets. Recording every expression would make edits
 inside a body visible to unrelated callers.

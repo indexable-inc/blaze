@@ -57,7 +57,8 @@ pub const Request = struct {
         const status = switch (self.call) {
             .check => try commands.checkRows(io, ".", .kept, w, &rows, true),
             .build => |bin| try commands.buildRows(io, .{ .bin = bin, .stays = true }, w, &rows),
-            .@"test" => |filter| try commands.runTestsRows(io, .{ .build = .{ .stays = true } }, if (filter) |f| &.{f} else &.{}, w, &rows),
+            // This process's own stdout is not for test programs: `blaze mcp` reads the session there.
+            .@"test" => |filter| try commands.runTestsRows(io, .{ .capture = w, .build = .{ .stays = true } }, if (filter) |f| &.{f} else &.{}, w, &rows),
             .sig => |path| try @import("sig_cmd.zig").collect(a, io, path, w, &rows),
         };
         if (status != 0 and rows.items.items.len == 0) return error.ProjectCommandFailed;

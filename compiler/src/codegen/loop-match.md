@@ -2,7 +2,7 @@
 
 ## Today
 
-The [feature gates](../rust/names/gates.zig) recognize
+The [feature gates](/compiler/src/rust/names/gates.zig) recognize
 `#[loop_match]` and `#[const_continue]`. The dispatch optimization is pending.
 
 ## A constant transition

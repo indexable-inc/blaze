@@ -12,6 +12,7 @@ const List = std.ArrayListUnmanaged(Dependency);
 // while we are setting fields on that entry.
 const Section = union(enum) {
     other,
+    call_metadata,
     package,
     features,
     lib,
@@ -37,6 +38,7 @@ fn beginSection(gpa: Allocator, m: *Manifest, header: []const u8, array: bool) A
         patch.* = .{ .name = name };
         return .{ .patch_subtable = patch };
     }
+    if (std.mem.eql(u8, header, "package.metadata.blaze")) return .call_metadata;
     if (table_headers.get(header)) |table| {
         if (table == .workspace or table == .workspace_package or table == .workspace_dependencies) m.has_workspace = true;
         return switch (table) {
@@ -174,6 +176,13 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
         const key = std.mem.trim(u8, key_raw, " \t");
 
         switch (section) {
+            .call_metadata => {
+                if (std.mem.eql(u8, key, "call-grant")) {
+                    m.call_grant = try cur.readStringValue(gpa);
+                } else if (std.mem.eql(u8, key, "call-context")) {
+                    m.call_context = try cur.readStringValue(gpa);
+                } else cur.skipValue();
+            },
             .patches => {
                 if (cur.peek() == '{') {
                     var dep = Dependency{ .name = trimQuotes(key) };

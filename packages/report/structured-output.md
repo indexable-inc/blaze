@@ -2,7 +2,7 @@
 
 ## Today
 
-Connect [reports](src/lib.rs) to the session.
+Connect [reports](src/lib.bl) to the session.
 Keep each failure as a queryable value with its facts, proposed fixes and
 causes. Let a caller ask for a rule's explanation or a package's last
 failure without rerunning the build.
