@@ -733,35 +733,33 @@ pub const BuildOptions = struct {
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
+        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--bin", @"--module", @"-o" };
         while (words.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--opt")) {
-                const word = words.next() orelse return null;
-                if (has_goal) return null;
-                o.goal = std.meta.stringToEnum(native.Goal, word) orelse return null;
-                has_goal = true;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--target")) {
-                const word = words.next() orelse return null;
-                if (o.target != null) return null;
-                o.target = Target.parse(word) orelse return null;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--profile") or std.mem.eql(u8, arg, "--profile-map")) {
-                const word = words.next() orelse return null;
-                if (o.profile != null or word.len == 0 or word[0] == '-') return null;
-                if (std.mem.eql(u8, arg, "--profile")) o.profile = .{ .counts = word } else o.profile = .{ .map = word };
-                continue;
-            }
-            const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "--module")) &o.module else if (std.mem.eql(u8, arg, "-o")) &o.output else {
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
                 o.dir = arg;
                 continue;
             };
             const word = words.next() orelse return null;
-            if (value.* != null) return null;
-            value.* = word;
+            switch (flag) {
+                .@"--opt" => {
+                    if (has_goal) return null;
+                    o.goal = std.meta.stringToEnum(native.Goal, word) orelse return null;
+                    has_goal = true;
+                },
+                .@"--target" => {
+                    if (o.target != null) return null;
+                    o.target = Target.parse(word) orelse return null;
+                },
+                .@"--profile", .@"--profile-map" => {
+                    if (o.profile != null or word.len == 0 or word[0] == '-') return null;
+                    o.profile = if (flag == .@"--profile") .{ .counts = word } else .{ .map = word };
+                },
+                .@"--bin" => o.bin = if (o.bin == null) word else return null,
+                .@"--module" => o.module = if (o.module == null) word else return null,
+                .@"-o" => o.output = if (o.output == null) word else return null,
+            }
         }
         if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
@@ -863,8 +861,7 @@ pub const RunOptions = struct {
                 try rest.append(a, arg);
                 continue;
             }
-            const word = words.next() orelse return null;
-            switch (@import("grants.zig").parse(word) orelse return null) {
+            switch (@import("grants.zig").parse(words.next() orelse return null) orelse return null) {
                 .net => net = true,
                 .stdin => inherit_stdin = true,
                 .read => |granted| try read.append(a, granted),
