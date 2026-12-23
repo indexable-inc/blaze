@@ -37,9 +37,6 @@ use crate::{
 // The command line and environment where the kernel left them.
 #[expect(unsafe_code, reason = "the start block's pointers, read as the kernel left them, each with its SAFETY")]
 pub(crate) mod block;
-// The running image's linker id, read in place from its mapped header.
-#[expect(unsafe_code, reason = "the image's header and notes, read where the loader mapped them, each with its SAFETY")]
-pub(crate) mod image;
 // Whether a standard stream is a terminal, and its size.
 pub(crate) mod tty;
 // The launcher of `#[blaze_runtime::main]`: the run spec read from file descriptor 3 (crate::grant).
@@ -118,7 +115,7 @@ pub fn run_with_heap<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(
 /// [`Workers`](crate::workers::Workers) reservation is constructed once with telemetry configured.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TelemetryOpts {
-    pub(crate) level: crate::telemetry::Level,
+    pub(crate) level: blaze_telemetry::Level,
     pub(crate) alloc: blaze_own::SharedAlloc<'static>,
 }
 
@@ -126,7 +123,7 @@ pub(crate) struct TelemetryOpts {
 /// the allocator the report is made in (the process heap's shared handle).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AtExit {
-    level: crate::telemetry::Level,
+    level: blaze_telemetry::Level,
     alloc: blaze_own::SharedAlloc<'static>,
 }
 
@@ -150,8 +147,8 @@ impl Reporting {
     /// Gathers every worker's cell (each stopped at now) into one report, finishes it as
     /// `exit`, reconciles it against the process's totals, and writes its text to standard
     /// error. Once: a second call does nothing.
-    fn end(&mut self, exit: crate::telemetry::Exit) -> Result<(), String> {
-        use crate::telemetry::{Level, Report, ReportOpts};
+    fn end(&mut self, exit: blaze_telemetry::Exit) -> Result<(), String> {
+        use blaze_telemetry::{Level, Report, ReportOpts};
         if !core::mem::replace(&mut self.armed, false) || !self.at.level.keeps(Level::Spans) {
             return Ok(());
         }
@@ -176,7 +173,7 @@ impl Reporting {
         report.finish(exit).map_err(|error| error.to_string())?;
         report.reconcile(now.saturating_sub(self.began_ns), &self.begun, &blaze_meter::Process::now()).map_err(|error| error.to_string())?;
         let mut text = blaze_own::Vec::new_in(self.at.alloc);
-        crate::telemetry::text_into(&report, &mut text).map_err(|error| error.to_string())?;
+        crate::report_sink::text_into(&report, &mut text).map_err(|error| error.to_string())?;
         write_out(crate::io::Stream::Err, &[&text[..]])
     }
 }
@@ -184,7 +181,7 @@ impl Reporting {
 impl Drop for Reporting {
     fn drop(&mut self) {
         if self.armed {
-            if let Err(why) = self.end(crate::telemetry::Exit::Panicked) {
+            if let Err(why) = self.end(blaze_telemetry::Exit::Panicked) {
                 error_line(&why);
             }
         }
@@ -263,7 +260,7 @@ pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option
                 let _ = write!(said, "{hung}");
                 status = Status::FAILED;
             }
-            let exit = if status.0 == Status::OK.0 { crate::telemetry::Exit::Returned } else { crate::telemetry::Exit::Failed };
+            let exit = if status.0 == Status::OK.0 { blaze_telemetry::Exit::Returned } else { blaze_telemetry::Exit::Failed };
             match reporting.as_mut().map(|reporting| reporting.end(exit)) {
                 Some(Err(why)) => {
                     if !said.is_empty() {
@@ -426,9 +423,9 @@ pub(crate) mod pool {
 
     /// The pool's [`Starter`](crate::task::threads::Starter): the calling thread (the waker
     /// whose wake first reached worker `at`) starts that worker's thread and returns at once,
-    /// without waiting for it. A burst of spawns fans out one worker at a time (task/idle.bl),
+    /// without waiting for it. A burst of spawns fans out one worker at a time (/packages/work-queue/src/idle.bl),
     /// so the threads come up as the work asks, each by the worker before it. The woken task
-    /// waits on a worker that is parked until its thread runs (task/idle.bl). A thread the
+    /// waits on a worker that is parked until its thread runs (/packages/work-queue/src/idle.bl). A thread the
     /// system refuses, or a placement it refuses, stops the process naming the worker (rule
     /// no-fallback): a pool with a hole in it would hold the tasks reserved to that worker
     /// forever.
@@ -2235,8 +2232,8 @@ impl<H: Send + 'static> LockRuntime<H> {
     pub fn lock_exclusive<B: LockBackend<H>>(
         &self,
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
-        is_stopped: &mut dyn FnMut() -> Option<crate::Stopped>,
-        sleep_backoff: &mut dyn FnMut() -> Result<(), crate::Stopped>,
+        is_stopped: &mut dyn FnMut() -> Option<blaze_stop::Stopped>,
+        sleep_backoff: &mut dyn FnMut() -> Result<(), blaze_stop::Stopped>,
     ) -> Result<H, NativeLockErr> {
         use core::sync::atomic::Ordering;
 
@@ -2330,7 +2327,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         &self,
         handle: H,
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
-        is_stopped: &mut dyn FnMut() -> Option<crate::Stopped>,
+        is_stopped: &mut dyn FnMut() -> Option<blaze_stop::Stopped>,
     ) -> Result<(), NativeLockErr> {
         use core::sync::atomic::Ordering;
 
@@ -2466,7 +2463,7 @@ impl Drop for NativeLock {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 pub enum NativeLockErr {
-    Stopped(crate::Stopped),
+    Stopped(blaze_stop::Stopped),
     Driver(LockIoError),
 }
 
@@ -3662,7 +3659,7 @@ mod tests {
             start_dir(),
             0,
             Some(TelemetryOpts {
-                level: crate::telemetry::Level::Spans,
+                level: blaze_telemetry::Level::Spans,
                 alloc: blaze_own::testing::heap().shared(),
             }),
             crate::mem::Heap::of(blaze_own::testing::heap()),

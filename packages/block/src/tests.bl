@@ -28,11 +28,11 @@ use blaze_sim::{Broken, Config, Tape, check, controls};
 use super::{
     Aligned, AlignedMut, Block, BlockKind, BlockPlant, BlockSize, Blocks, Device, Durable, Lba, OverFile, OverSim,
 };
+use blaze_path::Path;
 use blaze_runtime::{
     cx::Cx,
     fs::{Dir, ReadWrite},
     io::Io,
-    path::Path,
 };
 
 /// What the suite's oracle saw broken.

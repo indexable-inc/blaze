@@ -1,0 +1,89 @@
+//! Zero-LCD hardware-floor bulk file/slab I/O (`blaze_sys::bulk_io`) + sans-IO [`SimBulkIo`].
+//!
+//! - **Linux:** per-core `io_uring` ring + `IORING_REGISTER_BUFFERS` (2 MiB hugepage
+//!   [`FixedSlabPool`]) + `IORING_REGISTER_FILES` + linked `OPENAT -> READ_FIXED -> CLOSE`
+//!   batch reads + `fallocate` & parallel `IORING_OP_WRITE_FIXED` disjoint writes +
+//!   long-lived [`SealedRoMap`] (`PROT_READ` + `MADV_HUGEPAGE` + `MADV_WILLNEED`).
+//! - **macOS:** 2 MiB-aligned [`FixedSlabPool`] + positioned `pread`/`pwrite` +
+//!   `F_PREALLOCATE` + `F_BARRIERFSYNC`/`F_FULLFSYNC` + [`SealedRoMap`].
+//! - **Windows:** 2 MiB-aligned `VirtualAlloc` [`FixedSlabPool`] + `OVERLAPPED` offset
+//!   `ReadFile`/`WriteFile` + `CreateFileMapping`/`MapViewOfFile` [`SealedRoMap`].
+//! - **Simulation:** deterministic sans-IO [`SimBulkIo`] implementing the exact same
+//!   [`BulkReader`], [`SliceWriter`], [`BulkWriter`], and [`BulkIo`] traits.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
+#![feature(
+    allocator_ext,
+    atomic_internals,
+    auto_traits,
+    coerce_unsized,
+    const_cmp,
+    const_trait_impl,
+    contracts,
+    core_intrinsics,
+    custom_inner_attributes,
+    default_field_values,
+    fn_static,
+    freeze,
+    generic_atomic,
+    intrinsics,
+    macro_attr,
+    marker_trait_attr,
+    negative_impls,
+    portable_simd,
+    register_tool,
+    rustc_attrs,
+    specialization,
+    thread_local,
+    type_info,
+    unsize
+)]
+#![allow(
+    internal_features,
+    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
+              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
+              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
+              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
+              reflection's compile-time-only functions and so is compile-time-only itself"
+)]
+#![allow(
+    incomplete_features,
+    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
+              builders read"
+)]
+#![register_tool(blaze)]
+
+extern crate alloc;
+
+pub mod sim;
+#[cfg(test)]
+mod tests;
+
+use blaze_sys::Errno;
+pub use blaze_sys::bulk_io::{
+    AtomicBulkStats, BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader,
+    BulkStats, BulkWriter, DisjointWrite, FixedSlabPool, FixedSlabPoolOpts, FixedSliceWrite,
+    MAX_RING_BATCH, MAX_SHORT_IO_RETRIES, SLAB_ALIGN, SealedRoMap, SlabBacking, SlabPolicy,
+    SliceWriter, validate_disjoint_fixed_writes, validate_disjoint_writes,
+};
+
+/// Legacy host-driver exports retained solely for `blaze-cli` (`build/link.rs` and
+/// `source_io.rs`) until it migrates to `NativeDirAnchor` and `AnchoredBulkReader`.
+pub use blaze_sys::bulk_io::read_host_file_chunked;
+/// Legacy host-driver writer for `blaze-cli`'s `build/link.rs` pending migration to `NativeDirAnchor`.
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+pub use blaze_sys::bulk_io::NativeSliceWriter;
+/// Legacy host-driver read for `blaze-cli`'s `build/link.rs` pending migration to `AnchoredBulkReader`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use blaze_sys::bulk_io::read_output_slice_at;
+
+pub use self::sim::{
+    SimBulkFaults, SimBulkIo, SimBulkPlant, SimBulkReader, SimRoMap, SimSliceWriter,
+};

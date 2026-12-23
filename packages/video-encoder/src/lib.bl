@@ -81,7 +81,7 @@ mod videotoolbox;
 
 use core::alloc::Allocator;
 
-use blaze_runtime::gpu::Gpu;
+use blaze_gpu_device::Gpu;
 
 /// What an [`Encoder`] makes: HEVC (Main for [`PixelFormat::Nv12`], Main 10 for
 /// [`PixelFormat::P010`]) of `width` x `height` frames, at constant `quality` (0 to 1), a key

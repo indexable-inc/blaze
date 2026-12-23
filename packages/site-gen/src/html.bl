@@ -7,7 +7,7 @@
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
-use blaze_runtime::path::RelPath;
+use blaze_path::RelPath;
 
 use crate::RenderBuffer;
 use crate::schema::{RefEntry, Served};

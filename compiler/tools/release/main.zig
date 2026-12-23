@@ -635,38 +635,80 @@ const LibraryEdit = struct {
 };
 
 fn repin(a: A, text: S, digest: S, sum: S) !S {
+    // Git can group nearby pins and the unchanged lines between them.
+    // Both sides must agree on everything except the regenerated values.
+    const left = try pinSide(a, text, digest, sum, .ours);
+    if (std.mem.find(u8, text, "<<<<<<< ") != null) {
+        const right = try pinSide(a, text, digest, sum, .theirs);
+        if (!std.mem.eql(u8, left, right)) return error.ResolveOtherPins;
+    }
+    return left;
+}
+
+const Part = enum { common, ours, base, theirs };
+
+fn pinSide(a: A, text: S, digest: S, sum: S, side: Part) !S {
     var out: std.ArrayList(u8) = .empty;
-    var conflict = false;
+    var part: Part = .common;
     var library_block = false;
     var found = false;
     var done = false;
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
-    var offset: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const at = @intFromPtr(line.ptr) - @intFromPtr(text.ptr);
-        if (!conflict) try out.appendSlice(a, text[offset..at]);
-        offset = at + line.len;
         if (std.mem.startsWith(u8, line, "<<<<<<< ")) {
-            conflict = true;
+            if (part != .common) return error.BadPins;
+            part = .ours;
             continue;
         }
-        if (conflict and std.mem.startsWith(u8, line, ">>>>>>> ")) {
-            conflict = false;
+        if (std.mem.startsWith(u8, line, "||||||| ")) {
+            if (part != .ours) return error.BadPins;
+            part = .base;
             continue;
         }
-        if (conflict and (std.mem.eql(u8, line, "=======") or std.mem.startsWith(u8, line, "||||||| "))) continue;
+        if (std.mem.eql(u8, line, "=======")) {
+            if (part != .ours and part != .base) return error.BadPins;
+            part = .theirs;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, ">>>>>>> ")) {
+            if (part != .theirs) return error.BadPins;
+            part = .common;
+            continue;
+        }
+        if (part != .common and part != side) continue;
         if (std.mem.startsWith(u8, line, "pub const library: Input")) library_block = true;
-        const is_digest = std.mem.startsWith(u8, line, "pub const library_digest = ");
-        if (is_digest or (library_block and std.mem.startsWith(u8, line, "    .sha256 = "))) {
-            if (is_digest and !found) try out.print(a, "pub const library_digest = \"{s}\";", .{digest});
-            if (!is_digest and !done) try out.print(a, "    .sha256 = \"{s}\",", .{sum});
-            if (is_digest) found = true else done = true;
-        } else if (conflict) return error.ResolveOtherPins else try out.appendSlice(a, line);
+        if (std.mem.startsWith(u8, line, "pub const library_digest = ")) {
+            if (found) return error.BadPins;
+            try out.print(a, "pub const library_digest = \"{s}\";", .{digest});
+            found = true;
+        } else if (library_block and std.mem.startsWith(u8, line, "    .sha256 = ")) {
+            if (done) return error.BadPins;
+            try out.print(a, "    .sha256 = \"{s}\",", .{sum});
+            done = true;
+        } else try out.appendSlice(a, line);
         if (std.mem.eql(u8, line, "};")) library_block = false;
+        if (lines.peek() != null) try out.append(a, '\n');
     }
-    if (!found or !done or conflict) return error.BadPins;
-    try out.appendSlice(a, text[offset..]);
+    if (!found or !done or part != .common) return error.BadPins;
     return out.items;
+}
+
+test "release: merge and diff3 preserve shared lines and refuse unrelated pin changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shared = "\n\npub const library: Input = .{\n";
+    const left = "pub const library_digest = \"a\";" ++ shared ++ "    .sha256 = \"b\",\n";
+    const right = "pub const library_digest = \"c\";" ++ shared ++ "    .sha256 = \"d\",\n";
+    for ([_]S{ "", "||||||| base\n" ++ left }) |base| {
+        const prefix = "<<<<<<< ours\n" ++ left;
+        const suffix = ">>>>>>> theirs\n};\n";
+        const input = try std.mem.concat(a, u8, &.{ prefix, base, "=======\n", right, suffix });
+        try std.testing.expectEqualStrings(left ++ "};\n", try repin(a, input, "a", "b"));
+        const other = try std.mem.concat(a, u8, &.{ prefix, base, "=======\n", right, "    .form = .gz,\n", suffix });
+        try std.testing.expectError(error.ResolveOtherPins, repin(a, other, "a", "b"));
+    }
+    try std.testing.expectError(error.BadPins, repin(a, "<<<<<<< ours\n" ++ left, "a", "b"));
 }
 
 test "release: merge source conflicts once and resume from the resolved index" {
