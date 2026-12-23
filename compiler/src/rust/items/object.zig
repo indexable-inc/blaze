@@ -235,7 +235,7 @@ fn Judge(comptime Q: type) type {
         }
 
         fn trait_(c: *C, tr: Def, args: []const ty.Arg) !Term {
-            return c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(args), .polarity = .positive, .constness = .not } });
+            return c.ts.traitGoal(tr, try c.ts.list(args));
         }
 
         /// Whether `t` depends on what `Self` is. With `projections`, an associated type of the trait or of
