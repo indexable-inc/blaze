@@ -24,6 +24,7 @@ pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: en
 /// Who runs the tests of a target: the library's harness, no one, or the target's own `main`.
 pub const Tests = enum { harness, none, own };
 pub const Package = struct {
+    limit: @import("../effect.zig").PackageLimit = .{},
     name: S,
     version: S,
     /// A second name by which its programs and tests know its library.

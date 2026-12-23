@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const Effect = enum(u4) { panic, alloc, block, diverge, io, @"suspend", positions, unbounded, state };
 pub const Row = u9;
+pub const PackageLimit = struct { bits: Row = 0, file: []const u8 = "", line: u32 = 0 };
 pub const all = std.math.maxInt(Row);
 pub fn bit(e: Effect) Row {
     return @as(Row, 1) << @backingInt(e);

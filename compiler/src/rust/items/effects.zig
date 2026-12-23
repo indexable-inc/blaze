@@ -39,6 +39,9 @@ pub fn describeLimit(q: anytype, d: Def, bit: Row, msg: *std.ArrayList(u8), a: s
             try msg.print(a, " (limit at {s}:{d})", .{ spot.file, spot.line() });
         return;
     }
+    const package = q.db.crates.inReuseKey()[d.crate].options.limit;
+    if (package.bits & bit != 0)
+        try msg.print(a, " (limit at {s}:{d})", .{ package.file, package.line });
 }
 
 fn parse(q: anytype, d: Def, sought: Row) !Attributes {
@@ -157,8 +160,9 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     }
     // A crate's rule is about what the crate says. The `main` that runs its tests is not in its text: it reads arguments
     // and prints, and each test it calls still keeps the rule.
-    if (!foreign and d != q.db.crates.inReuseKey()[d.crate].harness) if (q.parent(d)) |p| {
-        const inherited = (try within(q, p)) & ~attrs.exceptions;
+    const crate = q.db.crates.inReuseKey()[d.crate];
+    if (!foreign and d != crate.harness) if (q.parent(d)) |p| {
+        const inherited = (try within(q, p) | crate.options.limit.bits) & ~attrs.exceptions;
         allowed &= ~inherited;
         trusted &= ~inherited;
     };

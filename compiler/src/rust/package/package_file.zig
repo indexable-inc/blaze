@@ -5,6 +5,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 pub const Package = struct {
+    limit: @import("../effect.zig").PackageLimit = .{},
     /// A pin to a program elsewhere. Null for a package with its source in this folder.
     source: ?S = null,
     bin: ?S = null,
@@ -28,6 +29,19 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
     var out: Package = .{};
     while (try r.field(Field, &seen, why)) |field| {
         switch (field) {
+            .limit => {
+                const effect = @import("../effect.zig");
+                const offset = r.lexed.tokens.items(.start)[r.i - 2];
+                out.limit.line = @intCast(1 + std.mem.countScalar(u8, bytes[0..offset], '\n'));
+                if (!r.take(.l_bracket)) return error.GapEffectArguments;
+                while (!r.take(.r_bracket)) {
+                    const word = r.name() orelse return error.UnknownEffect;
+                    const e = std.meta.stringToEnum(effect.Effect, word) orelse return error.UnknownEffect;
+                    if (out.limit.bits & effect.bit(e) != 0) return error.DuplicateEffect;
+                    out.limit.bits |= effect.bit(e);
+                    if (r.tag() != .r_bracket and !r.take(.comma)) return error.ExpectedComma;
+                }
+            },
             .source => out.source = try r.string(),
             .bin => out.bin = try r.string(),
             .summary => out.summary = try r.string(),
@@ -53,10 +67,12 @@ pub fn read(a: A, io: std.Io, dir: S, why: *S) !?Package {
         if (err == error.FileNotFound) return null;
         return err;
     };
-    return parse(a, bytes, why) catch |err| {
+    var package = parse(a, bytes, why) catch |err| {
         why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ name, if (why.len != 0) why.* else @errorName(err) });
         return err;
     };
+    if (package.limit.bits != 0) package.limit.file = name;
+    return package;
 }
 
 fn features(r: *Reader) ![]const Feature {
@@ -77,6 +93,12 @@ test "package.bl holds a pin or the facts of a source package" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const effect = @import("../effect.zig");
+    const limits = try parse(a, "Package {\n limit: [panic, alloc, block], .. }", null);
+    try t.expectEqual(effect.bit(.panic) | effect.bit(.alloc) | effect.bit(.block), limits.limit.bits);
+    try t.expectEqual(2, limits.limit.line);
+    try t.expectError(error.DuplicateEffect, parse(a, "Package { limit: [io, io], .. }", null));
+    try t.expectError(error.UnknownEffect, parse(a, "Package { limit: [other], .. }", null));
     var why: S = "";
     const p = try parse(a,
         \\Package { edition: "blaze-2026.11", features: { std: [], "h-3": ["std", "quic/fast"] }, default: ["std"], test: ["h-3"], .. }
