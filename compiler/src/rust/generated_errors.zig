@@ -69,7 +69,8 @@ fn syntax(memory: []u8, smith: *std.testing.Smith) !void {
         const input = bytes[start..end];
         errdefer std.debug.print("syntax input {x}\n", .{input});
         const tokens = try @import("syntax/source.zig").lex(a, symbols, input, .rust2024);
-        const result = try @import("syntax/parse.zig").parse(a, &tokens, .file, 0);
+        var fuel: u32 = @intCast(512 * tokens.tags.len);
+        const result = try @import("syntax/parse.zig").bounded(a, &tokens, &fuel);
         const faults = result.tree.faults();
         try std.testing.expect(result.end < tokens.tags.len);
         if (faults.len == 0) {

@@ -13,13 +13,20 @@ const A = std.mem.Allocator;
 pub const Error = A.Error || error{Syntax};
 
 pub fn parse(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32) A.Error!en.Parsed {
-    return run(a, tokens, entry, start, false);
+    return readTokens(a, tokens, entry, start, false, null);
 }
 pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
-    return run(a, tokens, .file, 0, true);
+    return readTokens(a, tokens, .file, 0, true, null);
 }
-fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool) A.Error!en.Parsed {
-    var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full };
+
+/// Count token inspections in a generated case. A loop which keeps
+/// looking at the same token costs fuel even if it allocates nothing.
+pub fn bounded(a: A, tokens: *const toks.Tokens, fuel: *u32) A.Error!en.Parsed {
+    return readTokens(a, tokens, .file, 0, false, fuel);
+}
+
+fn readTokens(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool, fuel: ?*u32) A.Error!en.Parsed {
+    var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full, .fuel = if (@import("builtin").is_test) fuel else {} };
     defer p.scratch.deinit(a);
     errdefer p.tree.deinit(a);
     if (full) {
@@ -44,6 +51,7 @@ fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool
 }
 
 pub const Parser = struct {
+    fuel: if (@import("builtin").is_test) ?*u32 else void = if (@import("builtin").is_test) null else {},
     a: A,
     tokens: *const toks.Tokens,
     pos: u32,
@@ -129,10 +137,18 @@ pub const Parser = struct {
     pub fn opt(_: *const Parser, tok: t.Token) t.OptToken {
         return @fromBackingInt(@backingInt(tok));
     }
+    inline fn charge(p: *const Parser) void {
+        if (@import("builtin").is_test) if (p.fuel) |remaining| {
+            if (remaining.* == 0) @panic("syntax token inspection budget exhausted");
+            remaining.* -= 1;
+        };
+    }
     pub fn tag(p: *const Parser) Tag {
+        p.charge();
         return p.current;
     }
     pub fn peek(p: *const Parser, offset: u32) Tag {
+        p.charge();
         if (offset == 0) return p.current;
         const i = p.pos +| offset;
         if (i >= p.tokens.tags.len) return .eof;
@@ -147,6 +163,7 @@ pub const Parser = struct {
         };
     }
     pub fn bump(p: *Parser) t.Token {
+        p.charge();
         const tok = p.at();
         if (p.current != .eof) {
             p.pos += 1;
