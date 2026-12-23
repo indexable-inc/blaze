@@ -2489,6 +2489,30 @@ test "rust.flow who proves a trait by an impl owes the lifetimes that every trai
     });
 }
 
+// Every code was checked against rustc.
+test "rust.flow an alias that names a type twice gives both places one lifetime" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let ((y,_z),):(Ref<u32>,)=((s,x),); y} type Ref<'a,T>=(&'a T,&'a T);", 1 },
+        .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let ((y,_z),):(Two<&u32>,)=((s,x),); y} type Two<T>=(T,T);", 1 },
+        .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let ((y,_z),):(Two<_>,)=((s,x),); y} type Two<T>=(T,T);", 1 },
+        .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let ((y,_z),):(N<u32>,)=((s,x),); y} type N<'a,'b,T>=(&'a T,&'b T);", 0 },
+        .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let ((y,_z),):((_,_),)=((s,x),); y}", 0 },
+        .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let ((y,_z),):((&u32,&u32),)=((s,x),); y}", 0 },
+        .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let (p,q):(Two<_>,Two<_>)=((s,s),(x,x)); p.0} type Two<T>=(T,T);", 0 },
+        .{ "fn f(){let b=4; let x:P<Two<_>>=m(&b);} type Two<T>=(T,T); struct P<T>(*mut T); fn m<'b>(x:&'b u32)->P<(&'static u32,&'b u32)>{loop{}}", 597 },
+        .{ "fn f(){let b=4; let x:Two<_>=m(&b);} type Two<T>=(T,T); fn m<'b>(x:&'b u32)->(&'static u32,&'b u32){loop{}}", 0 },
+        .{ "fn f(){let b=4; let x:P<(_,_)>=m(&b);} struct P<T>(*mut T); fn m<'b>(x:&'b u32)->P<(&'static u32,&'b u32)>{loop{}}", 0 },
+        .{ "fn f<'a>(x:fn(&'a u8,&'static u8)){let y:P<F<_>>=P(x);} type F<T>=fn(T,T); struct P<T>(T);", 0 },
+        .{ "fn f<'a>(x:P<fn(&'a u8,&'static u8)>){let y:P<F<_>>=x;} type F<T>=fn(T,T); struct P<T>(*mut T);", 1 },
+        .{ "fn f<'a>(x:P<fn(&'a u8,&'static u8)>){let y:P<fn(_,_)>=x;} struct P<T>(*mut T);", 0 },
+        .{ "fn f<'a>(x:P<(&'a u8,&'static u8)>){g::<Two<_>>(x);} type Two<T>=(T,T); struct P<T>(*mut T); fn g<T>(x:P<T>){}", 1 },
+        .{ "fn f<'a>(x:P<(&'a u8,&'static u8)>){g::<(_,_)>(x);} struct P<T>(*mut T); fn g<T>(x:P<T>){}", 0 },
+        .{ "fn f<'a>(x:&'a u8){let g=|y:Two<&u8>|*y.0; g((x,x));} type Two<T>=(T,T);", 0 },
+        .{ "fn f<'a>(x:&'a u8){let g=|y:Two<&u8>|{let mut z=y.0; z=y.1;}; g((x,x));} type Two<T>=(T,T);", 0 },
+        .{ "fn f<'a>(x:P<(&'a u8,&'static u8)>){let g=|y:P<Two<_>>|{}; g(x);} type Two<T>=(T,T); struct P<T>(*mut T);", 1 },
+    });
+}
+
 test "rust.flow a type written in a body is well formed" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<T>(){let _=O::N::<W<T>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },

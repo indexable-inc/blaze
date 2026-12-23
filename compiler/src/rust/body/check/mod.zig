@@ -4,6 +4,7 @@ const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const types = @import("../../types/mod.zig");
+const holes = @import("../../types/holes.zig");
 const outlives = @import("../../types/outlives.zig");
 const ty = @import("../../types/ty.zig");
 const h = @import("../hir.zig");
@@ -438,14 +439,14 @@ pub fn Context(comptime Q: type) type {
             try c.compared();
             for (c.offsets.items) |*x| x.ty = try c.finish(x.ty);
             for (c.annotations.items) |*ann| {
-                ann.ty = try c.table.resolve(ann.ty);
+                ann.ty = try holes.solved(&c.table, ann.ty);
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
                 var bounded: C.Bounded = .{ .c = c, .at = switch (ann.on) {
                     .signature => continue,
                     .pat, .constructor => c.b.value,
                     inline else => |e| e,
                 } };
-                _ = try bounded.visit(ann.ty);
+                _ = try bounded.visit(try types.fold.erase(c.ts, ann.ty));
             }
             for (c.hidden.items) |*x| x.ty = try c.finish(x.ty);
             try @import("opaque.zig").closed(c);
@@ -653,7 +654,7 @@ pub fn Context(comptime Q: type) type {
             var bounded: Bounded = .{ .c = c };
             // The body around a closure takes its signature to be well formed: who calls it owes the bounds.
             if (on != .signature) _ = try bounded.visit(raw);
-            if (flags.has_region or flags.has_alias or bounded.found) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
+            if (flags.has_region or flags.has_alias or bounded.found or flags.has_infer and try holes.repeats(&c.table, raw)) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
         }
         /// The types in a written one that ask how long a type parameter lasts, which no lifetime in the text shows.
         const Bounded = struct {

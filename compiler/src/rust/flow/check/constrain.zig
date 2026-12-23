@@ -2746,7 +2746,13 @@ pub fn Constraints(comptime Q: type) type {
             for (try s.all(t)) |p| try s.both(p.node, try s.universal());
         }
         fn declared(s: *S, t: T, erased: Erased) !T {
-            const inner = try fold.open(s.ts, try fold.subst(s.ts, t, s.generic), s.late);
+            var inner = try fold.open(s.ts, try fold.subst(s.ts, t, s.generic), s.late);
+            // What the body left out in more than one place.
+            if (s.ts.flags(inner).outer != 0) {
+                const left = try s.a.alloc(Arg, try @import("../../types/holes.zig").count(s.ts, inner));
+                for (left) |*arg| arg.* = .of(.region, try s.fresh());
+                inner = try fold.open(s.ts, inner, try s.ts.list(left));
+            }
             return s.land(inner, erased);
         }
 
