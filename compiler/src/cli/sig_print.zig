@@ -268,7 +268,7 @@ const Printer = struct {
             try p.term(args[i].term());
             if (param.sort == .const_) {
                 try p.w.writeAll(": ");
-                try p.term(param.const_ty orelse try p.q.typeOf(param.def));
+                try p.term(try param.constType(p.q));
             }
             if (param.default) |arg| {
                 try p.w.writeAll(" = ");

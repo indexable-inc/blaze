@@ -87,6 +87,10 @@ pub const Generics = struct {
         hole: ?@import("../names/defs.zig").Place = null,
         const_ty: ?ty.Ty = null,
 
+        pub fn constType(p: Param, q: anytype) Error!ty.Ty {
+            return p.const_ty orelse q.typeOf(p.def);
+        }
+
         pub fn term(p: Param, types: ty.Types, index: u32) Error!ty.Term {
             return types.make(switch (p.sort) {
                 .ty => .{ .param = .{ .index = index, .name = p.name } },

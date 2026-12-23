@@ -220,7 +220,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const at = c.at;
             defer c.at = at;
             c.at = p.def;
-            const t = try fold.eraseFree(c.ts, p.const_ty orelse try q.typeOf(p.def));
+            const t = try fold.eraseFree(c.ts, try p.constType(q));
             const flags = c.ts.flags(t);
             // `Self` is the one name in it that can hide a parameter.
             if (flags.has_param and !try q.enables(c.owner, "generic_const_parameter_types")) return c.refuse("E0770");
