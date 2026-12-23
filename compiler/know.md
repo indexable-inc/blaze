@@ -12,6 +12,11 @@ only for machine behaviour no file can verify.
     holds: <file> has `<exact text>`
     <why, and what to do>
 
+## A shared Zig cache lock can stall a Mac build
+about: compiler
+seen: 2026-12-23
+If a sample of the idle Zig process shows `flock` on a shared cache file, retry in compiler with `export ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-cache/local-global`. Leave the other builds and their locks alone.
+
 ## Zig 0.17.1 on this Mac must use the default backend
 about: compiler
 holds: compiler/build.zig
@@ -30,7 +35,7 @@ Exempt crates are listed under `std-allow-rust`, which only shrinks.
 ## Our std is Rust's source with compiler/library.patch
 about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
-The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. See [how to rebuild the patch](src/store/pins.zig).
+Copy `~/.blaze/library/<library_digest>/library` to edit. In compiler run `zig build release -- write-library DIR` or during a merge `zig build release -- merge-library`. Resolve named files with git add in the printed directory and repeat.
 `zig build release -- library library.patch OUT` reports stale digests and checksums, and `zig build quick`
 fails on a stale digest. See [the pin](/packages/site-web/guides/toolchain.md#moving-the-pin).
 
