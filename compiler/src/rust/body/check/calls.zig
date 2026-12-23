@@ -814,25 +814,6 @@ fn overloaded(c: anytype, e: Expr) bool {
     return c.ts.tag(t) != .fn_def and c.ts.tag(t) != .fn_ptr;
 }
 
-/// Labels constrain the declaration without changing argument evaluation order.
-fn checkLabels(c: anytype, e: Expr, args: hir.Range(Expr), first: usize) !void {
-    if (comptime !@hasField(@TypeOf(c.*), "given") or !@hasDecl(@TypeOf(c.q.*), "active")) return;
-    const node = c.b.exprs[@backingInt(e)];
-    const labels = if (node == .method) node.method.labels else if (node == .call) node.call.labels else return;
-    if (labels.len == 0) return;
-    const chosen = c.resolution[@backingInt(e)];
-    if (chosen != .item or overloaded(c, e)) return c.fault(e, .call_inputs, .err, .err);
-    const d = chosen.item.def;
-    if (c.q.kind(d) != .fn_ and c.q.kind(d) != .assoc_fn) return c.fault(e, .call_inputs, .err, .err);
-    const params = try c.q.active(d, c.q.node(d).item_fn.params);
-    if (labels.len != args.len or params.len < first + labels.len) return c.fault(e, .call_inputs, .err, .err);
-    for (c.b.list(labels), c.b.list(args), params[first..][0..labels.len]) |label, arg, param| {
-        if (label == .empty) continue;
-        if (@import("../../items/result_regions.zig").parameterName(c.q, d, param) != label)
-            return c.add(.{ .origin = c.b.expr_origins[@backingInt(arg)], .code = .call_inputs, .name = label, .member = true });
-    }
-}
-
 /// The last `hidden` parameters come from the scope of the call.
 fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, skip: struct { receiver: bool = false, implicit: u32 = 0 }, expected: ?T) anyerror!T {
     const s = c.ts.get(try deferProjections(c, e, sig)).sig;
@@ -843,7 +824,6 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, skip: struct { 
     const result = all.len - 1;
     if (result < first + skip.implicit) return c.fault(e, .argument_count, .err, .err);
     const end = result - skip.implicit;
-    try checkLabels(c, e, args, first);
     const inputs = all[first..end];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else if (overloaded(c, e)) .closure_argument_count else .argument_count, .err, .err);

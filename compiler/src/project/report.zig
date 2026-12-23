@@ -573,7 +573,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
                 .undecided_bound, .undecided_projection => return if (one) w.print("several types could satisfy `{s}` here: write the one that is meant", .{l}) else w.writeAll("several types could satisfy a bound here: write the one that is meant"),
                 .undecided_self => return if (one) w.print("nothing says for which type `{s}` is meant: write `<Type as Trait>::name`", .{l}) else w.writeAll("nothing says for which type this trait is meant: write `<Type as Trait>::name`"),
-                .call_inputs => return if (f.field.len != 0) w.print("`{s}` is not the parameter at this position. Use the name in the declaration", .{f.field}) else if (both) w.print("this takes `{s}`, but it is called with `{s}`", .{ l, r }) else w.writeAll("this takes other arguments than it is called with"),
+                .call_inputs => return if (both) w.print("this takes `{s}`, but it is called with `{s}`", .{ l, r }) else w.writeAll("this takes other arguments than it is called with"),
                 .call_arity => return w.writeAll("this takes another number of arguments than it is called with"),
                 .closure_in_itself => return w.writeAll("this closure takes or gives a type that names the closure itself, and such a type has no end"),
                 .closure_kind => return w.writeAll("this closure changes or uses up what it captures, so it cannot be called in the way that is required here"),

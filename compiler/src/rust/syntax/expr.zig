@@ -356,12 +356,6 @@ fn arguments(p: *P) E!t.List {
         const saved = p.setRow(false);
         defer p.row = saved;
         const at = p.at();
-        const named = modes(p) and p.peek(1) == .colon and @backingInt(p.tag()) <= @backingInt(Tag.kw_gen) and
-            @as(@import("lexer.zig").TokenTag, @fromBackingInt(@backingInt(p.tag()))).isAnyKeywordOrIdent();
-        if (named) {
-            _ = p.bump();
-            _ = p.bump();
-        }
         const body = try marked(p, false, 0);
         const arg = if (p.row == true) try p.add(at, .{ .expr_closure = .{
             .binder = .{},
@@ -370,7 +364,7 @@ fn arguments(p: *P) E!t.List {
             .ret = .none,
             .body = body,
         } }) else body;
-        try p.push(if (named) try p.add(at, .{ .expr_attrs = .{ .attrs = .{}, .label = p.opt(at), .value = arg } }) else arg);
+        try p.push(arg);
         if (!p.eat(.comma)) break;
     }
     _ = try p.expect(.r_paren);
