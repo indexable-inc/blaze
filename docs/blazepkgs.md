@@ -52,7 +52,9 @@ For an agent, have the host choose the package and grant flags, then put agent a
 
 ### Limit a library
 
-`blaze run . --caps parser=none --caps dates=clock` asks the compiler to reject a linked function in package `parser` that may use a host service, and lets `dates` use only the clock. Use the Cargo package name, even for a renamed dependency. One limit covers all linked versions. Omitted packages have no individual limit. A limit never adds runtime permissions.
+`blaze run . --caps parser=none --caps dates=clock` asks the compiler to reject a linked function in package `parser` that may use a host service, and lets `dates` use only the clock. Use the Cargo package name, even for a renamed dependency. One limit covers all linked versions. A limit never adds runtime permissions.
+
+`blaze run . --caps-default none --caps dates=clock` applies a ceiling to every linked Rust dependency, including transitive and local path dependencies. Here only `dates` may use the clock. An explicit `--caps` replaces the default for that name in either order. The default excludes the selected binary’s own package, including its library. Use its package name to limit it too. Without a default, only listed packages are checked.
 
 The supported list is `none` or a comma-separated subset of `files,network,clock,environment,process,random`. Blaze follows calls from compiled Rust instances across editions, including calls into other packages. It rejects unmatched names, unknown effects in the selected package, and builds that link custom native libraries. An operation on a file descriptor may count as both files and network.
 

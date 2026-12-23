@@ -113,6 +113,9 @@ Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 - run: blaze test
 ```
 
-It installs the latest release, or the one in `version:`, and keeps the store from one run to the next.
+It installs the latest release or the one in `version:`. On GitHub-hosted runners it caches the
+store by OS, architecture and compiler version. Set `cache: false` to skip this or `cache-scope:`
+to isolate projects. The `cache-hit` output is `true` for an exact match and `false` for a partial
+restore. Self-hosted runners always skip the hosted cache.
 
 Building blaze itself from a checkout: [contributing.md](contributing.md).

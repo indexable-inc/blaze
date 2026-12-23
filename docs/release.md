@@ -48,7 +48,9 @@ by SHA-256.
 The archive does not hold two things that the native compiler needs: the source of the standard library
 (9 MB) and, on macOS, Zig, whose C compiler build scripts use (54 MB). `compiler/src/store/pins.zig` pins
 both by SHA-256, and the first command that needs one fetches it into `~/.blaze`. The library is Rust's
-own with `compiler/library.patch`. After a change to the patch, run this and pin the checksum it prints:
+own with `compiler/library.patch`. After a change to the patch, run this twice. It prints the
+digest for `DIGEST` in the patch and for `library_digest`, then the checksum to pin. `zig build quick` fails while
+the digest is that of another patch:
 
     cd compiler && zig build release -- library library.patch /tmp/native
 

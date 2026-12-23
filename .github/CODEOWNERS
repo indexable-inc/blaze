@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------
 /compiler/ @andrewgazelka
 /tools/lean/ @andrewgazelka
+/crates/blaze-core/lean/ @andrewgazelka
+/crates/blaze-std/lean/ @andrewgazelka
 /.github/workflows/ @andrewgazelka
 /.github/actions/ @andrewgazelka
 /.github/scripts/ @andrewgazelka

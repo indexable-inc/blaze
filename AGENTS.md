@@ -73,7 +73,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Aim for the hardware limit. Read [design hot code](.agents/skills/compiler/SKILL.md#design-hot-code) first: it orders what to try.
 - Pay per item and pipeline. No barrier per crate, no heap allocation per node.
 - Compare the shortest idiomatic program with the best known version. Read the emitted code. Report instructions, cycles, peak memory and an unchanged answer count.
-- Compare kernels with Blood on Apple silicon: `dev pkgbench PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` lists coverage or times pairs. Record both revisions and claim only the named workload.
+- Compare kernels with Blood on Apple silicon: `dev pkgbench [--strict] PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` lists coverage or times pairs. Record both revisions and claim only the named workload. Strict fails on ties, losses or uncovered packages in scope.
 - Drop complexity that gains nothing.
 
 ## Evolve

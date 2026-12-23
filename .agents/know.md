@@ -63,7 +63,8 @@ Exempt crates are listed under `std-allow-rust`, which only shrinks.
 about: library, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
 An edit in `library/` changes only the older compiler. After a change to the patch: new `DIGEST` and `library_digest`,
-then the SHA-256 that `zig build release -- library` (or CI) prints. docs/release.md.
+then the SHA-256. `zig build release -- library library.patch OUT` prints each that is wrong, and `zig build quick`
+fails on a stale digest. docs/release.md.
 
 ## Both of our stds can hand a test its randomness, clock and environment
 about: library/std/src/sys/provider, compiler/library.patch, compiler/src/rust/mono/footprint.zig
