@@ -242,7 +242,6 @@ blaze-inline-vec.opt-level = 2
 blaze-union-find.opt-level = 2
 blaze-static-search.opt-level = 2
 blaze-timer-wheel.opt-level = 2
-blaze-column-codec.opt-level = 2
 blaze-sort.opt-level = 2
 blaze-cond.opt-level = 2
 blaze-format-core.opt-level = 2
@@ -379,7 +378,6 @@ blaze-cli = { path = "packages/cli" }
 blaze-cli-output = { path = "packages/cli-output" }
 blaze-cli-spec = { path = "packages/cli-spec" }
 blaze-collection-check = { path = "packages/collection-check" }
-blaze-column-codec = { path = "packages/column-codec" }
 blaze-columns = { path = "packages/columns" }
 blaze-comptime = { path = "packages/comptime", features = ["protocol"] }
 blaze-cond = { path = "packages/cond" }

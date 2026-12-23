@@ -621,29 +621,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-column-codec"
+name = "blaze-columns"
 version = "0.0.0"
 dependencies = [
- "blaze-benchmark",
  "blaze-collection-check",
+ "blaze-deflate",
  "blaze-hash",
  "blaze-int",
  "blaze-leb128",
  "blaze-own",
  "blaze-sim",
  "blaze-typed-table",
-]
-
-[[package]]
-name = "blaze-columns"
-version = "0.0.0"
-dependencies = [
- "blaze-column-codec",
- "blaze-deflate",
- "blaze-int",
- "blaze-leb128",
- "blaze-own",
- "blaze-sim",
  "rustc_lexer",
 ]
 

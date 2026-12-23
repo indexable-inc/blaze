@@ -13,7 +13,7 @@
 //! loses more than 0.1% to plain rows of 32 bytes and the chooser has nothing to choose.
 
 use blaze_int::Int;
-use blaze_column_codec::Dict;
+use crate::Dict;
 use blaze_own::{Alloc, cap::Vec};
 
 use super::ints::{IntPolicy, IntView, encode_ints};

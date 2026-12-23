@@ -37,6 +37,10 @@ use core::{
 use blaze_int::Int;
 use blaze_own::{AllocFailure, String, Vec};
 
+mod dict;
+pub use dict::Dict;
+#[cfg(test)]
+mod dict_tests;
 pub mod elias_fano;
 pub use elias_fano::{EliasFanoError, EliasFanoView};
 /// Lightweight encodings read in place (packages/columns/columns.md).

@@ -21,9 +21,11 @@ blaze-int.workspace = true
 # `enc::front`: the lengths' LEB128, by its one home.
 blaze-leb128.workspace = true
 # `enc`: the dictionary builder (distinct values in first-use order) its dictionaries are made by.
-blaze-column-codec.workspace = true
+blaze-typed-table.workspace = true
+blaze-hash.workspace = true
 
 [dev-dependencies]
+blaze-collection-check.workspace = true
 # `enc`'s properties and planted-bug controls.
 blaze-sim.workspace = true
 # `testing::heap()` and `TestHeap` for the tests; `Heap::process()` for the cost example.
