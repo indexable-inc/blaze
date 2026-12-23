@@ -150,7 +150,10 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
             var given: [4]u8 = undefined;
             var n: usize = 0;
             inline for (params, 0..) |T, k| switch (T.?) {
-                u5 => {
+                // ROR W takes a five-bit immediate after its two registers.
+                u5 => if (comptime k == 2 and named(name, .{"rorW"})) {
+                    args[k] = if (flag) 31 else 0;
+                } else {
                     args[k] = regs[n];
                     given[n] = regs[n];
                     n += 1;
@@ -248,7 +251,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .extern_addr => try b.externAddr(try m.internExternSym(a, "symbol")),
         .thread_addr => try b.threadAddr(0),
         .global_addr => try b.globalAddr(try m.addGlobal(a, "global", 8)),
-        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, try in.x(), try in.y()),
+        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .smulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, try in.x(), try in.y()),
         .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, try in.x(), try in.y()),
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.binop(op, .u64, try in.x(), try in.y()),
         .fneg => if (!ty.isFloat()) return null else try b.fneg(try in.x()),
@@ -286,7 +289,12 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         },
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
-        .syscall => try b.smulh(try in.p(0), try in.p(1)),
+        .syscall => blk: {
+            // Old caches carried SMULH in the reserved syscall namespace.
+            const id = try b.syscall(0, &.{ try in.p(0), try in.p(1) });
+            b.insts.items(.aux)[id] = ssa.SMULH;
+            break :blk id;
+        },
         .memchr => try b.memchr(try in.p(0), try in.p(1), try in.p(2)),
         .atomic_fence => blk: {
             try b.atomicFence();

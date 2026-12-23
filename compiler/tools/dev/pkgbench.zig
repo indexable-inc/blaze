@@ -229,15 +229,15 @@ fn withFunction(d: *Dev, crates: S, file: S, start: S, driver: S) !S {
 fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
     switch (c) {
         .time => {
-            const time = try standalone(d, crates, "time/src/lib.rs");
+            const time = try standalone(d, crates, "time/src/lib.bl");
             const req = "pub mod req;";
             const start = std.mem.find(u8, time, req) orelse return error.MissingTimeModule;
             return std.mem.concat(d.a, u8, &.{ time[0..start], time[start + req.len ..], "\n", source });
         },
         .proto => {
-            const int = try d.read(try d.path(&.{ crates, "int/src/lib.rs" }));
-            const widen = try d.read(try d.path(&.{ crates, "int/src/widen.rs" }));
-            const leb = try d.read(try d.path(&.{ crates, "leb128/src/lib.rs" }));
+            const int = try d.read(try d.path(&.{ crates, "int/src/lib.bl" }));
+            const widen = try d.read(try d.path(&.{ crates, "int/src/widen.bl" }));
+            const leb = try d.read(try d.path(&.{ crates, "leb128/src/lib.bl" }));
             return std.mem.concat(d.a, u8, &.{
                 "use core::marker::PhantomData;\n",
                 try section(int, "pub struct Cast<", ";\n", .through),
@@ -247,18 +247,18 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
             });
         },
         .ansi => {
-            const ansi = try d.read(try d.path(&.{ crates, "terminal/src/ansi.rs" }));
+            const ansi = try d.read(try d.path(&.{ crates, "terminal/src/ansi.bl" }));
             const scanner = try section(ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub enum EscapeMode", "/// Return `true` if `input` contains any ANSI", .before);
             return std.mem.concat(d.a, u8, &.{ scanner, source });
         },
         .math => {
-            const vec = try d.read(try d.path(&.{ crates, "gpu/src/vec.rs" }));
+            const vec = try d.read(try d.path(&.{ crates, "gpu/src/vec.bl" }));
             const cross = try section(vec, "impl Vec3 {\n    /// Cross product", "\n    }\n", .through);
             return std.mem.concat(d.a, u8, &.{ source, cross, "}\n" });
         },
         .color => {
-            const hex = try d.read(try d.path(&.{ crates, "hex/src/lib.rs" }));
-            const term = try d.read(try d.path(&.{ crates, "term-api/src/lib.rs" }));
+            const hex = try d.read(try d.path(&.{ crates, "hex/src/lib.bl" }));
+            const term = try d.read(try d.path(&.{ crates, "term-api/src/lib.bl" }));
             return std.mem.concat(d.a, u8, &.{
                 "mod blaze_hex {\nuse core::fmt;\n",
                 try section(hex, "#[inline]\n#[must_use]\npub const fn nibble(", "type V16 =", .before),
@@ -268,9 +268,9 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
                 source,
             });
         },
-        .arrow => return withFunction(d, crates, "arrow-ipc/src/read.rs", "fn bitmap(", source),
+        .arrow => return withFunction(d, crates, "arrow-ipc/src/read.bl", "fn bitmap(", source),
         .binfmt => {
-            const mem = try d.read(try d.path(&.{ crates, "mem/src/align.rs" }));
+            const mem = try d.read(try d.path(&.{ crates, "mem/src/align.bl" }));
             return std.mem.concat(d.a, u8, &.{
                 try section(mem, "#[inline(always)]\npub const fn align_up_u64(", "\n}\n", .through),
                 try section(mem, "#[inline(always)]\npub const fn checked_align_up_u64(", "\n}\n", .through),
@@ -278,25 +278,25 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
             });
         },
         .xz => {
-            const lib = try d.read(try d.path(&.{ crates, "deflate/src/checksum.rs" }));
+            const lib = try d.read(try d.path(&.{ crates, "deflate/src/checksum.bl" }));
             const start = std.mem.find(u8, lib, "const TABLES:") orelse return error.MissingSection;
             return std.mem.concat(d.a, u8, &.{ lib[start..], "\n", source });
         },
-        .image => return withFunction(d, crates, "deflate/src/tables.rs", "pub(crate) const fn reverse(", source),
-        .regex => return withFunction(d, crates, "regex/src/nfa.rs", "#[inline]\nfn is_word_byte(", source),
-        .snappy => return withFunction(d, crates, "snappy/src/lib.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
-        .vt => return withFunction(d, crates, "vt/src/kitty/glyph/glossary.rs", "pub fn is_private_use(", source),
+        .image => return withFunction(d, crates, "deflate/src/tables.bl", "pub(crate) const fn reverse(", source),
+        .regex => return withFunction(d, crates, "regex/src/nfa.bl", "#[inline]\nfn is_word_byte(", source),
+        .snappy => return withFunction(d, crates, "snappy/src/lib.bl", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
+        .vt => return withFunction(d, crates, "vt/src/kitty/glyph/glossary.bl", "pub fn is_private_use(", source),
         .lz4 => {
-            const digest = try d.read(try d.path(&.{ crates, "digest/src/lib.rs" }));
+            const digest = try d.read(try d.path(&.{ crates, "digest/src/lib.bl" }));
             const xxh = try section(digest, "const XXH32_P1:", "pub use blaze_zstd::xxh64", .before);
             return std.mem.concat(d.a, u8, &.{ xxh, source });
         },
         .bitmap => {
-            try d.copy(try d.path(&.{ crates, "own/src/bit_col.rs" }), try d.path(&.{ work, "bit_col.rs" }));
+            try d.copy(try d.path(&.{ crates, "own/src/bit_col.bl" }), try d.path(&.{ work, "bit_col.rs" }));
             return source;
         },
         .ratelimit => {
-            try d.write(try d.path(&.{ work, "rate.rs" }), try standalone(d, crates, "rate/src/lib.rs"));
+            try d.write(try d.path(&.{ work, "rate.rs" }), try standalone(d, crates, "rate/src/lib.bl"));
             return source;
         },
     }

@@ -75,7 +75,6 @@ applicable stages work and link the exact Zig test name to its file.
 | [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](/compiler/src/project/commands.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
-| Caching | `#[blaze::cache]` | pending | — |
 | Request handling | `#[blaze::answers_request]` | pending | — |
 | Bounded work | `#[blaze::bounded_turn]` | pending | — |
 | Lock checking | `#[blaze::lock_checked]` | pending | — |

@@ -8,6 +8,46 @@ const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const Memory = @This();
 
+const Base = enum { slot, parameter, unknown };
+
+pub const Access = struct {
+    ptr: Id,
+    offset: u32,
+    width: u8,
+    base: Base,
+
+    pub fn init(f: *const ssa.Function, ptr: Id, offset: u32, width: u8) Access {
+        const base: Base = switch (f.insts.items(.op)[ptr]) {
+            .stack_alloc => if (@as(u64, offset) + width <= f.insts.items(.lhs)[ptr]) .slot else .unknown,
+            .param => .parameter,
+            else => .unknown,
+        };
+        return .{ .ptr = ptr, .offset = offset, .width = width, .base = base };
+    }
+
+    fn end(self: Access) u64 {
+        return @as(u64, self.offset) + self.width;
+    }
+
+    pub fn overlaps(a: Access, b: Access, f: *const ssa.Function) bool {
+        if (a.ptr == b.ptr) return a.offset < b.end() and b.offset < a.end();
+        // An incoming pointer cannot denote storage in this activation.
+
+        if (a.base == .unknown or b.base == .unknown) return true;
+        if (a.base != .parameter or b.base != .parameter) return false;
+        if (f.param_noalias_mask == 0) return true;
+        const i = f.insts.items(.aux)[a.ptr];
+        const j = f.insts.items(.aux)[b.ptr];
+        if (i == j or i >= 32 or j >= 32) return true;
+        const pair = (@as(u32, 1) << @intCast(i)) | (@as(u32, 1) << @intCast(j));
+        return f.param_noalias_mask & pair == 0;
+    }
+
+    pub fn covers(a: Access, b: Access) bool {
+        return a.ptr == b.ptr and a.offset <= b.offset and a.end() >= b.end();
+    }
+};
+
 const Key = struct { block: Id, slot: Id, word: u32 };
 const Word = struct {
     exit: [8]Id = @splat(NONE),
@@ -160,3 +200,48 @@ pub fn sweep(f: *ssa.Function, tracked: Bits, live: ?Bits) bool {
     }
     return changed;
 }
+
+/// At a loop header the entry version survives only if no backedge can
+/// reach it with a new definition. Union all store ranges, including
+/// conditional writes. Opaque effects or a full window lose the proof.
+pub const LoopWrites = struct {
+    defs: [8]Access = undefined,
+    len: usize = 0,
+
+    pub fn collect(f: *const ssa.Function, members: []const u32) ?LoopWrites {
+        var writes = LoopWrites{};
+        const ops = f.insts.items(.op);
+        for (members) |b| {
+            const blk = f.blocks.items[b];
+            for (blk.inst_start + 1..blk.inst_end - 1) |i| {
+                const op = ops[i];
+                if (op == .memchr) return null;
+                if (!op.isSideEffecting()) continue;
+                if (!op.isStore()) return null;
+                const store = f.insts.get(i);
+                const addr = Access.init(f, store.lhs, store.aux, op.accessWidth());
+                if (addr.base == .unknown) return null;
+                for (writes.defs[0..writes.len]) |*old| {
+                    if (old.covers(addr)) break;
+                    if (addr.covers(old.*)) {
+                        old.* = addr;
+                        break;
+                    }
+                } else {
+                    if (writes.len == writes.defs.len) return null;
+                    writes.defs[writes.len] = addr;
+                    writes.len += 1;
+                }
+            }
+        }
+        return writes;
+    }
+
+    pub fn unchanged(writes: *const LoopWrites, f: *const ssa.Function, load: ssa.Inst) bool {
+        if (writes.len == 0) return true;
+        const addr = Access.init(f, load.lhs, load.rhs, load.op.accessWidth());
+        if (addr.base == .unknown) return false;
+        for (writes.defs[0..writes.len]) |def| if (def.overlaps(addr, f)) return false;
+        return true;
+    }
+};

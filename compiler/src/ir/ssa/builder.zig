@@ -317,6 +317,10 @@ pub const SsaBuilder = struct {
         return self.binop(.umulh, .u64, lhs, rhs);
     }
 
+    pub fn smulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.smulh, .u64, lhs, rhs);
+    }
+
     pub fn addsC(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
         return self.binop(.adds_c, .u64, lhs, rhs);
     }
@@ -715,9 +719,6 @@ pub const SsaBuilder = struct {
         });
     }
 
-    pub fn smulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.emitCall(.syscall, SMULH, .u64, &.{ lhs, rhs });
-    }
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         return self.vector(op.vectorOp(), a, b, dest);
     }
