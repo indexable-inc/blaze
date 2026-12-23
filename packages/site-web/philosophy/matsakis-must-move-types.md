@@ -19,7 +19,7 @@ everything can be dropped.
 
 Blaze has this as [`#[blaze::linear]`](/compiler/src/rust/flow/linear.zig), and bstd uses it for tasks, reads
 in flight and files with unsynced writes
-([std](/packages/bstd/std.md#values-that-must-be-finished)).
+([std](/packages/runtime/std.md#values-that-must-be-finished)).
 
 The author worries about growing Rust's type system and proposes opting out of `Drop` in every
 generic bound. Blaze also has to decide how [closures and futures](/compiler/src/rust/flow/linear.md)

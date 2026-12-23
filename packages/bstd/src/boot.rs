@@ -37,7 +37,7 @@ use core::{fmt, marker::PhantomData};
 
 use blaze_own::{FixedString, FixedVec};
 
-use crate::unfinished::Unfinished;
+use blaze_runtime::unfinished::Unfinished;
 
 /// Default environment variable marking a child process that was already detached by
 /// `POSIX_SPAWN_SETSID` daemonization.

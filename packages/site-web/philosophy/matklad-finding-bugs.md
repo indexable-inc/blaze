@@ -19,7 +19,7 @@ building one is part of the work. A bug the fuzzer missed is first a bug in the 
 
 Blaze uses rustc as that second source for the Rust editions, and `packages/sim` has a
 [comparison helper](/packages/sim/src/differ.rs) for pairs of implementations. Vector code
-is [tested against its scalar twin](/packages/bstd/std.md#simd).
+is [tested against its scalar twin](/packages/runtime/std.md#simd).
 
 The author is content with a plain random generator. Blaze records every choice on [one
 tape](/packages/sim/sim.md), so a failing case can be shrunk and replayed exactly.
