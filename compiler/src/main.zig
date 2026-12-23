@@ -120,7 +120,8 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 }
 
 /// One line a command, so that two branches can each add one.
-const help =
+const protocol = @import("cli/session.zig");
+const help = protocol.help ++
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
     "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
     pkgs_usage ++ "\n" ++
@@ -149,17 +150,15 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
-    if (eq(cmd, "check")) {
-        const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
-        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, false);
-        try rows.hint(stderr, json, ci);
-        return status;
+    if (eq(cmd, "session")) {
+        if (args.len == 0) return protocol.run(io, ci, stdout, question);
+        try stdout.writeAll(protocol.help);
+        return if (args.len == 1 and eq(args[0], "--help")) 0 else 1;
     }
+    if (eq(cmd, "check") or eq(cmd, "test") or eq(cmd, "world")) return question(a, io, ci, cmd, args, stdout, stderr, null);
+
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
-    if (eq(cmd, "world")) {
-        const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
-        return commands.world(io, o, stdout, stderr);
-    }
+
     if (eq(cmd, "build")) {
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
         const status = try commands.buildRows(io, o, stderr, &rows);
@@ -182,13 +181,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         if (o.saved) o.loadGrants(a, io, name) catch |err| return diagnose("~/.blaze/grants.bl: {t} for {s}. Check blaze pkgs {s} or use explicit --grant flags.", .{ err, name, name });
         return commands.run(io, o, args[@min(end + 1, args.len)..], stderr);
     }
-    if (eq(cmd, "test")) {
-        const end = beforeArguments(args);
-        const o = try commands.TestOptions.parse(a, args[0..end]) orelse return diagnose("usage: blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
-        const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
-        try rows.hint(stderr, json, ci);
-        return status;
-    }
+
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
     if (eq(cmd, "self")) return @import("cli/self_cmd.zig").command(init, args, stdout);
@@ -285,4 +278,40 @@ test "pkgs: grants remain native and saved permissions require a separate invoca
     const o = (try commands.RunOptions.parse(a, &.{ "ripgrep", "--grant", "stdin", "--grant", "fs=ro:." })).?;
     try std.testing.expect(o.stdin and !o.saved and !o.net);
     try std.testing.expectEqualStrings(".", o.read[0]);
+}
+
+fn usageError(w: *std.Io.Writer, comptime message: Bytes, args: anytype) !u8 {
+    try w.print("blaze: " ++ message ++ "\n", args);
+    return 1;
+}
+
+fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer, state: ?*commands.Persistent) !u8 {
+    if (state) |x| x.enter();
+    defer if (state) |x| x.exit();
+    var json = false;
+    for (args) |arg| {
+        if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
+        if (eq(arg, "--json")) json = true;
+    }
+    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
+    if (eq(cmd, "check")) {
+        const o = checkOptions(args) orelse return usageError(stderr, "usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
+        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, state != null);
+        try rows.hint(stderr, json, ci);
+        return status;
+    }
+    if (eq(cmd, "world")) {
+        const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
+        return commands.world(io, o, stdout, stderr);
+    }
+    if (eq(cmd, "test")) {
+        const end = beforeArguments(args);
+        var o = try commands.TestOptions.parse(a, args[0..end]) orelse return usageError(stderr, "usage: blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
+        o.build.stays = state != null;
+        if (state != null) o.capture = stdout;
+        const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
+        try rows.hint(stderr, json, ci);
+        return status;
+    }
+    return usageError(stderr, "unknown question '{s}'", .{cmd});
 }
