@@ -31,6 +31,7 @@ const closed = [_]S{
     "std::panicking::panic_count::increase",          "std::panicking::panic_count::decrease",            "std::panicking::panic_count::get_count", "std::panicking::panic_count::count_is_zero",
     "std::panicking::panic_count::is_zero_slow_path", "std::panicking::panic_count::finished_panic_hook", "std::panicking::catch_unwind::cleanup",  "std::io::stdio::_print",
     "std::io::stdio::_eprint",                        "std::alloc::rust_oom",                             "std::alloc::default_alloc_error_hook",   "std::process::abort",
+    "std::process::exit",
 };
 
 // Each is answered by sys::world when the whole test can run there.
@@ -113,7 +114,9 @@ const Does = packed struct(u8) {
     /// It asks for a backtrace, which `passed.zig` allows only where the environment turns it off.
     traces: bool = false,
     native_process: bool = false,
-    _: u4 = 0,
+    inode: bool = false,
+    metadata: bool = false,
+    _: u2 = 0,
 
     fn add(x: *Does, y: Does) void {
         x.* = @bitCast(@as(u8, @bitCast(x.*)) | @as(u8, @bitCast(y)));
@@ -137,6 +140,7 @@ const Graph = struct {
     std_: ?u32,
     core: ?u32,
     schedules: bool = false,
+    child: bool = false,
 
     const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, native_process, pre_exec, other_metadata, native_thread };
 
@@ -186,6 +190,9 @@ const Graph = struct {
             defer out.deinit();
             show.path(&out.writer, g.q, d) catch return error.OutOfMemory;
             const text = out.written();
+            // A child receives argv from the test. The harness itself gets
+            // filter flags that may change between runs.
+            if (g.child and std.mem.eql(u8, text, "std::sys::args::unix::args")) break :role .closed;
             for (seams) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
             if (std.mem.eql(u8, text, "std::sys::env::unix::setenv") or std.mem.eql(u8, text, "std::sys::env::unix::unsetenv")) break :role .sets;
             for (closed) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
@@ -197,6 +204,8 @@ const Graph = struct {
                 show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
                 const own = g.q.text(g.q.name(d));
                 if (g.schedules and scheduled(out.written(), own)) break :role .closed;
+                // Debug formatting exposes a descriptor number but does no I/O.
+                if (g.schedules and std.mem.eql(u8, out.written(), "std::os::fd::owned") and std.mem.eql(u8, own, "fmt")) break :role .native_process;
                 if ((std.mem.eql(u8, out.written(), "std::thread::thread") and std.mem.eql(u8, own, "os_id")) or
                     (std.mem.eql(u8, out.written(), "std::sys::thread::unix") and (std.mem.eql(u8, own, "id") or std.mem.eql(u8, own, "into_id")))) break :role .native_thread;
                 // Native identifiers, partial pipe reads and races with
@@ -319,20 +328,18 @@ const Graph = struct {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
         const is = if (owner == Def.none) .ordinary else try g.role(owner);
-        if (is == .closed or is == .traces or is == .sets or is == .native_process) return .{
+        if (is == .closed or is == .traces or is == .sets or is == .native_process or is == .inode or is == .other_metadata) return .{
             .own = keyOf(g.q.text(g.q.name(owner))),
             .edges = &.{},
-            .does = .{ .sets = is == .sets, .traces = is == .traces, .native_process = is == .native_process },
+            .does = .{ .sets = is == .sets, .traces = is == .traces, .native_process = is == .native_process, .inode = is == .inode, .metadata = is == .other_metadata },
         };
         var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .looks, .does = .{ .hooks = is == .hooks } };
         out.outside = switch (is) {
             .file_time => "it reads a file time",
-            .inode => "it reads an inode number",
             .pre_exec => "it runs code between fork and exec",
             .descriptor => "it uses a raw file descriptor or custom open flags",
             .native_thread => "it reads a native thread identifier",
-            .other_metadata => "it reads platform-specific file metadata",
-            .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets, .native_process => null,
+            .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets, .native_process, .inode, .other_metadata => null,
         };
         if (f.machine != null) {
             out.own = @splat(0);
@@ -580,6 +587,7 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     const number = try work.alloc(u32, total);
     var order: std.ArrayList(u32) = .empty;
     if (root.harness == Def.none) {
+        g.child = true;
         // A fresh process has no shared state with the harness. Its main
         // still has to obey the same limits on unrecorded observations.
         const entry = try @import("../items/entry.zig").find(q, root) orelse return error.MissingMain;
@@ -592,7 +600,7 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
                 break;
             }
             for (order.items) |at| {
-                if (g.nodes[at]) |n| if (n.does.native_process) break;
+                if (g.nodes[at]) |n| if (n.does.native_process or n.does.inode or n.does.metadata) break;
             } else {
                 one[0] = .{ .path = "main", .key = key, .fixed = true, .outside = null };
             }
@@ -676,7 +684,11 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     };
     for (out, does) |*t, effect| if (t.outside == null) {
         t.fixed = true;
-        if (effect.native_process) t.outside = "it observes a process identifier or the timing of a child";
+        // Metadata does not interfere with scheduling. Even an inode read
+        // on an error path must not deprive started programs of their world.
+        if (effect.metadata) t.outside = "it reads platform-specific file metadata";
+        if (effect.inode) t.outside = "it reads an inode number";
+        if (effect.native_process) t.outside = "it can observe a native identifier or the timing of a child";
     };
     for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
         if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
