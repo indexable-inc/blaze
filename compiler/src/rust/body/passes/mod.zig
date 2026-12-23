@@ -437,8 +437,10 @@ fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
     if (n != .call) return false;
     const callee = c.ts.get(adjusted(t, n.call.callee));
     if (callee != .fn_def) return false;
-    const shows = c.q.lang(.panic_display) orelse return false;
-    if (callee.fn_def.def != shows) return false;
+    switch (c.q.langOf(callee.fn_def.def) orelse return false) {
+        .panic_display, .begin_panic => {},
+        else => return false,
+    }
     const shown = c.ts.get(c.ts.items(callee.fn_def.args)[0].term());
     return shown != .ref or shown.ref.ty != ty.Term.prim(.str);
 }

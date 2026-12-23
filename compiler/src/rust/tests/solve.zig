@@ -392,12 +392,14 @@ test "rust.body only a default type leaves its projection open, and the attribut
     table.row("#[rustc_do_not_const_check] const fn f()->u8{g()} fn g()->u8{1}", null);
     table.row("const fn f()->u8{g()} fn g()->u8{1}", typed.Code.not_const);
     // A constant panics with a string or with nothing.
-    const shows = " #[lang=\"panic_display\"] #[rustc_do_not_const_check] const fn show<T>(x:&T)->!{loop{}}" ++ decl;
+    const shows = " #[lang=\"panic_display\"] #[rustc_do_not_const_check] const fn show<T>(x:&T)->!{loop{}} #[lang=\"begin_panic\"] #[rustc_do_not_const_check] const fn begin<M>(m:M)->!{loop{}}" ++ decl;
     var more: Table = .{ .after = shows };
     more.row("const fn f(m:&str)->u8{show(&m)}", null);
     more.row("fn f(m:u8)->u8{show(&m)}", null);
     more.row("const fn f(m:u8)->u8{show(&m)}", typed.Code.not_const);
     more.row("const fn f(m:&&str)->u8{show(&m)}", typed.Code.not_const);
+    more.row("const fn f(m:&str)->u8{begin(m)}", null);
+    more.row("const fn f(m:u8)->u8{begin(m)}", typed.Code.not_const);
     table.rows.failed += more.rows.failed;
     try table.end();
 }
@@ -586,6 +588,19 @@ test "rust.body a receiver is known, an intrinsic has no address, and an assigne
         .{ "fn f(x:&dyn Tr){x.bar();x.baz();}", null },
         .{ "fn f(x:&dyn Tr){x.foo();}", .ambiguous_method },
         .{ "fn f(x:&dyn Tr){<dyn Tr>::foo(x);}", .ambiguous_method },
+        .{ "fn f<X:?Sized>(x:&X){*x;}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(){|_:&X|{};}", null },
+        .{ "fn f<X:?Sized>(){|_:X|{};}", .unsatisfied_bound },
+        .{ "fn f(){let c:fn([u8])=|_|{};}", .unsatisfied_bound },
+        .{ "fn f(){|x:&[u8]|->[u8]{loop{}};}", .unsatisfied_bound },
+        .{ "trait G{fn g(&self)->[u8]; fn h(&self)->Self where Self:Sized;} fn f<X:G>(x:&X){let _=x.h(); let _=X::h(x);}", null },
+        .{ "trait G{fn g(&self)->[u8];} fn f(x:&dyn G){let _=x.g();}", .unsized_move },
+        .{ "trait G{fn g(&self)->[u8];} fn f(x:&dyn G){let _=&x.g();}", .unsized_move },
+        .{ "trait G{fn g(&self)->[u8];} fn f(x:&dyn G){x.g();}", .unsatisfied_bound },
+        .{ "trait G{fn g(&self)->[u8];} fn f<X:G>(x:&X){let _=X::g(x);}", .unsatisfied_bound },
+        .{ "trait G{fn g(&self)->[u8];} fn f<X:G>(){X::g;}", .unsatisfied_bound },
+        .{ "fn f(x:fn()->[u8]){let _=x();}", .unsized_move },
+        .{ "fn f(x:fn()->[u8]){x();}", .unsatisfied_bound },
     };
     var table: Table = .{ .after = decl };
     inline for (cases) |case| table.row(case[0], case[1]);
