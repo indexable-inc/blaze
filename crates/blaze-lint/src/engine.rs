@@ -1,10 +1,6 @@
 //! The one pass: an item's own bytes lexed once, each significant token dispatched to the rules
 //! registered for its kind, a block stack and the test attributes tracked on the way, and the
 //! candidates filtered by test code and written out at the end.
-//!
-//! Every rule here is a port of its script under `scripts/src/bin/` with the same matches and
-//! exemptions, read over tokens instead of bytes; where the two read differently, the comment at
-//! the rule says how (docs/plan/design/lints-stage.md lists them all).
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_memchr::{memchr, memrchr};
@@ -7303,8 +7299,7 @@ fn visit_literal(inner: &str, raw: bool, mut emit: impl FnMut(char, usize)) -> O
 
 /// A type name that holds interior state: a cell (`Cell`, `RefCell`, `UnsafeCell`, `OnceCell`,
 /// `LazyCell`), a lock (`Mutex`, `RwLock`, `OnceLock`, `LazyLock`, any `..Lock`), an atomic,
-/// a once or lazy value, a condition variable. scripts/src/bin/ambient/sansio.rs's `statics`
-/// column reads the same names.
+/// a once or lazy value, a condition variable.
 fn stateful(word: &str) -> bool {
     word.starts_with("Atomic")
         || word.ends_with("Cell")

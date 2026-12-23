@@ -1,5 +1,4 @@
-//! The lint tables: rustc's (`rustc.rs`, generated from its source at the pinned commit by
-//! scripts/src/bin/lint_table.rs), blaze's own lints, and Clippy's canonical registry.
+//! The lint tables combine rustc's pinned `rustc.rs`, Blaze's lints and Clippy's registry.
 //!
 //! These are `const`s so that the registry numbers and indexes them as blaze is built; the
 //! lints with their ids are `index::ALL`'s, which is where every `&'static Lint` points.

@@ -97,8 +97,7 @@ pub(crate) fn test_attribute<'a>(
         .then_some(crate::TestBits::ATTR)
 }
 
-/// Pure-syntax scanner for `core::fmt` usage outside `crates/blaze-text/src/adapt*`
-/// (replaces the standalone tokenizer formerly in `scripts/src/bin/fmts.rs`).
+/// Pure-syntax scanner for `core::fmt` usage outside `crates/blaze-text/src/adapt*`.
 pub mod core_fmt {
     use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
     use blaze_own::{Alloc, cap::Vec};
@@ -110,7 +109,7 @@ pub mod core_fmt {
         ["format", "write", "writeln", "format_args", "print", "println", "eprint", "eprintln"];
     const ROOTS: [&str; 3] = ["core", "std", "alloc"];
 
-    /// One of the five `tools/ratchets/fmt.txt` columns.
+    /// One of the five formatting patterns.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(u8)]
     pub enum CoreFmtKind {
@@ -445,7 +444,7 @@ pub mod core_fmt {
 }
 
 /// Pure-syntax scanner for binary magic byte literals (`b"BZ..."`, `b"BLZ..."`, and `const *MAGIC*`
-/// byte string literals) outside `#[cfg(test)]` / `#[test]` items (replaces `scripts/src/bin/magic.rs`).
+/// byte string literals) outside `#[cfg(test)]` / `#[test]` items.
 pub mod magic {
     use blaze_lex::{LiteralKind, TokenKind};
     use blaze_own::{Alloc, cap::Vec};

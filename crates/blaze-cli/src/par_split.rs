@@ -8,7 +8,7 @@
 //! output slices in deterministic order (Rule 25).
 //!
 //! Depth is unrolled statically (`split_d0`..`split_d10`, up to `2^10 = 1024` leaf tasks) with
-//! zero direct self-recursion so `tools/ratchets/recursion.txt` stays flat.
+//! zero direct self-recursion.
 
 use core::convert::Infallible;
 use core::num::NonZeroU32;

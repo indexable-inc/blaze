@@ -20,12 +20,11 @@
 //! What a target has not built is an [`Unbuilt`]: a typed refusal naming the operation and the
 //! target, never another route (rule no-fallback).
 //!
-//! No C library on Linux: blaze-sys references no C-library symbol there (the check is
-//! `scripts/src/bin/sys_imports.rs` over the rlib's undefined symbols, which must be empty).
+//! On Linux the rlib must have no undefined C library symbols.
 //! The vDSO's `clock_gettime` is found from `AT_SYSINFO_EHDR` (`linux::vdso`), kernel code
 //! and not the C library. On macOS the floor is libSystem: Apple keeps no stable system call
 //! numbers and requires calls through libSystem, always dynamically linked, so blaze-sys
-//! declares libSystem's functions itself; the imported set is the ratchet
+//! declares libSystem's functions itself; the imported set is listed in
 //! `tools/ratchets/blaze-sys-libsystem.txt`.
 //!
 //! Is it faster? Not per call: a C wrapper costs a few nanoseconds against a system call's

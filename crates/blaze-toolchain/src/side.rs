@@ -176,7 +176,7 @@ impl fmt::Display for SideError<'_> {
         match self {
             SideError::NoTarget { side, triple } => write!(
                 f,
-                "the toolchain was not cut for `{triple}` ({}): cut it with that target (toolchain_cut's `targets`, or `macro_side` for {MACRO_TRIPLE})",
+                "the toolchain was not cut for `{triple}` ({}): cut it with that target (include the macro side for {MACRO_TRIPLE})",
                 side.as_str()
             ),
             SideError::MissingRole { side, triple, role } => {

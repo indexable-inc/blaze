@@ -19,7 +19,7 @@
 //!   run with, whose readers (vendor/llvm-sys, blaze-build-script `toolchain`) parse them; their
 //!   top-level [`LLVM_VERSION`], [`LLVM_COMMIT`] and [`CLANG_VERSION`] are read here.
 //! - The `*_PATH` constants: each file's path from the repository's root, for messages and for
-//!   the tools that read a checkout's files by path (scripts/src/bin/toolchain_cut.rs).
+//!   the tools that read a checkout's files by path.
 //!
 //! No dependency, so that every crate can take the facts from here: blaze-manifest is below
 //! blaze-toolchain (blaze-toolchain -> blaze-fetch -> blaze-manifest), so the facts cannot live
