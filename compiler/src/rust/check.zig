@@ -289,10 +289,11 @@ const Lane = struct {
 };
 const check = @This();
 
-/// Called now and then while bodies are checked. No question runs then, and of each crate with a checked body, all are.
+/// Called now and then while bodies are checked, with those checked since the last time, which are all that their crates
+/// have. No question runs then.
 pub const Pause = struct {
     of: *anyopaque,
-    call: *const fn (*anyopaque) void,
+    call: *const fn (*anyopaque, []const Def) void,
 
     /// The lanes wait for each other at a pause, which costs little beside this many bodies.
     const bodies_between = 2048;
@@ -545,8 +546,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             const end = if (ask == .body and pause != null) Pause.after(whole, start) else whole.len;
             shared.defs = whole[start..end];
             team.each(shared.defs.len, &shared, func);
+            if (end != whole.len) pause.?.call(pause.?.of, shared.defs);
             start = end;
-            if (start != whole.len) pause.?.call(pause.?.of);
         }
     }
     if (kept) |*k| {

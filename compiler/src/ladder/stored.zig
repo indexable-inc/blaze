@@ -122,7 +122,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         var out: mono.Product = .{ .bytes = root.bytes, .target = try @import("code.zig").convention(target) };
         // As `blaze build` does: check everything, leave memory for the files, then make code. The others check on demand.
         if (i == 1) {
-            var relief: Bodies.Relief = .{ .b = &bodies.?, .backing = backing, .team = team };
+            var relief: Bodies.Relief = try .init(&bodies.?, arena.allocator(), backing, team);
             checked = (try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, null, team, .graph, relief.pause())).status();
             _ = try bodies.?.settle(backing, team);
         }

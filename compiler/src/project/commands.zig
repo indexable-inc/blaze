@@ -192,7 +192,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     };
     const built = now();
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
-    var relief = if (all) |l| if (l.dependencies) |*d| d.relief(backing) else null else null;
+    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null);
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -233,7 +233,7 @@ fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.
     defer p.release();
     const db = try scratch.create(session.Database);
     db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
-    var relief = if (lib) |l| if (l.dependencies) |*d| d.relief(general) else null else null;
+    var relief = if (lib) |l| if (l.dependencies) |*d| try d.relief(a, general) else null else null;
     const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null);
     if (found.status() != 0) try report.write(scratch, w, dir, name, found);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));

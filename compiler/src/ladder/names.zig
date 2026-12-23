@@ -467,7 +467,7 @@ const Lane = struct {
         // What no reader came for goes with it.
         var passing: @import("../fast/passing.zig") = .init(l.scratch.child_allocator);
         defer passing.deinit();
-        db.passing = .{ .a = passing.allocator(), .until = .{ .readers = .{ .judged = judged, .programs = programs } } };
+        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = judged, .programs = programs } } };
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };

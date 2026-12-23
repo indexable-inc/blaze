@@ -238,7 +238,7 @@ pub const Stored = struct {
 
     /// The job of the one instance is done, whoever made that instance and however often.
     pub fn leave(s: *const Stored, passing: anytype) void {
-        if (s.passed and passing.?.last()) s.free(passing.?.a);
+        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
     }
 
     fn free(s: *const Stored, a: A) void {
@@ -328,8 +328,8 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
         .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-            .file => .{ .settles = p.a },
-            .readers => if (!in_const and try once(q, d)) .{ .once = p.a } else .stays,
+            .file => .{ .settles = p.of(d) },
+            .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
         } else .stays, a, .{ .global = ts.global }, q, b, children.items) },
     };
 }
