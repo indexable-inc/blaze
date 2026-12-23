@@ -471,7 +471,6 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
             if ((kind == .expr_2021 or @backingInt(edition) < @backingInt(ids.Edition.rust2024)) and
                 (t == .kw_const or (t == .ident and std.mem.eql(u8, input.word(at), "_")))) break :blk false;
             break :blk (path and beginsExpr(t, edition)) or (ty and !path and t != .question) or isLiteral(t) or switch (t) {
-                .dot => at + 1 < input.tokens.tags.len and tokens.isIdentLike(input.tokens.tags[at + 1]),
                 .l_brace, .minus, .pipe, .pipe_pipe, .lifetime, .dot_dot, .dot_dot_eq, .pound => true,
                 else => false,
             };
