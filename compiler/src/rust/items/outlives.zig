@@ -130,20 +130,21 @@ fn Checker(comptime Q: type) type {
             try c.say(walk.code);
         }
 
-        /// A clause is assumed, but the types it names are not.
+        /// A clause is assumed, but the types it names are not. As in rustc, a whole argument that names a
+        /// lifetime of the clause's binder is passed over: `F: Fn(&u8, Of<T>)` asks nothing of `T`.
         fn clauses(c: *Self, list: []const ty.Pred) anyerror!void {
             for (list) |p| {
                 var walk: Needs = .{ .c = c };
                 switch (c.ts.get(p)) {
                     .is_trait => |x| {
                         for (try c.q.predicates(x.trait)) |need| try walk.declared(need, x.args);
-                        _ = try walk.visit(x.args);
+                        try walk.each(x.args);
                     },
                     .is_projection => |x| {
                         const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
                         const args = try query.front(c.q, c.ts, tr, x.args);
                         for (try c.q.predicates(tr)) |need| try walk.declared(need, args);
-                        _ = try walk.visit(x.args);
+                        try walk.each(x.args);
                         _ = try walk.visit(x.term.term());
                     },
                     .outlives_ty => |x| _ = try walk.visit(x.ty),
@@ -217,6 +218,12 @@ fn Checker(comptime Q: type) type {
                     else => {},
                 }
                 return fold.mapChildren(c.ts, t, w);
+            }
+
+            fn each(w: *Needs, args: ty.List) anyerror!void {
+                for (w.c.ts.items(args)) |arg| if (w.c.ts.flags(arg.term()).outer == 0) {
+                    _ = try w.visit(arg.term());
+                };
             }
 
             /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.

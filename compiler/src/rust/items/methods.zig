@@ -472,6 +472,21 @@ fn Compare(comptime Q: type) type {
                 if (best.* == null or said.bound == ty.Term.re_static or said.bound == p.bound and best.*.? != ty.Term.re_static) best.* = said.bound;
             }
 
+            /// The value of projection `t` that a clause gives. One of an impl would owe what that impl asks.
+            fn valued(p: *Parts, t: ty.Term) anyerror!?ty.Term {
+                const table = p.solver.table;
+                if (p.solver.ts.flags(t).outer != 0) return null;
+                const snap = table.snapshot();
+                const owed = table.owed.items.len;
+                var value = t;
+                if ((try p.solver.normalize(&value)).status == .yes and value != t and table.owed.items.len == owed) {
+                    table.commit(snap);
+                    return value;
+                }
+                table.rollback(snap);
+                return null;
+            }
+
             pub fn visit(p: *Parts, t: ty.Term) anyerror!ty.Term {
                 const ts = p.solver.ts;
                 // A parameter that nothing is known of outlives an open lifetime that nothing else holds.
@@ -493,6 +508,7 @@ fn Compare(comptime Q: type) type {
                             try p.relation.longer(r, p.bound);
                             return t;
                         }
+                        if (try p.valued(t)) |value| return p.visit(value);
                     },
                     // Lifetimes that it binds itself constrain nothing.
                     .fn_ptr => return error.GapTraitOpaque,
