@@ -819,3 +819,30 @@ test "rust.ext_named evaluate arguments in source order and fill omitted paramet
         \\}
     , 4);
 }
+
+test "rust.mono overlapping task loans carry no atomic reference count" {
+    const program = items ++
+        \\struct Input { word: i32 }
+        \\struct Work<'a> { input: &'a Input }
+        \\fn finish(work: Work<'_>) -> i32 { work.input.word }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(word: i32) -> i32 {
+        \\    let input = Input { word };
+        \\    let a = Work { input: &input };
+        \\    let b = Work { input: &input };
+        \\    finish(a) | finish(b)
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    try compile.single(a, program, null, &product);
+    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    try std.testing.expect(view.functions.items.len != 0);
+    for (view.functions.items) |*f| {
+        for (f.insts.items(.op)) |op| {
+            try std.testing.expect(@intFromEnum(op) < @intFromEnum(@TypeOf(op).atomic_load) or
+                @intFromEnum(op) > @intFromEnum(@TypeOf(op).atomic_fence));
+        }
+    }
+}

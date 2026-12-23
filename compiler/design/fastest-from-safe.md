@@ -25,8 +25,8 @@ instructions or a kind of processor, 92 of assembly and 2,405 orders to inline o
 | One buffer grows, one list turns into another | optimizer | the last use hands over its memory |
 | Many small values that end together | both | a block owns them and frees them at once |
 | Hot and cold fields in one row, flags in the spare bits of a pointer | optimizer | nobody sees the layout, so the compiler picks it from the use |
-| Reading while another writes, without a lock | language | the pattern (sequence lock, epochs, one writer) is a sealed type with a proof, and its use is safe |
-| Counts that go up and down for a value that is only lent | optimizer | a lent value is not counted |
+| Reading while another writes, without a lock | package | sealed protocols publish with release and acquire. A sequence lock can copy initialized atomic bytes (relaxed on both sides) and validate before decoding. Discarding a racing plain read cannot make it valid |
+| Counts that go up and down for a value that is only lent | package | a scoped task borrows its input through the join. An owned count may be observable, so never erase it just because the task finishes early |
 | Sums of floats, multiply and add in one step | language | the sum says that its order is free, or how much error is fine |
 | A function that is chosen while it runs | both | compile it for the value that came, see [any function](/compiler/design/call-any-function.md) |
 | Code for secrets has no branch on them | language | `Secret<T>` keeps that down to the last instruction, and the checker looks at the output |
