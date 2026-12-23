@@ -439,6 +439,7 @@ impl<A: Allocator> MachineSplit<A> {
 }
 
 impl<A: Allocator> Drop for MachineSplit<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         self.free_graph();
     }

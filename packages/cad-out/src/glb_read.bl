@@ -1423,8 +1423,11 @@ fn decode_glb<'a>(
         let decoded = guard(decoded, a);
         let (width, height) = (decoded.width, decoded.height);
         image_limits.most_pixels -= u64::from(width) * u64::from(height);
-        let rgba = match decoded.kind {
-            PngKind::Rgba8 => LinearGuard::dismiss(decoded).pixels,
+        match decoded.kind {
+            PngKind::Rgba8 => {
+                let rgba = LinearGuard::dismiss(decoded).pixels;
+                push_loaded(images, LoadedImage { width, height, rgba }, a)?;
+            }
             PngKind::Grey8 => {
                 let size = decoded.pixels.len().checked_mul(4)
                     .ok_or(GlbReadError::InvalidStructure { why: "RGBA image size overflow" })?;
@@ -1432,10 +1435,9 @@ fn decode_glb<'a>(
                 for &g in decoded.pixels.iter() {
                     with alloc = a { expanded.try_extend_from_slice(&[g, g, g, 255]) }?;
                 }
-                LinearGuard::dismiss(expanded)
+                push_loaded(images, LoadedImage { width, height, rgba: LinearGuard::dismiss(expanded) }, a)?;
             }
-        };
-        push_loaded(images, LoadedImage { width, height, rgba }, a)?;
+        }
     }
 
     let textures_json = doc.list(root, "textures")?;

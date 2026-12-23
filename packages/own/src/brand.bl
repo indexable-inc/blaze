@@ -252,6 +252,7 @@ impl<T, F: FnOnce(T)> LinearGuard<T, F> {
     /// Guards `value` with teardown closure `f`, which runs if the guard drops without being
     /// dismissed.
     #[inline]
+    #[blaze::nopanic]
     pub fn new(#[blaze::consumes] value: T, f: F) -> Self {
         Self { value: ManuallyDrop::new(value), f: ManuallyDrop::new(f) }
     }
@@ -262,6 +263,7 @@ impl<T, F: FnOnce(T)> LinearGuard<T, F> {
     /// ordinary drop glue only. Keep captures' destructors nonpanicking when the value needs
     /// contextual teardown.
     #[inline]
+    #[blaze::nopanic]
     pub fn dismiss(#[blaze::consumes] guard: Self) -> T {
         let mut guard = ManuallyDrop::new(guard);
         // SAFETY: consuming the live guard gives exclusive access to its initialized value.
@@ -305,6 +307,7 @@ impl<T, F: FnOnce(T)> Drop for LinearGuard<T, F> {
 /// Linear-preserving counterpart to [`core::mem::replace`]: moves `src` into `dest` and returns
 /// the previous value by value without dropping either.
 #[inline]
+#[blaze::nopanic]
 pub fn replace_linear<T>(#[blaze::consumes] dest: &mut T, #[blaze::consumes] src: T) -> T {
     core::mem::replace(dest, src)
 }

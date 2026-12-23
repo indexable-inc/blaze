@@ -1518,7 +1518,8 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         } else if !self.params_open {
             self.fail(BuildError::LateParam { block: Block(self.current) });
         }
-        let owner = Erased::new(self.tables.allocator());
+        // A copy of the handle: with a borrow of the tables, `fail` below could not run.
+        let owner = Erased::new(self.tables.allocator().clone());
         let mut words = Words::new_in(owner.handle());
         write(&mut words);
         if let Some(error) = words.error {

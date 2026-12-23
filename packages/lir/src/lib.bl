@@ -156,6 +156,7 @@ impl<T> GuardedVec<'_, T> {
     }
 
     #[blaze::consumes]
+    #[blaze::nopanic]
     fn into_inner(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.0, cap::Vec::new())
     }
