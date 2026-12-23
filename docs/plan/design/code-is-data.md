@@ -2,9 +2,25 @@
 status: plan
 summary: "A project as a database that agents query and change through the REPL: items, uses, errors and fixes are rows; a change is a transaction that is checked before it is written; an error offers fixes that the compiler has already tried."
 date: 2026-12-23
-phase: unstarted
+phase: partial
+built: [compiler/src/project/report.zig, compiler/src/project/recheck.zig, compiler/src/rust/names/candidates.zig, compiler/src/project/wrappers.zig, crates/blaze-rows/src/project.rs]
 ---
 # A project is a database
+
+## Today
+
+Native diagnostics and [project queries](../../repl.md#preview-and-write-fixes) share
+fixes for missing names, simple imports, trait methods and some type mismatches.
+A trial checks the affected crate in memory. It records which errors disappeared
+and the first new one. Trials stop at eight per file or 32 per run. Propagating
+with `?` is a choice because it can return early.
+
+The plan combines individually tried edits and shows unselected diagnostics.
+It does not recheck the combination. Writes stage the files, check for stale
+text and attempt rollback on failure. Crash recovery and a check of the
+combined plan remain open. Native compilation and end-to-end trials await verification.
+
+## Target
 
 ```rust
 project.check()                                   // errors, each with the fixes that work
