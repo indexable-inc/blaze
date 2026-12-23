@@ -8,7 +8,7 @@ const graph = @import("rust/package/mod.zig");
 const lock = @import("rust/package/project_lock.zig");
 const Package = @import("rust/package/model.zig").Package;
 
-const manifest = "Project { name: \"example\", .. }";
+const manifest = "name: \"example\"";
 const old = "dep 0.1.0 " ++ @as([64]u8, @splat('0')) ++ "\n";
 
 test "project.bl reads and discovery either finish or report the failure" {
