@@ -34,3 +34,13 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
     const contract = try effects.contract(q, owner, false);
     return range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
 }
+
+/// The declared upper bound, before trusting any unchecked promise.
+pub fn allowance(a: std.mem.Allocator, q: anytype, d: ids.Def) ![]const []const u8 {
+    const limit = try effects.contract(q, d, false);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (std.enums.values(row.Effect)) |e| {
+        if (limit.allowed & row.bit(e) != 0) try names.append(a, row.word(e));
+    }
+    return names.items;
+}

@@ -1061,3 +1061,47 @@ test "rust.world naming parameters edits every call or none" {
     try std.testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
     try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
 }
+
+test "rust.world claims name the premise and leave each unsafe site open" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .inEdition(a,
+        \\#[blaze::requires(x < 100)]
+        \\#[blaze::ensures(|out| *out > x)]
+        \\fn next(x: u32) -> u32 { x + 1 }
+        \\fn same(x: u32) -> u32 { x }
+        \\unsafe fn raw() -> i32 { unsafe { 1 } }
+        \\fn run() -> i32 { 0 }
+    , .blaze2027);
+    const t = std.testing;
+    const claims = (try r.item("crate::next")).get("claims").?.array.items;
+    try t.expectEqual(7, claims.len);
+    try t.expectEqualStrings("requires", claims[0].object.get("kind").?.string);
+    try t.expectEqualStrings("open", claims[0].object.get("state").?.string);
+    try t.expectEqualStrings("proven", claims[1].object.get("state").?.string);
+    try t.expectEqual(0, claims[1].object.get("assumes").?.array.items[0].integer);
+    const scalar = (try r.item("crate::same")).get("claims").?.array.items;
+    try t.expectEqual(5, scalar.len);
+    for (scalar) |c| try t.expectEqualStrings("proven", c.object.get("state").?.string);
+    var sites: usize = 0;
+    for ((try r.item("crate::raw")).get("claims").?.array.items) |c| {
+        if (!std.mem.eql(u8, c.object.get("kind").?.string, "sound")) continue;
+        try t.expectEqualStrings("open", c.object.get("state").?.string);
+        sites += 1;
+    }
+    try t.expectEqual(2, sites);
+}
+
+test "rust.world editing only the helper invalidates a law" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++ "#[blaze::law] fn valid(x: u8) -> bool { ok(x) } fn ok(x:u8)->bool { x != 7 } fn run()->i32 { 0 }";
+    const first = try Run.inEdition(a, src, &.{}, .blaze2027);
+    try std.testing.expect(std.mem.indexOf(u8, first.text, "valid(7)") != null);
+    const changed = try std.mem.replaceOwned(u8, a, src, "x != 7", "x != 9");
+    const again = try Run.inEdition(a, changed, first.left, .blaze2027);
+    try std.testing.expect(std.mem.indexOf(u8, again.text, "valid(9)") != null);
+    try std.testing.expectEqualStrings((try Run.inEdition(a, changed, null, .blaze2027)).text, again.text);
+}

@@ -14,7 +14,7 @@ const stored = @import("../body/stored.zig");
 
 const laws = @import("../../base/laws.zig");
 const data = @import("../body/contracts.zig");
-const Finding = data.Finding;
+pub const Finding = data.Finding;
 const Bound = data.Bound;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const portable = @import("../types/portable.zig");
@@ -763,4 +763,25 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
         }
     }
     return out.items;
+}
+
+/// A total primitive term has no calls, loops or effects. Require scalar
+/// parameters too, since even an unused parameter can run a destructor.
+/// A contract guard itself may call or panic. Leave those bodies open.
+pub fn totalScalar(scratch: A, b: *const h.Body, t: *const Typed) A.Error!bool {
+    if (b.contracts.len != 0 or b.params.len > 8 or t.faults.len != 0) return false;
+    for (b.params) |id| {
+        const i = @backingInt(id);
+        const pat = b.pats[i];
+        if (pat != .bind or pat.bind.sub != .none or Domain.of(t.pat_ty[i]) == null) return false;
+    }
+    const args = try scratch.alloc(Input, b.params.len);
+    for (b.params, args) |id, *arg| {
+        const i = @backingInt(id);
+        arg.* = .{ .local = b.pats[i].bind.local, .domain = Domain.of(t.pat_ty[i]).? };
+    }
+    var model: Model = .{ .args = args, .b = b, .t = t };
+    var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
+    const term = proof.term(b.value, 64) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else return false;
+    return term != null;
 }

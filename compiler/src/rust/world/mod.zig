@@ -17,6 +17,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 pub const version = 1;
+pub const Claim = bodies.Claim;
 
 /// `program` is the name of one, `tests` of the one that runs those of this crate.
 pub const Header = struct { name: S, version: S, edition: S, target: S, program: ?S = null, tests: ?S = null };
@@ -43,6 +44,8 @@ pub const World = struct {
     digests: []const digest.Pair,
     /// By definition, then by place.
     facts: []const bodies.Fact,
+    claims: []const std.ArrayList(Claim),
+    unsafe_count: usize,
     /// By `keep.What`, how many bodies and functions were read, and not taken from an earlier run. Null where nothing is kept.
     made: ?@FieldType(Keep, "made") = null,
 
@@ -52,9 +55,15 @@ pub const World = struct {
         o.* = try .of(a, c, dir, read);
         var uses: Uses = try .of(a, o);
         var kept: ?Keep = if (keeping) |x| try .of(a, undefined, db.symbols, x, &uses) else null;
-        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null);
+        const claims = try a.alloc(std.ArrayList(Claim), o.definitions.len);
+        @memset(claims, .empty);
+        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null, claims);
+        var unsafe_count: usize = 0;
+        for (facts) |f| {
+            if (f.name == .unsafe) unsafe_count += 1;
+        }
         const used = try grouped(a, o, &uses);
-        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .made = if (kept) |*k| k.made else null };
+        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .claims = claims, .unsafe_count = unsafe_count, .made = if (kept) |*k| k.made else null };
     }
 
     /// One proposal covering every direct call in this
@@ -134,7 +143,7 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, x);
         };
-        try to.writeAll(",\"known\":[");
+        try to.print(",\"unsafe_count\":{d},\"known\":[", .{w.unsafe_count});
         for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         try to.writeAll("],\"cfg\":");
         try list(to, try active(a, o.c.options.cfg));
@@ -243,7 +252,9 @@ pub const World = struct {
             }
             for (lost, std.enums.values(Lost)) |yes, why| if (yes) try unread.append(a, .{ .id = x.id, .why = why.text() });
         }
-        try to.writeAll("],\"facts\":[");
+        try to.writeAll("],\"claims\":");
+        try std.json.Stringify.value(w.claims[i].items, .{ .emit_null_optional_fields = false }, to);
+        try to.writeAll(",\"facts\":[");
         for (facts, 0..) |f, k| {
             try to.print("{s}{{\"fact\":\"{t}\",\"at\":", .{ if (k == 0) "" else ",", f.name });
             if (f.at) |at| try to.print("[{d},{d}]", .{ at[0], at[1] }) else try to.writeAll("null");
