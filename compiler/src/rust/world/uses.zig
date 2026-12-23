@@ -21,7 +21,7 @@ const Mark = struct {
     const unknown = std.math.maxInt(u32);
     /// No item: a local, a parameter, a field.
     const nothing = unknown - 1;
-    /// One macro call gave it several meanings.
+    /// The calls of a macro gave it several meanings.
     const several = unknown - 2;
     /// Only the types of a body can say.
     const typed = unknown - 3;
@@ -156,20 +156,26 @@ pub const Uses = struct {
 
     /// The item around a token uses the one that `d` is a part of.
     pub fn target(u: *Uses, b: ids.Buffer, token: u32, d: Def) !void {
-        const c = u.o.c;
-        const at = u.o.owner(b, token);
-        const item = id.itemOf(c, d);
-        if (item == u.o.definitions[at].def) return;
-        try u.all.put(u.a, .{ .owner = at, .hidden = @intFromBool(u.o.hidden(b, token)), .target = item }, {});
+        try u.add(u.o.owner(b, token), u.o.hidden(b, token), d);
+    }
+
+    pub fn add(u: *Uses, owner: u32, hidden: bool, d: Def) !void {
+        const item = id.itemOf(u.o.c, d);
+        if (item == u.o.definitions[owner].def) return;
+        try u.all.put(u.a, .{ .owner = owner, .hidden = @intFromBool(hidden), .target = item }, {});
     }
 
     /// Null: it names no item.
     pub fn word(u: *Uses, b: ids.Buffer, token: u32, d: ?Def) !void {
-        const at = u.identifier(b, token) orelse return;
-        const mark = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
+        try u.mark(u.identifier(b, token) orelse return, d);
+    }
+
+    /// `word` for one that a person wrote.
+    pub fn mark(u: *Uses, at: ids.Span, d: ?Def) !void {
+        const says = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
         const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
         if (slot.* == Mark.off) return;
-        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == mark) mark else Mark.several;
+        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == says) says else Mark.several;
     }
 
     fn later(u: *Uses, b: ids.Buffer, token: u32) void {
@@ -187,17 +193,28 @@ pub const Uses = struct {
         return e.value_ptr.*;
     }
 
-    fn identifier(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
-        return if (tokens.isIdentLike(u.o.c.view(b).tokens.tags[token])) u.source(b, token) else null;
+    pub fn identifier(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
+        return if (tokens.isIdentLike(u.o.c.view(b).tokens.tags[token])) u.written(b, token) else null;
     }
 
-    /// Where a person wrote the token. Null for what a macro added.
+    /// Where a person wrote the token for the item that has it. Null for what a macro added.
     pub fn source(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
+        return u.from(b, token, false);
+    }
+
+    /// `source`, or the place in the body of a macro of this crate.
+    pub fn written(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
+        return u.from(b, token, true);
+    }
+
+    fn from(u: *const Uses, b: ids.Buffer, token: u32, macros: bool) ?ids.Span {
         const c = u.o.c;
         var at: ids.Span = .{ .buffer = b, .token = token };
         while (!u.o.isSource(at.buffer)) {
             const o = c.view(at.buffer).origin(at.token);
-            if (o.context != .root or @backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
+            // The buffers of another crate have numbers of their own.
+            if (o.context != .root and !(macros and c.contexts.items[@backingInt(o.context) - 1].macro.owner() == c.options.id)) return null;
+            if (@backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
             at = o.span;
         }
         // A macro can give its own word the place of another one.

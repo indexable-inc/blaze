@@ -240,8 +240,7 @@ pub fn Database(comptime Names: type) type {
             const Q = @This();
             const keeps_worker: Keeps = .{
                 // `Queue` in `mono/mod.zig` names those of `evaluator`.
-                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent" },
-                .unkept = &.{"holding"},
+                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent", "holding" },
                 .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_scratch", "cycles", "reads", "trail", "heard", "why" },
             };
             comptime {
@@ -636,6 +635,15 @@ pub fn Database(comptime Names: type) type {
                     q.db.indexed = true;
                 }
                 if (q.db.index.unplaced.items.len != 0) return error.Reported;
+            }
+            /// Indexes all crates again where a check left out those that a wrong name keeps it from asking. No other
+            /// worker may be at work.
+            pub fn buildWholeIndex(q: *Q) Error!void {
+                for (q.db.crates[if (q.db.base) |b| b.crates.len else 0..]) |c| if (c.faults().len != 0) {
+                    q.db.indexed = false;
+                    break;
+                };
+                return q.buildIndex();
             }
             /// The impls that the source of crate `home` can rely on; null for all. What is wrong with an impl of a
             /// crate above says nothing about the ones below it, so nobody gets to ask it anything.
