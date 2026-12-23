@@ -492,6 +492,10 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const pair_slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(plan.slot(), 16) else ssa.NONE;
     if (pair_slot != ssa.NONE) try out.push(b, try floats.bits(b, pair_slot, plan.params[0]));
     var cursor = if (plan.c) |p| p.start else null;
+    const bounds = for (opts.returns) |r| {
+        if (r.callee == t and method == null and !is_c) break r.bounds;
+    } else &.{};
+    var held: [8]values.Value = @splat(.none);
     for (operands, 0..) |op, i| {
         if (i == fixed) cursor.?.variadic();
         const whole = if (i < fixed) types[i].term() else try c.operandType(op);
@@ -500,7 +504,11 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.push(b, (try virtual.receiver(c, method.?, op)).lo);
         } else if (is_c) {
             try out.cArgument(c, &cursor.?, item, try carried(c, op, whole, item));
-        } else switch (try carried(c, op, whole, item)) {
+        } else switch (value: {
+            const value = try carried(c, op, whole, item);
+            if (i < held.len) held[i] = value;
+            break :value value;
+        }) {
             .none => {},
             .word => |v| try out.push(b, v),
             .memory => |v| try out.push(b, try floats.bits(b, v, .u64)),
@@ -534,8 +542,33 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else v;
         try dest.put(c, bits);
+        if (target != null) for (bounds) |bound| try know(c, dest.t, bits, bound, types[0..fixed], &held);
     }
     if (target) |to| try b.jump(to) else try b.trap();
+}
+
+/// Tells the optimizer one thing that the callee's body proves of its result.
+fn know(c: *Context, t: ty.Ty, result: V, bound: @import("../body/contracts.zig").Bound, types: []const ty.Arg, held: []const values.Value) !void {
+    const int = Integer.of(c.ts, t) catch return;
+    // Registers hold a signed number zero extended.
+    if (int.signed or int.bits > 64) return;
+    const b = c.b;
+    const other = if (bound.input) |i| other: {
+        if (i >= held.len or i >= types.len) return;
+        if (bound.length) break :other if (held[i] == .pair) held[i].pair.hi else return;
+        break :other if (types[i].term() == t and held[i] == .word) held[i].word else return;
+    } else try b.constU64(std.math.cast(u64, bound.number) orelse return);
+    const holds = switch (bound.op) {
+        .eq => try b.cmp(.cmp_eq, result, other),
+        .lt => try b.cmp(.cmp_ult, result, other),
+        .le => try b.cmp(.cmp_ule, result, other),
+        .gt => try b.cmp(.cmp_ult, other, result),
+        .ge => try b.cmp(.cmp_ule, other, result),
+        else => return,
+    };
+    const next = try b.createBlock();
+    try b.branch(holds, next, try c.never());
+    b.switchToBlock(next);
 }
 
 /// Whether a call passes the address of the value, not its bits.

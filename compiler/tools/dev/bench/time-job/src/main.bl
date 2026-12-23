@@ -1,0 +1,16 @@
+//! RFC 3339 times, one per line, each written again in UTC.
+use std::fmt::Write;
+
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: time FILE")?;
+    let text = std::fs::read_to_string(move name)?;
+    let mut out = String::new();
+    for line in text.lines() {
+        let utc = time::DateTime::parse_rfc3339(line)?.to_utc().ok_or("a time out of range")?;
+        writeln!(out, "{utc}")?;
+    }
+    std::io::Write::write_all(mut std::io::stdout(), out.as_bytes())?;
+    Ok(())
+}

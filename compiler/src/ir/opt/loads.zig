@@ -155,8 +155,12 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
 /// The code for an address that the loader puts into data. The functions of a vtable are kept by whoever names it.
 fn place(p: ssa.DataPointer) ?ssa.Inst {
     if (p.tables.len != 0) return null;
-    // Behind the end of its object. As an instruction it would name what comes next, and `reach.zig` moves the two apart.
-    if (p.object != ssa.NONE and p.len == 0) return null;
+    // Behind the end of its object, or nobody said. As an instruction it would name what comes next: `reach.zig` could
+    // then drop the object, and `settled.zig` miss a write to it.
+    switch (p.target) {
+        .rodata, .global => |at| if (p.len == 0 and p.object != at) return null,
+        .function, .external => {},
+    }
     return switch (p.target) {
         .rodata => |at| .{ .op = .str_ptr, .ty = .ptr, .lhs = at, .rhs = p.len },
         .global => |at| .{ .op = .global_addr, .ty = .ptr, .lhs = at },

@@ -39,6 +39,27 @@ pub fn rebuildPreds(a: A, f: *Function) !void {
     }
 }
 
+/// Takes out each branch that only says what the front end proved. Nothing else reads a proof after this.
+pub fn trust(a: A, f: *Function) !bool {
+    var changed = false;
+    for (f.blocks.items) |b| {
+        const t = f.insts.get(b.inst_end - 1);
+        if (t.op != .branch) continue;
+        const to = if (away(f, t.aux)) t.rhs else if (away(f, t.rhs)) t.aux else continue;
+        f.insts.set(b.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = to });
+        changed = true;
+    }
+    if (changed) try rebuildPreds(a, f);
+    return changed;
+}
+
+fn away(f: *const Function, id: u32) bool {
+    const b = f.blocks.items[id];
+    if (b.inst_end != b.inst_start + 2) return false;
+    const t = f.insts.get(b.inst_end - 1);
+    return t.op == .trap and t.aux == ssa.proved_away;
+}
+
 fn fold(f: *const Function, t: Inst) Inst {
     if (t.op != .branch) return t;
     if (t.rhs == t.aux) return .{ .op = .jump, .ty = .void, .aux = t.aux };
@@ -281,4 +302,82 @@ pub fn distributeDispatch(a: A, f: *Function) !bool {
         return simplify(a, f, a, null);
     }
     return false;
+}
+
+/// Two blocks that differ in nothing but the mark of the trap: behind `proof` one that the front end proved is never
+/// entered, behind `check` one that stops the program.
+fn twoTraps(a: A, name: []const u8, order: [2]enum { proof, check }) !Function {
+    var b = try ssa.SsaBuilder.init(a, name, &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const index = try b.param(0);
+    for (order) |kind| {
+        const inside = try b.createBlock();
+        const outside = try b.createBlock();
+        const length = try b.param(if (kind == .proof) 2 else 1);
+        try b.branch(try b.cmp(.cmp_ult, index, length), inside, outside);
+        b.switchToBlock(outside);
+        if (kind == .proof) try b.never() else try b.trap();
+        b.switchToBlock(inside);
+    }
+    try b.ret(try b.add(index, index));
+    return b.finish();
+}
+
+/// What the function gives for an index, and null when it stops the program.
+fn result(a: A, m: *const ssa.Module, id: ssa.FnId, args: [3]u64) !?u64 {
+    var i = ssa.Interp.init(a, m, .{ .fuel = 100 });
+    var values: [3]ssa.Interp.Value = undefined;
+    for (&values, args) |*v, x| v.* = .{ .word = x };
+    const v = i.call(id, &values) catch |err| return if (err == error.Trap) null else err;
+    return try v.bits();
+}
+
+test "a check stays beside a proof with an equal block, and still stops the program" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |whole| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try twoTraps(a, "proof first", .{ .proof, .check }));
+        _ = try m.addFunction(a, try twoTraps(a, "check first", .{ .check, .proof }));
+        if (whole) {
+            _ = try @import("driver.zig").optimizeModule(a, &m);
+        } else for (m.functions.items) |*f| {
+            const traps = std.mem.countScalar(ssa.Op, f.insts.items(.op), .trap);
+            try t.expectEqual(2, traps);
+            try t.expect(try trust(a, f));
+        }
+        try ssa.validateModule(a, &m);
+        for (m.functions.items, 0..) |*f, id| {
+            // Only the check is left, and it is the one that stops: 5 is behind the length but inside the proof.
+            try t.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+            try t.expectEqual(6, try result(a, &m, @intCast(id), .{ 3, 4, 9 }));
+            try t.expectEqual(null, try result(a, &m, @intCast(id), .{ 5, 4, 9 }));
+        }
+    }
+}
+
+test "functions that differ only in the mark of a trap stay two" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    for ([_]bool{ false, true, false }) |proved| {
+        var b = try ssa.SsaBuilder.init(a, "trap", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const inside = try b.createBlock();
+        const outside = try b.createBlock();
+        const x = try b.param(0);
+        try b.branch(x, inside, outside);
+        b.switchToBlock(outside);
+        if (proved) try b.never() else try b.trap();
+        b.switchToBlock(inside);
+        try b.ret(x);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    const folded = try @import("poly_dedup.zig").deduplicateModule(a, &m, .{});
+    defer folded.deinit(a);
+    try t.expectEqualSlices(ssa.FnId, &.{ 0, 1, 0 }, folded.aliases);
 }

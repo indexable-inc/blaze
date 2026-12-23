@@ -248,6 +248,29 @@ test "rust.ext_safe arithmetic that may overflow keeps its check unless the func
         .{ "fn f(a: u8, b: u8) -> u8 / {} { if a < 100 && b < 100 { a + b } else { 0 } }", null },
         .{ "fn f(n: usize) / {} { let mut i = 0; while i < n { i += 1; } }", null },
     });
+    // What a reference leads to is never larger than `isize::MAX` bytes. A raw pointer says nothing, no more do
+    // elements without a size or of a type that the caller picks.
+    try each(.blaze2027, &.{
+        .{ "fn f(s: &[u8]) -> usize / {} { s.len() * 2 + 1 }", null },
+        .{ "fn f(s: &[u8], t: &[u8]) -> usize / {} { s.len() + t.len() }", null },
+        .{ "fn f(s: &[u32]) -> usize / {} { s.len() * 8 }", null },
+        .{ "fn f(s: &[(u32, u64)]) -> usize / {} { s.len() * 24 }", null },
+        .{ "type Pair(a: u64, b: &'static u8) fn f(s: &[Pair]) -> usize / {} { s.len() * 32 }", null },
+        .{ "fn f(s: &[u8]) -> usize / {} { s.len() * 3 }", may },
+        .{ "fn f(s: &[u32]) -> usize / {} { s.len() * 9 }", may },
+        .{ "fn f(s: &[()]) -> usize / {} { s.len() + 1 }", may },
+        .{ "fn f<T>(s: &[T]) -> usize / {} { s.len() + 1 }", may },
+        .{ "type Odd<T>(a: T, b: ()) fn f(s: &[Odd<u64>]) -> usize / {} { s.len() + 1 }", may },
+    });
+    // The cast of an enum whose variants count from zero is below their number.
+    const outside = "index_may_be_outside";
+    try each(.blaze2027, &.{
+        .{ "type Plain { A | B | C } fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", null },
+        .{ "type Plain { A | B | C } fn f(k: Plain) -> u8 / {} { k as u8 + 253 }", null },
+        .{ "type Plain { A | B | C } fn f(k: Plain, t: &[u8; 2]) -> u8 / {} { t[k as usize] }", outside },
+        .{ "type Plain { A | B | C } fn f(k: Plain) -> u8 / {} { k as u8 + 254 }", may },
+        .{ "type Plain { A = 1 | B = 2 | C = 3 } fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", outside },
+    });
     // No value fits, so a row makes no difference.
     const never = [_][]const u8{
         "fn f() -> u8 { 255 + 1 }",
@@ -407,7 +430,7 @@ fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
     try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
-    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt/driver.zig").optimizeFunc(a, f);
+    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt.zig").optimizeFunc(a, f);
     var code = try @import("../code/native_test.zig").publish(a, &out.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, out.entry);

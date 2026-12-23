@@ -2,6 +2,7 @@
 comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/call_graph.zig");
+    _ = @import("ir/opt/cfg.zig");
     _ = @import("ir/opt/divide.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/facts.zig");

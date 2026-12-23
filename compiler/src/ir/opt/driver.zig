@@ -189,24 +189,28 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (try cfg.distributeDispatch(allocator, f)) changes[i] = true;
     };
     try Trace.capture(module, "dispatch");
-    // Charge stack space to the final caller, after all inlining. What stands for a division comes last, when no
-    // pass wants to read the division any more.
-    var divides = false;
+    // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
+    // now. What stands for a division comes last, when no pass wants to read the division any more.
+    var again = false;
     for (module.functions.items, 0..) |*f, i| {
         if (runs(.local_slots)) sroa.promoteLocal(f, module.functions.items);
         _ = pipeline.forget(f);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
+        if (runs(.proofs) and try cfg.trust(allocator, f)) {
+            changes[i] = true;
+            again = true;
+        }
         if (runs(.heap_layout) and try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
         for (f.insts.items(.op)) |op| switch (op) {
             .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
                 changes[i] = true;
-                divides = true;
+                again = true;
                 break;
             },
             else => {},
         };
     }
-    if (pending == null and divides) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .layout = opts.hot_cold_layout }));
+    if (pending == null and again) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .layout = opts.hot_cold_layout }));
     return total;
 }

@@ -324,3 +324,43 @@ test "a sum of tested bytes cannot overflow in a loop that ends when its counter
         try t.expectEqual(case.step == 2 or !case.guarded, std.mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null);
     }
 }
+
+test "the arms of a match test the length once and load the element once" {
+    const t = std.testing;
+    // `match s { [b'"', ..] => 0, [b'\\\\', ..] => 1, [b':', ..] => 2, _ => 3 }`, one arm after the other. In the
+    // others the second arm asks for two elements, or a call between the arms may write the bytes.
+    for ([_]enum { same, longer, written }{ .same, .longer, .written }, [_]usize{ 1, 2, 3 }, [_]usize{ 1, 1, 3 }) |kind, lengths, loads| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "arms", &.{ .ptr, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const bytes = try b.param(0);
+        const len = try b.param(1);
+        for ("\"\\:", 0..) |c, arm| {
+            const element = try b.createBlock();
+            const taken = try b.createBlock();
+            const next = try b.createBlock();
+            const least = try b.constU64(if (kind == .longer and arm == 1) 2 else 1);
+            try b.branch(try b.cmp(.cmp_ule, least, len), element, next);
+            b.switchToBlock(element);
+            try b.branch(try b.cmp(.cmp_eq, try b.load8(bytes, 0), try b.constU64(c)), taken, next);
+            b.switchToBlock(taken);
+            try b.ret(try b.constU64(arm));
+            b.switchToBlock(next);
+            if (kind == .written) _ = try b.call(0, .u64, &.{bytes});
+        }
+        try b.ret(try b.constU64(3));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        var tests: usize = 0;
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            if (x.op.isCompare() and (x.lhs == len or x.rhs == len)) tests += 1;
+        }
+        try t.expectEqual(loads, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load8));
+        // A call is not copied, so whoever comes past it asks again.
+        try t.expectEqual(lengths, tests);
+    }
+}

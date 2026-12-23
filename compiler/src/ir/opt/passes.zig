@@ -33,6 +33,8 @@ pub const Pass = enum {
     dispatch,
     local_slots,
     heap_layout,
+    /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
+    proofs,
     // A function that is about to be emitted.
     reductions,
     byte_search,
