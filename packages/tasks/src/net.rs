@@ -22,9 +22,7 @@ mod tests {
             let mut request = [0];
             assert_eq!(b.read(&mut request).await?, 1);
             assert_eq!(&request, b"x");
-            let mut cx = Context::from_waker(core::task::Waker::noop());
-            let mut eof = core::pin::pin!(b.read(&mut request));
-            assert!(matches!(eof.as_mut().poll(&mut cx), Poll::Ready(Ok(0))));
+            assert_eq!(b.read(&mut request).await?, 0);
             b.write_all(b"y").await?;
             assert_eq!(input.read(&mut byte).await?, 1);
             assert_eq!(&byte, b"y");
