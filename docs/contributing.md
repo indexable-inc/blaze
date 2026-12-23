@@ -275,7 +275,7 @@ yet); `blaze test` takes the `-p` list.
   back to the agent that wrote the code while it still has it in mind. `"dependents": false`
   checks the touched packages alone, for a first answer; the dependents follow.
 - A change to a file every package's check reads (the root manifest, the lock file,
-  `.rustfmt.toml`, the pinned toolchain) is the workspace's: the script prints `--workspace`,
+  the pinned toolchain) is the workspace's: the script prints `--workspace`,
   which `blaze test` does not take; run `blaze test` alone then.
 - The gate's workspace check does the same first, so a pull request's first compile error
   comes in minutes ([harness.md](harness.md#ci)).
