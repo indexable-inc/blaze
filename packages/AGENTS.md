@@ -37,6 +37,7 @@ A package is one idea that others can use. Unused code costs a program nothing, 
 - **The core takes no side.** It does no input or output, takes its allocator, and knows nothing of its first user. The part that talks to files or the network is another package.
 - **One engine for one job.** If two packages solve the same problem, make one good enough for both and delete the other in the same change.
 - **A folder groups, a name identifies.** Packages move to `packages/AREA/NAME` ([areas](/packages/where-we-are-going.md#areas)). The name is unique in the whole repository and never contains the area. Code says `http`, never `net/http`, so a move breaks nobody.
+- **Test cryptography before it lands.** Everything else may land first and be corrected after. A change that reaches `tls`, a cipher, a hash, a signature or a random source passes the tests of those packages first, even if it only moves code. Nobody outside has reviewed them: say so where a program relies on them.
 - **No `util`, `common` or `helpers`.** If you cannot name the idea, it is not a package yet.
 
 ## Write or adopt, never depend

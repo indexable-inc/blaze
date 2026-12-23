@@ -719,7 +719,7 @@ where
 /// it, never `std::env`. A test entry hands its errors to no one, so a failure panics naming it.
 fn entry_env() -> crate::env::Env {
     match crate::rt::process_start() {
-        Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None),
+        Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::env::Plant::None),
         Err(why) => panic!("runtime::test: {why}"),
     }
 }
@@ -919,7 +919,7 @@ where
         Err(why) => could_not(test, &why, alloc),
     };
     for file in laid.iter() {
-        let path = match crate::path::Path::new(file.name.as_str()) {
+        let path = match blaze_path::Path::new(file.name.as_str()) {
             Ok(path) => path,
             Err(why) => could_not(test, &why, alloc),
         };

@@ -13,7 +13,7 @@ use blaze_sim::{Config, Tape};
 use super::{check, control, path, root};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{File, FsKind, FsOp, ReadWrite, Unsynced},
     io::{Io, Limits, SimWorld},
 };

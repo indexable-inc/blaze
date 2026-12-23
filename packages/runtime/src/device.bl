@@ -24,8 +24,9 @@ use core::fmt;
 use blaze_mem::Frame;
 
 use blaze_name::{DeviceName, ServiceName};
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    narrow::Plant,
     cx::Cx,
     hosted::{self, Refused, SimHost},
     io::Io,
@@ -157,7 +158,7 @@ impl Camera {
 
     /// Only the camera `device`, if this reaches it already.
     pub fn only(&self, device: &DeviceName) -> Camera {
-        Camera { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        Camera { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// One frame from the camera `device`, added to `into`; how many bytes.
@@ -190,7 +191,7 @@ impl Screen {
 
     /// Only `target`, if this captures it already.
     pub fn only(&self, target: &Target) -> Screen {
-        Screen { io: self.io.clone(), allowed: self.allowed.one(target, self.io.plant()) }
+        Screen { io: self.io.clone(), allowed: self.allowed.one(target, self.io.control()) }
     }
 
     /// What `target` shows now, added to `into`; how many bytes.
@@ -266,9 +267,9 @@ impl Location {
 
     /// No finer than `precision`, and no finer than this is already.
     pub fn coarser(&self, precision: Precision) -> Location {
-        let precision = match self.io.plant() {
+        let precision = match self.io.control() {
             Plant::OnlyWidens => precision,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.precision.max(precision),
+            Plant::None => self.precision.max(precision),
         };
         Location { io: self.io.clone(), precision }
     }
@@ -307,7 +308,7 @@ impl Bluetooth {
     pub fn only(&self, device: &DeviceName) -> Bluetooth {
         Bluetooth {
             io: self.io.clone(),
-            devices: self.devices.one(device, self.io.plant()),
+            devices: self.devices.one(device, self.io.control()),
             // clone: authority held, kept: a refcount.
             services: self.services.clone(),
         }
@@ -319,7 +320,7 @@ impl Bluetooth {
             io: self.io.clone(),
             // clone: authority held, kept: a refcount.
             devices: self.devices.clone(),
-            services: self.services.one(service, self.io.plant()),
+            services: self.services.one(service, self.io.control()),
         }
     }
 
@@ -376,7 +377,7 @@ impl Usb {
 
     /// Only the device `device`, if this reaches it already.
     pub fn only(&self, device: &DeviceName) -> Self {
-        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// What the device `device` sent, added to `into`; how many bytes.
@@ -405,7 +406,7 @@ impl Serial {
 
     /// Only the device `device`, if this reaches it already.
     pub fn only(&self, device: &DeviceName) -> Self {
-        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// What the device `device` sent, added to `into`; how many bytes.
@@ -438,13 +439,13 @@ impl Clipboard {
 
     /// Reads only, if this reads already.
     pub fn read_only(&self) -> Clipboard {
-        let reads = self.reads || self.io.plant() == Plant::OnlyWidens;
+        let reads = self.reads || self.io.control::<Plant>() == Plant::OnlyWidens;
         Clipboard { io: self.io.clone(), reads, writes: false }
     }
 
     /// Writes only, if this writes already.
     pub fn write_only(&self) -> Clipboard {
-        let writes = self.writes || self.io.plant() == Plant::OnlyWidens;
+        let writes = self.writes || self.io.control::<Plant>() == Plant::OnlyWidens;
         Clipboard { io: self.io.clone(), reads: false, writes }
     }
 

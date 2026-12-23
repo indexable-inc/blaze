@@ -1,4 +1,4 @@
-//! The one native [`Port`] of [`Level::Inputs`](super::Level::Inputs): a child started through
+//! The one native [`Port`] of [`Level::Inputs`](blaze_sandbox_plan::Level::Inputs): a child started through
 //! runtime's [`Spawner`] (blaze-core's one linked start), its pipes read by deadline, its group
 //! killed through blaze-sys. What differs per OS is only how the child is confined at its
 //! start ([`Confiner`]) and whether its use can be read while it runs:
@@ -15,7 +15,8 @@ use core::time::Duration;
 use blaze_core::wait::Deadline;
 use blaze_own::Alloc;
 
-use super::{Capture, Event, Fault, HermeticSpec, Port, StartView, Stream, Usage};
+use blaze_sandbox_plan::{Capture, Event, Fault, HermeticSpec, Stream, Usage};
+use super::{Port, StartView};
 use crate::{
     clock::Clock,
     cx::Cx,
@@ -47,7 +48,7 @@ pub(super) trait Confiner {
 
 /// The child's streams as the spec captures them: a pipe for what is kept, `/dev/null` else;
 /// never an inherited one.
-pub(super) fn streams_of(spec: &HermeticSpec<'_>) -> Streams {
+pub(super) fn streams_of(spec: &HermeticSpec<'_, super::VerifiedExec>) -> Streams {
     let output = |capture| match capture {
         Capture::Null => Output::Null,
         Capture::Keep { .. } => Output::Pipe,
@@ -103,7 +104,7 @@ impl<'s, 'a, C: Confiner> NativePort<'s, 'a, C> {
     }
 
     fn pid(&self) -> Result<i32, Fault> {
-        let child = self.run.as_ref().ok_or(Fault::Machine { state: super::State::Running, event: "no child" })?;
+        let child = self.run.as_ref().ok_or(Fault::Machine { state: blaze_sandbox_plan::State::Running, event: "no child" })?;
         match i32::try_from(child.id().0) {
             Ok(pid) if pid > 0 => Ok(pid),
             Ok(_) | Err(_) => Err(Fault::Host { call: "invalid child process group", code: 22 }),

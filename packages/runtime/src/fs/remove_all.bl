@@ -25,10 +25,10 @@ use core::convert::Infallible;
 use blaze_mem::Frame;
 
 use super::{Dir, Durable, EntryKind, FsError, FsKind, FsOp, ReadWrite, Unsynced, WalkError, WalkLimits};
+use blaze_stop::Stopped;
+use blaze_path::{Path, PathError};
 use crate::{
-    Stopped,
     cx::Cx,
-    path::{Path, PathError},
 };
 
 /// What [`Dir::remove_dir_all`] takes besides the folder.

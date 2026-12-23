@@ -157,9 +157,14 @@ uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return
   to end the linear fields of an unmarked owner without `DropWith`, including
   on error exits. This is trusted. Type arguments and `must_handle` errors
   keep their obligations. Overwriting a field bypasses the destructor.
-- [`#[blaze::consumes]` on a field](tests/linear_library.zig) says that the owner of
-  the type ends what is put there: the value is owed by nobody until it is moved
-  out again. This is trusted. `ManuallyDrop` in the standard library is written so.
+- [`#[blaze::consumes]` on a field](tests/linear_library.zig) says that unsafe code can
+  end the value through a borrow of the field. The value stays owed: a type with such a
+  field is owed while the field holds a linear value. The debt ends when the field is
+  moved out, or its borrow goes to an unsafe function (a shared borrow only if the call
+  gives a linear value back). A type with its own `Drop` or `End` takes the debt over,
+  and that body must then end it on every path. `ManuallyDrop` is written so.
+- To give a value up on purpose, call the unsafe `core::mem::abandon`. `mem::forget`
+  refuses a linear value.
 - A teardown borrows and checks lifetimes like a written call to the trait method.
   The call takes ownership. Its body drops remaining fields even on unwind.
   A whole teardown mixed with partial moves that need glue is refused (`GapTeardownPart`).

@@ -2,7 +2,8 @@ const std = @import("std");
 const rust = @import("../mod.zig");
 const mono = rust.mono;
 
-const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "#[lang=\"freeze\"]").?] ++
+    \\#[lang="freeze"] pub unsafe auto trait Frozen {}
     \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="phantom_data"] struct Owns<T>;
     \\#[lang="add"] trait Add<R = Self> { type Output; fn add(self, r: R) -> Self::Output; }
@@ -583,9 +584,10 @@ test "rust.ext_comptime line descriptions give the same record as a written type
         \\}
         \\const ROW: TypeDesc = TypeDesc::Record(&[line(b"y: bool"), line(b"x: i32")]);
         \\pub type Row = const { ROW };
+        \\#[rustc_intrinsic] const fn wrapping_add<T>(x:T,y:T)->T;
         \\pub fn score(row: Row) -> i32 {
         \\    let mut total = 0;
-        \\    inline for f in all(&row) { total += row.[f].weigh(); }
+        \\    inline for f in all(&row) { total = wrapping_add(total, row.[f].weigh()); }
         \\    total
         \\}
     ;

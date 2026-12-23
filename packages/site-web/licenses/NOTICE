@@ -13,11 +13,10 @@ The parser's specification clauses (packages/parser/src/grammar/verify.rs) follo
 (MIT, copyright the Verus contributors) as verus-analyzer's grammar has it (MIT OR Apache-2.0,
 copyright the verus-analyzer and rust-analyzer developers).
 
-harness (packages/harness, its own cargo workspace; packages/harness/README.md) carries its own
-licenses: its crates say theirs in their Cargo.toml. Third-party code and data it vendors:
+packages/harness and packages/dispatch are Apache-2.0. packages/harness/hyperion-* are MIT. Third-party code and
+data the harness holds:
 - Flecs (MIT), copyright Sander Mertens: not copied in, but compiled into the app from the
-  indexable-inc/flecs fork at the rev pinned in packages/harness/vendor/hyperion-flecs-c/Cargo.toml
-  (that comment names the version and the patches); license text is the fork's LICENSE.
+  indexable-inc/flecs fork; license text is the fork's LICENSE.
 - Inter (SIL OFL 1.1), copyright the Inter Project Authors: packages/harness/harness-native/fonts/inter.
 - JetBrains Mono (SIL OFL 1.1), copyright the JetBrains Mono Project Authors:
   packages/harness/harness-native/fonts/jetbrains-mono.

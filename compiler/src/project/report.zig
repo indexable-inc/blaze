@@ -701,7 +701,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             },
             .divisor_may_be_zero => "this divisor may be zero",
             .index_may_be_outside => "this index may lie outside",
-            .linear_drop => "this value must be used up and is dropped instead",
+            .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",
             .linear_lost => "this value must be used up and is lost on one path",
             .linear_suspend => "this value must be used up before the function suspends",

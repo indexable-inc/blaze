@@ -24,7 +24,7 @@
 //! | `Location`    | `location`   | whole only            | `coarser(Precision)`              |
 //! | `Clipboard`   | `clipboard`  | whole only            | `read_only()`, `write_only()`     |
 //! | `Notify`      | `notify`     | whole only            | none: it only posts               |
-//! | `Gpu`         | `gpu`        | whole only            | none yet (gpu.bl, a placeholder)  |
+//! | `Gpu`         | `gpu`        | whole only            | none yet (`blaze_gpu_device`)  |
 //!
 //! The four "whole only" rows narrow by something that is not a device name; each wants its own
 //! scope spelling (`clipboard:read`, `location:city`, a display) before a grant can say it.
@@ -49,7 +49,7 @@ pub const ONE_DEVICE: [&str; 6] = ["audio", "audio_in", "camera", "bluetooth", "
 
 /// The whole capabilities a world has or lacks by its machine, not by a host's offer, so they
 /// are not [`crate::io::Offers`] flags (whose accessor is `Some` exactly when the flag is set):
-/// a `Gpu` is had on a native macOS world and nowhere else yet ([`crate::gpu::Gpu::of`]); a
+/// a `Gpu` is had on a native macOS world and nowhere else yet ([`crate::gpu::of`]); a
 /// `Hermetic` ([`crate::procs::hermetic::Hermetic`], D177) wherever the host's spawner is, made
 /// from it and the clock, and narrower than either: it starts only confined children.
 pub const BY_MACHINE: [&str; 2] = ["gpu", "hermetic"];
