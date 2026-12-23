@@ -25,6 +25,13 @@ impl<'a> Stored<'a> for StrView<'a> {
     fn rows(&self) -> usize { self.len() }
 }
 
+impl<'a> Stored<'a> for super::front::FrontView<'a> {
+    fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
+        Self::open(bytes)
+    }
+    fn rows(&self) -> usize { self.len() }
+}
+
 impl<'a, const W: usize> Stored<'a> for IdView<'a, W> {
     fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
         Self::open(bytes)
