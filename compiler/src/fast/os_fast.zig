@@ -492,11 +492,6 @@ pub const Spawn = struct {
     pub extern "c" fn posix_spawn(*pid_t, [*:0]const u8, *posix_spawn_file_actions_t, ?*anyopaque, [*]const ?[*:0]const u8, [*]const ?[*:0]const u8) c_int;
 };
 
-pub const IntervalTimer = extern struct {
-    it_interval: std.c.timeval = .{ .sec = 0, .usec = 0 },
-    it_value: std.c.timeval = .{ .sec = 0, .usec = 0 },
-};
-pub extern "c" fn setitimer(which: c_int, timer: *const IntervalTimer, old: ?*IntervalTimer) c_int;
 // Type checks never link, so an undefined import would only show up on a Windows machine.
 pub const dlsym = if (os == .windows) @compileError("Windows has no dlsym; use moduleSymbol") else struct {
     extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;

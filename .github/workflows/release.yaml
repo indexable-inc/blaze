@@ -57,6 +57,14 @@ jobs:
       - run: |
           (cd compiler && zig build release -- library library.patch ../native && zig build release -- zig ../native)
           cd out && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - name: Prepare the tap update for review after promotion
+        working-directory: compiler
+        run: zig build release -- formula "$VERSION" ../out/SHA256SUMS ../blaze.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew
+          path: blaze.rb
+          if-no-files-found: error
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out/*

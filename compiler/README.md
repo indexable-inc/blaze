@@ -21,12 +21,14 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
-`test_runner.zig` runs tests in parallel worker processes, slowest first, and prints the count, the
-total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_TEST_LIMIT` the seconds
-one test may take. Tests must not depend on order. Never assert on elapsed time in `test`: assert the
-cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs one test at a time.
+`test_runner.zig` reports results in declaration order across parallel workers (`BLAZE_TEST_JOBS`).
+Tests must be independent. Bound loops by input size or charge fuel for each step. Assert outcomes,
+cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
+deadlock needs external cancellation. An interrupted run has no test verdict.
 
-The runner prints each skipped test by name.
+The runner prints each skipped test by name. Both randomized edit suites default to 160 edits
+with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
+runs the reuse suite. Append package directories to attempt that many edits per package.
 
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
 with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or

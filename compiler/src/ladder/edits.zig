@@ -1,5 +1,5 @@
-//! `--edits BLAZE PACKAGE SECONDS [SEED]`: edits a copy of a package at random, and compares `blaze check` after each edit
-//! with `blaze check --fresh`: the status, the text and the order of its errors. Some checks are killed on the way first.
+//! `--edits BLAZE PACKAGE EDITS [SEED]` compares incremental and fresh checks after seeded edits to a copy.
+//! Each attempt counts even if no source accepts that edit.
 //!
 //! Every seed starts from the package as it was and makes the same edits again. Where the two differ, the package stays,
 //! with the files as they were before the edit, and so does the seed.
@@ -13,20 +13,43 @@ const S = []const u8;
 /// With one seed.
 const most = 60;
 
+const Batch = struct { seed: u64, attempts: usize };
+const Plan = struct {
+    seed: u64,
+    left: u64,
+
+    fn init(seed: u64, attempts: u64) !Plan {
+        if (attempts == 0) return error.NoEditAttempts;
+        if ((attempts - 1) / most > std.math.maxInt(u64) - seed) return error.EditSeedOverflow;
+        return .{ .seed = seed, .left = attempts };
+    }
+
+    fn next(plan: *Plan) ?Batch {
+        if (plan.left == 0) return null;
+        const batch: Batch = .{ .seed = plan.seed, .attempts = @intCast(@min(most, plan.left)) };
+        plan.left -= batch.attempts;
+        if (plan.left != 0) plan.seed += 1;
+        return batch;
+    }
+};
+
 const Edit = enum { comment, word, number, sign, remove, move, twice, body, statement, item, undo, manifest };
-const Sum = struct { edits: usize = 0, right: usize = 0, quick: usize = 0, killed: usize = 0, instructions: [2]u64 = @splat(0), least: u64 = std.math.maxInt(u64) };
+const Sum = struct { attempts: u64 = 0, checked: u64 = 0, right: u64 = 0 };
 /// `right` is what it had when the last check without errors ran.
 const Source = struct { file: S, first: S, right: S, now: S, manifest: bool };
 
 pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
-    if (@import("builtin").os.tag != .macos) return error.EditsNeedMacOS;
     if (args.len < 3 or args.len > 4) {
-        try w.writeAll("usage: --edits BLAZE PACKAGE SECONDS [SEED]\n");
+        try w.writeAll("usage: --edits BLAZE PACKAGE EDITS [SEED]\n");
         return 2;
     }
     const blaze = args[0];
-    const seconds = try std.fmt.parseInt(u64, args[2], 10);
-    var seed: u64 = if (args.len == 4) try std.fmt.parseInt(u64, args[3], 10) else 1;
+    const attempts = try std.fmt.parseInt(u64, args[2], 10);
+    const seed = if (args.len == 4) try std.fmt.parseInt(u64, args[3], 10) else 1;
+    var plan = Plan.init(seed, attempts) catch |err| {
+        try w.print("invalid edit count {d} for seed {d}: {t}\n", .{ attempts, seed, err });
+        return 2;
+    };
     const given = try Io.Dir.cwd().realPathFileAlloc(io, args[1], a);
     const top = try std.fs.path.join(a, &.{ try files.corpus(a), "..", "edits", try std.fmt.allocPrint(a, "{s}-{d}", .{ std.fs.path.basename(given), seed }) });
     try Io.Dir.cwd().deleteTree(io, top);
@@ -35,7 +58,8 @@ pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     var sources: std.ArrayList(Source) = .empty;
     try collect(a, io, dir, false, &sources);
     if (sources.items.len == 0) return error.NoSources;
-    const first = try commands.timed(a, io, &.{ blaze, "check", dir });
+    const pools = ordered(sources.items);
+    const first = try check(a, io, &.{ blaze, "check", dir });
     try w.print("{s}: {d} files, status {?d}\n", .{ given, sources.items.len, first.status });
     try w.flush();
     if (first.status != 0) {
@@ -43,67 +67,65 @@ pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
         return 2;
     }
 
-    const start = Io.Clock.awake.now(io).nanoseconds;
     var sums: [std.enums.values(Edit).len]Sum = @splat(.{});
-    var different: usize = 0;
+    var different: u64 = 0;
     var texts: std.heap.ArenaAllocator = .init(a);
     defer texts.deinit();
-    while (since(io, start) < seconds) : (seed += 1) {
+    while (plan.next()) |batch| {
         for (sources.items) |*s| {
             try write(io, s, s.first);
             s.right = s.first;
         }
         _ = texts.reset(.retain_capacity);
-        var prng: std.Random.DefaultPrng = .init(seed);
+        var prng: std.Random.DefaultPrng = .init(batch.seed);
         const random = prng.random();
-        var made: usize = 0;
-        while (made < most and since(io, start) < seconds) : (made += 1) {
+        var checked: usize = 0;
+        for (0..batch.attempts) |made| {
             var arena: std.heap.ArenaAllocator = .init(a);
             defer arena.deinit();
             const m = arena.allocator();
             var old: std.ArrayList(struct { source: *Source, text: S }) = .empty;
             const kind = random.enumValue(Edit);
+            const sum = &sums[@backingInt(kind)];
+            sum.attempts += 1;
+            const pool = if (kind == .manifest) pools.manifests else pools.rust;
+            if (pool.len == 0) continue;
             // Often in more than one file.
             while (old.items.len < 3) {
-                const s = &sources.items[random.uintLessThan(usize, sources.items.len)];
-                if (s.manifest != (kind == .manifest)) continue;
+                const s = &pool[random.uintLessThan(usize, pool.len)];
                 const text = try edited(texts.allocator(), random, kind, s.now, s.first) orelse break;
                 try old.append(m, .{ .source = s, .text = s.now });
                 try write(io, s, text);
                 if (random.uintLessThan(u8, 4) != 0) break;
             }
             if (old.items.len == 0) continue;
-            const sum = &sums[@backingInt(kind)];
-            // Before, while or after it writes what the next one starts from.
-            if (random.uintLessThan(u8, 4) == 0) {
-                const after = try std.fmt.allocPrint(m, "{d}", .{1 + random.uintLessThan(u32, 600_000)});
-                _ = try std.process.run(m, io, .{ .argv = &.{ "/usr/bin/perl", "-MTime::HiRes=ualarm", "-e", "ualarm shift; exec @ARGV", after, blaze, "check", dir } });
-                sum.killed += 1;
-            }
-            const ran = [2]@TypeOf(first){ try commands.timed(m, io, &.{ blaze, "check", dir }), try commands.timed(m, io, &.{ blaze, "check", "--fresh", dir }) };
-            const again = commands.verdict(ran[0].text);
-            const whole = commands.verdict(ran[1].text);
+            const ran = [2]Check{ try check(m, io, &.{ blaze, "check", dir }), try check(m, io, &.{ blaze, "check", "--fresh", dir }) };
+            for (ran) |result| if (result.status == null or result.status.? > 1) {
+                try w.print("incomplete check at seed {d}, edit {d}: {s}\n", .{ batch.seed, made, result.text });
+                return 2;
+            };
+            sum.checked += 1;
+            checked += 1;
+            const again = ran[0].text;
+            const whole = ran[1].text;
             if (ran[0].status != ran[1].status or !std.mem.eql(u8, whole, again)) {
                 different += 1;
-                const out = try std.fmt.allocPrint(m, "{s}-difference-{d}-{d}", .{ dir, seed, made });
+                const out = try std.fmt.allocPrint(m, "{s}-difference-{d}-{d}", .{ dir, batch.seed, made });
                 try Io.Dir.cwd().deleteTree(io, out);
                 try copy(m, io, dir, try std.fs.path.join(m, &.{ out, "package" }));
                 try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(m, &.{ out, "again.txt" }), .data = again });
                 try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(m, &.{ out, "whole.txt" }), .data = whole });
-                try w.print("DIFFERENT: seed {d}, edit {d} ({t}), status {?d} and {?d} from nothing: {s}\n", .{ seed, made, kind, ran[0].status, ran[1].status, out });
+                try w.print("DIFFERENT: seed {d}, edit {d} ({t}), status {?d} and {?d} from nothing: {s}\n", .{ batch.seed, made, kind, ran[0].status, ran[1].status, out });
                 for (old.items, 0..) |o, i| {
                     const name = try std.fmt.allocPrint(m, "before-{d}", .{i});
                     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(m, &.{ out, name }), .data = o.text });
                     try w.print("  {s} was {s}\n", .{ o.source.file, name });
                 }
                 try w.flush();
-                break;
+                for (sources.items) |*s| try write(io, s, s.right);
+                continue;
             }
-            sum.edits += 1;
             sum.right += @intFromBool(ran[0].status == 0);
-            sum.quick += @intFromBool(ran[0].cost.instructions < ran[1].cost.instructions / 20);
-            sum.least = @min(sum.least, ran[0].cost.instructions);
-            for (&sum.instructions, ran) |*to, x| to.* += x.cost.instructions;
             // What the next check starts from is left by one without errors, so most of the others are taken back. The rest
             // stay for some edits, for errors that come on top of errors.
             if (ran[0].status == 0) {
@@ -112,17 +134,34 @@ pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
                 for (sources.items) |*s| try write(io, s, s.right);
             }
         }
-        try w.print("seed {d}: {d} edits, {d} s\n", .{ seed, made, since(io, start) });
+        try w.print("seed {d}: {d} attempts, {d} checked\n", .{ batch.seed, batch.attempts, checked });
         try w.flush();
     }
-    for (std.enums.values(Edit), sums) |kind, s| if (s.edits != 0)
-        try w.print("{t}: {d} edits, {d} without errors, {d} for less than a twentieth, {d} after a kill; {d} M instructions each, {d} M at least, {d} M from nothing\n", .{ kind, s.edits, s.right, s.quick, s.killed, s.instructions[0] / s.edits / 1_000_000, s.least / 1_000_000, s.instructions[1] / s.edits / 1_000_000 });
+    for (std.enums.values(Edit), sums) |kind, s| if (s.attempts != 0)
+        try w.print("{t}: {d} attempts, {d} checked, {d} without errors\n", .{ kind, s.attempts, s.checked, s.right });
+    if (!compared(&sums)) {
+        try w.writeAll("incomplete: no edit produced a comparison. Increase EDITS or choose another seed.\n");
+        return 2;
+    }
     try w.print("{d} differences\n", .{different});
     return if (different == 0) 0 else 1;
 }
 
-fn since(io: Io, start: i96) u64 {
-    return @intCast(@divTrunc(Io.Clock.awake.now(io).nanoseconds - start, std.time.ns_per_s));
+fn compared(sums: []const Sum) bool {
+    for (sums) |sum| if (sum.checked != 0) return true;
+    return false;
+}
+
+test "ladder edits require at least one completed comparison" {
+    try std.testing.expect(!compared(&.{.{ .attempts = 2 }}));
+    try std.testing.expect(compared(&.{ .{}, .{ .attempts = 1, .checked = 1 } }));
+}
+
+const Check = struct { status: ?u8, text: S };
+
+fn check(a: A, io: Io, argv: []const S) !Check {
+    const got = try std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(256 << 20) });
+    return .{ .status = if (got.term == .exited) got.term.exited else null, .text = commands.verdict(got.stderr) };
 }
 
 fn write(io: Io, s: *Source, text: S) !void {
@@ -135,7 +174,6 @@ fn write(io: Io, s: *Source, text: S) !void {
 fn collect(a: A, io: Io, dir: S, in_src: bool, out: *std.ArrayList(Source)) !void {
     const open = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
     defer open.close(io);
-    const from = out.items.len;
     var all = open.iterate();
     while (try all.next(io)) |entry| {
         const file = try std.fs.path.join(a, &.{ dir, entry.name });
@@ -148,12 +186,20 @@ fn collect(a: A, io: Io, dir: S, in_src: bool, out: *std.ArrayList(Source)) !voi
         const text = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20));
         try out.append(a, .{ .file = file, .first = text, .right = text, .now = text, .manifest = manifest });
     }
-    // A seed names the same edits wherever the package lies.
-    std.mem.sort(Source, out.items[from..], {}, struct {
+}
+
+/// A single draw always selects an eligible file, independent of directory iteration order.
+fn ordered(sources: []Source) struct { rust: []Source, manifests: []Source } {
+    std.mem.sort(Source, sources, {}, struct {
         fn before(_: void, x: Source, y: Source) bool {
+            if (x.manifest != y.manifest) return !x.manifest;
             return std.mem.order(u8, x.file, y.file) == .lt;
         }
     }.before);
+    const split = for (sources, 0..) |s, i| {
+        if (s.manifest) break i;
+    } else sources.len;
+    return .{ .rust = sources[0..split], .manifests = sources[split..] };
 }
 
 fn copy(a: A, io: Io, from: S, to: S) !void {
@@ -320,6 +366,46 @@ fn edited(a: A, random: std.Random, kind: Edit, text: S, first: S) A.Error!?S {
             return try put(a, text, line, std.mem.findScalarPos(u8, text, line, '\n') orelse text.len, "");
         },
     }
+}
+
+test "ladder edits exhaust the budget even when every attempt fails" {
+    const t = std.testing;
+    const last = std.math.maxInt(u64);
+    try t.expectError(error.NoEditAttempts, Plan.init(1, 0));
+    try t.expectError(error.EditSeedOverflow, Plan.init(last, most + 1));
+    var plan = try Plan.init(last - 1, most + 1);
+    var attempts: usize = 0;
+    for ([_]Batch{ .{ .seed = last - 1, .attempts = most }, .{ .seed = last, .attempts = 1 } }) |want| {
+        const batch = plan.next().?;
+        try t.expectEqual(want, batch);
+        var prng: std.Random.DefaultPrng = .init(batch.seed);
+        for (0..batch.attempts) |_| {
+            attempts += 1;
+            try t.expectEqual(null, try edited(t.allocator, prng.random(), .undo, "unchanged", "unchanged"));
+        }
+    }
+    try t.expectEqual(most + 1, attempts);
+    try t.expect(plan.next() == null);
+    var exact = try Plan.init(last, most);
+    try t.expectEqual(most, exact.next().?.attempts);
+    try t.expect(exact.next() == null);
+}
+
+test "ladder edits draw from ordered pools even if one kind is absent" {
+    const t = std.testing;
+    const source = struct {
+        fn of(file: S, manifest: bool) Source {
+            return .{ .file = file, .manifest = manifest, .first = "", .right = "", .now = "" };
+        }
+    }.of;
+    var sources = [_]Source{ source("z/src/lib.rs", false), source("z/Cargo.toml", true), source("src/main.rs", false), source("Cargo.toml", true) };
+    const pools = ordered(&sources);
+    try t.expectEqualStrings("src/main.rs", pools.rust[0].file);
+    try t.expectEqualStrings("z/src/lib.rs", pools.rust[1].file);
+    try t.expectEqualStrings("Cargo.toml", pools.manifests[0].file);
+    try t.expectEqualStrings("z/Cargo.toml", pools.manifests[1].file);
+    try t.expectEqual(0, ordered(pools.rust).manifests.len);
+    try t.expectEqual(0, ordered(pools.manifests).rust.len);
 }
 
 test "ladder edits cut whole items" {
