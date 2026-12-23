@@ -66,11 +66,7 @@ pub const Times = struct {
 const timing = @import("../accel/platform.zig").timing;
 
 fn threads() !u32 {
-    if (builtin.is_test) return 2;
-    const value = @import("../fast/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
-    const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
-    if (n == 0 or n > 64) return error.InvalidBlazeJobs;
-    return n;
+    return try pool.requestedJobs() orelse @intCast(try std.Thread.getCpuCount());
 }
 
 /// What a command takes from earlier checks of the package.
@@ -1020,6 +1016,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         linked = linked or p.linked;
         times.lower += p.lower_ns;
         times.native += p.native_ns;
+        if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
         const out = (if (at < asked) o.output else null) orelse blk: {
             // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.

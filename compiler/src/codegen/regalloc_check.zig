@@ -221,6 +221,8 @@ pub const Error = error{ WrongAllocation, OutOfMemory };
 /// a word that the caller leaves in a general register is not read from a vector one.
 /// Every build asks, as it costs one look at each argument and a program that fails it computes with other values.
 pub fn signatures(m: *const ssa.Module) Error!void {
+    const timer = @import("../accel/platform.zig").Timer.start();
+    defer timer.report("call signatures");
     for (m.functions.items, 0..) |*f, caller| {
         const types = f.insts.items(.ty);
         for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {
