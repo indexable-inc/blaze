@@ -420,3 +420,5 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
 }
 
 pub mod measure;
+pub mod recovery;
+pub mod examples;
