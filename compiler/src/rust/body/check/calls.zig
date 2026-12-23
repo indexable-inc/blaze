@@ -29,7 +29,7 @@ pub const Goal = struct {
 
     fn fault(g: Goal, c: anytype, code: typed.Code, left: T, right: T) anyerror {
         if (comptime @hasDecl(@TypeOf(c.*), "add")) {
-            if (g.implied_by != .none) return c.add(.{
+            if (g.implied_by != Def.none) return c.add(.{
                 .origin = c.b.expr_origins[@backingInt(g.at)],
                 .code = code,
                 .a = try c.table.resolve(left),
