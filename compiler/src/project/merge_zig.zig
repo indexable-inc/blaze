@@ -236,6 +236,8 @@ test "merge Zig preserves one side and identical additions byte for byte" {
     try check(base, added, base, added);
     try check(base, added, added, added);
     try check(added, added, added, added);
+    const documented = base ++ "/// words\r\nconst y = 1; // note";
+    try check(base, documented, documented, documented);
     try check(base, added, "//! Lib\r\nconst x = 1;\r\ntest \"bytes\" {}\r\n", null);
 }
 

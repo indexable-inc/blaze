@@ -178,6 +178,16 @@ fn public(comptime source: []const u8) []const u8 {
     return out ++ rest;
 }
 
+test "rust.ext_types omitted exits still require unit success after error inference" {
+    const solve = @import("solve.zig");
+    const library = comptime public(wide);
+    const defs = " use std::Result;";
+    try std.testing.expectEqual(null, try solve.withStd(library, "fn f()->Result<(),_>{}" ++ defs));
+    try std.testing.expectEqual(null, try solve.withStd(library, "fn f()->Result<(),_>{return;}" ++ defs));
+    try std.testing.expectEqual(.mismatched_types, try solve.withStd(library, "fn f()->Result<u8,_>{}" ++ defs));
+    try std.testing.expectEqual(.missing_return_value, try solve.withStd(library, "fn f()->Result<u8,_>{return;}" ++ defs));
+}
+
 test "rust.ext_types only a returned subset widens in blaze-2027" {
     const solve = @import("solve.zig");
     const library = comptime public(wide);

@@ -66,6 +66,54 @@ pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []co
     return regs;
 }
 
+const mir = @import("mfunc.zig");
+const fp_base = @import("regalloc_check.zig").FP;
+
+/// Reserve v0/v1 for arithmetic scratch and v16..v31 for promoted vectors.
+/// Walk backwards from each last use, committing a bank change only after
+/// every read has been seen in this region. Otherwise the GP or spill home
+/// remains valid. Calls, control flow and opaque expansions split regions.
+pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, first: u32, end: u32) void {
+    const Pending = struct { id: ValueId = NONE, reads: u32 = 0 };
+    var active: [6]Pending = @splat(.{});
+    const types = f.insts.items(.ty);
+    const floats = m.rows.items(.fp);
+    var i = end;
+    while (i > first) {
+        i -= 1;
+        switch (m.op(i)) {
+            .fp => {},
+            .add, .sub, .and_, .orr, .eor => continue,
+            .expand, .folded, .cmp_branch, .cmp_select, .ldr_index, .str_index, .ubfx, .extr, .neon, .adds_adc, .subs_sbc => {
+                active = @splat(.{});
+                continue;
+            },
+        }
+        for ([_]mir.VReg{ m.rows.items(.lhs)[i], m.rows.items(.rhs)[i] }) |v| {
+            if (v == .zero) continue;
+            const id = v.id();
+            if (id < first or id >= i or m.op(id) != .fp or floats[id].forward or types[id] != types[i]) continue;
+            var free: ?*Pending = null;
+            for (&active) |*r| {
+                if (r.id == id) {
+                    r.reads += 1;
+                    break;
+                }
+                if (free == null and r.id == NONE) free = r;
+            } else if (a.iv_end[id] == i) {
+                if (free) |r| r.* = .{ .id = id, .reads = 1 };
+            }
+        }
+        // Retire after the reads so the destination is distinct from both sources.
+        for (&active, 0..) |*r, k| {
+            if (r.id != i) continue;
+            if (r.reads == a.use_count[i]) a.locs[i] = .{ .tag = .reg, .val = @intCast(fp_base + 2 + k) };
+            r.* = .{};
+            break;
+        }
+    }
+}
+
 /// Caller registers and argument registers fit the IPRA low-half mask.
 pub fn For(comptime Config: type) type {
     return struct {
@@ -587,4 +635,75 @@ test "regalloc spills a cold parameter before a longer live loop condition" {
     const cond = func.insts.items(.lhs)[func.blocks.items[loop].inst_end - 1];
     try std.testing.expect(scan.locs[cond].tag == .reg);
     try std.testing.expect(scan.frame_size > scan.spills_base);
+}
+
+test "regalloc FP bank keeps simultaneous values distinct and leaves excess homes intact" {
+    const t = std.testing;
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]ssa.IrType{ .f32, .f64 }) |ty| {
+        var b = try ssa.SsaBuilder.init(a, "pressure", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        var products: [8]ValueId = undefined;
+        for (&products) |*p| p.* = try b.fmul(x, y);
+        var last: ValueId = NONE;
+        for (products) |p| last = try b.fneg(p);
+        try b.ret(last);
+        const f = try b.finish();
+        var m = try mir.MFunc.init(a, f.blocks.items);
+        defer m.deinit(a);
+        @import("aarch64/selection.zig").prepare(&m, &f);
+        const alloc = try arm.allocate(a, &f, .native, null);
+        const before = try a.dupe(Loc, alloc.locs);
+        const blk = f.blocks.items[0];
+        floatSlots(&m, &f, alloc, blk.inst_start + 1, blk.inst_end);
+        var seen: u32 = 0;
+        for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
+            if (op != .fmul or loc.tag != .reg or loc.val < fp_base) {
+                try t.expectEqualDeep(original, loc);
+                continue;
+            }
+            const bit = @as(u32, 1) << @intCast(loc.val - fp_base);
+            try t.expect(seen & bit == 0);
+            seen |= bit;
+        }
+        try t.expectEqual(0xfc, seen);
+    }
+}
+
+test "regalloc FP bank requires every read before a call or other barrier" {
+    const t = std.testing;
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "escape", &.{ .f64, .f64 }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const across = try b.fmul(x, y);
+    _ = try b.call(0, .void, &.{});
+    const private = try b.fadd(across, y);
+    const shared = try b.fsub(private, private);
+    _ = try b.reinterpret(shared, .u64);
+    try b.ret(try b.fdiv(shared, x));
+    const f = try b.finish();
+    var m = try mir.MFunc.init(a, f.blocks.items);
+    defer m.deinit(a);
+    @import("aarch64/selection.zig").prepare(&m, &f);
+    const alloc = try arm.allocate(a, &f, .native, null);
+    const before = try a.dupe(Loc, alloc.locs);
+    const blk = f.blocks.items[0];
+    floatSlots(&m, &f, alloc, blk.inst_start + 1, blk.inst_end);
+    for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
+        if (op == .fadd) {
+            try t.expect(loc.tag == .reg and loc.val >= fp_base + 2 and loc.val <= fp_base + 7);
+        } else try t.expectEqualDeep(original, loc);
+    }
 }
