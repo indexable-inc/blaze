@@ -1,5 +1,5 @@
 //! A toolchain crate's implicit sysroot dependency: a fact of its own text, read once by the
-//! cutter (scripts/src/bin/toolchain_cut.rs) and written into the manifest as data, one value
+//! cutter and written into the manifest as data, one value
 //! per unit and target ([`ImplicitSysroot`], the unit row's `sysroot`), and as real dependency
 //! edges of that unit ([`implied_edges`]). So a reader opens Rust's `std` exactly when a crate
 //! of its closure names it, by walking edges, with no special case; and which sysroot crates a

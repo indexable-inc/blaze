@@ -1306,7 +1306,7 @@ mod tests {
     use super::*;
 
     /// Causal Rule-23 test: builds a synthetic AArch64 FP chain across 6 recursive frames of
-    /// `blaze_scripts::ratchets` (1.4 MiB/frame) hitting an 8.0 MiB stack guard page, plus a
+    /// `example_tools::ratchets` (1.4 MiB/frame) hitting an 8.0 MiB stack guard page, plus a
     /// separate corrupt-FP monotonic guard test verifying zero out-of-bounds reads and zero loops.
     #[test]
     fn synthetic_aarch64_recursive_stack_overflow_attributes_top_offender_and_guards_corrupt_fp() {
@@ -1325,8 +1325,8 @@ mod tests {
             MAIN_FRAME,
             JitCodeTier::Tier2,
             [0x22; 16],
-            "blaze_scripts::main",
-            "scripts/src/bin/ratchets.rs",
+            "example_tools::main",
+            "example/src/bin/ratchets.rs",
             12,
         );
         table.insert(&main_entry).expect("insert main");
@@ -1336,8 +1336,8 @@ mod tests {
             RATCHET_FRAME,
             JitCodeTier::Tier1,
             [0x11; 16],
-            "blaze_scripts::ratchets",
-            "scripts/src/bin/ratchets.rs",
+            "example_tools::ratchets",
+            "example/src/bin/ratchets.rs",
             142,
         );
         table.insert(&ratchet_entry).expect("insert ratchets");
@@ -1345,15 +1345,15 @@ mod tests {
         // Binary search boundary checks (exact start, inside, exclusive end).
         assert_eq!(
             table.lookup(CODE_BASE + 0x1000).map(|e| e.symbol.as_str()),
-            Some("blaze_scripts::ratchets")
+            Some("example_tools::ratchets")
         );
         assert_eq!(
             table.lookup(CODE_BASE + 0x13ff).map(|e| e.symbol.as_str()),
-            Some("blaze_scripts::ratchets")
+            Some("example_tools::ratchets")
         );
         assert!(table.lookup(CODE_BASE + 0x1400).is_none());
 
-        // Plant 6 recursive frames of `blaze_scripts::ratchets` + 1 caller frame of `main`.
+        // Plant 6 recursive frames of `example_tools::ratchets` + 1 caller frame of `main`.
         let frame_fps: [usize; 7] = [
             STACK_LO + 0x0010_0000, // fp0 (innermost ratchets)
             STACK_LO + 0x0024_0000, // fp1
@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(analysis.fault_class, FaultClass::StackGuardPage);
         assert_eq!(analysis.resolved_frames, 7);
         let offender = analysis.top_offender.expect("top stack offender");
-        assert_eq!(offender.symbol.as_str(), "blaze_scripts::ratchets");
+        assert_eq!(offender.symbol.as_str(), "example_tools::ratchets");
         assert_eq!(offender.frame_count, 6);
         assert_eq!(offender.per_frame_bytes, RATCHET_FRAME);
         assert_eq!(offender.total_bytes, u64::from(RATCHET_FRAME) * 6);
@@ -1423,18 +1423,18 @@ mod tests {
         let text = core::str::from_utf8(&report_buf[..written]).expect("valid utf8");
         assert!(
             text.contains(
-                "stack overflow: 8.0 MiB used; top offender: blaze_scripts::ratchets (1.4 MiB \u{00d7} 6 frames = 8.4 MiB)"
+                "stack overflow: 8.0 MiB used; top offender: example_tools::ratchets (1.4 MiB \u{00d7} 6 frames = 8.4 MiB)"
             ),
             "missing blame summary:\n{text}"
         );
         assert!(
             text.contains(
-                "#0 0x7000101040 blaze_scripts::ratchets [frame=1.4 MiB, Tier1] at scripts/src/bin/ratchets.rs:142"
+                "#0 0x7000101040 example_tools::ratchets [frame=1.4 MiB, Tier1] at example/src/bin/ratchets.rs:142"
             ),
             "missing frame #0 line:\n{text}"
         );
         assert!(
-            text.contains("#6 0x7000102080 blaze_scripts::main [frame=4.0 KiB, Tier2] at scripts/src/bin/ratchets.rs:12"),
+            text.contains("#6 0x7000102080 example_tools::main [frame=4.0 KiB, Tier2] at example/src/bin/ratchets.rs:12"),
             "missing main caller line:\n{text}"
         );
 

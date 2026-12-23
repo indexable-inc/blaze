@@ -2,12 +2,14 @@
 status: record
 summary: "Track what each declaration read, recompile only that, and patch the bytes in the binary."
 date: 2026-12-23
+---
+<!--
 url: https://mlugg.co.uk/posts/incremental-compilation-internals/
 author: Matthew Lugg
 year: 2026
 principles: [2, 5]
 stance: agree
----
+-->
 # Inside Zig's Incremental Compilation
 
 Zig parses each file alone, then analyses small units: a type's layout, a declaration's type or

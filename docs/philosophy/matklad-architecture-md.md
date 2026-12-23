@@ -2,12 +2,14 @@
 status: record
 summary: "Write one short map of the code, naming what rarely changes and what is deliberately absent."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2021/02/06/ARCHITECTURE.md.html
 author: Alex Kladov (matklad)
 year: 2021
 principles: [7, 9]
 stance: partly
----
+-->
 # ARCHITECTURE.md
 
 A newcomer needs about twice as long to write a patch, but ten times as long to find where it goes.

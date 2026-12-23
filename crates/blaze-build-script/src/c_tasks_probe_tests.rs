@@ -138,7 +138,7 @@ fn a_refusal_prints_the_row_that_answers_it() {
     let pending = parse(&table_text(&[refused.row.as_str()]), alloc);
     let Err(again) = pending.answer(&CLANG_PIN, &probe, files, alloc) else { panic!("a PENDING row answers nothing") };
     assert_eq!(again.why, ProbeWhy::Pending);
-    // The row as printed, answered as clang_answers.rs writes it: the probe is answered.
+    // A recorded answer resolves the probe.
     let answered = refused.row.as_str().replace("\"PENDING\"", "{\"code\": 0, \"stdout\": \"\", \"stderr\": \"\"}");
     let full = parse(&table_text(&[&answered]), alloc);
     let Ok(answer) = full.answer(&CLANG_PIN, &probe, files, alloc) else { panic!("the printed row, answered, answers the probe") };

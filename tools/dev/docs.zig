@@ -6,6 +6,8 @@ const S = []const u8;
 pub const usage =
     \\dev docs [WORD ...]           status and path from docs/README.md; all words must match
     \\  Searches paths and summaries, ignoring ASCII case. Add --summary to see descriptions.
+    \\dev docs check                validate front matter, plan paths, switches and index
+    \\dev docs write                rebuild docs/README.md and drop resolved plan exceptions
     \\
 ;
 
@@ -26,6 +28,7 @@ const Index = struct {
 };
 
 pub fn run(d: *r.Dev, args: []const S) !r.Exit {
+    if (args.len == 1 and (r.eql(args[0], "check") or r.eql(args[0], "write"))) return @import("doc_index.zig").run(d, r.eql(args[0], "write"));
     const summary = args.len != 0 and r.eql(args[0], "--summary");
     const words = args[@intFromBool(summary)..];
     const data = try d.read(try d.path(&.{ d.root, "docs", "README.md" }));

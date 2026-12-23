@@ -2,12 +2,14 @@
 status: record
 summary: "A type that cannot be dropped turns \"please clean this up\" into a compile error."
 date: 2026-12-23
+---
+<!--
 url: https://smallcultfollowing.com/babysteps/blog/2023/03/16/must-move-types/
 author: Niko Matsakis
 year: 2023
 principles: [3, 6]
 stance: agree
----
+-->
 # Must move types
 
 Rust stops you from doing something bad, but nothing makes you do something good. A destructor

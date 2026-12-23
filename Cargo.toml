@@ -46,10 +46,6 @@ members = [
     "tools/astlog/engine",
     "tools/astlog/error-chain",
     "tools/astlog/langs",
-    # The repository's scripts, built by the pinned released blaze (docs/plan/design/scripts.md).
-    "scripts",
-    # Release-only scripts (`toolchain_cut`, `library_archive`), kept out of gate builds.
-    "scripts/release",
 ]
 exclude = [
     "crates/blaze-live",
@@ -138,8 +134,6 @@ std-allow-rust = [
     "blaze-url",
     "blaze-world",
     "parser",
-    "scripts",
-    "scripts-release",
     "test-utils",
     "astlog",
     "astlog-core",
@@ -216,11 +210,6 @@ miniz_oxide.opt-level = 3
 # Every key's digest is hashed in tests and build dependencies: optimized, as a build dependency is not by default.
 blake3.opt-level = 3
 blaze-blake3.opt-level = 3 # every key's digest: its tests hash every length to 4 KiB at 16 alignments
-# The tier 0 scripts (`blaze run -p scripts --bin <name>`) are run, not developed: `docs check`
-# reads every tracked file, and unoptimized it took 26.5 s. The scripts and what they parse with
-# are optimized in dev builds too.
-scripts.opt-level = 3
-scripts-release.opt-level = 3
 blaze-script.opt-level = 3
 memchr.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
@@ -619,8 +608,6 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = ["s
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 parser = { path = "crates/parser", version = "0.0.0", features = ["trace", "mem"] }
 rustc_lexer = { path = "crates/rustc_lexer" }
-scripts = { path = "scripts" }
-scripts-release = { path = "scripts/release" }
 tar = { version = "0.4.46", default-features = false }
 target-features = { path = "crates/target-features", version = "0.0.0" }
 test-utils = { path = "crates/test-utils", version = "0.0.0" }

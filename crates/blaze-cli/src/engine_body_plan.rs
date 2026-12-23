@@ -1877,12 +1877,12 @@ mod tests {
     }
 
     /// Causal regression test (rule 23) for `Unoutlined` in `ready_pre_heads` on incremental
-    /// reruns after fixing a syntax error / signature edit in a multi-bin package (`scripts`):
+    /// reruns after fixing a syntax error / signature edit in a multi-bin package (`example`):
     ///
-    /// - Run #1 fails in `scripts/src/bin/swarm/ui.rs` (or `rules.rs`).
+    /// - Run #1 fails in `example/src/bin/swarm/ui.rs` (or `rules.rs`).
     /// - Run #2 fixes `ui.rs` and takes the `Ready` driver: `ready_setup` defers every untouched
-    ///   sibling bin root (`scripts/src/bin/docs.rs`) and `read_needed` loads only the reaching
-    ///   member's tree (`scripts/src/bin/swarm/main.rs` -> `ui.rs`).
+    ///   sibling bin root (`example/src/bin/docs.rs`) and `read_needed` loads only the reaching
+    ///   member's tree (`example/src/bin/swarm/main.rs` -> `ui.rs`).
     /// - `OutlineReachMode::PartialReady` skips the deferred standing sibling root (`Ok(None)`)
     ///   and succeeds on the loaded tree, whereas `OutlineReachMode::Complete` (control) still
     ///   refuses the missing root with `Unoutlined`, and `PartialReady` STILL refuses a loaded
@@ -1894,9 +1894,9 @@ mod tests {
         let shared = heap.shared();
         let edition = blaze_surface::Edition::E2021.byte();
 
-        let swarm_root = Name::file(b"scripts/src/bin/swarm/main.rs");
-        let swarm_ui = Name::file(b"scripts/src/bin/swarm/ui.rs");
-        let docs_root = Name::file(b"scripts/src/bin/docs.rs");
+        let swarm_root = Name::file(b"example/src/bin/swarm/main.rs");
+        let swarm_ui = Name::file(b"example/src/bin/swarm/ui.rs");
+        let docs_root = Name::file(b"example/src/bin/docs.rs");
 
         let make_outlined = |name: Name, path: &[u8], parts: &[Name]| -> Outlined<'static> {
             let mut rec = crate::work::Record::new_in(name, shared);
@@ -1922,8 +1922,8 @@ mod tests {
         // 1. Ready partial outline: `swarm/main.rs` + `swarm/ui.rs` are loaded; standing sibling
         //    `docs.rs` was intentionally deferred and is absent from `outlined`.
         let mut partial: GuardedVec<'static, Outlined<'static>> = GuardedVec::new_in(g);
-        partial.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
-        partial.push(make_outlined(swarm_ui, b"scripts/src/bin/swarm/ui.rs", &[]));
+        partial.push(make_outlined(swarm_root, b"example/src/bin/swarm/main.rs", &[swarm_ui]));
+        partial.push(make_outlined(swarm_ui, b"example/src/bin/swarm/ui.rs", &[]));
         partial.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
         // Control: `Complete` (Phases path) MUST refuse missing `docs.rs` with `Unoutlined`.
@@ -1950,7 +1950,7 @@ mod tests {
         // Rule-3 control: if `swarm/main.rs` IS in `outlined` (edited root) but its child `ui.rs`
         // was NOT loaded, `PartialReady` MUST still fail with `Unoutlined { file: swarm_ui, root: swarm_root }`.
         let mut incomplete_child: GuardedVec<'static, Outlined<'static>> = GuardedVec::new_in(g);
-        incomplete_child.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
+        incomplete_child.push(make_outlined(swarm_root, b"example/src/bin/swarm/main.rs", &[swarm_ui]));
         assert_eq!(
             reached_in_mode(&incomplete_child, swarm_root, OutlineReachMode::PartialReady, g),
             Err(Unoutlined { file: swarm_ui, root: swarm_root }),
@@ -1961,13 +1961,13 @@ mod tests {
         //    found files of `swarm`) without pulling in unrelated sibling `docs.rs`.
         let swarm_unit = Name::new(Kind::CrateScope, ContentId([10; 32]));
         let docs_unit = Name::new(Kind::CrateScope, ContentId([20; 32]));
-        let swarm_found = Name::file(b"scripts/src/bin/swarm/gen.rs");
+        let swarm_found = Name::file(b"example/src/bin/swarm/gen.rs");
         let seeds = [FoundEdge { unit: swarm_unit, file: swarm_found }];
         assert_eq!(
             reached_with_found(&partial, swarm_root, &seeds, g),
             Err(Unoutlined { file: swarm_found, root: swarm_root }),
         );
-        partial.push(make_outlined(swarm_found, b"scripts/src/bin/swarm/gen.rs", &[swarm_ui]));
+        partial.push(make_outlined(swarm_found, b"example/src/bin/swarm/gen.rs", &[swarm_ui]));
         partial.sort_unstable_by_key(|one| one.name);
         let mut union = [swarm_root, swarm_found, swarm_ui];
         union.sort_unstable();

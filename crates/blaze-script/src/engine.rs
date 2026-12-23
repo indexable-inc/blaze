@@ -1,6 +1,4 @@
-//! The blaze a harness measures, behind one interface: `harness/v2/engine.py` ported whole
-//! (docs/plan/design/scripts.md, "The engine and the report"), with what it takes from
-//! `harness/storelib.py` (`Layout`, `work_dir`, `blaze status --json`).
+//! The compiler a harness measures and its store layout.
 //!
 //! Every harness takes, in its typed input, an `engine` ([`EngineSpec`]):
 //!

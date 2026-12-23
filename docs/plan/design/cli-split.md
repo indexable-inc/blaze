@@ -22,7 +22,7 @@ The fixtures still live in `crates/blaze-cli/tests/ladder`. The `blaze-rungs` cr
 ## 0. Four findings that shape everything
 
 1. **One knot. [V]** Of the 110 production modules, 88 (116.7k lines) form one strongly connected group. `engine_export` and `engine_start` form a second (6.6k). Only 15 modules (5.7k lines) import no sibling.
-2. **No gate-clean pure move exists today. [V]** `scripts/src/bin/ambient.rs` holds a crate with no row to 0 in every column and refuses a site "moved in from another crate". The blaze-cli row in `sans-io.txt` is std 806, implicit 290, io 124. `stops.txt` (1308) and `std-alloc.txt` (686) state the same new-crate-at-0 rule in their headers. So a file either reaches zero before it moves, or the ratchet scripts learn a transfer.
+2. **New crates start at zero.** Remove ambient effects before moving the code.
 3. **D157 is open inside blaze-cli. [V]** `blaze_engine::kinds::TaskKind` exists (`kinds.rs:553`), but only `engine_ready_check.rs`, `engine_ready_edit.rs` and `fetch.rs` name it. The seven-way `fn checking` still lives at `engine_check.rs:3428`. D157 names what it deletes: `checking`, `HeadsOnce`, member rows, listing records, the journal checkpoint, `work::Record`, the page form of the answer. The `blaze-engine/src/pages.rs` switch to `blaze-answer` remains in `tools/switches.txt`. The drive’s legacy answers module has been deleted. `blaze-scope/src/resolve.rs -> cells` (D158) covers `names.rs` and every `CrateScope` user (`engine_bodies` 43, `engine_check` 33, `engine_heads` 30). About 54k lines are the old side of a switch: no crate is planned around them.
 4. **Callers are spread across the knot. [V]** `CliError` has 1,562 uses in 89 files, and 4,327 items are `pub(crate)`. Every moved module's callers sit in files another lane owns, so path rewrites must be serialised (section 4).
 
@@ -114,26 +114,24 @@ Notes on the table:
 
 ## 4. Order and waves
 
-A lane edits only its listed files plus its new crate's directory. A lane never edits `main.rs`, `crates/blaze-cli/Cargo.toml`, the root `Cargo.toml` (it has one `[workspace.dependencies]` line per crate; `members` is `crates/*`) [V], `tools/ratchets/*`, `scripts/layouts.txt`, or any caller of what it moves.
+A lane edits only its listed files plus its new crate's directory. A lane never edits `main.rs`, `crates/blaze-cli/Cargo.toml`, the root `Cargo.toml` (it has one `[workspace.dependencies]` line per crate; `members` is `crates/*`) [V], or any caller of what it moves.
 
 Each lane reports three lists: modules removed, dependency lines, and `old path -> new path` per public item. Between waves, with no lane in flight, the coordinator makes one commit:
 - the `mod` lines out of `main.rs`;
 - the dependency lines into both manifests;
 - one astlog rule per moved module rewriting `crate::m::` to `blaze_x::m::` across the tree (rule 72), with no alias left behind (rule 24);
-- the ratchet rows, the `reached.txt` row, and the 42 `scripts/layouts.txt` rows keyed by crates/blaze-cli/src/<file> [V];
 - then one build and admission.
 
 **Wave 0: can start now; touches no file under `crates/blaze-cli/src`.**
 
 | lane | work | files |
 |---|---|---|
-| 0a | ratchet transfer: a `move` input to the ambient, stops and std-alloc scripts where the source crate's row falls by at least what the target's rises, in one change | `scripts/src/bin/ambient.rs`, `stops.rs`, and the std-alloc script |
 | 0b | `ServeLoop<H>` in `blaze-run`, proven in `blaze-sim` (states Serving, Closed, Ended) | new files in `crates/blaze-run/src` |
 | 0c | the status-line machine in `blaze-screen` | new file in `crates/blaze-screen/src` |
 | 0d | interfaces first (rule 79): empty roots, typed errors, `Io` and `Opts` structs for T5, T6, T7, T10 | new crate directories only; the coordinator adds their workspace lines once |
 | 0e | a `switches.txt` row for the in-crate D157 switch, so the gate holds it (added 2026-11-27: `crates/blaze-cli/src/engine_check.rs` to `crates/blaze-engine/src/kinds.rs`) | `tools/switches.txt` (coordinator) |
 
-**Wave 1: when the three holding lanes finish.** Leaves and near-leaves. Each lane first brings its files to zero ratchet counts and its own error, then moves them, so each new crate starts in `sans-io-done.txt`.
+**Wave 1: when the three holding lanes finish.** Leaves and near-leaves. Each lane removes ambient effects and defines its own error before moving the code.
 
 | lane | removes from `crates/blaze-cli/src` | edits there |
 |---|---|---|
@@ -186,13 +184,12 @@ That is about 6k production lines, plus `tests/*.rs` (9.2k; 30 files run the bin
 
 | risk | evidence | handling |
 |---|---|---|
-| ratchets refuse moved sites | [V] `ambient.rs:1183-1204` | lane 0a, or zero before the move |
 | test-only items stop being visible across crates | [V] 77 `#[cfg(test)]` `pub`/`pub(crate)` items; thread_local plants read across modules: `ROOT_PLANT` and `BASE_PLANT` (`engine_answer.rs:275, :635`), `PLAN_PLANT` (`engine_units.rs:208`), `NETWORK` (`fetch.rs:1108`), `RUNNER` (`engine_scripts.rs:624`) | each becomes a `P: Planted` parameter (C6) before its file moves; a dependency is never compiled with `cfg(test)` |
 | statics with state | [V] `WATCHED`, `WATCHED_TESTS` (`names/sections.rs:266, :279`), `CHECKED` (`engine_names.rs:3298`), `STAGE_SEQ`, `SYSROOT_INIT_LOCK` | fields of the request; they sit in blocked files except the T8 pair |
 | `include_str!` depth | [V] `main.rs:775, :820` (`../../../tools/pins/toolchain`) stay in place, though `blaze-pins` is the home; `src/tests/world_comptime.rs:20-24` breaks if it moves | use `blaze-pins`; keep that test at the same depth |
 | `CARGO_MANIFEST_DIR` and `env!` | [V] 107 uses in 45 files under `src` and `tests` | each resolves to the new crate after a move; lanes list theirs |
 | fixtures read by path | [V] 139 references in blaze-ladder; relative forms `../../../../blaze-cli/tests/ladder` (74), `../../` (33), `../../../` (9); also blaze-rungs, -build, -emit, -typeck, -lower, bstd; the root `Cargo.toml:616` comment; `tests/ladder/README.md`, which four crate descriptions cite | home is `crates/blaze-rungs/rungs/`; `blaze-rungs` is the only crate that reads by path, the rest take its constants (rule 30); the README moves too |
-| tests that name moved paths | [V] `blaze-build-script/src/served_ban_tests.rs:72` reads `blaze-cli/src/macro_files.rs`; `blaze-lint/src/tests.rs:2135` (`is_hermetic_path("crates/blaze-cli/src/test_drive.rs")`); `scripts/layouts.txt` 42 rows; the since-deleted agents/kb had 122 references (`kb.rs` reports `STALE: missing`) | 2c and T11 own those edits; the coordinator rewrites the layout and kb paths |
+| tests that name moved paths | [V] `blaze-build-script/src/served_ban_tests.rs:72` reads `blaze-cli/src/macro_files.rs`; `blaze-lint/src/tests.rs:2135` (`is_hermetic_path("crates/blaze-cli/src/test_drive.rs")`) | 2c and T11 own those edits |
 | producer ids (D105) | [V] `build.rs` digests `Row::CodeBuilder`'s closure "excluding blaze-export and CLI glue"; blaze-cli declares no producer, so engine code that makes records is in no row today | each new crate that makes records declares `[package.metadata.blaze] producer`. This changes keys once and is correct by rule 21 [I]; decide per crate and say so in the PR |
 | root attributes are lost | [V] `#![forbid(unsafe_code)]` and `#![feature(macro_attr, allocator_api, alloc_error_hook)]` at `main.rs:20-21` | each new root repeats `forbid(unsafe_code)` and says `#![blaze::sans_io]` or `#![blaze::driver]` (C7) |
 | features | [V] `fetch`, `sandbox`, `publish`; `cfg(feature)` in `store.rs` 15, `fetch.rs` 9, `store/published.rs` 6, `proc_runner.rs` 5 | forwarded one to one; without `fetch` the binary must still open no socket |

@@ -2,12 +2,14 @@
 status: record
 summary: "Build errors through named functions, so the reporting format can change without its callers."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2026/02/16/diagnostics-factory.html
 author: Alex Kladov (matklad)
 year: 2026
 principles: [7, 9]
 stance: partly
----
+-->
 # Diagnostics Factory
 
 Code that finds a problem should call a function such as `add_long_line` with what it has at hand.

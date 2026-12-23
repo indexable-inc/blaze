@@ -1,7 +1,7 @@
 # Legacy `status: plan` docs that do not yet declare `phase: unstarted | partial | unwired`.
-# `blaze run -q -p scripts --bin docs -- check` refuses any new plan doc missing `phase:`, and
+# `dev docs check` refuses any new plan doc missing `phase:`, and
 # refuses any entry here that now declares `phase:`, is no longer a plan, or no longer exists.
-# `... --bin docs -- write` takes out resolved entries and never adds one.
+# `dev docs write` takes out resolved entries and never adds one.
 docs/future/autodiff.md
 docs/future/gpu/README.md
 docs/future/gpu/plan.md
@@ -76,7 +76,6 @@ docs/plan/design/reflect.md
 docs/plan/design/remote-read.md
 docs/plan/design/run.md
 docs/plan/design/runtime.md
-docs/plan/design/scripts.md
 docs/plan/design/sealed-orphan.md
 docs/plan/design/shared-memo.md
 docs/plan/design/sim.md

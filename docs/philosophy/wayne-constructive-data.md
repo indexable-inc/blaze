@@ -2,12 +2,14 @@
 status: record
 summary: "Making bad states unrepresentable has a price, and some rules are better written as predicates."
 date: 2026-12-23
+---
+<!--
 url: https://www.hillelwayne.com/post/constructive/
 author: Hillel Wayne
 year: 2020
 principles: [6]
 stance: partly
----
+-->
 # Constructive vs Predicative Data
 
 You can shape data so that bad values cannot be written, or accept all values and state a rule. The

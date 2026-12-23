@@ -2,12 +2,14 @@
 status: record
 summary: "The rule against shared mutation is what lets you reason locally, with or without a collector."
 date: 2026-12-23
+---
+<!--
 url: https://without.boats/blog/references-are-like-jumps/
 author: withoutboats
 year: 2024
 principles: [2, 3, 6]
 stance: agree
----
+-->
 # References are like jumps
 
 State that is both shared and mutable makes it impossible to understand one part of a program alone.

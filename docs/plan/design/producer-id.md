@@ -104,8 +104,8 @@ Merkle graph), so unrelated code changes can reuse cached records.
 ## The gate
 
 1. The type: a result key cannot be made without a `ProducerId<P>` of the right `P`.
-2. The hard-zero gate (`scripts/src/bin/ambient/producers.rs`, held at 0 with no ratchet file): it
-   refuses, outside test code, every typed-in producer string in key code. Key code is a string
+2. The former check enforced this rule. It
+   refused, outside test code, every typed-in producer string in key code. Key code is a string
    literal passed first to a hash call
    (`Hasher::new`, `ContentId::of`, `digest`, `derive_key`, `new_derive_key`, `producer`) and a
    string constant that is a domain (passed first to such a call in its file, or named `*DOMAIN*`);

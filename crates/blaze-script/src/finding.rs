@@ -1,8 +1,4 @@
-//! A finding: one place a ratchet counts (AGENTS.md
-//! findings-are-records, rule 81; docs/plan/design/std.md, "What an author that does not tire
-//! can write"). Every ratchet with sites (`ambient`, `allocs`, `casts`, `clones`, `recursion`,
-//! `stops`, `untyped`) answers `{"command": "findings"}` with one [`document`] on standard output.
-//! This module defines the shared schema.
+//! A [`document`] groups findings by the places a ratchet counts.
 //!
 //! The document, [`SCHEMA`]:
 //!
