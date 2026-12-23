@@ -450,7 +450,8 @@ test "the arms of a match test the length once and load the element once" {
         var tests: usize = 0;
         for (0..f.insts.len) |i| {
             const x = f.insts.get(i);
-            if (x.op.isCompare() and (x.lhs == len or x.rhs == len)) tests += 1;
+            // A branch on the length itself asks whether it is zero, which is what `1 <= len` becomes.
+            if ((x.op.isCompare() and (x.lhs == len or x.rhs == len)) or (x.op == .branch and x.lhs == len)) tests += 1;
         }
         try t.expectEqual(loads, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load8));
         // A call is not copied, so whoever comes past it asks again.
