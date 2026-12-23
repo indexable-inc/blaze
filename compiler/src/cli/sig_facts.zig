@@ -23,7 +23,7 @@ pub fn effects(a: A, q: *Worker, d: Def) !S {
     try local.init(backing);
     defer local.deinit();
     var cache: types.solve.Cache = .{};
-    const found = try world.signatureOf(backing, q, .{ .global = q.types.global, .local = &local }, &cache, try q.typeOf(d), d);
+    const found = try world.signatureOf(backing, q, .{ .global = q.types.global, .local = &local }, &cache, try q.typeOf(d), d, null);
     return row(a, found);
 }
 

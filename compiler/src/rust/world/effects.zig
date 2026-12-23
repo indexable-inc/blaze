@@ -14,6 +14,7 @@ const glue = @import("../mono/glue.zig");
 const intrinsics = @import("../mono/intrinsics.zig");
 const dispatch = @import("../mono/dispatch.zig");
 const mono = @import("../mono/effects/mod.zig");
+const flow = @import("../mono/effects/flow.zig");
 const settle = @import("../mono/effects/graph.zig").settle;
 const row = @import("../effect.zig");
 const symbols = @import("symbols.zig");
@@ -66,7 +67,7 @@ pub const Signature = struct {
 };
 
 /// One root, including all of its callees, unwind paths and cycles.
-pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.solve.Cache, term: T, bounds: ?Def) anyerror!Signature {
+pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.solve.Cache, term: T, bounds: ?Def, filter: ?flow.Filter) anyerror!Signature {
     var arena: std.heap.ArenaAllocator = .init(backing);
     defer arena.deinit();
     var extra: row.Row = 0;
@@ -77,11 +78,26 @@ pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.
         .cache = cache,
         .keep = null,
         .signature = &extra,
+        .filter = filter,
     };
-    const root = try ask.node(term, if (bounds) |d| try ask.given(d) else T.no_args);
+    // A recursive call runs the entire closure, even when the root only asks about one expression.
+    const root = if (filter != null)
+        try ask.new(.{ .term = try types.fold.erase(ts, term), .env = .no_args }, null)
+    else
+        try ask.node(term, if (bounds) |d| try ask.given(d) else T.no_args);
     const found = (try ask.finish(backing))[@backingInt(root)];
 
     return .from(found, extra);
+}
+
+pub fn instanceRow(queue: anytype, def: Def, args: T) !row.Row {
+    return closureRow(queue, def, args, null);
+}
+
+pub fn closureRow(queue: anytype, def: Def, args: T, filter: ?flow.Filter) !row.Row {
+    const term = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
+    const sig = try signatureOf(queue.q.query_scratch orelse queue.a, queue.q, queue.ts, &queue.solve_cache, term, null, filter);
+    return if (sig.unknown) row.all else sig.bits;
 }
 
 pub const Effects = struct {
@@ -93,6 +109,7 @@ pub const Effects = struct {
     /// For a single signature, also follow unwind edges and collect Blaze's
     /// effects outside the world schema. World records do not cache these.
     signature: ?*row.Row = null,
+    filter: ?flow.Filter = null,
     /// Of those that no other run can name, or all where nothing is kept.
     numbers: Map(Key, Node) = .empty,
     named: Map(u128, Node) = .empty,
@@ -329,8 +346,11 @@ pub const Effects = struct {
                 };
                 if (e.q.reads) |r| r.open();
                 var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .rows = &own };
+                if (i == 0) one.filter = e.filter;
                 const failed = one.named(key.term);
                 const from: @import("../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
+                // A signature consumes every reachable body directly, outside world records.
+                if (e.signature != null) if (e.q.reads) |r| r.touch(from);
                 failed catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => own.perhaps = all,
@@ -365,6 +385,7 @@ const One = struct {
     solver: Solver,
     env: T,
     rows: *Rows,
+    filter: ?flow.Filter = null,
 
     fn unknown(o: *One) void {
         o.rows.perhaps = all;
@@ -395,6 +416,7 @@ const One = struct {
     fn function(o: *One, f: Item) anyerror!void {
         const q = o.e.q;
         if (f.def.isMade()) return o.unknown();
+        q.read(f.def, .shell);
         switch (q.kind(f.def)) {
             // It puts its arguments into a value.
             .constructor => return,
@@ -414,7 +436,6 @@ const One = struct {
         const parent = q.parent(f.def) orelse return o.unknown();
         switch (q.kind(parent)) {
             .foreign_mod => {
-                q.read(f.def, .shell);
                 if (o.e.signature) |bits| {
                     const range = q.node(f.def).item_fn.effects;
                     if (range.start != range.end) {
@@ -430,7 +451,6 @@ const One = struct {
             },
             else => {},
         }
-        q.read(f.def, .shell);
         if (!hasBody(q.db.crates[f.def.crate], f.def, q.kind(f.def))) return o.unknown();
         switch ((try flows.stored.graph(q, f.def, false)).*) {
             .family => |family| try o.scan(&try family.body.body(o.a), f.args),
@@ -536,7 +556,7 @@ const One = struct {
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
         const calls: Calls = .{ .one = o, .args = args };
-        if (o.e.signature != null) return @import("../mono/effects/flow.zig").scan(o.a, body, calls);
+        if (o.e.signature != null) return flow.scanFiltered(o.a, body, calls, o.filter);
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
