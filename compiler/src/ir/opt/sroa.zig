@@ -85,6 +85,7 @@ pub fn byteFacts(a: Allocator, f: *Function) !Bits {
 
 const Plan = @import("rewrite.zig");
 const halves = @import("halves.zig");
+const runs = @import("passes.zig").runs;
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     return runTracked(a, f, scratch, null);
@@ -93,7 +94,7 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 const Trace = @import("../explain.zig").Trace;
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     var forwarded = try forwardSlots(a, f, scratch, trace);
-    forwarded = try halves.join(a, f, scratch) or forwarded;
+    forwarded = runs(.halves) and try halves.join(a, f, scratch) or forwarded;
     if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
 }
@@ -157,7 +158,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
-    const widened = try halves.widen(a, f, tracked, scratch);
+    const widened = runs(.halves) and try halves.widen(a, f, tracked, scratch);
     if (widened) {
         const fresh = try directSlots(scratch, f);
         tracked.deinit(scratch);
