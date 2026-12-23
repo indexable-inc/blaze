@@ -821,6 +821,29 @@ fn Builder(comptime Names: type) type {
                 .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.path == .none or x.rest == .yes) .rest else .none,
             } };
         }
+        fn construction(b: *B, i: I, x: @FieldType(t.Node, "expr_call")) Error!?h.Node {
+            const tr = b.tree();
+            const nodes = tr.list(x.args);
+            if (nodes.len == 0 or tr.tag(nodes[0]) != .expr_struct_field or tr.tag(x.callee) != .expr_path) return null;
+            const path_id = tr.as(.expr_path, x.callee).path;
+            if (!b.omitted(path_id)) {
+                const p = try b.lookup(path_id);
+                if (p.res == .def) {
+                    const kind = b.names.column(p.res.def, .kind);
+                    if (p.unresolved != 0 or (kind != .struct_ and kind != .variant and kind != .type_alias and kind != .union_)) return null;
+                } else if (p.res != .self_type and p.res != .self_constructor) return null;
+            }
+            var fields = x.args;
+            const last = nodes[nodes.len - 1];
+            const update = tr.tag(last) == .expr_range;
+            if (update) fields.len -= 1;
+            return try b.structure(i, .{
+                .path = path_id,
+                .fields = fields,
+                .base = if (update) tr.as(.expr_range, last).end else .none,
+                .rest = .yes,
+            });
+        }
         fn callArguments(b: *B, i: I, x: @FieldType(t.Node, "expr_call"), callee: E) Error!h.Range(E) {
             const mode = b.callMode(i, callee);
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
@@ -1077,7 +1100,8 @@ fn Builder(comptime Names: type) type {
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
-                .expr_call => |x| {
+                .expr_call => |x| construct: {
+                    if (comptime @TypeOf(b.names.*) == Crate) if (try b.construction(i, x)) |value| break :construct value;
                     if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
                     const callee = try b.expr(x.callee);
                     return b.call(i, .{ .call = .{ .callee = callee, .args = try b.callArguments(i, x, callee) } });
@@ -1122,7 +1146,10 @@ fn Builder(comptime Names: type) type {
                 .expr_break => |x| .{ .break_ = .{ .label = try b.label(i, x.label), .value = try b.opt(x.value) } },
                 .expr_become => |x| .{ .become_ = try b.expr(x.value) },
                 .expr_yield => |x| .{ .yield_ = try b.opt(x.value) },
-                .expr_tuple => |x| .{ .tuple = try b.sequence(E, x.elems, null) },
+                .expr_tuple => |x| if (x.elems.len == 0 and b.choices != null and b.choices.?.constructors.contains(b.placeOf(i)))
+                    try b.structure(i, .{ .path = .none, .fields = .{}, .base = .none, .rest = .yes })
+                else
+                    .{ .tuple = try b.sequence(E, x.elems, null) },
                 .expr_array => |x| .{ .array = try b.sequence(E, x.elems, null) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| try b.structure(i, x),

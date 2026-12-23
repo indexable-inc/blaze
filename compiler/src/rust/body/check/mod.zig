@@ -947,7 +947,7 @@ pub fn Context(comptime Q: type) type {
             while (it.next()) |goal| if (c.textBound(root, goal)) return true;
             return false;
         }
-        // Only a known struct changes the meaning of braces. An open variable
+        // Only a known struct changes the meaning of a record. An open variable
         // can itself be inferred as a structural record. Never search by labels.
         fn constructor(c: *C, e: E, expected: ?T) !void {
             const choices = c.choices orelse return;
@@ -977,7 +977,7 @@ pub fn Context(comptime Q: type) type {
                     return v;
                 },
                 .tuple => |x| {
-                    if (x.labels != .empty) try c.constructor(e, expected);
+                    if (x.labels != .empty or x.len == 0) try c.constructor(e, expected);
                     return ops.infer(c, e, expected);
                 },
                 .struct_ => |x| return record(c, e, x, expected),

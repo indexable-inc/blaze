@@ -304,6 +304,19 @@ pub const Walk = struct {
         }
     }
 
+    fn constructorPath(w: *Walk, n: Index) !bool {
+        const t = w.ast();
+        const p = t.as(.path, n);
+        if (p.global == .expected or p.qself != .none or p.segments.len == 0) return false;
+        const site: Place = .{ .buffer = w.at.buffer, .node = n };
+        if (p.segments.len == 1 and w.lexical(w.key(t.token(t.list(p.segments)[0]), .local)) != null) return false;
+        var small: [16]ids.Symbol = undefined;
+        const seg = w.c.segments(site, if (p.segments.len <= small.len) &small else try w.c.a.alloc(ids.Symbol, p.segments.len));
+        const scope = w.c.scope(w.owner);
+        const begin = w.c.start(site);
+        return w.c.table.resolve(scope, .values, seg, begin) == null and w.c.table.resolve(scope, .types, seg, begin) != null;
+    }
+
     fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
         if (n == .none) return;
         const t = w.ast();
@@ -959,7 +972,13 @@ pub const Walk = struct {
                 try w.visit(p.ty);
             },
             .expr_call => |p| {
-                try w.visit(p.callee);
+                // Braced structs only have a type binding. Prefer a value
+                // binding when both namespaces contain the name.
+                if (p.args.len != 0 and t.tag(t.list(p.args)[0]) == .expr_struct_field and t.tag(p.callee) == .expr_path and
+                    try w.constructorPath(t.as(.expr_path, p.callee).path))
+                    try w.path(t.as(.expr_path, p.callee).path, .types)
+                else
+                    try w.visit(p.callee);
                 if (codeTarget(w.c, .{ .buffer = w.at.buffer, .node = p.callee })) |target| {
                     var pos: usize = 0;
                     for (0..p.args.len) |i| {
