@@ -715,7 +715,7 @@ const samples = @import("../ir/opt/profile.zig");
 const Optimization = struct {
     goal: native.Goal,
     counts: ?S = null,
-    map: ?*S = null,
+    map: ?*ProfileMap = null,
 
     fn identity(opt: Optimization, a: A, key: S) !S {
         const data = opt.counts orelse return key;
@@ -1187,12 +1187,15 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var map: S = "";
+    var map: ProfileMap = undefined;
     var optimization = Optimization{ .goal = o.goal };
     if (o.profile) |profile| {
         if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
         switch (profile) {
-            .map => optimization.map = &map,
+            .map => |file| {
+                map = .{ .file = file };
+                optimization.map = &map;
+            },
             .counts => |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
                 try notDone(a, w, "read", file, err);
                 return .{ .status = 2 };
@@ -1279,21 +1282,13 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
         if (p.image) |*image| {
-            if (optimization.map != null) {
-                const file = o.profile.?.map;
+            if (optimization.map) |profile| {
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, p.product.entry, name);
                 defer a.free(bytes);
-                if (image.* == .aarch64_macos) {
-                    const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
-                    // Do not charge samples from private specializations to the final source function.
-                    const offsets = image.aarch64_macos.fn_byte_offsets.items;
-                    const owners = p.product.module.functions.items.len;
-                    const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
-                    map = try samples.machMap(a, map, layout.uuid, layout.text_offset, end, offsets[0..owners]);
-                }
-                writeProfileMap(io, file, map) catch |err| {
-                    try notDone(a, w, "write", file, err);
+                const data = try profile.layout(a, image, bytes, p.product.module.functions.items.len);
+                Io.Dir.cwd().writeFile(io, .{ .sub_path = profile.file, .data = data, .flags = .{ .exclusive = true } }) catch |err| {
+                    try notDone(a, w, "write", profile.file, err);
                     return .{ .status = 2, .library = l.library };
                 };
             } else try dest.write(a, io, image, p.product.entry);
@@ -1323,9 +1318,19 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
-fn writeProfileMap(io: Io, file: S, map: S) !void {
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } });
-}
+const ProfileMap = struct {
+    file: S,
+    template: S = "",
+
+    fn layout(self: ProfileMap, a: A, image: *const executable.Image, bytes: S, owners: usize) !S {
+        if (image.* != .aarch64_macos) return self.template;
+        const debug = try @import("../codegen/macho.zig").debugLayout(bytes);
+        // Do not charge samples from private specializations to the final source function.
+        const offsets = image.aarch64_macos.fn_byte_offsets.items;
+        const end = if (owners < offsets.len) offsets[owners] else debug.text_size;
+        return samples.machMap(a, self.template, debug.uuid, debug.text_offset, end, offsets[0..owners]);
+    }
+};
 
 /// What a build read or looked for, one file on each line: its size, inode, and times of change in nanoseconds, or `-`
 /// where nothing was, then its path. `packages/live` compares them with what is there.
@@ -1483,7 +1488,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     };
     var hits: usize = 0;
     const measured: samples.Program = .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
-    if (optimization.map) |out| out.* = try measured.template(a);
+    if (optimization.map) |out| out.template = try measured.template(a);
     const input = if (optimization.counts) |counts| measured.apply(a, counts) catch |err| {
         if (err == error.OutOfMemory) return err;
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
