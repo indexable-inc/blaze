@@ -24,7 +24,10 @@ pub fn expectTemplate(a: A, path: S, text: S) !void {
     const tokens = try lex(a, symbols, text, edition);
     const tree = try @import("syntax/parse.zig").parseFull(a, &tokens);
     for (tree.tree.faults()) |fault| std.debug.print("{s}: {s}\n", .{ path, fault.message });
-    try std.testing.expect(tree.node != .none and tree.tree.faults().len == 0);
+    // Whole files store their root at index zero. Only fragments return a node.
+    try std.testing.expect(tree.tree.faults().len == 0);
+    try std.testing.expect(tree.tree.tag(.none) == .root);
+    try std.testing.expectEqual(tokens.tags.len - 1, tree.end);
 }
 
 pub const Start = struct {
