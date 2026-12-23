@@ -4,76 +4,7 @@
 //! no arguments function: a holder of `Args` reads them, no one else.
 
 // TODO: Keep raw argument bytes at startup and check UTF-8 only when a caller asks for text.
-use alloc::{string::String, sync::Arc, vec::Vec};
-
-use blaze_own::SharedAlloc;
-
-/// A world's command line, the program's own name first: what an [`Args`] reads.
-#[derive(Clone)] // clone: a refcount, or a `&'static`
-pub struct ArgList(Source);
-
-#[derive(Clone)]
-enum Source {
-    /// The process's own, checked UTF-8 at start ([`crate::rt::block`]), less the `skip`
-    /// arguments after the program's name the launcher took (an ordinary start's `--grant`s).
-    Process { args: &'static [&'static str], skip: usize },
-    Given(Arc<[String]>),
-    Owned(blaze_own::Arc<blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>, SharedAlloc<'static>>),
-}
-
-impl ArgList {
-    /// A command line of owned text: a run spec's, or a test's.
-    pub fn given(args: Vec<String>) -> ArgList {
-        // alloc: once per world, its command line.
-        ArgList(Source::Given(args.into()))
-    }
-
-    /// A command line built from borrowed slices in an explicit shared allocator (e.g. a resident
-    /// daemon request's argv).
-    pub fn from_slices_in(args: &[&str], alloc: SharedAlloc<'static>) -> ArgList {
-        let mut owned: blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>> =
-            blaze_own::Vec::with_capacity_in(args.len(), alloc);
-        for &arg in args {
-            owned.push(blaze_own::String::from_str_in(arg, alloc));
-        }
-        ArgList(Source::Owned(blaze_own::Arc::new_in(owned, alloc)))
-    }
-
-    /// The process's own, borrowed from its start block.
-    pub(crate) fn process(block: &'static crate::rt::block::Block) -> ArgList {
-        ArgList::process_after(block, 0)
-    }
-
-    /// The process's own less the `skip` arguments after its name, which the launcher took.
-    pub(crate) fn process_after(block: &'static crate::rt::block::Block, skip: usize) -> ArgList {
-        ArgList(Source::Process { args: &block.args, skip })
-    }
-
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    fn get(&self, at: usize) -> Option<&str> {
-        match &self.0 {
-            Source::Process { args, skip } => match at {
-                0 => args.first().copied(),
-                _ => args.get(at.saturating_add(*skip)).copied(),
-            },
-            Source::Given(args) => args.get(at).map(String::as_str),
-            Source::Owned(args) => args.get(at).map(blaze_own::String::as_str),
-        }
-    }
-
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    fn len(&self) -> usize {
-        match &self.0 {
-            Source::Process { args, skip } => args.len().saturating_sub(*skip),
-            Source::Given(args) => args.len(),
-            Source::Owned(args) => args.len(),
-        }
-    }
-}
+pub use crate::io::ArgList;
 
 /// The command line, the program's own name first.
 #[derive(Clone)] // clone: a refcount
@@ -82,13 +13,6 @@ pub struct Args {
 }
 
 impl Args {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub(crate) fn new(args: ArgList) -> Args {
-        Args { args }
-    }
-
     /// Wraps an [`ArgList`] as an [`Args`] capability (e.g. a resident daemon constructing one
     /// from a client request's decoded argv).
     #[blaze::nopanic]
@@ -129,14 +53,22 @@ impl Args {
     }
 }
 
-impl core::fmt::Debug for ArgList {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries((0..self.len()).filter_map(|at| self.get(at))).finish()
-    }
-}
-
 impl core::fmt::Debug for Args {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.each()).finish()
     }
 }
+
+impl Args {
+    /// Acquire the args capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        io.offered_args().map(Args::from_list)
+    }
+
+    /// Require the args capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "args" })
+    }
+}
+
+impl blaze_reach::Capability for Args {}

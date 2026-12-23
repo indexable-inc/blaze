@@ -47,8 +47,8 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     task::{Class, Scope, TaskError},
 };

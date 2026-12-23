@@ -1,3 +1,5 @@
+//! Find matches and grow output for LZ4 and Snappy. Use deflate for RFC 1951 streams.
+//!
 //! LZ77 match finding and decode buffer growth for LZ4 and Snappy.
 
 #![cfg_attr(not(test), no_std)]

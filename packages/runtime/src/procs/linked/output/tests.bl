@@ -1,6 +1,6 @@
 //! The collector of `Spawner::output` on a scripted child (its sans-IO core: known answers, a
 //! refusal, a planted bug its oracle catches) and the spec's checks. The native driver needs a
-//! real child, which the simulation does not offer (`Host::spawner` is missing there).
+//! real child, which the simulation does not offer (`crate::procs::Spawner::need` is missing there).
 
 use blaze_own::{HostPath, OsStr, RootedPath, planted::Planted};
 

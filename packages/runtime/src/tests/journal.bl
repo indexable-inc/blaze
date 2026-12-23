@@ -17,7 +17,7 @@ fn a_write_after_the_cursor_is_named_by_the_next_replay() {
     let io = Io::sim(43);
     io.with_sim(|sim| sim.set_journal(Journal::FsEvents)).expect("a simulated world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let ws = fs.open_dir(&cx, &path("ws")).expect("the folder ws");
     write_synced(&cx, &ws, &path("src/lib.rs"), b"mod a;").expect("ws/src/lib.rs is written");
 
@@ -54,7 +54,7 @@ fn a_reset_or_a_lost_subtree_is_said() {
     let io = Io::sim(44);
     io.with_sim(|sim| sim.set_journal(Journal::FsEvents)).expect("a simulated world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let ws = fs.open_dir(&cx, &path("ws")).expect("the folder ws");
     write_synced(&cx, &ws, &path("src/lib.rs"), b"").expect("ws/src/lib.rs is written");
     let at = ws.changes_since(&cx, Cursor::None).expect("the journal's place").cursor;
@@ -78,7 +78,7 @@ fn no_journal_is_refused_before_any_effect() {
     let io = Io::sim(45);
     io.with_sim(|sim| sim.set_journal(Journal::None)).expect("a simulated world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let ws = fs.open_dir(&cx, &path("ws")).expect("the folder ws");
     io.record();
     io.asked();
@@ -100,7 +100,7 @@ fn a_held_stream_names_each_write_at_its_flush_as_a_replay_from_its_cursor_does(
     let io = Io::sim(47);
     io.with_sim(|sim| sim.set_journal(Journal::FsEvents)).expect("a simulated world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let ws = fs.open_dir(&cx, &path("ws")).expect("the folder ws");
     write_synced(&cx, &ws, &path("src/lib.rs"), b"mod a;").expect("ws/src/lib.rs is written");
     let mut held = ws.hold_changes(&cx).expect("a held stream");
@@ -136,7 +136,7 @@ fn the_root_is_journaled_with_its_own_level() {
     let io = Io::sim(46);
     io.with_sim(|sim| sim.set_journal(Journal::FsEvents)).expect("a simulated world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let top = fs.root();
     write_synced(&cx, &top, &path("crates/a/src/lib.rs"), b"").expect("crates/a/src/lib.rs is written");
     let at = top.changes_since(&cx, Cursor::None).expect("the root's journal place").cursor;
@@ -162,7 +162,7 @@ fn cursor_none_skips_flush_barrier_and_preserves_subsequent_writes() {
     let io = Io::sim(48);
     io.with_sim(|sim| sim.set_journal(Journal::FsEvents)).expect("a simulated world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let ws = fs.open_dir(&cx, &path("ws")).expect("the folder ws");
     write_synced(&cx, &ws, &path("src/lib.rs"), b"pub fn a() {}").expect("ws/src/lib.rs is written");
 

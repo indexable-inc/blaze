@@ -18,8 +18,10 @@ blaze-hex.workspace = true
 blaze-ids.workspace = true
 blaze-mem.workspace = true
 blaze-own.workspace = true
+blaze-path.workspace = true
 blaze-reflect.workspace = true
 blaze-runtime.workspace = true
+blaze-stop.workspace = true
 
 [dev-dependencies]
 blaze-core = { workspace = true, features = ["testing"] }

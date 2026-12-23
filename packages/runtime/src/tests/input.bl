@@ -46,7 +46,7 @@ fn scripted(io: &Io, bytes: &[u8]) -> Result<In, Finding> {
         sim.stdin_ends();
     })
     .ok_or(Finding::NoInput)?;
-    io.need_input().map_err(|_| Finding::NoInput)
+    crate::input::In::need(&io).map_err(|_| Finding::NoInput)
 }
 
 /// `into` against `want`: equal, or the finding naming what the reads held.

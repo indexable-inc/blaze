@@ -573,7 +573,7 @@ pub fn scope_of<A: Allocator + Clone>(
     match kind {
         Kind::Dir { write } => {
             if value != START_FOLDER {
-                crate::path::Path::new(value).map_err(|_| bad.clone())?;
+                blaze_path::Path::new(value).map_err(|_| bad.clone())?;
             }
             Ok(Scope::Dir { path: String::from_str_in(value, alloc), write })
         }

@@ -9,7 +9,8 @@ use blaze_core::{Done, Effect};
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root, world, write_synced};
-use crate::{Plant, path::Path};
+use blaze_path::Path;
+use crate::Plant;
 
 const PARTS: [&str; 7] = ["a", "b", "..", ".", "", "c.d", "..."];
 
@@ -35,7 +36,7 @@ fn plan(tape: &Tape) -> Plan {
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let jail = io.need_fs().map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("jail/in")).map_err(|e| format!("harness: {e}"))?;
+    let jail = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("jail/in")).map_err(|e| format!("harness: {e}"))?;
     io.record();
     // The names written so far, each branch in its own terms: a later write that clashes with
     // one of them is refused by every disk, and still touches nothing outside the jail.

@@ -14,7 +14,9 @@ use blaze_mem::Frame;
 use blaze_own::Vec as OwnVec;
 
 use super::{Fs, Meta};
-use crate::{Plant, Stopped, cx::Cx, io::Io, mem::Bytes, path::Path};
+use blaze_stop::Stopped;
+use blaze_path::Path;
+use crate::{Plant, cx::Cx, io::Io, mem::Bytes};
 
 /// One folder above the start folder, from [`Fs::ancestors_in`]: read-only.
 #[derive(Clone)] // clone: authority held, refcounts

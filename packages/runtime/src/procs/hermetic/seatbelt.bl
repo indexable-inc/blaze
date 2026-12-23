@@ -1,4 +1,4 @@
-//! [`Level::Inputs`](super::Level::Inputs) on macOS: Seatbelt (a thin driver).
+//! [`Level::Inputs`](blaze_sandbox_plan::Level::Inputs) on macOS: Seatbelt (a thin driver).
 //!
 //! The plan (plan.bl) is rendered as an SBPL profile: deny by default; run only the program and
 //! the named helpers (literals); read each plan rule (a literal for a file, a subpath for a
@@ -27,7 +27,7 @@
 //! linked start stays `posix_spawn`).
 //!
 //! The budget is metered, not held: `proc_listpgrppids` enumerates the live processes in the
-//! child's process group every [`super::machine::METER_EVERY`], `proc_pid_rusage` sums each
+//! child's process group every [`blaze_sandbox_plan::machine::METER_EVERY`], `proc_pid_rusage` sums each
 //! member's self + reaped-child user/system CPU time and physical footprint (treating `ESRCH` on
 //! an individual PID as a benign exit race), and its group is killed (`killpg`) when a cap is
 //! passed.
@@ -40,19 +40,17 @@ use core::time::Duration;
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 
-use super::{
-    Access, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, StartView, Usage,
-    native::{Confiner, NativePort, run_spec},
-    run_through,
-};
+use blaze_sandbox_plan::{Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage};
+use super::{StartView, native::{Confiner, NativePort, run_spec},
+    run_through};
 use crate::{
     clock::Clock,
     cx::Cx,
     procs::{Run, Spawner, Started, Streams},
 };
 
-/// The loader and the system libraries, read whole (from `blaze_roots::seatbelt::MACOS_SYSTEM`).
-pub const SYSTEM: [&str; 3] = blaze_roots::seatbelt::MACOS_SYSTEM;
+use blaze_sandbox_plan::plan::profile;
+use blaze_roots::seatbelt::MACOS_SYSTEM;
 
 /// `sandbox-exec`, the OS's own.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -62,7 +60,7 @@ pub(super) fn run<'a>(
     spawner: &Spawner,
     clock: &Clock,
     cx: &Cx,
-    spec: &'a HermeticSpec<'a>,
+    spec: &'a HermeticSpec<'a, super::VerifiedExec>,
     files: &dyn RootFiles,
     alloc: Alloc<'a>,
 ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
@@ -73,25 +71,7 @@ pub(super) fn run<'a>(
         alloc,
         Seatbelt { timebase: blaze_sys::macos::timebase(), peak_cpu: Duration::ZERO },
     );
-    run_through(spec, &mut port, files, &SYSTEM, alloc, NoPlant)
-}
-
-/// The SBPL profile of `plan` (module docs), NUL-ended text in `alloc`.
-pub fn profile<'a>(plan: &Plan, alloc: Alloc<'a>) -> Result<impl core::ops::Deref<Target = [u8]> + 'a, Fault> {
-    use blaze_roots::seatbelt::{SbplAccess, SbplError, SbplRule, render_sbpl};
-    let rules = plan.rules().map(|rule| SbplRule {
-        path: rule.path,
-        subtree: rule.subtree,
-        access: match rule.access {
-            Access::Read => SbplAccess::Read,
-            Access::Write => SbplAccess::Write,
-            Access::Exec => SbplAccess::Exec,
-        },
-    });
-    render_sbpl(rules, alloc).map_err(|err| match err {
-        SbplError::OutOfMemory => Fault::OutOfMemory,
-        SbplError::BadPath { at } => Fault::PathRefused { at },
-    })
+    run_through(spec, &mut port, files, &MACOS_SYSTEM, alloc, NoPlant)
 }
 
 /// The macOS confiner: `sandbox-exec` with the plan's profile, and the process-group rusage meter.

@@ -1,3 +1,5 @@
+//! Parse diagnostic output and inline Markdown. Use syntax-tree for source trees.
+//!
 //! Pure `#![no_std]`, zero-unsafe, sans-IO inline-Markdown parser and universal compiler/CLI
 //! diagnostic line classifier built on allocator capabilities.
 //!

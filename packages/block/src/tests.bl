@@ -28,11 +28,11 @@ use blaze_sim::{Broken, Config, Tape, check, controls};
 use super::{
     Aligned, AlignedMut, Block, BlockKind, BlockPlant, BlockSize, Blocks, Device, Durable, Lba, OverFile, OverSim,
 };
+use blaze_path::Path;
 use blaze_runtime::{
     cx::Cx,
     fs::{Dir, ReadWrite},
     io::Io,
-    path::Path,
 };
 
 /// What the suite's oracle saw broken.
@@ -367,7 +367,7 @@ const FILE_BLOCKS: Blocks = Blocks(64);
 
 impl FileRig {
     fn new(io: Io, cx: &Cx, plant: BlockPlant, simulated: bool) -> Result<FileRig, Broken<Conform>> {
-        let fs = io.need_fs().map_err(|e| harness("the world's files", e))?;
+        let fs = blaze_runtime::fs::Fs::need(&io).map_err(|e| harness("the world's files", e))?;
         let at = Path::new("blocks").map_err(|e| harness("a plain path", e))?;
         let dir = fs.open_dir(cx, &at).map_err(|e| harness("the folder", e))?;
         let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;

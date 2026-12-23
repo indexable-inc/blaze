@@ -13,7 +13,7 @@
 //!     s.fields.iter().map(|f| points.call(layout, (&f.ty, target)).size).sum()
 //! }
 //!
-//! let eval = Eval::memo(&io.need_mem()?, MemoLimit { entries: 1 << 16, bytes: 64 << 20 })?;
+//! let eval = Eval::memo(&blaze_runtime::mem::Mem::need(&io)?, MemoLimit { entries: 1 << 16, bytes: 64 << 20 })?;
 //! let size = eval.call(cx, size_of, (&s, &target));
 //! ```
 //!
@@ -152,8 +152,8 @@ use blaze_mem::Frame;
 use crate::tests::Plant;
 use blaze_ids::{Hasher as ContentHasher, ContentId};
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_stop::Stopped;
 use blaze_runtime::{
-    Stopped,
     cx::Cx,
     mem::{Arena, Mem},
     sync::{LocalLock, LocalShared},

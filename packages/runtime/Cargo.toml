@@ -22,14 +22,19 @@ blaze-alloc-count = { workspace = true, optional = true }
 blaze-assert.workspace = true
 blaze-atomics.workspace = true
 blaze-budget.workspace = true
+blaze-build-id.workspace = true
+blaze-bulk-io.workspace = true
 blaze-bytes.workspace = true
 blaze-cbor.workspace = true
 blaze-core.workspace = true
 blaze-data.workspace = true
 blaze-digest.workspace = true
+blaze-disk-ledger.workspace = true
 blaze-error.workspace = true
+blaze-file-effects.workspace = true
 blaze-flat.workspace = true
 blaze-freeze.workspace = true
+blaze-gpu-device.workspace = true
 blaze-h1 = { workspace = true, optional = true }
 blaze-hash.workspace = true
 blaze-hex.workspace = true
@@ -45,21 +50,27 @@ blaze-meter.workspace = true
 blaze-module_region.workspace = true
 blaze-name.workspace = true
 blaze-own.workspace = true
+blaze-path.workspace = true
 blaze-paths.workspace = true
+blaze-process-effects.workspace = true
 blaze-reach.workspace = true
 blaze-reclaim.workspace = true
 blaze-rng.workspace = true
 blaze-roots.workspace = true
 blaze-safety.workspace = true
+blaze-sandbox-plan.workspace = true
 blaze-secret.workspace = true
 blaze-sha256.workspace = true
 blaze-sim = { workspace = true, optional = true }
 blaze-spin.workspace = true
+blaze-stop.workspace = true
 blaze-sys.workspace = true
-blaze-test_kit = { workspace = true, optional = true }
+blaze-telemetry.workspace = true
+blaze-test-collections = { workspace = true, optional = true }
 blaze-text.workspace = true
 blaze-url.workspace = true
 blaze-wire.workspace = true
+blaze-work-queue.workspace = true
 
 [target.'cfg(blaze_check)'.dependencies]
 blaze-check.workspace = true
@@ -68,14 +79,15 @@ blaze-check.workspace = true
 batteries = ["dep:blaze-alloc-count"]
 requests = ["dep:blaze-h1"]
 sim-draws = ["dep:blaze-sim"]
-testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
+testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test-collections"]
 
 [dev-dependencies]
 blaze-cell.workspace = true
 blaze-core = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
-blaze-test_kit.workspace = true
+blaze-stdio-effects.workspace = true
+blaze-test-collections.workspace = true
 blaze-time.workspace = true
 blaze-watch.workspace = true
 

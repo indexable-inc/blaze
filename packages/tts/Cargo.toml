@@ -15,6 +15,7 @@ doctest = false
 
 [dependencies]
 blaze-digest.workspace = true
+blaze-gpu-device.workspace = true
 blaze-machine.workspace = true
 blaze-math.workspace = true
 blaze-runtime.workspace = true

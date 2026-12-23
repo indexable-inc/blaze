@@ -914,12 +914,12 @@ where
         Ok(cx) => cx,
         Err(stopped) => could_not(test, &stopped, alloc),
     };
-    let fs = match io.need_fs() {
+    let fs = match crate::fs::Fs::need(&io) {
         Ok(fs) => fs,
         Err(why) => could_not(test, &why, alloc),
     };
     for file in laid.iter() {
-        let path = match crate::path::Path::new(file.name.as_str()) {
+        let path = match blaze_path::Path::new(file.name.as_str()) {
             Ok(path) => path,
             Err(why) => could_not(test, &why, alloc),
         };

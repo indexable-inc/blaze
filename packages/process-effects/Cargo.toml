@@ -1,0 +1,23 @@
+[package]
+name = "blaze-process-effects"
+description = "Linear process requests and a deterministic handler"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-core.workspace = true
+blaze-machine.workspace = true
+blaze-own.workspace = true
+blaze-stop.workspace = true
+
+[lints]
+workspace = true

@@ -755,7 +755,8 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
-    use blaze_runtime::{io::Io, mem::TASK_FRAME, path::Path};
+    use blaze_path::Path;
+    use blaze_runtime::{io::Io, mem::TASK_FRAME};
 
     const ID: CacheIdentity = CacheIdentity {
         code_hash: [1; 32],
@@ -765,7 +766,7 @@ mod tests {
 
     fn open(io: &Io) -> (Cx, Cache<ReadWrite>) {
         let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).expect("root frame");
-        let dir = io.need_fs().expect("filesystem").open_dir(&cx, &Path::new("store").expect("path")).expect("store");
+        let dir = blaze_runtime::fs::Fs::need(&io).expect("filesystem").open_dir(&cx, &Path::new("store").expect("path")).expect("store");
         (cx, Cache::beneath(&dir))
     }
 
