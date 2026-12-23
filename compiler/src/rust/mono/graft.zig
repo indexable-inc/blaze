@@ -225,6 +225,39 @@ pub fn mapTerminator(m: anytype, t: g.Terminator) !g.Terminator {
     return out;
 }
 
+/// For `mapStatement` and `mapTerminator`: other places in the same graph, as `of.at(place)` gives them.
+pub fn Change(comptime Of: type) type {
+    return struct {
+        h: *Host,
+        of: Of,
+
+        pub fn place(m: *@This(), p: g.Place) !g.Place {
+            return m.of.at(p);
+        }
+
+        pub fn list(m: *@This(), r: g.Range) !g.Range {
+            const start = try index(m.h.operands.items.len);
+            for (r.start..r.start + r.len) |i| {
+                const op = try mapOperand(m, m.h.operands.items[i]);
+                try m.h.operands.append(m.h.a, op);
+            }
+            return .{ .start = start, .len = r.len };
+        }
+
+        pub fn to(_: *@This(), b: g.Block) !g.Block {
+            return b;
+        }
+
+        pub fn targets(_: *@This(), r: g.Range) !g.Range {
+            return r;
+        }
+
+        pub fn unwind(_: *@This(), u: g.Unwind) !g.Unwind {
+            return u;
+        }
+    };
+}
+
 /// Where the fields of a coroutine's frame are in the host. See `flow/drops/coroutine.zig`.
 pub const Frame = struct {
     state: g.Local,
@@ -366,7 +399,7 @@ pub const Host = struct {
     }
 
     /// Ends each of `places` in turn and goes to `target`. If one panics, the others still end before `unwind`.
-    fn endAll(h: *Host, places: []const g.Local, at: g.BlockInfo, target: g.Block, unwind: g.Unwind, ends: anytype) !g.Block {
+    pub fn endAll(h: *Host, places: []const g.Local, at: g.BlockInfo, target: g.Block, unwind: g.Unwind, ends: anytype) !g.Block {
         var next = target;
         var pad = unwind;
         var i = places.len;

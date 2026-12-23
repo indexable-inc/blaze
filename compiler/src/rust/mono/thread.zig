@@ -431,34 +431,17 @@ fn unwrapOne(h: *Host, answer: g.Local) !void {
     }
     const t = value orelse return;
     const Alone = struct {
-        h: *Host,
         answer: g.Local,
         value: g.Local,
-        pub fn place(m: *@This(), p: g.Place) !g.Place {
+        pub fn at(m: @This(), p: g.Place) !g.Place {
             if (p.local != m.answer) return p;
             // Storage of the whole. Its value has the same.
             if (p.path.len == 0) return .of(m.value);
             return .{ .local = m.value, .path = .{ .start = p.path.start + 2, .len = p.path.len - 2 } };
         }
-        pub fn list(m: *@This(), r: g.Range) !g.Range {
-            const start = try index(m.h.operands.items.len);
-            for (r.start..r.start + r.len) |i| {
-                const op = try graft.mapOperand(m, m.h.operands.items[i]);
-                try m.h.operands.append(m.h.a, op);
-            }
-            return .{ .start = start, .len = r.len };
-        }
-        pub fn to(_: *@This(), x: g.Block) !g.Block {
-            return x;
-        }
-        pub fn targets(_: *@This(), r: g.Range) !g.Range {
-            return r;
-        }
-        pub fn unwind(_: *@This(), u: g.Unwind) !g.Unwind {
-            return u;
-        }
     };
-    var m: Alone = .{ .h = h, .answer = answer, .value = try h.local(t, h.locals.items[@backingInt(answer)].origin) };
+    const payload = try h.local(t, h.locals.items[@backingInt(answer)].origin);
+    var m: graft.Change(Alone) = .{ .h = h, .of = .{ .answer = answer, .value = payload } };
     var kept: std.ArrayList(g.Statement) = .empty;
     for (h.blocks.items) |*block| {
         const start = try index(kept.items.len);
@@ -467,7 +450,7 @@ fn unwrapOne(h: *Host, answer: g.Local) !void {
                 const fields = st.assign.value.aggregate.fields;
                 if (fields.len == 0) continue;
                 const op = try graft.mapOperand(&m, h.operands.items[fields.start]);
-                try kept.append(h.a, .{ .assign = .{ .place = .of(m.value), .value = .{ .use = op } } });
+                try kept.append(h.a, .{ .assign = .{ .place = .of(payload), .value = .{ .use = op } } });
             } else try kept.append(h.a, try graft.mapStatement(&m, st));
         }
         block.statements = .{ .start = start, .len = (try index(kept.items.len)) - start };
