@@ -3,7 +3,7 @@ status: plan
 summary: "Which traits follow from fields in Blaze 2027, how to withhold one and what blaze sig reports."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/rust/names/attrs.zig, compiler/src/cli/sig_facts.zig]
+built: [compiler/src/rust/types/solve/given.zig, compiler/src/rust/mono/callable.zig, compiler/src/cli/sig_facts.zig]
 ---
 # Traits given by fields
 
@@ -14,71 +14,61 @@ depended on it.
 
 ## Today
 
-Automatic impls are pending. Keep written impls and derives. The native
-[attribute reader](../../../compiler/src/rust/names/attrs.zig) records
-`#[blaze::no(Debug)]` on a struct or enum. Repeat the attribute for a second
-trait. A misspelling, duplicate or unsupported trait is an error.
+The implementation has syntax checks only. Keep written derives until the
+[native tests](../../../compiler/src/rust/tests/ownership.zig) run against
+the rebuilt compiler and the patched library.
 
-[Signature inspection](../../../compiler/src/cli/sig_facts.zig) asks the solver
-about the five traits under the declaration's own bounds. For a type with a
-written Clone impl and a Debug opt-out, the expected extra line of
-`blaze sig Secret` is
+The [library](../../../compiler/library.patch) chooses the operation on each
+trait. A different trait with the same method shape can request the same
+operation. The name of the method comes from the trait.
 
-    traits Clone, no(Debug)
+| Attribute | Core trait | Operation |
+| --- | --- | --- |
+| `#[blaze::given(duplicate)]` | Clone | Clone the active fields and rebuild the value. |
+| `#[blaze::given(compare)]` | PartialEq | Compare with Self. Stop at a different variant or the first unequal field. |
+| `#[blaze::given(marker)]` | Eq | Prove the field bounds and supertraits. No method body is needed. |
+| `#[blaze::given(format)]` | Debug | Pass the names and active fields to the formatter's record or tuple helper. |
+| `#[blaze::given(hash_fields)]` | Hash | Hash the discriminant for a choice of variants, then the fields in order. |
 
-The JSON field `traits` holds the text after the label, or null when the line
-is absent. A question mark means the proof was inconclusive or still owes a
-lifetime check. An omitted trait can still hold for a particular instantiation.
-A written Debug impl and `no(Debug)` can appear together. The mark only
-withholds the automatic impl. It cannot redact an existing formatter.
-These changes have syntax checks only.
+## Selection
 
-## Rule
+The [solver](../../../compiler/src/rust/types/solve/given.zig) first tries
+written impls, including explicit derives and blankets. A conditional impl
+on the type keeps its conditions. An uncertain candidate delays selection.
+Only a struct or enum defined in `blaze-2027` can get an automatic impl.
+Sealed types and types with unsafe fields are excluded. A packed field
+must be Copy before a method can borrow an aligned copy of it.
 
-Ask only when a use needs Clone, Debug, PartialEq with itself, Eq or Hash.
-Use the edition of the type's crate. For a struct, check every field. For an
-enum, check the fields of every variant. Use the same methods and marker impls
-as the built-in derive. Eq also needs PartialEq. Leave Copy to the author
-because it changes moves. Leave Ord, PartialOrd and Default to the author
-because field order and an empty value are choices.
+Use `#[blaze::no(Debug)]` to withhold a single automatic impl. Repeat the
+attribute for a second trait. The name must match a trait with a recipe.
+The opt-out leaves a written formatter in force.
 
-Never give any of the five to a union, a type with its own Drop impl, a
-linear or must_handle type, or one with a raw pointer, function pointer or
-UnsafeCell field. Check resolved types after substitution. An explicit impl
-or derive still works under its ordinary rules.
+Duplication also excludes linear and must_handle types, types with a written
+Drop impl, and raw pointers, function pointers or UnsafeCell as fields.
+Check the field after substitution, including pointers in tuples and arrays.
+A field of type Rc<T> owes the trait on Rc<T>. It adds no separate bound on T.
 
-Prove the field obligation at each use. A pair storing two values of T needs
-T to clone, while one storing two Rc<T> values needs only Rc<T> to clone.
-Likewise PhantomData<T> must not introduce a bound on T. Check recursive
-Box edges coinductively. Repeating the same instantiated goal can close a
-structural cycle only if all other fields pass. A growing type or exhausted
-search is inconclusive.
+A request checks every field of every variant. A repeated concrete goal can
+close a cycle through a field once the written search has finished. The
+other fields must still pass. The [method generator](../../../compiler/src/rust/mono/callable.zig)
+builds only the concrete methods that callers use.
 
-## Selection and code generation
+## Inspection
 
-First search written impls, including derives and applicable blankets. A
-blanket for another trait can itself require a given Debug impl. If a written
-candidate might apply after inference, defer the choice. Generating a competing
-impl could change which method runs. Never use the structural cycle rule to
-prove a written impl from itself.
+`blaze sig Secret` asks for the traits under the declaration's own bounds.
+For example, a written Clone impl, field equality and a Debug opt-out give
 
-[Derive expansion](../../../compiler/src/rust/names/builtin/derive.zig) runs
-during name collection, before the solver knows the field types.
-[Method selection](../../../compiler/src/rust/types/select.zig) needs an
-implementing item even after a bound succeeds. The missing step is to let
-both operations request the same generated impl after field checking.
-Reuse the derive bodies with field obligations in place of parameter bounds.
-Emit only requested methods. An unused type should incur no field walk.
+    traits Clone (impl), PartialEq (fields), Eq (fields), no(Debug)
 
-## Acceptance cases still pending
+The JSON field `traits` holds the same text without the label, or null when
+the line is absent. A question mark means the proof was inconclusive or
+still owes a lifetime check. A particular instantiation may have more traits.
 
-- Compare a given type with its derived counterpart for clone, debug text,
-  equality and the bytes sent to a hasher. Include a data variant and a map
-  lookup by an equal key. Check a custom formatter and a blanket that wins.
-- Change a field from a cloneable value to File. Recheck the enclosing type
-  and start the error at the field. Show each step, for example
-  `Queue` → `job: Job` → `file: File`, with the message
-  “`Job` cannot be cloned: its field `file: File` cannot”.
-- A field of type f64 permits PartialEq. Point to that field for both Eq and
-  Hash failures. Exercise every exclusion, a Rust 2021 dependency, the generic
-  and recursive cases above, and a bad sibling after a recursive field.
+## Pending verification
+
+- Compare clone, equality, formatted text and hash input with explicit derives
+  on the same records and variants. Include a custom formatter and map lookup.
+- Check the [cross-edition, resource and recursive cases](../../../compiler/src/rust/tests/sealed.zig)
+  and [signature output](../../../compiler/src/cli/sig_cmd.zig).
+- A failed bound at a call carries one failing field. Reporting every step
+  from the outer type to that field remains open.

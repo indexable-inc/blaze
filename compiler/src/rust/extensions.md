@@ -20,7 +20,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | [Open and sealed](../../../docs/plan/design/open-and-sealed.md) | Public by default, `sealed struct` and `sealed union` in `blaze-2027` | pending | — |
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](edition.zig) |
-| [Traits given by fields](../../../docs/plan/design/given-traits.md) | `#[blaze::no(Debug)]` in `blaze-2027` | pending | [rust.ext_types given opt-outs belong to the declaring type](tests/given.zig) |
+| [Traits given by fields](../../../docs/plan/design/given-traits.md) | `#[blaze::given(format)]` on a trait, `#[blaze::no(Debug)]` in `blaze-2027` | pending | [rust.ext_types given opt-outs belong to the declaring type](tests/given.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
 | Inferred errors | `fn f() -> Result<T, _>` | names, items, body ([how](items/error_set.zig)) | [rust.ext_types a body says the errors of its function](tests/unions.zig), [rust.reuse a caller reads the errors that a body says and not the body](tests/reuse.zig) |
