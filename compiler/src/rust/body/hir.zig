@@ -186,7 +186,7 @@ pub const FieldInit = struct { name: ids.Symbol, value: Expr };
 
 pub const Stmt = union(enum) {
     /// `assigned` for `(a, b) = ..`, whose pattern looks through no reference.
-    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false, look: Look = .moves, short_head: bool = false },
+    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false, look: Look = .moves, short_head: bool = false, limit: Opt(Expr) = .none },
     /// With `;`. A block-like expression without one must be `()`.
     expr: struct { value: Expr, semi: bool },
     item: Def,
@@ -236,6 +236,7 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
+    pub const InputBound = struct { pat: Pat, limit: Expr };
     pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false };
 
     owner: Def,
@@ -257,6 +258,8 @@ pub const Body = struct {
     params: []const Pat,
     /// Independent roots. Flow checks native clauses around value.
     contracts: []const Contract = &.{},
+    input_bounds: []const InputBound = &.{},
+    output_limit: Opt(Expr) = .none,
     value: Expr,
     /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
     capabilities: []const Capability = &.{},
@@ -281,6 +284,10 @@ pub const Body = struct {
             return order(x.place, y) == .lt;
         }
     };
+
+    pub fn hasContracts(self: *const Body) bool {
+        return self.contracts.len != 0 or self.input_bounds.len != 0 or self.output_limit != .none;
+    }
 
     /// The pattern after `@`, except the `..` that binds the rest of a slice.
     pub fn nested(self: *const Body, p: Pat) ?Pat {

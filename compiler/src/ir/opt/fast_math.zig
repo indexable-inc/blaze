@@ -287,48 +287,125 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     try std.testing.expectEqual(0, try run(a, &f, arena.allocator()));
 }
 
-// Convert min/max diamonds and the wrapping absolute-value idiom to a
-// select. Only a subtraction may move onto a formerly untaken path. Keep
-// that arm so its value still dominates the select after CFG compaction.
-pub fn selectDiamonds(f: *ssa.Function) void {
+fn isSafeToSpeculate(op: Op) bool {
+    return switch (op) {
+        .const_u64, .copy, .select, .nop, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .reinterpret, .fadd, .fsub, .fmul, .fneg, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .u64_to_f64, .i64_to_f64, .float_resize => true,
+        else => false,
+    };
+}
+
+fn armPureCount(f: *const ssa.Function, blk: ssa.BlockInfo, limit: usize) ?usize {
+    const ops = f.insts.items(.op);
+    var count: usize = 0;
+    for (blk.inst_start + 1..blk.inst_end - 1) |i| {
+        if (!isSafeToSpeculate(ops[i])) return null;
+        if (ops[i] != .const_u64 and ops[i] != .copy and ops[i] != .nop) {
+            count += 1;
+            if (count > limit) return null;
+        }
+    }
+    return count;
+}
+
+fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
+    const blk = f.blocks.items[join];
+    var id = blk.inst_start + 1;
+    var count: usize = 0;
+    while (id < blk.inst_end and f.insts.items(.op)[id] == .phi) : (id += 1) {
+        const phi = f.insts.get(id);
+        if (phi.rhs != 2) return false;
+        if (!phi.ty.isInt() and !phi.ty.isFloat() and phi.ty != .ptr) return false;
+        const args = f.phiArgsOf(id);
+        const match = (args[0].block == p1 and args[1].block == p2) or (args[0].block == p2 and args[1].block == p1);
+        if (!match) return false;
+        count += 1;
+        if (count > 8) return false;
+    }
+    return true;
+}
+
+fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_pred: u32) void {
+    const blk = f.blocks.items[join];
+    var id = blk.inst_start + 1;
+    while (id < blk.inst_end and f.insts.items(.op)[id] == .phi) : (id += 1) {
+        const phi = f.insts.get(id);
+        const args = f.phiArgsOf(id);
+        const ti: usize = @intFromBool(args[0].block != true_pred);
+        std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
+        f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
+    }
+}
+
+/// General pure-arm if-conversion: converts small branch diamonds (`bi -> L, R -> join`)
+/// and triangles (`bi -> arm -> join`, `bi -> join`) with non-trapping pure arithmetic arms
+/// into branchless straight-line `select` (`csel`) chains without renumbering SSA IDs.
+pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
     const blocks = f.blocks.items;
-    if (blocks.len < 4) return;
-    for (blocks) |block| {
+    if (blocks.len < 3) return false;
+    var touched = try @import("../../l1_frontier.zig").DenseBitset.init(a, blocks.len);
+    defer touched.deinit(a);
+    var changed = false;
+    for (blocks, 0..) |block, bi_usize| {
+        const bi: u32 = @intCast(bi_usize);
+        if (touched.get(bi)) continue;
         const end = block.inst_end - 1;
         const br = f.insts.get(end);
         if (br.op != .branch or br.rhs == br.aux or br.rhs == 0 or br.aux == 0) continue;
-        const left = blocks[br.rhs];
-        const right = blocks[br.aux];
-        if (left.preds_len != 1 or right.preds_len != 1) continue;
-        const l = left.inst_end - left.inst_start;
-        const r = right.inst_end - right.inst_start;
-        if (l > 3 or r > 3 or (l == 3 and r == 3)) continue;
-        const x = f.insts.get(left.inst_end - 1);
-        const y = f.insts.get(right.inst_end - 1);
-        if (x.op != .jump or y.op != .jump or x.aux != y.aux or x.aux == 0) continue;
-        const join = blocks[x.aux];
-        const id = join.inst_start + 1;
-        const phi = f.insts.get(id);
-        if (phi.op != .phi or phi.rhs != 2 or f.insts.items(.op)[id + 1] == .phi) continue;
-        if (!phi.ty.isInt() and !phi.ty.isFloat() and phi.ty != .ptr) continue;
-        const args = f.phiArgsOf(id);
-        const yes: usize = @intFromBool(args[0].block != br.rhs);
-        if (args[yes].block != br.rhs or args[1 - yes].block != br.aux) continue;
-        const a = args[yes].value;
-        const b = args[1 - yes].value;
-        if (l == 3 or r == 3) {
-            if (phi.ty != .u64) continue;
-            const cmp = f.insts.get(br.lhs);
-            if (cmp.op != .cmp_lt and cmp.op != .cmp_le and cmp.op != .cmp_ult and cmp.op != .cmp_ule) continue;
-            const sub = f.insts.get(if (l == 3) left.inst_start + 1 else right.inst_start + 1);
-            if (sub.op != .sub or (constant(f, sub.lhs) orelse continue) != 0) continue;
-            if (sub.rhs != (if (l == 3) b else a)) continue;
-        } else if (l != 2 or r != 2) continue;
-        f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = br.lhs, .rhs = a, .aux = b });
-        const keep = if (r == 3) br.aux else br.rhs;
-        f.insts.items(.rhs)[end] = keep;
-        f.insts.items(.aux)[end] = keep;
+        const left_id = br.rhs;
+        const right_id = br.aux;
+        if (left_id == bi or right_id == bi or touched.get(left_id) or touched.get(right_id)) continue;
+        const left = blocks[left_id];
+        const right = blocks[right_id];
+
+        // Case 1: Diamond (bi -> left_id, right_id -> join).
+        if (left.preds_len == 1 and right.preds_len == 1 and f.predsOf(left_id)[0] == bi and f.predsOf(right_id)[0] == bi) {
+            const lx = f.insts.get(left.inst_end - 1);
+            const rx = f.insts.get(right.inst_end - 1);
+            if (lx.op == .jump and rx.op == .jump and lx.aux == rx.aux and lx.aux != 0) {
+                const join = lx.aux;
+                if (join != bi and join != left_id and join != right_id and !touched.get(join) and blocks[join].preds_len == 2) {
+                    const lc = armPureCount(f, left, 8);
+                    const rc = armPureCount(f, right, 8);
+                    if (lc != null and rc != null and lc.? + rc.? <= 12 and canConvertPhis(f, join, left_id, right_id)) {
+                        rewriteJoinPhis(f, join, br.lhs, left_id, right_id);
+                        f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = left_id });
+                        f.insts.set(left.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = right_id });
+                        touched.set(bi);
+                        touched.set(left_id);
+                        touched.set(right_id);
+                        touched.set(join);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Case 2: Triangle (bi -> arm -> join and bi -> join).
+        for ([_]struct { arm: u32, join: u32, arm_true: bool }{
+            .{ .arm = left_id, .join = right_id, .arm_true = true },
+            .{ .arm = right_id, .join = left_id, .arm_true = false },
+        }) |tri| {
+            const arm_blk = blocks[tri.arm];
+            if (arm_blk.preds_len != 1 or f.predsOf(tri.arm)[0] != bi) continue;
+            const ax = f.insts.get(arm_blk.inst_end - 1);
+            if (ax.op != .jump or ax.aux != tri.join) continue;
+            if (blocks[tri.join].preds_len != 2) continue;
+            if (armPureCount(f, arm_blk, 8) == null) continue;
+            if (!canConvertPhis(f, tri.join, tri.arm, bi)) continue;
+            const true_pred = if (tri.arm_true) tri.arm else bi;
+            const false_pred = if (tri.arm_true) bi else tri.arm;
+            rewriteJoinPhis(f, tri.join, br.lhs, true_pred, false_pred);
+            f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = tri.arm });
+            touched.set(bi);
+            touched.set(tri.arm);
+            touched.set(tri.join);
+            changed = true;
+            break;
+        }
     }
+    if (changed) try @import("cfg.zig").rebuildPreds(a, f);
+    return changed;
 }
 
 test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select diamond" {
@@ -358,7 +435,7 @@ test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select di
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
-    selectDiamonds(&f);
+    _ = try selectDiamonds(a, &f);
     _ = try @import("cfg.zig").simplifyCfg(a, &f);
     try @import("validate.zig").validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
