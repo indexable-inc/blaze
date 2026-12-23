@@ -95,13 +95,7 @@ const Sink = struct {
                 if (self.types.tag(ends_.to) == .dynamic and self.types.tag(ends_.from) != .dynamic) try self.object(.{ .source = ends_.from, .interface = ends_.to });
             },
             // Bits that were no function before: nobody made this one.
-<<<<<<< HEAD
-            .transmute => if (flow.invents(self.types, from, c.ty)) self.unknown(),
-||||||| 610a1db5b3
-            .transmute => if (!flow.hides(self.types, from) and flow.hides(self.types, c.ty)) self.unknown(),
-=======
             .transmute => if (flow.conjures(self.types, from, c.ty)) self.unknown(),
->>>>>>> origin/main
             else => unreachable,
         }
     }
@@ -353,41 +347,6 @@ fn externalCaps(queue: anytype, d: Def) !u16 {
     return (known.yes.bits.mask | known.perhaps.bits.mask) & mask;
 }
 
-/// Only program records survive an edit. The linker may pick different targets
-/// for the same record, so compare their portable keys, never job numbers.
-fn settle(queue: anytype, calls: Split) ![]row.Row {
-    const a = queue.scratch;
-    const kept = queue.out.kept orelse return graph.settleMasked(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted);
-    const jobs = queue.jobs.items;
-    const old = try a.alloc(?graph.Previous, calls.local.len);
-    @memset(old, null);
-    next: for (jobs, 0..) |job, i| {
-        const slot = kept.summaries.getPtr(job.key) orelse continue;
-        slot.* = null;
-        const linked = queue.workOf(i).linked orelse continue;
-        const code_record = linked.code orelse continue;
-        const edges = calls.edges[calls.starts[i]..calls.starts[i + 1]];
-        for (edges) |target| {
-            if (target >= jobs.len or !kept.summaries.contains(jobs[target].key)) continue :next;
-        }
-        const keys = try kept.allocator.alloc(@TypeOf(job.key), edges.len);
-        for (edges, keys) |target, *key| key.* = jobs[target].key;
-        const local = calls.local[i];
-        const trust = calls.trusted[i];
-        if (code_record.summary) |prior| {
-            if (prior.local == local and prior.trusted == trust and std.mem.eql(@TypeOf(job.key), prior.callees, keys))
-                old[i] = prior.previous;
-        }
-        slot.* = .{ .callees = keys, .local = local, .trusted = trust, .previous = .{ .row = 0, .recursive = 0 } };
-    }
-    const rows = try graph.solve(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted, old);
-    for (jobs, 0..) |job, i| {
-        const slot = kept.summaries.getPtr(job.key) orelse continue;
-        if (slot.*) |*summary| summary.previous = .{ .row = rows[i], .recursive = calls.local[i] & ~summary.local };
-    }
-    return rows;
-}
-
 pub fn check(queue: anytype) !void {
     const jobs = queue.jobs.items;
     const a = queue.scratch;
@@ -424,8 +383,8 @@ pub fn check(queue: anytype) !void {
                 const instance = queue.ids.get(target).?;
                 try sink.edges.append(a, if (instance.symbol() != null) sink.jobs + instance.id else instance.id);
             }
-        } else if (made.machine) |machine| {
-            if (!machine.register_only) sink.unknown();
+        } else if (made.machine != null) {
+            sink.unknown();
         } else if (made.external != null) {
             sink.bits |= allowed[i];
         } else if (made.bounds) |target| {
@@ -478,7 +437,7 @@ pub fn check(queue: anytype) !void {
     var defs: Definitions = .init(queue, starts, sink.edges.items);
     const calls: Split = try split(queue, &defs, starts, sink.edges.items, local, trusted, names) orelse
         .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };
-    const rows = try settle(queue, calls);
+    const rows = try graph.settleMasked(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted);
     queue.out.effects = rows[0..jobs.len];
     if (caps) |bits| {
         const settled = try graph.settle(u16, a, starts, sink.edges.items, bits, 0);
@@ -506,13 +465,14 @@ pub fn check(queue: anytype) !void {
         const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
         var msg: std.ArrayList(u8) = .empty;
         try msg.print(queue.a, "Forbidden effect {s} in {s}", .{ row.word(effect), names[i] });
-        const path = if (generic) blk: {
-            const way = try defs.witness(seen, d, row.bit(effect), calls, rows);
+        var from: ?u32 = @intCast(i);
+        if (generic) {
+            const way = try defs.witness(seen, d, row.bit(effect));
             for (way.defs[1..]) |x| try follows(queue, &msg, try label(queue, x));
-            break :blk way.vertices;
-        } else (try graph.witness(a, calls.starts, calls.edges, calls.local, rows, @intCast(i), row.bit(effect)))[1..];
-        for (path) |x| try follows(queue, &msg, calls.names[x]);
-        if (!whole and !d.isMade()) try items.describeLimit(queue.q, d, row.bit(effect), &msg, queue.a);
+            from = way.vertex;
+            if (from) |v| try follows(queue, &msg, names[v]);
+        }
+        if (from) |v| for ((try graph.witness(a, calls.starts, calls.edges, calls.local, rows, v, row.bit(effect)))[1..]) |x| try follows(queue, &msg, calls.names[x]);
         queue.out.fault = msg.items;
         return error.EffectViolation;
     }
