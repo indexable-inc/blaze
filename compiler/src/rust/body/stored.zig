@@ -353,7 +353,7 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
         .code = f.code,
         .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a),
         .implied_by = f.implied_by,
-        .right = try text(q, ts, f.b),
+        .right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b),
         .name = f.name,
         .member = f.member,
         .wrapper = Wrapper.forFault(q, ts, d, f),
