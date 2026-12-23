@@ -683,6 +683,11 @@ pub struct Column<A: Allocator> {
 }
 
 impl<A: Allocator + Clone> Column<A> {
+    /// Adopt an already filled numeric buffer without copying it.
+    pub fn from_native<T: Native>(values: Vec<T, A>) -> Column<A> {
+        Column { values: T::wrap(values), valid: None, offsets: None }
+    }
+
     /// A column of `values`, none null.
     pub fn values<T: Native>(values: impl IntoIterator<Item = T>, alloc: A) -> Column<A> {
         let values = values.into_iter();
@@ -690,7 +695,7 @@ impl<A: Allocator + Clone> Column<A> {
         for value in values {
             out.push(value);
         }
-        Column { values: T::wrap(out), valid: None, offsets: None }
+        Column::from_native(out)
     }
 
     /// A column of `values`, null where `None`.
