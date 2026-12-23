@@ -4,8 +4,7 @@ const Worker = @import("../rust/session.zig").Database.Worker;
 const Def = @import("../rust/ids.zig").Def;
 const ty = @import("../rust/types/ty.zig");
 const types = @import("../rust/types/mod.zig");
-const world = @import("../rust/world/effects.zig");
-const symbols = @import("../rust/mono/effects/symbols.zig");
+const world = @import("../rust/mono/effects/reach.zig");
 const effect = @import("../rust/effect.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -15,58 +14,31 @@ pub fn effects(a: A, q: *Worker, d: Def) !S {
     if (f.body == .none) {
         const foreign = if (q.parent(d)) |p| q.kind(p) == .foreign_mod else false;
         if (f.effects.start == f.effects.end) {
-            if (!foreign) return row(a, 0, true);
-        } else return row(a, try @import("../rust/items/effects.zig").declared(q, d, foreign), false);
+            if (!foreign) return row(a, .{ .bits = 0, .unknown = true });
+        } else return row(a, .{ .bits = try @import("../rust/items/effects.zig").declared(q, d, foreign), .unknown = false });
     }
 
     const backing = q.query_scratch orelse a;
-    var arena: std.heap.ArenaAllocator = .init(backing);
-    defer arena.deinit();
     var local: ty.Types.Local = undefined;
     try local.init(backing);
     defer local.deinit();
     var cache: types.solve.Cache = .{};
-    var extra: effect.Row = 0;
-    var ask: world.Effects = .{
-        .a = arena.allocator(),
-        .q = q,
-        .ts = .{ .global = q.types.global, .local = &local },
-        .cache = &cache,
-        .keep = null,
-        .signature = &extra,
-    };
-    const root = try ask.node(try q.typeOf(d), try ask.given(d));
-    const found = (try ask.finish(backing))[@backingInt(root)];
-    return reach(a, found, extra);
+    const found = try world.signatureOf(backing, q, .{ .global = q.types.global, .local = &local }, &cache, try q.typeOf(d), d, null);
+    return row(a, found);
 }
 
-fn reach(a: A, found: world.Rows, extra: effect.Row) !S {
-    var bits = extra;
-    for (std.enums.values(symbols.Effect)) |e| {
-        if (found.yes & world.bit(e) == 0) continue;
-        bits |= effect.bit(switch (e) {
-            .panics => .panic,
-            .allocates => .alloc,
-            .blocks => .block,
-            .files, .network, .clock, .environment, .process, .random => .io,
-            .abort => .diverge,
-        });
-    }
-    return row(a, bits, found.perhaps != 0);
-}
-
-fn row(a: A, bits: effect.Row, unknown: bool) !S {
+fn row(a: A, sig: world.Signature) !S {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     try w.writeByte('{');
     var sep: S = "";
     for (std.enums.values(effect.Effect)) |e| {
-        if (bits & effect.bit(e) == 0) continue;
+        if (sig.bits & effect.bit(e) == 0) continue;
         try w.writeAll(sep);
         try w.writeAll(effect.word(e));
         sep = ", ";
     }
-    if (unknown) try w.print("{s}?", .{sep});
+    if (sig.unknown) try w.print("{s}?", .{sep});
     try w.writeByte('}');
     return out.written();
 }
@@ -93,7 +65,7 @@ test "rust.sig prints unique effects and distinguishes an unknown call from an e
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try t.expectEqualStrings("{}", try reach(a, .{}, 0));
-    try t.expectEqualStrings("{?}", try reach(a, .{ .perhaps = world.all }, 0));
-    try t.expectEqualStrings("{alloc, io}", try reach(a, .{ .yes = world.bit(.network) | world.bit(.allocates) | world.bit(.files) }, 0));
+    try t.expectEqualStrings("{}", try row(a, .from(.{}, 0)));
+    try t.expectEqualStrings("{?}", try row(a, .from(.{ .perhaps = world.all }, 0)));
+    try t.expectEqualStrings("{alloc, io}", try row(a, .from(.{ .yes = world.bit(.network) | world.bit(.allocates) | world.bit(.files) }, 0)));
 }

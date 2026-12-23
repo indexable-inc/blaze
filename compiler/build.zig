@@ -154,10 +154,6 @@ fn buildBlaze(b: *std.Build) void {
     };
     for (systems) |query| confining(b, quick, sources, b.resolveTargetQuery(query), optimize);
     // Its lists differ by system, so an error in one can hide from the others.
-    const pinned = b.addRunArtifact(b.addExecutable(.{ .name = "release", .root_module = release }));
-    pinned.addArg("pinned");
-    pinned.addFileArg(b.path("library.patch"));
-    quick.dependOn(&pinned.step);
     for (systems) |query| quick.dependOn(&b.addExecutable(.{ .name = "release", .root_module = releaseTool(b, b.resolveTargetQuery(query)) }).step);
     for (systems) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
         const foreign = b.createModule(.{
@@ -320,5 +316,6 @@ fn releaseTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Modul
     return b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = target, .optimize = .safe, .imports = &.{
         .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = target }) },
         .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = target }) },
+        .{ .name = "library.patch", .module = b.createModule(.{ .root_source_file = b.path("library.patch") }) },
     } });
 }

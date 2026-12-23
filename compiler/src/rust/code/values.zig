@@ -147,6 +147,9 @@ pub fn put(c: *C, dest: places.Slot, value: Value) !void {
 
 pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
     if (value == .none) return;
+    if (value == .word and !records.nominal(c.ts, t)) {
+        return (try places.Home.displaced(c, t, at, offset)).store(c.b, value.word);
+    }
     const base = if (offset == 0) at else try c.b.add(at, try c.b.constU64(offset));
     const tag = c.ts.tag(t);
     switch (value) {
@@ -157,7 +160,6 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
             return arrays.copyBytes(c, base, src, info.size);
         },
         .word => |v| {
-            if (!records.nominal(c.ts, t)) return (try places.Home.init(c, t, base, 0)).store(c.b, v);
             const rec = try records.lookup(c.records, t);
             if (rec.enumeration) |e| return enums.store(c, e, base, .{ .lo = v, .hi = ssa.NONE });
             return (try records.fieldHome(c, rec, base, 0)).store(c.b, v);

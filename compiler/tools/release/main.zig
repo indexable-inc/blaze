@@ -143,25 +143,16 @@ fn write(a: A, io: Io, out: S, name: S, bytes: S) !void {
     print("{s}  {s}\n", .{ sha256(bytes), name });
 }
 
-/// Git merges the text of two patches and keeps the digest of one. Two libraries then share a name,
-/// and a machine that has the one never fetches the other. The digest is of all but its own hunk.
-fn pinned(a: A, io: Io, patch_file: S) !void {
-    const text = try cwd().readFileAlloc(io, patch_file, a, .unlimited);
-    var at: usize = 0;
-    var named: S = "";
-    for (0..7) |_| {
-        const end = std.mem.findScalarPos(u8, text, at, '\n') orelse return error.LibraryHasNoDigest;
-        named = text[at..end];
-        at = end + 1;
-    }
-    const real = sha256(text[at..]);
-    if (std.mem.eql(u8, named, "+" ++ pins.library_digest) and std.mem.eql(u8, &real, pins.library_digest)) return;
-    print("release: {s} has the digest {s}, its DIGEST says {s} and src/store/pins.zig {s}. Rebuild it: .agents/skills/blaze/SKILL.md\n", .{ patch_file, real, named, pins.library_digest });
-    return error.WrongLibrary;
+/// What `DIGEST` must say: the patch is all that changes the library, and `DIGEST` is its first file.
+fn libraryDigest(text: S) ![64]u8 {
+    const next = std.mem.findPos(u8, text, 1, "diff --git ") orelse return error.BadPatch;
+    if (std.mem.find(u8, text[0..next], "\n+++ b/DIGEST\n") == null) return error.LibraryHasNoDigest;
+    return sha256(text[next..]);
 }
 
 fn library(a: A, io: Io, patch_file: S, out: S) !void {
     const text = try cwd().readFileAlloc(io, patch_file, a, .unlimited);
+    const right = try libraryDigest(text);
     // The patch adds UPSTREAM, which names the source.
     const start = (std.mem.find(u8, text, "\n+rust-src ") orelse return error.PatchNamesNoSource) + "\n+rust-src ".len;
     var words = std.mem.tokenizeAny(u8, text[start..], " \n");
@@ -173,8 +164,11 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/", &links);
     if (links.count() != 0) return error.LinkInLibrary;
     try patch(a, &files, text);
-    const digest = (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes;
-    if (!std.mem.startsWith(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    const digest = std.mem.trimEnd(u8, (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes, "\n");
+    if (!std.mem.eql(u8, digest, &right) or !std.mem.eql(u8, digest, pins.library_digest)) {
+        print("release: the digest of the library is {s}; put it in DIGEST in the patch and in src/store/pins.zig\n", .{right});
+        return error.WrongLibrary;
+    }
     const packed_ = try pack(a, &files, "library");
     if (!std.mem.eql(u8, &sha256(packed_), pins.library.sha256)) {
         print("release: the library has SHA-256 {s}; put it in src/store/pins.zig\n", .{sha256(packed_)});
@@ -411,8 +405,6 @@ pub fn main(init: std.process.Init) !u8 {
     const rest = args[@min(2, args.len)..];
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
-    } else if (std.mem.eql(u8, command, "pinned") and rest.len == 1) {
-        try pinned(a, io, rest[0]);
     } else if (std.mem.eql(u8, command, "sum") and rest.len == 1) {
         try librarySum(a, io, rest[0]);
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
@@ -429,7 +421,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
         return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | pinned PATCH | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | formula VERSION SUMS OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | formula VERSION SUMS OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
         return 2;
     }
     return 0;
@@ -460,6 +452,16 @@ test "release: standalone ELF requires exact exit, stdout and stderr" {
     ran.stderr = &.{};
     ran.term = .{ .signal = .SEGV };
     try t.expect(!elf_fixtures[3].matches(ran));
+}
+
+// The patch without this gives the changed library the name of the old one, and only main's tests on Linux would tell.
+test "release: the library that is pinned is the one that the patch makes" {
+    const t = std.testing;
+    const text = @embedFile("library.patch");
+    const right = try libraryDigest(text);
+    try t.expectEqualStrings(&right, pins.library_digest);
+    try t.expect(std.mem.find(u8, text, "\n+" ++ pins.library_digest ++ "\ndiff --git ") != null);
+    try t.expectError(error.LibraryHasNoDigest, libraryDigest("diff --git a/x b/x\ndiff --git a/y b/y\n"));
 }
 
 test "release: a patch that adds lines fits only where its other lines are" {

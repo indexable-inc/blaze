@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "Lean proofs for sans-IO Rust, extra evidence on top of its deterministic-simulation tests, never in their place (rule 43). A theorem is an ordinary Rust function marked `#[blaze::theorem]` that returns `bool`; its statement is that it returns `true` for every argument, and returns. A state machine is proved by three of them over a well-formedness predicate written in Rust (it holds at the start, each step keeps it, it implies the property), and one Lean lemma gives every run. Worlds (clock, file system with crashes, locks, later atomics) are Rust predicates saying which answers the kernel may give; a theorem takes the answers as arguments. The translator that emitted the models from the Rust (hir-ty-lean) and `blaze prove` are not in the tree: the models it generated stay checked in under tools/lean/BlazeModel, the pinned Lean checks them and their proofs (scripts/src/bin/lean_gate.rs), and agents write the proofs."
+summary: "Lean proofs for lock and wait models alongside deterministic simulation tests. Plans for state invariants, allowed kernel responses and checking model agreement with Rust."
 date: 2026-11-13
 ---
 # Proofs beside simulation tests
@@ -91,10 +91,9 @@ Rejected: a generator reading `Vec<u64>` needs a surjectivity proof or can silen
 answers. Handwritten Lean kernel rules with Perennial-style crash logic (v3) duplicate
 Rust definitions. Step induction suffices here.
 
-### 3. The translator's subset
+### 3. Planned translation subset
 
-Removed front end hir-ty-lean handled free monomorphic functions over integers, slices,
-structs and enums. Rebuild on the new layer, replacing each refusal with golden tests.
+The old translator is gone. Find its removal with `git log --all -S'hir-ty-lean' -- '**/Cargo.toml'` in a full clone.
 
 | Step | Construct | Translation |
 |---|---|---|
@@ -144,8 +143,8 @@ a record per theorem. Compile every model even without proof files.
 | `ModelBroken` | Translation bug. Give Lean's first error, file and line. Fails command like `Open`. |
 | `Failed`, `Refused { rule, at }` | Failure or unsupported construct. |
 
-`hir_ty_lean::plan` (`sans-io-cores`) maps crate theorem and proof texts to files, an
-import-ordered DAG of Lean runs, and verdicts from output. One file can prove many theorems.
+Map crate theorem and proof texts to files, an import-ordered DAG of Lean runs and
+verdicts from output. One file can prove many theorems.
 Share library runs across crates. Key runs by Lean release, module text and import keys
 (`keys-cover-every-input`). Cache accepted outputs. An unchanged tree needs one lookup per
 run and zero Lean invocations. Recheck only changed models and dependent proofs and checks.
@@ -155,8 +154,7 @@ can do IO. Sandbox with read-only toolchain, read/write Blaze directory, no netw
 kill timer (`sandbox-everything`). Write the exact keyed texts there. Never reread checkout.
 
 Key generated models by function code identity (`outputs-are-records`). Track proofs and
-statement hashes. Keep historical hir-ty-lean outputs frozen under `tools/lean/BlazeModel/`
-until regeneration works.
+statement hashes.
 
 ### 6. Evidence that the model is the code
 
@@ -212,7 +210,7 @@ refusal.
 store buffering under release/acquire but forbidden under SC, message passing with and
 without synchronization, coherence, stale weak-CAS failure.
 
-**Translation rule (translator absent).** Emit `Threads.Prog` for code reaching an atomic,
+**Planned translation rule.** Emit `Threads.Prog` for code reaching an atomic,
 `two`, `wait` or `wake` transitively. Both runners lower to `Threads.two_of`. Propagate
 runner choices through calls and closures. Require `ok true` under the chosen runner.
 Refuse mixed runners by name. `Prog.valueAny` was removed. Name continuations `f.at_n`
@@ -280,8 +278,7 @@ agents repair failed goals. Model changes block the gate until dependent proofs 
 
 ## Order of work
 
-1. Real pipeline on `blaze_core::busy` (2026-11-13, two theorems held by lake gate,
-   sampled test owed).
+1. Reconnect the two `blaze_core::busy` model proofs to current Rust and restore the sampled test.
 2. Opaque items, methods and `Duration` for `Retry::left` and `Retry::after` in
    `blaze_core::wait::retry` against clock. Add b/c for closure and trait in `drive`.
 3. Refine chunked map against sorted map.
@@ -292,6 +289,6 @@ agents repair failed goals. Model changes block the gate until dependent proofs 
 ## Checks
 
 Require first proof with DST kept (D206), `Sim` conformance, numeric subset coverage,
-`proved` count and atomics. Today `tools/lean/BlazeModel/blaze_core` holds the models checked by
-proofs. No translator ties them to current source. Restore the Python gate's `models`
-byte comparison in `scripts/src/bin/lean_gate.rs` when generation returns.
+`proved` count and atomics. The lock and wait proofs in `crates/blaze-core/lean` use
+frozen definitions from `tools/lean/BlazeModel/blaze_core`. Check agreement with current
+Rust separately when generation returns.

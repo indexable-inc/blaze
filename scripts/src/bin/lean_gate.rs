@@ -18,8 +18,7 @@ The input is one JSON object:
                        formed, every theorem it names is stated in the module it names, no
                        Lean source says `sorry`, `admit`,
                        `native_decide`, `decide +native`, `axiom`, `partial def` or
-                       `debug.skipKernelTC` outside comments unless tools/lean/theorems.json's `allow`
-                       lists that file and word, the two packages pin one toolchain,
+                       `debug.skipKernelTC` outside comments, the two packages pin one toolchain,
                        tools/lean/analysis/lake-manifest.json is checked in and pins Mathlib at
                        lakefile.toml's `rev`, and docs/plan/proofs.md is what `write` writes
               check    `sources`, then with the pinned `lake`: `lake build` in tools/lean/; in
@@ -39,7 +38,6 @@ The input is one JSON object:
 tools/lean/theorems.json is the one list of what blaze claims is proved:
 
     axioms    the axioms a theorem may rest on
-    allow     `{path, word, why}`: a source that may say a refused word
     theorems  `{name, package, module, says, row}`: the theorem's full name, its package, the
               module that states it, what it says in words (one line), and the heading
               docs/plan/proofs.md lists it under
@@ -111,10 +109,6 @@ impl Find {
             Find::Re(re) => re.find_iter(code).map(|m| m.start()).collect(),
         }
     }
-
-    fn found_in(&self, code: &str) -> bool {
-        !self.starts(code).is_empty()
-    }
 }
 
 struct Patterns {
@@ -147,10 +141,6 @@ impl Patterns {
             statement_end: re(r"(?m)\s*:=|\s+where\s*$"),
         }
     }
-
-    fn find(&self, word: &str) -> Option<&Find> {
-        self.refused.iter().find(|(it, _)| *it == word).map(|(_, find)| find)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,34 +166,16 @@ impl Input for Theorem {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Allow {
-    path: String,
-    word: String,
-}
-
-impl Input for Allow {
-    const FIELDS: &'static [&'static str] = &["path", "word", "why"];
-
-    fn parse(f: &Fields<'_>) -> Result<Allow, InputError> {
-        let (path, word) = (f.str("path", None)?, f.str("word", None)?);
-        // `why` is for people; it is read for its refusals.
-        f.str("why", None)?;
-        Ok(Allow { path, word })
-    }
-}
-
 struct Listed {
     axioms: Vec<String>,
     theorems: Vec<Theorem>,
-    allow: Vec<Allow>,
 }
 
 impl Input for Listed {
-    const FIELDS: &'static [&'static str] = &["axioms", "theorems", "allow"];
+    const FIELDS: &'static [&'static str] = &["axioms", "theorems"];
 
     fn parse(f: &Fields<'_>) -> Result<Listed, InputError> {
-        Ok(Listed { axioms: f.strs_required("axioms")?, theorems: f.objects("theorems", true)?, allow: f.objects("allow", false)? })
+        Ok(Listed { axioms: f.strs_required("axioms")?, theorems: f.objects("theorems", true)? })
     }
 }
 
@@ -279,18 +251,14 @@ fn without_comments(text: &str) -> String {
     out
 }
 
-fn refused_words(p: &Patterns, path: &str, text: &str, allow: &[Allow]) -> Vec<String> {
+fn refused_words(p: &Patterns, path: &str, text: &str) -> Vec<String> {
     let code = without_comments(text);
-    let allowed: BTreeSet<&str> = allow.iter().filter(|a| a.path == path).map(|a| a.word.as_str()).collect();
     let mut out = Vec::new();
     for (word, find) in &p.refused {
-        if allowed.contains(word) {
-            continue;
-        }
         for start in find.starts(&code) {
             let prefix = code.get(..start).unwrap_or_else(|| fail(SCRIPT, &format!("{path}: invalid match offset {start}")));
             let line = prefix.matches('\n').count() + 1;
-            out.push(format!("{path}:{line}: `{word}`: a proof may not say it (allowed only by an entry of {LIST}'s `allow`)"));
+            out.push(format!("{path}:{line}: `{word}`: a proof may not say it"));
         }
     }
     out
@@ -564,14 +532,7 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
         }
     }
     for path in lean_sources(root) {
-        wrong.extend(refused_words(p, &path, &text_of(&root.join(&path)), &listed.allow));
-    }
-    for a in &listed.allow {
-        let full = root.join(&a.path);
-        let text = if full.is_file() { text_of(&full) } else { String::new() };
-        if !p.find(&a.word).is_some_and(|find| find.found_in(&without_comments(&text))) {
-            wrong.push(format!("{LIST}: `allow` lets {} say `{}`, which it does not say: remove the entry", a.path, a.word));
-        }
+        wrong.extend(refused_words(p, &path, &text_of(&root.join(&path))));
     }
     let pins: Vec<(&str, String)> =
         PACKAGES.iter().map(|(name, dir, _)| (*name, strip(&text_of(&root.join(dir).join("lean-toolchain"))).to_owned())).collect();
@@ -881,17 +842,16 @@ fn selftest(p: &Patterns) {
         !code.contains("sorry") && code.contains("def b") && code.matches('\n').count() == 3,
         &format!("comments and strings are blanked: {}", repr_str(&code)),
     );
-    let none: &[Allow] = &[];
     expect(
-        refused_words(p, "A.lean", "theorem t : True := by\n  sorry\n", none).first().is_some_and(|w| w.starts_with("A.lean:2: `sorry`")),
+        refused_words(p, "A.lean", "theorem t : True := by\n  sorry\n").first().is_some_and(|w| w.starts_with("A.lean:2: `sorry`")),
         "a sorry is refused, by line",
     );
     expect(
-        refused_words(p, "A.lean", "-- sorry\n/-- no sorry -/\ntheorem t : True := trivial\n", none).is_empty(),
+        refused_words(p, "A.lean", "-- sorry\n/-- no sorry -/\ntheorem t : True := trivial\n").is_empty(),
         "a sorry in a comment is not one",
     );
     expect(
-        refused_words(p, "A.lean", "theorem sorry_free : True := trivial\ndef x := Foo.sorry'\n", none).is_empty(),
+        refused_words(p, "A.lean", "theorem sorry_free : True := trivial\ndef x := Foo.sorry'\n").is_empty(),
         "a name holding the word is not one",
     );
     for (text, word) in [
@@ -904,18 +864,14 @@ fn selftest(p: &Patterns) {
         ("set_option debug.skipKernelTC true\n", "debug.skipKernelTC"),
     ] {
         expect(
-            refused_words(p, "A.lean", text, none).iter().any(|w| w.contains(&format!("`{word}`"))),
+            refused_words(p, "A.lean", text).iter().any(|w| w.contains(&format!("`{word}`"))),
             &format!("`{word}` is refused in {}", repr_str(text)),
         );
     }
     expect(
-        refused_words(p, "A.lean", "theorem t (h : axiom_free) : True := trivial\n", none).is_empty(),
+        refused_words(p, "A.lean", "theorem t (h : axiom_free) : True := trivial\n").is_empty(),
         "`axiom` inside a line is not a declaration",
     );
-    let allow = [Allow { path: "A.lean".to_owned(), word: "partial def".to_owned() }];
-    expect(refused_words(p, "A.lean", "partial def f : Nat := f\n", &allow).is_empty(), "an allowed word in its file passes");
-    expect(!refused_words(p, "B.lean", "partial def f : Nat := f\n", &allow).is_empty(), "and in no other file");
-
     let text = "namespace Blaze.Mir\n\n/-- Doc. -/\ntheorem run_mono (prog : Program) :\n    ∀ (n k : Nat), run prog (n + k) = r := by\n  intro n\n\n\
                 theorem State.read_write_other (st : State) : a = b := rfl\n\ntheorem run_monotone : True := trivial\n\
                 theorem sound : Rewrite.AllSound where\n  a := b\n";
@@ -940,7 +896,7 @@ fn selftest(p: &Patterns) {
     ];
     let refs: Vec<&Theorem> = theorems.iter().collect();
     let axioms_allowed: Vec<String> = ["propext", "Classical.choice", "Quot.sound"].map(str::to_owned).to_vec();
-    let listed = Listed { axioms: axioms_allowed.clone(), theorems: theorems.to_vec(), allow: Vec::new() };
+    let listed = Listed { axioms: axioms_allowed.clone(), theorems: theorems.to_vec() };
     let file = axioms_file(&refs);
     expect(
         file == "import Blaze.Mir.Opt.Validate\nimport Blaze.Mir.Run\n\n#print axioms Blaze.Mir.run_mono\n#print axioms Blaze.Mir.Opt.validate_sound\n",
@@ -978,9 +934,9 @@ fn selftest(p: &Patterns) {
 
     let both = list_problems(p, &listed);
     expect(both.is_empty(), &repr_strs(&both));
-    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![run_mono.clone(), run_mono.clone()], allow: Vec::new() };
+    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![run_mono.clone(), run_mono.clone()] };
     expect(list_problems(p, &twice).iter().any(|w| w.contains("listed twice")), "a theorem listed twice");
-    let bare = Listed { axioms: Vec::new(), theorems: theorems.to_vec(), allow: Vec::new() };
+    let bare = Listed { axioms: Vec::new(), theorems: theorems.to_vec() };
     expect(list_problems(p, &bare).iter().any(|w| w.contains("`axioms` is empty")), "no allowed axioms is a problem");
 
     let lakefile = "[[require]]\nname = \"mathlib\"\ngit = \"https://x\"\nrev = \"abc\"\n\n[[require]]\nname = \"blaze\"\npath = \"..\"\n";
