@@ -654,7 +654,7 @@ test "random slot programs agree with the original checks across changing length
         };
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const stats = try @import("pass.zig").optimizePass(.release, a, &f, arena.allocator(), null, false);
+        const stats = try @import("pass.zig").optimizePass(.release, a, &f, arena.allocator(), null, false, null);
         folded += stats.folded;
         try @import("validate.zig").validateFunc(a, &f, null);
         for (cases) |case| try std.testing.expectEqual(case.result, runGuards(&f, case.args));
