@@ -247,6 +247,7 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
     // it, with the argument as its related site. Never try an edit there.
     if (budget.replay) |replay| {
         for ([_][]Line{ wrong, open }) |group| for (group) |*line| {
+            if (line.fault.cause == .item) continue;
             const other = line.fault.related orelse continue;
             const primary = line.spot orelse continue;
             if (!atSource(line.file, primary.line(), primary.offset, replay).generated) continue;
@@ -368,11 +369,13 @@ pub fn describe(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
-    const at = f.implied_by orelse return;
+    const conflict = f.cause == .item;
+    const at = (if (conflict) f.related else f.implied_by) orelse return;
+    const label: S = if (conflict) "other impl" else "bound declared";
     if (try at.crate.find(at.place, at.token)) |spot| {
-        try w.print(" (bound declared at {s}:{d})", .{ try paths.shown(a, dir, spot.file), spot.line() });
+        try w.print(" ({s} at {s}:{d})", .{ label, try paths.shown(a, dir, spot.file), spot.line() });
     } else {
-        try w.print(" (bound declared in {s})", .{try paths.shown(a, dir, at.crate.options.file)});
+        try w.print(" ({s} in {s})", .{ label, try paths.shown(a, dir, at.crate.options.file) });
     }
 }
 
@@ -907,6 +910,51 @@ test "project. arithmetic that does not fit names the operation and the forms th
         try sentence(&w, row[0]);
         try std.testing.expectEqualStrings(row[1], w.buffered());
     }
+}
+
+test "project one overlap names both impls across crates" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, _: S) !S {
+            return error.FileNotFound;
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const dep = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "dep",
+        .file = "dep.bl",
+        .read = fixture.read,
+        .edition = .blaze,
+        .source = "#[lang=\"sized\"] pub trait Sized {}\npub trait Rank {}\nimpl<T> Rank for T {}",
+    });
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(1),
+        .name = "app",
+        .file = "app.bl",
+        .read = fixture.read,
+        .edition = .blaze,
+        .deps = &.{.{ .name = "dep", .crate = dep }},
+        .source = "struct Score;\nimpl dep::Rank for Score {}",
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, rows.items.items.len);
+    const row = rows.items.items[0];
+    try t.expectEqualStrings("E0119", row.code);
+    try t.expectEqualStrings("app.bl", row.file);
+    try t.expectEqual(2, row.line);
+    try t.expect(std.mem.find(u8, row.message, "other impl at dep.bl:3") != null);
+    try t.expect(std.mem.find(u8, out.written(), row.message) != null);
 }
 
 test "project rows share the report's deduplication and code selection" {

@@ -319,7 +319,18 @@ const Lane = struct {
             const c = l.q.db.crates.forReport(f.def.crate);
             var place = c.column(f.def, .place);
             if (f.node != .none) place.node = f.node;
-            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = place } });
+            const other = f.other_impl;
+            try l.faults.append(l.keep, .{
+                .cause = .item,
+                .state = f.state,
+                .codes = try numbered(l.keep, l.q.text(f.reason)),
+                .reason = l.q.text(f.reason),
+                .at = .{ .crate = c, .place = place },
+                .related = if (other == Def.none) null else .{
+                    .crate = l.q.db.crates.forReport(other.crate),
+                    .place = l.q.db.crates.forReport(other.crate).column(other, .place),
+                },
+            });
         }
         l.taken = l.q.faults.items.len;
     }
