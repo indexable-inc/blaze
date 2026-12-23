@@ -35,6 +35,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
 }
 
 pub const Observations = safe.Observations;
+pub const proves = safe.proves;
 
 pub fn observed(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, observations: ?*Observations) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;

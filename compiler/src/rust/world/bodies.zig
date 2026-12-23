@@ -353,11 +353,16 @@ pub const Bodies = struct {
         // The compiler runs a constant, not the program.
         const env: ?ty.Term = if (follow and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn)) try b.effects.given(d) else null;
         var children: std.ArrayList(g.Body) = .empty;
-        var seen: flows.Observations = .{ .want_ranges = if (b.request) |r| r.wants(.range) else false };
-        switch (try flows.observed(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates.inReuseKey()[d.crate].options.edition, true, &children, .whole, if (seen.want_ranges) &seen else null)) {
+        var seen: flows.Observations = .{ .want_checks = if (b.request) |r| r.wants(.check) else false, .want_ranges = if (b.request) |r| r.wants(.range) else false };
+        switch (try flows.observed(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates.inReuseKey()[d.crate].options.edition, true, &children, .whole, if (seen.want_ranges or seen.want_checks) &seen else null)) {
             .fault => |f| return b.lost(d, @tagName(f.code)),
             .body => |*body| try b.graph(scratch, owner, env, body),
         }
+        for (seen.removed.items) |gone| try b.detail(owner, gone.at, .{ .check = .{
+            .operation = gone.operation,
+            .state = .gone,
+            .reason = if (gone.unreachable_path) "unreachable path" else "range proof established the expected condition",
+        } });
         for (seen.ranges.items) |x_range| try b.detail(owner, x_range.at, .{ .range = .{ .min = x_range.lo, .max = x_range.hi } });
         for (children.items) |*child| try b.graph(scratch, owner, env, child);
     }
@@ -620,17 +625,32 @@ pub const Bodies = struct {
                         try b.rows.append(b.a, .{ .call = .{ .owner = @fromBackingInt(owner), .token = b.position(owner, at.place.buffer, end), .site = b.site(owner, at), .node = node, .why = .{ .text = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) } } });
                     }
                 },
-                .assert => |x| if (env != null and !try (Certain{ .q = b.q, .ts = b.ts, .body = body }).holds(n, x)) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
-                    .bounds => "index out of bounds",
-                    .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}{s}", .{ op, if (editions.stops(b.q, body.owner)) "" else ", where checked" }),
-                    .overflow_neg => if (editions.stops(b.q, body.owner)) "overflow of neg" else "overflow of neg, where checked",
-                    .div_by_zero => "division by zero",
-                    .rem_by_zero => "remainder by zero",
-                    .misaligned => "misaligned pointer",
-                    .null_pointer => "null pointer",
-                    .invalid_enum => "invalid enum value",
-                    .resumed => "resumed after its end",
-                }),
+                .assert => |x| {
+                    if (b.request) |r| {
+                        if (r.wants(.check)) try b.detail(owner, block.origin, .{ .check = .{
+                            .operation = if (x.message == .overflow) @tagName(x.message.overflow) else @tagName(x.message),
+                            .state = .stays,
+                            .reason = if (flows.proves(b.q, body.owner, b.o.c.options.edition)) "flow could not establish the condition" else "edition retains runtime checks",
+                        } });
+                        if (!r.wants(.effect)) continue;
+                    }
+                    if (env == null or try (Certain{ .q = b.q, .ts = b.ts, .body = body }).holds(n, x)) continue;
+                    if (b.request != null) {
+                        try b.detail(owner, block.origin, .{ .effect = .panics });
+                        continue;
+                    }
+                    try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
+                        .bounds => "index out of bounds",
+                        .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}{s}", .{ op, if (editions.stops(b.q, body.owner)) "" else ", where checked" }),
+                        .overflow_neg => if (editions.stops(b.q, body.owner)) "overflow of neg" else "overflow of neg, where checked",
+                        .div_by_zero => "division by zero",
+                        .rem_by_zero => "remainder by zero",
+                        .misaligned => "misaligned pointer",
+                        .null_pointer => "null pointer",
+                        .invalid_enum => "invalid enum value",
+                        .resumed => "resumed after its end",
+                    });
+                },
                 .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
             }
         }

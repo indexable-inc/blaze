@@ -50,6 +50,9 @@ const Step = struct {
 pub const Observations = struct {
     const Origin = @FieldType(g.BlockInfo, "origin");
     const Interval = struct { at: Origin, lo: i128, hi: i128 };
+    const Removed = struct { at: Origin, operation: []const u8, unreachable_path: bool };
+    want_checks: bool,
+    removed: std.ArrayList(Removed) = .empty,
     want_ranges: bool,
     ranges: std.ArrayList(Interval) = .empty,
 };
@@ -1057,6 +1060,13 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
             break :blk known == x.assert.expected;
         };
         if (holds == true) {
+            if (observations) |seen| if (seen.want_checks) {
+                try seen.removed.append(gpa, .{
+                    .at = b.blocks[i].origin,
+                    .operation = if (x.assert.message == .overflow) @tagName(x.assert.message.overflow) else @tagName(x.assert.message),
+                    .unreachable_path = w.entry[i] == null,
+                });
+            };
             out[i].terminator = .{ .goto = x.assert.target };
             uncheck(out, statements, i, x.assert);
             continue;
