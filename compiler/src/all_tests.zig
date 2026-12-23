@@ -115,6 +115,7 @@ comptime {
     _ = @import("fast/work_pool.zig");
     _ = @import("generated.zig");
     _ = @import("ir/opt.zig");
+    _ = @import("ir/opt/aligned_slots.zig");
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/dse.zig");

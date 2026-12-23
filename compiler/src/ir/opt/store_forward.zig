@@ -136,6 +136,12 @@ pub const EscapeScan = struct {
         directWith(f, slots, false);
     }
 
+    /// Keeps of `values` those that are only the bases of loads and stores.
+    pub fn among(f: *Function, values: l1.DenseBitset) void {
+        const proof = EscapeScan{ .slots = values, .ops = f.insts.items(.op), .base = f.insts.items(.lhs), .f = f, .ignore_ret = false };
+        proof.scan();
+    }
+
     pub fn directExceptRet(f: *Function, slots: l1.DenseBitset) void {
         directWith(f, slots, true);
     }
