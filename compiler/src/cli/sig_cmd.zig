@@ -230,6 +230,7 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
 
 test "rust.sig marks specialization on the written callback but leaves pointers alone" {
     try packageGoldens("blaze-2027",
+        \\#[lang="sized"] trait Sized {}
         \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;}
         \\#[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}
         \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A>{}

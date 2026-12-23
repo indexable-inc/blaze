@@ -544,7 +544,7 @@ test "rust.ownership callback parameters accept captures, items and pointers" {
         \\fn map<T,U>(x:&T, g:fn(&T)->U)->U { g(x) }
         \\fn f()->i32 {
         \\    let x = Row(10);
-        \\    let extra = 7;
+        \\    let extra = 7i32;
         \\    let p:fn(&Row)->i32 = Row::value;
         \\    map(&x, |r| r.0 + extra) + map::<Row,i32>(&x, Row::value) + map(&x, p)
         \\}
@@ -555,13 +555,13 @@ test "rust.ownership callback parameters accept captures, items and pointers" {
         \\fn f()->i32 { let t = Token(37); let g = move || take(move t); once(move g) }
         ,
         \\fn run(g:fn()->i32)->i32 { g() }
-        \\fn f()->i32 { let address:fn(fn()->i32)->i32 = run; address(||37) }
+        \\fn f()->i32 { let p:fn()->i32 = ||37; let address:fn(&fn()->i32)->i32 = run; address(&p) }
         ,
         \\trait Apply { fn run(self, g:fn(i32)->i32)->i32; }
         \\struct N(i32);
         \\impl Apply for N { fn run(self, g:fn(i32)->i32)->i32 { g(self.0) } }
         \\fn twice(x:i32, g:fn(i32)->i32)->i32 { g(g(x)) }
-        \\fn f()->i32 { let n = 15; N(7).run(|x| twice(x, |y| y + n)) }
+        \\fn f()->i32 { let n = 15i32; N(7).run(|x| twice(x, |y| y + n)) }
         ,
     }) |src| rows.check(programs.expectAcross(base, imports ++ src ++ entry, .{ .rust2024, .blaze2027 }, 37));
     try rows.end();
@@ -604,9 +604,9 @@ test "rust.ownership callback errors name the bad result and the consumed callba
         \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A:Tuple>:FnMut<A> {}
     ;
     try refused(.{ 382, "g", traits ++ "fn twice(move g:fn()->i32)->i32 { g() + g() }" });
-    try refused(.{ 308, "true", traits ++ "fn run(g:fn(i32)->i32) {} fn f(){ run(|x| true); }" });
+    try refused(.{ 308, "wrong", traits ++ "fn run(g:fn(i32)->i32) {} fn f(){ let wrong = false; run(|x| wrong); }" });
     const dyn = programs.items ++ traits ++ "trait Run { fn run(self, g:fn(i32)->i32); } fn f(x:&dyn Run) {}";
-    try std.testing.expectEqualStrings("E0038", (try @import("solve.zig").itemsIn(.blaze2027, dyn)) orelse return error.Accepted);
+    try std.testing.expectEqualStrings("E0038 callback", (try @import("solve.zig").itemsIn(.blaze2027, dyn)) orelse return error.Accepted);
 }
 
 test "rust.ownership a callback row checks the closure even without a row on the caller" {
