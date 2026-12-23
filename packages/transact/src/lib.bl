@@ -24,8 +24,7 @@ pub trait State: Copy {
     fn always(&self, _before: &Self, _key: Self::Key) -> Result<(), Self::Error> { Ok(()) }
 }
 
-#[derive(Clone, Copy)]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Error<S: State> {
     Rejected(S::Error), TraceFull, JournalFull, Missing, Dependent(usize),
     WrongName, Exhausted, Delivery,
@@ -61,8 +60,14 @@ enum Step<S: State> {
 
 /// Retain reads even inside failed parts. Their errors may affect control
 /// flow. Replay private writes between Save and Restore to validate them.
-#[derive(Clone, Copy)]
 pub struct Tx<S: State, const N: usize> {
+    // Never expose a copyable recording to the body. Restoring a local
+    // copy after observing a key would silently erase the dependency.
+    trace: Trace<S,N>,
+}
+
+#[derive(Clone, Copy)]
+struct Trace<S: State, const N: usize> {
     state: S,
     steps: [Option<Step<S>>; N],
     live: [bool; N],
@@ -72,42 +77,42 @@ pub struct Tx<S: State, const N: usize> {
 
 impl<S: State, const N: usize> Tx<S,N> {
     fn new(state: S) -> Self {
-        Self { state, steps: [None; N], live: [true; N], len: 0, full: false }
+        Self { trace: Trace { state, steps: [None; N], live: [true; N], len: 0, full: false } }
     }
 
     fn push(&mut self, step: Step<S>) -> Result<(), Error<S>> {
-        if self.len >= N {
-            self.full = true;
+        if self.trace.len >= N {
+            self.trace.full = true;
             return Err(Error::TraceFull);
         }
-        self.steps[self.len] = Some(step);
-        self.len += 1;
+        self.trace.steps[self.trace.len] = Some(step);
+        self.trace.len += 1;
         Ok(())
     }
 
     pub fn get(&mut self, key: S::Key) -> Result<Option<S::Value>, Error<S>> {
-        let value = self.state.get(key);
+        let value = self.trace.state.get(key);
         self.push(Step::Saw(Read::Key(key, value)))?;
         Ok(value)
     }
 
     pub fn range(&mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
-        let answer = self.state.query(q);
+        let answer = self.trace.state.query(q);
         self.push(Step::Saw(Read::Range(q, answer)))?;
         Ok(answer)
     }
 
     pub fn query(&mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
-        let answer = self.state.query(q);
+        let answer = self.trace.state.query(q);
         self.push(Step::Saw(Read::Query(q, answer)))?;
         Ok(answer)
     }
 
     pub fn put(&mut self, key: S::Key, value: Option<S::Value>) -> Result<(), Error<S>> {
-        let old = self.state.get(key);
+        let old = self.trace.state.get(key);
         self.push(Step::Write(key, old, value))?;
-        if let Err(e) = self.state.put(key, value) {
-            self.steps[self.len - 1] = Some(Step::Failed(key, old));
+        if let Err(e) = self.trace.state.put(key, value) {
+            self.trace.steps[self.trace.len - 1] = Some(Step::Failed(key, old));
             return Err(Error::Rejected(e));
         }
         Ok(())
@@ -121,28 +126,31 @@ impl<S: State, const N: usize> Tx<S,N> {
     /// separately still creates a dependency on the exact observed value.
     pub fn merge(&mut self, key: S::Key, delta: S::Value) -> Result<(), Error<S>>
     where S::Value: converge::Merge {
-        let old = self.state.get(key);
+        let old = self.trace.state.get(key);
         let value = join(old, delta);
         self.put(key, Some(value))?;
-        self.steps[self.len - 1] = Some(Step::Join(key, old, delta, join::<S::Value>));
+        self.trace.steps[self.trace.len - 1] = Some(Step::Join(key, old, delta, join::<S::Value>));
         Ok(())
     }
 
     pub fn part(&mut self, f: Body<S,N>, input: S::Input) -> Result<(), Error<S>> {
-        let saved = self.state;
+        let saved = self.trace.state;
         self.push(Step::Save)?;
-        let start = self.len;
+        let start = self.trace.len;
         match f(self, input) {
             Ok(()) => self.push(Step::Keep),
             Err(e) => {
-                self.state = saved;
-                self.live[start..self.len].fill(false);
+                self.trace.state = saved;
+                self.trace.live[start..self.trace.len].fill(false);
                 self.push(Step::Restore)?;
                 Err(e)
             }
         }
     }
 
+}
+
+impl<S: State, const N: usize> Trace<S,N> {
     fn check(&self, before: &S) -> Result<(), Error<S>> {
         if self.full { return Err(Error::TraceFull); }
         for i in 0..self.len {
@@ -208,7 +216,7 @@ pub struct Record<S: State, const N: usize> {
     base: u64,
     body: Option<Body<S,N>>,
     input: S::Input,
-    tx: Tx<S,N>,
+    tx: Trace<S,N>,
     retried: bool,
 }
 
@@ -220,6 +228,7 @@ impl<S: State, const N: usize> Record<S,N> {
     fn run(owner: u64, base: u64, state: S, f: Body<S,N>, input: S::Input) -> Result<Self, Error<S>> {
         let mut tx = Tx::new(state);
         f(&mut tx, input)?;
+        let tx = tx.trace;
         tx.check(&state)?;
         Ok(Self { owner, base, body: Some(f), input, tx, retried: false })
     }
@@ -318,6 +327,7 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
                 Some(Step::Save | Step::Keep | Step::Restore | Step::Saw(_) | Step::Failed(_, _)) | None => {}
             }
         }
+        let tx = tx.trace;
         tx.check(&self.head)?;
         self.append(Record { owner: self.id, base: self.revision, body: None,
             input: record.input, tx, retried: false })
