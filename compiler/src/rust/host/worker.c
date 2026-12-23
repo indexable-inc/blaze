@@ -74,6 +74,7 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         if (first + 1 < argc && !strcmp(argv[first], "+library")) {
             library = argv[first+1];
             first += 2;
+            if (first < argc && !strcmp(argv[first], "+tools")) return 64;
         }
         if (first + 2 < argc && !strcmp(argv[first], "+tools")) {
             shims = argv[first+1];

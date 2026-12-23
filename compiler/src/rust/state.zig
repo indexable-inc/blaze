@@ -449,6 +449,8 @@ pub const Gap = error{
     UnsupportedDerive,
     UnsupportedEagerMacro,
     UnsupportedForcedKeyword,
+    UnsupportedGitDependency,
+    UnsupportedGitEntry,
     UnsupportedHostFile,
     UnsupportedHostProgram,
     UnsupportedLockHeader,

@@ -2,7 +2,9 @@
 const std = @import("std");
 const engine = @import("cell.zig");
 const ev = @import("../project/events.zig");
-const Batch = @import("cell_events.zig").Batch;
+const events = @import("cell_events.zig");
+const Batch = events.Batch;
+const Listener = events.Listener;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const heap = std.heap.page_allocator;
@@ -19,8 +21,7 @@ pub const Pipe = struct {
     size_bytes: usize = 0,
     runtime: engine.Runtime = .{},
     snapshot: []const u8 = "",
-    publish: ?*const fn (*anyopaque, ev.Event) anyerror!void = null,
-    context: ?*anyopaque = null,
+    publisher: ?events.Publisher = null,
 
     pub fn deinit(p: *Pipe) void {
         var it = p.images.iterator();
@@ -49,7 +50,7 @@ pub const Pipe = struct {
         if (req == .Cell) {
             clock.cells = id;
             const what: ev.What = .{ .Started = req.Cell };
-            if (p.publish) |send| try send(p.context.?, try clock.next(id, what)) else try batch.add(what);
+            if (p.publisher) |to| try to.send(to.context, &batch, try clock.next(id, what)) else try batch.add(what);
         }
         const response = switch (req) {
             .Compile => |v| p.compile(io, base.options.build.dir, v.function, v.target, &batch),
@@ -123,30 +124,13 @@ pub const Pipe = struct {
         if (status != 0) b.ending = .{ .Failed = .{ .ty = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "{d}", .{status}) } };
     }
 
-    const Listener = struct {
-        pipe: *Pipe,
-        batch: *Batch,
-        at: [2]u64 = .{ 0, 0 },
-
-        fn output(raw: *anyopaque, stream: ev.Stream, bytes: []const u8) !void {
-            const self: *Listener = @ptrCast(@alignCast(raw));
-            const p = self.pipe;
-            const b = self.batch;
-            const send = p.publish.?;
-            // A repair took place before any output, including output from a
-            // trial that later crashed. Drain those pending events first.
-            for (b.parts.items) |part| try send(p.context.?, try p.runtime.clock.next(b.id, part));
-            b.parts.clearRetainingCapacity();
-            const at = &self.at[@backingInt(stream)];
-            try send(p.context.?, try p.runtime.clock.next(b.id, .{ .Output = .{ .stream = stream, .bytes = bytes, .at = at.* } }));
-            at.* += bytes.len;
-        }
-    };
-
     fn answer(p: *Pipe, a: A, io: Io, base: engine.Cell, req: ev.Request, b: *Batch) !void {
         const live = try p.runtime.open(io, base.options) orelse return error.LiveUnavailable;
-        var listener: Listener = .{ .pipe = p, .batch = b };
-        if (p.publish != null) live.host.observer = .{ .context = &listener, .output = Listener.output };
+        var listener: Listener = undefined;
+        if (p.publisher) |publisher| {
+            listener = .{ .clock = &p.runtime.clock, .batch = b, .publisher = publisher };
+            live.host.observer = .{ .context = &listener, .output = Listener.output };
+        }
         defer live.host.observer = null;
         switch (req) {
             .Cell => |v| {

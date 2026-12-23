@@ -84,8 +84,10 @@ fn buildBlaze(b: *std.Build) void {
         const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
         tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
         _ = usable.addCopyFile(worker.getEmittedBin(), worker.out_filename);
+        const fixture = b.step("host-fixture", "Install the command shim and macro library for dev host");
         for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| {
             const put = b.addInstallArtifact(tool, .{});
+            if (tool == shim) fixture.dependOn(&put.step);
             tools.dependOn(&put.step);
             user_step.dependOn(&put.step);
         }
@@ -97,6 +99,7 @@ fn buildBlaze(b: *std.Build) void {
         if (mac) quick_macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
         for ([_]*std.Build.Step.Compile{ quick_shim, quick_macros }) |part| _ = usable.addCopyFile(part.getEmittedBin(), part.out_filename);
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
+        fixture.dependOn(&beside.step);
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
         // A changed bridge needs a new library but no script again, so a score brings its own.
@@ -122,12 +125,18 @@ fn buildBlaze(b: *std.Build) void {
 
     // One conversation with the real program.
     const talk = b.createModule(.{ .root_source_file = b.path("tools/mcp/main.zig"), .target = b.graph.host });
-    const talking = b.addRunArtifact(b.addExecutable(.{ .name = "mcp", .root_module = talk }));
-    talking.addArtifactArg(exe);
+    const talker = b.addExecutable(.{ .name = "mcp", .root_module = talk });
+    const talking = b.addRunArtifact(talker);
+    if (b.option([]const u8, "blaze", "The program that test-mcp talks to, in place of building one")) |path| talking.addArg(path) else talking.addArtifactArg(exe);
     _ = talking.addOutputDirectoryArg("asked");
     talking.has_side_effects = true;
     b.step("test-mcp", "Talk to blaze mcp as an agent does").dependOn(&talking.step);
-    check.dependOn(&b.addExecutable(.{ .name = "mcp", .root_module = talk }).step);
+    const greeting = b.addRunArtifact(talker);
+    greeting.addArtifactArg(exe);
+    _ = greeting.addOutputDirectoryArg("greeted");
+    greeting.addArg("few");
+    greeting.has_side_effects = true;
+    check.dependOn(&talker.step);
 
     // What "main works" means: works.yml runs it on main.
     const works = b.createModule(.{ .root_source_file = b.path("tools/works/main.zig"), .target = b.graph.host });
@@ -262,7 +271,7 @@ fn buildBlaze(b: *std.Build) void {
         // CI runs only this step.
         if (correctness and filters.len == 0) {
             binary.step.dependOn(structure);
-            run_step.dependOn(&talking.step);
+            run_step.dependOn(&greeting.step);
             run_step.dependOn(dev_tests);
         }
     }

@@ -270,24 +270,16 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     }
 
     fn reject_extra(&self, map: &'v Map<A>, asked: &Asked<A>) -> Result<(), ShapeError<A>> {
-        let storage = Erased::new(&self.alloc);
-        with alloc = storage.handle() {
-            let mut extra = cap::Vec::new();
-            for (key, _) in map.iter() {
-                if !asked.contains(key) {
-                    extra.push(key);
-                }
-            }
-            let result = if extra.is_empty() {
-                Ok(())
-            } else {
-                let mut error = self.error(Shape::UnknownFields { count: extra.len() });
-                note_unknown(&mut error.note, "field", extra.as_slice(), asked.names.iter().copied());
-                Err(error)
-            };
-            extra.free();
-            result
+        let unknown = || map.iter().filter_map(|(key, _)| (!asked.contains(key)).then_some(key));
+        let count = unknown().count();
+        if count == 0 {
+            return Ok(());
         }
+        // Walk only on error a second time, without allocating a vector of key references.
+        let mut error = self.error(Shape::UnknownFields { count });
+        let what = if count == 1 { "field" } else { "fields" };
+        note_unknown(&mut error.note, what, unknown(), asked.names.iter().copied());
+        Err(error)
     }
 
     pub fn value(&self) -> &'v Value<A> {
@@ -363,7 +355,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
             return Ok(i);
         }
         let mut error = self.error(Shape::UnknownVariant);
-        note_unknown(&mut error.note, "variant", &[text], known.iter().copied());
+        note_unknown(&mut error.note, "variant", core::iter::once(text), known.iter().copied());
         Err(error)
     }
 
@@ -528,10 +520,10 @@ pub struct Extra<'v, A: Allocator> {
 }
 
 /// `unknown field "colour" (did you mean "color"?), "x"; known: "color", "size"` into `out`.
-fn note_unknown<'k, A: Allocator>(
+fn note_unknown<'n, 'k, A: Allocator>(
     out: &mut String<A>,
     what: &str,
-    names: &[&str],
+    names: impl Iterator<Item = &'n str>,
     known: impl Iterator<Item = &'k str> + Clone,
 ) {
     if write_unknown(out, what, names, known).is_err() {
@@ -540,15 +532,14 @@ fn note_unknown<'k, A: Allocator>(
     }
 }
 
-fn write_unknown<'k, A: Allocator>(
+fn write_unknown<'n, 'k, A: Allocator>(
     out: &mut String<A>,
     what: &str,
-    names: &[&str],
+    names: impl Iterator<Item = &'n str>,
     known: impl Iterator<Item = &'k str> + Clone,
 ) -> fmt::Result {
-    let plural = if names.len() == 1 { "" } else { "s" };
-    write!(out, "unknown {what}{plural} ")?;
-    for (i, name) in names.iter().enumerate() {
+    write!(out, "unknown {what} ")?;
+    for (i, name) in names.enumerate() {
         if i > 0 {
             out.write_str(", ")?;
         }
