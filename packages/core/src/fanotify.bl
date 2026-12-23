@@ -7,8 +7,8 @@
 //! below).
 //!
 //! Needs `CAP_SYS_ADMIN` (the mark) and `CAP_DAC_READ_SEARCH` (opening handles):
-//! [`Fanotify::new`] fails with a bare `EPERM` where the process lacks either, and
-//! [`crate::watch::Tree`] watches with inotify then.
+//! [`crate::watch::Tree`] uses inotify when either is missing or the filesystem
+//! cannot supply directory handles.
 //!
 //! What a watch keeps (where each directory is, by its handle) is in [`Dirs`] tables whose keys
 //! and names are spans of a [`Strings`] column, reused by the next watch once this one ends
@@ -508,9 +508,7 @@ impl Fanotify {
             let fsid = fsid_at(c).map_err(|error| {
                 named(&error, &format!("statfs of {}", c.to_string_lossy()))
             })?;
-            let handle = handle_at(c).map_err(|error| {
-                keep_eperm(error, &format!("name_to_handle_at of {}", c.to_string_lossy()))
-            })?;
+            let handle = handle_at(c).map_err(|error| no_handles(error, c))?;
             *calls += 2;
             // One on a file system not marked sends nothing to place.
             if mounts.iter().any(|it| it.fsid == fsid) {
@@ -762,18 +760,28 @@ fn mark<A: Allocator>(
     Ok((fsid, handle))
 }
 
-/// A failure of `name_to_handle_at` of `path`, named: a file system that gives no handles
-/// says that fanotify cannot watch it; a bare `EPERM` is kept, which says a privilege is
-/// missing.
-fn no_handles(error: io::Error, path: &CStr) -> io::Error {
+/// Other Unsupported errors (including an incompatible kernel) remain fatal.
+#[derive(Debug)]
+struct NoFileHandles(String);
+
+impl core::fmt::Display for NoFileHandles {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for NoFileHandles {}
+
+pub(super) fn use_inotify(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(i32::from(Errno::Perm.raw()))
+        || error.get_ref().is_some_and(|cause| cause.is::<NoFileHandles>())
+}
+
+pub(super) fn no_handles(error: io::Error, path: &CStr) -> io::Error {
     match error.raw_os_error() {
         Some(code) if code == i32::from(Errno::OpNotSupp.raw()) => io::Error::new(
             io::ErrorKind::Unsupported,
-            format!(
-                "the file system of {} gives no file handles, which watching it with fanotify \
-                 needs: {error}",
-                path.to_string_lossy()
-            ),
+            NoFileHandles(format!("name_to_handle_at of {}: {error}", path.to_string_lossy())),
         ),
         Some(_) | None => keep_eperm(error, &format!("name_to_handle_at of {}", path.to_string_lossy())),
     }
@@ -1339,8 +1347,8 @@ mod tests {
     fn privileged(root: &Path, dir: &FileName) -> Option<Fanotify> {
         match Fanotify::new(root, dir, true, None) {
             Ok(it) => Some(it),
-            Err(error) if error.raw_os_error() == Some(i32::from(Errno::Perm.raw())) => {
-                eprintln!("skipped: fanotify needs CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH: {error}");
+            Err(error) if super::use_inotify(&error) => {
+                eprintln!("skipped: fanotify unavailable: {error}");
                 None
             }
             Err(error) => panic!("{error}"),
@@ -1445,8 +1453,7 @@ mod tests {
                 Ok(it) => it,
                 Err(error) => {
                     unmount();
-                    match error.raw_os_error() == Some(i32::from(Errno::Perm.raw()))
-                        || error.kind() == io::ErrorKind::Unsupported
+                    match super::use_inotify(&error) || error.kind() == io::ErrorKind::Unsupported
                     {
                         // A kernel whose tmpfs has no fsid fanotify takes (before 6.7) cannot
                         // be marked, which fails the watch; said, and passed over here.
@@ -1517,10 +1524,8 @@ mod tests {
         for round in 0..2 {
             let mut watch = match Fanotify::new(&root, &src, true, room.take()) {
                 Ok(it) => it,
-                Err(error) if error.raw_os_error() == Some(i32::from(Errno::Perm.raw())) => {
-                    eprintln!(
-                        "skipped: fanotify needs CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH: {error}"
-                    );
+                Err(error) if super::use_inotify(&error) => {
+                    eprintln!("skipped: fanotify unavailable: {error}");
                     return;
                 }
                 Err(error) => panic!("{error}"),
