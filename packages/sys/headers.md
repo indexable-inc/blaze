@@ -18,9 +18,11 @@ that occur only in porting notes. Search for `replaces libc::NAME`.
 The production declarations and their layout assertions travel with the
 source. Tests use LP64 reference values and direct system calls through
 the platform C library. This keeps cross builds independent of host headers.
-These expectations are snapshots. A full automatic SDK comparison still
-needs [C declaration lowering](/packages/c/c.md). Neither an SDK nor a
-network fetch is implicit in a sys build.
+On an arm64 Mac, run `clang -Werror -fsyntax-only packages/sys/darwin.c`
+from the repository root and `blaze test packages/sys`. The [SDK test](darwin.c)
+checks the same sizes, alignments and field offsets against the active Darwin
+headers. Keep the two sets of expectations together when changing a layout.
+Neither an SDK nor a network fetch is implicit in a sys build.
 
 | Header or provider | Names |
 |---|---|
