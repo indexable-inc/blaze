@@ -142,10 +142,12 @@ pub const Keep = struct {
     /// The function that an earlier run read under this name, whether what it said of it holds or not.
     pub fn called(k: *Keep, name: u128) !Called {
         var in: In = .{ .k = k };
-        if (!try in.open(k.reuse.last(name) orelse return error.StaleRead, &.{})) return error.StaleRead;
+        // What the record says of the function can name what an edit took away. The function itself cannot.
+        if (!try in.read(k.reuse.last(name) orelse return error.StaleRead)) return error.StaleRead;
         var r: squeeze.ReaderBy(*In) = .{ .by = &in, .bytes = in.rest };
         const raw = (try r.one(k.a, ?Called)) orelse return error.StaleRead;
         try in.make();
+        if (in.lost) return error.StaleRead;
         return .{ .term = in.term(raw.term), .env = in.term(raw.env) };
     }
 
@@ -273,6 +275,8 @@ const In = struct {
     defs: []const Def = &.{},
     nodes: []const Node = &.{},
     terms: []const Term = &.{},
+    /// A term names a definition that is gone.
+    lost: bool = false,
 
     pub fn moves(comptime V: type) bool {
         return moved(V);
@@ -287,8 +291,11 @@ const In = struct {
             else => comptime unreachable,
         };
     }
-    fn definition(i: *const In, d: Def) Def {
-        return if (d == Def.none) d else i.defs[d.raw()];
+    fn definition(i: *In, d: Def) Def {
+        if (d == Def.none) return d;
+        const found = i.defs[d.raw()];
+        if (found == Def.none) i.lost = true;
+        return found;
     }
     fn term(i: *const In, t: Term) Term {
         return if (ty.isKnown(t)) t else i.terms[@backingInt(t) - ty.known_terms];
@@ -296,6 +303,14 @@ const In = struct {
 
     /// Whether all that it names is here, and its items say what they said.
     fn open(i: *In, bytes: S, around: []const u32) !bool {
+        if (!try i.read(bytes)) return false;
+        for (around, 0..) |own, n| if (n >= i.items.len or i.items[n] != own) return false;
+        for (i.defs) |d| if (d == Def.none) return false;
+        return true;
+    }
+
+    /// The same, but a definition that is gone is `none` in `defs`.
+    fn read(i: *In, bytes: S) !bool {
         const k = i.k;
         var r: squeeze.Reader = .{ .by = {}, .bytes = bytes };
         i.t = try r.one(k.a, Tables);
@@ -305,10 +320,9 @@ const In = struct {
             to.* = k.items.get(x.name) orelse return false;
             if (k.homes[to.*].text != x.text) return false;
         }
-        for (around, 0..) |own, n| if (n >= items.len or items[n] != own) return false;
         i.items = items;
         const defs = try k.a.alloc(Def, i.t.defs.len);
-        for (i.t.defs, defs) |x, *to| to.* = facts.lower(x) orelse k.defs.get(x) orelse return false;
+        for (i.t.defs, defs) |x, *to| to.* = facts.lower(x) orelse k.defs.get(x) orelse Def.none;
         i.defs = defs;
         return true;
     }
@@ -347,7 +361,7 @@ const In = struct {
         }
         i.terms = out.items;
     }
-    fn field(i: *const In, comptime F: type, x: u32) !F {
+    fn field(i: *In, comptime F: type, x: u32) !F {
         return switch (F) {
             Term => i.term(@fromBackingInt(x)),
             ty.Arg => blk: {

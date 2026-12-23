@@ -486,10 +486,13 @@ test "rust.ownership a row is a promise, and without one the effects are inferre
     const Edition = rust.ids.Edition;
     for ([_]struct { Edition, []const u8, bool }{
         .{ .blaze2027, src.of(""), true },
-        // A pointer may do more than panic.
+        // A call through a pointer is `given`, which a row has to list.
+        .{ .blaze2027, src.of(" / {given}"), true },
         .{ .blaze2027, src.of(" / {panic}"), false },
         .{ .blaze2027, src.of(" / {}"), false },
-        .{ .blaze, src.of(""), false },
+        // `blaze-2026.11` asks only for a panic to be written. This call is `given`, and the maker's function does not panic.
+        .{ .blaze, src.of(""), true },
+        .{ .blaze, src.of(" / {panic}"), false },
         .{ .rust2024, src.of(""), true },
     }) |case| {
         errdefer std.debug.print("{t} {s}\n", .{ case[0], case[1] });

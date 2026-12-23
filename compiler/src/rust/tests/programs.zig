@@ -853,7 +853,8 @@ test "rust.ext_named evaluate arguments in source order and fill omitted paramet
 }
 
 test "rust.ext_named products and choices run in Blaze 2027, and no macro builds them" {
-    const declared = "pub type Number(pub value: i32) pub type State { Empty | Full(Number) }";
+    const lang = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    const declared = "pub type Number(pub value: i32) pub type State { Empty | Full(Number) } ";
     const uses =
         \\fn f() -> i32 {
         \\    match State::Full(Number(value: 37)) {
@@ -862,7 +863,7 @@ test "rust.ext_named products and choices run in Blaze 2027, and no macro builds
         \\    }
         \\}
     ;
-    try expectSourceIn(.blaze2027, declared ++ uses, 37);
+    try expectSourceIn(.blaze2027, lang ++ declared ++ uses, 37);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const made =
@@ -876,12 +877,13 @@ test "rust.ext_named products and choices run in Blaze 2027, and no macro builds
     ;
     var product: mono.Product = .{};
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
-    try std.testing.expectError(error.NameFault, compile.singleEdition(arena.allocator(), items ++ made ++ uses ++ main, null, &product, .blaze2027));
+    try std.testing.expectError(error.NameFault, compile.singleEdition(arena.allocator(), items ++ lang ++ made ++ uses ++ main, null, &product, .blaze2027));
     try std.testing.expectEqualStrings("compile_error", product.fault.?);
 }
 
 test "rust.mono overlapping task loans carry no atomic reference count" {
     const program = items ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
         \\struct Input { word: i32 }
         \\struct Work<'a> { input: &'a Input }
         \\fn finish(work: Work<'_>) -> i32 { work.input.word }

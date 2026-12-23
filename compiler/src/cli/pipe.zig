@@ -190,6 +190,14 @@ pub const Pipe = struct {
     }
 };
 
+/// Prints the problems of an answer, for a test that got another answer than it expected.
+fn explain(answer: []const ev.Event) void {
+    for (answer) |event| switch (event.what) {
+        .Problem => |p| std.debug.print("problem: {s}\n", .{p.message}),
+        else => std.debug.print("event: {t}\n", .{event.what}),
+    };
+}
+
 test "session compiles one entry twice and exports the first image after the second" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -209,6 +217,7 @@ test "session compiles one entry twice and exports the first image after the sec
     var first: S = "";
     for ([_]executable.Target{ .aarch64_linux, .x86_64_linux }) |target| {
         const answer = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = target.triple() } });
+        errdefer explain(answer);
         try t.expect(answer[0].what == .Compiled);
         const info = answer[0].what.Compiled;
         try t.expectEqualStrings(target.triple(), info.target);
@@ -218,12 +227,14 @@ test "session compiles one entry twice and exports the first image after the sec
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let changed = 1; }" });
     const stale = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    errdefer explain(stale);
     try t.expect(stale[0].what == .Problem);
     try t.expect(std.mem.find(u8, stale[0].what.Problem.message, "function changed") != null);
     const exported = try p.submit(a, t.io, base, .{ .Export = .{ .digest = first } });
     try t.expectEqualStrings("\x7fELF", exported[0].what.Output.bytes[0..4]);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let n: Option<u32> = 1u32; }" });
     const failed = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    errdefer explain(failed);
     try t.expect(failed[0].what == .Problem);
     const problem = failed[0].what.Problem;
     try t.expect(problem.fixes.len > 0);
