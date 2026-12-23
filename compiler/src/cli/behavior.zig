@@ -114,3 +114,141 @@ test "behavior settings and pending edits survive a session" {
     try t.expect(restored.take("a") == null);
     try t.expect(r.take("new cell") == null and r.take("yes") == null);
 }
+
+const Row = @import("../project/rows.zig").Row;
+const apply = @import("../project/recheck.zig").apply;
+
+fn eligible(f: check.Fix, all: []const check.Fix) bool {
+    if (f.producer == .question) return f.outcome == .checks;
+    if (f.producer != .borrow) return f.outcome == .checks or f.outcome == .then;
+    if (f.outcome != .checks) return false;
+    var success: usize = 0;
+    var rejected: usize = 0;
+    for (all) |fix| {
+        if (fix.producer != .borrow) continue;
+        switch (fix.outcome) {
+            .checks => success += 1,
+            .unchanged, .then => rejected += 1,
+            .incomplete, .untried => return false,
+        }
+    }
+    return success == 1 and rejected == 1;
+}
+
+fn policy(fix: check.Fix, multiple: bool) usize {
+    if (multiple or (fix.producer == .imports and fix.kind == .choice)) return index("fix").?;
+    for (table, 0..) |entry, i| if (entry.producer == fix.producer) return i;
+    unreachable;
+}
+
+fn describe(a: A, name: S, fix: check.Fix) !Did {
+    return .{ .name = name, .edit = switch (fix.producer) {
+        .imports => try std.mem.concat(a, u8, &.{ "use ", fix.name }),
+        .wrap => fix.edits[0].text,
+        .borrow, .question, .clone, .other => fix.name,
+    } };
+}
+
+fn quote(w: *std.Io.Writer, text: S) !void {
+    try w.writeAll(" '");
+    var parts = std.mem.splitScalar(u8, text, '\'');
+    try w.writeAll(parts.next().?);
+    while (parts.next()) |part| {
+        try w.writeAll("'\\''");
+        try w.writeAll(part);
+    }
+    try w.writeByte('\'');
+}
+
+pub const Plan = struct {
+    a: A,
+    body: S,
+    start: usize,
+    did: std.ArrayList(Did) = .empty,
+    tried: std.Io.Writer.Allocating,
+
+    pub fn init(a: A, body: S, start: usize) Plan {
+        return .{ .a = a, .body = body, .start = start, .tried = .init(a) };
+    }
+
+    fn local(self: Plan, fix: check.Fix) !?[]const check.Edit {
+        if (fix.edits.len == 0) return null;
+        const edits = try self.a.dupe(check.Edit, fix.edits);
+        for (edits) |*e| {
+            const stop = self.start + self.body.len;
+            if (!eq(e.file, "src/main.rs") or stop > e.original.len or !eq(e.original[self.start..stop], self.body)) return null;
+            // A trait import at the opening brace precedes the wrapper newline.
+            if (fix.producer == .imports and e.start == e.end and e.start + 1 == self.start) {
+                e.start = self.start;
+                e.end = self.start;
+            }
+            if (e.start < self.start or e.end > stop or e.end < e.start) return null;
+            e.start -= self.start;
+            e.end -= self.start;
+            e.original = self.body;
+        }
+        return edits;
+    }
+
+    pub fn advance(self: *Plan, r: *Record, rows: []const Row, flags: ?[]const S) !bool {
+        const a = self.a;
+        var batch: std.ArrayList(check.Edit) = .empty;
+        var asks: std.ArrayList(check.Fix) = .empty;
+        var notes: std.ArrayList(Did) = .empty;
+        const log = &self.tried.writer;
+        for (rows) |row| {
+            var candidates: usize = 0;
+            for (row.fixes) |fix| {
+                if (eligible(fix, row.fixes)) candidates += 1;
+            }
+            for (row.fixes) |fix| {
+                if (fix.outcome == .untried) continue;
+                const i = policy(fix, candidates > 1);
+                if (r.modes[i] == .off) continue;
+                const edits = try self.local(fix) orelse continue;
+                const note = try describe(a, table[i].name, fix);
+                if (!eligible(fix, row.fixes)) {
+                    try log.print("tried: {s}  {t} {s}\n", .{ note.edit, fix.outcome, fix.first });
+                    continue;
+                }
+                if (r.modes[i] == .ask or candidates > 1 or (fix.kind == .choice and fix.producer != .question)) {
+                    var choice = fix;
+                    choice.edits = edits;
+                    try asks.append(a, choice);
+                    try notes.append(a, note);
+                    continue;
+                }
+                if (conflicts(batch.items, edits)) continue;
+                try log.print("tried: {s}  {t} {s}\n", .{ note.edit, fix.outcome, fix.first });
+                try batch.appendSlice(a, edits);
+                try self.did.append(a, note);
+            }
+        }
+        if (batch.items.len != 0) {
+            self.body = try apply(a, self.body, batch.items);
+            return true;
+        }
+        var choices: std.ArrayList(Choice) = .empty;
+        for (asks.items, notes.items, 0..) |fix, note, i| {
+            const text = try apply(a, self.body, fix.edits);
+            try log.print("  {c}  {s}  {t} {s}\n", .{ @as(u8, @intCast('a' + i)), note.edit, fix.outcome, fix.first });
+            if (flags) |args| {
+                try log.writeAll("blaze eval");
+                for (args) |arg| try quote(log, arg);
+                try quote(log, text);
+                try log.writeByte('\n');
+            } else try choices.append(a, .{ .text = text, .did = try std.mem.concat(a, Did, &.{ self.did.items, &.{note} }) });
+        }
+        if (choices.items.len != 0) {
+            r.pending = choices.items;
+            try log.writeAll(if (choices.items.len == 1) "accept: yes or a\n" else "accept: enter a letter\n");
+        }
+        return false;
+    }
+    fn conflicts(old: []const check.Edit, edits: []const check.Edit) bool {
+        for (old) |x| for (edits) |y| {
+            if (x.start == y.start or (x.start < y.end and y.start < x.end)) return true;
+        };
+        return false;
+    }
+};

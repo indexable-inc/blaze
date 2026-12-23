@@ -8,6 +8,8 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
+const behavior = @import("behavior.zig");
+const Rows = @import("../project/rows.zig").Rows;
 const project = @import("repl_project.zig");
 const session = @import("repl_session.zig");
 const File = struct { path: S, text: S };
@@ -109,8 +111,12 @@ fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
-pub const Result = struct { status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+pub const Result = struct { did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 pub const Cell = struct {
+    behaviors: []const S = &.{},
+    eval_flags: []const S = &.{},
+    json: bool = false,
+    stream_writer: ?*Io.Writer = null,
     text: S,
     options: commands.RunOptions,
     snapshot: ?S = null,
@@ -138,53 +144,113 @@ fn readOutput(a: A, io: Io, file: Io.File) !S {
     return data;
 }
 
+pub fn forget(a: A, snapshot: S) !S {
+    var record = try behavior.Record.load(a, snapshot);
+    if (record.pending.len == 0) return snapshot;
+    record.pending = &.{};
+    return record.save(a);
+}
+
 pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
+    var record = try behavior.Record.load(a, cell.snapshot orelse "");
+    const text = std.mem.trim(u8, cell.text, " \r\n\t");
+    if (text.len > limit) return error.CellTooLarge;
+    const accepted = record.take(text);
+    for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
+    var result = respond(a, io, cell, &record, accepted orelse .{ .text = text, .did = &.{} }) catch |err| {
+        if (err != error.InvalidBehavior) return err;
+        return .{ .status = 2, .diagnostics_text = behavior.usage ++ "\n", .snapshot = if (cell.snapshot != null) try record.save(a) else null };
+    };
+    if (cell.snapshot != null) result.snapshot = try record.save(a);
+    return result;
+}
+
+fn respond(a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.Choice) !Result {
+    const text = input.text;
+    if (try record.show(a, text)) |line| return .{ .status = 0, .output = line, .diagnostics_text = "" };
     var run = cell.options;
     run.restricted = true;
     run.build.stays = true;
     if (cell.interactive) run.input = "";
-    const text = std.mem.trim(u8, cell.text, " \r\n\t");
-    if (text.len > limit) return error.CellTooLarge;
     const decl = if (cell.snapshot != null) try session.declaration(a, text) else null;
     const request = if (decl == null) try project.parse(a, text) else null;
     if (request) |req| {
-        if (req.result == .write and run.write.len == 0) return .{
-            .status = 2,
-            .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n",
-        };
+        if (req.result == .write and run.write.len == 0) return .{ .status = 2, .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n" };
+        try @import("../project/confined.zig").supported();
     }
-    const body = if (request) |req| try req.expression(a) else decl orelse cell.text;
-    const before = try session.restore(a, cell.snapshot orelse "");
-    const expr = try std.mem.concat(a, u8, &.{ before, body });
-    run.build.dir = try prepare(a, io, expr, request != null);
-    var out = Io.Writer.Allocating.init(a);
+    const before = try session.restore(a, record.declarations);
+    const body = if (request) |req| try req.expression(a) else decl orelse text;
+    var plan = behavior.Plan.init(a, body, prefix.len + before.len);
+    try plan.did.appendSlice(a, input.did);
+    var expr: S = undefined;
     var rendered = Io.Writer.Allocating.init(a);
+    var remaining: usize = 16;
+    var rounds: usize = 0;
+    while (true) {
+        expr = try std.mem.concat(a, u8, &.{ before, plan.body });
+        run.build.dir = try prepare(a, io, expr, request != null);
+        // Reserve one check for the batch. Only the original cell is free.
+        var rows: Rows = .{ .a = a, .cell = .{ .start = plan.start, .end = plan.start + plan.body.len, .limit = if (rounds == 4 or request != null) 0 else remaining -| 1 } };
+        var log = Io.Writer.Allocating.init(a);
+        const status = try commands.checkRows(io, run.build.dir, .kept, &log.writer, &rows, true);
+        if (status == 0) break;
+        if (rounds == 0) {
+            const bytes = log.written();
+            const end = std.mem.indexOf(u8, bytes, "\nerror") orelse bytes.len;
+            try diagnostics(&rendered.writer, bytes[0..end], expr);
+            if (!std.mem.endsWith(u8, rendered.written(), "\n")) try rendered.writer.writeByte('\n');
+        }
+        remaining -= rows.tried;
+        if (rounds == 4 or remaining == 0 or !try plan.advance(record, rows.items.items, if (cell.snapshot == null) cell.eval_flags else null)) {
+            try rendered.writer.writeAll(plan.tried.written());
+            return .{ .status = status, .diagnostics_text = rendered.written() };
+        }
+        rounds += 1;
+        remaining -= 1;
+    }
+    var answer = Io.Writer.Allocating.init(a);
+    if (plan.did.items.len != 0 and !cell.json and record.say()) {
+        for (plan.did.items, 0..) |did, i| {
+            try answer.writer.writeAll(if (i == 0) "did: " else "; ");
+            try answer.writer.writeAll(did.edit);
+        }
+        try answer.writer.writeByte('\n');
+        if (cell.stream_writer) |stream| {
+            try stream.writeAll(answer.written());
+            try stream.flush();
+            answer = .init(a);
+        }
+    }
+    if (decl != null) {
+        _ = try session.declaration(a, plan.body) orelse return error.InvalidSession;
+        record.declarations = try session.append(a, record.declarations, plan.body);
+    }
+    record.last = .{ .text = if (request != null) text else plan.body, .did = plan.did.items };
+    if (decl != null) return .{ .status = 0, .output = answer.written(), .diagnostics_text = "", .did = plan.did.items };
     var project_status: u8 = 0;
     if (request) |req| {
-        try @import("../project/confined.zig").supported();
-        // Check the query before authorizing a build or test.
-        const checked = try commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true);
-        if (checked != 0) {
-            try diagnostics(&rendered.writer, out.written(), expr);
-            return .{ .status = checked, .diagnostics_text = rendered.written() };
-        }
         var log = Io.Writer.Allocating.init(a);
-        const answer = req.run(a, io, &log.writer) catch |err| {
+        const result = req.run(a, io, &log.writer) catch |err| {
             try rendered.writer.writeAll(log.written());
             try rendered.writer.print("project: {t}\n", .{err});
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
-        project_status = answer.status;
-        run.input = answer.input;
+        project_status = result.status;
+        run.input = result.input;
     }
-    return execute(a, io, cell, run, decl, expr, project_status, &out, &rendered);
+    var result = try execute(a, io, cell, run, expr, project_status);
+    if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
+    result.did = plan.did.items;
+    return result;
 }
 
-fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, decl: ?S, expr: S, project_status: u8, out: *Io.Writer.Allocating, rendered: *Io.Writer.Allocating) !Result {
+fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8) !Result {
+    var out = Io.Writer.Allocating.init(a);
+    var rendered = Io.Writer.Allocating.init(a);
     var run = options;
-    run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
+    run.output = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     defer if (run.output) |file| file.close(io);
-    const result = if (decl != null) commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true) else commands.run(io, run, &.{}, &out.writer);
+    const result = commands.run(io, run, &.{}, &out.writer);
     try diagnostics(&rendered.writer, out.written(), expr);
     const status = result catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
@@ -195,7 +261,6 @@ fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, decl: ?S, exp
         .status = if (status != 0) status else project_status,
         .diagnostics_text = rendered.written(),
         .output = if (run.output) |file| try readOutput(a, io, file) else "",
-        .snapshot = if (status == 0 and decl != null) try session.append(a, cell.snapshot.?, decl.?) else null,
     };
 }
 
