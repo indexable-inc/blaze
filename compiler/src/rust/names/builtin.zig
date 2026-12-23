@@ -106,15 +106,14 @@ pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
     const origins = try a.alloc(Tokens.Origin, out.tokens.tags.len);
     for (origins, 0..) |*o, i| {
         o.* = origin;
-        // The string of a `concat!` is one that the caller could have written.
-        if (out.tokens.tags[i] == .str_lit) o.edition = v.origin(at).edition;
         o.joint = out.origin(@intCast(i)).joint;
     }
     return .{ .tags = out.tokens.tags, .text = out.tokens.text, .edition = origin.edition, .origin = .{ .loose = origins } };
 }
 
 fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
-    const o = generatedOrigin(v, at);
+    // The caller could have written this string, so it keeps their edition.
+    const o = v.origin(at);
     const sym: ids.Symbol = try v.symbols.intern(text);
     return .{
         .tags = try a.dupe(Tag, &.{ tag, .eof }),
