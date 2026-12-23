@@ -41,7 +41,7 @@ for name order. Statistics and cost estimates are out of scope.
 
 ## Channels
 
-`channels()` lists [channels](../channel/README.md) in name order.
+`channels()` lists [channels](/packages/channel/README.md) in name order.
 Each row has `name`, `shape` and `rows`. An empty channel has zero rows.
 Listing an absent directory returns no rows.
 
@@ -87,7 +87,7 @@ An I/O failure can leave earlier files in a batch published.
 
 The CLI embeds this crate at build time. Run `blaze test .` in
 [`cells/`](cells/src/lib.rs) to exercise the examples against the checkout.
-Keep new modules in the embedding list in [sources.zig](../../compiler/sources.zig).
+Keep new modules in the embedding list in [sources.zig](/compiler/sources.zig).
 
 ## Supplying rows
 

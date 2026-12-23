@@ -17,8 +17,8 @@ methods to a type, or do any IO. It can only specialize ordinary code on known v
 covers most uses. The limits make it repeatable, safe to cache and possible to reason about.
 
 The Blaze edition drops macros for the same mechanism: `inline for` over a type's fields and
-functions that return types ([comptime](../../../compiler/design/comptime.md),
-[edition](../../../compiler/design/edition.md#safe-by-default)). Files, the environment and the clock are
+functions that return types ([comptime](/compiler/design/comptime.md),
+[edition](/compiler/design/edition.md#safe-by-default)). Files, the environment and the clock are
 refused there too.
 
 The author names Zig's cost: generic code is checked only when it is used. Blaze keeps Rust's

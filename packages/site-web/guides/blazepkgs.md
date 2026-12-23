@@ -1,6 +1,6 @@
 # Blazepkgs
 
-Blazepkgs is the community catalog of Rust command-line tools in the public Blaze repository. Each [catalog entry](../../) identifies a binary at a specific GitHub commit.
+Blazepkgs is the community catalog of Rust command-line tools in the public Blaze repository. Each [catalog entry](/packages/) identifies a binary at a specific GitHub commit.
 
 ## Run a tool
 
@@ -56,7 +56,7 @@ This check covers the compiler’s model of host calls. It trusts the mapping fr
 
 ## Add or update a package
 
-Create `packages/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](../../ripgrep/package.bl).
+Create `packages/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](/packages/ripgrep/package.bl).
 
 - Start `NAME` with a lowercase letter. Use up to 64 lowercase ASCII letters, digits and single hyphens between words.
 - Pin a public GitHub repository to a full 40-character lowercase commit ID. Append `/PATH` for a package in a subdirectory.

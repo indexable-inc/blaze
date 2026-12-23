@@ -90,4 +90,4 @@ store by OS, architecture and compiler version. Set `cache: false` to skip this 
 to isolate projects. The `cache-hit` output is `true` for an exact match and `false` for a partial
 restore. Self-hosted runners always skip the hosted cache.
 
-Building blaze itself from a checkout: [build instructions](../../../compiler/README.md#build-and-test).
+Building blaze itself from a checkout: [build instructions](/compiler/README.md#build-and-test).

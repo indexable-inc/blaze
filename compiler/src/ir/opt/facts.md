@@ -29,6 +29,6 @@ can combine records without walking the call graph again.
 
 For program-lifetime storage, derive eligibility from field shape and
 absence of destructors. Build an arena for those values on
-[branded offsets](../../../../packages/own/src/arena_ptr.rs). Offer a
+[branded offsets](/packages/own/src/arena_ptr.rs). Offer a
 `could_be_ref32` fix only for a private field whose initializers all
 obtain the reference from such an offset.

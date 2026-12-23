@@ -2,7 +2,7 @@
 
 ## Today
 
-[Sim](../core/src/sim.rs) and the [scheduler](../check/src/rng.rs)
+[Sim](/packages/core/src/sim.rs) and the [scheduler](/packages/check/src/rng.rs)
 draw from their own generators. Shrinking the [test tape](src/tape.rs)
 cannot simplify those choices.
 

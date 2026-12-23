@@ -80,4 +80,4 @@ for access grants and [the REPL](repl.md) for interactive queries.
 ## Choose an edition
 
 Stay on a Rust edition if the package relies on macros. To try the experimental
-[Blaze language](../../../compiler/design/the-language.md), set `edition = "blaze-2027"` under `[package]`.
+[Blaze language](/compiler/design/the-language.md), set `edition = "blaze-2027"` under `[package]`.

@@ -20,4 +20,4 @@ Blaze is self-contained. For every crates.io dependency, tests included, take th
 1. Start with modules that depend on no others. Leave a re-export in bstd while callers move.
 2. Move callers to the package and remove the re-export. Keep what every program needs
    (`print`, `Text`, `assert`, `Vec`) in the edition prelude.
-3. Delete the empty bstd package. Drop the crate name prefix when the [manifest migration](../../compiler/src/rust/package/project-file.md) finishes.
+3. Delete the empty bstd package. Drop the crate name prefix when the [manifest migration](/compiler/src/rust/package/project-file.md) finishes.
