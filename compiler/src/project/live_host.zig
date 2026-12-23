@@ -113,8 +113,16 @@ pub fn start() !void {
     c._exit(0);
 }
 
-fn reply(status: Status, value: []const u8, output: []const u8) !void {
-    try frame.reply(.{ .status = status, .shown = value, .output = output, .depth = @intCast(generation - shared.floor), .memory = try limits.memoryUsed(), .slots = descriptors[0..used] });
+fn reply(result: wire.Reply) !void {
+    var r = result;
+    r.depth = @intCast(generation - shared.floor);
+    r.memory = try limits.memoryUsed();
+    r.slots = descriptors[0..used];
+    try frame.reply(r);
+}
+
+fn captured(status: Status, value: []const u8) !void {
+    try reply(.{ .status = status, .shown = value, .output = shared.output[0..shared.count] });
 }
 
 fn serve() !void {
@@ -122,11 +130,11 @@ fn serve() !void {
         const op = try frame.tag(wire.Op);
         if (op != .run and op != .trial) try frame.finish();
         switch (op) {
-            .state => try reply(.ok, "", ""),
-            .quit => return reply(.ok, "", ""),
+            .state => try reply(.{ .status = .ok }),
+            .quit => return reply(.{ .status = .ok }),
             .undo => {
                 if (generation > shared.floor) c._exit(undo_code);
-                try reply(.empty, "", "");
+                try reply(.{ .status = .empty });
             },
             // A cancellation may cross a failed trial's final reply.
             .cancel => continue,
@@ -232,7 +240,7 @@ fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_
     }
     ancestors[generation % history] = control;
     generation += 1;
-    try reply(.ok, shown[0..report.len], shared.output[0..shared.count]);
+    try captured(.ok, shown[0..report.len]);
 }
 
 fn decision() !wire.Op {
@@ -314,7 +322,7 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
     if (forced) |status| {
         close(ack[1]);
         try stop(pid);
-        return reply(status, "", shared.output[0..shared.count]);
+        return captured(status, "");
     }
     var b: [1]u8 = undefined;
     if (!try wire.read(control[0], &b)) {
@@ -324,9 +332,9 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
         if (status == .crash and c.W.IFEXITED(code)) {
             var message: [32]u8 = undefined;
             const text = try std.fmt.bufPrint(&message, "exit status {d}\n", .{c.W.EXITSTATUS(code)});
-            if (text.len <= cap.output - shared.count) return reply(status, text, shared.output[0..shared.count]);
+            if (text.len <= cap.output - shared.count) return captured(status, text);
         }
-        return reply(status, "", shared.output[0..shared.count]);
+        return captured(status, "");
     }
     if (guarded) {
         // No mutation becomes visible until the requester is still there
@@ -335,18 +343,18 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
             close(ack[1]);
             _ = wait(pid) catch 0;
         }
-        try reply(.prepared, "", "");
+        try reply(.{ .status = .prepared });
         const op = try decision();
         if (op == .cancel) {
             try stop(pid);
             close(ack[1]);
-            return reply(.cancelled, "", "");
+            return reply(.{ .status = .cancelled });
         }
         if (op != .commit) return error.HostFrame;
     }
     byte(ack[1], 1) catch {
         close(ack[1]);
-        return reply(failure(try wait(pid)), "", shared.output[0..shared.count]);
+        return captured(failure(try wait(pid)), "");
     };
     close(ack[1]);
     // An eviction arrives on this pipe. Otherwise EOF means the entire
@@ -355,8 +363,8 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
     const code = try wait(pid);
     if (!c.W.IFEXITED(code)) c._exit(1);
     const exit = c.W.EXITSTATUS(code);
-    if (exit == 64 + @as(u8, @backingInt(Status.output_limit))) return reply(.output_limit, "", shared.output[0..shared.count]);
+    if (exit == 64 + @as(u8, @backingInt(Status.output_limit))) return captured(.output_limit, "");
     if (exit != undo_code) c._exit(exit);
     prune();
-    try reply(.ok, "", "");
+    try reply(.{ .status = .ok });
 }
