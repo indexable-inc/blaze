@@ -194,17 +194,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
         if (using != .none) params = try types.usingParameters(p, params);
         if (generics == null and p.tag() == .kw_where) generics = try g.finish(p);
-        const start_row = p.at();
-        if (p.tag() == .slash and p.tokens.editionAt(p.pos).isBlaze()) {
-            _ = p.bump();
-            _ = try p.expect(.l_brace);
-            while (p.tag() != .r_brace) {
-                _ = try p.name();
-                if (!p.eat(.comma)) break;
-            }
-            _ = try p.expect(.r_brace);
-        }
-        const end_row = p.at();
+        const effects = try types.effectRow(p);
         const signature = generics orelse try g.finish(p);
         const body: I = if (p.eat(.semi)) .none else if (p.full) try stmts.block(p, .plain, .none) else blk: {
             const start = p.at();
@@ -212,7 +202,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = signature, .params = params, .ret = ret, .from = from, .effects = .{ .start = start_row, .end = end_row }, .using = using, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = signature, .params = params, .ret = ret, .from = from, .effects = effects, .using = using, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {

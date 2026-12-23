@@ -59,7 +59,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Before you write a new API, example, prototype or library idea, in replies too, read how [bstd](.agents/skills/bstd/SKILL.md) shapes that thing. Files are a relative `Path` under a handed-in `Dir`. There is no current directory.
 - Reject at compile time where you can. Else return a typed error that names the failure. No production panic, swallowed error, fallback, stub or wildcard over a finite enum.
 - Check external sizes and arithmetic before you allocate or index.
-- Write unsafe only in designated crates, with a written proof.
+- Prove `unsafe`, in this order: write it safe and teach the compiler the fact it lacks; else state what must hold as a contract that the compiler checks; else keep it in a designated crate, test it under the [checks for undefined behavior](docs/plan/design/unsafe.md) that exist, and call it unproved. A comment is not a proof.
 - Where data can be lost, simulate crashes and every order of events.
 - Key a cache on every input. Never cache "no" from an incomplete search. Hash once, pass the identity.
 

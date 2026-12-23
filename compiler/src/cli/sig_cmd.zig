@@ -100,7 +100,7 @@ test "rust.sig selects a member or one file" {
     for ([_][]const S{ &.{}, &.{ "f", "g" }, &.{ "f", "-p" }, &.{ "f", "--json", "--json" }, &.{ "f", "a.rs", "-p", "x" } }) |args| try t.expect(Options.parse(args) == null);
 }
 
-const Golden = struct { path: S, expected: S, status: u8 = 0, json: bool = false };
+const Golden = struct { path: S, expected: S, status: u8 = 0, json: bool = false, source_only: bool = false };
 
 fn packageGoldens(edition: S, lib: S, parser: S, cases: []const Golden) !void {
     const t = std.testing;
@@ -119,7 +119,11 @@ fn packageGoldens(edition: S, lib: S, parser: S, cases: []const Golden) !void {
         var err: W.Allocating = .init(a);
         errdefer std.debug.print("{s}{s}", .{ out.written(), err.written() });
         try t.expectEqual(case.status, try execute(a, t.io, .{ .dir = root, .path = case.path, .member = "demo", .json = case.json }, &out.writer, &err.writer));
-        try t.expectEqualStrings(if (case.status == 0) case.expected else "", out.written());
+        if (case.source_only) {
+            var lines = std.mem.splitScalar(u8, out.written(), '\n');
+            _ = lines.next();
+            try t.expectEqualStrings(case.expected, lines.next() orelse "");
+        } else try t.expectEqualStrings(if (case.status == 0) case.expected else "", out.written());
         try t.expectEqualStrings(if (case.status == 0) "" else case.expected, err.written());
     }
 }
@@ -229,6 +233,20 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         \\rust   pub fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
         \\
         },
+    });
+}
+
+test "rust.sig marks specialization on the written callback but leaves pointers alone" {
+    try packageGoldens("blaze-2027",
+        \\#[lang="sized"] trait Sized {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;}
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}
+        \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A>{}
+        \\fn observe(f: fn(&u32) -> u32) {}
+        \\fn pointer(f: &fn(&u32) -> u32) {}
+    , "", &.{
+        .{ .path = "observe", .source_only = true, .expected = "blaze  fn observe(f: fn(&u32) -> u32) / {} // compiled per callback" },
+        .{ .path = "pointer", .source_only = true, .expected = "blaze  fn pointer(f: &fn(&u32) -> u32) / {}" },
     });
 }
 
