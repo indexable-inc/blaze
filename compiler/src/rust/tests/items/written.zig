@@ -552,7 +552,6 @@ test "rust.items a program needs a main that the runtime can call" {
 test "rust.items modes from requires a borrowed source and an elided result" {
     const defs = lang ++ "struct Parser{text:&str,n:u8} ";
     inline for (.{
-        .{ "fn f(a:Parser)->&str from b{loop{}}", "invalid `from b`. Name a parameter of this function." },
         .{ "fn f(a:Parser)->&str from a.other{loop{}}", "invalid `from a.other`. Name a field of this parameter." },
         .{ "fn f(a:Parser)->&str from a.n{loop{}}", "invalid `from a.n`. Name a field that holds the type's only lifetime." },
         .{ "fn f(a:u8)->&str from a{loop{}}", "invalid `from a`. Name a borrowed parameter or a value carrying one lifetime." },
@@ -565,6 +564,8 @@ test "rust.items modes from requires a borrowed source and an elided result" {
         .{ "fn f<'x>(move a:Parser<'x>)->&'x str{loop{}}", null },
         .{ "trait Tr{} fn f(a:str,b:[u8],c:dyn Tr){}", null },
     }) |row| try expectItems(.blaze2027, defs ++ row[0], row[1]);
+    // Names report a source that is no parameter.
+    try t.expectError(error.NameFault, expectItems(.blaze2027, defs ++ "fn f(a:Parser)->&str from b{loop{}}", null));
     try t.expectEqual(null, try source.checkIn(.blaze2027, "fn f(s:&str){let p:Parser=Parser::<'_>{text:s,n:0};}" ++ defs));
 }
 

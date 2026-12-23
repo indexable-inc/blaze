@@ -528,10 +528,10 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
         fn read(_: A, file: []const u8) ![]const u8 {
             if (std.mem.eql(u8, file, "m")) return
             \\#[macro_export] macro_rules! both {
-            \\    ($($input:tt)*) => { fn template(mut x:u8) {} $($input)* }
+            \\    ($($input:tt)*) => { pub fn template(mut x:u8) {} $($input)* }
             \\}
             ;
-            return "m::both!{ fn argument(mut y:u8) {} }";
+            return "m::both!{ pub fn argument(mut y:u8) {} }";
         }
     };
     const t = std.testing;

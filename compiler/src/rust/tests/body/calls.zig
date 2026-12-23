@@ -201,9 +201,9 @@ test "rust.body modes calls keep the rules of the calling edition" {
 test "rust.body modes two phase change and reborrowing preserve the original place" {
     const run = @import("../programs.zig").expectSourceIn;
     try run(.blaze2027,
-        \\ #[lang="copy"] trait Copy{} impl Copy for i32{}
+        \\ #[lang="copy"] trait Copy{} impl Copy for i32{} #[lang="drop"] trait Drop{}
         \\ struct Row(i32); impl Row{fn len(self)->i32{self.0}}
-        \\ fn push(mut v:Row,n:i32){v.0=n+1;}
+        \\ fn push(mut v:Row,n:i32){v.0=if n<100{n+1}else{0};}
         \\ fn add(v:&mut Row){push(mut v,v.len()); push(mut v,v.len());}
         \\ fn look(x:Row)->i32{x.0} fn again(x:Row)->i32{look(x)}
         \\ fn f()->i32{let mut v=Row(5);push(mut v,v.len());add(mut v);again(v)}

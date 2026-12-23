@@ -44,14 +44,14 @@ test "rust.body source patterns bind borrowed payloads, records and slice prefix
 test "rust.body modes a look leaves each part available to the next use" {
     const mono = @import("../../mono/mod.zig");
     const defs =
-        \\ #[lang="copy"] trait Copy{} impl Copy for i32{}
+        \\ #[lang="copy"] trait Copy{} impl Copy for i32{} #[lang="drop"] trait Drop{}
         \\ struct Row(i32); struct Pair{a:Row} enum Option<T>{Some(T),None} use Option::*;
         \\ #[unsafe(no_mangle)] pub extern "C" fn main()->i32{ f() }
     ;
     for ([_]struct { []const u8, ?[]const u8, ?[]const u8 }{
         .{ "fn f()->i32{let x=Some(Row(1));if let Some(y)=x{let _=y.0;} match x{Some(y)=>y.0,None=>0}}", null, "moved" },
-        .{ "fn f()->i32{let x=Pair{a:Row(1)};let Pair{a}=x;a.0+x.a.0}", null, "moved" },
-        .{ "fn f()->i32{let x=[Row(1)];let [a]=x;a.0+x[0].0}", null, "moved" },
+        .{ "fn f()->i32{let x=Pair{a:Row(1)};let Pair{a}=x;if a.0==1{x.a.0}else{0}}", null, "moved" },
+        .{ "fn f()->i32{let x=[Row(1)];let [a]=x;if a.0==1{x[0].0}else{0}}", null, "moved" },
         .{ "fn f()->i32{let x=Some(Some(Row(1)));match x{Some(Some(a))=>a.0,_=>0};let z=x;0}", null, "moved" },
         .{ "fn f()->i32{let x=Row(1);let y=x;x.0}", "moved", "moved" },
         .{ "fn f()->i32{g(Row(1)).0} fn g(x:Row)->Row{x}", "borrowed_content", null },
@@ -72,7 +72,7 @@ test "rust.body modes a look leaves each part available to the next use" {
 
 test "rust.body modes changing a nested pattern writes through to its scrutinee" {
     try @import("../programs.zig").expectSourceIn(.blaze2027,
-        \\ #[lang="copy"] trait Copy{} impl Copy for i32{}
+        \\ #[lang="copy"] trait Copy{} impl Copy for i32{} #[lang="drop"] trait Drop{}
         \\ struct Row(i32); enum Option<T>{Some(T),None} use Option::*;
         \\ fn f()->i32{let mut x=Some(Row(1));match mut x{Some(Row(n))=>n=8,None=>{}}
         \\ match x{Some(Row(n))=>n,None=>0}}

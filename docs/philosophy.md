@@ -58,7 +58,7 @@ Judge a language feature by the mistakes it prevents and by how much else must b
 the code. Do not judge it by the number of characters.
 
 - **A signature tells the truth.** If a function allocates, reads a file or checks the clock, it
-  takes that power as an argument. If it can panic or block, its type says so.
+  takes that power as an argument. If it can panic or block, its signature says so, written or shown on request.
 - The compiler may infer types and effects in both public and private functions.
   Show what it inferred in the editor and with [`blaze sig PATH`](plan/design/look-change-keep.md#6-blaze-sig).
   The command should show the effects and the full Rust signature, including references,

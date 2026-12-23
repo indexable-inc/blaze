@@ -103,7 +103,12 @@ None has to be written. A written one still works.
 - **`f"{name} has {n + 1:>4}"`** is a `String`: `format!`, with any expression in the braces. `{{` is a brace.
   The `f` touches the quote. A string inside the braces needs a name of its own first, for the first `"` ends the text.
 
-## 6. `blaze sig`
+## 6. Effects
+
+A function that writes no row may do anything, and the compiler works out what: `blaze sig` prints it. A written row is a
+promise, `/ {}` for none, and the body and all it calls are held to it. So `fn main() { println!(..) }` needs no `/ {panic}`, which `blaze-2026.11` asks for.
+
+## 7. `blaze sig`
 
 `blaze sig PATH` prints what a function or type leaves out: for `Parser::word`, its Blaze form with
 effects, and below it the Rust signature with every reference, lifetime and bound. This is the

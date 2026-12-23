@@ -63,7 +63,7 @@ test "rust.names through distinguishes primitive names from aliases and preserve
             return
             \\type Alias = u32;
             \\trait Tr {}
-            \\fn f<T>(a: u32, b: f64, c: bool, d: char, e: (), f: !, g: &T, h: *const T, i: fn(T), j: (u32),
+            \\pub fn f<T>(a: u32, b: f64, c: bool, d: char, e: (), f: !, g: &T, h: *const T, i: fn(T), j: (u32),
             \\        k: Alias, l: T, m: str, n: [T], o: dyn Tr, p: impl Tr, q: (T, T)) {}
             ;
         }

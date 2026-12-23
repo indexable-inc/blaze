@@ -209,7 +209,7 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         .{ .path = "total", .expected =
         \\src/parser.rs:5
         \\blaze  fn total(items: [u32], mut n: u32, move x: u32) -> u32 / {}
-        \\rust   fn total<'a>(items: &'a [u32], n: &'a mut u32, x: u32) -> u32
+        \\rust   fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
         \\
         },
     });

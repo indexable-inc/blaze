@@ -249,24 +249,15 @@ test "rust.ownership stored closure, trait object and callback" {
         \\}
     ;
     runPair(&rows, .{ .expected = 37, .blaze = stored, .ordinary = stored });
-    runPair(&rows, .{
-        .library = coercions,
-        .expected = 37,
-        .blaze =
-        \\trait Shape { fn size(self) -> i32; }
-        \\struct Square(i32);
-        \\impl Shape for Square { fn size(self) -> i32 { self.0 } }
-        \\fn area(x: dyn Shape) -> i32 { x.size() }
-        \\fn f()->i32 { let x = Square(37); area(x) }
-        ,
-        .ordinary =
-        \\trait Shape { fn size(&self) -> i32; }
-        \\struct Square(i32);
-        \\impl Shape for Square { fn size(&self) -> i32 { self.0 } }
-        \\fn area(x: &dyn Shape) -> i32 { x.size() }
-        \\fn f()->i32 { let x = Square(37); area(&x) }
-        ,
-    });
+    // Nobody can name the callee, so `blaze-2026.11` asks for every effect to be written.
+    inline for (.{
+        .{ rust.ids.Edition.blaze2027, "self", "dyn Shape", "x", "" },
+        .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {panic, alloc, block, io, diverge}" },
+        .{ rust.ids.Edition.rust2024, "&self", "&dyn Shape", "&x", "" },
+    }) |x| rows.check(programs.expectAcross(base ++ coercions, imports ++
+        "trait Shape { fn size(" ++ x[1] ++ ") -> i32; } struct Square(i32); impl Shape for Square { fn size(" ++ x[1] ++ ") -> i32 { self.0 } } " ++
+        "fn area(x: " ++ x[2] ++ ") -> i32" ++ x[4] ++ " { x.size() } fn f()->i32" ++ x[4] ++ " { let x = Square(37); area(" ++ x[3] ++ ") } " ++
+        "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32" ++ x[4] ++ " { f() }", .{ .rust2024, x[0] }, 37));
     const row = "struct Row(i32); ";
     runPair(&rows, .{
         .expected = 37,
@@ -326,8 +317,8 @@ test "rust.ownership for looks, changes and consumes" {
         \\fn f()->i32 {
         \\    let mut items = Items(7);
         \\    let mut before = 0;
-        \\    for x in items { before = x; }
-        \\    for x in mut items { x = 30; }
+        \\    for x in items { before = *x; }
+        \\    for x in mut items { *x = 30; }
         \\    for x in move items { return sum(before, x); }
         \\    0
         \\}
@@ -382,9 +373,16 @@ test "rust.ownership is binds in conditions and guards" {
 
 test "rust.ownership lazy defaults evaluate once on None and Err only" {
     var rows: programs.Rows = .{};
+    const library =
+        \\pub enum ControlFlow<B,C> { #[lang="Continue"] Continue(C), #[lang="Break"] Break(B) }
+        \\pub trait Try { type Output; type Residual; #[lang="branch"] fn branch(self)->ControlFlow<Self::Residual,Self::Output>; }
+        \\impl<T> Try for Option<T> { type Output=T; type Residual=(); fn branch(self)->ControlFlow<(),T> { match self { Some(x)=>ControlFlow::Continue(x), None=>ControlFlow::Break(()) } } }
+        \\impl<T,E> Try for Result<T,E> { type Output=T; type Residual=E; fn branch(self)->ControlFlow<E,T> { match self { Ok(x)=>ControlFlow::Continue(x), Err(e)=>ControlFlow::Break(e) } } }
+    ;
     const start = "fn f()->i32 { let mut calls = 0; ";
     const finish = "if a==7 && b==1 && c==9 && d==2 { calls } else { 0 } }";
     runPair(&rows, .{
+        .library = library,
         .expected = 2,
         .blaze = start ++
             \\let a = Some(7) ?? tick(mut calls);
@@ -406,19 +404,19 @@ test "rust.ownership lazy defaults evaluate once on None and Err only" {
 
 test "rust.ownership f-string passes an expression to format" {
     // The no_core fixture formats one decimal digit. Check both the template and the evaluated argument.
-    const format =
-        \\struct String(u8);
+    const library =
+        \\pub struct String(pub u8);
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
         \\macro_rules! format {
-        \\    ("{}", $value:expr $(,)?) => { String(sum(48, $value as i32) as u8) };
+        \\    ("{}", $value:expr $(,)?) => { $crate::String($crate::sum(48, $value as i32) as u8) };
         \\}
-        \\fn f()->i32 { let n = 6i32;
-        \\
     ;
     var rows: programs.Rows = .{};
     runPair(&rows, .{
+        .library = library,
         .expected = 55,
-        .blaze = format ++ "let s:String = f\"{n + 1}\"; s.0 as i32 }",
-        .ordinary = format ++ "let s:String = format!(\"{}\", n + 1); s.0 as i32 }",
+        .blaze = "fn f()->i32 { let n = 6i32; let s:String = f\"{n + 1}\"; s.0 as i32 }",
+        .ordinary = "fn f()->i32 { let n = 6i32; let s:String = dep::format!(\"{}\", n + 1); s.0 as i32 }",
     });
     try rows.end();
 }
@@ -492,7 +490,7 @@ test "rust.ownership each refusal identifies the offending place" {
         .{ @backingInt(rust.typed.Code.needless_change), "x", read ++ x ++ "read(mut x); }" },
         .{ 507, "x", "fn take(x: X) -> X { x }" },
         .{ 515, "local", "fn bad(a: X) -> &X { let local = X(3); &local }" },
-        .{ rust.check.lifetime, "b", "fn wrong(a: X, b: X) -> &X from a { &b }" },
+        .{ rust.check.lifetime, "b", "fn wrong(a: X, b: X) -> &X from a { return &b; }" },
         .{ 594, "x", "fn reset(x: X) { x = X(37); }" },
         .{ 499, "x", "fn both(mut a:X, mut b:X) {} " ++ x ++ "both(mut x, mut x); }" },
         .{ 597, "text", "struct Parser { text: &X } fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }" },
