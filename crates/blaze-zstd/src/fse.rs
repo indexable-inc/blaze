@@ -979,6 +979,25 @@ pub(crate) struct FseEncTable {
     present_mask: u64,
 }
 
+#[inline]
+fn symbol_transform(log_u32: u32, table_size_u32: u32, count: u32, cursor: usize) -> u64 {
+    let cursor_u32 = cursor.truncate_to::<u32>();
+
+    // C `zstd` `FSE_symbolCompressionTransform`:
+    // `delta_nb_bits = (max_bits_out << 16) - min_state_plus`
+    // `delta_find_state = cumul - count` (wrapping u32, non-zero `delta_nb_bits` for all present symbols).
+    let (max_bits_out, min_state_plus) = if count == 1 {
+        (log_u32, table_size_u32)
+    } else {
+        let hb = 31u32.wrapping_sub(count.wrapping_sub(1).leading_zeros());
+        let mbo = log_u32.wrapping_sub(hb);
+        (mbo, count << mbo)
+    };
+    let delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
+    let delta_find_state = cursor_u32.wrapping_sub(count);
+    u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32)
+}
+
 impl FseEncTable {
     pub(crate) const fn new_empty() -> Self {
         Self {
@@ -1090,24 +1109,7 @@ impl FseEncTable {
             }
             present_mask |= 1u64 << sym;
             let count = u32::from(count_u16);
-            let cursor_u32 = cursor.truncate_to::<u32>();
-
-            // C `zstd` `FSE_symbolCompressionTransform`:
-            // `delta_nb_bits = (max_bits_out << 16) - min_state_plus`
-            // `delta_find_state = cumul - count` (wrapping u32, non-zero `delta_nb_bits` for all present symbols).
-            let (max_bits_out, min_state_plus) = if count == 1 {
-                (log_u32, table_size_u32)
-            } else {
-                let hb = 31u32.wrapping_sub(count.wrapping_sub(1).leading_zeros());
-                let mbo = log_u32.wrapping_sub(hb);
-                (mbo, count << mbo)
-            };
-            let delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
-            let delta_find_state = cursor_u32.wrapping_sub(count);
-            self.sym_tt.set_masked(
-                sym,
-                u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32),
-            );
+            self.sym_tt.set_masked(sym, symbol_transform(log_u32, table_size_u32, count, cursor));
             self.init_offset.set_masked(sym, cursor.truncate_to::<u8>());
             write_pos.set_masked(sym, cursor.truncate_to::<u16>());
 
@@ -1188,20 +1190,7 @@ impl FseEncTable {
             }
 
             present_mask |= 1u64 << sym;
-            let cursor_u32 = cursor.truncate_to::<u32>();
-            let (max_bits_out, min_state_plus) = if count == 1 {
-                (log_u32, table_size_u32)
-            } else {
-                let hb = 31u32.wrapping_sub(count.wrapping_sub(1).leading_zeros());
-                let mbo = log_u32.wrapping_sub(hb);
-                (mbo, count << mbo)
-            };
-            let delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
-            let delta_find_state = cursor_u32.wrapping_sub(count);
-            self.sym_tt.set_masked(
-                sym,
-                u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32),
-            );
+            self.sym_tt.set_masked(sym, symbol_transform(log_u32, table_size_u32, count, cursor));
             self.init_offset.set_masked(sym, cursor.truncate_to::<u8>());
             write_pos.set_masked(sym, cursor.truncate_to::<u16>());
             cursor = next_cursor;
