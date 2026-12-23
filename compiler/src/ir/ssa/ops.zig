@@ -241,6 +241,8 @@ pub const VectorOp = enum(u8) {
     vword0,
     vword1,
     vwords,
+    /// Bits of the first input where the destination has a one, of the second where it has a zero.
+    vpick128,
 
     /// Whether operand `i` is a general register. Every other operand is a vector.
     pub fn scalarInput(self: VectorOp, i: usize) bool {
@@ -251,10 +253,14 @@ pub const VectorOp = enum(u8) {
             else => false,
         };
     }
+    /// The destination is an input too.
+    pub fn updates(self: VectorOp) bool {
+        return self == .vmla_u32x4 or self == .vmla_f64x2 or self == .vpick128;
+    }
     /// The instruction `v128` can hold it: the result depends on the operands alone.
     pub fn valued(self: VectorOp) bool {
         return switch (self) {
-            .load, .vload128, .vstore128, .cas128, .vmla_u32x4, .vmla_f64x2 => false,
+            .load, .vload128, .vstore128, .cas128, .vmla_u32x4, .vmla_f64x2, .vpick128 => false,
             else => true,
         };
     }
@@ -272,7 +278,7 @@ pub const VectorOp = enum(u8) {
             .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vlow_u64x2, .vhigh_u64x2 => .u64x2,
             .vadd_f32x4, .vsub_f32x4, .vmul_f32x4, .vdiv_f32x4 => .f32x4,
             .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 => .f64x2,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1, .vwords, .cas128 => null,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1, .vwords, .vpick128, .cas128 => null,
         };
     }
     /// Both targets encode these as one instruction.
@@ -282,7 +288,7 @@ pub const VectorOp = enum(u8) {
     /// Exchanging the two inputs changes the result.
     pub fn ordered(self: VectorOp) bool {
         return switch (self) {
-            .tbl, .vwords, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
+            .tbl, .vwords, .vpick128, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
             .vsub_f32x4, .vsub_f64x2, .vdiv_f32x4, .vdiv_f64x2, .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2, .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 => true,
             .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vor128, .vadd_u8x16, .vadd_u16x8, .vmul_u16x8, .veq_u8x16, .veq_u16x8, .veq_u32x4 => false,
@@ -308,7 +314,7 @@ pub const VectorOp = enum(u8) {
     pub fn binary(self: VectorOp) bool {
         if (self.lanewise()) return true;
         return switch (self) {
-            .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .cas128 => true,
+            .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vpick128, .cas128 => true,
             .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             else => unreachable,
         };
@@ -317,7 +323,7 @@ pub const VectorOp = enum(u8) {
         if (self.lanewise()) return true;
         return switch (self) {
             .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vword0, .vword1, .cas128 => false,
-            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128, .vwords => true,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128, .vwords, .vpick128 => true,
             else => unreachable,
         };
     }

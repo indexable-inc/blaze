@@ -169,15 +169,8 @@ fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
         .vsplat64 => return .{ .packet = @splat(try l.bits()) },
         else => if (l != .packet or r != .packet) return error.Unknown,
     }
-    const a = l.packet;
-    const b = r.packet;
-    return switch (op) {
-        .vword0 => .{ .word = a[0] },
-        .vword1 => .{ .word = a[1] },
-        .vxor128 => .{ .packet = .{ a[0] ^ b[0], a[1] ^ b[1] } },
-        .vadd_u8x16 => .{ .packet = @bitCast(@as(@Vector(16, u8), @bitCast(a)) +% @as(@Vector(16, u8), @bitCast(b))) },
-        else => error.Unknown,
-    };
+    const both = meaning.packet(op, l.packet, r.packet) orelse return error.Unknown;
+    return if (op.vectorResult()) .{ .packet = both } else .{ .word = both[0] };
 }
 
 fn find(m: *const Interp, ptr: Value, needle: Value, len: Value) Error!Value {

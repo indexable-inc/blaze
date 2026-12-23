@@ -331,7 +331,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     if (args.len != count) return error.UnsupportedOp;
     const out_reg = plan.dst;
     // Only a read-modify-write needs v0 distinct from both inputs.
-    const load_acc = (neon == .vmla_f64x2 or neon == .vmla_u32x4) and out_reg == 0;
+    const load_acc = neon.updates() and out_reg == 0;
     var inputs: [2]u5 = if (load_acc) .{ 1, 2 } else .{ 0, 1 };
     if (neon == .vwords) {
         // FMOV clears the high half, so the other word can only come after it.
@@ -445,6 +445,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
         .vadd_f64x2 => enc.neonBinary(0x4e60d400, out_reg, n, m),
         .vmla_f64x2 => enc.neonBinary(0x4e60cc00, out_reg, n, m),
+        .vpick128 => enc.neonBinary(0x6e601c00, out_reg, n, m), // BSL
         .vmul_u64x2 => blk_mul: {
             try self.code.appendSlice(self.allocator, &enc.mul2D(out_reg, n, m));
             break :blk_mul null;

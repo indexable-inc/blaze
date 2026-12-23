@@ -15,6 +15,8 @@ const GvnSlot = @import("gvn.zig").GvnSlot;
 /// Constants that one pass can add. They get the ids after the last instruction.
 pub const max_hoisted = 128;
 const rules = @import("rules.zig");
+const vector_rules = @import("vector_rules.zig");
+const passes = @import("passes.zig");
 const OptStats = @import("pipeline.zig").OptStats;
 
 /// A constant a debug build already has in this block.
@@ -253,11 +255,30 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             }
         }
 
-        /// The words of a vector that was made of words, and a vector of the two words of another.
-        pub fn vector(self: *const Self, i: ValueId) bool {
+        /// The words of a vector that was made of words, a vector of the two words of another, and `vector_rules`.
+        /// True when nothing is left of the instruction.
+        pub fn vector(self: *const Self, i: ValueId) !bool {
             const insts = &self.func.insts;
             const x = insts.get(i);
             const op = ssa.VectorOp.decode(x.aux) orelse return false;
+            const known = self.facts();
+            if (if (passes.runs(.masks)) vector_rules.rewrite(&known, op, x.lhs, x.rhs) else null) |found| switch (found) {
+                .value => |id| {
+                    self.alias(i, self.canonical[id]);
+                    self.stats.folded += 1;
+                    return true;
+                },
+                .word => |value| {
+                    try self.constant(i, x.ty, value);
+                    return true;
+                },
+                .zeros, .ones => {
+                    insts.items(.aux)[i] = vector_rules.spelled(found).encode();
+                    insts.items(.rhs)[i] = x.lhs;
+                    self.stats.folded += 1;
+                    return false;
+                },
+            };
             const from = insts.get(x.lhs);
             switch (op) {
                 .vword0, .vword1 => {

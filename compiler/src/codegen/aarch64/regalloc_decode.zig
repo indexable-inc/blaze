@@ -415,6 +415,8 @@ fn lanes(w: u32) ?Step {
     if (w & 0xFFE08400 == 0x6E000400) return onto;
     if (w & 0x9F200400 == 0x0E200400) return switch (w & 0xFFE0FC00) {
         0x4EA09400, 0x4E60CC00 => accumulate,
+        // BSL, BIT and BIF.
+        0x6E601C00, 0x6EA01C00, 0x6EE01C00 => .{ .kind = .op, .rd = d, .a = n, .b = m, .c = d, .order = .arith },
         else => switch (w >> 11 & 31) {
             // SUB and CMTST share an opcode, as FADD and FSUB, FDIV and FRECPS do.
             0x05, 0x06, 0x07 => joined,

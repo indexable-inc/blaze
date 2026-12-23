@@ -134,3 +134,71 @@ pub fn unary(op: Op, from: IrType, to: IrType, bits: u64) ?u64 {
         else => return null,
     };
 }
+
+/// What an operation on whole vectors gives, or null where nobody has written it down here. A word is the first
+/// half of its operand or result, and an operation with one operand does not read `y`.
+pub fn packet(op: ssa.VectorOp, x: [2]u64, y: [2]u64) ?[2]u64 {
+    return switch (op) {
+        .vand128 => .{ x[0] & y[0], x[1] & y[1] },
+        .vor128 => .{ x[0] | y[0], x[1] | y[1] },
+        .vxor128 => .{ x[0] ^ y[0], x[1] ^ y[1] },
+        .vadd_u8x16 => wrapping(u8, .add, x, y),
+        .vadd_u16x8 => wrapping(u16, .add, x, y),
+        .vadd_u32x4 => wrapping(u32, .add, x, y),
+        .vadd_u64x2 => wrapping(u64, .add, x, y),
+        .vsub_u8x16 => wrapping(u8, .sub, x, y),
+        .vsub_u16x8 => wrapping(u16, .sub, x, y),
+        .vsub_u32x4 => wrapping(u32, .sub, x, y),
+        .vsub_u64x2 => wrapping(u64, .sub, x, y),
+        .vmul_u16x8 => wrapping(u16, .mul, x, y),
+        .vmul_u64x2 => wrapping(u64, .mul, x, y),
+        .vqadd_u8x16 => @bitCast(split(u8, x) +| split(u8, y)),
+        .vqadd_u16x8 => @bitCast(split(u16, x) +| split(u16, y)),
+        .vqadd_i8x16 => @bitCast(split(i8, x) +| split(i8, y)),
+        .vqadd_i16x8 => @bitCast(split(i16, x) +| split(i16, y)),
+        .vqsub_u8x16 => @bitCast(split(u8, x) -| split(u8, y)),
+        .vqsub_u16x8 => @bitCast(split(u16, x) -| split(u16, y)),
+        .vqsub_i8x16 => @bitCast(split(i8, x) -| split(i8, y)),
+        .vqsub_i16x8 => @bitCast(split(i16, x) -| split(i16, y)),
+        .veq_u8x16 => ones(u8, split(u8, x) == split(u8, y)),
+        .veq_u16x8 => ones(u16, split(u16, x) == split(u16, y)),
+        .veq_u32x4 => ones(u32, split(u32, x) == split(u32, y)),
+        .vgt_i8x16 => ones(u8, split(i8, x) > split(i8, y)),
+        .vgt_i16x8 => ones(u16, split(i16, x) > split(i16, y)),
+        .vgt_i32x4 => ones(u32, split(i32, x) > split(i32, y)),
+        .vlow_u8x16 => interlaced(u8, x[0], y[0]),
+        .vlow_u16x8 => interlaced(u16, x[0], y[0]),
+        .vlow_u32x4 => interlaced(u32, x[0], y[0]),
+        .vlow_u64x2 => .{ x[0], y[0] },
+        .vhigh_u8x16 => interlaced(u8, x[1], y[1]),
+        .vhigh_u16x8 => interlaced(u16, x[1], y[1]),
+        .vhigh_u32x4 => interlaced(u32, x[1], y[1]),
+        .vhigh_u64x2 => .{ x[1], y[1] },
+        .vsplat64 => .{ x[0], x[0] },
+        .vwords => .{ x[0], y[0] },
+        .vword0 => .{ x[0], 0 },
+        .vword1 => .{ x[1], 0 },
+        .max => .{ @reduce(.Max, split(u8, x)), 0 },
+        .min => .{ @reduce(.Min, split(u8, x)), 0 },
+        .vmask_u8x16 => .{ @as(u16, @bitCast(split(i8, x) < @as(@Vector(16, i8), @splat(0)))), 0 },
+        .vsum_u64x2 => .{ x[0] +% x[1], 0 },
+        .vsum_u8x16 => .{ @reduce(.Add, @as(@Vector(16, u64), split(u8, x))), 0 },
+        .vsum_u32x4 => .{ @reduce(.Add, @as(@Vector(4, u64), split(u32, x))), 0 },
+        else => null,
+    };
+}
+
+fn split(comptime T: type, x: [2]u64) @Vector(16 / @sizeOf(T), T) {
+    return @bitCast(x);
+}
+fn wrapping(comptime T: type, comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
+    return @bitCast(lanes(T, 16 / @sizeOf(T), op, split(T, x), split(T, y)));
+}
+fn ones(comptime T: type, yes: @Vector(16 / @sizeOf(T), bool)) [2]u64 {
+    const V = @Vector(16 / @sizeOf(T), T);
+    return @bitCast(@select(T, yes, @as(V, @splat(std.math.maxInt(T))), @as(V, @splat(0))));
+}
+fn interlaced(comptime T: type, x: u64, y: u64) [2]u64 {
+    const V = @Vector(8 / @sizeOf(T), T);
+    return @bitCast(std.simd.interlace(.{ @as(V, @bitCast(x)), @as(V, @bitCast(y)) }));
+}
