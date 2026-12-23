@@ -78,10 +78,23 @@ pub fn write(path: &str, text: &str) -> Result<(), Error> {
 
 fn write_error(path: &Path, error: Error) -> Error {
     if error.kind() == ErrorKind::PermissionDenied {
-        return at(path, Error::new(error.kind(), error.to_string()
-            + " (writing needs --grant fs=rw:PATH for the containing directory)"));
+        return at(
+            path,
+            Error::new(
+                error.kind(),
+                error.to_string()
+                    + " (writing needs --grant fs=rw:PATH for the containing directory)",
+            ),
+        );
     }
     at(path, error)
+}
+
+pub(crate) fn verify(disk: &impl Storage, path: &Path, before: &str) -> Result<(), Error> {
+    if disk.load(path)? != before.as_bytes() {
+        return Err(Error::other("file changed since it was read"));
+    }
+    Ok(())
 }
 
 pub(crate) fn publish(
@@ -104,9 +117,7 @@ pub(crate) fn publish(
         }
         let result = (|| {
             if let Some(before) = expected {
-                if disk.load(path)? != before.as_bytes() {
-                    return Err(Error::other("file changed since it was read"));
-                }
+                verify(disk, path, before)?;
             }
             disk.rename(&temp, path)
         })();

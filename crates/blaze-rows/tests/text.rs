@@ -168,3 +168,22 @@ fn replace_all_only_publishes_matching_selected_files() {
     assert!(disk.renamed.borrow().as_slice() == ["a.rs", "c.rs"]);
     assert!(disk.bytes("a.rs").unwrap() == b"y y" && disk.bytes("c.rs").unwrap() == b"y");
 }
+
+#[test]
+fn overlapping_targets_are_ambiguous() {
+    let disk = Table::default();
+    disk.put("a", b"aaa");
+    let error = Edit::new(&disk, "src/a").replace("aa", "b").write().err().unwrap();
+    assert!(error.to_string().contains("2 matches at lines 1, 1"));
+}
+
+#[test]
+fn stale_batch_fails_before_its_first_rename() {
+    let disk = Table::default();
+    disk.put("a", b"x");
+    disk.put("b", b"x");
+    let plan = disk.walk().edit().replace_all("x", "y");
+    disk.put("b", b"z");
+    assert!(plan.write().is_err());
+    assert!(disk.renamed.borrow().is_empty());
+}

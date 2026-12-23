@@ -217,7 +217,7 @@ pub fn main(init: std.process.Init) !u8 {
         };
         // Keep cell's five-file package layout while embedding the planner modules.
         if (std.mem.eql(u8, name, "lib.rs")) {
-            for ([_]S{ "plan", "explain", "storage", "lines" }) |module| {
+            for ([_]S{ "plan", "explain", "storage", "lines", "edit" }) |module| {
                 const file = try std.fmt.allocPrint(a, "../../crates/blaze-rows/src/{s}.rs", .{module});
                 const full = try std.fs.path.resolve(a, &.{ args[1], file });
                 const body = try std.Io.Dir.cwd().readFileAlloc(init.io, full, a, .limited(64 << 20));
