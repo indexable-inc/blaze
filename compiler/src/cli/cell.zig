@@ -19,12 +19,11 @@ pub const File = struct { path: S, text: S };
 const channel_manifest = 3 + sources.rows.len;
 const file_count = channel_manifest + 1 + sources.channel.len;
 const Files = [file_count]File;
-const prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n";
-const query_prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { let mut __blaze_answer_storage = [0u8; " ++ std.fmt.comptimePrint("{d}", .{project.capacity}) ++ "]; Show::show({\n";
+const generated_source = @import("../rust/live_source.zig");
+const prefix = generated_source.Start.eval(null);
+const query_prefix = generated_source.Start.eval(project.capacity);
 const suffix = "\n}) }\n";
-fn manifest(comptime name: S, comptime edition: S) S {
-    return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition ++ "\"\n";
-}
+const manifest = generated_source.manifest;
 
 fn generate(a: A, expr: S) !Files {
     return package(a, expr, false);
@@ -33,13 +32,13 @@ fn generate(a: A, expr: S) !Files {
 fn package(a: A, expr: S, query: bool) !Files {
     const head = if (query) query_prefix else prefix;
     var files: Files = undefined;
-    files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell", "blaze-2027") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
-    files[1] = .{ .path = "src/main.rs", .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
-    files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows", "2024") ++ "[dependencies]\nblaze-channel = { path = \"../blaze-channel\" }\n" };
+    files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
+    files[1] = .{ .path = generated_source.main_file, .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
+    files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows") ++ "[dependencies]\nblaze-channel = { path = \"../blaze-channel\" }\n" };
     for (sources.rows, files[3..channel_manifest]) |row, *file| {
-        file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = if (query and common.eq(row.name, "lib.bl")) try std.mem.concat(a, u8, &.{ row.text, "\npub mod project;\n" }) else row.text };
+        file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = row.text };
     }
-    files[channel_manifest] = .{ .path = "blaze-channel/Cargo.toml", .text = comptime manifest("blaze-channel", "2024") };
+    files[channel_manifest] = .{ .path = "blaze-channel/Cargo.toml", .text = comptime manifest("blaze-channel") };
     for (sources.channel, files[channel_manifest + 1 ..]) |source, *file| {
         file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-channel/src/", source.name }), .text = source.text };
     }
@@ -56,9 +55,16 @@ fn key(files: *const Files, version: S) [32]u8 {
     return @import("../store/bundle.zig").keyedDomainHash("blaze eval", &parts);
 }
 
-fn prepare(a: A, io: Io, expr: S, query: bool) !S {
+pub fn generatedFiles(a: A, files: []const File) ![]const S {
+    const paths = try a.alloc(S, files.len);
+    for (files, paths) |file, *path| path.* = file.path;
+    return paths;
+}
+
+fn prepare(a: A, io: Io, expr: S, query: bool, rows: *Rows) !S {
     const files = try package(a, expr, query);
     if (files[1].text.len > 64 << 20) return error.SessionTooLarge;
+    if (rows.replay) |*replay| replay.generated = try generatedFiles(a, files[2..]);
     return publish(a, io, &files, key(&files, sources.version));
 }
 
@@ -75,7 +81,7 @@ pub fn publish(a: A, io: Io, files: []const File, digest: [32]u8) !S {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
-pub const Result = struct { events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+pub const Result = struct { report: S = "", events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 /// Says why a cell was refused before the compiler read it.
 pub fn refuse(w: *Io.Writer, err: anyerror) !void {
     if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
@@ -101,7 +107,7 @@ pub const Cell = struct {
 
 // Unlink before starting the guest. Neither another session nor a later run
 // can read or change this output by path.
-fn capture(a: A, io: Io, dir: S) !Io.File {
+pub fn capture(a: A, io: Io, dir: S) !Io.File {
     var id: [16]u8 = undefined;
     io.random(&id);
     const path = try std.fs.path.join(a, &.{ dir, &std.fmt.bytesToHex(id, .lower) });
@@ -111,7 +117,7 @@ fn capture(a: A, io: Io, dir: S) !Io.File {
     return file;
 }
 
-fn readOutput(a: A, io: Io, file: Io.File) !S {
+pub fn readOutput(a: A, io: Io, file: Io.File) !S {
     const len = try file.length(io);
     if (len > 64 << 20) return error.CellOutputTooLarge;
     const data = try a.alloc(u8, @intCast(len));
@@ -139,7 +145,8 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
                 batch.ending = .Refused;
             } else {
                 try batch.output(.Err, result.diagnostics_text);
-                if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = result.output } };
+                if (result.report.len != 0) try batch.callValue(result.report);
+                if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = if (result.report.len == 0) "Call failed" else "Call returned an error" } };
             }
         }
         return result;
@@ -207,7 +214,7 @@ const Native = struct {
     active: ?*Active = null,
     fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
         if (self.active) |live| return live.check(self.id, expr, rows);
-        options.build.dir = try prepare(a, io, expr, query);
+        options.build.dir = try prepare(a, io, expr, query, rows);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
     fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, _: S, project_status: u8, _: usize) !Result {
@@ -282,7 +289,8 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         // Reserve one check for the batch. Only the original cell is free.
         var rows: Rows = .{ .a = a, .cell = .{ .enabled = record.enabled(), .start = plan.start, .end = plan.start + (plan.body.len - plan.skip), .limit = if (rounds == 4) 0 else remaining -| 1 } };
         var log = Io.Writer.Allocating.init(a);
-        if (active == null) rows.replay = .{ .expr = expr, .earlier = earlier };
+        if (request != null) rows.input = .{ .text = plan.body, .start = plan.start, .skip = plan.skip };
+        if (active == null) rows.replay = .{ .expr = expr, .earlier = earlier, .input = rows.input };
         const status = try driver.check(a, io, &run, expr, request != null, &log.writer, &rows);
         if (status == 0) break;
         if (rounds == 0 and active == null) {
@@ -386,7 +394,7 @@ test "eval generates a blaze-2027 package and the complete path dependency" {
     const files = try generate(arena.allocator(), "1 +\n2 // end");
     try t.expectEqualStrings("Cargo.toml", files[0].path);
     try t.expect(std.mem.indexOf(u8, files[0].text, "edition = \"blaze-2027\"\n[dependencies]\nblaze-rows = { path = \"blaze-rows\" }") != null);
-    try t.expectEqualStrings("src/main.rs", files[1].path);
+    try t.expectEqualStrings("src/main.bl", files[1].path);
     try t.expectEqualStrings("use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n1 +\n2 // end\n}) }\n", files[1].text);
     try t.expectEqualStrings("blaze-rows/Cargo.toml", files[2].path);
     try t.expect(std.mem.indexOf(u8, files[2].text, "name = \"blaze-rows\"") != null);
@@ -434,7 +442,7 @@ test "eval tries two imports together, never runs trials and keeps the original 
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
             const padding: [prefix.len]u8 = @splat(' ');
-            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.rs", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .rust2021 });
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = generated_source.edition });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
             try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);
@@ -486,7 +494,7 @@ test "cell checks stop at four rounds or sixteen trials even if more edits appea
             try w.writeAll(if (self.checks == 1) "error: original\n" else "error: later\n");
             const source = try std.mem.concat(alloc, u8, &.{ prefix, expr, suffix });
             for (0..self.width) |_| {
-                if (!try rows.reserveTrial("src/main.rs")) break;
+                if (!try rows.reserveTrial("src/main.bl")) break;
                 self.trials += 1;
                 try rows.add(.{ .fixes = &.{.{
                     .producer = .wrap,
@@ -494,7 +502,7 @@ test "cell checks stop at four rounds or sixteen trials even if more edits appea
                     .outcome = .then,
                     .first = "later",
                     .name = "Some(..)",
-                    .edits = &.{.{ .file = "src/main.rs", .original = source, .start = prefix.len, .end = prefix.len + expr.len, .text = try std.mem.concat(alloc, u8, &.{ "Some(", expr, ")" }) }},
+                    .edits = &.{.{ .file = "src/main.bl", .original = source, .start = prefix.len, .end = prefix.len + expr.len, .text = try std.mem.concat(alloc, u8, &.{ "Some(", expr, ")" }) }},
                 }} });
             }
             return 1;
@@ -530,4 +538,34 @@ test "replay announces itself once across processes and still answers behavior r
     const again = try evaluate(a, t.io, request);
     try t.expectEqualStrings("", again.diagnostics_text);
     try t.expectEqualStrings(first.output, again.output);
+}
+
+/// Check the actual file tree with the ordinary package loader, including dependencies.
+pub fn checkTemplate(a: A, files: []const File) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |file| {
+        if (std.mem.endsWith(u8, file.path, "Cargo.toml")) {
+            const expected = comptime "edition = \"" ++ generated_source.edition.name() ++ "\"";
+            try t.expect(std.mem.find(u8, file.text, expected) != null);
+        } else {
+            try t.expect(std.mem.endsWith(u8, file.path, ".bl"));
+            try generated_source.expectTemplate(a, file.path, file.text);
+        }
+        if (std.fs.path.dirname(file.path)) |dir| try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file.path, .data = file.text });
+    }
+    var log: Io.Writer.Allocating = .init(a);
+    const status = try commands.check(t.io, try tmp.dir.realPathFileAlloc(t.io, ".", a), .kept, &log.writer);
+    if (status != 0) std.debug.print("{s}", .{log.written()});
+    try t.expectEqual(0, status);
+}
+
+test "cell edition checks eval and project templates with embedded rows and channel" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try checkTemplate(a, &try generate(a, "let n = 2; n + 1"));
+    const request = (try project.parse(a, "project.check()")).?;
+    try checkTemplate(a, &try package(a, try request.expression(a), true));
 }

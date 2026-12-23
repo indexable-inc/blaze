@@ -241,8 +241,8 @@ fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Resul
 fn run(plan: &Plan) -> Result<(), String> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let net = io.need_net().map_err(|e| format!("harness: {e}"))?;
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
+    let net = crate::net::Net::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
     let http = Http::over(&net, &clock, &Roots::none(), SHORT);
     let mut listener = match net.listen(&cx, &Addr::Tcp(HostPort::parse(AT).expect("a test's address"))) {
         Ok(listener) => listener,

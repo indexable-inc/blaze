@@ -1,14 +1,13 @@
 //! Other processes (packages/runtime/std.md, "The rest of the set", `Procs`): list them,
-//! signal one, inspect one. Separate from one's own pid and exit, which are [`Host`]'s; made
-//! from it ([`Host::procs`]) and narrowed to one process by [`Procs::only`], which never
+//! signal one, inspect one. Separate from one's own pid and exit, which are [`Host`]'s; acquired
+//! with [`Procs::of`] and narrowed to one process by [`Procs::only`], which never
 //! widens.
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::procs`]): blaze-core's one
+//! **Provider.** The simulation only ([`SimProcs`]): blaze-core's one
 //! signal effect is `Kill` of a child it spawned, and it has none that lists or signals
 //! another process.
 //!
 //! [`Host`]: crate::host::Host
-//! [`Host::procs`]: crate::host::Host::procs
 
 use core::fmt;
 
@@ -91,7 +90,7 @@ impl fmt::Display for ProcsError {
 
 impl core::error::Error for ProcsError {}
 
-/// Other processes: from [`crate::host::Host::procs`].
+/// Other processes: from [`Procs::of`].
 #[derive(Clone)]
 pub struct Procs {
     io: Io,
@@ -102,7 +101,7 @@ impl Procs {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Procs {
+    fn new(io: Io) -> Procs {
         Procs { io, allowed: Allowed::Any }
     }
 
@@ -115,7 +114,8 @@ impl Procs {
     pub fn list<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<Vec<ProcInfo, &'a Frame>, ProcsError> {
         let mut found = Vec::new_in(frame);
         let listed = hosted::call(&self.io, cx, |host| {
-            for it in host.procs.iter().filter(|it| self.allowed.allows(&it.id)) {
+            let script = host.script::<SimProcs>();
+            for it in script.procs.iter().filter(|it| self.allowed.allows(&it.id)) {
                 found
                     .try_reserve(1)
                     .map_err(|_| Stopped::OutOfMemory { arena: "blaze_runtime::procs list", asked: size_of::<ProcInfo>() })?;
@@ -141,7 +141,7 @@ impl Procs {
         if !self.allowed.allows(&proc) {
             return Err(refuse(Refused::NotAllowed));
         }
-        hosted::call(&self.io, cx, |host| match host.procs.iter_mut().find(|it| it.id == proc) {
+        hosted::call(&self.io, cx, |host| match host.script::<SimProcs>().procs.iter_mut().find(|it| it.id == proc) {
             Some(found) => Ok(f(found)),
             None => Err(Refused::NotFound),
         })
@@ -160,7 +160,7 @@ impl Procs {
                 it.alive = false;
             }
         })?;
-        let _ = self.io.script(|host| host.signals.push((proc, signal)));
+        let _ = self.io.script(|host| host.script::<SimProcs>().signals.push((proc, signal)));
         Ok(())
     }
 }
@@ -179,7 +179,7 @@ pub mod req;
 
 pub use blaze_core::linked::{Exit, Waited, channel::ChannelError};
 
-/// The authority to start child processes: from [`crate::host::Host::spawner`].
+/// The authority to start child processes: from [`Spawner::need`].
 #[derive(Clone)]
 pub struct Spawner {
     #[cfg_attr(not(any(unix, windows)), expect(dead_code, reason = "only Unix and Windows spawners read io"))]
@@ -188,7 +188,16 @@ pub struct Spawner {
 
 impl Spawner {
     /// The native world's spawner on Unix and Windows; the simulation and other targets refuse it by name.
-    pub(crate) fn of(io: &Io) -> Result<Spawner, crate::io::Missing> {
+    /// Acquire the native child process provider if the host offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        Self::need(io).ok()
+    }
+
+    /// Require a host grant and a native child process provider.
+    pub fn need(io: &Io) -> Result<Spawner, crate::io::Missing> {
+        if !io.offered(|it| it.host) {
+            return Err(crate::io::Missing { capability: "host" });
+        }
         #[cfg(any(unix, windows))]
         {
             match io.is_sim() {
@@ -294,3 +303,27 @@ pub use blaze_core::interrupt::{
     FaultReport, ForegroundGuard, InterruptCore, MAX_CHILD_PGIDS, SignalDecision, SignalEvent,
     SignalMode,
 };
+
+impl Procs {
+    /// Acquire the procs capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        Self::need(io).ok()
+    }
+
+    /// Require the procs capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        if !io.offered(|it| it.host) {
+            return Err(crate::io::Missing { capability: "host" });
+        }
+        io.capability(|it| it.procs, Procs::new).ok_or(crate::io::Missing { capability: "procs" })
+    }
+}
+
+/// Scripted answers and recorded operations of the simulated procs provider.
+#[derive(Debug, Default)]
+pub struct SimProcs {
+    /// The other processes.
+    pub procs: alloc::vec::Vec<SimProc>,
+    /// Every signal sent, in order.
+    pub signals: alloc::vec::Vec<(ProcId, Signal)>,
+}

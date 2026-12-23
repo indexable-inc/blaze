@@ -12,48 +12,12 @@
 //! runtime has no thread-local storage: what would be one is a value passed down
 //! (std.md, "What replaces a thread-local").
 
+use crate::rt::OneThread;
 use core::{
     cell::{LazyCell, OnceCell, RefCell},
     fmt,
     ops::Deref,
 };
-
-/// Where a one-thread value was made: in a debug build of rustc's, the OS thread, checked when
-/// the value ends; otherwise nothing.
-pub(crate) struct OneThread {
-    #[cfg(all(debug_assertions, not(blaze)))]
-    made_on: crate::rt::ThreadMark,
-}
-
-impl OneThread {
-    /// The calling thread.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub(crate) fn here() -> OneThread {
-        OneThread {
-            #[cfg(all(debug_assertions, not(blaze)))]
-            made_on: crate::rt::thread_mark(),
-        }
-    }
-}
-
-impl Drop for OneThread {
-    fn drop(&mut self) {
-        #[cfg(all(debug_assertions, not(blaze)))]
-        if !crate::rt::panicking() && crate::rt::thread_mark() != self.made_on {
-            panic!(
-                "blaze_runtime::sync a one-thread value ended on another thread than the one that made it \
-                 (a started task never changes its thread)"
-            );
-        }
-    }
-}
-
-impl fmt::Debug for OneThread {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("OneThread")
-    }
-}
 
 /// `core::cell::RefCell`, for one thread: borrowed with `borrow` and `borrow_mut`, which
 /// panic where a `Lock` would wait.

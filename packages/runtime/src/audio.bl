@@ -1,5 +1,5 @@
 //! Sound (packages/runtime/std.md, "Sound, and the device capabilities"): [`Audio`], from
-//! [`Io::audio`], gives [`AudioOut`] and, separately, [`AudioIn`]: a microphone is as sensitive
+//! [`crate::audio::Audio::of`], gives [`AudioOut`] and, separately, [`AudioIn`]: a microphone is as sensitive
 //! as the file system, so listening is its own capability, which a host may withhold while it
 //! offers playing ([`Audio::input`]). Each is narrowed to a device by its `only`, which never
 //! widens.
@@ -12,7 +12,7 @@
 //! through a bounded queue it was built over. (The checks of those two effects on the
 //! callback's body are crates/hir-ty-pure's, not yet wired to this type.)
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::audio`]): what is played is
+//! **Provider.** The simulation only ([`SimAudio`]): what is played is
 //! captured into a buffer the test reads, and what is recorded is scripted, silence once the
 //! script runs out. blaze-core has no effect for a sound device (CoreAudio, PipeWire, WASAPI).
 //! Sample times are data: a simulated run gives exact samples a test compares.
@@ -109,7 +109,7 @@ impl fmt::Display for AudioError {
 
 impl core::error::Error for AudioError {}
 
-/// The host's sound: from [`Io::audio`].
+/// The host's sound: from [`crate::audio::Audio::of`].
 #[derive(Clone)]
 pub struct Audio {
     io: Io,
@@ -119,7 +119,7 @@ impl Audio {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Audio {
+    fn new(io: Io) -> Audio {
         Audio { io }
     }
 
@@ -187,12 +187,13 @@ impl AudioOut {
             // The device's pull: nothing is held while the callback runs.
             fill(&mut period);
             hosted::call(&self.io, &cx, |host| {
-                if !host.audio.outputs.contains(device) {
+                let script = host.script::<SimAudio>();
+                if !script.outputs.contains(device) {
                     return Err(Refused::NotFound);
                 }
-                host.audio.played.try_reserve(PERIOD)
+                script.played.try_reserve(PERIOD)
                     .map_err(|_| Refused::Host("cannot grow the playback buffer"))?;
-                host.audio.played.extend_from_slice(&period);
+                script.played.extend_from_slice(&period);
                 Ok(())
             })
             .map_err(&refuse)?;
@@ -246,12 +247,13 @@ impl AudioIn {
         for _ in 0..periods {
             let mut period = [0i16; PERIOD];
             hosted::call(&self.io, &cx, |host| {
-                if !host.audio.inputs.contains(device) {
+                let script = host.script::<SimAudio>();
+                if !script.inputs.contains(device) {
                     return Err(Refused::NotFound);
                 }
                 for sample in &mut period {
                     // Silence once the script runs out.
-                    *sample = host.audio.heard.pop_front().unwrap_or(0);
+                    *sample = script.heard.pop_front().unwrap_or(0);
                 }
                 Ok(())
             })
@@ -266,5 +268,17 @@ impl AudioIn {
 impl fmt::Debug for AudioIn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "AudioIn({:?})", self.allowed)
+    }
+}
+
+impl Audio {
+    /// Acquire the audio capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.audio, Audio::new)
+    }
+
+    /// Require the audio capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "audio" })
     }
 }

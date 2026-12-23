@@ -12,7 +12,7 @@
 //!   the main PE32/PE32+ image mapped in memory, reading `IMAGE_DEBUG_DIRECTORY`'s CodeView
 //!   `RSDS` (16-byte GUID + 4-byte Age) or deterministic COFF+Optional+Section header identity.
 
-use crate::host::BuildId;
+use crate::io::BuildId;
 
 /// A little-endian-or-native `u32` at `at`, when `bytes` holds one there.
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
