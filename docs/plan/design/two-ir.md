@@ -7,6 +7,11 @@ built: [crates/blaze-zir, crates/blaze-air, crates/blaze-cli/src/source_tree.rs]
 ---
 # Two Flat-SoA IRs and an In-RAM Differential Overlay
 
+This serves the first half of [the goal](../../philosophy.md#the-goal): an edit is to be answered in under
+a millisecond, so an agent can check every step. One typed body in place of several also gives a fact
+fewer places to get lost on the way to the optimizer. The cost is a port of most of the older compiler
+in `crates/`.
+
 ## Today
 
 - The original scalar demo and its runner have been removed. `crates/blaze-air` defines the typed bodies that `blaze_typeck` re-exports as `typed_body` and `blaze_build::lower_lir` lowers to LIR.
@@ -61,7 +66,7 @@ Four root duplications dominate compile latency and codebase complexity:
 1. **4x front-end syntax transforms:** Every source file is tokenized (`parser`), optionally tree-built (`syntax`), outlined (`blaze-file-items` / `blaze-surface`), lowered to untyped nodes (`blaze-lower`), and re-indexed into `TypeckBody` (`BodyView`) before type checking starts.
 2. **Sparse `Checked` side-tables force double lowering:** `blaze_typeck::Checked<'a>` (`bzchkd13`) stores 20+ parallel side-tables (`expr_ty`, `pat_ty`, `adjusts`, `callees`, `expr_defs`, `captures`, `capture_places`, `closures`, `call_using_args`, `local_region_owners`, `findings`) keyed by `ExprId`/`PatId`. Both `blaze-flow-lower` and `blaze-body-lower` must independently re-walk the body AST, re-apply adjustments, re-desugar pattern matches, and re-construct drop scopes.
 3. **3x overlapping CFG/place/statement IRs:** `blaze-flow::Flow<A>`, `blaze-body::Body` (`BZIR01`), and `blaze-lir::Func` each define separate local tables, basic block ranges, operand pools, and span columns. `blaze-ladder`'s kept-body path literally builds `blaze_body::Body`, projects it *back* into `Flow<A>` via `blaze-body-flow`, elaborates drops into a second `Body` copy via `blaze-body-drops`, verifies again, and finally lowers to `blaze_lir::Func` via `blaze-body-build`.
-4. **Interactive latency:** Rebuilding module tables on each keystroke adds unnecessary work. Track source edits in memory and propagate changes to affected compiler facts.
+4. **Interactive latency:** Rebuilding module tables after each edit adds unnecessary work. Track source edits in memory and propagate changes to affected compiler facts.
 
 ---
 

@@ -347,11 +347,17 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
-test "rust.mono byte map vectorizes a slice and preserves an independent prefix check" {
+test "rust.mono byte and word maps vectorize slices and preserve independent prefix checks" {
+    try checkedSliceMap("u8", "0x25");
+    try checkedSliceMap("u32", "0xabcd0125");
+    try checkedSliceMap("u64", "0x12345678abcd0125");
+}
+
+fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
     const native = @import("../mono/native.zig");
     const ssa = @import("../../ir/ssa/mod.zig");
     const executable = @import("../../codegen/executable.zig");
-    const source = items ++
+    const program = items ++
         \\#[lang="copy"] trait Copy {}
         \\#[lang="drop"] trait Drop {}
         \\#[lang="panic_bounds_check"] fn bounds(_:usize,_:usize)->!{loop{}}
@@ -362,29 +368,33 @@ test "rust.mono byte map vectorizes a slice and preserves an independent prefix 
         \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
         \\impl<T> [T] { #[inline] fn len(&self)->usize{ptr_metadata(self as *const [T])} }
         \\#[rustc_inherit_overflow_checks]
-        \\fn flip(x:&mut [u8], mask:u8){let mut i=0usize;while i<x.len(){x[i]^=mask;i+=1;}}
-        \\fn prefix(x:&mut [u8;49],n:usize){let mut i=0usize;while i<n{x[i]^=1;i+=1;}}
+        \\fn flip(x:&mut [Word], mask:Word){let mut i=0usize;while i<x.len(){x[i]^=mask;i+=1;}}
+        \\fn prefix(x:&mut [Word;49],n:usize){let mut i=0usize;while i<n{x[i]^=1;i+=1;}}
         \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
-        \\    let mut x=[0u8;49];flip(&mut x,37);prefix(&mut x,1);
-        \\    let mut i=1usize;while i<49{if x[i]!=37{return 0;}i+=1;} x[0] as i32
+        \\    let mut x=[0 as Word;49];flip(&mut x,MASK);prefix(&mut x,1);
+        \\    let mut i=1usize;while i<49{if x[i]!=MASK{return 0;}i+=1;} if x[0]==(MASK^1){36}else{0}
         \\}
     ;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
+    const source = try std.mem.concat(a, u8, &.{ program, "type Word=", element, "; const MASK:Word=", mask, ";" });
     try compile.single(a, source, null, &product);
     const view = try native.prepare(a, a, &product.module);
     var maps: usize = 0;
     var checked: usize = 0;
     for (view.functions.items, product.module.functions.items) |*f, *original| {
-        if (!@import("../../ir/opt/autovec.zig").mayMapBytes(original)) continue;
+        if (!@import("../../ir/opt/autovec.zig").mayMapElements(original)) continue;
         try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
         // Both source loops have a panic edge. Only the slice length proves the index valid.
         try std.testing.expect(std.mem.findScalar(ssa.Op, original.insts.items(.op), .call) != null);
         if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) checked += 1;
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
-            if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) maps += 1;
+            if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) {
+                maps += 1;
+                break;
+            }
         }
     }
     try std.testing.expectEqual(1, maps);
