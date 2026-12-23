@@ -24,6 +24,7 @@ const Row = struct {
     g: q.Generics = gens(0),
     tr: q.Trait = .{ .items = &.{}, .flags = .{} },
     im: ?q.Impl = null,
+    private_to: ?ids.Crate = null,
     lang: ?q.LangItem = null,
     bound: [2]T = .{ .err, .err },
     value: ?T = null,
@@ -225,6 +226,7 @@ pub const World = struct {
     }
     pub const Iterator = struct {
         w: *World,
+        home: ?ids.Crate,
         tr: Def,
         key: q.SelfKey,
         i: u8 = 128,
@@ -234,6 +236,9 @@ pub const World = struct {
             while (it.i < it.w.end) {
                 const i = it.i;
                 it.i += 1;
+                if (it.home) |home| if (it.w.rows[i].private_to) |owner| {
+                    if (owner != home) continue;
+                };
                 const im = it.w.rows[i].im.?;
                 if (im.trait.?.def != it.tr) continue;
                 const key = q.SelfKey.of(it.w.ts, im.self);
@@ -242,10 +247,42 @@ pub const World = struct {
             return null;
         }
     };
-    pub fn implsOf(w: *World, _: ?@import("../../ids.zig").Crate, tr: Def, key: q.SelfKey) Iterator {
-        return .{ .w = w, .tr = tr, .key = key };
+    pub fn implsOf(w: *World, home: ?ids.Crate, tr: Def, key: q.SelfKey) Iterator {
+        return .{ .w = w, .home = home, .tr = tr, .key = key };
     }
 };
+
+test "rust.types cached impl selection respects the viewing crate and codegen in either order" {
+    const a = std.testing.allocator;
+    var global: ty.Global = undefined;
+    try global.init(a);
+    defer global.deinit();
+    var local: ty.Types.Local = undefined;
+    try local.init(a);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = &global, .local = &local };
+    var w = World.init(a, ts);
+    defer w.deinit();
+    try w.setup();
+    const upstream: ids.Crate = @fromBackingInt(0);
+    const downstream: ids.Crate = @fromBackingInt(1);
+    const concrete = w.end;
+    try w.add("Mi");
+    w.rows[concrete].private_to = downstream;
+    const args = ts.field(try w.goal("Mi"), .is_trait, .args);
+    for ([_]?ids.Crate{ null, downstream }) |visible| {
+        var cache: root.Cache = .{};
+        for ([_]?ids.Crate{ upstream, visible, upstream }) |home| {
+            var table = infer.Table.codegen(a, ts);
+            defer table.deinit();
+            table.home = home;
+            var solver = root.Solver(*World).init(&w, &table, &cache, .no_args);
+            const chosen = try solver.selectImpl(id('M'), args);
+            try std.testing.expectEqual(home != upstream, chosen != null);
+            if (chosen) |instance| try std.testing.expectEqual(id(concrete), instance.def);
+        }
+    }
+}
 
 test "rust.types trait rules, projections, objects, higher ranked calls and recursive auto traits" {
     const a = std.testing.allocator;

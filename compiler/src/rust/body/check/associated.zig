@@ -506,13 +506,7 @@ pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
 fn traitGoal(c: anytype, parent: Def, args: T) !T {
     const own = try query.front(c.q, c.ts, parent, args);
     if (own == T.no_args) return error.TraitMethodArguments;
-    return c.ts.make(.{ .is_trait = .{
-        .trait = parent,
-        .args = own,
-        .regions = 0,
-        .polarity = .positive,
-        .constness = .not,
-    } });
+    return c.ts.traitGoal(parent, own);
 }
 
 fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {

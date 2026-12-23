@@ -15,6 +15,7 @@ pub const Request = struct {
     call: Call,
     chain: S,
     argument: S,
+    result: enum { rows, preview, write } = .rows,
 
     fn target(self: Request) S {
         return switch (self.call) {
@@ -29,7 +30,12 @@ pub const Request = struct {
             .check, .sig => self.argument,
             .build, .@"test" => if (self.argument.len == 0) "None" else try std.mem.concat(a, u8, &.{ "Some(", self.argument, ")" }),
         };
-        return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new(std::io::stdin(), &mut __blaze_answer_storage);\nproject.{s}({s})?{s}\n.run()?", .{ @tagName(self.call), arg, self.chain });
+        const finish: S = switch (self.result) {
+            .rows => "\n.run()?",
+            .preview => "",
+            .write => ".write()?",
+        };
+        return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new(std::io::stdin(), &mut __blaze_answer_storage);\nproject.{s}({s})?{s}{s}", .{ @tagName(self.call), arg, self.chain, finish });
     }
 
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
@@ -52,6 +58,19 @@ pub fn parse(a: A, text: S) !?Request {
     const tags = lexed.tokens.items(.tag);
     if (lexed.invalid_count != 0 or tags.len < 6 or tags[3] != .l_paren) return error.InvalidProjectCall;
     const name = lexed.slice(text, 2);
+    // Both plans receive only a check answer. The guest still needs its own write grant.
+    const choice = eq(name, "fix");
+    if (choice or (eq(name, "check") and tags.len >= 8 and tags[4] == .r_paren and tags[5] == .dot and eq(lexed.slice(text, 6), "fix"))) {
+        const next: usize = if (choice) 8 else 9;
+        if (tags.len <= next or tags[next - 1] != .r_paren) return error.InvalidProjectArgument;
+        if (choice) {
+            if (tags[4] != .str_lit or tags[5] != .comma or tags[6] != .str_lit) return error.InvalidProjectArgument;
+        } else if (tags[7] != .l_paren) return error.InvalidProjectArgument;
+        const write = tags[next] != .eof;
+        if (write and (tags.len != next + 5 or tags[next] != .dot or !eq(lexed.slice(text, next + 1), "write") or tags[next + 2] != .l_paren or tags[next + 3] != .r_paren)) return error.UnsupportedProjectQuery;
+        const plan: S = if (choice) try std.fmt.allocPrint(a, ".choice({s}, {s})?", .{ lexed.slice(text, 4), lexed.slice(text, 6) }) else ".fix()?";
+        return .{ .call = .check, .argument = "", .result = if (write) .write else .preview, .chain = plan };
+    }
     const arg = if (tags[4] == .str_lit) try lexer.unescapeStringLit(a, lexed.slice(text, 4), tags[4]) else null;
     if (arg) |s| if (s.len == 0 or s[0] == '-' or std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidProjectArgument;
     const close: usize = if (arg == null) 4 else 5;
@@ -80,6 +99,12 @@ pub fn encode(request: Request, rows: Rows) !S {
     try w.writeInt(u32, 0, .little);
     try field(w, @tagName(request.call));
     try field(w, request.target());
+    // Several alternatives, or several errors, can share a stale check.
+    try word(w, rows.sources.count());
+    for (rows.sources.values()) |source| {
+        try field(w, source);
+        if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+    }
     if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
     for (rows.items.items) |r| {
         try field(w, r.crate);
@@ -87,11 +112,35 @@ pub fn encode(request: Request, rows: Rows) !S {
         try w.writeInt(u32, std.math.cast(u32, r.line) orelse return error.ProjectLineOverflow, .little);
         try field(w, r.code);
         try field(w, r.message);
+        try word(w, r.fixes.len);
+        for (r.fixes) |fix| {
+            try field(w, fix.label);
+            try field(w, fix.name);
+            try field(w, @tagName(fix.kind));
+            try field(w, fix.scope);
+            try field(w, @tagName(fix.outcome));
+            try field(w, fix.removed);
+            try field(w, fix.first);
+            try word(w, fix.edits.len);
+            if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+            for (fix.edits) |edit| {
+                try field(w, edit.file);
+                try word(w, edit.start);
+                try word(w, edit.end);
+                try field(w, edit.text);
+                try word(w, rows.sources.getIndex(edit.file) orelse return error.ProjectCommandFailed);
+                if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+            }
+        }
         if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
     }
     const data = bytes.written();
     std.mem.writeInt(u32, data[0..4], @intCast(data.len - 4), .little);
     return data;
+}
+
+fn word(w: *Io.Writer, n: usize) !void {
+    try w.writeInt(u32, std.math.cast(u32, n) orelse return error.ProjectAnswerTooLarge, .little);
 }
 
 fn field(w: *Io.Writer, s: S) !void {
@@ -117,5 +166,30 @@ test "repl project authority comes only from an explicit outer call" {
     try t.expectEqualStrings("foo", (try parse(a, "project.sig(\"foo\")")).?.call.sig);
     var rows: Rows = .{ .a = a };
     try rows.add(.{ .crate = "a", .file = "b", .line = 7, .code = "E0507", .message = "bad" });
-    try t.expectEqualStrings("\x2b\x00\x00\x00\x05\x00\x00\x00check\x00\x00\x00\x00\x01\x00\x00\x00a\x01\x00\x00\x00b\x07\x00\x00\x00\x05\x00\x00\x00E0507\x03\x00\x00\x00bad", try encode(req, rows));
+    try t.expectEqualStrings("\x33\x00\x00\x00\x05\x00\x00\x00check\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00a\x01\x00\x00\x00b\x07\x00\x00\x00\x05\x00\x00\x00E0507\x03\x00\x00\x00bad\x00\x00\x00\x00", try encode(req, rows));
+}
+
+test "repl fix previews and writes consume only a check answer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const preview = (try parse(a, "project.check().fix()")).?;
+    try t.expect(std.mem.endsWith(u8, try preview.expression(a), "project.check()?.fix()?"));
+    const write = (try parse(a, "project.fix(\"job.rs:12\", \"a\").write()")).?;
+    try t.expect(std.mem.endsWith(u8, try write.expression(a), "project.check()?.choice(\"job.rs:12\", \"a\")?.write()?"));
+    try t.expectError(error.InvalidProjectArgument, parse(a, "project.fix(path(), \"a\")"));
+    try t.expectError(error.UnsupportedProjectQuery, parse(a, "project.check().fix().write(path)"));
+    try t.expectError(error.UnsupportedProjectQuery, parse(a, "project.build().fix()"));
+    var rows: Rows = .{ .a = a };
+    const fix: @import("../rust/check.zig").Fix = .{
+        .name = "Ok",
+        .kind = .sure,
+        .outcome = .checks,
+        .edits = &.{.{ .file = "job.rs", .start = 0, .end = 1, .text = "Ok(x)", .original = "shared snapshot" }},
+    };
+    try rows.add(.{ .fixes = &.{ fix, fix } });
+    const data = try encode(preview, rows);
+    try t.expectEqual(1, std.mem.count(u8, data, "shared snapshot"));
+    try t.expectEqual(2, std.mem.count(u8, data, "Ok(x)"));
 }

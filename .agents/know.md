@@ -207,11 +207,11 @@ docs/plan/design/linear.md describes the older compiler.
 
 ## crates/ holds three things: bstd, the older compiler, and apps
 about: crates, library, apps, scripts
-holds: apps/Cargo.toml has `../crates/`
+holds: Cargo.toml has `"crates/harness/harness"`
 holds: library/DIGEST
 seen: 2026-12-23
-Of 581 crates bstd reaches 81, the older compiler 106 more, and neither reaches 394 (harness, shell, UI, CAD, tools).
-`apps/` is only a list of the last kind and has no code. `library/` is read by the older compiler alone.
+bstd reaches about 80 crates and the older compiler about 100 more. The rest are apps (harness, shell, UI, CAD) and tools.
+All are in one workspace. `library/` is read by the older compiler alone.
 The plan is to delete the older compiler with `library/` and `scripts/`, and to keep bstd.
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait

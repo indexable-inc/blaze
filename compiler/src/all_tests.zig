@@ -30,7 +30,11 @@ comptime {
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
-    _ = @import("cli/older.zig");
+    _ = @import("cli/explain.zig");
+    _ = @import("cli/mcp.zig");
+    _ = @import("cli/mcp_cmd.zig");
+    _ = @import("cli/mcp_text.zig");
+    _ = @import("cli/removed.zig");
     _ = @import("cli/repl_cmd.zig");
     _ = @import("cli/repl_input.zig");
     _ = @import("cli/repl_project.zig");
@@ -40,6 +44,7 @@ comptime {
     _ = @import("cli/sig_cmd.zig");
     _ = @import("cli/sig_facts.zig");
     _ = @import("cli/store_cmd.zig");
+    _ = @import("cli/wasm_cmd.zig");
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
     _ = @import("cli/worker/protocol.zig");
@@ -67,6 +72,7 @@ comptime {
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");
+    _ = @import("codegen/wasm.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
@@ -94,6 +100,7 @@ comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/inliner.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scev.zig");
@@ -148,11 +155,14 @@ comptime {
     _ = @import("project/grants.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
+    _ = @import("project/import_fixes.zig");
     _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
+    _ = @import("project/live_session_test.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
+    _ = @import("project/recheck.zig");
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
     _ = @import("project/rows.zig");
@@ -160,6 +170,7 @@ comptime {
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
     _ = @import("project/verdicts.zig");
+    _ = @import("project/wrappers.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -168,6 +179,7 @@ comptime {
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
+    _ = @import("rust/body/stored.zig");
     _ = @import("rust/check.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");
@@ -244,6 +256,7 @@ comptime {
     _ = @import("rust/layout/shapes.zig");
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
+    _ = @import("rust/live_source.zig");
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/effects/symbols.zig");
     _ = @import("rust/mono/glue.zig");
@@ -284,6 +297,7 @@ comptime {
     _ = @import("rust/package/build_inputs.zig");
     _ = @import("rust/package/cfg.zig");
     _ = @import("rust/package/corpus.zig");
+    _ = @import("rust/package/discover.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
     _ = @import("rust/package/gh_fetch.zig");
@@ -294,10 +308,14 @@ comptime {
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_source.zig");
     _ = @import("rust/package/profile.zig");
+    _ = @import("rust/package/project.zig");
+    _ = @import("rust/package/project_file.zig");
+    _ = @import("rust/package/project_lock.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/toml.zig");
     _ = @import("rust/package/units.zig");
+    _ = @import("rust/package/vendor.zig");
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
@@ -379,6 +397,7 @@ comptime {
     _ = @import("rust/tests/reuse.zig");
     _ = @import("rust/tests/row.zig");
     _ = @import("rust/tests/safe.zig");
+    _ = @import("rust/tests/sealed.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
     _ = @import("rust/tests/splice.zig");

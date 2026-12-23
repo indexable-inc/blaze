@@ -262,7 +262,7 @@ fn constant(c: anytype, p: h.Pat, input: T, e: h.Expr) !void {
     // Matching compares structure, so the type has to promise that `==` does too.
     if (c.ts.tag(c.table.shallow(found)) != .adt) return;
     const marker = c.q.lang(.structural_peq) orelse return error.MissingLangItem;
-    const goal = try c.ts.make(.{ .is_trait = .{ .trait = marker, .args = try c.ts.list(&.{.of(.ty, found)}), .regions = 0, .polarity = .positive, .constness = .not } });
+    const goal = try c.ts.traitGoal(marker, try c.ts.list(&.{.of(.ty, found)}));
     try c.pending.append(c.a, .{ .at = e, .pred = goal });
 }
 

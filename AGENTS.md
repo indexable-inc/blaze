@@ -12,6 +12,7 @@ Ask before you search: `blaze know <path|words>` for facts, `dev docs WORD...` f
 - Put everything else in a shared layer. **bstd** holds known algorithms, tuned and verified, under names a model would guess. The **language** says what, not how, and keeps facts (ownership, bounds) for the optimizer. The **optimizer** turns plain composition into expert code.
 - Design language, bstd and optimizer as one. The idiomatic form must be the form that the optimizer compiles best. A new feature or call says which fact it hands to the optimizer or which freedom it leaves (order, layout, evaluation), has a test on the emitted code, and costs nothing over the hand-written version. Never add a second, uglier spelling that is faster: teach the optimizer the normal one.
 - Judge a change by two numbers: tokens, and distance from the best known version of the same work on the same input. Lower one without raising the other.
+- Look for the primitive behind a request. Before you add a feature, name three unrelated things that it replaces. If you find one, look for the more general form.
 - When a program is too long or too slow, do not patch it. Fix the missing call, lost fact or missing rewrite once, and keep the short program as the test.
 
 ## Audience
@@ -28,6 +29,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 ## Never
 
+- **Never special-case.** The compiler does not know a library type, function or crate by name (`String`, `Vec`, `Result`, bstd), and no rule, ban or check has a list of exceptions for our own code. What ours can do, a user's can do in the same way, through an attribute, a trait or a general rule. Test each language feature with a type that the test declares. If it works only for ours, it is not done. If you need an exception, stop: [find the missing primitive](docs/philosophy.md#3-write-for-a-reader-who-can-see-only-this-function) and build that. Where you meet an old special case, replace it or report it.
 - Never use AWS.
 - Never start Hypervisor.framework or `hvbox` on a Mac. The kernel panics.
 - Never run user code, build scripts or macros outside the sandbox.
@@ -51,7 +53,8 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 ## Code
 
 - Do throwaway work (bulk edits, counting, checking) with `blaze eval 'ls("src").where(.size > 10k)'` or `blaze repl` before Python or shell. Writes need `--grant fs=rw:PATH`. If the installed `blaze` refuses `eval`, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Where Blaze is the worse choice, the missing call is a bug in bstd: fix it.
-- Expose a new tool as a typed REPL call first, a command second.
+- **The REPL is the product. The command line is not first class.** A feature is a typed call in the REPL that returns values to filter, join and act on: `project.check()`, `project.diff("main")`, `project.merge("main")`. It is done when it works there, through `blaze repl`, `blaze eval` and `blaze mcp` alike.
+  A command exists only where a program that is not a model has to start something: git, CI, an editor, a shell script. It is a thin wrapper that calls the same function and prints its rows. It has no logic, option or output of its own. Never design, document or test the command first.
 - Treat the project as a [database](docs/plan/design/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
 - Give each error the fix, tried by the compiler. One right answer: apply it and say so. Several: list them with what each leads to, accepted by one short call. Never offer what only silences the error.
 - Match rustc on frozen Rust editions. Break things only in the [Blaze edition](docs/plan/design/edition.md), and move all internal callers together.
@@ -85,7 +88,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - When you repeat a lookup, workaround, command or costly retry, improve the tool now. Test it, name it in the skill for that task (here only if every task needs it), delete the old path.
 - Write new tools and checks in Zig, under `tools/dev/` or as build steps. `dev rules` rejects Python and shell files.
 - Fix misleading guidance where you find it, or record a checked fact in `.agents/know.md`.
-- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks Zig duplicates, shared blocks and branching. Review differences before merging copies. `dev reach` finds unimported files.
+- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks clones and nested decisions in Zig and Rust. Default Zig compiler, `--rust` for crates, `--production` excludes test and generated paths, `--history` adds frequently co-edited files, `--unused` flags Rust private functions named once in scope. Review `operator?` at both lines. Review differences before merging copies. `dev reach` finds unimported files.
 - Call code done only when a real command uses it.
 - Replace a wrong requirement openly: say why, define the new behavior, move callers, tests and docs together. Keep promised compatibility or provide a migration.
 
@@ -93,7 +96,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 First `export PATH=<checkout>/tools/bin:$PATH`. `zig build dev` in `compiler/` puts `dev` there, and a `zig` that queues heavy builds machine-wide. `dev` lists commands, `dev COMMAND --help` explains one.
 
-- Rust, from the root, both workspaces: `blaze check .` and `blaze check apps`. Exit 0 complete, 1 errors, 2 incomplete. One crate: `blaze test DIR`.
+- Rust, from the root: `blaze check .`. Exit 0 complete, 1 errors, 2 incomplete. One crate: `blaze test DIR`.
 - Zig, in `compiler/`: `zig build check`, also on battery.
 - One topic: on a Mac `dev fast test FILTER...` (first, once: `dev zig-fast`). Elsewhere and for aarch64 codegen `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
 - After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`.
@@ -113,7 +116,7 @@ What counts as evidence:
 ## Map
 
 - `compiler/`: native compiler, Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
-- `crates/blaze-std` exports bstd from `crates/blaze-*`. `crates/` also holds the older Rust compiler, which releases ship as `blaze-old` and which runs `scripts/`.
+- `crates/blaze-std` exports bstd from `crates/blaze-*`. Releases ship only `compiler/`. Before deleting Rust compiler crates, [move their remaining readers](docs/plan/design/one-compiler.md).
 - std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline) for the native compiler, `library/` for the older one. Its public API stays Rust's. What is inside is ours to change.
 - `catalog/NAME/package.bl`: a pinned tool. [Blazepkgs](.agents/skills/blazepkgs/SKILL.md).
 

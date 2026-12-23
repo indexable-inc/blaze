@@ -24,6 +24,7 @@ blaze-int.workspace = true
 blaze-json.workspace = true
 # Explicit-allocator owning collections (`Vec`, `String`, `Box`, `Alloc`).
 blaze-own.workspace = true
+blaze-pool.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`: root allocator for unit and property tests (D102).

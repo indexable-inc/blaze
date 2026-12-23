@@ -1,6 +1,5 @@
 [package]
 name = "blaze-cad-print"
-workspace = "../../apps"
 description = "Deterministic 3D printing DFM audit, printer/material/heat-set-insert tables, multi-objective auto-orient optimizer, and per-face severity heatmap PNG renderer; no_std, sans-IO, zero unsafe, zero third-party deps"
 publish = false
 
