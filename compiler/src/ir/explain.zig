@@ -178,6 +178,8 @@ pub const Trace = struct {
     sites: std.ArrayList(Site) = .empty,
     /// The last word on each function that the inliner left a call to.
     refused: std.array_hash_map.Auto(u32, Refused) = .empty,
+    /// What became of the calls to this function, if its source says `inline(always)` or `inline(never)`.
+    asked: struct { decisions: usize = 0, changed: usize = 0 } = .{},
     enabled: bool = true,
     length: usize = 0,
     machine: S = "",
@@ -402,6 +404,8 @@ fn callsTo(f: *const F, callee: u32) bool {
     return false;
 }
 
+const Asked = struct { inlining: S, decisions: usize, changed: usize };
+
 const Calls = struct {
     seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
     a: A,
@@ -467,7 +471,9 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
             try graph(w, .{ .f = site.body, .base = 0, .pass = "inline" });
             try w.writeByte('}');
         }
-        try w.writeAll("],\"refused\":[");
+        try w.writeAll("],\"asked\":");
+        try json(w, if (f.attrs.inlining == .always or f.attrs.inlining == .never) @as(?Asked, .{ .inlining = @tagName(f.attrs.inlining), .decisions = t.asked.decisions, .changed = t.asked.changed }) else null);
+        try w.writeAll(",\"refused\":[");
         first = true;
         for (t.refused.keys(), t.refused.values()) |callee, no| {
             if (!callsTo(&after.f, callee)) continue;

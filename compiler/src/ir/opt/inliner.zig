@@ -428,7 +428,14 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             if (refusal(id, module.functions.items, i, eligible, graphs)) |why| {
                 if (Trace.get(module, id)) |t| if (target < n_fns) {
                     const f = &module.functions.items[target];
-                    try t.refuse(target, @tagName(why), f.insts.len, bodyLimit(f));
+                    try t.refuse(target, @tagName(why), f.insts.len, bodyLimit(f.attrs.inlining));
+                };
+                if (why == .never) if (Trace.get(module, target)) |t| {
+                    const f = &module.functions.items[target];
+                    var plain: Graph = .{};
+                    const other = scan(f, target, module.functions.items, &plain, .auto);
+                    const c: Call = .{ .caller = &module.functions.items[id], .callee = f, .site = i, .uses = order.uses[target], .limit = max_graph_insts, .available = available, .program = budget, .raw = f.insts.len, .room = 8192 - insts.len -| added };
+                    countOrder(t, c, other, false);
                 };
                 if (specialize and id != target and target < n_fns) {
                     try variants.redirect(allocator, module, id, i, target);
@@ -446,7 +453,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 copies = @as(usize, g.returns) * @as(usize, g.pair_words) * 2;
             }
             const raw = copies + module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
-            const decision = why_inlined(.{
+            const call: Call = .{
                 .caller = &module.functions.items[id],
                 .callee = &module.functions.items[target],
                 .site = i,
@@ -456,7 +463,9 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 .program = budget,
                 .raw = raw,
                 .room = 8192 - insts.len - added,
-            });
+            };
+            const decision = why_inlined(call);
+            if (call.callee.attrs.inlining == .always) if (Trace.get(module, target)) |t| countOrder(t, call, null, decision.refused == null);
             if (decision.refused) |why| {
                 if (Trace.get(module, id)) |t| try t.refuse(target, @tagName(why), decision.cost, decision.limit);
                 continue;
@@ -747,6 +756,7 @@ const operands = @import("remap.zig").operands;
 const Graph = call_graph.Graph;
 
 const max_graph_insts = 768;
+const Inlining = @FieldType(ssa.Attributes, "inlining");
 
 pub const Call = struct {
     caller: *const ssa.Function,
@@ -841,6 +851,11 @@ fn estimate(c: Call, d: *Decision) void {
 
 /// The speed pass calls this after proving the body can be relocated.
 pub fn why_inlined(c: Call) Decision {
+    return decide(c, c.callee.attrs.inlining);
+}
+
+/// The decision if the source asked for `asked`.
+fn decide(c: Call, asked: Inlining) Decision {
     const f = c.callee;
     var d = Decision{
         .cost = c.raw,
@@ -857,9 +872,9 @@ pub fn why_inlined(c: Call) Decision {
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
     if (d.direct != 0 or d.checks != 0 or d.folded != 0) d.limit +|= c.limit / 2;
-    if (f.attrs.inlining == .hint) d.limit *|= 2;
-    if (f.attrs.inlining == .always) d.limit = std.math.maxInt(usize);
-    if (f.attrs.inlining == .never) {
+    if (asked == .hint) d.limit *|= 2;
+    if (asked == .always) d.limit = std.math.maxInt(usize);
+    if (asked == .never) {
         d.refused = .never;
     } else if (d.indirect > d.direct) {
         d.refused = .indirect;
@@ -867,12 +882,20 @@ pub fn why_inlined(c: Call) Decision {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
-    } else if (f.attrs.inlining != .always and (c.caller.attrs.cold or f.attrs.cold)) {
+    } else if (asked != .always and (c.caller.attrs.cold or f.attrs.cold)) {
         d.refused = .cold;
-    } else if (f.attrs.inlining == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
+    } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
         d.refused = .rare;
     }
     return d;
+}
+
+/// Counts a decision about a body that says `always` or `never`, and whether it would be another one without that.
+/// `plain` is what a scan without the attribute says of the body.
+fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) void {
+    const without = plain == null and c.callee.insts.len <= max_graph_insts and decide(c, .auto).refused == null;
+    trace.asked.decisions += 1;
+    if (without != copied) trace.asked.changed += 1;
 }
 
 /// Why this call cannot be replaced by the body, whatever it would cost.
@@ -963,8 +986,8 @@ fn returnsStackSlot(f: *const ssa.Function) bool {
 }
 
 /// The longest body that a call may bring in, whatever the call saves.
-fn bodyLimit(f: *const ssa.Function) usize {
-    return switch (f.attrs.inlining) {
+fn bodyLimit(asked: Inlining) usize {
+    return switch (asked) {
         .always => 1024,
         .hint => 896,
         .auto, .never => max_graph_insts,
@@ -975,14 +998,14 @@ fn bodyLimit(f: *const ssa.Function) usize {
 /// is copied like any other.
 fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
     var graph: Graph = .{};
-    graph.refused = scan(f, id, funcs, &graph);
+    graph.refused = scan(f, id, funcs, &graph, f.attrs.inlining);
     return graph;
 }
 
-fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph) ?call_graph.Refusal {
+fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
     const blocks = f.blocks.items;
     if (blocks.len == 0) return .external;
-    if (blocks.len > 64 or f.insts.len > bodyLimit(f)) return .size;
+    if (blocks.len > 64 or f.insts.len > bodyLimit(asked)) return .size;
     std.debug.assert(blocks[0].inst_start == 0);
     var indirect = false;
     if (f.ret_type.isPair()) {
@@ -1597,4 +1620,39 @@ test "a body of one block that calls is copied, and each call that stays has its
     _ = try inlineSmallFunctions(a, &m, 32);
     try @import("validate.zig").validateModule(a, &m);
     for (root.insts.items(.op), root.insts.items(.aux)) |op, target| if (op == .call) try std.testing.expect(target >= 2);
+}
+
+test "explain inliner says which orders of the source changed a decision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    const Body = enum { small, kept, endless, root };
+    for (std.enums.values(Body)) |body| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(body), &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(switch (body) {
+            .small, .kept => try b.mul(x, x),
+            .endless => try b.add(x, try b.call(2, .u64, &.{x})),
+            .root => try b.add(try b.call(0, .u64, &.{x}), try b.add(try b.call(1, .u64, &.{x}), try b.call(2, .u64, &.{x}))),
+        });
+        const id = try m.addFunction(a, try b.finish());
+        m.functions.items[id].attrs.inlining = switch (body) {
+            .small => .always,
+            .kept, .endless => .never,
+            .root => .auto,
+        };
+    }
+    var traces: [4]Trace = @splat(.{});
+    defer for (&traces) |*t| t.arena.deinit();
+    for (&traces, m.functions.items) |*t, *f| try t.record(f, "input");
+    m.traces = &traces;
+    _ = try inlineSmallFunctions(a, &m, 32);
+    const t = std.testing;
+    // A small body goes in without being told to, and a body that calls itself never does.
+    try t.expect(traces[0].asked.decisions == 1 and traces[0].asked.changed == 0);
+    try t.expect(traces[1].asked.decisions == 1 and traces[1].asked.changed == 1);
+    try t.expect(traces[2].asked.decisions == 1 and traces[2].asked.changed == 0);
 }
