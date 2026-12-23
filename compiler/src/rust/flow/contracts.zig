@@ -69,15 +69,36 @@ fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         return q.failed(d, err);
     };
     const cycles = q.cycles;
-    out.findings = try searchFor(q.a, scratch, scope.ts, q, &body.h, &body.t, q.text(q.name(d)), null);
-    out.bounds = try bounds(q.a, &body.h, &body.t, out.*);
+    out.findings = try searchFor(q.a, scratch, scope.ts, q, &body.h, &body.t, q.text(q.name(d)), null, try walked(q, scratch, scope.ts, &body));
+    out.bounds = try bounds(q.a, scratch, scope.ts, q.lang(.slice_len_fn), &body.h, &body.t, out.*);
     out.slots = try slotContracts(q, scope.ts, &body.h, &body.t);
     const final = cycles == q.cycles;
     if (final) checked.body.leave(q.db, .contracts);
     return .{ .kind = .contracts, .body = out, .final = final };
 }
 
-fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, measure: Def) ?u32 {
+/// The conditions that the proof of the subscripts settles, by index. A body that it cannot follow settles none.
+fn walked(q: *Worker, a: A, ts: ty.Types, body: *const stored.Checked.Body) query.Error![]const bool {
+    const out = try a.alloc(bool, body.h.contracts.len);
+    @memset(out, false);
+    for (body.h.contracts) |c| {
+        if (c.native and c.ensures) break;
+    } else return out;
+    const flow = @import("mod.zig");
+    const d = body.h.owner;
+    const mark = q.mark();
+    const output = @import("stored.zig").declared(ts, q, d) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else out;
+    const list = flow.clauses(a, ts, q, &body.h, &body.t, output, q.db.crates.inReuseKey()[d.crate].options.edition) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        // Whoever asks for the graph meets the same and reports it.
+        q.forget(mark);
+        return out;
+    };
+    for (list) |c| out[c.index] = c.proved;
+    return out;
+}
+
+fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, measure: Def, loan: enum { shared, any }) ?u32 {
     const i = @backingInt(limit);
     const call = b.exprs[i];
     if (call != .method or t.resolution[i] != .item or t.resolution[i].item.def != measure) return null;
@@ -96,7 +117,7 @@ fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, me
         const p = b.pats[@backingInt(pat)];
         if (p != .bind or p.bind.local != receiver.local or p.bind.mode.is_mut or p.bind.mode.by_ref or p.bind.sub != .none) continue;
         const k = ts.get(t.pat_ty[@backingInt(pat)]);
-        if (k != .ref or k.ref.mutability != .not or ts.tag(k.ref.ty) != .slice) return null;
+        if (k != .ref or (loan == .shared and k.ref.mutability != .not) or ts.tag(k.ref.ty) != .slice) return null;
         return @intCast(j);
     }
     return null;
@@ -106,7 +127,7 @@ fn slotContracts(q: *Worker, ts: ty.Types, b: *const h.Body, t: *const Typed) A.
     const measure = q.lang(.slice_len_fn) orelse return &.{};
     var list: std.ArrayList(Slot) = .empty;
     for (b.input_bounds) |condition| {
-        const slice = sliceParam(ts, b, t, condition.limit, measure) orelse continue;
+        const slice = sliceParam(ts, b, t, condition.limit, measure, .shared) orelse continue;
         for (b.params, 0..) |pat, i| {
             if (pat != condition.pat or t.pat_ty[@backingInt(pat)] != ty.Term.usize) continue;
             try list.append(q.a, .{ .input = @intCast(i), .slice = slice });
@@ -114,44 +135,70 @@ fn slotContracts(q: *Worker, ts: ty.Types, b: *const h.Body, t: *const Typed) A.
         }
     }
     if (b.output_limit.unwrap()) |limit| {
-        if (sliceParam(ts, b, t, limit, measure)) |slice|
+        if (sliceParam(ts, b, t, limit, measure, .shared)) |slice|
             try list.append(q.a, .{ .input = null, .slice = slice });
     }
     return list.items;
 }
 
-fn bounds(a: A, b: *const h.Body, t: *const Typed, answer: Answer) A.Error![]const Bound {
+/// What each condition that is proved says of the result, one entry for each part joined by `&&`.
+fn bounds(a: A, scratch: A, ts: ty.Types, measure: ?Def, b: *const h.Body, t: *const Typed, answer: Answer) A.Error![]const Bound {
     var list: std.ArrayList(Bound) = .empty;
+    var parts: std.ArrayList(h.Expr) = .empty;
     for (b.contracts, 0..) |c, i_clause| {
         if (!c.native or !c.ensures or !answer.proved(i_clause)) continue;
         const closure = b.exprs[@backingInt(c.condition)].closure;
         const pat = b.pats[@backingInt(closure.params[0].pat)];
         if (pat != .bind or pat.bind.sub != .none) continue;
-        const i = @backingInt(closure.body);
-        const expr = b.exprs[i];
-        if (expr != .binary or t.resolution[i] != .builtin) continue;
-        const op = expr.binary.op;
-        if (op != .lt and op != .le and op != .gt and op != .ge and op != .eq) continue;
-        const l = @backingInt(expr.binary.lhs);
-        const r = @backingInt(expr.binary.rhs);
-        const lhs = b.exprs[l];
-        const rhs = b.exprs[r];
-        if (lhs != .unary or lhs.unary.op != .deref or t.resolution[l] != .builtin or
-            t.expr_ty[l] != t.expr_ty[r]) continue;
-        const base = b.exprs[@backingInt(lhs.unary.value)];
-        if (base != .local or base.local != pat.bind.local) continue;
-        if (rhs == .lit and rhs.lit == .int and !rhs.lit.int.negated and t.resolution[r] == .builtin) {
-            try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
-        } else if (rhs == .local and t.expr_ty[r] == ty.Term.usize and t.adjust_at[r] == t.adjust_at[r + 1]) {
-            for (b.params, 0..) |id, position| {
-                const p = b.pats[@backingInt(id)];
-                if (p != .bind or p.bind.local != rhs.local or p.bind.mode.is_mut or p.bind.mode.by_ref) continue;
-                try list.append(a, .{ .op = op, .input = @intCast(position) });
-                break;
+        try parts.append(scratch, closure.body);
+        while (parts.pop()) |part| {
+            const i = @backingInt(part);
+            const expr = b.exprs[i];
+            if (expr != .binary or t.resolution[i] != .builtin) continue;
+            if (expr.binary.op == .and_) {
+                try parts.appendSlice(scratch, &.{ expr.binary.rhs, expr.binary.lhs });
+                continue;
+            }
+            const straight = returns(b, t, expr.binary.lhs, pat.bind.local);
+            if (!straight and !returns(b, t, expr.binary.rhs, pat.bind.local)) continue;
+            const op: h.Op = switch (expr.binary.op) {
+                .eq => .eq,
+                .lt => if (straight) .lt else .gt,
+                .le => if (straight) .le else .ge,
+                .gt => if (straight) .gt else .lt,
+                .ge => if (straight) .ge else .le,
+                else => continue,
+            };
+            const other = if (straight) expr.binary.rhs else expr.binary.lhs;
+            const r = @backingInt(other);
+            if (t.expr_ty[@backingInt(expr.binary.lhs)] != t.expr_ty[@backingInt(expr.binary.rhs)]) continue;
+            const rhs = b.exprs[r];
+            if (rhs == .lit and rhs.lit == .int and !rhs.lit.int.negated and t.resolution[r] == .builtin) {
+                try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
+            } else if (rhs == .local and Domain.of(t.expr_ty[r]) != null and t.adjust_at[r] == t.adjust_at[r + 1]) {
+                for (b.params, 0..) |id, position| {
+                    const p = b.pats[@backingInt(id)];
+                    if (p != .bind or p.bind.local != rhs.local or p.bind.mode.is_mut or p.bind.mode.by_ref) continue;
+                    try list.append(a, .{ .op = op, .input = @intCast(position) });
+                    break;
+                }
+            } else if (measure) |len| {
+                // A call cannot change the length of a slice that is lent to it.
+                const slice = sliceParam(ts, b, t, other, len, .any) orelse continue;
+                try list.append(a, .{ .op = op, .input = slice, .length = true });
             }
         }
     }
     return list.items;
+}
+
+/// Whether `e` reads the returned value through its parameter.
+fn returns(b: *const h.Body, t: *const Typed, e: h.Expr, result: h.Local) bool {
+    const i = @backingInt(e);
+    const node = b.exprs[i];
+    if (node != .unary or node.unary.op != .deref or t.resolution[i] != .builtin) return false;
+    const base = b.exprs[@backingInt(node.unary.value)];
+    return base == .local and base.local == result;
 }
 
 const Domain = struct {
@@ -616,7 +663,7 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
     return calls;
 }
 
-fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, name: []const u8, implementation: ?*const Impl) A.Error![]const Finding {
+fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, name: []const u8, implementation: ?*const Impl, settled: []const bool) A.Error![]const Finding {
     for (b.contracts) |c| {
         if (c.law or (c.native and c.ensures)) break;
     } else return &.{};
@@ -635,7 +682,7 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
         if (!clause.law and (!clause.native or !clause.ensures)) continue;
         var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
         var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
-        if (supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
+        if ((settled.len != 0 and settled[index_of_clause]) or supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
             finding.proof = .range;
             try findings.append(a, finding);
             continue;
@@ -870,7 +917,7 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
         t.expr_ty = expr;
         t.pat_ty = pat;
         q.current = d.owner();
-        for (try searchFor(a, scratch, ts, q, &body.h, &t, q.text(q.name(item)), imp)) |finding| {
+        for (try searchFor(a, scratch, ts, q, &body.h, &t, q.text(q.name(item)), imp, &.{})) |finding| {
             if (finding.law) try out.append(a, .{ .declaration = item, .finding = finding, .assumes = try premises(a, &body.h) });
         }
     }

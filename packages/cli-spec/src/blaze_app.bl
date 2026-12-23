@@ -2006,7 +2006,7 @@ const REPL_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
         long: "edition",
         value_name: "EDITION",
-        help: "Edition for this invocation, including named sessions. Use blaze-2026.11 for |> and .match or 2024 for standard Rust",
+        help: "Edition for this invocation, including named sessions. Use blaze-2026.11 for .match or 2024 for standard Rust",
         default: Some("blaze-2026.11"),
         possible_values: REPL_EDITION_VALUES,
         ..
@@ -2036,7 +2036,7 @@ const REPL_CMD: CommandSpec<'static> = CommandSpec {
     opts: REPL_OPTS,
     examples: &[
         "blaze repl",
-        "blaze repl -e '42 |> Some |> Option::unwrap_or(_, 0)'",
+        "blaze repl -e 'Some(42).unwrap_or(0)'",
         "blaze repl -e 'crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
         "blaze repl -e 'fixpoint(crates.package(\"blaze-flow\"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).inspect()'",
     ],

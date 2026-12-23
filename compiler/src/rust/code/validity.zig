@@ -189,7 +189,6 @@ fn Walk(comptime Cache: type) type {
                     if (ts.tag(p.ty) == .ptr) return .{ .layout = l, .what = .{ .raw = .{ .to = ts.get(p.ty).ptr.ty, .non_null = true } } };
                     return .{ .layout = l, .what = .number };
                 },
-                .via => |x| return (try w.plan(x.ty)).*,
                 .ptr => |x| return .{ .layout = l, .what = .{ .raw = .{ .to = x.ty, .non_null = false } }, .free = l.class == .scalar },
                 .ref => |r| return .{ .layout = l, .what = .{ .safe = .{ .to = r.ty, .kind = if (r.mutability == .mut) .mutable else .shared } } },
                 .fn_ptr => return .{ .layout = l, .what = .function },

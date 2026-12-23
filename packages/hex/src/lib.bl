@@ -212,20 +212,16 @@ fn encode16(bytes: &[u8], out: &mut [u8]) {
 
 /// Each byte gets exactly two slots. Only the lowercase path uses SIMD.
 #[inline]
-fn encode_exact(bytes: &[u8], out: &mut [u8], upper: bool) {
-    let (bytes, out) = if upper {
-        (bytes, out)
-    } else {
-        let blocks = bytes.chunks_exact(16);
-        let rest = blocks.remainder();
-        let mut places = out.chunks_exact_mut(32);
-        for (block, place) in blocks.zip(places.by_ref()) {
+fn encode_exact(mut bytes: &[u8], mut out: &mut [u8], upper: bool) {
+    if !upper {
+        while let Some((block, rest)) = bytes.split_first_chunk::<16>() {
+            let Some((place, places)) = out.split_first_chunk_mut::<32>() else { return };
             encode16(block, place);
+            (bytes, out) = (rest, places);
         }
-        (rest, places.into_remainder())
-    };
-    for (&b, pair) in bytes.iter().zip(out.chunks_exact_mut(2)) {
-        pair.copy_from_slice(&if upper { byte_upper(b) } else { byte(b) });
+    }
+    for (&b, pair) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
+        *pair = if upper { byte_upper(b) } else { byte(b) };
     }
 }
 

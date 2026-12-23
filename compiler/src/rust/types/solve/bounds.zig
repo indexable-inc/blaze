@@ -114,7 +114,7 @@ const Index = struct {
         }
         var i: usize = 0;
         const stable = !source.isLocal();
-        const env: ?Term = if (source == s.env and stable and s.trace == null) try settledBounds(s) else null;
+        const env: ?Term = if (source == s.env and stable) try settledBounds(s) else null;
         while (i < set.count()) : (i += 1) {
             if (i == long and try endless(a, s.ts, s.q, set.keys())) return error.BoundOverflow;
             const p = try s.asCompared(set.keys()[i]);

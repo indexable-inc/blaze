@@ -666,7 +666,7 @@ pub const Frame = struct {
                 if (dst.t != c.ty) return error.InvalidCastTarget;
                 if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
-                if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
+                if (c.kind == .transmute) if (try self.reinterpret(dst, c.value)) return;
                 if (c.kind == .unsafe_fn or c.kind == .fn_ptr_to_ptr) {
                     const src = try self.slotOperand(c.value);
                     if (self.ts.tag(src.t) != .fn_ptr) return error.InvalidFunctionItem;
@@ -713,7 +713,7 @@ pub const Frame = struct {
                         if ((try Int.storage(self.ts, v.t)).bytes != (try Int.storage(self.ts, dst.t)).bytes) return error.InvalidTransmuteSize;
                         break :blk v.bits;
                     },
-                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness, .member => return error.GapNonIntegerCast,
+                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .member => return error.GapNonIntegerCast,
                 };
                 try self.write(dst, bits);
             },

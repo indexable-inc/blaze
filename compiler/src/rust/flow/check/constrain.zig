@@ -592,7 +592,7 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 .ptr => |p| try s.positions(p.ty, if (p.mutability == .mut) .exact else w, list, depth),
                 inline .slice, .array => |x| try s.positions(x.elem, w, list, depth),
-                inline .pattern, .via => |x| try s.positions(x.ty, w, list, depth),
+                .pattern => |x| try s.positions(x.ty, w, list, depth),
                 .tuple => |x| for (s.ts.items(x.elems)) |arg| try s.positions(arg.term(), w, list, depth),
                 .adt => |x| {
                     const ways = try variance.of(s.a, s.ts, s.q, s.cache, x.def);
@@ -753,10 +753,8 @@ pub fn Constraints(comptime Q: type) type {
                     if (@backingInt(w) & 2 != 0) try s.edge(to.?, from.?);
                     return;
                 },
-                .via => |v| if (k != .via) return s.relate(v.ty, y, w, depth),
                 else => {},
             }
-            if (k == .via and p != .via) return s.relate(x, k.via.ty, w, depth);
             const elem = [2]?T{ element(p), element(k) };
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
             if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.defines(s.q, s.b.owner, k.alias.def))
@@ -769,7 +767,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.relate(r.ty, k.ref.ty, if (r.mutability == .mut) .exact else w, depth);
                 },
                 .ptr => |r| try s.relate(r.ty, k.ptr.ty, if (r.mutability == .mut or k.ptr.mutability == .mut) .exact else w, depth),
-                inline .pattern, .via => |v, tag| try s.relate(v.ty, @field(k, @tagName(tag)).ty, w, depth),
+                .pattern => |v| try s.relate(v.ty, k.pattern.ty, w, depth),
                 .tuple => |v| try s.lists(v.elems, k.tuple.elems, w, x, y, depth),
                 .adt => |v| {
                     if (v.def != k.adt.def) return s.differ(x, y);
@@ -1962,7 +1960,6 @@ pub fn Constraints(comptime Q: type) type {
                     if (index >= items.len) return error.GapRegionField;
                     break :blk items[index].term();
                 },
-                .via => |v| try s.field(v.ty, variant, index, erased),
                 .closure, .coroutine, .coroutine_closure => blk: {
                     const items = s.ts.items(try s.captured(t));
                     if (index >= items.len) return error.GapRegionField;
@@ -2188,7 +2185,6 @@ pub fn Constraints(comptime Q: type) type {
         fn cast(s: *S, kind: g.CastKind, from: T, into: T) !void {
             switch (kind) {
                 .int_to_int, .float_to_int, .int_to_float, .float_to_float, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance => {},
-                .witness => try s.sub(from, into),
                 .member => {
                     const whole = s.ts.get(from);
                     const part = s.ts.get(into);
@@ -2595,7 +2591,7 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 // Only what a value captures matters.
                 .closure, .coroutine, .coroutine_closure => for (s.ts.items(try s.captured(t))) |arg| try s.promise(arg.term(), r, above + 1),
-                inline .ptr, .pattern, .via => |v| try s.promise(v.ty, r, above + 1),
+                inline .ptr, .pattern => |v| try s.promise(v.ty, r, above + 1),
                 inline .slice, .array => |v| try s.promise(v.elem, r, above + 1),
                 .tuple => |v| for (s.ts.items(v.elems)) |arg| try s.promise(arg.term(), r, above + 1),
                 .adt => |v| for (s.ts.items(v.args)) |arg| if (arg.sort != .const_) try s.promise(arg.term(), r, above + 1),
@@ -2640,7 +2636,7 @@ pub fn Constraints(comptime Q: type) type {
                     if (!bound) for (try outlives.behind(s.ts, s.q, v, .item)) |b| try s.promise(try s.land(b.subject, .unknown), try s.free(b.bound), 0);
                     try s.implied(v.args, depth);
                 },
-                inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
+                inline .ptr, .pattern => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
                     if (s.ts.tag(t) == .dynamic and !bound) for (try s.kept(t)) |r|

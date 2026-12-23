@@ -801,8 +801,9 @@ const Builder = struct {
     /// Postconditions borrow the return slot after the body's temporaries
     /// have ended and before parameters are dropped. A closure has its own
     /// returns and never enters its parent's checks.
-    fn condition(s: *Builder, clause: hir.Body.Contract) anyerror!void {
+    fn condition(s: *Builder, clause: hir.Body.Contract, index: usize) anyerror!void {
         const mark = s.active.items.len;
+        var span: @import("../range/prove.zig").Clause = .{ .index = @intCast(index), .from = s.current, .blocks = .{ .start = @intCast(s.blocks.items.len) }, .statements = .{ .start = @intCast(s.statements.items.len) }, .locals = @intCast(s.locals.items.len) };
         s.in_condition = true;
         defer s.in_condition = false;
         const i = @backingInt(clause.condition);
@@ -830,6 +831,13 @@ const Builder = struct {
         const dest = try s.local(.never, true, .empty, o);
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = .of(dest), .target = null, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(yes);
+        if (clause.ensures) if (s.facts.clauses) |list| {
+            span.yes = yes;
+            span.no = no;
+            span.blocks.end = @intCast(s.blocks.items.len);
+            span.statements.end = @intCast(s.statements.items.len);
+            try list.append(s.a, span);
+        };
         try s.end(mark, o);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
@@ -1442,7 +1450,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     if (env == null) for (h.contracts, 0..) |clause, index| {
         if (!clause.native or facts.contracts.proved(index)) continue;
         if (!clause.ensures) {
-            try s.condition(clause);
+            try s.condition(clause, index);
         } else if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
     };
     if (env == null) {
@@ -1457,7 +1465,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         s.finish(.{ .goto = post.target }, o);
         s.start(post.target);
         if (h.output_limit.unwrap()) |limit| try s.measured(null, limit, false);
-        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause, index);
     }
     try s.end(0, o);
     s.finish(.return_, o);

@@ -236,11 +236,8 @@ pub(crate) fn format_expr(
         ast::ExprKind::Binary(op, ref lhs, ref rhs) => {
             rewrite_all_pairs(expr, shape, context).or_else(|err| {
                 // Retrying every shorter prefix of a failed chain would flatten
-                // and rewrite the same operands quadratically. The generic pair
-                // layout also cannot emit comments around a pipe.
+                // and rewrite the same operands quadratically.
                 if matches!(&lhs.kind, ast::ExprKind::Binary(inner, ..) if inner.node == op.node)
-                    || (op.node == ast::BinOpKind::Pipe
-                        && contains_comment(context.snippet(lhs.span.between(rhs.span))))
                 {
                     return Err(err);
                 }
@@ -799,7 +796,7 @@ pub(crate) fn rewrite_cond(
         E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
         | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
         | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
-        | E::Match(_, _, MatchKind::Postfix { .. } | MatchKind::Pipe { .. })
+        | E::Match(_, _, MatchKind::Postfix { .. })
         | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
         | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
         | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
