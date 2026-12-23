@@ -14,38 +14,36 @@ the sources and the list people read to what is checked in.
 
 The input is one JSON object:
 
-    command   sources  what needs no Lean (the `scripts` job, seconds): lean/theorems.json is well
+    command   sources  what needs no Lean (the `scripts` job, seconds): tools/lean/theorems.json is well
                        formed, every theorem it names is stated in the module it names, no
                        Lean source says `sorry`, `admit`,
                        `native_decide`, `decide +native`, `axiom`, `partial def` or
-                       `debug.skipKernelTC` outside comments unless lean/theorems.json's `allow`
-                       lists that file and word, the two packages pin one toolchain,
-                       lean/analysis/lake-manifest.json is checked in and pins Mathlib at
+                       `debug.skipKernelTC` outside comments, the two packages pin one toolchain,
+                       tools/lean/analysis/lake-manifest.json is checked in and pins Mathlib at
                        lakefile.toml's `rev`, and docs/plan/proofs.md is what `write` writes
-              check    `sources`, then with the pinned `lake`: `lake build` in lean/; in
-                       lean/analysis `lake exe cache get` (Mathlib's prebuilt files: Mathlib is
+              check    `sources`, then with the pinned `lake`: `lake build` in tools/lean/; in
+                       tools/lean/analysis `lake exe cache get` (Mathlib's prebuilt files: Mathlib is
                        never compiled) and `lake build`; neither log may say `declaration uses
                        'sorry'`; then one generated Lean file per package runs `#print axioms` on
-                       each theorem of lean/theorems.json, and each must exist and rest on nothing
+                       each theorem of tools/lean/theorems.json, and each must exist and rest on nothing
                        but the axioms the file allows (`propext`, `Classical.choice`,
                        `Quot.sound`). Prints the table
               write    regenerate docs/plan/proofs.md
     root      the checkout (".")
     lake      the pinned toolchain's `lake`, an absolute path; empty for the one elan keeps for
-              lean/lean-toolchain's pin (`~/.elan/toolchains/<pin>/bin/lake`). Never PATH
-    packages  which packages `check` builds: `core` (lean/) and `analysis` (lean/analysis); both
+              tools/lean/lean-toolchain's pin (`~/.elan/toolchains/<pin>/bin/lake`). Never PATH
+    packages  which packages `check` builds: `core` (tools/lean/) and `analysis` (tools/lean/analysis); both
     out       where the verdict goes, when given
 
-lean/theorems.json is the one list of what blaze claims is proved:
+tools/lean/theorems.json is the one list of what blaze claims is proved:
 
     axioms    the axioms a theorem may rest on
-    allow     `{path, word, why}`: a source that may say a refused word
     theorems  `{name, package, module, says, row}`: the theorem's full name, its package, the
               module that states it, what it says in words (one line), and the heading
               docs/plan/proofs.md lists it under
 
-`lean/analysis/lake-manifest.json` is checked in, so Mathlib's own dependencies are pinned too
-(lakefile.toml pins Mathlib alone). It is written by `lake update` in lean/analysis with the pinned
+`tools/lean/analysis/lake-manifest.json` is checked in, so Mathlib's own dependencies are pinned too
+(lakefile.toml pins Mathlib alone). It is written by `lake update` in tools/lean/analysis with the pinned
 toolchain, and only then: the gate never runs `lake update`, so a build never resolves anything.
 "#;
 
@@ -71,12 +69,12 @@ use blaze_script::{
 };
 
 const SCRIPT: &str = "lean_gate";
-const LIST: &str = "lean/theorems.json";
+const LIST: &str = "tools/lean/theorems.json";
 const PAGE: &str = "docs/plan/proofs.md";
-const MANIFEST: &str = "lean/analysis/lake-manifest.json";
+const MANIFEST: &str = "tools/lean/analysis/lake-manifest.json";
 /// A package's name, its directory, and the directories its modules are found under, in order.
 const PACKAGES: [(&str, &str, &[&str]); 2] =
-    [("core", "lean", &["lean", "crates/blaze-core/lean", "crates/blaze-std/lean"]), ("analysis", "lean/analysis", &["lean/analysis"])];
+    [("core", "tools/lean", &["tools/lean", "crates/blaze-core/lean", "crates/blaze-std/lean"]), ("analysis", "tools/lean/analysis", &["tools/lean/analysis"])];
 const SORRY: &str = "declaration uses 'sorry'";
 
 fn package_dir(package: &str) -> &'static str {
@@ -111,10 +109,6 @@ impl Find {
             Find::Re(re) => re.find_iter(code).map(|m| m.start()).collect(),
         }
     }
-
-    fn found_in(&self, code: &str) -> bool {
-        !self.starts(code).is_empty()
-    }
 }
 
 struct Patterns {
@@ -147,10 +141,6 @@ impl Patterns {
             statement_end: re(r"(?m)\s*:=|\s+where\s*$"),
         }
     }
-
-    fn find(&self, word: &str) -> Option<&Find> {
-        self.refused.iter().find(|(it, _)| *it == word).map(|(_, find)| find)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,34 +166,16 @@ impl Input for Theorem {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Allow {
-    path: String,
-    word: String,
-}
-
-impl Input for Allow {
-    const FIELDS: &'static [&'static str] = &["path", "word", "why"];
-
-    fn parse(f: &Fields<'_>) -> Result<Allow, InputError> {
-        let (path, word) = (f.str("path", None)?, f.str("word", None)?);
-        // `why` is for people; it is read for its refusals.
-        f.str("why", None)?;
-        Ok(Allow { path, word })
-    }
-}
-
 struct Listed {
     axioms: Vec<String>,
     theorems: Vec<Theorem>,
-    allow: Vec<Allow>,
 }
 
 impl Input for Listed {
-    const FIELDS: &'static [&'static str] = &["axioms", "theorems", "allow"];
+    const FIELDS: &'static [&'static str] = &["axioms", "theorems"];
 
     fn parse(f: &Fields<'_>) -> Result<Listed, InputError> {
-        Ok(Listed { axioms: f.strs_required("axioms")?, theorems: f.objects("theorems", true)?, allow: f.objects("allow", false)? })
+        Ok(Listed { axioms: f.strs_required("axioms")?, theorems: f.objects("theorems", true)? })
     }
 }
 
@@ -279,18 +251,14 @@ fn without_comments(text: &str) -> String {
     out
 }
 
-fn refused_words(p: &Patterns, path: &str, text: &str, allow: &[Allow]) -> Vec<String> {
+fn refused_words(p: &Patterns, path: &str, text: &str) -> Vec<String> {
     let code = without_comments(text);
-    let allowed: BTreeSet<&str> = allow.iter().filter(|a| a.path == path).map(|a| a.word.as_str()).collect();
     let mut out = Vec::new();
     for (word, find) in &p.refused {
-        if allowed.contains(word) {
-            continue;
-        }
         for start in find.starts(&code) {
             let prefix = code.get(..start).unwrap_or_else(|| fail(SCRIPT, &format!("{path}: invalid match offset {start}")));
             let line = prefix.matches('\n').count() + 1;
-            out.push(format!("{path}:{line}: `{word}`: a proof may not say it (allowed only by an entry of {LIST}'s `allow`)"));
+            out.push(format!("{path}:{line}: `{word}`: a proof may not say it"));
         }
     }
     out
@@ -327,7 +295,7 @@ fn statement(p: &Patterns, text: &str, name: &str) -> Option<String> {
 }
 
 fn lean_sources(root: &Path) -> Vec<String> {
-    let argv = ["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "lean/*.lean", "crates/*.lean"];
+    let argv = ["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "tools/lean/*.lean", "crates/*.lean"];
     let listed = match run(&argv, root) {
         Ok(ran) if ran.status == 0 => String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SCRIPT, &format!("git ls-files: {e}"))),
         Ok(ran) => fail(SCRIPT, &format!("`{}` exited {}: {}", argv.join(" "), ran.status, ran.err().trim())),
@@ -428,11 +396,11 @@ fn pinned_of(manifest: &str) -> Result<Vec<(Value, Value)>, String> {
 fn manifest_problems(lakefile: &str, manifest: Option<&str>) -> Result<Vec<String>, String> {
     let want = mathlib_rev(lakefile)?;
     if want.is_empty() {
-        return Ok(vec!["lean/analysis/lakefile.toml requires no `mathlib` with a `rev`".to_owned()]);
+        return Ok(vec!["tools/lean/analysis/lakefile.toml requires no `mathlib` with a `rev`".to_owned()]);
     }
     let Some(manifest) = manifest else {
         return Ok(vec![format!(
-            "{MANIFEST} is not checked in: in lean/analysis, with the pinned toolchain, run `lake update` \
+            "{MANIFEST} is not checked in: in tools/lean/analysis, with the pinned toolchain, run `lake update` \
              (it resolves Mathlib and its dependencies and writes the file), then commit it"
         )]);
     };
@@ -444,7 +412,7 @@ fn manifest_problems(lakefile: &str, manifest: Option<&str>) -> Result<Vec<Strin
     if mathlib.and_then(Value::as_str) != Some(want.as_str()) {
         let at = mathlib.map_or_else(|| "None".to_owned(), py_str);
         return Ok(vec![format!(
-            "{MANIFEST} pins mathlib at `{at}` and lakefile.toml at `{want}`: run `lake update` in lean/analysis and commit the manifest"
+            "{MANIFEST} pins mathlib at `{at}` and lakefile.toml at `{want}`: run `lake update` in tools/lean/analysis and commit the manifest"
         )]);
     }
     let mut sorted: Vec<(String, &Value)> = pinned.iter().map(|(name, rev)| (py_str(name), rev)).collect();
@@ -507,16 +475,16 @@ fn page(listed: &Listed, statements: &[(String, String)]) -> String {
         "---".to_owned(),
         "status: current".to_owned(),
         "summary: Every theorem blaze claims is proved in Lean, with its statement as its module states it and its \
-         group (its `row` in lean/theorems.json); generated by scripts/src/bin/lean_gate.rs from lean/theorems.json, and held by the gate to the axioms listed."
+         group (its `row` in tools/lean/theorems.json); generated by scripts/src/bin/lean_gate.rs from tools/lean/theorems.json, and held by the gate to the axioms listed."
             .to_owned(),
         "---".to_owned(),
         "# Proofs".to_owned(),
         String::new(),
-        "<!-- Generated by scripts/src/bin/lean_gate.rs from lean/theorems.json and the Lean sources: edit those, then run `write`. -->"
+        "<!-- Generated by scripts/src/bin/lean_gate.rs from tools/lean/theorems.json and the Lean sources: edit those, then run `write`. -->"
             .to_owned(),
         String::new(),
-        "What blaze has proved in Lean, grouped by each theorem's `row` in lean/theorems.json. The gate".to_owned(),
-        "(`scripts/src/bin/lean_gate.rs`, command `check`) builds `lean/` and `lean/analysis` with the pinned Lean,".to_owned(),
+        "What blaze has proved in Lean, grouped by each theorem's `row` in tools/lean/theorems.json. The gate".to_owned(),
+        "(`scripts/src/bin/lean_gate.rs`, command `check`) builds `tools/lean/` and `tools/lean/analysis` with the pinned Lean,".to_owned(),
         "refuses a `sorry` anywhere, and requires each theorem here to exist and to rest on no axiom but".to_owned(),
         format!("{}. What each proof still trusts is in", axioms.join(", ")),
         "[formal-verification.md](design/formal-verification.md) (\"The trusted base\"). A change to this file".to_owned(),
@@ -564,14 +532,7 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
         }
     }
     for path in lean_sources(root) {
-        wrong.extend(refused_words(p, &path, &text_of(&root.join(&path)), &listed.allow));
-    }
-    for a in &listed.allow {
-        let full = root.join(&a.path);
-        let text = if full.is_file() { text_of(&full) } else { String::new() };
-        if !p.find(&a.word).is_some_and(|find| find.found_in(&without_comments(&text))) {
-            wrong.push(format!("{LIST}: `allow` lets {} say `{}`, which it does not say: remove the entry", a.path, a.word));
-        }
+        wrong.extend(refused_words(p, &path, &text_of(&root.join(&path))));
     }
     let pins: Vec<(&str, String)> =
         PACKAGES.iter().map(|(name, dir, _)| (*name, strip(&text_of(&root.join(dir).join("lean-toolchain"))).to_owned())).collect();
@@ -581,9 +542,9 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
     }
     let manifest = root.join(MANIFEST);
     let manifest = if manifest.is_file() { Some(text_of(&manifest)) } else { None };
-    match manifest_problems(&text_of(&root.join("lean/analysis/lakefile.toml")), manifest.as_deref()) {
+    match manifest_problems(&text_of(&root.join("tools/lean/analysis/lakefile.toml")), manifest.as_deref()) {
         Ok(problems) => wrong.extend(problems),
-        Err(e) => fail(SCRIPT, &format!("lean/analysis/lakefile.toml is not TOML: {e}")),
+        Err(e) => fail(SCRIPT, &format!("tools/lean/analysis/lakefile.toml is not TOML: {e}")),
     }
     (wrong, statements)
 }
@@ -752,7 +713,7 @@ fn table(listed: &Listed, said: &Said) -> String {
     rows.join("\n")
 }
 
-/// Use the explicit absolute path or elan's installation for lean/lean-toolchain.
+/// Use the explicit absolute path or elan's installation for tools/lean/lean-toolchain.
 fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
     if !given.is_empty() {
         if !Path::new(given).is_absolute() {
@@ -760,13 +721,13 @@ fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
         }
         return PathBuf::from(given);
     }
-    let pin = strip(&text_of(&root.join("lean/lean-toolchain"))).to_owned();
+    let pin = strip(&text_of(&root.join("tools/lean/lean-toolchain"))).to_owned();
     let lake = home.join(".elan/toolchains").join(pin.replace('/', "--").replace(':', "---")).join("bin/lake");
     if !lake.is_file() {
         fail(
             SCRIPT,
             &format!(
-                "no `{}` (the toolchain lean/lean-toolchain pins, `{pin}`): install it, or give `lake` by an absolute path",
+                "no `{}` (the toolchain tools/lean/lean-toolchain pins, `{pin}`): install it, or give `lake` by an absolute path",
                 lake.display()
             ),
         );
@@ -881,17 +842,16 @@ fn selftest(p: &Patterns) {
         !code.contains("sorry") && code.contains("def b") && code.matches('\n').count() == 3,
         &format!("comments and strings are blanked: {}", repr_str(&code)),
     );
-    let none: &[Allow] = &[];
     expect(
-        refused_words(p, "A.lean", "theorem t : True := by\n  sorry\n", none).first().is_some_and(|w| w.starts_with("A.lean:2: `sorry`")),
+        refused_words(p, "A.lean", "theorem t : True := by\n  sorry\n").first().is_some_and(|w| w.starts_with("A.lean:2: `sorry`")),
         "a sorry is refused, by line",
     );
     expect(
-        refused_words(p, "A.lean", "-- sorry\n/-- no sorry -/\ntheorem t : True := trivial\n", none).is_empty(),
+        refused_words(p, "A.lean", "-- sorry\n/-- no sorry -/\ntheorem t : True := trivial\n").is_empty(),
         "a sorry in a comment is not one",
     );
     expect(
-        refused_words(p, "A.lean", "theorem sorry_free : True := trivial\ndef x := Foo.sorry'\n", none).is_empty(),
+        refused_words(p, "A.lean", "theorem sorry_free : True := trivial\ndef x := Foo.sorry'\n").is_empty(),
         "a name holding the word is not one",
     );
     for (text, word) in [
@@ -904,18 +864,14 @@ fn selftest(p: &Patterns) {
         ("set_option debug.skipKernelTC true\n", "debug.skipKernelTC"),
     ] {
         expect(
-            refused_words(p, "A.lean", text, none).iter().any(|w| w.contains(&format!("`{word}`"))),
+            refused_words(p, "A.lean", text).iter().any(|w| w.contains(&format!("`{word}`"))),
             &format!("`{word}` is refused in {}", repr_str(text)),
         );
     }
     expect(
-        refused_words(p, "A.lean", "theorem t (h : axiom_free) : True := trivial\n", none).is_empty(),
+        refused_words(p, "A.lean", "theorem t (h : axiom_free) : True := trivial\n").is_empty(),
         "`axiom` inside a line is not a declaration",
     );
-    let allow = [Allow { path: "A.lean".to_owned(), word: "partial def".to_owned() }];
-    expect(refused_words(p, "A.lean", "partial def f : Nat := f\n", &allow).is_empty(), "an allowed word in its file passes");
-    expect(!refused_words(p, "B.lean", "partial def f : Nat := f\n", &allow).is_empty(), "and in no other file");
-
     let text = "namespace Blaze.Mir\n\n/-- Doc. -/\ntheorem run_mono (prog : Program) :\n    ∀ (n k : Nat), run prog (n + k) = r := by\n  intro n\n\n\
                 theorem State.read_write_other (st : State) : a = b := rfl\n\ntheorem run_monotone : True := trivial\n\
                 theorem sound : Rewrite.AllSound where\n  a := b\n";
@@ -940,7 +896,7 @@ fn selftest(p: &Patterns) {
     ];
     let refs: Vec<&Theorem> = theorems.iter().collect();
     let axioms_allowed: Vec<String> = ["propext", "Classical.choice", "Quot.sound"].map(str::to_owned).to_vec();
-    let listed = Listed { axioms: axioms_allowed.clone(), theorems: theorems.to_vec(), allow: Vec::new() };
+    let listed = Listed { axioms: axioms_allowed.clone(), theorems: theorems.to_vec() };
     let file = axioms_file(&refs);
     expect(
         file == "import Blaze.Mir.Opt.Validate\nimport Blaze.Mir.Run\n\n#print axioms Blaze.Mir.run_mono\n#print axioms Blaze.Mir.Opt.validate_sound\n",
@@ -978,9 +934,9 @@ fn selftest(p: &Patterns) {
 
     let both = list_problems(p, &listed);
     expect(both.is_empty(), &repr_strs(&both));
-    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![run_mono.clone(), run_mono.clone()], allow: Vec::new() };
+    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![run_mono.clone(), run_mono.clone()] };
     expect(list_problems(p, &twice).iter().any(|w| w.contains("listed twice")), "a theorem listed twice");
-    let bare = Listed { axioms: Vec::new(), theorems: theorems.to_vec(), allow: Vec::new() };
+    let bare = Listed { axioms: Vec::new(), theorems: theorems.to_vec() };
     expect(list_problems(p, &bare).iter().any(|w| w.contains("`axioms` is empty")), "no allowed axioms is a problem");
 
     let lakefile = "[[require]]\nname = \"mathlib\"\ngit = \"https://x\"\nrev = \"abc\"\n\n[[require]]\nname = \"blaze\"\npath = \"..\"\n";
@@ -1000,11 +956,11 @@ fn selftest(p: &Patterns) {
 
     let text = page(&listed, &[("Blaze.Mir.run_mono".to_owned(), "theorem run_mono : True".to_owned())]);
     expect(
-        text.contains("## V6\n\n**`Blaze.Mir.run_mono`** (`Blaze.Mir.Run`, `lean`): a run that ends")
+        text.contains("## V6\n\n**`Blaze.Mir.run_mono`** (`Blaze.Mir.Run`, `tools/lean`): a run that ends")
             && text.contains("```lean\ntheorem run_mono : True\n```"),
         &text,
     );
-    expect(text.contains("2 theorems: 2 in `lean`, 0 in `lean/analysis`.") && text.contains("-- not found in its module"), &text);
+    expect(text.contains("2 theorems: 2 in `tools/lean`, 0 in `tools/lean/analysis`.") && text.contains("-- not found in its module"), &text);
     let given = input::parse::<Args>(r#"{"command": "check", "packages": ["core"]}"#, SCRIPT);
     let packages: Vec<String> = given.packages.iter().map(|it| repr_str(it)).collect();
     let tuple = if let [one] = packages.as_slice() { format!("({one},)") } else { format!("({})", packages.join(", ")) };

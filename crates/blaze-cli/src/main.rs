@@ -1888,7 +1888,7 @@ fn print_blaze_version_inner(
     policy: Option<crate::code_pool::FailurePolicy>,
 ) -> Result<(), CliError> {
     let ver = BLAZE_VERSION.trim();
-    let tc = include_str!("../../../pins/toolchain").trim();
+    let tc = include_str!("../../../tools/pins/toolchain").trim();
     let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
     let date = option_env!("BLAZE_BUILD_DATE").filter(|s| !s.is_empty());
     let sha = option_env!("BLAZE_GIT_SHA").filter(|s| !s.is_empty());
@@ -2071,7 +2071,7 @@ fn command(
         // Hidden: executes a self-describing JIT-on-call binary produced by default `blaze build`.
         "jit-exec" => jit_exec::command(cx, args, fs, env, host, &clock, rng, out, err, phases, heap),
         "toolchain" => {
-            let tc = include_str!("../../../pins/toolchain").trim();
+            let tc = include_str!("../../../tools/pins/toolchain").trim();
             out.line(cx, format_args!("Rust {tc}"))?;
             Ok(Status::OK)
         }

@@ -200,3 +200,50 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     f.* = out;
     return true;
 }
+
+/// Coalesce fallthroughs exposed by projection inlining and folded checks.
+/// A single predecessor and no phi keep every instruction in original order.
+pub fn joinAdjacent(a: A, f: *Function) !void {
+    const blocks = f.blocks.items;
+    const ids = try a.alloc(u32, blocks.len);
+    defer a.free(ids);
+    const values = try a.alloc(u32, f.insts.len);
+    defer a.free(values);
+    var count: u32 = 0;
+    var next: u32 = 0;
+    for (blocks, 0..) |b, i| {
+        const first = b.inst_start;
+        const last = b.inst_end;
+        const join = i > 0 and b.preds_len == 1 and f.insts.items(.op)[first + 1] != .phi and
+            f.insts.items(.op)[next - 1] == .jump and f.insts.items(.aux)[next - 1] == i;
+        if (join) {
+            next -= 1;
+        } else {
+            blocks[count] = b;
+            blocks[count].inst_start = next;
+            count += 1;
+        }
+        ids[i] = count - 1;
+        for (first + @as(u32, @intFromBool(join))..last) |old| {
+            var x = f.insts.get(old);
+            if (x.op == .block or x.op == .phi) x.aux = ids[i];
+            values[old] = next;
+            f.insts.set(next, x);
+            next += 1;
+        }
+        blocks[count - 1].inst_end = next;
+    }
+    if (count == blocks.len) return;
+    f.insts.len = next;
+    f.blocks.items.len = count;
+    for (f.blocks.items) |b| {
+        var last = f.insts.get(b.inst_end - 1);
+        for (last.targets()) |target| if (target) |id| {
+            id.* = ids[id.*];
+        };
+        f.insts.set(b.inst_end - 1, last);
+    }
+    for (f.phi_incomings.items) |*inc| inc.block = ids[inc.block];
+    @import("remap.zig").values(f, values);
+    try rebuildPreds(a, f);
+}

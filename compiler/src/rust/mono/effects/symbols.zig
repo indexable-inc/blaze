@@ -5,6 +5,7 @@ const S = []const u8;
 /// `abort` ends the program at once, as running out of memory does. `process` is what others can see of it, such as its number.
 pub const Effect = enum(u4) { panics, allocates, blocks, files, network, clock, environment, process, random, abort };
 pub const Set = std.EnumSet(Effect);
+pub const capabilities = [_]Effect{ .files, .network, .clock, .environment, .process, .random };
 /// What it can do, and what nobody can tell from its name.
 pub const Known = struct { yes: Set = .empty, perhaps: Set = .empty };
 

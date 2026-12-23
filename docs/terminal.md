@@ -1,17 +1,17 @@
 ---
 status: current
-summary: "What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built)."
+summary: "What blaze shows while it works: the run line that the older compiler draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built)."
 ---
 # What a build shows
 
-A build's progress is not kept. While it runs, a terminal shows a region that is redrawn; when
-it ends the region is erased and at most one line stays, then the program runs on a clean
-terminal. Diagnostics, failures and warnings of wasted work stay. A pipe gets lines that stay
-and no escape byte. Only the run line is built ([While `run` works](#while-run-works)). The
-region, the `blaze:` lines and the footer below are the design: their sans-IO core
-(blaze-screen's `Screen`, its events, frames, golden and transcript tests) was deleted with no
-caller in 8cf3e99eb2, and the build model it read (`blaze_protocol::now`) in 8048152fab; the
-tree before those commits holds them.
+Of what a running build shows, only the [run line](#while-run-works) is built. The older compiler draws it for
+`blaze --old run`. The native compiler, which serves `blaze run`, has no live line.
+
+The rest is the design. While a build runs, a terminal shows a region that is redrawn. When it ends the region is erased
+and at most one line stays, then the program runs on a clean terminal. Diagnostics, failures and warnings of wasted work
+stay. A pipe gets lines that stay and no escape byte. An earlier core of the region and the footer (blaze-screen's
+`Screen`) was deleted with no caller in 8cf3e99eb2, and the build model it read (`blaze_protocol::now`) in 8048152fab;
+the tree before those commits holds them.
 
 ## On a terminal
 
@@ -92,7 +92,7 @@ backticks, a path from the checkout as a link to its file; without colour (`NO_C
 pipe) code and commands get their backticks back; JSON carries the spans with their roles
 (`{"Code":"hello::add"}`), so an agent parses no prose. The screen's own lines, a build's why
 and blaze's reports are this type. What is not yet: the messages that still format an
-interpolation between backticks by hand, 5,129 in 99 crates as merged on 2026-11-12
+interpolation between backticks by hand, 2,592 in 81 crates
 (`crates/blaze-report/tests/backticks.txt`, a crate a row; its test holds each crate to its
 number, which only goes down).
 
@@ -110,7 +110,7 @@ apart, their glyph and word do, and failure is bold. A command is underlined at 
 
 ## While `run` works
 
-`blaze run` is lazy: it checks, finds the program's crates and starts the program, and each
+The older compiler's `blaze run` is lazy: it checks, finds the program's crates and starts the program, and each
 function is found or built at its first call. On a terminal its error stream shows ONE live line
 while it works, never wrapped and cut to the width less a column:
 
@@ -138,7 +138,7 @@ end on every path out (an error and a panic too). Off a terminal (a pipe, a file
 Built: the run's events (blaze-screen `Step`, to one `Watch` handed in from main.rs: a stage
 begun, a function being answered and how, the program started, a need waited on and answered,
 a line of the command's), the core (`RunStatus`, sans-IO, on the injected clock) and its bytes
-(`encode_status`), and the driver (blaze-cli run_line.rs: a ticker thread on a named signal
+(`encode_status`), and the driver (`crates/blaze-cli-cmd/src/run_line.rs`: a ticker thread on a named signal
 for what time makes due; the command's thread writes the erases at once). `check` and
 `engine-check` can emit the same events; they do not yet. Not built: a program that writes from
 another thread while one of its threads waits on a first call can meet the line; a line the
@@ -211,9 +211,7 @@ blaze: tests ok selected=9 ran=8 passed=8 failed=0 ignored=1 measured=0 filtered
 blaze-screen (`no_std`, allocating nothing) holds the run line's core (`RunStatus` over `Step`
 events, run_line.rs), its bytes (`encode_status`, encode.rs, the only place a frame becomes
 bytes, for one terminal's capabilities), the terminal's capabilities (caps.rs) and the command
-line's text (command.rs). blaze-cli drives the run line (`Watch`, `Step`; run_line.rs). Nothing
+line's text (command.rs). `crates/blaze-cli-cmd` drives the run line (`Watch`, `Step`; run_line.rs). Nothing
 of the terminal reaches a key.
 
-The region's core (`Screen::take(Event)`, `Frame`, the golden renderings and the recorded
-transcripts it was tested on) was deleted with no caller (8cf3e99eb2); a command that draws the
-region builds it again over the engine's events.
+A command that draws the region builds its core again over the engine's events.

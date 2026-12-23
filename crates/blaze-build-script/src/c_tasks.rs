@@ -735,7 +735,7 @@ pub struct Counts {
 /// any object, and a failure is [`TaskError::Assumed`]. An assumed FAILURE cannot be said
 /// today: a check expected to fail on this target is answered success and the discharge
 /// reports the wrong branch as an error; the end state is a pinned answer per (clang, target,
-/// source digest) for compile-only checks, as pins/answers/clang.json holds for flag checks.
+/// source digest) for compile-only checks, as tools/pins/answers/clang.json holds for flag checks.
 #[derive(Debug)]
 pub struct Plan<'a, 'b> {
     /// The demanded archives' objects (the first `planned`), then the assumptions.
@@ -1037,11 +1037,11 @@ fn refused_output(text: &str) -> Option<&str> {
 /// answer for the other until a test holds them equal and the id is shared on purpose.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompilerKind {
-    /// The shelf's pinned `bin/clang-23` (pins/clang.json), run under the hermetic Seatbelt
+    /// The shelf's pinned `bin/clang-23` (tools/pins/clang.json), run under the hermetic Seatbelt
     /// grant the native script runner uses (blaze-proc-macro native_script.rs).
     ShelfClang = 1,
     /// blaze-cfront (c.md D174), the pinned clang's libraries in blaze's helper; not built yet
-    /// (pins/cfront.json has no target).
+    /// (tools/pins/cfront.json has no target).
     Cfront = 2,
 }
 

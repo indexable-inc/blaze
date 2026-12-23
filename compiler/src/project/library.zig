@@ -114,7 +114,7 @@ pub const Library = struct {
             _ = try l.index(a, backing, lanes);
             return l;
         }
-        const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+        const home = @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
         const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("replay.zig").identity(a, io, maker.home));
         var l = try on(a, backing, place, maker, lanes);
         l.triple = o.target;

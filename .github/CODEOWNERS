@@ -7,7 +7,9 @@
 # Tier 0: Trust Root (maximum scrutiny — bootstrap, formal proofs, CI/CD)
 # -----------------------------------------------------------------------------
 /compiler/ @andrewgazelka
-/lean/ @andrewgazelka
+/tools/lean/ @andrewgazelka
+/crates/blaze-core/lean/ @andrewgazelka
+/crates/blaze-std/lean/ @andrewgazelka
 /.github/workflows/ @andrewgazelka
 /.github/actions/ @andrewgazelka
 /.github/scripts/ @andrewgazelka

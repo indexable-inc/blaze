@@ -22,6 +22,11 @@ const Verdict = enum(u8) { pass = 'p', skip = 's', fail = 'f', leak = 'l', logge
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--worker")) return work(init);
+    // A test that needs another process of this program is one that asks for this.
+    for (args[1..]) |arg| if (std.mem.cutPrefix(u8, arg, "--one=")) |name| {
+        for (builtin.test_functions, 0..) |t, i| if (std.mem.endsWith(u8, t.name, name)) return @intFromBool(runOne(init, i) != .pass);
+        return 2;
+    };
     var unmatched = false;
     var filtered = false;
     for (args[1..]) |arg| {

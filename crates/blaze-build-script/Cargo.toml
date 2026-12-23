@@ -44,9 +44,9 @@ blaze-git-fetch = { workspace = true, optional = true }
 blaze-spawn = { workspace = true, optional = true }
 # `lang_features`: what `#![feature(name)]` of a language feature is (probe_ask's decider).
 blaze-surface = { workspace = true, optional = true }
-# The pinned nightly's version answers and the clang pin table (pins/, read at compile time).
+# The pinned nightly's version answers and the clang pin table (tools/pins/, read at compile time).
 blaze-pins = { workspace = true, optional = true }
-# `c_tasks_probe`: pins/answers/clang.json read with the no_std pull reader (no tree built).
+# `c_tasks_probe`: tools/pins/answers/clang.json read with the no_std pull reader (no tree built).
 blaze-json = { workspace = true, optional = true }
 # Hex, its one home: probe subjects, pins, `OUT_DIR` names, refusals' digests.
 blaze-hex.workspace = true

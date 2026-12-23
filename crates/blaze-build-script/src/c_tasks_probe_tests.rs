@@ -204,7 +204,7 @@ fn only_probe_shaped_compiler_spawns_are_probes() {
 #[test]
 fn the_pinned_table_parses() {
     let alloc = blaze_own::testing::heap().alloc();
-    let text = include_str!("../../../pins/answers/clang.json");
+    let text = include_str!("../../../tools/pins/answers/clang.json");
     let table = parse(text, alloc);
     assert!(!table.rows().is_empty());
 }
@@ -215,7 +215,7 @@ fn the_pinned_table_parses() {
 #[test]
 fn the_pinned_table_answers_a_family_probe_in_a_build_folder() {
     let alloc = blaze_own::testing::heap().alloc();
-    let table = parse(include_str!("../../../pins/answers/clang.json"), alloc);
+    let table = parse(include_str!("../../../tools/pins/answers/clang.json"), alloc);
     let pin = crate::toolchain::clang_pin(blaze_pins::CLANG_JSON, "aarch64-apple-darwin").unwrap_or_else(|e| panic!("{e}"));
     let unhex = |text: &str| -> [u8; 32] { blaze_hex::decode_array(text.as_bytes()).required("hex") };
     let detect = unhex("97ca4b021495611e828becea6187add37414186a16dfedd26c2947cbce6e8b2f");
@@ -233,7 +233,7 @@ fn the_pinned_table_answers_a_family_probe_in_a_build_folder() {
 #[test]
 fn the_pinned_table_answers_a_linux_arm64_family_probe() {
     let alloc = blaze_own::testing::heap().alloc();
-    let table = parse(include_str!("../../../pins/answers/clang.json"), alloc);
+    let table = parse(include_str!("../../../tools/pins/answers/clang.json"), alloc);
     let pin = crate::toolchain::clang_pin(blaze_pins::CLANG_JSON, "aarch64-unknown-linux-gnu").unwrap_or_else(|e| panic!("{e}"));
     let unhex = |text: &str| -> [u8; 32] { blaze_hex::decode_array(text.as_bytes()).required("hex") };
     let detect = unhex("97ca4b021495611e828becea6187add37414186a16dfedd26c2947cbce6e8b2f");

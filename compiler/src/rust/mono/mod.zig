@@ -88,6 +88,8 @@ pub const Product = struct {
     /// Code of the program itself or of C runs before or after `main`.
     begins: bool = false,
     chain: u32 = 0,
+    audit_caps: bool = false,
+    capabilities: []const u16 = &.{},
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
     /// The member of an `inline for` that causes the fault.
@@ -1709,8 +1711,8 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.personality);
         const asks = self.mute();
         defer self.asks = asks;
-        // Windows raises structured exceptions, which need funclets in place of pads.
-        if (ssa.convention.host == .win64) return error.GapUnwindRuntime;
+        // Windows raises structured exceptions, for which nothing writes tables yet.
+        if (self.out.target == .win64) return error.GapUnwindRuntime;
         if (self.out.module.personality != null) return;
         const d = self.q.lang(.eh_personality) orelse return;
         const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -1959,6 +1961,7 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         for (self.out.module.functions.items, owners) |*f, d| {
+            try @import("slice_iteration.zig").lower(self, f);
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
         self.out.at = Def.none;

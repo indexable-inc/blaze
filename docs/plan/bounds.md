@@ -10,9 +10,14 @@ from arithmetic: bytes over memory bandwidth, probes times a cache miss, items o
 budget is the bound × 1.1 (a rate: ÷ 1.1). More than 10% off is a bug
 ([plan.md](../plan.md#rules)).
 
+This serves the second half of [the goal](../philosophy.md#the-goal), distance to the best, for
+blaze's own components: it compares with what the hardware allows, not with another tool. The cost is
+one calculation and one benchmark for each bound. Programs that blaze compiles are for the
+[scoreboard](../plan.md#the-scoreboard), which is not built.
+
 A bound counts only when a program measures it. Each is one `bound` block here, with the
-arithmetic in the sentence above it. The old Python reader was removed. The `program` and
-`args` fields below describe proposed benchmark commands.
+arithmetic in the sentence above it. Nothing reads the blocks today. Their `program` and `args`
+fields name proposed benchmark commands.
 
 ## proof
 

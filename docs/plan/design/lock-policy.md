@@ -25,7 +25,7 @@ and what each one in shipped code should become.
    forced by a manifest edit says what moved, and stays minimal: the resolve keeps every
    locked package the manifests still allow, as cargo's does.
 3. **The lock covers everything blaze pins:** the blaze release, the nightly it ships
-   (`pins/toolchain`), every pinned native input's digests (`[workspace.metadata.blaze.native.*]`)
+   (`tools/pins/toolchain`), every pinned native input's digests (`[workspace.metadata.blaze.native.*]`)
    and the index's snapshot time. Pinned inputs that disagree with the lock are a lock change.
 4. **Opt-in strict mode:** `[workspace.metadata.blaze] lock = "required"` refuses locally too.
    blaze's root `Cargo.toml` sets it.
@@ -72,7 +72,7 @@ guessed at):
     newest = "2026-11-04T10:12:00Z"
 
     [native.llvm]
-    pin = "pins/llvm.json"
+    pin = "tools/pins/llvm.json"
 
     [native.llvm.targets]
     aarch64-apple-darwin = "e95fc3b4…"

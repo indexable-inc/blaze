@@ -55,7 +55,7 @@ passes alone. None has been found yet; the outcome comparison below lists any it
 
 ## The rules, ported from rustdoc
 
-From rust-lang/rust master of 2026-11-02 (the pinned nightly's line; `pins/toolchain`); they
+From rust-lang/rust master of 2026-11-02 (the pinned nightly's line; `tools/pins/toolchain`); they
 belong in the front end (`semantics-in-front-end`).
 
 | rule | rustdoc |

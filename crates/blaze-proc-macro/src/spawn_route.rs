@@ -250,7 +250,7 @@ impl core::fmt::Display for NoToolSet {
 /// machine has: the closed list of D192 ("a tool missing from the set is the error a machine
 /// without that tool gives, never a reach to the OS"): a name blaze answers ([`ANSWERED`], the C
 /// toolchain, the deferred native tools) or a program of the pinned base tool set of `host`
-/// (`pins/base-tools.json`: its names, which are pinned while its archive's digest may still be
+/// (`tools/pins/base-tools.json`: its names, which are pinned while its archive's digest may still be
 /// `PENDING`). A path (`./configure`, `/usr/bin/cc`) is not looked up on `PATH`: it is found, and
 /// routed by its last component as before. `false` is what the OS says of a missing program:
 /// `Command::spawn` fails with `io::ErrorKind::NotFound` (not exit 127: that is a shell's

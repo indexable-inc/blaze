@@ -72,7 +72,7 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
     try read(a, q, block, &links);
     var result: ?S = null;
     for (links.items) |link| {
-        const path = if (link.shared()) try installed(a, link.name, link.kind == .framework, target orelse .apple_arm64) orelse continue else link.name;
+        const path = if (link.shared()) try installed(a, link.name, link.kind == .framework, target orelse .apple_arm64) orelse continue else if (link.kind == .@"raw-dylib" and !link.verbatim) try std.mem.concat(a, u8, &.{ link.name, ".dll" }) else link.name;
         // Which of two libraries has a name is known only by reading them.
         result = if (result) |other| try std.mem.join(a, " or ", &.{ std.fs.path.basename(other), std.fs.path.basename(path) }) else path;
     }
@@ -84,6 +84,8 @@ const Link = struct {
     kind: enum { dylib, framework, static, @"raw-dylib" } = .dylib,
     /// The link decides what modifiers mean for the library that it finds.
     plain: bool = true,
+    /// The name is that of the file.
+    verbatim: bool = false,
 
     fn shared(l: Link) bool {
         return l.plain and switch (l.kind) {
@@ -92,6 +94,16 @@ const Link = struct {
         };
     }
 };
+
+/// Names for the C library of Windows, whose parts are all in `ucrtbase.dll`.
+const static_c = std.StaticStringMap(void).initComptime(.{ .{"msvcrt"}, .{"libcmt"}, .{"ucrt"}, .{"libucrt"}, .{"vcruntime"}, .{"libvcruntime"}, .{"legacy_stdio_definitions"} });
+/// Parts of every Windows whose import library has the name of its one file.
+const win32 = std.StaticStringMap(void).initComptime(.{
+    .{"kernel32"}, .{"user32"},   .{"gdi32"},    .{"advapi32"}, .{"shell32"},  .{"ole32"},    .{"oleaut32"}, .{"ntdll"},   .{"ws2_32"},
+    .{"bcrypt"},   .{"ncrypt"},   .{"crypt32"},  .{"secur32"},  .{"userenv"},  .{"dbghelp"},  .{"iphlpapi"}, .{"psapi"},   .{"version"},
+    .{"winmm"},    .{"comctl32"}, .{"comdlg32"}, .{"shlwapi"},  .{"setupapi"}, .{"netapi32"}, .{"powrprof"}, .{"rpcrt4"},  .{"imm32"},
+    .{"uxtheme"},  .{"dwmapi"},   .{"opengl32"}, .{"winhttp"},  .{"wininet"},  .{"pdh"},      .{"mswsock"},  .{"propsys"}, .{"cfgmgr32"},
+});
 
 fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
     for (q.attrs(block)) |place| {
@@ -120,6 +132,7 @@ fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Li
                 link.kind = std.meta.stringToEnum(@TypeOf(link.kind), value) orelse return error.GapLinkedLibrary;
             } else if (std.mem.eql(u8, key, "modifiers") or std.mem.eql(u8, key, "import_name_type")) {
                 link.plain = false;
+                if (key[0] == 'm') link.verbatim = std.mem.find(u8, value, "+verbatim") != null;
             } else if (std.mem.eql(u8, key, "wasm_import_module")) {
                 host = true;
             } else return error.GapLinkedLibrary;
@@ -143,7 +156,12 @@ pub fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target)
             return try std.fmt.allocPrint(a, "/usr/lib/{s}.dylib", .{apple.get(name) orelse return name});
         },
         .aapcs64, .sysv => return if (!framework and own.has(name)) null else name,
-        .win64 => return name,
+        .win64 => {
+            if (framework) return name;
+            if (static_c.has(name)) return null;
+            if (std.mem.eql(u8, name, "synchronization")) return "api-ms-win-core-synch-l1-2-0.dll";
+            return if (win32.has(name)) try std.fmt.allocPrint(a, "{s}.dll", .{name}) else name;
+        },
     }
 }
 

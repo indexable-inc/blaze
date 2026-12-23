@@ -51,7 +51,7 @@ blaze-own = { workspace = true, features = ["std"] }
 # A plain `fn main`'s one frame (memory from the OS), handed down in place of a heap from nowhere.
 blaze-mem.workspace = true
 blaze-lex.workspace = true
-# `reality`: the paths of the pins in a checkout (pins/README.md).
+# `reality`: the paths of the pins in a checkout (tools/pins/README.md).
 blaze-pins.workspace = true
 edition.workspace = true
 # Canonical `.blaze/` checkout and home paths (`smoke`, `homes`).

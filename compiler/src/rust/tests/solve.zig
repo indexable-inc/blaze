@@ -2710,6 +2710,22 @@ test "rust.types.solve text and format call the same non-const function" {
         try std.testing.expectEqual(.not_const, try checkIn(edition, header ++ "format!(\"text\")" ++ tail));
 }
 
+test "rust.body declarative attribute keeps derives and associated functions" {
+    var table: Table = .{
+        .in = .{ .dep = "#![feature(macro_attr)] #[macro_export] macro_rules! w { attr() ($($i:tt)*) => {$($i)*}; }" },
+        .before = "#![feature(macro_attr)] ",
+        .after = " #[lang=\"sized\"] trait Z{} #[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] trait Clone { fn clone(&self)->Self; } #[rustc_builtin_macro] macro Clone($i:item){}",
+    };
+    table.row("fn f(s:&S)->S{s.clone()} #[derive(Clone)] #[dep::w] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] #[derive(Clone)] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[cfg_attr(all(),derive(Clone),dep::w)] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] #[derive(Clone)] #[dep::w] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] struct S;", true);
+    table.row("fn f()->u8{S::g()} struct S; impl S { #[dep::w] fn g()->u8{1} }", null);
+    table.row("fn f<T:A>()->u8{T::g()} trait A { #[dep::w] fn g()->u8; }", null);
+    try table.end();
+}
+
 test "rust.solve try_as_dyn requires an object without projection bounds" {
     var t: Table = .{ .after =
         \\ #[lang="sized"] trait Sized{}
