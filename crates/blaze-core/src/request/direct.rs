@@ -591,12 +591,12 @@ impl<'a> InMemoryDirectFs<'a> {
         while let Some(old) = self.live.pop() {
             old.drop_with(self.alloc);
         }
-        let teardown = self.alloc;
+        let teardown = &self.alloc;
         with alloc = self.alloc {
             self.live.reserve(self.durable.len());
             for entry in self.durable.as_slice() {
                 // Protect the first copy if allocating the second one unwinds.
-                let live = LinearGuard::new(Vec::from_slice(entry.bytes.as_slice()), |v| v.drop_with(teardown));
+                let live = LinearGuard::new(Vec::from_slice(entry.bytes.as_slice()), |v| v.drop_with(*teardown));
                 self.live.push(MemFile {
                     path: entry.path.share(),
                     ino: entry.ino,
@@ -802,10 +802,10 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         // Keep the old snapshot intact until every replacement has been allocated.
         // Roll back only the appended suffix if a reserve or copy fails.
         let before = self.durable.len();
-        let teardown = self.alloc;
+        let teardown = &self.alloc;
         let mut staged = LinearGuard::new(&mut self.durable, |files| {
             for i in (before..files.len()).rev() {
-                files.remove_swap(i).drop_with(teardown);
+                files.remove_swap(i).drop_with(*teardown);
             }
         });
         for entry in self.live.as_slice() {
@@ -829,7 +829,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         let files = LinearGuard::dismiss(staged);
         for i in (0..before).rev() {
             if files.get(i).is_some_and(|d| Self::path_in_dir(&d.path, dir)) {
-                files.remove_swap(i).drop_with(teardown);
+                files.remove_swap(i).drop_with(*teardown);
             }
         }
         Ok(())
