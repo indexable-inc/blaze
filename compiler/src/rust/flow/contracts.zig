@@ -89,10 +89,19 @@ fn bounds(a: A, b: *const h.Body, t: *const Typed, answer: Answer) A.Error![]con
         const lhs = b.exprs[l];
         const rhs = b.exprs[r];
         if (lhs != .unary or lhs.unary.op != .deref or t.resolution[l] != .builtin or
-            rhs != .lit or rhs.lit != .int or t.resolution[r] != .builtin or t.expr_ty[l] != t.expr_ty[r]) continue;
+            t.expr_ty[l] != t.expr_ty[r]) continue;
         const base = b.exprs[@backingInt(lhs.unary.value)];
         if (base != .local or base.local != pat.bind.local) continue;
-        try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
+        if (rhs == .lit and rhs.lit == .int and !rhs.lit.int.negated and t.resolution[r] == .builtin) {
+            try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
+        } else if (rhs == .local and t.expr_ty[r] == ty.Term.usize and t.adjust_at[r] == t.adjust_at[r + 1]) {
+            for (b.params, 0..) |id, position| {
+                const p = b.pats[@backingInt(id)];
+                if (p != .bind or p.bind.local != rhs.local or p.bind.mode.is_mut or p.bind.mode.by_ref) continue;
+                try list.append(a, .{ .op = op, .input = @intCast(position) });
+                break;
+            }
+        }
     }
     return list.items;
 }

@@ -634,11 +634,21 @@ fn Walk(comptime Q: type) type {
             return (try @import("../contracts.zig").ask(w.q, d)).bounds;
         }
 
-        fn returned(w: *W, bounds: []const Bound, to: u32) !void {
+        fn returned(w: *W, bounds: []const Bound, inputs: []const ?Id, to: u32) !void {
             const r = w.typeRange(w.nodes.items[to].ty);
             var lo = r.lo;
             var hi = r.hi;
             for (bounds) |bound| {
+                if (bound.input) |i| {
+                    if (i >= inputs.len) continue;
+                    const before = inputs[i] orelse continue;
+                    const after = w.get(to);
+                    if (bound.op == .ge or bound.op == .gt or bound.op == .eq)
+                        try w.t.apart(&w.now.facts, before, after, if (bound.op == .gt) -1 else 0);
+                    if (bound.op == .le or bound.op == .lt or bound.op == .eq)
+                        try w.t.apart(&w.now.facts, after, before, if (bound.op == .lt) -1 else 0);
+                    continue;
+                }
                 const n: i130 = bound.number;
                 switch (bound.op) {
                     .lt => hi = @min(hi, n - 1),
@@ -699,10 +709,16 @@ fn Walk(comptime Q: type) type {
                 }
                 if (result == null and f.args.len == 0) bounds = try w.postconditions(f.def, c.dest);
             }
+            // Save values, never their places. The destination may itself be an argument.
+            var inputs: [8]?Id = @splat(null);
+            for (bounds) |bound| if (bound.input) |i| {
+                if (i < inputs.len and i < args.len and try w.typeOf(args[i]) == T.usize)
+                    inputs[i] = try w.value(args[i]);
+            };
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;
             const id = result orelse {
-                if (bounds.len != 0) try w.returned(bounds, to);
+                if (bounds.len != 0) try w.returned(bounds, &inputs, to);
                 return;
             };
             w.set(to, id);

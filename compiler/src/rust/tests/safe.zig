@@ -638,6 +638,18 @@ test "rust.safety a function that became unsafe in 2024 is called as before by o
     try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
 }
 
+test "rust.contracts slot transfer requires a proved direction" {
+    const caller =
+        \\fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }
+        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    ;
+    try each(.blaze, &.{
+        .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { n }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out <= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
+    });
+}
+
 test "rust.contracts only a proved return bound removes caller arithmetic checks" {
     const caller =
         \\fn caller(n: u8) -> u8 { small(n) + 1 }
