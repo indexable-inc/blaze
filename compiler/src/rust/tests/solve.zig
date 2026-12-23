@@ -2740,3 +2740,102 @@ test "rust.solve try_as_dyn requires an object without projection bounds" {
     t.items("impl Marker<'static> for u8{}", "E0322");
     try t.end();
 }
+
+test "rust.names found names leave scoped names and pattern bindings alone" {
+    var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = " #[lang=\"sized\"] trait Sized{}" };
+    table.row("fn f()->u8{let n=3u8;n} mod a{pub const n:bool=true;}", null);
+    table.row("fn f(x:u8)->u8{match x{N=>N}} mod a{pub const N:bool=true;}", null);
+    const pair = "mod a{pub fn pick()->u8{1}} mod b{pub fn pick()->bool{false}}";
+    table.row("fn f()->u8{pick()} use a::pick;" ++ pair, null);
+    table.row("fn f()->u8{pick()} use a::*;" ++ pair, null);
+    table.row("fn f()->u8{pick()} fn pick()->u8{0}" ++ pair, null);
+    table.row("fn f()->u8{pick()}" ++ pair, error.NameFault);
+    table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
+    table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
+    table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}}", null);
+    table.row("fn f()->u8{Map::new()} mod a{pub struct Map; impl Map{pub fn new()->u8{1}}}", null);
+    table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}}", null);
+    const missing = "fn f()->u8{pick()} mod a{pub fn pick()->u8{1}}";
+    table.row(missing, null);
+    table.row("fn f()->u8{pikk()} mod a{pub fn pick()->u8{1}}", error.NameFault);
+    for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze }) |edition| {
+        table.in.edition = edition;
+        table.row(missing, error.NameFault);
+    }
+    try table.end();
+}
+
+test "rust.names found methods require an applicable trait and yield to ordinary lookup" {
+    const call = "fn f(x:X)->u8{x.size()} ";
+    const one = "mod a{pub trait Measure{fn size(self)->u8;} impl Measure for crate::X{fn size(self)->u8{1}}}";
+    const other = "mod b{pub trait Count{fn size(self)->bool;} impl Count for crate::X{fn size(self)->bool{false}}}";
+    var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "struct X; #[lang=\"sized\"] trait Sized{}" };
+    table.row(call ++ one, null);
+    table.row(call ++ one ++ "mod b{pub trait Count{fn size(self)->bool;}}", null);
+    table.row(call ++ one ++ other, .ambiguous_method);
+    table.row(call ++ "use a::Measure;" ++ one ++ other, null);
+    table.row(call ++ one ++ other ++ "impl X{fn size(self)->u8{0}}", null);
+    table.row("fn f<T:Measure>(x:T)->u8{x.size()}" ++ one, null);
+    try table.end();
+}
+
+test "rust.names found names consider std and direct dependencies together" {
+    const S = []const u8;
+    const Input = struct {
+        fn read(_: std.mem.Allocator, file: S) !S {
+            if (std.mem.eql(u8, file, "std.rs")) return
+            \\pub mod prelude { pub mod rust_2024 { pub struct Ready; } }
+            \\#[prelude_import] use crate::prelude::rust_2024::*;
+            \\pub mod collections { pub struct HashMap; }
+            ;
+            if (std.mem.eql(u8, file, "a.rs")) return
+            \\pub struct Shared; pub struct Only;
+            \\mod private { pub struct Secret; }
+            \\pub(crate) struct Restricted;
+            \\#[doc(hidden)] pub struct Hidden;
+            \\#[deprecated] pub struct Old;
+            \\#[unstable(feature="future",issue="none")] pub struct Future;
+            ;
+            if (std.mem.eql(u8, file, "b.rs")) return "pub struct Shared; pub struct Ready;";
+            return error.UnexpectedFile;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .file = "std.rs", .name = "std", .id = @fromBackingInt(0), .read = Input.read, .edition = .rust2024 });
+    const left = try rust.names.build(a, .{ .symbols = symbols, .file = "a.rs", .name = "left", .id = @fromBackingInt(1), .read = Input.read, .edition = .rust2024 });
+    const right = try rust.names.build(a, .{ .symbols = symbols, .file = "b.rs", .name = "right", .id = @fromBackingInt(2), .read = Input.read, .edition = .rust2024 });
+    for ([_]*const rust.names.Crate{ &lib, &left, &right }) |c| try std.testing.expectEqual(0, c.faults().len);
+    for ([_]struct { source: S, missing: bool = false, paths: []const S = &.{} }{
+        .{ .source = "fn f(_:Only,_:HashMap,_:Ready){} mod m{pub struct Ready;}" },
+        .{ .source = "fn f(_:Shared){}", .paths = &.{ "left::Shared", "right::Shared" } },
+        .{ .source = "fn f(_:HashMap){} mod m{pub struct HashMap;}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
+        .{ .source = "mod m{pub struct HashMap;} fn f(_:HashMap){}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
+        .{ .source = "fn f(_:HashMap){} struct HashMap;" },
+        .{ .source = "fn f(_:Secret){}", .missing = true },
+        .{ .source = "fn f(_:Restricted){}", .missing = true },
+        .{ .source = "fn f(_:Hidden){}", .missing = true },
+        .{ .source = "fn f(_:Old){}", .missing = true },
+        .{ .source = "fn f(_:Future){}", .missing = true },
+        .{ .source = "#![feature(future)] fn f(_:Future){}" },
+        .{ .source = "fn f(_:collections){}", .missing = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        const root = try rust.names.build(a, .{
+            .symbols = symbols,
+            .file = "main.rs",
+            .name = "sample",
+            .id = @fromBackingInt(3),
+            .read = Input.read,
+            .source = case.source,
+            .edition = .blaze2027,
+            .libraries = &.{&lib},
+            .deps = &.{ .{ .name = "right", .crate = &right }, .{ .name = "left", .crate = &left } },
+        });
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.missing or case.paths.len != 0)), root.faults().len);
+        for (case.paths) |path| try std.testing.expect(std.mem.indexOf(u8, root.faults()[0].text, path) != null);
+    }
+}
