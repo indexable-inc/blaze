@@ -59,6 +59,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Empty effect row | `pure fn(&T) -> U`, also on declarations. A pointer widens to `fn`. Constant reification refused. | syntax, types, instance check | [rust.ext_effects pure pointers check targets and widen only to ordinary pointers](tests/effects.zig) |
 | Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic` | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
+| [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](../project/commands.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Caching | `#[blaze::cache]` | pending | — |
@@ -103,6 +104,16 @@ applicable stages work and link the exact Zig test name to its file.
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
 | Extension crates | `blaze-ext` | retired with the old host, see [history](../../../docs/plan/design/extensions.md) | — |
+
+## Test footprints
+
+Any crate may declare one [fact](effect.zig) with a nonempty reason. The function's own fact takes precedence over the nearest enclosing module's default. Use `ordinary` to restore normal traversal. Without a declaration the compiler follows calls and treats unknown system operations as outside. A false promise can hide a failing test.
+
+- `clock`, `environment`, `files`, `random`, `thread` and `process` require another run. So do `file_time`, `inode`, `descriptor` and `other_metadata`, which explain why a file record is insufficient.
+- `world_clock`, `world_environment`, `world_files`, `world_random` and `scheduled` promise the harness controls or records every observation and change behind the call. The implementation still counts towards the key. Declaring a fact does not install a virtual clock, record a file or schedule a thread.
+- `hooks` changes panic handling for all tests. `sets` writes the environment. Outside the test world that can affect every `traces` call, which relies on backtraces being disabled.
+- `hidden` promises a passing test cannot observe the implementation, including through shared state. Arguments still count. `location` makes source positions observable. `instruction` vouches for direct machine helpers without relocations being deterministic.
+- A `settled` static has its final value before tests start. A `compares` function only compares addresses of `sentinel` statics. Other users of the same static still share its contents.
 
 ## Limits of row shorthand
 
