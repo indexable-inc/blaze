@@ -22,6 +22,7 @@ pub const Error = A.Error || error{
     CoroutineFunction,
     BodyDepth,
     BodyTooLarge,
+    DuplicateRecordField,
     UnresolvedPath,
     /// The names step already refused it.
     RefusedName,
@@ -497,6 +498,44 @@ fn Builder(comptime Names: type) type {
             }
             return .{ .start = start, .len = @intCast(nodes.len) };
         }
+        // Children are indexed in layout order. A second row gives their
+        // positions in source order so evaluating a literal preserves effects.
+        fn namedTuple(b: *B, comptime T: type, nodes: []const I, context: if (T == P) Pattern else void) Error!h.Range(T) {
+            const Entry = struct {
+                name: []const u8,
+                child: u32,
+                written: usize,
+
+                fn before(_: void, left: @This(), right: @This()) bool {
+                    return std.mem.lessThan(u8, left.name, right.name);
+                }
+            };
+            const entries = try b.a.alloc(Entry, nodes.len);
+            defer b.a.free(entries);
+            for (nodes, entries, 0..) |n, *entry, i| {
+                const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
+                const child = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
+                entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(child), .written = i };
+            }
+            std.mem.sort(Entry, entries, {}, Entry.before);
+            const len: u32 = @intCast(entries.len);
+            const start = try reserve(u32, b.a, &b.words, len);
+            const order = if (T == E) try reserve(u32, b.a, &b.words, len) else 0;
+            var labels: List(u8) = .empty;
+            defer labels.deinit(b.a);
+            try labels.append(b.a, ',');
+            for (entries, 0..) |entry, i| {
+                if (i != 0) {
+                    if (std.mem.eql(u8, entries[i - 1].name, entry.name)) return error.DuplicateRecordField;
+                    try labels.append(b.a, ',');
+                }
+                try labels.appendSlice(b.a, entry.name);
+                b.words.items[start + i] = entry.child;
+                if (T == E) b.words.items[order + entry.written] = @intCast(i);
+            }
+            return .{ .start = start, .len = len, .labels = try b.symbols.intern(labels.items) };
+        }
+
         fn endpoint(b: *B, i: I) Error!h.Opt(E) {
             if (i == .none) return .none;
             return .of(switch (b.tree().get(i)) {
@@ -550,6 +589,10 @@ fn Builder(comptime Names: type) type {
                 .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, context), .cond = try b.expression(x.cond, true) } },
                 .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, context) } },
                 .pat_struct => |x| blk: {
+                    if (x.path == .none) {
+                        if (x.rest == .yes) return error.PatternSyntax;
+                        break :blk .{ .tuple = try b.namedTuple(P, try b.active(x.fields), context) };
+                    }
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
@@ -885,6 +928,10 @@ fn Builder(comptime Names: type) type {
                 .expr_array => |x| .{ .array = try b.sequence(E, x.elems, null) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
+                    if (x.path == .none) {
+                        if (x.rest == .yes or x.base != .none) return error.ExpressionSyntax;
+                        break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}) };
+                    }
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldInit, b.a, &b.fields, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
