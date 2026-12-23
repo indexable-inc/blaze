@@ -276,7 +276,13 @@ pub const JitArena = struct {
         }
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
-        const found = if (comptime builtin.os.tag == .windows) importSymbol(import, c_name.ptr) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
+        const found = if (comptime builtin.os.tag == .windows) importSymbol(import, c_name.ptr) else blk: {
+            // Darwin's RTLD_MAIN_ONLY matches the image's main executable ordinal.
+            const handle: ?*anyopaque = if (import.fromHost())
+                @ptrFromInt(@as(usize, @bitCast(@as(isize, -5))))
+            else if (import.library) |path| try openLibrary(allocator, path) else rtld_default;
+            break :blk os_fast.dlsym(handle, c_name.ptr);
+        };
         const address = found orelse {
             if (import.weak) return 0;
             if (builtin.is_test) std.debug.print("unresolved JIT symbol {s}\n", .{name});

@@ -72,6 +72,10 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
     try read(a, q, block, &links);
     var result: ?S = null;
     for (links.items) |link| {
+        if (link.kind == .host) {
+            if (links.items.len != 1 or (target != null and target.? != .apple_arm64)) return error.GapLinkedLibrary;
+            return Import.host_path;
+        }
         const path = if (link.shared()) try installed(a, link.name, link.kind == .framework, target orelse .apple_arm64) orelse continue else if (link.kind == .@"raw-dylib" and !link.verbatim) try std.mem.concat(a, u8, &.{ link.name, ".dll" }) else link.name;
         // Which of two libraries has a name is known only by reading them.
         result = if (result) |other| try std.mem.join(a, " or ", &.{ std.fs.path.basename(other), std.fs.path.basename(path) }) else path;
@@ -81,7 +85,7 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
 
 const Link = struct {
     name: S,
-    kind: enum { dylib, framework, static, @"raw-dylib" } = .dylib,
+    kind: enum { dylib, framework, static, @"raw-dylib", host } = .dylib,
     /// The link decides what modifiers mean for the library that it finds.
     plain: bool = true,
     /// The name is that of the file.
@@ -90,7 +94,7 @@ const Link = struct {
     fn shared(l: Link) bool {
         return l.plain and switch (l.kind) {
             .dylib, .framework => true,
-            .static, .@"raw-dylib" => false,
+            .static, .@"raw-dylib", .host => false,
         };
     }
 };
@@ -137,6 +141,11 @@ fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Li
                 host = true;
             } else return error.GapLinkedLibrary;
             if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
+        }
+        if (link.kind == .host) {
+            if (name != null or !link.plain or host) return error.GapLinkedLibrary;
+            try out.append(a, link);
+            continue;
         }
         // Its module is the host's, and it means nothing to a machine.
         if (host and name == null) continue;
