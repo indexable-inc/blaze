@@ -634,7 +634,7 @@ test "native FP register bank chains conversions, arithmetic, compare and reinte
         const sum = try b.fadd(prod, diff);
         const bits = try b.reinterpret(sum, .u64);
         const one_bits: u64 = if (T == f32) @as(u32, @bitCast(@as(f32, 1.0))) else @bitCast(@as(f64, 1.0));
-        const one = try b.constU64(one_bits);
+        const one = try b.constTyped(if (T == f32) .f32 else .f64, one_bits);
         try b.branch(try b.cmp(.fcmp_lt, prod, one), hi, lo);
         b.switchToBlock(hi);
         try b.ret(bits);
@@ -683,7 +683,7 @@ test "native FP register bank uses v16..v31 beyond six simultaneous values and e
     b.switchToBlock(try b.createBlock());
     const x = try b.convertFloat(try b.param(0), .f64, false);
     const y = try b.convertFloat(try b.param(1), .f64, false);
-    const half = try b.constU64(@bitCast(@as(f64, 0.5)));
+    const half = try b.constTyped(.f64, @bitCast(@as(f64, 0.5)));
     var vals: [10]ssa.ValueId = undefined;
     for (&vals) |*v| v.* = try b.fmul(x, y);
     var acc = try b.fadd(vals[0], half);

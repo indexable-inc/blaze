@@ -293,35 +293,34 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .cmp_le,
                 .cmp_ult,
                 .cmp_ule,
-                .fadd,
-                .fsub,
-                .fmul,
-                .fdiv,
-                .fcmp_eq,
-                .fcmp_ne,
-                .fcmp_lt,
-                .fcmp_le,
                 => {
                     if (reachable) {
                         try uses.operands(i, b_idx);
-                        const left = tys[lhss[i]];
-                        const right = tys[rhss[i]];
-                        const fp = switch (op) {
-                            .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
-                            else => false,
-                        };
-                        if (fp and left.isFloat()) {
-                            if (left != right or (!op.isCompare() and ty != left)) return error.TypeMismatch;
-                        } else if (!left.isIntOrPtr() or !right.isIntOrPtr()) return error.TypeMismatch;
+                        if (!tys[lhss[i]].isIntOrPtr() or !tys[rhss[i]].isIntOrPtr()) return error.TypeMismatch;
                     }
                     if (op == .smulh and ty != .u64) return error.TypeMismatch;
                     if (op.isCompare() and ty != .i1) return error.TypeMismatch;
                 },
+                .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
+                    if (reachable) try uses.operands(i, b_idx);
+                    if (lhss[i] >= tys.len or rhss[i] >= tys.len) return error.OperandOutOfBounds;
+                    const left = tys[lhss[i]];
+                    if (!left.isFloat() or left != tys[rhss[i]]) return error.TypeMismatch;
+                    if (ty != (if (op.isCompare()) IrType.i1 else left)) return error.TypeMismatch;
+                },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        if (!tys[lhss[i]].isIntOrPtr() and !tys[lhss[i]].isFloat()) return error.TypeMismatch;
-                    }
+                    if (reachable) try uses.check(i, b_idx, lhss[i]);
+                    if (lhss[i] >= tys.len) return error.OperandOutOfBounds;
+                    const src = tys[lhss[i]];
+                    const valid = switch (op) {
+                        .reinterpret => (src.isIntOrPtr() or src.isFloat()) and (ty.isIntOrPtr() or ty.isFloat()),
+                        .float_resize => src != ty and (src == .u16 or src.isFloat()) and (ty == .u16 or ty.isFloat()),
+                        .fneg, .fsqrt => src.isFloat() and ty == src,
+                        .u64_to_f64, .i64_to_f64 => src.isInt() and ty.isFloat(),
+                        .f64_to_u64, .f64_to_i64 => src == .f64 and ty == .u64,
+                        else => unreachable,
+                    };
+                    if (!valid) return error.TypeMismatch;
                 },
                 .select, .memchr => {
                     if (reachable) {
@@ -531,4 +530,40 @@ test "phi coverage validates both CFG directions before dominance" {
     try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
     f.blocks.items[exit].preds_len = 0;
     try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
+}
+
+test "float SSA rejects word arithmetic, mixed widths and untyped conversions" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "typed", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const word = try b.param(0);
+    try t.expectError(error.TypeMismatch, b.fneg(word));
+    const x = try b.convertFloat(word, .f32, false);
+    const y = try b.fneg(x);
+    const sum = try b.fadd(x, y);
+    _ = try b.cmp(.fcmp_lt, x, sum);
+    try b.ret(try b.convertFloat(sum, .u64, true));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    const ids = f.insts.items(.lhs);
+    const types = f.insts.items(.ty);
+    const cast = std.mem.findScalar(Op, ops, .f64_to_i64).?;
+    try t.expectEqual(Op.float_resize, ops[ids[cast]]);
+    const single = ids[ids[cast]];
+    const param = std.mem.findScalar(Op, ops, .param).?;
+    for ([_]Op{ .u64_to_f64, .fneg, .fadd, .fcmp_lt, .float_resize, .f64_to_i64 }) |op| {
+        const i = std.mem.findScalar(Op, ops, op).?;
+        const orig = f.insts.get(i);
+        types[i] = if (orig.ty == .u64) .f64 else .u64;
+        try t.expectError(error.TypeMismatch, validateFunc(a, &f, null));
+        types[i] = orig.ty;
+        if (op == .u64_to_f64) continue;
+        ids[i] = if (op == .f64_to_i64) single else @intCast(param);
+        try t.expectError(error.TypeMismatch, validateFunc(a, &f, null));
+        ids[i] = orig.lhs;
+    }
 }

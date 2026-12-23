@@ -166,7 +166,7 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         if (inst.lhs >= plan.base or inst.rhs >= plan.base) continue;
         const is_float_op = op == .fmul or op == .fdiv or op == .fadd;
         if (is_float_op) {
-            if (inst.ty != .f64 and inst.ty != .f32 and inst.ty != .u64) continue;
+            if (!inst.ty.isFloat()) continue;
         } else {
             if (inst.ty != .u64 and inst.ty != .u32) continue;
         }
@@ -213,10 +213,11 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var b = try ssa.SsaBuilder.init(a, "strength", &.{.u64}, .u64);
+    const ty: ssa.IrType = if (op == .fmul or op == .fdiv) .f64 else .u64;
+    var b = try ssa.SsaBuilder.init(a, "strength", &.{ty}, ty);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    try b.ret(try b.binop(op, .u64, try b.param(0), try b.constU64(c)));
+    try b.ret(try b.binop(op, ty, try b.param(0), try b.constTyped(ty, c)));
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(1, try run(a, &f, arena.allocator()));
@@ -272,16 +273,16 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var b = try ssa.SsaBuilder.init(a, "strict", &.{.u64}, .u64);
+    var b = try ssa.SsaBuilder.init(a, "strict", &.{.u64}, .f64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     const x = try b.param(0);
     const zero = try b.constU64(0);
     const quotient = try b.udiv(x, zero);
     const exceptional = try b.sdiv(quotient, try b.constU64(std.math.maxInt(u64)));
-    const raw = try b.fmul(exceptional, try b.constU64(0x3ff0000000000000));
-    const sum = try b.fadd(raw, zero);
-    try b.ret(try b.fdiv(sum, try b.constU64(0x4008000000000000)));
+    const raw = try b.fmul(try b.reinterpret(exceptional, .f64), try b.constTyped(.f64, 0x3ff0000000000000));
+    const sum = try b.fadd(raw, try b.constTyped(.f64, 0));
+    try b.ret(try b.fdiv(sum, try b.constTyped(.f64, 0x4008000000000000)));
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(0, try run(a, &f, arena.allocator()));
