@@ -461,6 +461,7 @@ const Analysis = struct {
                 if (v.with) |with| if (owed != null) switch (with) {
                     .ambiguous => self.owe(.linear_context),
                     .brand => return error.GapTeardownBrand,
+                    .glue => return error.GapTeardownGlue,
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
                         if (self.divided(v.place) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
@@ -470,7 +471,7 @@ const Analysis = struct {
                 // What a place behind a reference or an index loses, the assignment after it puts back.
                 if (self.part(v.place) != null) try self.consume(v.place);
                 // An end of what is owed nowhere runs nothing, so nothing unwinds.
-                if (v.with == null or owed != null) try self.unwind(v.unwind);
+                if (v.with == null or v.with.? == .glue or owed != null) try self.unwind(v.unwind);
                 try self.follow(v.target);
             },
             .assert => |v| {

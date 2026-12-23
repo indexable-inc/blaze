@@ -16,7 +16,7 @@ const Shapes = @import("check/shapes.zig").Shapes;
 /// How one binding type provides the context of one value type.
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
 const Key = struct { value: Ty, binding: Ty };
-const Choice = union(enum) { ambiguous, brand, call: Way };
+const Choice = union(enum) { ambiguous, brand, glue, call: Way };
 pub const Ways = IdMap(Key, Choice);
 
 /// Each type with an impl meets each distinct binding type of the body once.
@@ -59,6 +59,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             var found: ?Way = null;
             var several = false;
             var brand = false;
+            var glue = false;
             for (ways[0..n]) |*way| {
                 const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
                 const chosen = try solver.selectImpl(tr, args) orelse continue;
@@ -66,6 +67,10 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 // An erased context matches `&'static C`, which no binding is known to hold.
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
+                if (behavior.get(value) != .move) {
+                    glue = true;
+                    break;
+                }
                 // A by-value Context<'a> accepted for every 'a needs no comparison
                 // with a loan of the value. The binding is read at the drop.
                 const context_args = if (wanted == .adt) ts.items(wanted.adt.args) else &.{};
@@ -84,7 +89,6 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                     if (ts.flags(t).has_region) brand = true;
                 }
                 if (brand) break;
-                if (behavior.get(value) != .move) return error.GapTeardownGlue;
                 if (method == null) {
                     const items = (try q.trait(tr)).items;
                     if (items.len != 1 or q.kind(items[0]) != .assoc_fn) return error.GapTeardownTrait;
@@ -96,7 +100,9 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 if (found != null) several = true;
                 found = way.*;
             }
-            if (brand) {
+            if (glue) {
+                slot.value_ptr.* = .glue;
+            } else if (brand) {
                 slot.value_ptr.* = .brand;
             } else if (found) |way| {
                 slot.value_ptr.* = if (several) .ambiguous else .{ .call = way };
@@ -162,6 +168,10 @@ fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
     if (info.name == .empty) return false;
     const way = switch (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) {
         .ambiguous => return true,
+        .glue => {
+            out.* = .glue;
+            return false;
+        },
         .brand => {
             out.* = .brand;
             return false;
@@ -182,6 +192,10 @@ pub fn settle(a: A, b: *const g.Body, reached: []const bool) !g.Body {
     const blocks = try a.dupe(g.BlockInfo, b.blocks);
     for (blocks, reached) |*block, live| {
         if (block.terminator != .drop or block.terminator.drop.with == null or live) continue;
+        if (block.terminator.drop.with.? == .glue) {
+            block.terminator.drop.with = null;
+            continue;
+        }
         const target = block.terminator.drop.target;
         block.terminator = .{ .goto = target };
     }
@@ -338,6 +352,9 @@ test "rust.flow calls that agree about contextual ends share a cleanup" {
     try t.expectEqual(8, out.len);
     for ([_]u32{ 4, 7, 4 }, out[0..3]) |want, b| try t.expectEqual(at(want), unwindOf(b.terminator).?);
     try t.expectEqual(at(5), out[7].terminator.drop.target);
+    blocks[4].terminator.drop.with = .glue;
+    const ordinary = try settle(arena.allocator(), &body, &@as([7]bool, @splat(false)));
+    try t.expect(ordinary.blocks[4].terminator == .drop and ordinary.blocks[4].terminator.drop.with == null);
     blocks[4].terminator.drop.with = null;
     try t.expectEqual(null, try Ends.init(arena.allocator(), &body));
 }

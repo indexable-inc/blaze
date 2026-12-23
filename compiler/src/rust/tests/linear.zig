@@ -146,6 +146,8 @@ const teardowns = [_]Case{
     .{ null, "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) { m.end(d); }", "0" },
     .{ null, "struct Cx<'a>(&'a i32); impl<'a> Duplicable for Cx<'a> {} #[blaze::linear] struct Mem(i32); impl<'a> With<Cx<'a>> for Mem { fn end(self, _d: Cx<'a>) { let Mem(_) = self; } } fn f(d: Cx<'_>, m: Mem) {}", "0" },
     .{ "borrowed_assign", "struct Cx<'a>(&'a i32); impl<'a> Duplicable for Cx<'a> {} #[blaze::linear] struct Mem(i32); impl<'a> With<Cx<'a>> for Mem { fn end(self, d: Cx<'a>) { let Mem(_) = self; let _ = *d.0; } }", "let mut n = 1; let d = Cx(&n); let _m = Mem(2); n = 2; n" },
+    .{ null, "impl With<&Heap> for Guard { fn end(self, _: &Heap) { close(self); } } fn f(h: &Heap, g: Guard) { close(g); }", "0" },
+    .{ "GapTeardownGlue", "impl With<&Heap> for Guard { fn end(self, _: &Heap) { close(self); } } fn f(h: &Heap, g: Guard) {}", "0" },
     .{ "GapTeardownBrand", "struct Cx<'a>(&'a i32); impl<'a> Duplicable for Cx<'a> {} #[blaze::linear] struct Mem(i32); impl With<Cx<'static>> for Mem { fn end(self, _d: Cx<'static>) { let Mem(_) = self; } } fn f(d: Cx<'_>, m: Mem) {}", "0" },
     .{ "GapTeardownBrand", "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
     .{ "GapTeardownBrand", "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } fn f<'a, 'b>(p: &mut Pool<&'a i32>, o: Own<&'b i32>) {}", "0" },
