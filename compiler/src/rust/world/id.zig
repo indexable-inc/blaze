@@ -56,7 +56,7 @@ pub const Ids = struct {
         const c = s.of.home(d);
         const parent = c.column(d, .parent);
         if (parent == Def.none) {
-            const name = if (d.owner() == s.of.options.id) "crate" else c.text(c.column(d, .name));
+            const name = if (d.owner() == s.of.options.id) "crate" else try s.external(c, d);
             try s.known.put(s.a, d, name);
             return name;
         }
@@ -73,6 +73,19 @@ pub const Ids = struct {
             try s.known.put(s.a, x.def, if (n == 1) try std.fmt.allocPrint(s.a, "{s}::{s}", .{ above, x.name }) else try std.fmt.allocPrint(s.a, "{s}::{s}#{d}", .{ above, x.name, n }));
         }
         return s.known.get(d).?;
+    }
+
+    // Two versions of a dependency can have the same crate name. Count in
+    // session order, independent of which body names either version first.
+    fn external(s: *Ids, c: *const Crate, d: Def) A.Error!S {
+        const name = c.text(c.column(d, .name));
+        var n: usize = if (std.mem.eql(u8, name, "crate")) 2 else 1;
+        for (s.of.foreign.items[0..d.crate]) |slot| {
+            const other = slot orelse continue;
+            const root = other.rootModule() orelse continue;
+            if (std.mem.eql(u8, name, other.text(other.column(root, .name)))) n += 1;
+        }
+        return if (n == 1) name else std.fmt.allocPrint(s.a, "{s}#{d}", .{ name, n });
     }
 
     const Named = struct {
