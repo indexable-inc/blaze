@@ -56,3 +56,24 @@ recovery after errors. The lower-level store simulation covers cuts
 between individual filesystem effects. The reader test keeps an old
 snapshot while another handle publishes. The writer model serializes
 200 competing submissions with a common read.
+
+## [Session calls and costs](calls.md)
+
+For one identity use `disk::index` then `Index::get`. The first reads a
+header after the branch root. The second takes one compressed radix path
+then decodes the value (one tree plus mode and optionally place). A full
+snapshot scans the index. Comparing a stale nonempty base additionally
+walks only the intervening log to detect even writes that changed back.
+
+Simulated object reads for identity zero after sequential puts starting at
+zero. The fixed workload wraps at 64 keys. The growing one never wraps.
+These are model counts, excluding value decoding, with no disk timings.
+The Mac model path-copied the tree and checked an old snapshot at each
+sample. `measure::simulate` reproduces the left spine counts from the
+split points without allocating the rest of the tree.
+
+| Changes | Open including root | Index pages, fixed | Index pages, growing |
+|---:|---:|---:|---:|
+| 100 | 2 | 7 | 8 |
+| 10,000 | 2 | 7 | 15 |
+| 1,000,000 | 2 | 7 | 21 |
