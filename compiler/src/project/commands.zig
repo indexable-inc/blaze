@@ -91,7 +91,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+const How = struct { rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
 
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
 /// that.
@@ -209,7 +209,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .features = how.features, .all_features = how.all_features };
+    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -565,6 +565,7 @@ pub const BuildOptions = struct {
     rows: ?*Rows = null,
     /// This process builds more after this, as a session does. The next library needs the address of this one.
     stays: bool = false,
+    single_package: bool = false,
     dir: S = ".",
     bin: ?S = null,
     output: ?S = null,
@@ -581,8 +582,12 @@ pub const BuildOptions = struct {
 
     /// Null when the words do not fit.
     pub fn parse(args: []const S) ?BuildOptions {
+        return parseArgs(args, true);
+    }
+
+    fn parseArgs(args: []const S, allow_dir: bool) ?BuildOptions {
         var o: BuildOptions = .{};
-        var given = false;
+        var given = !allow_dir;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
@@ -634,6 +639,7 @@ pub const RunOptions = struct {
     /// Use the same read-only defaults as a fetched package for generated code.
     restricted: bool = false,
     build: BuildOptions,
+    member: ?S = null,
     net: bool = false,
     read: []const S = &.{},
     write: []const S = &.{},
@@ -644,8 +650,16 @@ pub const RunOptions = struct {
         var read: std.ArrayList(S) = .empty;
         var write: std.ArrayList(S) = .empty;
         var net = false;
+        var member: ?S = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "-p") or std.mem.eql(u8, args[i], "--package")) {
+                i += 1;
+                if (i == args.len or member != null or args[i].len == 0 or args[i][0] == '-') return null;
+                for (args[i]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+                member = args[i];
+                continue;
+            }
             if (!std.mem.eql(u8, args[i], "--grant")) {
                 try rest.append(a, args[i]);
                 continue;
@@ -655,9 +669,24 @@ pub const RunOptions = struct {
             const what = args[i];
             if (std.mem.eql(u8, what, "net")) net = true else if (std.mem.cutPrefix(u8, what, "fs=ro:")) |p| try read.append(a, p) else if (std.mem.cutPrefix(u8, what, "fs=rw:")) |p| try write.append(a, p) else return null;
         }
-        return .{ .build = BuildOptions.parse(rest.items) orelse return null, .net = net, .read = read.items, .write = write.items };
+        return .{ .build = BuildOptions.parseArgs(rest.items, member == null) orelse return null, .member = member, .net = net, .read = read.items, .write = write.items };
     }
 };
+
+fn memberDir(a: A, io: Io, dir: S, name: S, w: *Io.Writer) !?S {
+    const workspace = try @import("../rust/package/workspace.zig").readSelected(a, io, dir, .all);
+    var found: ?S = null;
+    for (workspace.roots) |member| {
+        if (!std.mem.eql(u8, member.name, name)) continue;
+        if (found) |other| {
+            try w.print("ambiguous workspace package `{s}`: {s} and {s}\n", .{ name, other, member.dir });
+            return null;
+        }
+        found = member.dir;
+    }
+    if (found == null) try w.print("no package named `{s}` in this workspace\n", .{name});
+    return found;
+}
 
 /// Puts the folder of a package of GitHub in the place of its name. True when it was one.
 fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
@@ -683,6 +712,13 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     var o = given.build;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
+    if (given.member) |name| {
+        o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
+            try notDone(a, w, "read", o.dir, err);
+            return 2;
+        }) orelse return 1;
+        o.single_package = true;
+    }
     const others = (try fetched(a, io, &o, w)) or given.restricted;
     const lease = try pool.acquirePool(io, try threads());
     // `keep` uses it too.
@@ -832,10 +868,10 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{t} {} {} {} {s} {s}", .{ target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
+    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{s}{t} {} {} {} {s} {s}", .{ if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     const from: From = if (lib == null and o.output == null) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
         try notDone(a, w, "built", o.dir, err);
@@ -1247,6 +1283,55 @@ test "rust.check the words of run: grants beside those of a build" {
     try t.expectEqualStrings("x", o.read[0]);
     try t.expectEqualStrings("y", o.write[0]);
     for ([_][]const S{ &.{"--grant"}, &.{ "--grant", "all" }, &.{"--quiet"} }) |bad| try t.expectEqual(null, try RunOptions.parse(a, bad));
+}
+
+test "rust.check run selects one workspace member, with grants and an optional bin" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{ "-p", "--package" }) |flag| {
+        const o = (try RunOptions.parse(a, &.{ "--bin", "example", flag, "app-one", "--grant", "net" })).?;
+        try t.expectEqualStrings("app-one", o.member.?);
+        try t.expectEqualStrings("example", o.build.bin.?);
+        try t.expectEqualStrings(".", o.build.dir);
+        try t.expect(o.net);
+    }
+    for ([_][]const S{
+        &.{"-p"},                                &.{ "-p", "" },         &.{ "--package", "--bin" },   &.{ "-p", "app", "-p", "app" },
+        &.{ "-p", "app", "--package", "other" }, &.{ "-p", "app", "." }, &.{ "dir", "-p", "app" },     &.{ "-p", "app@1" },
+        &.{ "-p", "app*" },                      &.{ "-p", "../app" },   &.{ "-p", "app", "--quiet" },
+    }) |bad| try t.expectEqual(null, try RunOptions.parse(a, bad));
+}
+
+test "rust.check run finds non-default members by package name and refuses ambiguous names" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const workspace = @import("../rust/package/workspace.zig");
+    const manifest = "[package]\nname='{s}'\nversion='1.0.0'\n";
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='root'\nversion='1.0.0'\n[workspace]\nmembers=['one','two']\ndefault-members=['one']\n" });
+    for ([_]S{ "one", "two" }, [_]S{ "alpha", "beta" }) |dir, name| {
+        try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ dir, "src" }));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "src/main.rs" }), .data = "" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "Cargo.toml" }), .data = try std.fmt.allocPrint(a, manifest, .{name}) });
+    }
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const one = try tmp.dir.realPathFileAlloc(t.io, "one", a);
+    const two = try tmp.dir.realPathFileAlloc(t.io, "two", a);
+    var out: Io.Writer.Allocating = .init(a);
+    try t.expectEqualStrings("alpha", (try workspace.read(a, t.io, root)).roots[0].name);
+    try t.expectEqualStrings(two, (try memberDir(a, t.io, one, "beta", &out.writer)).?);
+    try t.expectEqualStrings(root, (try memberDir(a, t.io, root, "root", &out.writer)).?);
+    try t.expectEqualStrings("root", (try workspace.readSelected(a, t.io, root, .single)).roots[0].name);
+    try t.expect(try memberDir(a, t.io, root, "two", &out.writer) == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "two/Cargo.toml", .data = try std.fmt.allocPrint(a, manifest, .{"alpha"}) });
+    try t.expect(try memberDir(a, t.io, root, "alpha", &out.writer) == null);
 }
 
 test "rust.check a test starts its package's programs, and they are as confined as it is" {
