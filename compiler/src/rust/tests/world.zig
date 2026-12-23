@@ -223,6 +223,29 @@ test "rust.world a statement that cfg turned off is named as unread, and so are 
     }
 }
 
+test "rust.world an item that cfg turned off after a macro gave it is named as unread" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\macro_rules! some { ($($x:item)*) => { $(#[cfg(nothing)] $x)* } }
+        \\macro_rules! one { ($n:ident, $t:ty, $b:block) => { #[cfg(nothing)] fn $n() -> $t { Gone.f() } #[cfg(not(nothing))] fn $n() -> i32 $b } }
+        \\some! { fn lost(x: A) -> i32 { x.count() } struct T; }
+        \\one!(kept, Never<u8>, { run() });
+        \\fn run() -> i32 { 1 }
+    );
+    const unread = r.lines[r.lines.len - 1].object.get("unread").?.array.items;
+    for ([_]S{ "fn lost(x: A) -> i32 { x.count() }", "struct T;" }) |want| for (unread) |x| {
+        if (x.object.get("span")) |at| if (at == .array and std.mem.eql(u8, want, r.cut(at))) break;
+    } else return error.NotNamed;
+    var off: usize = 0;
+    for (r.lines) |line| if (line.object.get("refs")) |refs| for (refs.array.items) |x| if (std.mem.eql(u8, x.array.items[2].string, "unresolved")) {
+        try std.testing.expect(!std.mem.eql(u8, x.array.items[3].string, "needs types"));
+        if (std.mem.eql(u8, x.array.items[3].string, "cfg off")) off += 1;
+    };
+    try std.testing.expectEqual(2, off);
+}
+
 test "rust.world memory that runs out ends the program, which is not what others can see of it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
