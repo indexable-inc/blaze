@@ -556,6 +556,17 @@ pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype
     };
 }
 
+const Words = struct {
+    args: []const S,
+    index: usize = 0,
+
+    fn next(words: *Words) ?S {
+        if (words.index == words.args.len) return null;
+        defer words.index += 1;
+        return words.args[words.index];
+    }
+};
+
 pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,
@@ -573,9 +584,8 @@ pub const WorldOptions = struct {
     pub fn parse(a: A, args: []const S) !?WorldOptions {
         var o: WorldOptions = .{ .dir = "" };
         var features: std.ArrayList(S) = .empty;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
+        var words: Words = .{ .args = args };
+        while (words.next()) |arg| {
             if (std.mem.eql(u8, arg, "--graphs")) {
                 o.graphs = true;
             } else if (std.mem.eql(u8, arg, "--reached")) {
@@ -587,13 +597,13 @@ pub const WorldOptions = struct {
             } else if (std.mem.eql(u8, arg, "--all-features")) {
                 o.all_features = true;
             } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
-                i += 1;
-                if (i == args.len or args[i].len == 0) return null;
+                const word = words.next() orelse return null;
+                if (word.len == 0) return null;
                 if (std.mem.eql(u8, arg, "--bin")) {
                     if (o.bin != null) return null;
-                    o.bin = args[i];
+                    o.bin = word;
                 } else {
-                    var it = std.mem.tokenizeAny(u8, args[i], ", ");
+                    var it = std.mem.tokenizeAny(u8, word, ", ");
                     while (it.next()) |name| try features.append(a, name);
                 }
             } else {
@@ -722,26 +732,25 @@ pub const BuildOptions = struct {
         var o: BuildOptions = .{};
         var has_goal = false;
         var given = !allow_dir;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
+        var words: Words = .{ .args = args };
+        while (words.next()) |arg| {
             if (std.mem.eql(u8, arg, "--opt")) {
-                i += 1;
-                if (has_goal or i == args.len) return null;
-                o.goal = std.meta.stringToEnum(native.Goal, args[i]) orelse return null;
+                const word = words.next() orelse return null;
+                if (has_goal) return null;
+                o.goal = std.meta.stringToEnum(native.Goal, word) orelse return null;
                 has_goal = true;
                 continue;
             }
             if (std.mem.eql(u8, arg, "--target")) {
-                i += 1;
-                if (i == args.len or o.target != null) return null;
-                o.target = Target.parse(args[i]) orelse return null;
+                const word = words.next() orelse return null;
+                if (o.target != null) return null;
+                o.target = Target.parse(word) orelse return null;
                 continue;
             }
             if (std.mem.eql(u8, arg, "--profile") or std.mem.eql(u8, arg, "--profile-map")) {
-                i += 1;
-                if (i == args.len or o.profile != null or args[i].len == 0 or args[i][0] == '-') return null;
-                if (std.mem.eql(u8, arg, "--profile")) o.profile = .{ .counts = args[i] } else o.profile = .{ .map = args[i] };
+                const word = words.next() orelse return null;
+                if (o.profile != null or word.len == 0 or word[0] == '-') return null;
+                if (std.mem.eql(u8, arg, "--profile")) o.profile = .{ .counts = word } else o.profile = .{ .map = word };
                 continue;
             }
             const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "--module")) &o.module else if (std.mem.eql(u8, arg, "-o")) &o.output else {
@@ -750,9 +759,9 @@ pub const BuildOptions = struct {
                 o.dir = arg;
                 continue;
             };
-            i += 1;
-            if (i == args.len or value.* != null) return null;
-            value.* = args[i];
+            const word = words.next() orelse return null;
+            if (value.* != null) return null;
+            value.* = word;
         }
         if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
@@ -821,43 +830,41 @@ pub const RunOptions = struct {
         var inherit_stdin = false;
         var saved = false;
         var member: ?S = null;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
+        var words: Words = .{ .args = args };
+        while (words.next()) |arg| {
             // Don't remove an option from between --opt and its argument.
-            if (i != 0 and std.mem.eql(u8, args[i - 1], "--opt") and std.mem.startsWith(u8, args[i], "-")) return null;
-            if (std.mem.eql(u8, args[i], "-p") or std.mem.eql(u8, args[i], "--package")) {
-                i += 1;
-                if (i == args.len or member != null or args[i].len == 0 or args[i][0] == '-') return null;
-                for (args[i]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
-                member = args[i];
+            if (words.index > 1 and std.mem.eql(u8, args[words.index - 2], "--opt") and std.mem.startsWith(u8, arg, "-")) return null;
+            if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--package")) {
+                const word = words.next() orelse return null;
+                if (member != null or word.len == 0 or word[0] == '-') return null;
+                for (word) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+                member = word;
                 continue;
             }
-            if (std.mem.eql(u8, args[i], "--caps-default")) {
-                i += 1;
-                if (i == args.len or caps_default != null) return null;
-                caps_default = caps.parseList(args[i]) orelse return null;
+            if (std.mem.eql(u8, arg, "--caps-default")) {
+                const word = words.next() orelse return null;
+                if (caps_default != null) return null;
+                caps_default = caps.parseList(word) orelse return null;
                 continue;
             }
-            if (std.mem.eql(u8, args[i], "--caps")) {
-                i += 1;
-                if (i == args.len) return null;
-                const limit = caps.parse(args[i]) orelse return null;
+            if (std.mem.eql(u8, arg, "--caps")) {
+                const word = words.next() orelse return null;
+                const limit = caps.parse(word) orelse return null;
                 for (limits.items) |old| if (std.mem.eql(u8, old.package, limit.package)) return null;
                 try limits.append(a, limit);
                 continue;
             }
-            if (std.mem.eql(u8, args[i], "--use-grants")) {
+            if (std.mem.eql(u8, arg, "--use-grants")) {
                 if (saved) return null;
                 saved = true;
                 continue;
             }
-            if (!std.mem.eql(u8, args[i], "--grant")) {
-                try rest.append(a, args[i]);
+            if (!std.mem.eql(u8, arg, "--grant")) {
+                try rest.append(a, arg);
                 continue;
             }
-            i += 1;
-            if (i == args.len) return null;
-            switch (@import("grants.zig").parse(args[i]) orelse return null) {
+            const word = words.next() orelse return null;
+            switch (@import("grants.zig").parse(word) orelse return null) {
                 .net => net = true,
                 .stdin => inherit_stdin = true,
                 .read => |granted| try read.append(a, granted),
