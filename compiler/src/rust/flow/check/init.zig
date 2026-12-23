@@ -240,13 +240,15 @@ const Analysis = struct {
         _ = self.access(.of(local), false);
     }
 
-    fn moveFault(self: *Analysis, code: @FieldType(Fault, "code"), t: ?ty.Ty) void {
-        if (self.fault == null) self.fault = .{ .origin = self.origin, .code = code, .of = t };
+    fn moveFault(self: *Analysis, place: g.Place, code: @FieldType(Fault, "code"), t: ?ty.Ty) void {
+        if (self.fault != null) return;
+        const local = self.body.locals[@backingInt(place.local)];
+        self.fault = .{ .origin = self.origin, .code = code, .of = t, .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content)) local.origin else null };
     }
 
     fn access(self: *Analysis, place: g.Place, writing: bool) ?g.Local {
         const w = self.states.get(@backingInt(place.local) >> 6);
-        if (w.unavailable & bit(place.local) != 0) self.moveFault(if (self.moved(place.local)) .moved else .uninitialized, self.body.locals[@backingInt(place.local)].ty);
+        if (w.unavailable & bit(place.local) != 0) self.moveFault(place, if (self.moved(place.local)) .moved else .uninitialized, self.body.locals[@backingInt(place.local)].ty);
         var path: ?g.Local = place.local;
         var t = self.body.locals[@backingInt(place.local)].ty;
         for (self.body.projection(place)) |step| {
@@ -254,13 +256,13 @@ const Analysis = struct {
             if (path) |id| {
                 const key = Key.of(self.ts, t, @backingInt(id), step);
                 // A computed index can reach any element, also one that moved.
-                if (self.moved(id) or key == null and self.partial(id)) self.moveFault(.moved, t);
+                if (self.moved(id) or key == null and self.partial(id)) self.moveFault(place, .moved, t);
                 path = if (key) |k| self.paths.ids.get(k) else null;
                 t = g.stepType(self.ts, t, step) catch return null;
             }
         }
         if (path) |id| {
-            if (!writing and (self.moved(id) or self.partial(id))) self.moveFault(.moved, t);
+            if (!writing and (self.moved(id) or self.partial(id))) self.moveFault(place, .moved, t);
         }
         return path;
     }
@@ -342,7 +344,7 @@ const Analysis = struct {
                 }
                 if (refused == .borrowed_content and self.ts.tag(parent) == .slice) refused = .indexed_move;
                 if (refused) |code| {
-                    self.moveFault(code, parent);
+                    self.moveFault(p, code, parent);
                     return;
                 }
                 try self.consume(p);
@@ -466,7 +468,7 @@ const Analysis = struct {
                     .ambiguous => self.owe(.linear_context),
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
-                        if (self.divided(v.place)) self.moveFault(.moved, null);
+                        if (self.divided(v.place)) self.moveFault(v.place, .moved, null);
                         self.read(c.context);
                     },
                 } else {} else self.owe(owed);

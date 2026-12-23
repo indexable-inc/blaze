@@ -343,7 +343,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .bound => "what this holds while it is suspended does not meet a bound",
             .mismatched => "the types differ in the lifetimes of a `for<..>` within them",
             .uninitialized => "this is used before it has a value on every path",
-            .moved => "this value was moved before",
+            .moved => if (f.through.len != 0) return w.print("`{s}` was moved before", .{f.through}) else "this value was moved before",
             .constant_drop => "the destructor of this value cannot run while compiling",
             .kept_cell => "a constant cannot keep a reference to a temporary that can change behind it; name the value in a `static` of its own",
             .kept_mut => "a constant cannot keep a `&mut` to a temporary",
@@ -356,7 +356,11 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .borrowed_use => "this is used while it is borrowed as `&mut`",
             .borrowed_move => "this is moved while it is borrowed",
             .borrowed_assign => "this is assigned while it is borrowed",
-            .borrowed_content => "a value cannot be moved out of a borrow",
+            .borrowed_content => {
+                if (f.look_param) return w.print("`{s}` only looks at the value: write `move {s}: T` in the signature, or `.clone()`", .{ f.through, f.through });
+                if (f.through.len != 0) return w.print("cannot move out of `{s}` because it is borrowed", .{f.through});
+                return w.writeAll("a value cannot be moved out of a borrow");
+            },
             .tested => "a value cannot be replaced while an index into it, or the guard of a `match` on it, is evaluated",
             .indexed_move => "a value cannot be moved out of an array or a slice by its index",
             .destructor_move => "a field cannot be moved out of a type that implements `Drop`",
@@ -519,4 +523,26 @@ test "project. of one fault that a macro makes several times the same one is sho
         try std.testing.expectEqual(1, shown.len);
         try std.testing.expectEqualStrings("&Map<(T0,)>", shown[0].fault.left);
     }
+}
+
+test "project. a move through a look parameter names it and explains how to keep it" {
+    var buffer: [200]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    var f: check.Fault = .{ .cause = .{ .flow = .borrowed_content }, .state = .wrong, .reason = "", .at = null };
+    try sentence(&w, f);
+    try std.testing.expectEqualStrings("a value cannot be moved out of a borrow", w.buffered());
+    w = .fixed(&buffer);
+    f.cause = .{ .flow = .moved };
+    try sentence(&w, f);
+    try std.testing.expectEqualStrings("this value was moved before", w.buffered());
+    w = .fixed(&buffer);
+    f.cause = .{ .flow = .borrowed_content };
+    f.through = "row";
+    f.look_param = true;
+    try sentence(&w, f);
+    try std.testing.expectEqualStrings("`row` only looks at the value: write `move row: T` in the signature, or `.clone()`", w.buffered());
+    w = .fixed(&buffer);
+    f.cause = .{ .flow = .moved };
+    try sentence(&w, f);
+    try std.testing.expectEqualStrings("`row` was moved before", w.buffered());
 }
