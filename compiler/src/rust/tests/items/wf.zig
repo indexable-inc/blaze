@@ -150,6 +150,9 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a for<'x> fn(<W<'i> as Mk<'x>>::V){fn m(x:&'a u8)->Self{loop{}}} impl<'a,'b> Mk<'a> for W<'b>{type V=u8;} trait Qt{} trait Q1<X:?Sized>{}", "E0478" },
         .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn Qt+'a{fn e(&self,o:&dyn Qt){}} trait Qt{}", null },
         .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn Qt+'a{fn e(&self,o:&(dyn Qt+'static)){}} trait Qt{}", "E0478" },
+        // An object lasts as long as its trait asks: `dyn S+'a` proves `'a: 'static`.
+        .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn S+'a{fn e(&self,o:&dyn S){}} trait S:'static{}", null },
+        .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn D+'a{fn e(&self,o:&dyn D){}} trait S:'static{} trait D:S{}", null },
         .{ "trait T<X>{fn m(x:X);} impl<'a,'b> T<&'a &'b u8> for W<'b>{fn m(x:&'a &'a u8){}}", null },
         .{ "trait T{fn m(f:fn(&'static u8));} impl T for u8{fn m(f:for<'a> fn(&'a u8)){}}", "E0478" },
         .{ "trait T{fn m(f:for<'a> fn(&'a u8));} impl T for u8{fn m(f:fn(&'static u8)){}}", null },
