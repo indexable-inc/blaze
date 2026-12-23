@@ -26,6 +26,8 @@ Write Zig as [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/d
 
 ## Evidence
 
+Choose a [test by what could go wrong](testing.md).
+
 - Test observable behavior and invariants. Require identical bytes only where the contract does (wire format, digest, reproducible build).
 - Say that a language form is supported only after Blaze compiled a minimal example in that edition.
 - For a verification claim, name the checked representation and the trusted steps. Separate proved, compiler-derived, tested and unknown.
