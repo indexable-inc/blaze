@@ -342,6 +342,7 @@ comptime {
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/portable.zig");
     _ = @import("rust/tests/programs.zig");
+    _ = @import("rust/tests/quote.zig");
     _ = @import("rust/tests/recursion.zig");
     _ = @import("rust/tests/reuse.zig");
     _ = @import("rust/tests/row.zig");
