@@ -786,15 +786,17 @@ pub const Walk = struct {
             },
             .where_bound => |p| {
                 defer w.restore(checkpoint);
-                if (t.fieldBinder(p)) |field_path| {
-                    const edition = w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n)));
-                    const name = t.as(.param_type, t.list(p.binder)[0]).name;
-                    const parts = t.list(t.as(.path, t.as(.ty_path, p.ty).path).segments);
-                    if ((!edition.isBlaze() and !w.c.enables(try w.c.intern("blaze_comptime"))) or
-                        w.c.symbol(w.at, name) != w.c.symbol(w.at, t.token(parts[0])) or
-                        !std.mem.eql(u8, w.c.text(w.c.symbol(w.at, t.token(parts[1]))), "Type"))
-                        return w.c.fault(w.at, .gap, "non-lifetime binder");
-                    try w.visit(field_path);
+                if (t.fieldBinder(p)) |field| {
+                    if (field.path != .none) {
+                        const edition = w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n)));
+                        const name = t.as(.param_type, t.list(p.binder)[0]).name;
+                        const parts = t.list(t.as(.path, t.as(.ty_path, p.ty).path).segments);
+                        if ((!edition.isBlaze() and !w.c.enables(try w.c.intern("blaze_comptime"))) or
+                            w.c.symbol(w.at, name) != w.c.symbol(w.at, t.token(parts[0])) or
+                            !std.mem.eql(u8, w.c.text(w.c.symbol(w.at, t.token(parts[1]))), "Type"))
+                            return w.c.fault(w.at, .gap, "non-lifetime binder");
+                    }
+                    try w.visit(field.path.unwrap() orelse field.container);
                 } else {
                     try w.binder(p.binder);
                     try w.visit(p.ty);

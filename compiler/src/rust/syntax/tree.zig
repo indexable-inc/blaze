@@ -447,9 +447,12 @@ pub const Tree = struct {
         return if (i < kept) @fromBackingInt(self.kept.tokens.at(i)) else self.grown.?.rows.items(.token)[i - kept];
     }
 
-    /// Trait path in `for<F: Field<T>> F::Type: ...`. Names checks the
-    /// projection's spelling. Items checks the trait's identity after resolution.
-    pub fn fieldBinder(self: *const Tree, b: @FieldType(Node, "where_bound")) ?Index {
+    /// Both spellings bind the projected type of one field of container.
+    /// Only an explicit domain has a path to resolve and check for identity.
+    pub const FieldBinder = struct { container: Index, path: Index = .none };
+
+    pub fn fieldBinder(self: *const Tree, b: @FieldType(Node, "where_bound")) ?FieldBinder {
+        if (b.each == .yes) return .{ .container = b.ty };
         if (b.binder.len != 1 or b.bounds.len == 0 or self.tag(b.ty) != .ty_path) return null;
         const n = self.list(b.binder)[0];
         if (self.tag(n) != .param_type) return null;
@@ -466,7 +469,7 @@ pub const Tree = struct {
         const subject = self.as(.path, self.as(.ty_path, b.ty).path);
         if (subject.global != .no or subject.qself != .none or subject.segments.len != 2) return null;
         for (self.list(subject.segments)) |part| if (self.as(.segment, part).args != .none) return null;
-        return tr.path;
+        return .{ .container = self.list(self.as(.angle_args, args).args)[0], .path = tr.path };
     }
 
     /// Whether a type that is written at `n` leaves a part of itself, a `_`, to inference.
