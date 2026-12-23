@@ -842,7 +842,8 @@ test "rust.world checked fields and trait methods ignore same-name decoys" {
             const row = ref.array.items;
             if (!std.mem.eql(u8, r.cut(ref), "read")) continue;
             try std.testing.expectEqualStrings("crate::Read::read", row[2].string);
-            try std.testing.expectEqualStrings("trait method", row[3].string);
+            // A fourth element is only ever the reason that there is no target.
+            try std.testing.expectEqual(3, row.len);
             found = true;
         }
         try std.testing.expect(found);

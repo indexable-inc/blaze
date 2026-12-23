@@ -74,7 +74,7 @@ kept records with a fresh run. Set `BLAZE_SEED` and `BLAZE_SECONDS` to vary the 
 ### World references
 
 Read `refs` by byte span. Element 3 is the target ID or `"unresolved"` followed by a reason.
-A trait method has the trait declaration's ID and a fourth element `"trait method"`.
+A call through a bound has the ID of the trait's declaration.
 A field has an ID like `crate::Point::<field x>` or `crate::Pair::<field 1>`.
 Its enclosing type is the item in `uses`. Plain tuple elements have no declaration.
 A macro spelling with conflicting targets stays unresolved. Inactive spans are in `unread`.
