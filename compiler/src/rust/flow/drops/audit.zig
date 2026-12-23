@@ -11,10 +11,11 @@ const IdMap = @import("../../map.zig").Map;
 const A = std.mem.Allocator;
 const none = std.math.maxInt(u32);
 
-const Node = struct { t: ty.Ty, parent: u32, step: g.Projection, first: u32 = none, next: u32 = none, own: bool = true };
-/// What a path knows of one node. `known` is the variant that an enum is in, and `not` has a bit for each of the first
-/// 32 that it is not in.
-const Part = extern struct { live: u32 = 0, known: u32 = none, not: u32 = 0 };
+const Node = struct { t: ty.Ty, parent: u32, step: g.Projection, first: u32 = none, next: u32 = none, own: bool = true, ruled: Bits = .{} };
+/// The words of `Audit.ruled` that have a bit for each variant of an enum.
+const Bits = struct { start: u32 = 0, len: u32 = 0 };
+/// What a path knows of one node. `known` is the variant that an enum is in.
+const Part = extern struct { live: u32 = 0, known: u32 = none };
 /// A flag's value, or the enum whose discriminant a local holds.
 const Value = extern struct { tag: enum(u32) { unknown, flag, enumeration } = .unknown, v: u32 = 0 };
 
@@ -70,6 +71,8 @@ fn Audit(comptime Pass: type) type {
         nodes: std.ArrayList(Node) = .empty,
         ids: IdMap(Key, u32) = .empty,
         parts: []Part = &.{},
+        /// The variants that each enum is not in.
+        ruled: []u32 = &.{},
         values: []Value = &.{},
         seen: std.StringHashMapUnmanaged(void) = .empty,
         work: std.ArrayList(struct { block: g.Block, state: []const u8 }) = .empty,
@@ -90,9 +93,14 @@ fn Audit(comptime Pass: type) type {
                 if (block.terminator == .drop) _ = try s.find(block.terminator.drop.place, true);
                 try s.places(block.terminator);
             }
+            var words: u32 = 0;
             for (s.nodes.items, 0..) |*n, i| if (n.first != none) {
                 n.own = try s.owns(@intCast(i));
+                if (!s.opened(@intCast(i))) continue;
+                n.ruled = .{ .start = words, .len = try std.math.divCeil(u32, try s.variants(n.t) orelse continue, 32) };
+                words += n.ruled.len;
             };
+            s.ruled = try s.a.alloc(u32, words);
             s.parts = try s.a.alloc(Part, s.nodes.items.len);
             s.values = try s.a.alloc(Value, s.b.locals.len);
         }
@@ -140,9 +148,12 @@ fn Audit(comptime Pass: type) type {
                 const key = Key.of(s.ts, n.t, id, step) orelse return null;
                 const known = s.ids.get(key) orelse {
                     if (!create) return null;
+                    const t = try g.stepType(s.ts, n.t, step);
+                    // A reference on the way to what it points at owes nothing.
+                    if (!s.pass.droppable(t)) return null;
                     const new: u32 = @intCast(s.nodes.items.len);
                     try s.ids.put(s.a, key, new);
-                    try s.nodes.append(s.a, .{ .t = try g.stepType(s.ts, n.t, step), .parent = id, .step = step, .next = n.first });
+                    try s.nodes.append(s.a, .{ .t = t, .parent = id, .step = step, .next = n.first });
                     s.nodes.items[id].first = new;
                     id = new;
                     continue;
@@ -159,6 +170,7 @@ fn Audit(comptime Pass: type) type {
 
         fn set(s: *S, id: u32, live: bool) void {
             s.parts[id] = .{ .live = @intFromBool(live) };
+            @memset(s.ruledOut(id), 0);
             var child = s.nodes.items[id].first;
             while (child != none) : (child = s.nodes.items[child].next) s.set(child, live);
         }
@@ -181,7 +193,7 @@ fn Audit(comptime Pass: type) type {
             const part = s.parts[id];
             if (s.opened(id)) {
                 if (part.live == 0) return false;
-                if (part.known == none) return part.not == 0 or try s.others(id);
+                if (part.known == none) return try s.others(id);
                 if (s.ids.get(.{ .parent = id, .index = part.known, .kind = .variant })) |child| return s.owed(child);
                 for (try s.pass.fields(n.t, part.known)) |field| if (s.pass.droppable(field.term())) return true;
                 return false;
@@ -257,12 +269,15 @@ fn Audit(comptime Pass: type) type {
         }
 
         fn save(s: *S) ![]const u8 {
-            return std.mem.concat(s.a, u8, &.{ dense.bytes(s.parts), dense.bytes(s.values) });
+            return std.mem.concat(s.a, u8, &.{ dense.bytes(s.parts), dense.bytes(s.ruled), dense.bytes(s.values) });
         }
         fn load(s: *S, state: []const u8) void {
-            const n = dense.bytes(s.parts).len;
-            @memcpy(std.mem.sliceAsBytes(s.parts), state[0..n]);
-            @memcpy(std.mem.sliceAsBytes(s.values), state[n..]);
+            var rest = state;
+            inline for (.{ s.parts, s.ruled, s.values }) |into| {
+                const bytes = std.mem.sliceAsBytes(into);
+                @memcpy(bytes, rest[0..bytes.len]);
+                rest = rest[bytes.len..];
+            }
         }
         fn to(s: *S, block: g.Block) !void {
             const state = try s.save();
@@ -286,6 +301,7 @@ fn Audit(comptime Pass: type) type {
 
         fn walk(s: *S) !void {
             @memset(s.parts, .{});
+            @memset(s.ruled, 0);
             @memset(s.values, .{});
             for (s.roots, 0..) |root, l| if (root != none) s.set(root, l > 0 and l <= s.b.args);
             try s.to(.entry);
@@ -344,17 +360,26 @@ fn Audit(comptime Pass: type) type {
 
         /// Whether a variant that is not ruled out has something to drop.
         fn others(s: *S, id: u32) !bool {
+            if (std.mem.allEqual(u32, s.ruledOut(id), 0)) return true;
             const t = s.nodes.items[id].t;
-            if (comptime @TypeOf(s.pass.solver) == void) return true;
-            if (s.ts.tag(t) != .adt) return true;
-            for (0..(try s.pass.solver.q.adt(s.ts.get(t).adt.def)).variants.len) |i| {
-                if (excluded(s.parts[id], i)) continue;
+            for (0..(try s.variants(t)).?) |i| {
+                if (s.excluded(id, i)) continue;
                 for (try s.pass.fields(t, @intCast(i))) |f| if (s.pass.droppable(f.term())) return true;
             }
             return false;
         }
-        fn excluded(part: Part, variant: u128) bool {
-            return variant < 32 and part.not >> @intCast(variant) & 1 != 0;
+        fn variants(s: *S, t: ty.Ty) !?u32 {
+            if (comptime @TypeOf(s.pass.solver) == void) return null;
+            if (s.ts.tag(t) != .adt) return null;
+            return @intCast((try s.pass.solver.q.adt(s.ts.get(t).adt.def)).variants.len);
+        }
+        fn ruledOut(s: *const S, id: u32) []u32 {
+            const at = s.nodes.items[id].ruled;
+            return s.ruled[at.start..][0..at.len];
+        }
+        fn excluded(s: *const S, id: u32, variant: u128) bool {
+            const words = s.ruledOut(id);
+            return variant < words.len * 32 and words[@intCast(variant / 32)] >> @intCast(variant % 32) & 1 != 0;
         }
         /// Who borrows a place to change it can put it in any variant.
         fn lend(s: *S, p: g.Place) !void {
@@ -363,6 +388,7 @@ fn Audit(comptime Pass: type) type {
         fn forget(s: *S, id: u32) void {
             if (s.parts[id].live == 0) return;
             s.parts[id] = .{ .live = 1 };
+            @memset(s.ruledOut(id), 0);
             var child = s.nodes.items[id].first;
             while (child != none) : (child = s.nodes.items[child].next) s.forget(child);
         }
@@ -381,15 +407,16 @@ fn Audit(comptime Pass: type) type {
                 return;
             };
             const was = s.parts[id];
-            defer s.parts[id] = was;
-            var not = was.not;
-            for (targets) |t| if ((was.known == none or was.known == t.value) and !excluded(was, t.value)) {
+            for (targets) |t| if ((was.known == none or was.known == t.value) and !s.excluded(id, t.value)) {
                 s.parts[id].known = @intCast(t.value);
                 try s.to(t.block);
-                if (t.value < 32) not |= @as(u32, 1) << @intCast(t.value);
             };
             for (targets) |t| if (t.value == was.known) return;
-            s.parts[id] = .{ .live = was.live, .known = was.known, .not = not };
+            s.parts[id] = was;
+            const words = s.ruledOut(id);
+            for (targets) |t| if (t.value < words.len * 32) {
+                words[@intCast(t.value / 32)] |= @as(u32, 1) << @intCast(t.value % 32);
+            };
             if (x.otherwise) |t| try s.to(t);
         }
     };

@@ -211,10 +211,10 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     return d;
 }
 
-/// Adds a function to a module of a crate that is done, for `splice.zig`.
-pub fn late(c: *Crate, module: Def, at: Place) !void {
+/// Adds a function to a module, or to an impl in one, of a crate that is done, for `splice.zig`.
+pub fn late(c: *Crate, parent: Def, at: Place) !void {
     var w: Walk = .{ .c = c };
-    try w.item(.{ .parent = module, .scope = module, .dir = Dir.root(c.options.file) }, at);
+    try w.item(.{ .parent = parent, .scope = if (c.row(parent).kind == .impl) c.row(parent).parent else parent, .dir = Dir.root(c.options.file) }, at);
     if (w.guarded.items.len != 0 or w.pending.items.len != 0 or w.calls.items.len != 0) return error.NotSpliced;
 }
 
@@ -295,7 +295,7 @@ const Walk = struct {
             .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.column(module, .parent))) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
-                const r = try c.resolvePath(ctx.parent, at, .types, null);
+                const r = try c.resolvePath(ctx.parent, at, c.useStart(at), .types, null);
                 try c.record(at, r);
                 const around: Vis = .{ .restricted = module };
                 if (r.res == .err) return around;
@@ -392,6 +392,15 @@ const Walk = struct {
         };
         const parent = c.row(ctx.parent);
         const assoc = parent.kind == .impl or parent.kind == .trait;
+        if (vis_node != .none and switch (parent.kind) {
+            .enum_, .trait, .variant => true,
+            .impl => c.ast(parent.place.buffer).as(.item_impl, parent.place.node).trait != .none,
+            else => switch (node) {
+                .item_foreign_mod => true,
+                .item_impl => |x| x.name == .none,
+                else => false,
+            },
+        }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
         const vis = if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant) parent.vis else try w.visibility(ctx, p, vis_node);
         const kind: defs.Kind = switch (node) {
             .item_mod => .module,
@@ -439,6 +448,7 @@ const Walk = struct {
         var sub = ctx;
         var module_buf = p.buffer;
         var module_items: tree.List = .{};
+        var module_root: ?Place = null;
         if (node == .item_mod) {
             const x = node.item_mod;
             if (x.inline_ == .inline_) {
@@ -454,12 +464,15 @@ const Walk = struct {
                 m.macro_use = m.macro_use or inner.macro_use;
                 if (inner.stability != .inherited) m.stability = inner.stability;
                 if (inner.places.len != 0) m.places = try std.mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
+                module_root = file;
                 module_buf = file.buffer;
                 module_items = root.items;
             }
         }
 
         const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
+        // Also the root of its file, as for the crate itself.
+        if (module_root) |file| try c.owners.put(c.work, file, c.ast(file.buffer).len(), d);
         sub.parent = d;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
@@ -548,7 +561,11 @@ const Walk = struct {
                     try c.mark(w.boundary, change.name, change.previous);
                 };
             },
-            inline .item_impl, .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
+            .item_impl => |x| {
+                try w.list(sub, p.buffer, x.items);
+                if (c.options.again) try c.ends.put(c.a, d, c.current);
+            },
+            inline .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
             .item_enum => |x| try w.list(sub, p.buffer, x.variants),
             inline .item_struct, .item_union, .variant => |x| {
                 const data = c.ast(p.buffer).get(x.data);
@@ -734,6 +751,9 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
     try c.fault(p, switch (err) {
         error.Ambiguous => .ambiguous,
         error.NoRuleMatched => .no_rule_matched,
+        error.InvalidCfg => .malformed_attribute,
+        error.CfgArguments => .attribute_arguments,
+        error.CfgCount => .attribute_count,
         else => .gap,
     }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
 }

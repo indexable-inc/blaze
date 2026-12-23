@@ -234,18 +234,19 @@ pub fn choose(a: A, since: *const ledger.Table, all: []const S, set: std.EnumSet
     return out;
 }
 
-/// Scores the crates that have nothing for this system on the ones that they are for. `file` is the ledger's.
+/// Scores the crates that have nothing for the asked system on the ones that they are for. `file` is the ledger's.
 fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table: *ledger.Table) !void {
     const roots = table.getPtr(.corpus);
     const asked = try a.alloc([]const S, roots.count());
     var most: usize = 0;
     for (asked, roots.values()) |*to, *root| {
-        to.* = if (root.age != 0) &.{} else try system.others(a, try manifest(a, io, root), root);
+        to.* = if (root.age != 0) &.{} else try system.others(a, try manifest(a, io, root), root, opts.target);
         most = @max(most, to.len);
     }
     // How many other systems the source refuses too.
     const refusals = try a.alloc(usize, roots.count());
     @memset(refusals, 0);
+    var lost: usize = 0;
     for (0..most) |turn| {
         var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(S)) = .empty;
         for (roots.keys(), roots.values(), asked) |name, *root, list| {
@@ -254,7 +255,7 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             try group.value_ptr.append(a, name);
         }
         for (groups.keys(), groups.values()) |triple, names_here| {
-            try w.print("{d} crates that have nothing for this system: {s}\n", .{ names_here.items.len, triple });
+            try w.print("{d} crates that have nothing for {s}: {s}\n", .{ names_here.items.len, opts.target, triple });
             var workers: parts.Workers = try .init(a, io, opts.corpus, try std.fmt.allocPrint(a, "{s}.{s}", .{ file, triple }), opts.stage, opts.limit, names_here.items.len, w);
             workers.target = triple;
             workers.together = opts.together;
@@ -269,10 +270,11 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             for (part.getPtr(.corpus).keys(), part.getPtr(.corpus).values()) |name, *new| {
                 const old = roots.getPtr(name) orelse return error.IncompleteScore;
                 const here = if (old.rows.bad.items.len == 0) "it is empty" else old.rows.bad.items[0].reason;
-                if (!system.better(old, new)) {
+                if (system.dropped(old, new)) |why| {
+                    lost += 1;
                     if (new.class == .source) refusals[roots.getIndex(name).?] += 1;
                     if (new.class == .tried_features and old.class == .ours) old.class = new.class;
-                    try w.print("  {s} is no better on {s}: {s}; here: {s}\n", .{ name, triple, if (new.rows.bad.items.len == 0) "it is empty" else new.rows.bad.items[0].reason, here });
+                    try w.print("  {s}: the score on {s} is dropped: {s}; here: {s}\n", .{ name, triple, why, here });
                     continue;
                 }
                 try w.print("  {s} on {s}; here: {s}\n", .{ name, triple, here });
@@ -282,6 +284,8 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             workers.remove();
         }
     }
+    if (lost != 0) try w.print("{d} scores on other systems were dropped, for the reasons above\n", .{lost});
+    if (!std.mem.eql(u8, opts.target, system.here)) return;
     for (roots.values(), asked, refusals) |*root, list, refused| {
         if (root.age != 0 or root.system.len != 0) continue;
         // Such a crate often refuses the others by a compile_error of its own.
@@ -428,7 +432,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
 
     if (!opts.without_outputs) {
-        const found = try @import("outputs.zig").count(a, io, corpus, chosen, opts.target, if (together) |*x| &x.features else null, opts.jobs);
+        const found = try @import("outputs.zig").count(a, io, corpus, in_ranks[0].base, try @import("outputs.zig").here(a, chosen, opts.target), if (together) |*x| &x.features else null, opts.jobs);
         if (found) |c| try c.print(w) else try w.writeAll("no build script ran with the keys of this source\n");
         if (found == null or !found.?.enough()) {
             try w.writeAll("not scored: those crates would fail for want of the outputs. Run zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus [--all], or score with --without-outputs\n");
@@ -451,8 +455,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
-    // Asked about one system, a crate that is for others only is not whole.
-    if (own) try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
+    try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
     const libs = report.table.getPtr(.sysroot).count();
     try w.print("{t}  {d} sysroot units  {d} roots  {d:.2} s wall", .{ builtin.mode, libs, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) {

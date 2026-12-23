@@ -1413,7 +1413,7 @@ fn crypto(name: []const u8, ops: []const []const u8) Error!?u32 {
     return null;
 }
 
-// Each line is what LLVM makes of a text: `tools/asm-cases.py` writes the file.
+// Each line is what LLVM makes of a text: `dev asm-cases` writes the file.
 test "codegen.aarch64.asm encodes as LLVM does" {
     try asmr.agree(Target, Target.comments, @embedFile("asm_cases.txt"));
 }

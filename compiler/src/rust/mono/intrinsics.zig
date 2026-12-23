@@ -75,6 +75,10 @@ pub const Rule = union(enum) {
     unaligned_volatile_store,
     /// Fills or copies a counted range.
     transfer: machine_ops.transfer.Spec,
+    /// Only while a constant is evaluated. A program that runs calls the library's body.
+    heap: machine_ops.heap.Op,
+    /// The same.
+    float: machine_ops.float_calls.Op,
     /// The type argument decides whether `min` and `max` are signed.
     atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
@@ -164,6 +168,17 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "abort_immediate", .abort },
     .{ @import("../flow/questions.zig").chooser, .select_eval },
     .{ "caller_location", .caller_location },
+    .{ "const_allocate", Rule{ .heap = .allocate } },
+    .{ "const_deallocate", Rule{ .heap = .deallocate } },
+    .{ "const_make_global", Rule{ .heap = .make_global } },
+    .{ "fabs", Rule{ .float = .fabs } },
+    .{ "floor", Rule{ .float = .floor } },
+    .{ "ceil", Rule{ .float = .ceil } },
+    .{ "trunc", Rule{ .float = .trunc } },
+    .{ "round", Rule{ .float = .round } },
+    .{ "round_ties_even", Rule{ .float = .round_ties_even } },
+    .{ "fma", Rule{ .float = .fma } },
+    .{ "fmuladd", Rule{ .float = .fmuladd } },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
     .{ "raw_eq", .raw_equal },
@@ -309,6 +324,8 @@ pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_o
         .unaligned_volatile_load => .unaligned_volatile_load,
         .unaligned_volatile_store => .unaligned_volatile_store,
         .transfer => |spec| return .{ .transfer = spec },
+        .heap => |op| return .{ .heap = op },
+        .float => |op| return .{ .float = op },
         .value_fact => |fact| switch (try queue.layout.metadata(ts.items(ts.get(key).fn_def.args)[0].term())) {
             .none => return null,
             .length, .vtable => if (fact == .size) .value_size else .value_alignment,
@@ -366,6 +383,7 @@ fn argument(ts: ty.Types, op: g.Operand) !u32 {
     return ts.get(op.constant.value.term).ct_int.w0;
 }
 
+/// For messages. `type_name.zig` has the text that a program sees.
 pub fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
@@ -490,7 +508,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
@@ -500,7 +518,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier, .vendor => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -552,10 +570,12 @@ pub const Rewrite = struct {
                 // Two types that differ only in their impls would pass a downcast.
                 if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
                 const wide: T = .prim(.u128);
+                // It hashes names and the order of impls, which nothing records.
+                if (queue.q.reads) |x| x.touch(.faulty);
                 const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
-            .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
+            .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
             .box_write => blk: {
                 const t = generics[0].term();
@@ -688,8 +708,9 @@ pub const Rewrite = struct {
         block.terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = key, .value = .zero_sized } }, .args = .{ .start = first, .len = 1 }, .dest = never, .target = null, .unwind = c.unwind } };
     }
 
+    /// Nothing follows a call whose result is of a type without values.
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
-        block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
+        block.terminator = if (c.target) |t| .{ .goto = t } else .unreachable_;
     }
 
     fn fieldOffset(r: *Rewrite, queue: anytype, t: T, args: []const g.Operand) !u64 {

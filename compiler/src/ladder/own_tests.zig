@@ -12,7 +12,7 @@ const library = @import("../project/library.zig");
 const names = @import("names.zig");
 const packages = @import("packages.zig");
 const project = @import("../project/package.zig");
-const rustc = @import("oracle.zig");
+const rustc = @import("../rust/rustc.zig");
 const score = @import("score.zig");
 const snapshot = @import("../rust/host/cache.zig").snapshot;
 const work = @import("../fast/work_pool.zig");
@@ -229,6 +229,7 @@ const Judge = struct {
         var inputs = std.hash.Wyhash.init(0);
         var unbuilt: u64 = 0;
         var aside: u64 = 0;
+        var refusals: std.ArrayList(S) = .empty;
         for (units, 0..) |u, i| if (u.harness) {
             inputs.update(&ids[i]);
             var env: std.process.Environ.Map = .init(a);
@@ -243,6 +244,7 @@ const Judge = struct {
             };
             if (!kept.term.success()) {
                 const end = std.mem.indexOf(u8, kept.stderr, "error") orelse 0;
+                try refusals.append(a, u.target.path);
                 try fault(keep, root, .blocked, .{ .reason = "rustc does not build these tests", .detail = try oneLine(a, kept.stderr[end..]) });
                 continue;
             }
@@ -261,12 +263,15 @@ const Judge = struct {
         for (try commands.ownHarnesses(a, units, app)) |target| try j.w.print("{s}: {s} has its own test harness, and is not run\n", .{ name, target });
         if (aside != 0) try j.w.print("{s}: {d} tests end rustc's program by a crash or a limit, and are not compared\n", .{ name, aside });
         root.inputs = inputs.final() | 1;
+        for (refusals.items) |path| without(root, path, unbuilt == 0);
         if (unbuilt == 0) return;
         const text = try std.fmt.allocPrint(keep, "{d} tests are not built", .{unbuilt});
-        if (root.rows.bad.items.len == 0) return error.NotBuiltWithoutCause;
+        var caused = false;
         for (root.rows.bad.items) |*row| if (row.path.len == 0 and row.mark != .blocked) {
             row.detail = text;
+            caused = true;
         };
+        if (!caused) try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = text });
     }
 
     /// Builds what is `needed` with rustc. By unit: what rustc says against it or what it is built from.
@@ -413,6 +418,20 @@ fn whyNot(a: A, keep: A, text: S, root: *ledger.Root) !void {
     if (root.rows.bad.items.len == before) try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = try oneLine(a, text) });
 }
 
+/// Forgets what we say against the file of a target that rustc refuses too: one that names a crate which only the
+/// author's checkout has, say. `whole`: rustc builds nothing that we do not, so what we say against a module beside
+/// the file is about the refused target as well.
+fn without(root: *ledger.Root, path: S, whole: bool) void {
+    const dir = if (std.mem.startsWith(u8, path, "tests/")) path else path[0..if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else path.len];
+    var kept: usize = 0;
+    for (root.rows.bad.items) |row| {
+        if (row.path.len == 0 and row.mark != .blocked and (std.mem.eql(u8, row.file, path) or (whole and std.mem.startsWith(u8, row.file, dir)))) continue;
+        root.rows.bad.items[kept] = row;
+        kept += 1;
+    }
+    root.rows.bad.shrinkRetainingCapacity(kept);
+}
+
 fn compare(keep: A, root: *ledger.Root, crate: S, expected: *const Outcomes, ours: ?*const Outcomes, unbuilt: *u64, aside: *u64) !void {
     const cell = root.cells.getPtr(.tests);
     for (expected.keys(), expected.values()) |name, theirs| {
@@ -539,9 +558,15 @@ fn events(a: A, text: S, out: *Outcomes) !?S {
         if (open) |name| if (std.mem.eql(u8, name, e.name)) {
             open = null;
         };
-        try out.put(a, e.name, .{ .state = state, .detail = if (state == .failed) try oneLine(a, if (e.message.len != 0) e.message else e.stdout) else "" });
+        try out.put(a, e.name, .{ .state = state, .detail = if (state == .failed) try oneLine(a, if (e.message.len != 0) e.message else fromPanic(e.stdout)) else "" });
     }
     return open;
+}
+
+/// What a test wrote before it panicked says less than the panic.
+fn fromPanic(text: S) S {
+    const at = std.mem.lastIndexOf(u8, text, " panicked at ") orelse return text;
+    return text[if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |n| n + 1 else 0..];
 }
 
 fn oneLine(a: A, text: S) !S {
@@ -638,5 +663,11 @@ test "ladder.tests every named cause of a failed build is a row" {
         try t.expectEqual(x[2], row.line);
         try t.expectEqual(x[3], row.mark);
     }
+    without(&root, "src/a.rs", false);
+    try t.expectEqual(want.len - 1, root.rows.bad.items.len);
+    try t.expectEqualStrings("GapAsm", root.rows.bad.items[1].reason);
+    try fault(a, &root, .wrong, .{ .reason = "x", .file = "src/b.rs" });
+    without(&root, "src/lib.rs", true);
+    try t.expectEqual(want.len - 2, root.rows.bad.items.len);
     try t.expect(named("a,strsim", "strsim-0.11.1") and !named("str", "strsim-0.11.1") and !named("windows", "windows-sys-0.1.0"));
 }

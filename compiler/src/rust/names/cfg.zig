@@ -167,8 +167,22 @@ const Error = error{
     InvalidCfg,
     CfgRecursionLimit,
     EscapedCfgLiteralTooLong,
-    UnsupportedCfgPredicate,
+    /// A literal or a path where a name belongs.
+    CfgArguments,
+    /// Not the one condition that is asked for.
+    CfgCount,
 };
+
+/// What `err` of a condition is to whoever wrote it.
+pub fn code(err: Error) @import("defs.zig").Code {
+    return switch (err) {
+        error.InvalidCfg => .malformed_attribute,
+        error.CfgArguments => .attribute_arguments,
+        error.CfgCount => .attribute_count,
+        error.CfgRecursionLimit => .recursion_limit,
+        error.EscapedCfgLiteralTooLong => .gap,
+    };
+}
 
 /// `1.90` or `1.90.1`. rustc takes any other text for a release still to come, with a warning.
 fn version(text: Str) ?[3]u16 {
@@ -257,10 +271,14 @@ const Cursor = struct {
         }
         if (self.eat(.kw_true)) return true;
         if (self.eat(.kw_false)) return false;
-        if (!tt.ident(self.peek())) return error.InvalidCfg;
+        if (!tt.ident(self.peek())) return switch (self.peek()) {
+            .str_lit, .raw_str_lit, .byte_str_lit, .char_lit, .byte_lit, .int_lit, .float_lit => error.CfgArguments,
+            else => error.InvalidCfg,
+        };
         const name = self.view.word(self.at);
         const token = self.at;
         self.at += 1;
+        if (self.peek() == .colon_colon or path(name)) return error.CfgArguments;
         if (self.peek() != .l_paren) self.asks(target, name, token);
         if (self.eat(.eq)) return self.compare(target, name);
         if (!self.eat(.l_paren)) return self.set.contains(target, name, null);
@@ -271,7 +289,7 @@ const Cursor = struct {
         const neg = eq(name, "not");
         const any = eq(name, "any");
         const prefix = eq(name, "target");
-        if (!any and !neg and !prefix and !eq(name, "all")) return error.UnsupportedCfgPredicate;
+        if (!any and !neg and !prefix and !eq(name, "all")) return error.InvalidCfg;
         if (prefix) self.need(.cfg_target_compact, token);
         var result = !any;
         var count: u32 = 0;
@@ -282,16 +300,26 @@ const Cursor = struct {
             count += 1;
             if (!self.eat(.comma)) break;
         }
-        if (!self.eat(.r_paren) or (neg and count != 1)) return error.InvalidCfg;
+        if (neg and count != 1) return error.CfgCount;
+        if (!self.eat(.r_paren)) return error.InvalidCfg;
         return if (neg) !result else result;
     }
 };
 
+/// Whether the word starts a path, so that no condition has its name, written `r#crate` neither.
+fn path(name: Str) bool {
+    const start = std.mem.findNone(u8, name, "$") orelse return false;
+    const plain = if (std.mem.startsWith(u8, name[start..], "r#")) name[start + 2 ..] else name[start..];
+    for ([_]Str{ "crate", "self", "super", "Self" }) |x| if (eq(plain, x)) return true;
+    return false;
+}
+
 pub fn eval(view: View, start: u32, end: u32, set: Set, needs: *Needs) Error!bool {
-    if (start >= end or end > view.tokens.tags.len) return error.InvalidCfg;
+    if (start >= end) return error.CfgCount;
+    if (end > view.tokens.tags.len) return error.InvalidCfg;
     var p: Cursor = .{ .view = view, .at = start, .end = end, .set = set, .needs = needs };
     const yes = try p.predicate(false, 0);
-    _ = p.eat(.comma);
+    if (p.eat(.comma) and p.at < end and p.peek() != .comma) return error.CfgCount;
     if (p.at != end) return error.InvalidCfg;
     return yes;
 }
@@ -316,9 +344,10 @@ const Expansion = struct {
         const nested = eq(name, "cfg_attr");
         const tags = self.view.tokens.tags;
         if ((nested or eq(name, "cfg")) and !(start + 1 < end and tags[start + 1] == .colon_colon)) {
-            if (end - start < 3 or tags[start + 1] != .l_paren or self.view.mate(start + 1) != end - 1) return error.InvalidCfg;
+            if (end - start < 2 or tags[start + 1] != .l_paren or self.view.mate(start + 1) != end - 1) return error.InvalidCfg;
             if (nested) {
                 var p: Cursor = .{ .view = self.view, .at = start + 2, .end = end - 1, .set = self.set, .needs = self.needs };
+                if (p.at == p.end) return error.InvalidCfg;
                 const yes = try p.predicate(false, 0);
                 if (!p.eat(.comma)) return error.InvalidCfg;
                 while (p.at < p.end) {
@@ -404,7 +433,23 @@ test "rust.names cfg predicates and ordered conditional attributes" {
         const v = try tt.lex(a, symbols, case[0], .rust2024);
         var needs: Needs = .{};
         const got = eval(v, 0, @intCast(v.tokens.tags.len - 1), set, &needs);
-        if (case[1]) |yes| try t.expectEqual(yes, try got) else try t.expectError(error.InvalidCfg, got);
+        if (case[1]) |yes| try t.expectEqual(yes, try got) else try t.expect(std.meta.isError(got));
+    }
+    for ([_]struct { Str, Error }{
+        .{ "", error.CfgCount },
+        .{ "unix, windows", error.CfgCount },
+        .{ "not(unix, windows)", error.CfgCount },
+        .{ "\"unix\"", error.CfgArguments },
+        .{ "any(true, crate)", error.CfgArguments },
+        .{ "r#self", error.CfgArguments },
+        .{ "crate = \"a\"", error.CfgArguments },
+        .{ "a::b", error.CfgArguments },
+        .{ "unix = 1", error.InvalidCfg },
+        .{ "some(unix)", error.InvalidCfg },
+    }) |case| {
+        const v = try tt.lex(a, symbols, case[0], .rust2024);
+        var needs: Needs = .{};
+        try t.expectError(case[1], eval(v, 0, @intCast(v.tokens.tags.len - 1), set, &needs));
     }
     const attrs = [_]struct { Str, ?[]const Str }{
         .{ "cfg_attr(unix, a(x,y), cfg_attr(true, b, c), d,)", &.{ "a", "b", "c", "d" } },

@@ -38,6 +38,8 @@ pub const Asked = enum {
     rustc_allow_incoherent_impl,
     rustc_coherence_is_core,
     rustc_comptime,
+    rustc_const_stable,
+    rustc_const_stable_indirect,
     rustc_const_unstable,
     rustc_default_body_unstable,
     rustc_deprecated_safe_2024,
@@ -208,9 +210,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                 const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges, &needs) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.InvalidCfg => try c.fault(at, .invalid_attribute, name),
-                        error.CfgRecursionLimit => try c.fault(at, .recursion_limit, name),
-                        else => try c.fault(at, .gap, @errorName(err)),
+                        else => |e| try c.fault(at, cfg.code(e), if (e == error.EscapedCfgLiteralTooLong) @errorName(e) else name),
                     }
                     return null;
                 };
@@ -363,6 +363,8 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         }
         return;
     }
+    // What follows relies on it.
+    if (@import("shapes.zig").check(v, name, start, end)) |code| return c.fault(at, code, name);
     const transparency = word == known("rustc_macro_transparency");
     const limit = word == known("recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
     if (limit or transparency or word == known("path") or word == known("lang") or word == known("rustc_diagnostic_item") or word == known("link_name") or word == known("export_name") or word == known("link_section")) {
@@ -383,7 +385,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             if (slot.* == null) slot.* = std.fmt.parseUnsigned(usize, value, 10) catch return c.fault(at, .invalid_attribute, name);
         } else if (transparency) {
             if (out.transparency != null) return c.fault(at, .duplicate, name);
-            out.transparency = std.meta.stringToEnum(Transparency, value) orelse return c.fault(at, .invalid_attribute, name);
+            out.transparency = std.meta.stringToEnum(Transparency, value).?;
         } else if (word == known("path")) {
             if (out.path != null) return c.fault(at, .duplicate, name);
             out.path = value;
@@ -414,13 +416,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         return;
     }
     if (word == known("unstable") or word == known("feature")) {
-        if (end <= start or tags[start] != .l_paren or v.mate(start) != end - 1) return c.fault(at, .invalid_attribute, name);
         var i = start + 1;
         if (word == known("feature")) {
-            while (i < end - 1) : (i += 2) {
-                if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
-                try out.features.append(c.a, v.tokens.text.at(i));
-            }
+            while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try out.features.append(c.a, v.tokens.text.at(i));
             return;
         }
         while (i + 2 < end) : (i += 1) if (v.tokens.text.at(i) == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
@@ -430,22 +428,12 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         return c.fault(at, .invalid_attribute, name);
     }
     if (word == known("rustc_builtin_macro")) {
-        if (start == end) {
-            out.builtin = .empty;
-        } else {
-            if (end < start or end - start < 3 or tags[start] != .l_paren or !tt.ident(tags[start + 1]))
-                return c.fault(at, .invalid_attribute, name);
-            out.builtin = try c.symbols.intern(v.word(start + 1));
-        }
+        out.builtin = if (start == end) .empty else try c.symbols.intern(v.word(start + 1));
         return;
     }
     if (word == known("register_tool") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root) {
-        if (end <= start or tags[start] != .l_paren or v.mate(start) != end - 1) return c.fault(at, .invalid_attribute, name);
         var i = start + 1;
-        while (i < end - 1) : (i += 2) {
-            if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
-            try c.builtins.attributes.tools.put(c.a, v.word(i), {});
-        }
+        while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try c.builtins.attributes.tools.put(c.a, v.word(i), {});
         return;
     }
     // The old spelling of macro_use on a module; it never took arguments.
@@ -463,13 +451,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             const target = c.ast(place.buffer).tag(place.node);
             // Only warned about elsewhere.
             if (target != .item_extern_crate and target != .item_mod) return;
-            if (target == .item_mod or tags[start] != .l_paren or v.mate(start) != end - 1)
-                return c.fault(at, .invalid_attribute, name);
+            if (target == .item_mod) return c.fault(at, .invalid_attribute, name);
             var i = start + 1;
-            while (i < end - 1) : (i += 2) {
-                if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
-                try out.macro_names.append(c.a, try c.symbols.intern(v.word(i)));
-            }
+            while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try out.macro_names.append(c.a, try c.symbols.intern(v.word(i)));
             return;
         }
         out.macro_export = true;
@@ -487,28 +471,13 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     if (word == known("proc_macro") or word == known("proc_macro_attribute") or word == known("proc_macro_derive")) {
         if (out.procedural != null) return c.fault(at, .duplicate, name);
         if (word != known("proc_macro_derive")) {
-            if (start != end) return c.fault(at, .invalid_attribute, name);
             out.procedural = if (word == known("proc_macro")) .function else .attribute;
             return;
         }
-        if (end < start or end - start < 3 or tags[start] != .l_paren or v.mate(start) != end - 1 or !tt.ident(tags[start + 1]))
-            return c.fault(at, .invalid_attribute, name);
         var helpers: std.ArrayList(ids.Symbol) = .empty;
         var i = start + 2;
-        if (i < end - 1) {
-            if (tags[i] != .comma) return c.fault(at, .invalid_attribute, name);
-            i += 1;
-        }
-        if (i < end - 1) {
-            if (!eq(v.word(i), "attributes") or tags[i + 1] != .l_paren) return c.fault(at, .invalid_attribute, name);
-            const close = v.mate(i + 1);
-            if (close != end - 2 and !(close == end - 3 and tags[end - 2] == .comma)) return c.fault(at, .invalid_attribute, name);
-            i += 2;
-            while (i < close) : (i += 2) {
-                if (!tt.ident(tags[i]) or (i + 1 < close and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
-                try helpers.append(c.a, v.tokens.text.at(i));
-            }
-        }
+        // `, attributes(` stands before them.
+        while (i < end - 1) : (i += 1) if (tt.ident(tags[i]) and i > start + 3) try helpers.append(c.a, v.tokens.text.at(i));
         out.procedural = .{ .derive = .{ .name = try c.symbols.intern(v.word(start + 1)), .helpers = helpers.items } };
         return;
     }
@@ -811,7 +780,7 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
     }
 }
 
-test "rust.names what only a procedural macro uses to run is not part of the program" {
+test "rust.names what no path names, or only a procedural macro uses to run, is not part of the program" {
     const testing = std.testing;
     const front = @import("crate.zig");
     const fixture = struct {
@@ -828,13 +797,14 @@ test "rust.names what only a procedural macro uses to run is not part of the pro
     const Made = struct { name: Str, text: Str = "", deps: []const usize = &.{}, sees: ?bool = null };
     const crates = [_]Made{
         .{ .name = "used", .text = "pub struct S;" },
-        .{ .name = "macros", .text = "#[proc_macro] pub fn build(i: S) -> S { i }", .deps = &.{0}, .sees = true },
-        .{ .name = "plain", .deps = &.{0}, .sees = true },
-        .{ .name = "only", .deps = &.{1}, .sees = false },
-        .{ .name = "above", .deps = &.{3}, .sees = false },
-        .{ .name = "first", .deps = &.{ 1, 2 }, .sees = true },
-        .{ .name = "direct", .deps = &.{ 1, 0 }, .sees = true },
-        .{ .name = "last", .deps = &.{ 2, 4 }, .sees = true },
+        .{ .name = "macros", .text = "use used::S; #[proc_macro] pub fn build(i: S) -> S { i }", .deps = &.{0}, .sees = true },
+        .{ .name = "plain", .text = "fn f() { let _ = used::S; }", .deps = &.{0}, .sees = true },
+        .{ .name = "only", .text = "use macros::build;", .deps = &.{1}, .sees = false },
+        .{ .name = "above", .text = "extern crate only;", .deps = &.{3}, .sees = false },
+        .{ .name = "first", .text = "use macros::build; use plain as p;", .deps = &.{ 1, 2 }, .sees = true },
+        .{ .name = "direct", .text = "use macros::build; type T = ::used::S;", .deps = &.{ 1, 0 }, .sees = true },
+        .{ .name = "last", .text = "use {plain as p, above as a};", .deps = &.{ 2, 4 }, .sees = true },
+        .{ .name = "idle", .text = "mod used { pub struct S; } type T = used::S;", .deps = &.{ 0, 2 }, .sees = false },
     };
     var built: [crates.len]Crate = undefined;
     for (crates, &built, 0..) |x, *c, i| {

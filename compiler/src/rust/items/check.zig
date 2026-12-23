@@ -41,7 +41,7 @@ pub const Parameters = struct {
     pub fn visit(self: *Parameters, t: ty.Term) types.fold.Error!ty.Term {
         if (!self.ts.flags(t).has_param) return t;
         if ((try self.seen.getOrPut(self.ts.allocator(), t)).found_existing) return t;
-        if (self.depth == 256) return error.FoldOverflow;
+        if (self.depth == ty.nesting_limit) return error.FoldOverflow;
         self.depth += 1;
         defer self.depth -= 1;
         switch (self.ts.get(t)) {
@@ -203,15 +203,17 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     if (tr.polarity == .negative) {
         if (unsafe_) return q.fail(d, "E0198");
         if (i.items.len != 0) return q.fail(d, "E0749");
-        return;
+        return if (trait.flags.auto) @import("whole.zig").check(q, d, i);
     }
-    if (!trait.flags.unsafe_) {
+    // To copy an unsafe field is a promise about it.
+    const promises = trait.flags.unsafe_ or (q.langOf(tr.def) == .copy and q.types.tag(i.self) == .adt and (try q.adt(q.types.field(i.self, .adt, .def))).flags.unsafe_fields);
+    if (!promises) {
         const dangling = for (q.children(d)) |child| {
             if (hasAttribute(q, child, .may_dangle)) break true;
         } else false;
         if (unsafe_ != dangling) return q.fail(d, if (unsafe_) "E0199" else "E0569");
     }
-    if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
+    if (!unsafe_ and promises) return q.fail(d, "E0200");
     const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
     var projections: methods.MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
     defer projections.seen.deinit(a);
@@ -232,7 +234,12 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             continue;
         };
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
-        if (q.kind(member) == .assoc_fn) try methods.check(q, member, decl, args, &projections);
+        switch (q.kind(member)) {
+            .assoc_fn => try methods.check(q, member, decl, args, &projections),
+            .assoc_type => try methods.checkType(q, member, decl, args, &projections),
+            .assoc_const => try methods.checkConst(q, member, decl, args, &projections),
+            else => {},
+        }
     }
     for (trait.items) |decl| _ = members.remove(Member.key(q, decl));
     var rest = members.valueIterator();
@@ -243,12 +250,14 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     });
     if (q.langOf(tr.def)) |item| switch (item) {
         .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
-        .copy => try @import("fieldwise.zig").check(q, d, i, .copy),
-        .const_param_ty => try @import("fieldwise.zig").check(q, d, i, .const_param_ty),
         .drop, .async_drop => {
-            try @import("destructor.zig").check(q, d, i);
+            try @import("whole.zig").check(q, d, i);
             if (item == .drop) try @import("fieldwise.zig").check(q, d, i, .drop);
         },
+        inline .copy, .const_param_ty => |x| try @import("fieldwise.zig").check(q, d, i, switch (x) {
+            .copy => .copy,
+            else => .const_param_ty,
+        }),
         else => {},
     };
 }
@@ -288,10 +297,15 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
             const sized = @import("sizes.zig").check(q, d);
             try unused.data(q, d);
             try sized;
+            if (q.kind(d) == .enum_) try @import("discriminants.zig").check(q, d, try q.adt(d));
         },
         .type_alias => try unused.alias(q, d),
+        .fn_ => @import("entry.zig").handler(q, d) catch |err| return propagate(q, d, err),
+        // A block without functions names a convention as well.
+        .foreign_mod => _ = try @import("signature.zig").convention(q, d, true, q.node(d).item_foreign_mod.abi),
         else => {},
     }
     try @import("wf.zig").check(q, d);
-    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);
+    @import("leaks.zig").check(q, d) catch |err| return propagate(q, d, err);
+    @import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err);
 }

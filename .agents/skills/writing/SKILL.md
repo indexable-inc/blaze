@@ -17,7 +17,8 @@ blaze run -q -p scripts --bin docs -- write
 
 Use `write` for a stale index. Review [the index](../../../docs/README.md) and
 [plan exceptions](../../../tools/ratchets/plan-frontmatter.txt), then check again.
-The checker rejects Python files. Put tools in `scripts/src/bin/` and follow
+`zig build check` rejects Python and shell files (`dev rules`). A new tool is a command in
+`tools/dev/`, in Zig. The older ones in `scripts/src/bin/` follow
 [script input](../../../crates/blaze-script/src/input.rs) for one object inline,
 by path or from stdin with `-`. Reject unknown, missing or mistyped fields by name.
 

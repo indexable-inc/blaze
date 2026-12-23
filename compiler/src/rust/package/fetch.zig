@@ -59,7 +59,8 @@ pub const Client = struct {
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             return self.once(a, parsed, condition) catch |err| switch (err) {
-                error.ReadFailed, error.WriteFailed, error.HttpConnectionClosing, error.RegistryBusy => {
+                // A server that is busy also drops connections and handshakes. Without a network there is nothing to wait for.
+                error.ReadFailed, error.WriteFailed, error.HttpConnectionClosing, error.RegistryBusy, error.TlsInitializationFailed, error.ConnectionRefused, error.ConnectionResetByPeer, error.Timeout => {
                     if (attempt == 3) return err;
                     try Io.sleep(self.http.io, .fromSeconds(@as(i64, 1) << @intCast(attempt)), .awake);
                     continue;

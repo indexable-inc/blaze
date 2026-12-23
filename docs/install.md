@@ -5,7 +5,7 @@ summary: "Installing blaze: the install script, the release channels and what ge
 # Installing blaze
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
 Then, in a project of yours:
@@ -19,10 +19,9 @@ again: it builds only what the edit changed, from the records the last run kept.
 
 ## What you need
 
-- **macOS on Apple silicon, or Linux on x86-64 or ARM64.** Windows is out of scope for now,
-  and the installer refuses it. Intel Macs are not supported.
-- **On Linux, glibc 2.34 or newer**: RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Each
-  is checked by installing there in a container with no Rust. Alpine and other musl systems are
+- **macOS on Apple silicon, or Linux on ARM64.** No release has a build for Linux on x86-64 yet,
+  and the installer says so there. Windows and Intel Macs have none either.
+- **On Linux, glibc 2.34 or newer**: RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are
   not supported; the installer says so.
 - **A C compiler for linking**: `gcc` (or `cc`) on Linux, Apple's command line tools on macOS
   (`xcode-select --install`). The installer says so when it is missing.
@@ -51,6 +50,19 @@ older nightly builds as it is, and so does code that uses nightly features
 (`#![feature(...)]`). Code the pinned nightly cannot build, such as a feature it removed, fails
 with blaze's error.
 
+## What works today
+
+The installer gives `0.20261222.0`. On 22 December 2026 we installed it on clean machines and ran it:
+
+| | macOS, Apple silicon | Linux, ARM64 and x86-64 |
+|---|---|---|
+| a new program: `blaze check`, `run`, `build -o app` and `test` | passes | passes |
+| ripgrep 14.1.1: `blaze check` | passes | fails |
+| ripgrep 14.1.1: `blaze run` | passes | fails |
+
+ripgrep fails on Linux because blaze does not run native build scripts there yet. Expect that of each project with a
+dependency that has such a script, `serde` for example. We did not run ripgrep's own tests with this release.
+
 ## The installer
 
 The installer downloads the archive for your machine from `https://blaze-releases.ix.dev`
@@ -60,12 +72,15 @@ until it matches the release's checksum. A download that stalls resumes where it
 bash, fish or nushell), and installs completions and manual pages. Your first build
 also compiles the parts of the standard library it uses, which takes a few seconds, once.
 
-It asks nothing. Run it again to upgrade. To uninstall, delete `~/.blaze`.
+It asks nothing. Run it again to upgrade. To uninstall, delete `~/.blaze` and the
+`PATH` line. The completions and manual pages are outside that folder: `blaze.fish`, `blaze.nu`,
+`_blaze` and `blaze` under `~/.config` and `~/.local/share`, `man1/blaze*.1`, and on a Mac with
+Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 
 | After `sh -s --` | |
 |---|---|
 | `--minimal` | only the programs: no `PATH` line, completions or manual |
-| `--channel canary` | the newest release instead of the tested one ([release.md](release.md)) |
-| `--version 0.20261202.0` | that release |
+| `--channel canary` | the newest release instead of the stable one ([release.md](release.md)) |
+| `--version 0.20261222.0` | that release |
 
 Building blaze itself from a checkout: [contributing.md](contributing.md).

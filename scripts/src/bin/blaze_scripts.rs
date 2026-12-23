@@ -60,7 +60,7 @@ mod untyped;
 
 type Entry = fn(&[String]);
 
-/// All 15 active gate scripts in sorted order (read by `.github/actions/script/bins.sh scripts`).
+/// All 15 active gate scripts in sorted order.
 const SCRIPTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),

@@ -5,9 +5,11 @@ const general = @import("../fast/general.zig").general;
 const probe = @import("../rust/probe.zig");
 const cfg = @import("../rust/package/cfg.zig");
 const probes = @import("../rust/host/mod.zig").probes;
+const cache = @import("../rust/host/cache.zig");
 const Value = @import("../rust/names/cfg.zig").Value;
 const Library = @import("library.zig").Library;
-const graph = @import("../rust/package/mod.zig");
+const session = @import("../rust/session.zig");
+const sources = @import("sources");
 const S = []const u8;
 const A = std.mem.Allocator;
 
@@ -33,12 +35,20 @@ pub const Prober = struct {
         return .{ .context = @constCast(p), .answer = answer };
     }
 
+    /// The answers in `dir`, by the sources behind them: any program with those has the same.
+    pub fn records(p: *const Prober, dir: std.Io.Dir) probes.Records {
+        var h = std.crypto.hash.Blake3.init(.{});
+        for ([_]S{ &sources.probes, @import("builtin").zig_version_string, p.source }) |part| cache.add(&h, part);
+        return .{ .io = p.io, .dir = dir, .compiler = p.compiler(), .by = cache.finish(&h) };
+    }
+
     fn answer(context: *anyopaque, a: A, q: probes.Question) anyerror!probes.Answer {
         const p: *const Prober = @ptrCast(@alignCast(context));
         files = q.files;
         missing = null;
         const found = p.given(a, q) catch |err| switch (err) {
-            error.OutOfMemory => return err,
+            // Another run can have the library, so this is no answer.
+            error.OutOfMemory, error.UnavailableProbeLibrary => return err,
             else => probes.Answer{ .gap = @errorName(err) },
         };
         // The front end may take it for a missing module, which is an error of the source.
@@ -53,7 +63,11 @@ pub const Prober = struct {
         } else q.host;
         var ctx = probe.Context{ .host = q.host, .target = target, .out_dir = probes.Question.out, .read = read };
         if (!probe.compiles(q.args)) return probe.run(a, q.args, ctx);
-        const lib = try p.library(p.context, target) orelse return error.MissingProbeLibrary;
+        const lib = p.library(p.context, target) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.debug.print("the library for {s}: {t}\n", .{ target, err });
+            return error.UnavailableProbeLibrary;
+        } orelse return error.UnavailableProbeLibrary;
         for (lib.front.crates.items) |crate| for (crate.faults()) |fault| if (fault.code == .gap) return error.IncompleteProbeLibrary;
         var flags: std.ArrayList(S) = .empty;
         var values: std.ArrayList(Value) = .empty;
@@ -88,24 +102,23 @@ fn declares(context: *const anyopaque, a: A, name: S) !bool {
     return false;
 }
 
-/// `blaze-ladder --probe` with a question on standard input: for probes.py, which gives the same to rustc.
-pub fn command(a: A, io: std.Io, w: *std.Io.Writer) !u8 {
-    const Held = struct {
-        fn library(context: *anyopaque, target: S) !?*const Library {
-            if (!std.mem.eql(u8, target, (graph.Options{}).target)) return error.UnsupportedProbeTarget;
-            return @ptrCast(@alignCast(context));
-        }
-    };
-    var buffer: [4096]u8 = undefined;
-    var in = std.Io.File.stdin().readerStreaming(io, &buffer);
-    const lib = try a.create(Library);
-    lib.* = try .load(a, general, io, .{}, null);
-    const prober = Prober{ .io = io, .source = try @import("../rust/session.zig").pinned(a), .context = lib, .library = Held.library };
-    while (try in.interface.takeDelimiter('\n')) |line| {
-        const q = try std.json.parseFromSliceLeaky(probes.Question, a, line, .{ .allocate = .alloc_always });
-        const c = prober.compiler();
-        try w.print("{f}\n", .{std.json.fmt(try c.answer(c.context, a, q), .{})});
-        try w.flush();
+/// The library for each system that a question is about, as earlier runs left it.
+pub const Stored = struct {
+    a: A,
+    io: std.Io,
+    by_target: std.StringHashMapUnmanaged(*const Library) = .empty,
+
+    pub fn library(context: *anyopaque, target: S) !?*const Library {
+        const s: *Stored = @ptrCast(@alignCast(context));
+        if (s.by_target.get(target)) |lib| return lib;
+        const lib = try s.a.create(Library);
+        const name = try s.a.dupe(u8, target);
+        lib.* = try .load(s.a, general, s.io, .{ .target = name }, null);
+        try s.by_target.put(s.a, name, lib);
+        return lib;
     }
-    return 0;
-}
+
+    pub fn prober(s: *Stored) !Prober {
+        return .{ .io = s.io, .source = try session.pinned(s.a), .context = s, .library = library };
+    }
+};

@@ -136,7 +136,7 @@ test "rust.code aggregates of every layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
-    const turn = "#[rustc_intrinsic] unsafe fn transmute<T,U>(x:T)->U; unsafe fn turn<T,U>(x:T)->U{unsafe{transmute(x)}} ";
+    const turn = "#[rustc_intrinsic] unsafe fn transmute_unchecked<T,U>(x:T)->U; unsafe fn turn<T,U>(x:T)->U{unsafe{transmute_unchecked(x)}} ";
     const shape = "enum Shape{Dot,Rect(i32,i32,bool),Ball{r:u64}} ";
     const area_fn = "fn area(s:&Shape)->i32{match s{Shape::Dot=>1,Shape::Rect(w,h,b)=>if *b {*w * *h} else {0},Shape::Ball{r}=>*r as i32}} ";
     var failed: usize = 0;
@@ -287,7 +287,7 @@ test "rust.code a framework import reaches the library its block names" {
         .{ "#[cfg_attr(all(), link(name=\"nowhere\"))]", "nowhere" },
         // As psm has it.
         .{ "macro_rules! item { ($($t:tt)+) => { unsafe extern \"C\" $($t)+ } } item! { { #![cfg_attr(all(), link(name=\"nowhere\"))] #[link_name=\"CFStringConvertEncodingToWindowsCodepage\"] fn page(x:u32)->i32; } } #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { page(134217984) } }", "nowhere" },
-        .{ "#[link(name=\"z\", kind=\"own\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\", kind=\"own\")]", error.NameFault },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -297,7 +297,7 @@ test "rust.code a framework import reaches the library its block names" {
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         const written = comptime std.mem.startsWith(u8, case[0], "macro_rules!");
         const answer = compile.single(a, head ++ case[0] ++ if (written) "" else tail, null, &out);
-        if (@TypeOf(case[1]) == @TypeOf(error.GapLinkedLibrary)) {
+        if (@typeInfo(@TypeOf(case[1])) == .error_set) {
             try t.expectError(case[1], answer);
             continue;
         }

@@ -1,5 +1,5 @@
 rustc 1.102.0-nightly (5f4effd57 2026-11-13)
-RUSTC_BOOTSTRAP=1 rustc -Zparse-crate-root-only --edition=<edition> --crate-name=probe --error-format=short <path>
+rustc -Zparse-crate-root-only --edition=<edition> --crate-name=probe --error-format=short <path>
 First error per rejected standalone root. No files excluded from scoring.
 
 antlr-rust-0.2.2/src/atn.rs (2018) 58:11 expected one of `!` or `::`, found keyword `fn`: expected one of `!` or `::`
@@ -7,19 +7,40 @@ antlr-rust-0.2.2/src/lexer.rs (2018) 113:7 expected one of `!` or `::`, found ke
 antlr-rust-0.2.2/src/tokenstream_rewriter.rs (2018) 1:7 expected identifier, found `(`: expected identifier
 antlr-rust-0.2.2/src/tokenstream_rewriter_test.rs (2018) 1:42 expected one of `(`, `.`, `::`, `:`, `?`, `|`, or an operator, found `)`: expected one of 7 possible tokens
 antlr-rust-0.2.2/src/trace_listener.rs (2018) 9:55 expected `mut` or `const` keyword in raw pointer type
+antlr-rust-0.3.0-beta/src/tokenstream_rewriter.rs (2018) 1:7 expected identifier, found `(`: expected identifier
+antlr-rust-0.3.0-beta/src/tokenstream_rewriter_test.rs (2018) 1:42 expected one of `(`, `.`, `::`, `:`, `?`, `|`, or an operator, found `)`: expected one of 7 possible tokens
+antlr-rust-0.3.0-beta/src/trace_listener.rs (2018) 9:55 expected `mut` or `const` keyword in raw pointer type
+antlr4rust-0.5.2/src/trace_listener.rs (2021) 9:55 expected `mut` or `const` keyword in raw pointer type
 antlr4rust-0.6.0/src/trace_listener.rs (2021) 9:55 expected `mut` or `const` keyword in raw pointer type
+better_any-0.2.0/src/provider.rs (2018) 12:32 expected `;`, found `}`: help: add `;` here
 better_any-0.2.1/src/provider.rs (2018) 12:32 expected `;`, found `}`: help: add `;` here
-cloud-storage-0.11.1/src/resources/notification.rs (2018) 92:13 expected expression, found `.`: expected expression
 dbus-0.9.12/src/methoddisp.rs (2018) 4:1 an inner attribute is not permitted following an outer doc comment: not permitted following an outer doc comment
-dot-parser-0.6.1/src/cluster.rs (2021) 10:30 expected `;`, found keyword `pub`: help: add `;` here
+dbus-0.9.9/src/methoddisp.rs (2018) 4:1 an inner attribute is not permitted following an outer doc comment: not permitted following an outer doc comment
 dynasm-5.1.0/src/arch/aarch64/opmap.rs (2021) 2:5 macros that expand to items must be delimited with braces or followed by a semicolon
 dynasm-5.1.0/src/arch/riscv/opmap.rs (2021) 2:5 macros that expand to items must be delimited with braces or followed by a semicolon
 dynasm-5.1.0/src/arch/x64/gen_opmap.rs (2021) 1:5 macros that expand to items must be delimited with braces or followed by a semicolon
+erased-serde-0.3.18/src/features_check/error.rs (2018) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.3.20/src/features_check/error.rs (2018) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.3.24/src/features_check/error.rs (2018) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.3.31/src/features_check/error.rs (2021) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.4.10/src/features_check/error.rs (2021) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.4.11/src/features_check/error.rs (2021) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
 erased-serde-0.4.12/src/features_check/error.rs (2021) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.4.6/src/features_check/error.rs (2021) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.4.8/src/features_check/error.rs (2021) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+erased-serde-0.4.9/src/features_check/error.rs (2021) 1:1 expected item, found `"erased-serde requires that either `std` (default) or `alloc` feature is enabled"`: expected item
 ethers-core-2.0.14/src/types/trace/example-trace-str.rs (2021) 1:1 expected item, found `r#"{: expected item
 ethers-core-2.0.14/src/types/trace/example-traces-str.rs (2021) 1:1 expected item, found `r#"[{: expected item
 exhaust-0.2.7/src/example-derive-usage.rs (2021) 15:3 expected one of `!` or `[`, found `#`: expected one of `!` or `[`
+exr-1.74.0/src/image/channel_groups.rs (2018) 232:30 expected expression, found `]`: expected expression
+exr-1.74.2/src/image/channel_groups.rs (2018) 232:30 expected expression, found `]`: expected expression
 exr-1.74.3/src/image/channel_groups.rs (2018) 232:30 expected expression, found `]`: expected expression
+headers-0.3.9/src/disabled/util/charset.rs (2015) 223:12 mismatched closing delimiter: `}`: unclosed delimiter, mismatched closing delimiter
+headers-0.4.1/src/disabled/link.rs (2018) 428:9 use of deprecated `try` macro
+headers-0.4.1/src/disabled/prefer.rs (2018) 63:27 use of deprecated `try` macro
+headers-0.4.1/src/disabled/preference_applied.rs (2018) 62:27 use of deprecated `try` macro
+headers-0.4.1/src/disabled/util/charset.rs (2018) 223:12 mismatched closing delimiter: `}`: unclosed delimiter, mismatched closing delimiter
+headers-0.4.1/src/disabled/util/extended_value.rs (2018) 56:20 use of deprecated `try` macro
 headers-0.4.2/src/disabled/link.rs (2018) 428:9 use of deprecated `try` macro
 headers-0.4.2/src/disabled/prefer.rs (2018) 63:27 use of deprecated `try` macro
 headers-0.4.2/src/disabled/preference_applied.rs (2018) 62:27 use of deprecated `try` macro
@@ -30,7 +51,31 @@ mysqlclient-sys-0.5.5/src/make_bindings.rs (2021) 4:26 expected one of `!` or `:
 om-fork-miniaudio-0.12.2/src/channels.rs (2018) 14:25 expected one of `;` or `where`, found `<eof>`: expected one of `;` or `where`
 pnet_datalink-0.35.0/src/netmap.rs (2021) 75:25 use of deprecated `try` macro
 pq-sys-0.7.10/src/make_bindings.rs (2021) 2:26 expected one of `!` or `::`, found `(`: expected one of `!` or `::`
-sqlcipher-src-422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2/src/libtomcrypt_sources.rs (2021) 2:1 expected item, found `[`: expected item
+rustls-platform-verifier-0.5.3/src/tests/verification_real_world/update_valid_ee_certs.rs (2021) ACCEPTED
+serde_json-1.0.107/src/features_check/error.rs (2021) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.108/src/features_check/error.rs (2021) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.113/src/features_check/error.rs (2021) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.114/src/features_check/error.rs (2021) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.115/src/features_check/error.rs (2021) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.52/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.56/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.57/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.59/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.61/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.64/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.66/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.67/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.68/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.72/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.79/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.81/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.82/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.89/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.91/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.93/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.96/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+serde_json-1.0.99/src/features_check/error.rs (2018) 1:1 expected item, found `"serde_json requires that either `std` (default) or `alloc` feature is enabled"`: expected item
+sysinfo-0.40.4/src/pcis.rs (2024) 3:1 missing `fn` or `struct` for function or struct definition
 sysinfo-0.40.5/src/pcis.rs (2024) 3:1 missing `fn` or `struct` for function or struct definition
 uniffi_bindgen-0.33.0/src/scaffolding/templates/CallbackInterfaceTemplate.rs (2021) 2:11 found invalid character; only `#` is allowed in raw string delimitation: {
 uniffi_bindgen-0.33.0/src/scaffolding/templates/Checksums.rs (2021) 4:19 found invalid character; only `#` is allowed in raw string delimitation: {

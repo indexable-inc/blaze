@@ -21,87 +21,153 @@ pub fn result(q: anytype, d: Def) query.Error![]const outlives.Bound {
     return outlives.formed(q.types, q, d, true) catch |err| return @import("coherence.zig").propagate(q, d, err);
 }
 
-/// Null when everything holds; otherwise rustc's code, or what blaze cannot decide.
-pub fn check(q: anytype, d: Def) !?Reason {
-    var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = q.types, .owner = d };
-    defer c.facts.deinit(q.types.allocator());
+/// Every type that an item writes has the lifetimes its parts ask for: `&'a T` needs `T: 'a`.
+/// What a function's signature needs is not asked here, because its callers prove that.
+pub fn check(q: anytype, d: Def) !void {
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    var local: ty.Types.Local = undefined;
+    try local.init(a);
+    var c: Checker(@TypeOf(q)) = .{ .q = q, .a = a, .ts = .{ .global = q.types.global, .local = &local }, .owner = d, .at = d };
     switch (q.kind(d)) {
         .impl => {
             const imp = try q.impl(d);
-            const tr = imp.trait orelse return null;
-            if (tr.polarity == .negative) return null;
+            if (imp.trait) |tr| if (tr.polarity == .negative) return;
+            try c.clauses(try q.predicates(d));
+            const tr = imp.trait orelse return finish(c);
             for ([_][]const ty.Pred{ try q.predicates(tr.def), try q.superPredicates(tr.def) }) |list|
-                for (list) |p| if (try c.declared(p, tr.args)) |code| return code;
+                for (list) |p| try c.declared(p, tr.args, "E0478");
             for ((try q.trait(tr.def)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 const item = imp.provides(q, decl) orelse continue;
                 const count = (try q.generics(decl)).own.len;
                 if (count != (try q.generics(item)).own.len) continue;
                 // The type's own parameters stand for the trait's, and its `where` counts only here.
-                var own: Checker(@TypeOf(q)) = .{ .q = q, .ts = c.ts, .owner = item };
-                defer own.facts.deinit(c.ts.allocator());
-                const at = if (count == 0) &c else &own;
-                const args = if (count == 0) tr.args else blk: {
-                    const identity = c.ts.items(try q.identity(item));
-                    break :blk try concat(c.ts, c.ts.items(tr.args), identity[identity.len - count ..]);
-                };
-                for (try q.itemBounds(decl)) |p| {
-                    if (!outlives.is(c.ts, p)) continue;
-                    const x = try outlives.instance(c.ts, p, args);
-                    if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
-                    const itself = c.ts.tag(x.subject) == .alias and c.ts.field(x.subject, .alias, .def) == decl;
-                    if (try at.holds(if (itself) try q.typeOf(item) else x.subject, x.bound)) |code| return code;
-                }
+                var own: Checker(@TypeOf(q)) = .{ .q = q, .a = a, .ts = c.ts, .owner = item, .at = item };
+                const identity = c.ts.items(try q.identity(item));
+                try own.associated(decl, try concat(c.ts, c.ts.items(tr.args), identity[identity.len - count ..]), try q.typeOf(item));
+                c.refused = c.refused or own.refused;
             }
-            return null;
+        },
+        .trait => {
+            try c.clauses(try q.predicates(d));
+            try c.clauses(try q.superPredicates(d));
+            for ((try q.trait(d)).items) |decl| {
+                if (q.kind(decl) != .assoc_type) continue;
+                var own: Checker(@TypeOf(q)) = .{ .q = q, .a = a, .ts = c.ts, .owner = decl, .at = decl };
+                try own.clauses(try q.predicates(decl));
+                try own.clauses(try q.itemBounds(decl));
+                if (q.node(decl).item_type.ty != .none) try own.associated(decl, try q.identity(decl), try q.typeOf(decl));
+                c.refused = c.refused or own.refused;
+            }
         },
         // Bounds between a type's own parameters are inferred from its fields.
         .struct_, .enum_, .union_ => {
-            for ((try q.adt(d)).variants) |variant| for (variant.fields) |f|
-                if (try c.field(try q.typeOf(f))) |code| return code;
-            return null;
+            try c.clauses(try q.predicates(d));
+            for ((try q.adt(d)).variants) |variant| for (variant.fields) |f| {
+                c.at = f;
+                try c.written(try q.typeOf(f));
+            };
         },
-        // A function may assume its own signature, result included: its callers prove that.
-        else => return null,
+        .const_, .assoc_const, .static => try c.written(try q.typeOf(d)),
+        .fn_, .assoc_fn => try c.clauses(try q.predicates(d)),
+        else => return,
     }
+    return finish(c);
+}
+fn finish(c: anytype) error{Reported}!void {
+    if (c.refused) return error.Reported;
 }
 
-/// Whether the clauses of the type `d`, those that its fields imply among them, give `p` with `args`.
-pub fn follows(q: anytype, d: Def, p: Term, args: Term) !?Reason {
-    var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = q.types, .owner = d };
-    defer c.facts.deinit(q.types.allocator());
-    try c.build();
-    for (try q.inferredOutlives(d)) |fact| try c.learn(fact);
-    return c.declared(p, args);
+/// The first of `preds`, which speak of the parameters of type `d`, that `d` does not grant.
+pub fn owes(q: anytype, ts: ty.Types, d: Def, preds: []const ty.Pred) !?Reason {
+    var c: Checker(@TypeOf(q)) = .{ .q = q, .a = ts.allocator(), .ts = ts, .owner = d, .at = d };
+    defer c.facts.deinit(ts.allocator());
+    for (preds) |p| {
+        const x = try outlives.read(ts, p);
+        if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
+        if (try c.holds(x.subject, x.bound, "E0367")) |r| return r;
+    }
+    return null;
 }
 
 fn Checker(comptime Q: type) type {
     return struct {
         const Self = @This();
         q: Q,
+        a: std.mem.Allocator,
         ts: ty.Types,
         owner: Def,
+        /// The definition that a fault names.
+        at: Def,
+        refused: bool = false,
         built: bool = false,
-        facts: std.array_hash_map.Auto(Term, void) = .empty,
+        /// A projection in a header could be a type that says more.
+        hidden: bool = false,
+        facts: Facts = .empty,
         /// How many of them `close` is through with.
         closed: usize = 0,
 
-        fn declared(c: *Self, p: Term, args: Term) anyerror!?Reason {
-            if (!outlives.is(c.ts, p)) return null;
-            const x = try outlives.instance(c.ts, p, args);
-            if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
-            return c.holds(x.subject, x.bound);
+        fn say(c: *Self, reason: ?Reason) !void {
+            const r = reason orelse return;
+            c.refused = true;
+            const err = c.q.report(c.at, r.state, r.text);
+            if (err != error.Reported) return err;
         }
 
-        /// `'static` bounds inside a field are the ones that nothing infers.
-        fn field(c: *Self, t: Term) anyerror!?Reason {
+        fn written(c: *Self, t: Term) anyerror!void {
             var walk: Needs = .{ .c = c };
-            defer walk.seen.deinit(c.ts.allocator());
             _ = try walk.visit(t);
-            return walk.code;
+            try c.say(walk.code);
         }
+
+        /// A clause is assumed, but the types it names are not.
+        fn clauses(c: *Self, list: []const ty.Pred) anyerror!void {
+            for (list) |p| {
+                var walk: Needs = .{ .c = c };
+                switch (c.ts.get(p)) {
+                    .is_trait => |x| {
+                        for (try c.q.predicates(x.trait)) |need| try walk.declared(need, x.args);
+                        _ = try walk.visit(x.args);
+                    },
+                    .is_projection => |x| {
+                        const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
+                        const args = try query.front(c.q, c.ts, tr, x.args);
+                        for (try c.q.predicates(tr)) |need| try walk.declared(need, args);
+                        _ = try walk.visit(x.args);
+                        _ = try walk.visit(x.term.term());
+                    },
+                    .outlives_ty => |x| _ = try walk.visit(x.ty),
+                    else => {},
+                }
+                try c.say(walk.code);
+            }
+        }
+
+        /// `value` stands for `decl<args>`, so it needs what the trait promises about it.
+        fn associated(c: *Self, decl: Def, args: Term, value: Term) anyerror!void {
+            try c.written(value);
+            for (try c.q.itemBounds(decl)) |p| {
+                if (!outlives.is(c.ts, p)) continue;
+                const x = try outlives.instance(c.ts, p, args);
+                if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+                const itself = c.ts.tag(x.subject) == .alias and c.ts.field(x.subject, .alias, .def) == decl;
+                try c.say(try c.holds(if (itself) value else x.subject, x.bound, "E0477"));
+            }
+        }
+
+        fn declared(c: *Self, p: Term, args: Term, code: []const u8) anyerror!void {
+            if (!outlives.is(c.ts, p)) return;
+            const x = try outlives.instance(c.ts, p, args);
+            if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+            try c.say(try c.holds(x.subject, x.bound, code));
+        }
+
+        /// Asks for each bound that a type needs to be well formed, or learns it from a type that is.
         const Needs = struct {
             c: *Self,
+            learn: bool = false,
             code: ?Reason = null,
             depth: u32 = 0,
             seen: IdMap(Term, void) = .empty,
@@ -110,38 +176,78 @@ fn Checker(comptime Q: type) type {
                 const c = w.c;
                 const flags = c.ts.flags(t);
                 if (w.code != null or !(flags.has_param or flags.has_region)) return t;
-                if ((try w.seen.getOrPut(c.ts.allocator(), t)).found_existing) return t;
-                if (w.depth == 128) return error.FoldOverflow;
+                if ((try w.seen.getOrPut(c.a, t)).found_existing) return t;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 switch (c.ts.get(t)) {
-                    .ref => |r| if (r.region == Term.re_static) {
-                        w.code = try c.holds(r.ty, r.region);
+                    .ref => |r| try w.need(r.ty, r.region, "E0491"),
+                    .adt => |x| for ([_][]const ty.Pred{ try c.q.predicates(x.def), try c.q.inferredOutlives(x.def) }) |list|
+                        for (list) |p| try w.declared(p, x.args),
+                    .alias => |x| {
+                        if (w.learn) c.hidden = true;
+                        for (try c.q.predicates(x.def)) |p| try w.declared(p, x.args);
+                        if (x.kind == .projection) {
+                            const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
+                            const args = try query.front(c.q, c.ts, tr, x.args);
+                            for (try c.q.predicates(tr)) |p| try w.declared(p, args);
+                        }
                     },
-                    .adt => |x| for ([_][]const ty.Pred{ try c.q.predicates(x.def), try c.q.inferredOutlives(x.def) }) |list| for (list) |p| {
-                        if (w.code != null or !outlives.is(c.ts, p)) continue;
-                        const need = try outlives.instance(c.ts, p, x.args);
-                        if (need.bound != Term.re_static) continue;
-                        w.code = if (need.binder) .{ .state = .gap, .text = "quantified outlives bound" } else try c.holds(need.subject, need.bound);
+                    .dynamic => |x| for (c.ts.items(x.preds)) |p| switch (c.ts.get(p.term())) {
+                        .exists_trait => |e| try w.object(e.trait, try concat(c.ts, &.{.of(.ty, .err)}, c.ts.items(e.args)), x.region),
+                        else => {},
                     },
-                    // Regions bound here belong to whoever uses the value.
-                    .fn_ptr, .dynamic, .alias => return t,
+                    // A constant's own expression is checked as a body.
+                    .ct_unevaluated => return t,
                     else => {},
                 }
                 return fold.mapChildren(c.ts, t, w);
             }
+
+            /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
+            fn object(w: *Needs, tr: Def, args: Term, r: Term) anyerror!void {
+                const ts = w.c.ts;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
+                w.depth += 1;
+                defer w.depth -= 1;
+                for (try w.c.q.superPredicates(tr)) |p| {
+                    const said = try fold.subst(ts, p, args);
+                    switch (ts.get(said)) {
+                        .is_trait => |x| if (x.regions == 0 and ts.items(x.args)[0].term() == Term.err) try w.object(x.trait, x.args, r),
+                        .outlives_ty => |x| if (x.regions == 0 and x.ty == Term.err) {
+                            // The object's own binder is around `said`.
+                            const bound = (try outlives.read(ts, said)).bound;
+                            if (ts.flags(bound).outer == 0) try w.need(r, bound, "E0478");
+                        },
+                        else => {},
+                    }
+                }
+            }
+
+            fn declared(w: *Needs, p: Term, args: Term) anyerror!void {
+                if (w.code != null or !outlives.is(w.c.ts, p)) return;
+                const x = try outlives.instance(w.c.ts, p, args);
+                if (!x.binder) return w.need(x.subject, x.bound, if (w.c.region(x.subject)) "E0478" else "E0477");
+                if (!w.learn) w.code = .{ .state = .gap, .text = "quantified outlives bound" };
+            }
+            fn need(w: *Needs, subject: Term, bound: Term, code: []const u8) anyerror!void {
+                const c = w.c;
+                // Regions bound here belong to whoever uses the value.
+                if (w.code != null or c.ts.flags(subject).outer != 0 or c.ts.flags(bound).outer != 0) return;
+                if (w.learn) try c.learn(try outlives.predicate(c.ts, subject, bound)) else w.code = try c.holds(subject, bound, code);
+            }
         };
 
-        /// Null when every component of `t` outlives `bound`.
-        fn holds(c: *Self, t: Term, bound: Term) anyerror!?Reason {
-            var walk: Components = .{ .c = c, .bound = bound };
-            defer walk.seen.deinit(c.ts.allocator());
+        /// Null when every component of `t` outlives `bound`; `code` is for a region that does not.
+        fn holds(c: *Self, t: Term, bound: Term, code: []const u8) anyerror!?Reason {
+            var walk: Components = .{ .c = c, .bound = bound, .wrong = code };
             _ = try walk.visit(t);
             return walk.code;
         }
         const Components = struct {
             c: *Self,
             bound: Term,
+            wrong: []const u8,
             code: ?Reason = null,
             /// Inside a binder of its own; those regions constrain nothing.
             bound_here: bool = false,
@@ -158,23 +264,32 @@ fn Checker(comptime Q: type) type {
                     .re_bound => if (w.bound_here) return t,
                     else => {},
                 }
-                if ((try w.seen.getOrPut(c.ts.allocator(), t)).found_existing) return t;
+                if ((try w.seen.getOrPut(c.a, t)).found_existing) return t;
                 switch (k) {
                     .param, .re_param, .re_bound => {
-                        w.code = try c.atom(t, w.bound);
+                        w.code = try c.atom(t, w.bound, w.wrong);
                         return t;
                     },
                     .alias => {
-                        if (try c.atom(t, w.bound) == null) return t;
-                        if (k.alias.args == Term.no_args) {
-                            w.code = .{ .state = .gap, .text = "outlives bound on a projection" };
-                            return t;
-                        }
+                        // Without arguments it can hold no loan.
+                        if (k.alias.args == Term.no_args) return t;
+                        const unmet = try c.atom(t, w.bound, w.wrong) orelse return t;
+                        if (w.depth == ty.nesting_limit) return error.FoldOverflow;
+                        w.depth += 1;
+                        defer w.depth -= 1;
+                        _ = try fold.mapChildren(c.ts, t, w);
+                        // Its arguments say no, but the type that it stands for may not hold them.
+                        if (w.code != null and w.code.?.state == .wrong) w.code = try c.revealed(t, w.bound, w.wrong, unmet);
+                        return t;
                     },
-                    .closure, .coroutine, .coroutine_closure, .infer, .placeholder, .re_infer, .re_placeholder, .re_erased => return error.UnexpectedItemType,
+                    .re_erased => {
+                        w.code = .{ .state = .gap, .text = "outlives bound on a normalized type" };
+                        return t;
+                    },
+                    .closure, .coroutine, .coroutine_closure, .infer, .placeholder, .re_infer, .re_placeholder => return error.UnexpectedItemType,
                     else => {},
                 }
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 const saved = w.bound_here;
@@ -184,23 +299,38 @@ fn Checker(comptime Q: type) type {
             }
         };
 
+        /// `unmet` unless the projection `t` stands for a type that outlives `bound`.
+        fn revealed(c: *Self, t: Term, bound: Term, wrong: []const u8, unmet: Reason) anyerror!?Reason {
+            if (c.ts.flags(t).outer != 0) return unmet;
+            const of = try @import("wf.zig").standsFor(c.q, c.a, c.ts, c.owner, t);
+            return if (c.ts.tag(of) == .alias) unmet else c.holds(of, bound, wrong);
+        }
+
         /// A parameter, projection or region that has to outlive `bound`.
-        fn atom(c: *Self, t: Term, bound: Term) anyerror!?Reason {
-            const a = c.ts.allocator();
+        fn atom(c: *Self, t: Term, bound: Term, wrong: []const u8) anyerror!?Reason {
             if (!c.built) try c.build();
-            // Follow `t: 'x`, `'x: 'y` until the bound appears.
+            // What is written answers most, and what the traits among it ask for costs more to know.
+            while (!try c.reaches(t, bound)) {
+                if (c.closed == c.facts.count()) break;
+                try c.close();
+            } else return null;
+            if (c.hidden) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
+            if (c.region(t)) return .{ .state = .wrong, .text = wrong };
+            return .{ .state = .wrong, .text = if (bound == Term.re_static) "E0310" else "E0309" };
+        }
+        /// Follows `t: 'x`, `'x: 'y` until the bound appears.
+        fn reaches(c: *Self, t: Term, bound: Term) anyerror!bool {
+            const a = c.a;
             var reach: std.array_hash_map.Auto(Term, void) = .empty;
-            defer reach.deinit(a);
             try reach.put(a, t, {});
             var i: usize = 0;
             while (i < reach.count()) : (i += 1) {
                 const from = reach.keys()[i];
-                if (from == bound or from == Term.re_static) return null;
+                if (from == bound or from == Term.re_static) return true;
                 if (c.ts.tag(from) == .alias) {
                     // What is declared of it holds with all that its traits ask.
                     const alias = c.ts.get(from).alias;
                     for (try c.q.itemBounds(alias.def)) |p| try c.learn(try fold.subst(c.ts, p, alias.args));
-                    try c.close();
                 }
                 for (c.facts.keys()) |fact| switch (c.ts.get(fact)) {
                     .outlives_ty => |p| if (try outlives.component(c.ts, p.ty, from, 0)) try reach.put(a, p.region, {}),
@@ -208,18 +338,7 @@ fn Checker(comptime Q: type) type {
                     else => {},
                 };
             }
-            var hidden = false;
-            for (reach.keys()) |from| {
-                const pred = try c.ts.make(if (c.region(from)) .{ .outlives_region = .{ .regions = 0, .a = from, .b = bound } } else .{ .outlives_ty = .{ .regions = 0, .ty = from, .region = bound } });
-                var seen: outlives.Evidence(Q, true) = .{ .ts = c.ts, .q = c.q, .pred = pred };
-                defer seen.seen.deinit(a);
-                try c.evidence(&seen);
-                if (seen.found) return null;
-                hidden = hidden or seen.hidden;
-            }
-            if (hidden) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
-            if (c.region(t)) return .{ .state = .wrong, .text = "E0478" };
-            return .{ .state = .wrong, .text = if (bound == Term.re_static) "E0310" else "E0309" };
+            return false;
         }
         fn region(c: *Self, t: Term) bool {
             return switch (c.ts.tag(t)) {
@@ -228,64 +347,66 @@ fn Checker(comptime Q: type) type {
             };
         }
 
-        fn evidence(c: *Self, walk: anytype) anyerror!void {
-            var d = c.owner;
-            for (0..64) |_| {
-                switch (c.q.kind(d)) {
-                    .fn_, .assoc_fn => {
-                        const tys = c.ts.items(c.ts.field((try c.q.signature(d)).sig, .sig, .tys));
-                        for (tys) |t| _ = try walk.visit(t.term());
-                    },
-                    .impl => {
-                        const imp = try c.q.impl(d);
-                        _ = try walk.visit(imp.self);
-                        if (imp.trait) |tr| _ = try walk.visit(tr.args);
-                    },
-                    else => {},
-                }
-                d = c.q.parent(d) orelse return;
-            }
-            return error.PredicateParentDepth;
-        }
-
-        /// A bound for every region says what does not name one of them, and what outlives them all is `'static`.
         fn learn(c: *Self, p: Term) anyerror!void {
-            var fact = p;
-            switch (c.ts.get(p)) {
-                .outlives_ty => |x| if (c.ts.tag(x.region) == .re_bound and c.ts.flags(x.ty).outer == 0) {
-                    fact = try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = x.ty, .region = .re_static } });
-                },
-                else => {},
-            }
-            if (c.ts.flags(fact).outer == 0) try c.facts.put(c.ts.allocator(), fact, {});
+            return note(c.ts, c.a, &c.facts, p);
         }
 
         fn build(c: *Self) anyerror!void {
             c.built = true;
             var d = c.owner;
+            // Whoever names a header or a signature has proved what its types need.
+            var given: Needs = .{ .c = c, .learn = true };
             for (0..64) |_| {
                 switch (c.q.kind(d)) {
-                    .impl, .trait, .fn_, .assoc_fn, .assoc_type, .struct_, .enum_, .union_ => {},
+                    .impl => {
+                        const imp = try c.q.impl(d);
+                        _ = try given.visit(imp.self);
+                        if (imp.trait) |tr| _ = try given.visit(tr.args);
+                    },
+                    .fn_, .assoc_fn => for (c.ts.items(c.ts.field((try c.q.signature(d)).sig, .sig, .tys))) |t| {
+                        _ = try given.visit(t.term());
+                    },
+                    .struct_, .enum_, .union_ => for (try c.q.inferredOutlives(d)) |p| try c.learn(p),
+                    .trait, .assoc_type, .assoc_const => {},
                     else => break,
                 }
                 for (try c.q.predicates(d)) |p| try c.learn(p);
+                switch (c.q.kind(d)) {
+                    .struct_, .enum_, .union_ => for (try c.q.inferredOutlives(d)) |p| try c.learn(p),
+                    else => {},
+                }
                 if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
-            try c.close();
         }
 
-        /// Adds what the traits among the facts ask of their implementors.
         fn close(c: *Self) anyerror!void {
-            while (c.closed < c.facts.count()) : (c.closed += 1) {
-                const i = c.closed;
-                if (i == bounds.long and try bounds.endless(c.ts.allocator(), c.ts, c.q, c.facts.keys())) return error.BoundOverflow;
-                const k = c.ts.get(c.facts.keys()[i]);
-                if (k != .is_trait or k.is_trait.polarity != .positive) continue;
-                for (try c.q.superPredicates(k.is_trait.trait)) |p| {
-                    try c.learn(try fold.subst(c.ts, p, k.is_trait.args));
-                }
-            }
+            return supers(c.q, c.ts, c.a, &c.facts, &c.closed);
         }
     };
+}
+
+pub const Facts = std.array_hash_map.Auto(Term, void);
+
+/// A bound for every region says what does not name one of them, and what outlives them all is `'static`.
+pub fn note(ts: ty.Types, a: std.mem.Allocator, facts: *Facts, p: Term) !void {
+    var fact = p;
+    switch (ts.get(p)) {
+        .outlives_ty => |x| if (ts.tag(x.region) == .re_bound and ts.flags(x.ty).outer == 0) {
+            fact = try ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = x.ty, .region = .re_static } });
+        },
+        else => {},
+    }
+    if (ts.flags(fact).outer == 0) try facts.put(a, fact, {});
+}
+
+/// Adds what the traits among the facts from `closed` on ask of their implementors.
+pub fn supers(q: anytype, ts: ty.Types, a: std.mem.Allocator, facts: *Facts, closed: *usize) anyerror!void {
+    while (closed.* < facts.count()) : (closed.* += 1) {
+        const i = closed.*;
+        if (i == bounds.long and try bounds.endless(a, ts, q, facts.keys())) return error.BoundOverflow;
+        const k = ts.get(facts.keys()[i]);
+        if (k != .is_trait or k.is_trait.polarity != .positive) continue;
+        for (try q.superPredicates(k.is_trait.trait)) |p| try note(ts, a, facts, try fold.subst(ts, p, k.is_trait.args));
+    }
 }

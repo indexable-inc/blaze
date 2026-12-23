@@ -43,7 +43,7 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
         if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn and !default) continue;
         if (!default and q.node(d).item_fn.body == .none) continue;
         const h = try rust.body.lower(a, &names, d, symbols);
-        const typed = try rust.body.check(a, ts, &q, &h, edition);
+        const typed = try rust.body.check(a, ts, &q, &h);
         if (typed.faults.len != 0) return @tagName(typed.faults[0].code);
         if (default) continue;
         const sig = try q.signature(d);

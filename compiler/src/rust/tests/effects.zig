@@ -60,7 +60,7 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
         };
         const seeds = [_]row.Row{ row.bit(.io), row.bit(.alloc), row.bit(.panic) };
         var local = seeds;
-        const actual = try graph.settle(arena.allocator(), &starts, edges[0..n], &local);
+        const actual = try graph.settle(arena.allocator(), &starts, edges[0..n], &local, @import("../effect.zig").cycle);
         for (0..3) |i| {
             var expected = seeds[i];
             for (0..3) |j| if (reach[i][j]) {

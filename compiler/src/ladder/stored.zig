@@ -176,10 +176,11 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         var coverage: mono.Coverage = .{ .root = root.options.id, .digests = &run.digests };
         var out: mono.Product = .{ .bytes = root.bytes, .target = try @import("code.zig").convention(target) };
         // As `blaze build` does: check everything, leave memory for the files, then make code. The others check on demand.
-        const settled: Bodies.Kept = if (i == 1) blk: {
-            checked = (try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, null, team, .graph)).status();
-            break :blk try bodies.?.settle(backing, team);
-        } else .{};
+        if (i == 1) {
+            var relief: Bodies.Relief = try .init(&bodies.?, arena.allocator(), backing, team);
+            checked = (try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, null, team, .graph, relief.pause())).status();
+            _ = try bodies.?.settle(backing, team);
+        }
         mono.fromDatabase(arena.allocator(), &db, root, team.pool, &out, .{ .backing = backing, .coverage = &coverage }) catch |err| {
             if (err == error.OutOfMemory) return err;
             run.err = err;
@@ -192,8 +193,8 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         if (bodies) |b| {
             const kept = try b.keep(backing, team);
             if (i == 1) {
-                files = settled.files + kept.files;
-                bytes = settled.bytes + kept.bytes;
+                files = b.past.written.files;
+                bytes = b.past.written.bytes;
             } else if (kept.files != 0) refused = refused orelse error.WroteAgain;
         }
     }
@@ -206,6 +207,8 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     if (empty) s.empty += 1 else if (same) s.same += 1 else s.differs += 1;
     for (&s.sums, runs) |*sum, run| sum.* += run.instructions;
     try s.w.print("stored: {s} {s} {d} instances", .{ name, if (faulty) "DOES NOT CHECK" else if (empty) "NOTHING MADE" else if (same) "same" else "DIFFERS", runs[0].done });
+    // Two compilers whose lines agree here made the same machine code and data.
+    try s.w.print(", code {x:0>16}", .{std.hash.Wyhash.hash(runs[0].digests.data, std.mem.sliceAsBytes(runs[0].digests.code.items))});
     for (runs) |run| try s.w.print(", {d:.2} G {d} bodies {d} MiB", .{ giga(run.instructions), run.bodies, run.peak >> 20 });
     try s.w.print(", wrote {d} files {d} kB", .{ files, bytes / 1000 });
     if (refused) |err| try s.w.print(", {t}", .{err});

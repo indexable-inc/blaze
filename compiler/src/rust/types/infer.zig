@@ -16,12 +16,13 @@ pub fn mismatch(err: anyerror) bool {
 const Owed = @import("outlives.zig").Owed;
 const learned = @import("learned.zig");
 const Set = learned.Set;
+const Ref = @import("reads.zig").Ref;
 const Row = struct { parent: u32, rank: u8 = 0, universe: u32, value: Term };
 const Undo = struct { id: u32, old: Row };
 pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize, answers: usize, version: Version };
-/// `at`: the revision of the closures for which it holds.
-const LocalForm = struct { goal: Term, status: Status, reads: Set, regional: bool, inner: bool, view: View, search: u32 = 0, version: u64 = 0, at: u64 = 0 };
-const Form = struct { status: Status, view: View, search: u32 };
+/// `at`: the revision of the closures for which it holds. `origin`, here and below: see `reads.origin`.
+const LocalForm = struct { origin: Ref, goal: Term, status: Status, reads: Set, regional: bool, inner: bool, view: View, search: u32 = 0, version: u64 = 0, at: u64 = 0 };
+const Form = struct { origin: Ref, status: Status, view: View, search: u32 };
 /// What an answer depends on beside the goal, the variables and the closures. Null where the environment has variables.
 /// The solver that asks says it: one with another environment can search this table while another search runs.
 pub const View = struct { env: ?Term = null, cache: ?*const anyopaque = null };
@@ -30,9 +31,9 @@ const Version = struct { id: u64 = 0, linked: bool = false };
 /// What the solver found for a goal of the search that runs now. `goal` is the goal with what the
 /// answer bound. It holds while its bindings do, so it is undone with them.
 const Status = enum { yes, no, ambiguous };
-pub const Answer = struct { key: Term, goal: Term, failed: ?Term, status: Status, regional: bool, reads: Set, bindings: usize = 0, search: u32 = 0 };
+pub const Answer = struct { origin: Ref, key: Term, goal: Term, failed: ?Term, status: Status, regional: bool, reads: Set, bindings: usize = 0, search: u32 = 0 };
 /// `goal` without variables, and in `debts` what its proof owes.
-const Proof = struct { goal: Term, regional: bool, from: usize, len: usize, search: u32 };
+const Proof = struct { origin: Ref, goal: Term, regional: bool, from: usize, len: usize, search: u32 };
 
 pub const Table = struct {
     a: std.mem.Allocator,
@@ -244,12 +245,12 @@ pub const Table = struct {
         if (found.key != key or found.search != self.searches) return null;
         return if (found.status == .yes or found.bindings == self.log.items.len) found else null;
     }
-    pub fn form(self: *const Table, key: Term, view: View) ?Status {
+    pub fn form(self: *const Table, key: Term, view: View) ?Form {
         const found = self.forms.get(key) orelse return null;
-        return if (found.search == self.searches or view.env != null and std.meta.eql(view, found.view)) found.status else null;
+        return if (found.search == self.searches or view.env != null and std.meta.eql(view, found.view)) found else null;
     }
-    pub fn rememberForm(self: *Table, key: Term, status: Status, view: View) !void {
-        try self.forms.put(self.a, key, .{ .status = status, .view = view, .search = self.searches });
+    pub fn rememberForm(self: *Table, key: Term, status: Status, view: View, origin: Ref) !void {
+        try self.forms.put(self.a, key, .{ .origin = origin, .status = status, .view = view, .search = self.searches });
     }
     pub fn localForm(self: *Table, key: Term, view: View) ?LocalForm {
         if (self.local_forms.get(key)) |found| if (found.search == self.searches and found.version == self.version.id) return found;
@@ -276,7 +277,7 @@ pub const Table = struct {
         self.owed.appendSliceAssumeCapacity(self.debts.items[found.from..][0..found.len]);
     }
     /// Keeps a proof that owes what is in `owed` from `from` on, each once. False if a variable is left in it.
-    pub fn rememberProof(self: *Table, key: Term, goal: Term, regional: bool, from: usize) !bool {
+    pub fn rememberProof(self: *Table, key: Term, goal: Term, regional: bool, from: usize, origin: Ref) !bool {
         if (key.isLocal() or goal.isLocal()) return false;
         var distinct: std.array_hash_map.Auto(Owed, void) = .empty;
         defer distinct.deinit(self.a);
@@ -289,7 +290,7 @@ pub const Table = struct {
         }
         const start = self.debts.items.len;
         try self.debts.appendSlice(self.a, distinct.keys());
-        try self.proofs.put(self.a, key, .{ .goal = goal, .regional = regional, .from = start, .len = distinct.count(), .search = self.searches });
+        try self.proofs.put(self.a, key, .{ .origin = origin, .goal = goal, .regional = regional, .from = start, .len = distinct.count(), .search = self.searches });
         return true;
     }
     pub fn remember(self: *Table, found: Answer) !void {

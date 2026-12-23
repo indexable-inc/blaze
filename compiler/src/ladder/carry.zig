@@ -261,6 +261,7 @@ pub const Watch = struct {
         .held = &held,
         .revealed = &revealed,
         .constant = real.constant,
+        .judge = real.judge,
         .dismiss = real.dismiss,
         .keeps = real.keeps,
     },
@@ -381,7 +382,7 @@ pub const Watch = struct {
     fn plain(a: A, f: *const graphs.Family) !graphs.Family {
         const children = try a.alloc(graphs.Stored, f.children.len);
         for (children, f.children) |*to, *from| to.* = try unasked(a, from);
-        return .{ .body = try unasked(a, &f.body), .children = children };
+        return .{ .body = try unasked(a, &f.body), .children = children, .sure = f.sure };
     }
     fn unasked(a: A, s: *const graphs.Stored) !graphs.Stored {
         const promoted = try a.alloc(*const graphs.Stored, s.promoted.len);
