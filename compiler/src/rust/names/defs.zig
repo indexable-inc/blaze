@@ -16,17 +16,17 @@ pub const Source = struct {
     from: union(enum) { file: []const u8, call: Place },
 };
 
-/// Only the bare, zero-argument domain in an inline loop is special.
-/// Its type argument still resolves in the enclosing lexical scope.
+/// Bare queries in an inline loop resolve only the argument in lexical scope.
 pub const Reflection = struct {
     kind: enum { variants, fields },
     args: tree.Index,
+    from_value: bool = false,
 
     pub fn domain(src: *const Source, symbols: *const @import("../symbols.zig").Symbols, iter: tree.Index) ?Reflection {
         const t = &src.tree;
         if (t.tag(iter) != .expr_call) return null;
         const call = t.as(.expr_call, iter);
-        if (call.args.len != 0 or t.tag(call.callee) != .expr_path) return null;
+        if (t.tag(call.callee) != .expr_path) return null;
         const path = t.as(.expr_path, call.callee).path;
         if (t.tag(path) != .path) return null;
         const p = t.as(.path, path);
@@ -35,8 +35,13 @@ pub const Reflection = struct {
         const tok = @backingInt(t.token(seg));
         if (!@import("../edition.zig").enabled(.reflection, src.tokens.editionAt(tok))) return null;
         const args = t.as(.segment, seg).args;
-        if (args == .none or t.tag(args) != .angle_args) return null;
         const word = symbols.get(src.tokens.text.at(tok));
+        if (call.args.len == 1 and args == .none and src.tokens.editionAt(tok).isBlaze() and std.mem.eql(u8, word, "fields_of")) {
+            const value = t.list(call.args)[0];
+            if (t.tag(value) == .expr_mode or t.tag(value) == .expr_attrs) return null;
+            return .{ .kind = .fields, .args = value, .from_value = true };
+        }
+        if (call.args.len != 0 or args == .none or t.tag(args) != .angle_args) return null;
         return .{ .kind = std.meta.stringToEnum(@FieldType(Reflection, "kind"), word) orelse return null, .args = args };
     }
 };
@@ -170,7 +175,13 @@ pub fn integerName(word: []const u8) ?Res {
     return .{ .arbitrary_int = .{ .signed = word[0] == 'i', .bits = @intCast(bits) } };
 }
 
-pub const Fault = struct { place: Place, token: tree.Token, code: Code, text: []const u8 };
+pub const Fault = struct {
+    place: Place,
+    token: tree.Token,
+    code: Code,
+    text: []const u8,
+    choices: ?enum { type_name, value, prefix, macro } = null,
+};
 pub const Code = enum {
     syntax,
     unresolved_import,
@@ -259,7 +270,7 @@ pub const Code = enum {
 pub const interface = {};
 
 // A single identifier parses as a type even when it names a const parameter.
-pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
+pub fn constPath(c: anytype, owner: Def, p: Place) std.mem.Allocator.Error!?tree.Index {
     const t = c.ast(p.buffer);
     if (p.node == .none or t.tag(p.node) != .ty_path) return null;
     const i = t.as(.ty_path, p.node).path;
@@ -268,7 +279,15 @@ pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
     if (path.qself != .none or path.global != .no or path.segments.len != 1) return null;
     const name = c.symbol(p, t.token(t.list(path.segments)[0]));
     if (c.candidate(owner, name, .types) != null) return null;
-    const value = c.candidate(owner, name, .values) orelse return null;
+    const value = c.candidate(owner, name, .values) orelse {
+        if (c.options.edition != .blaze2027) return null;
+        const module = c.scope(owner);
+        if ((try c.candidates(module, name, .types, false, c.work)).len != 0) return null;
+        for (try c.candidates(module, name, .values, false, c.work)) |hit| {
+            if (c.column(hit.def, .kind) == .const_) return i;
+        }
+        return null;
+    };
     if (value != .def) return null;
     const kind = c.column(value.def, .kind);
     return if (kind == .param_const or kind == .const_ or kind == .assoc_const) i else null;

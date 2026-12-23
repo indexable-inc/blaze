@@ -227,6 +227,14 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeAll(": ");
             try term(w, ts, q, x.region, n);
         },
+        .each_field => |x| {
+            const args = ts.items(x.args);
+            try w.writeAll("each ");
+            try term(w, ts, q, args[0].term(), n);
+            try w.writeAll(": ");
+            try item(w, q, x.trait);
+            try generics(w, ts, q, args[1..], n);
+        },
         .const_holds => |x| try term(w, ts, q, x.value, n),
         .const_has_type => |x| {
             try w.writeAll("const ");

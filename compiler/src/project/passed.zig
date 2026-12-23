@@ -177,6 +177,7 @@ fn outside(a: A, io: Io, env: *const std.process.Environ.Map, goal: Goal) ![16]u
     inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(std.mem.sliceTo(&@field(u, name), 0));
     const cpu = @import("builtin").cpu;
     h.update(cpu.model.name);
+    h.update(std.mem.asBytes(&@as(u64, std.heap.pageSize())));
     h.update(std.mem.asBytes(&@as(u64, std.Thread.getCpuCount() catch 0)));
     var it = env.iterator();
     var sum: [16]u8 = @splat(0);

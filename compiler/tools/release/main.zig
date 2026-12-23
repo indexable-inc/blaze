@@ -61,6 +61,11 @@ fn unpack(a: A, reader: *Io.Reader, prefix: S) !Files {
     return files;
 }
 
+fn unfit(path: []const u8, line: usize) error{PatchDoesNotFit} {
+    if (!@import("builtin").is_test) std.debug.print("The patch does not fit {s}:{d}.\n", .{ path, line });
+    return error.PatchDoesNotFit;
+}
+
 /// Applies a patch of git that only adds lines and files. Any other patch is refused.
 fn patch(a: A, files: *Files, text: S) !void {
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -83,14 +88,14 @@ fn patch(a: A, files: *Files, text: S) !void {
             at = 1;
         } else if (std.mem.cutPrefix(u8, line.?, "@@ -")) |hunk| {
             const start = try std.fmt.parseInt(usize, hunk[0 .. std.mem.findAny(u8, hunk, ", ") orelse return error.BadPatch], 10);
-            while (at < start) : (at += 1) try out.print(a, "{s}\n", .{old.next() orelse return error.PatchDoesNotFit});
+            while (at < start) : (at += 1) try out.print(a, "{s}\n", .{old.next() orelse return unfit(path, at)});
         } else if (path.len == 0 or line.?.len == 0) {
             // What git says about the file, or the end of the patch.
         } else switch (line.?[0]) {
             '+' => try out.print(a, "{s}\n", .{line.?[1..]}),
             ' ' => {
-                const same = old.next() orelse return error.PatchDoesNotFit;
-                if (!std.mem.eql(u8, same, line.?[1..])) return error.PatchDoesNotFit;
+                const same = old.next() orelse return unfit(path, at);
+                if (!std.mem.eql(u8, same, line.?[1..])) return unfit(path, at);
                 try out.print(a, "{s}\n", .{same});
                 at += 1;
             },

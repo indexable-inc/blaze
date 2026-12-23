@@ -77,13 +77,17 @@ const Client = struct {
         try c.notify("notifications/initialized", struct {}{});
     }
 
-    const Answer = struct { text: S, failed: bool };
+    const Answer = struct { text: S, failed: bool, did: []const Value };
 
     fn cell(c: *Client, code: S) !Answer {
         const asked = Io.Timestamp.now(c.io, .awake);
         try c.send("tools/call", .{ .name = "blaze", .arguments = .{ .code = code } });
         const r = (try c.receive()).object;
-        const answer: Answer = .{ .text = r.get("content").?.array.items[0].object.get("text").?.string, .failed = r.get("isError").?.bool };
+        const answer: Answer = .{
+            .text = r.get("content").?.array.items[0].object.get("text").?.string,
+            .failed = r.get("isError").?.bool,
+            .did = r.get("structuredContent").?.object.get("did").?.array.items,
+        };
         print("{d:>7.1} ms  {s}\n", .{ since(c.io, asked), code });
         return answer;
     }
@@ -166,8 +170,20 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
 
     // Another server knows nothing of this one, and has what it was given.
     const grant = try std.fmt.allocPrint(a, "fs=rw:{s}", .{dir});
-    var other = try Client.open(a, io, env, program, &.{ "--grant", grant, "--grant", "env=" ++ given }, dir);
+    var other = try Client.open(a, io, env, program, &.{ "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
     try other.hello();
+    try other.wants("struct Sample { n: i32 }", false, &.{});
+    try other.wants("fn sample() -> Option<Sample> { Sample { n: 42 } }", true, &.{"accept: yes"});
+    const accepted = try other.cell("yes");
+    if (accepted.failed or accepted.did.len != 1) return error.ExpectedOneEdit;
+    try expect("wrap", accepted.did[0].object.get("name").?.string, true);
+    try expect("did: ", accepted.text, false);
+    try expect(accepted.did[0].object.get("edit").?.string, accepted.text, false);
+    try other.wants("match sample() { Some(s) => s.n, None => 0 }", false, &.{"42\n"});
+    try other.wants("behavior.wrap = auto", false, &.{"wrap = auto"});
+    try other.wants("behavior.say = off", false, &.{"say = off"});
+    const quiet = try other.cell("fn another() -> Option<Sample> { Sample { n: 7 } }");
+    if (quiet.failed or quiet.did.len != 1 or std.mem.find(u8, quiet.text, "did: ") != null) return error.ExpectedSilentEdit;
     try other.wants("double(21)", true, &.{"error"});
     try other.wants("{ std::fs::write(\"new.txt\", \"text\")?; std::fs::read_to_string(\"new.txt\")?.len() }", false, &.{"4\n"});
     try other.wants(asks, false, &.{canary});

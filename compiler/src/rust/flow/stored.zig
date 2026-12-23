@@ -274,6 +274,9 @@ pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
     };
 }
 
+/// For `mono/literal.zig`, whose store entries do not depend on how graphs are built.
+pub const constantList = @import("build/mod.zig").constantList;
+
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
     if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {

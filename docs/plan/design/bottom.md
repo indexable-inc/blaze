@@ -3,7 +3,7 @@ status: plan
 summary: "The item layer and the commands above it, rebuilt from scratch, one consolidated spec: goal order, principles, keys and records, files, the name rules R1 to R11, expansion, signatures and bodies, commands, code rules, Relax, the ladder and floors. Pull at item grain; names, the driver and the store are as decided in end-state.md (D157 to D161), linked from sections 6, 9 and 10. run, test, check and build run code records in the program's own process. Zero third-party crates, no std or alloc in blaze's own code, with dated exceptions."
 date: 2026-11-15
 phase: partial
-built: [crates/blaze-zir, crates/blaze-surface, crates/blaze-scope, crates/blaze-typeck, crates/blaze-solve, crates/blaze-engine, crates/blaze-drive, crates/blaze-cas, crates/blaze-run]
+built: [crates/blaze-solve]
 ---
 # The bottom layer, from scratch
 

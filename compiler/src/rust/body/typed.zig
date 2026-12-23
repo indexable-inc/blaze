@@ -34,7 +34,7 @@ pub const Resolution = union(enum) {
     local: hir.Local,
     /// A function, method, const, constructor, static: with all arguments.
     /// `left`: a trait's constant in a pattern, whose impl leaves it to the trait.
-    item: struct { def: Def, args: ty.List, left: bool = false },
+    item: struct { def: Def, args: ty.List, left: bool = false, literal: enum { none, constant, runtime } = .none },
     field: u32,
     variant: u32,
     /// A const parameter.
@@ -169,7 +169,7 @@ pub const Typed = struct {
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
-pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty, member: bool = false, implied_by: Def = .none };
+pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty, member: bool = false, implied_by: Def = .none, output: ty.Term = .err, closure: bool = false };
 
 /// The text exists only at instantiation. Keep its byte offset and the call site together in the instance refusal.
 pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reason: []const u8) anyerror {

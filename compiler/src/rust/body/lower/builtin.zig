@@ -51,6 +51,7 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
             return .{ .asm_ = try alloc(h.Asm, b.a, &b.builtins.assemblies, value) };
         },
         .format => |f| {
+            if (b.operands == null) b.operands = out;
             if (f.args.len != nodes.len) return error.BuiltinOperands;
             args.uses = try f.uses(b.a);
             args.folds = try b.a.alloc(Fold, nodes.len);

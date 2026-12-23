@@ -99,7 +99,7 @@ fn Walk(comptime Q: type) type {
             defer w.depth -= 1;
             switch (ts.get(t)) {
                 inline .adt, .foreign, .fn_def => |x| try w.name(x.def),
-                inline .is_trait, .exists_trait, .exists_auto => |x| try w.name(x.trait),
+                inline .each_field, .is_trait, .exists_trait, .exists_auto => |x| try w.name(x.trait),
                 .alias => |x| switch (x.kind) {
                     .opaque_ => {
                         const saved = w.opaques;

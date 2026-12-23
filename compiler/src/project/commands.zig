@@ -2150,6 +2150,100 @@ test "rust.check tests run again only when something they can reach changed, and
     }
 }
 
+test "rust.check tests run again according to trusted footprints in their own crate" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try trial.build(
+        \\#[blaze::footprint(clock, trusted = "may sample a timer")] fn ticks() {}
+        \\#[blaze::footprint(environment, trusted = "may read a setting")] fn config() {}
+        \\#[blaze::footprint(files, trusted = "may open a path")] fn load() {}
+        \\#[blaze::footprint(random, trusted = "may draw entropy")] fn draw() {}
+        \\#[blaze::footprint(thread, trusted = "may read the native id")] fn worker() {}
+        \\#[blaze::footprint(process, trusted = "may launch a child")] fn launch() {}
+        \\#[blaze::footprint(file_time, trusted = "timestamp")] fn timestamp() {}
+        \\#[blaze::footprint(inode, trusted = "file identity")] fn number() {}
+        \\#[blaze::footprint(descriptor, trusted = "raw handle")] fn handle() {}
+        \\#[blaze::footprint(other_metadata, trusted = "device identifier")] fn device() {}
+        \\#[test] fn mtime() { timestamp(); }
+        \\#[test] fn inode() { number(); }
+        \\#[test] fn descriptor() { handle(); }
+        \\#[test] fn metadata() { device(); }
+        \\#[test] fn time() { ticks(); }
+        \\#[test] fn env() { config(); }
+        \\#[test] fn disk() { load(); }
+        \\#[test] fn entropy() { draw(); }
+        \\#[test] fn identity() { worker(); }
+        \\#[test] fn child() { launch(); }
+        \\unsafe extern "C" { fn sysconf(x: i32) -> i64; }
+        \\fn query() { unsafe { sysconf(4); } }
+        \\#[test] fn undeclared() { query(); }
+        \\#[blaze::footprint(instruction, trusted = "no machine helpers here")]
+        \\fn wrapper() { query(); }
+        \\#[test] fn system_call() { wrapper(); }
+        \\use std::sync::atomic::{AtomicU32, Ordering};
+        \\#[blaze::footprint(settled, trusted = "initialized before any test")]
+        \\static READY: AtomicU32 = AtomicU32::new(1);
+        \\#[blaze::footprint(sentinel, trusted = "distinguished address")]
+        \\static EMPTY: AtomicU32 = AtomicU32::new(0);
+        \\#[blaze::footprint(compares, trusted = "checks identity only")]
+        \\fn same(p: &AtomicU32) -> bool { std::ptr::eq(p, &EMPTY) }
+        \\#[test] fn separate() { assert!(!same(&READY)); }
+        \\#[test] fn shared() { query(); EMPTY.store(READY.load(Ordering::Relaxed), Ordering::Relaxed); }
+        \\#[test] fn linked() { let _ = EMPTY.load(Ordering::Relaxed); }
+        \\#[blaze::footprint(hidden, trusted = "the result is discarded")]
+        \\fn discard(_: ()) { query(); }
+        \\#[test] fn silent() { discard(()); }
+        \\#[test] fn argument() { discard(query()); }
+        \\#[blaze::footprint(world_clock, trusted = "virtual clock")] fn tick() { ticks(); }
+        \\#[blaze::footprint(world_environment, trusted = "local copy")] fn setting() { config(); }
+        \\#[blaze::footprint(world_files, trusted = "recorded answers")] fn replay() { load(); }
+        \\#[blaze::footprint(world_random, trusted = "seeded by test")] fn seeded() { draw(); }
+        \\#[blaze::footprint(scheduled, trusted = "virtual workers")]
+        \\mod tasks {
+        \\    pub struct Task;
+        \\    impl Task { pub fn run() { super::worker(); } }
+        \\    #[blaze::footprint(ordinary, trusted = "outside the scheduler")]
+        \\    pub fn escape() { super::query(); }
+        \\}
+        \\#[test] fn override_default() { tasks::escape(); }
+        \\#[test] fn both() { tick(); ticks(); }
+        \\#[test] fn repeatable() { tick(); setting(); replay(); seeded(); tasks::Task::run(); }
+        \\#[blaze::footprint(sets, trusted = "may change a setting")] fn change() {}
+        \\#[blaze::footprint(traces, trusted = "depends on backtrace settings")] fn trace() {}
+        \\#[test] fn writer() { launch(); change(); }
+        \\#[test] fn reader() { trace(); }
+    , &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(made, &.{"time env disk entropy identity child undeclared argument writer reader override_default both mtime inode descriptor metadata system_call shared linked"});
+    const clock =
+        \\#[blaze::footprint(world_clock, trusted = "virtual clock")] fn tick() -> i32 { helper() }
+        \\#[test] fn repeatable() { assert_eq!(tick(), 1); }
+        \\#[blaze::footprint(location, trusted = "reads the caller position")]
+        \\#[track_caller] fn position() -> &'static std::panic::Location<'static> { std::panic::Location::caller() }
+        \\#[test] fn moved() { let _ = position(); }
+    ;
+    const first = try trial.build("fn helper() -> i32 { 1 }\n" ++ clock, &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, first, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(first, &.{});
+    const changed = try trial.build("fn helper() -> i32 { 2 }\n\n" ++ clock, &out.writer);
+    try trial.runs(changed, &.{"repeatable moved"});
+    const hooks = try trial.build(
+        \\#[blaze::footprint(hooks, trusted = "may replace the panic handler")] fn install() {}
+        \\#[test] fn setter() { install(); }
+        \\#[test] fn other() {}
+    , &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, hooks, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(hooks, &.{"setter other"});
+}
+
 test "rust.check tests run again after a bare atomic spin loses the fixed world" {
     if (comptime Target.host == null) return error.SkipZigTest;
     const t = std.testing;

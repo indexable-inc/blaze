@@ -3,7 +3,7 @@ status: plan
 summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 (an awaited result made at the resumption), 8 (closure bodies and nested async blocks as their own flows) and 9 (`Copy` refused at the impl's head), rule 4's interim library-callee list (per method and argument), proved-`None` places behind a reference written without an overwrite, a dump of the marked and holding types, on the new layer's flow (front2 borrow_linear.rs over `crates/blaze-borrow/src/lower/linear.rs`); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
 date: 2026-11-02
 phase: partial
-built: [crates/blaze-surface/src/tool_attrs.rs, crates/blaze-typeck/src/borrow_air, crates/blaze-ladder/src/front2/borrow_linear.rs, library/core/src/option.rs, library/core/src/result.rs]
+built: [library/core/src/option.rs, library/core/src/result.rs]
 ---
 # Lane linear: `#[blaze::linear]`
 

@@ -85,7 +85,7 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             switch (w.ts.get(t)) {
                 inline .adt, .alias, .foreign => |x| w.crate(x.def),
-                inline .is_trait, .exists_trait => |x| w.crate(x.trait),
+                inline .each_field, .is_trait, .exists_trait => |x| w.crate(x.trait),
                 else => {},
             }
             return fold.mapChildren(w.ts, t, w);
@@ -545,6 +545,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                         try c.type_(x.term.term());
                     }
                 },
+                .each_field => |x| for (c.ts.items(x.args)) |arg| try c.type_(arg.term()),
                 .outlives_ty => |x| try c.type_(x.ty),
                 else => {},
             }

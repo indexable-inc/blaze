@@ -42,7 +42,7 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
     var copy = false;
     for (places) |at| {
         const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
+        if (t.tag(at.node) != .attr or c.proc(at) != null or c.macros.refused_attrs.contains(at)) continue;
         const attr = t.as(.attr, at.node);
         const derived = c.builtins.attributes.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), c.column(d, .place), at);
         if (derived) |is_const| {
@@ -64,7 +64,7 @@ const Named = struct {
     end: u32,
     segments: std.ArrayList(ids.Symbol) = .empty,
 
-    const Macro = struct { tok: u32, found: ?Def };
+    const Macro = struct { tok: u32, found: ?Def, reported: bool = false };
 
     fn init(v: tt.View, args: tree.Range) error{InvalidDerive}!Named {
         const start = @backingInt(args.start);
@@ -73,7 +73,7 @@ const Named = struct {
         return .{ .v = v, .i = start + 1, .end = end - 1 };
     }
 
-    fn next(n: *Named, c: *Crate, scope: Def) !?Macro {
+    fn next(n: *Named, c: *Crate, scope: Def, settled: ?Place) !?Macro {
         const tags = n.v.tokens.tags;
         const end = n.end;
         if (n.i >= end) return null;
@@ -102,7 +102,16 @@ const Named = struct {
         n.i += 1;
         const collect = @import("../collect.zig");
         const site = collect.definition(c, n.v.tokens.context(inner + @as(u32, @intFromBool(global))));
-        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse return .{ .tok = tok, .found = null };
+        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse {
+            // A helper probes before imports settle. Only the final list can search.
+            if (settled) |at| if (c.options.edition == .blaze2027 and !global and !collect.opaqueMark(c, site)) {
+                if (try c.foundMacro(scope, n.segments.items, at, .attribute)) |res| {
+                    if (res == .err) return .{ .tok = tok, .found = null, .reported = true };
+                    return .{ .tok = tok, .found = res.def };
+                }
+            };
+            return .{ .tok = tok, .found = null };
+        };
         return .{ .tok = tok, .found = if (r.res == .def and r.unresolved == 0) r.res.def else null };
     }
 };
@@ -112,7 +121,7 @@ pub fn claims(c: *Crate, scope: Def, at: Place, name: ids.Symbol) !?bool {
     var unknown = false;
     // `list` reports what is wrong with the derive.
     var named = Named.init(c.view(at.buffer), c.ast(at.buffer).as(.attr, at.node).args) catch return false;
-    while (named.next(c, scope) catch |err| switch (err) {
+    while (named.next(c, scope, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     }) |x| {
@@ -131,16 +140,21 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
     const scope = c.scope(d);
     var found: std.ArrayList(struct { tok: u32, home: *const Crate, name: Str }) = .empty;
     var named = Named.init(v, args) catch return c.fault(at, .invalid_attribute, "derive");
-    while (named.next(c, scope) catch |err| switch (err) {
+    while (named.next(c, scope, at) catch |err| switch (err) {
         error.InvalidDerivePath => return c.fault(at, .invalid_attribute, "derive path"),
         error.InvalidDeriveSeparator => return c.fault(at, .invalid_attribute, "derive separator"),
         else => |e| return e,
     }) |x| {
         const tok = x.tok;
         const m = x.found orelse {
-            try c.fault(at, .unresolved_macro, v.word(tok));
+            if (!x.reported) try c.fault(at, .unresolved_macro, v.word(tok));
             continue;
         };
+        if (try c.macroRefused(at, v, tok, m, true)) {
+            const proc = @import("../proc.zig");
+            if (proc.helpersOf(c, m)) |helpers| try proc.claim(c, d, helpers);
+            continue;
+        }
         const h = c.home(m);
         const key = h.metadata.items[m.index].builtin orelse {
             if (try walk.derive(d, at, m, v.origin(tok))) continue;

@@ -615,9 +615,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     var indexed: IdMap(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
-        if (node == .lit and node.lit == .str) {
+        if (res.item.literal != .none) {
             const ft = try ts.make(.{ .fn_def = .{ .def = res.item.def, .args = res.item.args } });
-            try facts.literals.put(a, i, try @import("../literal.zig").Call.init(ts, q, ft));
+            const call = try @import("../literal.zig").Call.init(ts, q, ft);
+            _ = try facts.classify(&solver, call.input, 0);
+            _ = try facts.classify(&solver, call.output, 0);
+            try facts.literals.put(a, i, call);
             continue;
         }
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
