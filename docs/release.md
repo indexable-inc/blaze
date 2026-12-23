@@ -56,8 +56,8 @@ pinned checksum or the release's `SHA256SUMS`.
 | `channels/stable` | the version of the latest release, and a newline; the name is from when there were channels | 60 s |
 | `channels/canary` | the same, for an installer from then | 60 s |
 | `native/<name>` | an input that blaze fetches; its name ends in the first 16 digits of its SHA-256 | a year, `immutable` |
-| `install.sh` | `site/install.sh` with the latest release's checksums in it | 60 s |
-| `install.ps1` | `site/install.ps1` | 60 s |
+| `install.sh` | `packages/site-web/install.sh` with the latest release's checksums in it | 60 s |
+| `install.ps1` | `packages/site-web/install.ps1` | 60 s |
 
 ## The smoke corpus
 
@@ -87,7 +87,7 @@ refuse that (E0015), so these four are for the older compiler.
 
 `ci.yml` must pass on the commit. `main` tests only the newest commit of a queue, so take one that has a run,
 or start one with `gh workflow run ci.yml --ref main`. A version that fails `install.yml` is published but never becomes the
-latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `tools/ci/ecosystem.json`
+latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `compiler/tools/ci/ecosystem.json`
 with the latest release every day.
 
 ## Hermetic CI

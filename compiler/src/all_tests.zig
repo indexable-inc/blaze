@@ -62,6 +62,7 @@ comptime {
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/glibc.zig");
+    _ = @import("codegen/gpu/msl.zig");
     _ = @import("codegen/inline_asm.zig");
     _ = @import("codegen/jit_image.zig");
     _ = @import("codegen/macho.zig");

@@ -179,7 +179,7 @@ beside the pool's `cx.workers() - 1`, decided once in `DirtySuites::run`.
    as a job that runs `needs.serve` itself (piece 3), `Answer` is a channel write, `Dropped` is
    counted, `Kill` is `RunChild::kill`, `Reap` closes the row; (4) `OneEach`, `sweep`,
    `next_turn`, `DRAIN_EVERY`, `Signals::wait` and the per-child future are deleted in the same
-   change (tools/switches.txt row: test_drive.rs to serve_loop.rs).
+   change (compiler/tools/dev/switches.txt row: test_drive.rs to serve_loop.rs).
 3. **Nothing that scales with the program on the command thread.** The record walk moves into
    the job: a request becomes a worker's walk + make; the command thread routes and writes back.
    Per-suite names records and lazy tables become one shared, read-only copy the workers read in

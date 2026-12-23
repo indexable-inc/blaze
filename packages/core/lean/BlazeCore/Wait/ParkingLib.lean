@@ -4,7 +4,7 @@ import BlazeModel.blaze_core.wait.parking.no_unpark_is_lost
 
 /-!
 The program points of blaze-core's real `park` and `unpark` (their generated models,
-tools/lean/BlazeModel/blaze_core/wait/parking) at the instance `no_unpark_is_lost` runs, and each
+packages/proofs/BlazeModel/blaze_core/wait/parking) at the instance `no_unpark_is_lost` runs, and each
 point's shape: one operation and the point each answer leads to. Each point is a definition the
 translator named (`park.Shared_Still.at_1`, `park.Shared_Still.loop_0.at_5`,
 `unpark.Shared.at_1`, ...) at its arguments; no model text is copied. A point's argument that

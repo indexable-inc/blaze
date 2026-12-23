@@ -7,7 +7,7 @@ date: 2026-11-27
 
 ## What
 
-`packages/ids/src/key.rs` (home row "key encoding (KeyPart, KeyWriter)" in tools/homes.txt):
+`packages/ids/src/key.rs` (home row "key encoding (KeyPart, KeyWriter)" in compiler/tools/dev/homes.txt):
 
 - `KeyWriter::new(&DOMAIN).field(F, &value)...finish() -> ContentId`. A field is
   `Field::new(n)`, written as a u16 LE before its part. `field_with` takes a fallible fill, so a

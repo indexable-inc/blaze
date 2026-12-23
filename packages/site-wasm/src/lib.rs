@@ -2,7 +2,7 @@
 //! client runtime over [`blaze_ecs::World`] for the Blaze website.
 //!
 //! Replaces all legacy client TypeScript (`site/client/*.ts`, `site/client/lib/*.ts`) with one
-//! freestanding WASM module driven by a minimal plain JS DOM shim (`site/static/blaze_shim.js`).
+//! freestanding WASM module driven by a minimal plain JS DOM shim (`packages/site-web/static/blaze_shim.js`).
 //!
 //! ## C-ABI Exports
 //! - `site_wasm_new() -> u32`: allocate a per-instance arena + `blaze-ecs` client state handle

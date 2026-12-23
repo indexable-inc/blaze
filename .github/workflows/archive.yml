@@ -5,7 +5,7 @@ name: archive
 on:
   push:
     branches: [main]
-    paths: ['compiler/tools/release/**', 'compiler/src/main.zig', 'compiler/src/cli/removed.zig', 'compiler/src/cli/explain.zig', 'compiler/src/cli/store_cmd.zig', 'compiler/src/cli/env_cmd.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', 'compiler/src/project/confined.zig', 'site/install.ps1', '.github/actions/library/**', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
+    paths: ['compiler/tools/release/**', 'compiler/src/main.zig', 'compiler/src/cli/removed.zig', 'compiler/src/cli/explain.zig', 'compiler/src/cli/store_cmd.zig', 'compiler/src/cli/env_cmd.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', 'compiler/src/project/confined.zig', 'packages/site-web/install.ps1', '.github/actions/library/**', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
   workflow_call:
     inputs:
       version:
@@ -78,11 +78,11 @@ jobs:
           $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $www -PassThru -NoNewWindow
           Start-Sleep 3
           $env:BLAZE_RELEASES = 'http://127.0.0.1:8765'
-          $wrong = try { Get-Content -Raw ..\site\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
+          $wrong = try { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
           if ($wrong -notmatch 'checksum' -or (Test-Path "$HOME\.blaze\bin\blaze.exe")) { throw "a wrong checksum: $wrong" }
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$sum  $file"
           # Twice: the second replaces the first.
-          foreach ($time in 1, 2) { Get-Content -Raw ..\site\install.ps1 | Invoke-Expression }
+          foreach ($time in 1, 2) { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression }
           $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
           if (@($path -split ';' | Where-Object { $_ -eq "$HOME\.blaze\bin" }).Count -ne 1) { throw "PATH: $path" }
           if (Get-ChildItem -Force "$HOME\.blaze" -Filter '.install.*') { throw 'temporary files stay' }

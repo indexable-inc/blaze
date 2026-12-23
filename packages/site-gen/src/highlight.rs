@@ -1,6 +1,6 @@
 //! Pure `#![no_std]` syntax highlighter for Rust, TOML, and Bash code blocks.
 //!
-//! Replaces `highlight.js` + `site/gen/highlight.ts` cleanly, emitting the exact `.hljs-*` CSS
+//! Replaces `highlight.js` + `packages/site-web/gen/highlight.ts` cleanly, emitting the exact `.hljs-*` CSS
 //! classes styled by `doc-code` tokens plus `<span class="inlay">...</span>` for `«hint»` spans.
 
 use crate::RenderBuffer;

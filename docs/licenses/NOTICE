@@ -2,8 +2,8 @@ blaze
 Copyright (c) 2026 Indexable, Inc. and the blaze contributors
 Licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
 
-crates derived from rust-analyzer (MIT OR Apache-2.0): the front end's crates in crates/
-(hir-ty, hir-def, hir-expand, syntax, parser, base-db, syntax-tree and the rest), copyright the
+crates derived from rust-analyzer (MIT OR Apache-2.0): syntax, parser and
+syntax-tree in packages/, copyright the
 rust-analyzer developers; their license texts are docs/licenses/rust-analyzer-LICENSE-MIT and
 docs/licenses/rust-analyzer-LICENSE-APACHE.
 

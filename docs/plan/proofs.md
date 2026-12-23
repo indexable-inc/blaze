@@ -1,32 +1,32 @@
 ---
 status: current
-summary: Snapshot of Lean theorem statements grouped by their `row` in tools/lean/theorems.json.
+summary: Snapshot of Lean theorem statements grouped by their `row` in packages/proofs/theorems.json.
 ---
 # Proofs
 
-The former audit required each theorem in `tools/lean/` and `tools/lean/analysis` to rest
+The former audit required each theorem in `packages/proofs/` and `packages/proofs/analysis` to rest
 only on `propext`, `Classical.choice` and `Quot.sound`. See [formal verification](design/formal-verification.md)
 for what each proof still trusts.
 
-202 theorems: 189 in `tools/lean`, 13 in `tools/lean/analysis`.
+202 theorems: 189 in `packages/proofs`, 13 in `packages/proofs/analysis`.
 
 ## E3
 
-**`Blaze.TypeAlgebra.typeset_canonical_order_independent`** (`Blaze.TypeAlgebra`, `tools/lean`): Inserting two erased type keys into a canonical TypeSet in either order produces the same set.
+**`Blaze.TypeAlgebra.typeset_canonical_order_independent`** (`Blaze.TypeAlgebra`, `packages/proofs`): Inserting two erased type keys into a canonical TypeSet in either order produces the same set.
 
 ```lean
 theorem typeset_canonical_order_independent (s : TypeSet) (a b : TypeKey) :
     (s.insert a).insert b = (s.insert b).insert a
 ```
 
-**`Blaze.TypeAlgebra.typeset_insert_idempotent`** (`Blaze.TypeAlgebra`, `tools/lean`): Inserting an erased type key twice into a canonical TypeSet collapses duplicates idempotently.
+**`Blaze.TypeAlgebra.typeset_insert_idempotent`** (`Blaze.TypeAlgebra`, `packages/proofs`): Inserting an erased type key twice into a canonical TypeSet collapses duplicates idempotently.
 
 ```lean
 theorem typeset_insert_idempotent (s : TypeSet) (a : TypeKey) :
     (s.insert a).insert a = s.insert a
 ```
 
-**`Blaze.TypeAlgebra.typeset_disjoint_borrow_sound`** (`Blaze.TypeAlgebra`, `tools/lean`): Distinct erased type keys in a canonical TypeSet always occupy distinct slot indices.
+**`Blaze.TypeAlgebra.typeset_disjoint_borrow_sound`** (`Blaze.TypeAlgebra`, `packages/proofs`): Distinct erased type keys in a canonical TypeSet always occupy distinct slot indices.
 
 ```lean
 theorem typeset_disjoint_borrow_sound (s : TypeSet) (a b : TypeKey) (i j : Nat)
@@ -34,7 +34,7 @@ theorem typeset_disjoint_borrow_sound (s : TypeSet) (a b : TypeKey) (i j : Nat)
     i ≠ j
 ```
 
-**`Blaze.TypeAlgebra.union_widen_preserves_member`** (`Blaze.TypeAlgebra`, `tools/lean`): Widening a structural union U to a superset V preserves membership and guarantees a valid re-tag lookup in V.
+**`Blaze.TypeAlgebra.union_widen_preserves_member`** (`Blaze.TypeAlgebra`, `packages/proofs`): Widening a structural union U to a superset V preserves membership and guarantees a valid re-tag lookup in V.
 
 ```lean
 theorem union_widen_preserves_member (u v : UnionTy) (hsub : u.Sub v) (k : TypeKey) (tag : Nat)
@@ -42,7 +42,7 @@ theorem union_widen_preserves_member (u v : UnionTy) (hsub : u.Sub v) (k : TypeK
     v.members.mem k ∧ ∃ newTag, v.tagOf k = some newTag
 ```
 
-**`Blaze.TypeAlgebra.union_narrow_complete`** (`Blaze.TypeAlgebra`, `tools/lean`): Every member of a structural union U is either the matched member m or remains in U \ {m}, which excludes m.
+**`Blaze.TypeAlgebra.union_narrow_complete`** (`Blaze.TypeAlgebra`, `packages/proofs`): Every member of a structural union U is either the matched member m or remains in U \ {m}, which excludes m.
 
 ```lean
 theorem union_narrow_complete (u : UnionTy) (m k : TypeKey) (hk : u.members.mem k) :
@@ -51,7 +51,7 @@ theorem union_narrow_complete (u : UnionTy) (m k : TypeKey) (hk : u.members.mem 
 
 ## S1
 
-**`BlazeStd.Capability.dir_narrow_subtree_to_flat_monotone`** (`BlazeStd.Capability`, `tools/lean`): Narrowing a Dir capability from Subtree to Flat is monotone: every path Flat allows is allowed by Subtree.
+**`BlazeStd.Capability.dir_narrow_subtree_to_flat_monotone`** (`BlazeStd.Capability`, `packages/proofs`): Narrowing a Dir capability from Subtree to Flat is monotone: every path Flat allows is allowed by Subtree.
 
 ```lean
 theorem dir_narrow_subtree_to_flat_monotone (p : RelPath)
@@ -59,7 +59,7 @@ theorem dir_narrow_subtree_to_flat_monotone (p : RelPath)
     allows Scope.Subtree p = true
 ```
 
-**`BlazeStd.Capability.dir_flat_rejects_nested`** (`BlazeStd.Capability`, `tools/lean`): A Flat-scoped Dir capability rejects every nested relative path.
+**`BlazeStd.Capability.dir_flat_rejects_nested`** (`BlazeStd.Capability`, `packages/proofs`): A Flat-scoped Dir capability rejects every nested relative path.
 
 ```lean
 theorem dir_flat_rejects_nested (p : RelPath)
@@ -67,7 +67,7 @@ theorem dir_flat_rejects_nested (p : RelPath)
     allows Scope.Flat p = false
 ```
 
-**`BlazeStd.Capability.dir_narrow_transitive`** (`BlazeStd.Capability`, `tools/lean`): Capability scope narrowing composes transitively without ever widening path authority.
+**`BlazeStd.Capability.dir_narrow_transitive`** (`BlazeStd.Capability`, `packages/proofs`): Capability scope narrowing composes transitively without ever widening path authority.
 
 ```lean
 theorem dir_narrow_transitive (s₁ s₂ s₃ : Scope)
@@ -75,7 +75,7 @@ theorem dir_narrow_transitive (s₁ s₂ s₃ : Scope)
     Narrowed s₃ s₁
 ```
 
-**`BlazeStd.Capability.chan_push_preserves_bound`** (`BlazeStd.Capability`, `tools/lean`): A successful push into a bounded FIFO channel preserves its fixed capacity invariant.
+**`BlazeStd.Capability.chan_push_preserves_bound`** (`BlazeStd.Capability`, `packages/proofs`): A successful push into a bounded FIFO channel preserves its fixed capacity invariant.
 
 ```lean
 theorem chan_push_preserves_bound {α : Type} (c c' : BoundedChan α) (v : α)
@@ -83,7 +83,7 @@ theorem chan_push_preserves_bound {α : Type} (c c' : BoundedChan α) (v : α)
     c'.withinBound
 ```
 
-**`BlazeStd.Capability.chan_pop_preserves_bound`** (`BlazeStd.Capability`, `tools/lean`): A successful pop from a bounded FIFO channel preserves its fixed capacity invariant.
+**`BlazeStd.Capability.chan_pop_preserves_bound`** (`BlazeStd.Capability`, `packages/proofs`): A successful pop from a bounded FIFO channel preserves its fixed capacity invariant.
 
 ```lean
 theorem chan_pop_preserves_bound {α : Type} (c c' : BoundedChan α) (v : α)
@@ -91,7 +91,7 @@ theorem chan_pop_preserves_bound {α : Type} (c c' : BoundedChan α) (v : α)
     c'.withinBound
 ```
 
-**`BlazeStd.Capability.chan_fifo_order`** (`BlazeStd.Capability`, `tools/lean`): Pushing a then b into an empty bounded channel of capacity at least 2 pops a first and b second.
+**`BlazeStd.Capability.chan_fifo_order`** (`BlazeStd.Capability`, `packages/proofs`): Pushing a then b into an empty bounded channel of capacity at least 2 pops a first and b second.
 
 ```lean
 theorem chan_fifo_order {α : Type} (cap : Nat) (hcap : 2 ≤ cap) (a b : α) :
@@ -104,14 +104,14 @@ theorem chan_fifo_order {α : Type} (cap : Nat) (hcap : 2 ≤ cap) (a b : α) :
 
 ## S2
 
-**`BlazeSafety.FieldView.conflictsWith_symm`** (`BlazeSafety.ViewSafety`, `tools/lean`): The struct-field view conflict relation is symmetric across any two active borrows.
+**`BlazeSafety.FieldView.conflictsWith_symm`** (`BlazeSafety.ViewSafety`, `packages/proofs`): The struct-field view conflict relation is symmetric across any two active borrows.
 
 ```lean
 theorem conflictsWith_symm (v1 v2 : FieldView) :
     v1.conflictsWith v2 = v2.conflictsWith v1
 ```
 
-**`BlazeSafety.FieldView.canNarrowTo_trans`** (`BlazeSafety.ViewSafety`, `tools/lean`): Field-view narrowing is transitive across chained reborrows.
+**`BlazeSafety.FieldView.canNarrowTo_trans`** (`BlazeSafety.ViewSafety`, `packages/proofs`): Field-view narrowing is transitive across chained reborrows.
 
 ```lean
 theorem canNarrowTo_trans {v1 v2 v3 : FieldView}
@@ -119,7 +119,7 @@ theorem canNarrowTo_trans {v1 v2 v3 : FieldView}
     v1.canNarrowTo v3 = true
 ```
 
-**`BlazeSafety.FieldView.canNarrowTo_sound`** (`BlazeSafety.ViewSafety`, `tools/lean`): Narrowing a field view never grants any new readable or writable field permission.
+**`BlazeSafety.FieldView.canNarrowTo_sound`** (`BlazeSafety.ViewSafety`, `packages/proofs`): Narrowing a field view never grants any new readable or writable field permission.
 
 ```lean
 theorem canNarrowTo_sound {v1 v2 : FieldView} (h : v1.canNarrowTo v2 = true) :
@@ -127,7 +127,7 @@ theorem canNarrowTo_sound {v1 v2 : FieldView} (h : v1.canNarrowTo v2 = true) :
     (∀ f : FieldIdx, v2.writable.contains f = true → v1.writable.contains f = true)
 ```
 
-**`BlazeSafety.FieldView.narrow_preserves_non_conflict`** (`BlazeSafety.ViewSafety`, `tools/lean`): Narrowing one of two non-conflicting field views preserves their conflict-freedom.
+**`BlazeSafety.FieldView.narrow_preserves_non_conflict`** (`BlazeSafety.ViewSafety`, `packages/proofs`): Narrowing one of two non-conflicting field views preserves their conflict-freedom.
 
 ```lean
 theorem narrow_preserves_non_conflict {v1 v2 v1' v2' : FieldView}
@@ -137,7 +137,7 @@ theorem narrow_preserves_non_conflict {v1 v2 v1' v2' : FieldView}
     v1'.conflictsWith v2' = false
 ```
 
-**`BlazeSafety.disjoint_views_non_interference`** (`BlazeSafety.ViewSafety`, `tools/lean`): When two active views do not conflict, mutating any field writable by the second leaves every field readable by the first bit-for-bit unchanged.
+**`BlazeSafety.disjoint_views_non_interference`** (`BlazeSafety.ViewSafety`, `packages/proofs`): When two active views do not conflict, mutating any field writable by the second leaves every field readable by the first bit-for-bit unchanged.
 
 ```lean
 theorem disjoint_views_non_interference
@@ -149,7 +149,7 @@ theorem disjoint_views_non_interference
     (h.writeField f val).readField g = h.readField g
 ```
 
-**`BlazeSafety.disjoint_views_trace_non_interference`** (`BlazeSafety.ViewSafety`, `tools/lean`): Any sequence of mutations through a non-conflicting view preserves every field readable by the peer view bit-for-bit.
+**`BlazeSafety.disjoint_views_trace_non_interference`** (`BlazeSafety.ViewSafety`, `packages/proofs`): Any sequence of mutations through a non-conflicting view preserves every field readable by the peer view bit-for-bit.
 
 ```lean
 theorem disjoint_views_trace_non_interference
@@ -161,7 +161,7 @@ theorem disjoint_views_trace_non_interference
     (h.applyWrites writes).readField g = h.readField g
 ```
 
-**`BlazeSafety.region_step_preservation`** (`BlazeSafety.RegionSafety`, `tools/lean`): Every small step of a region-checked program preserves heap and local region well-formedness without faulting.
+**`BlazeSafety.region_step_preservation`** (`BlazeSafety.RegionSafety`, `packages/proofs`): Every small step of a region-checked program preserves heap and local region well-formedness without faulting.
 
 ```lean
 theorem region_step_preservation {s1 s2 : RegionState}
@@ -169,7 +169,7 @@ theorem region_step_preservation {s1 s2 : RegionState}
     s2.WellFormed
 ```
 
-**`BlazeSafety.region_steps_preservation`** (`BlazeSafety.RegionSafety`, `tools/lean`): Multi-step execution of a region-checked program preserves region well-formedness across arbitrarily nested region scopes.
+**`BlazeSafety.region_steps_preservation`** (`BlazeSafety.RegionSafety`, `packages/proofs`): Multi-step execution of a region-checked program preserves region well-formedness across arbitrarily nested region scopes.
 
 ```lean
 theorem region_steps_preservation {s1 s2 : RegionState}
@@ -177,7 +177,7 @@ theorem region_steps_preservation {s1 s2 : RegionState}
     s2.WellFormed
 ```
 
-**`BlazeSafety.region_no_use_after_free`** (`BlazeSafety.RegionSafety`, `tools/lean`): A well-typed execution under Blaze's RegionEscape and G1 rules never dereferences a freed or reset region.
+**`BlazeSafety.region_no_use_after_free`** (`BlazeSafety.RegionSafety`, `packages/proofs`): A well-typed execution under Blaze's RegionEscape and G1 rules never dereferences a freed or reset region.
 
 ```lean
 theorem region_no_use_after_free
@@ -187,7 +187,7 @@ theorem region_no_use_after_free
     st.isBlockLive bid
 ```
 
-**`BlazeSafety.region_no_container_escape`** (`BlazeSafety.RegionSafety`, `tools/lean`): No aggregate, closure capture, dyn Trait object, or outer mutable write can smuggle an inner-region pointer past its region scope.
+**`BlazeSafety.region_no_container_escape`** (`BlazeSafety.RegionSafety`, `packages/proofs`): No aggregate, closure capture, dyn Trait object, or outer mutable write can smuggle an inner-region pointer past its region scope.
 
 ```lean
 theorem region_no_container_escape
@@ -198,7 +198,7 @@ theorem region_no_container_escape
     retVal.allPtrsValid st.exitRegion.liveAt (st.curDepth - 1)
 ```
 
-**`BlazeSafety.checkOutStmt_sound`** (`BlazeSafety.OutRefSafety`, `tools/lean`): The abstract definite-initialization transfer function for &out T statements is sound with respect to concrete slot execution.
+**`BlazeSafety.checkOutStmt_sound`** (`BlazeSafety.OutRefSafety`, `packages/proofs`): The abstract definite-initialization transfer function for &out T statements is sound with respect to concrete slot execution.
 
 ```lean
 theorem checkOutStmt_sound
@@ -209,7 +209,7 @@ theorem checkOutStmt_sound
     let out
 ```
 
-**`BlazeSafety.out_init_safety`** (`BlazeSafety.OutRefSafety`, `tools/lean`): Every &out T function accepted by out_init never reads uninitialized memory, targets only uninitialized storage on first write (skipping drop_in_place without leaking), and returns with the slot initialized.
+**`BlazeSafety.out_init_safety`** (`BlazeSafety.OutRefSafety`, `packages/proofs`): Every &out T function accepted by out_init never reads uninitialized memory, targets only uninitialized storage on first write (skipping drop_in_place without leaking), and returns with the slot initialized.
 
 ```lean
 theorem out_init_safety
@@ -218,7 +218,7 @@ theorem out_init_safety
     let out
 ```
 
-**`BlazeSafety.linear_no_leak_no_double_drop`** (`BlazeSafety.LinearitySafety`, `tools/lean`): Across normal exit, early return, try, overwrite, and unwind paths, every non-POD linear resource is consumed or dropped via DropWith exactly once and every BumpAlloc POD resource elides teardown with zero drops.
+**`BlazeSafety.linear_no_leak_no_double_drop`** (`BlazeSafety.LinearitySafety`, `packages/proofs`): Across normal exit, early return, try, overwrite, and unwind paths, every non-POD linear resource is consumed or dropped via DropWith exactly once and every BumpAlloc POD resource elides teardown with zero drops.
 
 ```lean
 theorem linear_no_leak_no_double_drop
@@ -230,7 +230,7 @@ theorem linear_no_leak_no_double_drop
       finalSt.BumpPodZeroDrops
 ```
 
-**`BlazeSafety.safe_core_step_sound`** (`BlazeSafety.NoSafeEscape`, `tools/lean`): Every small step of a well-typed Safe-Core configuration preserves the unified safety invariant without raising any escape fault.
+**`BlazeSafety.safe_core_step_sound`** (`BlazeSafety.NoSafeEscape`, `packages/proofs`): Every small step of a well-typed Safe-Core configuration preserves the unified safety invariant without raising any escape fault.
 
 ```lean
 theorem safe_core_step_sound
@@ -241,7 +241,7 @@ theorem safe_core_step_sound
     ∃ st', cfg' = .running st' ∧ SafeCoreInv rootCaps rootView peerView initHeap st'
 ```
 
-**`BlazeSafety.safe_core_trace_sound`** (`BlazeSafety.NoSafeEscape`, `tools/lean`): Every multi-step trace from an initial Safe-Core state preserves the unified safety invariant and never reaches any fault.
+**`BlazeSafety.safe_core_trace_sound`** (`BlazeSafety.NoSafeEscape`, `packages/proofs`): Every multi-step trace from an initial Safe-Core state preserves the unified safety invariant and never reaches any fault.
 
 ```lean
 theorem safe_core_trace_sound
@@ -252,7 +252,7 @@ theorem safe_core_trace_sound
     ∃ st', cfg = .running st' ∧ SafeCoreInv rootCaps rootView peerView initHeap st'
 ```
 
-**`BlazeSafety.safe_rust_no_escape`** (`BlazeSafety.NoSafeEscape`, `tools/lean`): Master No-Safe-Escape theorem: well-typed Safe-Core programs can never escalate to unsafe, escape regions via any container or indirection, widen or alias field views, forge capabilities outside their using set, read or return uninit &out slots, or leak or double-drop linear resources.
+**`BlazeSafety.safe_rust_no_escape`** (`BlazeSafety.NoSafeEscape`, `packages/proofs`): Master No-Safe-Escape theorem: well-typed Safe-Core programs can never escalate to unsafe, escape regions via any container or indirection, widen or alias field views, forge capabilities outside their using set, read or return uninit &out slots, or leak or double-drop linear resources.
 
 ```lean
 theorem safe_rust_no_escape
@@ -283,14 +283,14 @@ theorem safe_rust_no_escape
       (st'.halted = true → (∃ v, st'.outSlot = .val v) ∧ st'.lin.AllNonPodExactOnce)
 ```
 
-**`BlazeSafety.safe_cannot_execute_unsafe_op`** (`BlazeSafety.NoSafeEscape`, `tools/lean`): No Safe-Core program can execute a raw pointer dereference, unsafe fn call, extern FFI call, or static mut mutation, even transitively across calls and closures.
+**`BlazeSafety.safe_cannot_execute_unsafe_op`** (`BlazeSafety.NoSafeEscape`, `packages/proofs`): No Safe-Core program can execute a raw pointer dereference, unsafe fn call, extern FFI call, or static mut mutation, even transitively across calls and closures.
 
 ```lean
 theorem safe_cannot_execute_unsafe_op (st : RegionState) (ctx ctx' : SafeCheckCtx) (op : UnsafeOp) :
     ¬ SafeInstrTyped st ctx (.doUnsafe op) ctx'
 ```
 
-**`BlazeSafety.using_empty_cannot_invoke_cap`** (`BlazeSafety.NoSafeEscape`, `tools/lean`): A pure Safe-Core program with using {} can never forge or invoke Alloc, Fs, Clock, or Net capabilities anywhere in its execution.
+**`BlazeSafety.using_empty_cannot_invoke_cap`** (`BlazeSafety.NoSafeEscape`, `packages/proofs`): A pure Safe-Core program with using {} can never forge or invoke Alloc, Fs, Clock, or Net capabilities anywhere in its execution.
 
 ```lean
 theorem using_empty_cannot_invoke_cap (st : RegionState) (ctx ctx' : SafeCheckCtx) (c : Capability)
@@ -298,7 +298,7 @@ theorem using_empty_cannot_invoke_cap (st : RegionState) (ctx ctx' : SafeCheckCt
     ¬ SafeInstrTyped st ctx (.invokeCap c) ctx'
 ```
 
-**`BlazeSafety.safe_rust_no_escape_non_vacuous`** (`BlazeSafety.NoSafeEscape`, `tools/lean`): Constructive non-vacuity witness showing a nontrivial Safe-Core program with regions, views, capabilities, &out initialization, and linear teardown satisfies safe_rust_no_escape and halts cleanly.
+**`BlazeSafety.safe_rust_no_escape_non_vacuous`** (`BlazeSafety.NoSafeEscape`, `packages/proofs`): Constructive non-vacuity witness showing a nontrivial Safe-Core program with regions, views, capabilities, &out initialization, and linear teardown satisfies safe_rust_no_escape and halts cleanly.
 
 ```lean
 theorem safe_rust_no_escape_non_vacuous :
@@ -307,14 +307,14 @@ theorem safe_rust_no_escape_non_vacuous :
 
 ## V6
 
-**`Blaze.Mir.step_deterministic`** (`Blaze.Mir.Step`, `tools/lean`): A state has one next outcome: the semantics of MIR is deterministic.
+**`Blaze.Mir.step_deterministic`** (`Blaze.Mir.Step`, `packages/proofs`): A state has one next outcome: the semantics of MIR is deterministic.
 
 ```lean
 theorem step_deterministic (prog : Program) (st : State) (a b : Outcome Next)
     (ha : step prog st = a) (hb : step prog st = b) : a = b
 ```
 
-**`Blaze.Mir.run_mono`** (`Blaze.Mir.Run`, `tools/lean`): A run that ends (a value, a panic or undefined behaviour) ends the same with any more fuel.
+**`Blaze.Mir.run_mono`** (`Blaze.Mir.Run`, `packages/proofs`): A run that ends (a value, a panic or undefined behaviour) ends the same with any more fuel.
 
 ```lean
 theorem run_mono (prog : Program) :
@@ -322,7 +322,7 @@ theorem run_mono (prog : Program) :
       run prog n st = r → r ≠ Outcome.diverge → run prog (n + k) st = r
 ```
 
-**`Blaze.Mir.run_agree`** (`Blaze.Mir.Run`, `tools/lean`): Two runs of one state that both end give the same outcome, whatever their fuel.
+**`Blaze.Mir.run_agree`** (`Blaze.Mir.Run`, `packages/proofs`): Two runs of one state that both end give the same outcome, whatever their fuel.
 
 ```lean
 theorem run_agree (prog : Program) (st : State) (n m : Nat)
@@ -330,7 +330,7 @@ theorem run_agree (prog : Program) (st : State) (n m : Nat)
     run prog n st = run prog m st
 ```
 
-**`Blaze.Mir.State.read_write_other`** (`Blaze.Mir.State`, `tools/lean`): The frame lemma: a write at a place leaves the read of every place in another slot as it was.
+**`Blaze.Mir.State.read_write_other`** (`Blaze.Mir.State`, `packages/proofs`): The frame lemma: a write at a place leaves the read of every place in another slot as it was.
 
 ```lean
 theorem State.read_write_other (st st' : State) (p q : Pointer) (v : Value)
@@ -340,7 +340,7 @@ theorem State.read_write_other (st st' : State) (p q : Pointer) (v : Value)
 
 ## V8
 
-**`Blaze.Mir.run_mapBlocks`** (`Blaze.Mir.Opt.Local`, `tools/lean`): A rewrite that leaves each block's meaning as it was from every state preserves every run, with the same fuel.
+**`Blaze.Mir.run_mapBlocks`** (`Blaze.Mir.Opt.Local`, `packages/proofs`): A rewrite that leaves each block's meaning as it was from every state preserves every run, with the same fuel.
 
 ```lean
 theorem run_mapBlocks (f : BasicBlock → BasicBlock) (hf : BlockPreserving f)
@@ -348,7 +348,7 @@ theorem run_mapBlocks (f : BasicBlock → BasicBlock) (hf : BlockPreserving f)
     ∀ (fuel : Nat) (st : State), run (prog.mapBlocks f) fuel st = run prog fuel st
 ```
 
-**`Blaze.Mir.Sim.run`** (`Blaze.Mir.Opt.Sim`, `tools/lean`): A lockstep simulation through a map on states, under an invariant it keeps, gives equal runs for every fuel.
+**`Blaze.Mir.Sim.run`** (`Blaze.Mir.Opt.Sim`, `packages/proofs`): A lockstep simulation through a map on states, under an invariant it keeps, gives equal runs for every fuel.
 
 ```lean
 theorem Sim.run {src tgt : Program} {f : State → State} {Inv : State → Prop}
@@ -357,42 +357,42 @@ theorem Sim.run {src tgt : Program} {f : State → State} {Inv : State → Prop}
       Blaze.Mir.run tgt fuel (f st) = Blaze.Mir.run src fuel st
 ```
 
-**`Blaze.Mir.Opt.removeStorageMarkers_correct`** (`Blaze.Mir.Opt.RemoveStorageMarkers`, `tools/lean`): The program without storage markers runs as the program does, for every fuel and state.
+**`Blaze.Mir.Opt.removeStorageMarkers_correct`** (`Blaze.Mir.Opt.RemoveStorageMarkers`, `packages/proofs`): The program without storage markers runs as the program does, for every fuel and state.
 
 ```lean
 theorem removeStorageMarkers_correct (prog : Program) (fuel : Nat) (st : State) :
     run (removeStorageMarkers prog) fuel st = run prog fuel st
 ```
 
-**`Blaze.Mir.Opt.simplifyConstCondition_correct`** (`Blaze.Mir.Opt.SimplifyConstCondition`, `tools/lean`): A switchInt or an assert on a constant made a goto runs as before, for every fuel and state.
+**`Blaze.Mir.Opt.simplifyConstCondition_correct`** (`Blaze.Mir.Opt.SimplifyConstCondition`, `packages/proofs`): A switchInt or an assert on a constant made a goto runs as before, for every fuel and state.
 
 ```lean
 theorem simplifyConstCondition_correct (prog : Program) (fuel : Nat) (st : State) :
     run (simplifyConstCondition prog) fuel st = run prog fuel st
 ```
 
-**`Blaze.Mir.Opt.removeNops_correct`** (`Blaze.Mir.Opt.RemoveNops`, `tools/lean`): The program without nops runs as the program does, for every fuel and state.
+**`Blaze.Mir.Opt.removeNops_correct`** (`Blaze.Mir.Opt.RemoveNops`, `packages/proofs`): The program without nops runs as the program does, for every fuel and state.
 
 ```lean
 theorem removeNops_correct (prog : Program) (fuel : Nat) (st : State) :
     run (removeNops prog) fuel st = run prog fuel st
 ```
 
-**`Blaze.Mir.Opt.constFold_correct`** (`Blaze.Mir.Opt.ConstFold`, `tools/lean`): A binary, checked or unary operation or a cast on constants replaced by its value runs as before; one that panics is left.
+**`Blaze.Mir.Opt.constFold_correct`** (`Blaze.Mir.Opt.ConstFold`, `packages/proofs`): A binary, checked or unary operation or a cast on constants replaced by its value runs as before; one that panics is left.
 
 ```lean
 theorem constFold_correct (prog : Program) (fuel : Nat) (st : State) :
     run (constFold prog) fuel st = run prog fuel st
 ```
 
-**`Blaze.Mir.Opt.validate_sound`** (`Blaze.Mir.Opt.Validate`, `tools/lean`): The normal-form validator is sound: a pair of programs it accepts runs alike for every fuel and state.
+**`Blaze.Mir.Opt.validate_sound`** (`Blaze.Mir.Opt.Validate`, `packages/proofs`): The normal-form validator is sound: a pair of programs it accepts runs alike for every fuel and state.
 
 ```lean
 theorem validate_sound (a b : Program) (h : validate a b = true) (fuel : Nat) (st : State) :
     run b fuel st = run a fuel st
 ```
 
-**`Blaze.Mir.execStmt_ctl`** (`Blaze.Mir.Opt.Ctl`, `tools/lean`): A statement leaves control as it was: which function each frame runs, the block it is at, and the block its caller goes on at.
+**`Blaze.Mir.execStmt_ctl`** (`Blaze.Mir.Opt.Ctl`, `packages/proofs`): A statement leaves control as it was: which function each frame runs, the block it is at, and the block its caller goes on at.
 
 ```lean
 theorem execStmt_ctl (adts : List AdtDecl) (st : State) :
@@ -408,7 +408,7 @@ theorem execStmt_ctl (adts : List AdtDecl) (st : State) :
 end Blaze.Mir
 ```
 
-**`Blaze.Mir.execStmt_rename`** (`Blaze.Mir.Opt.Rename`, `tools/lean`): A statement commutes with a renumbering of blocks: from the renamed state it gives the renamed state.
+**`Blaze.Mir.execStmt_rename`** (`Blaze.Mir.Opt.Rename`, `packages/proofs`): A statement commutes with a renumbering of blocks: from the renamed state it gives the renamed state.
 
 ```lean
 theorem execStmt_rename (adts : List AdtDecl) (ρ : FnId → BlockId → BlockId) (st : State) :
@@ -437,7 +437,7 @@ theorem State.jump_rename (ρ : FnId → BlockId → BlockId) (st : State) (fn :
     (st.rename ρ).jump (ρ fn t) = Outcome.map (Next.map (State.rename ρ)) (st.jump t)
 ```
 
-**`Blaze.Mir.step_rename`** (`Blaze.Mir.Opt.Rename`, `tools/lean`): One step of a renumbered program from the renamed state is the renamed step of the program, at every block the renumbering keeps.
+**`Blaze.Mir.step_rename`** (`Blaze.Mir.Opt.Rename`, `packages/proofs`): One step of a renumbered program from the renamed state is the renamed step of the program, at every block the renumbering keeps.
 
 ```lean
 theorem step_rename {src tgt : Program} {ρ : FnId → BlockId → BlockId}
@@ -446,7 +446,7 @@ theorem step_rename {src tgt : Program} {ρ : FnId → BlockId → BlockId}
       step tgt (st.rename ρ) = Outcome.map (Next.map (State.rename ρ)) (step src st)
 ```
 
-**`Blaze.Mir.Renumbers.sim_total`** (`Blaze.Mir.Opt.Rename`, `tools/lean`): A renumbering that keeps every block is a lockstep simulation, with no invariant.
+**`Blaze.Mir.Renumbers.sim_total`** (`Blaze.Mir.Opt.Rename`, `packages/proofs`): A renumbering that keeps every block is a lockstep simulation, with no invariant.
 
 ```lean
 theorem Renumbers.sim_total {src tgt : Program} {ρ : FnId → BlockId → BlockId}
@@ -454,14 +454,14 @@ theorem Renumbers.sim_total {src tgt : Program} {ρ : FnId → BlockId → Block
     Sim src tgt (State.rename ρ) (fun _ => True)
 ```
 
-**`Blaze.Mir.step_reaches`** (`Blaze.Mir.Opt.Reach`, `tools/lean`): The reachability invariant (control is at a live block and returns to live blocks) is kept by every step, when the live blocks are closed under jumps.
+**`Blaze.Mir.step_reaches`** (`Blaze.Mir.Opt.Reach`, `packages/proofs`): The reachability invariant (control is at a live block and returns to live blocks) is kept by every step, when the live blocks are closed under jumps.
 
 ```lean
 theorem step_reaches {prog : Program} {L : FnId → BlockId → Prop} (hc : Closed prog L) :
     ∀ (st : State), Reaches L st → Outcome.All (NextReaches L) (step prog st)
 ```
 
-**`Blaze.Mir.Renumbers.sim_live`** (`Blaze.Mir.Opt.Reach`, `tools/lean`): A renumbering that keeps only a closed set of live blocks is a lockstep simulation on the states the reachability invariant holds of.
+**`Blaze.Mir.Renumbers.sim_live`** (`Blaze.Mir.Opt.Reach`, `packages/proofs`): A renumbering that keeps only a closed set of live blocks is a lockstep simulation on the states the reachability invariant holds of.
 
 ```lean
 theorem Renumbers.sim_live {src tgt : Program} {ρ : FnId → BlockId → BlockId}
@@ -469,7 +469,7 @@ theorem Renumbers.sim_live {src tgt : Program} {ρ : FnId → BlockId → BlockI
     Sim src tgt (State.rename ρ) (Reaches L)
 ```
 
-**`Blaze.Mir.Opt.permuteBlocks_correct`** (`Blaze.Mir.Opt.Renumber`, `tools/lean`): A checked permutation of each function's blocks runs as the program does, for every fuel and every state.
+**`Blaze.Mir.Opt.permuteBlocks_correct`** (`Blaze.Mir.Opt.Renumber`, `packages/proofs`): A checked permutation of each function's blocks runs as the program does, for every fuel and every state.
 
 ```lean
 theorem permuteBlocks_correct (orders : FnId → List BlockId) (prog : Program)
@@ -477,7 +477,7 @@ theorem permuteBlocks_correct (orders : FnId → List BlockId) (prog : Program)
     run (renumber orders prog) fuel (st.rename (renumbering orders)) = run prog fuel st
 ```
 
-**`Blaze.Mir.Opt.permuteBlocks_call`** (`Blaze.Mir.Opt.Renumber`, `tools/lean`): A checked permutation of blocks gives every call the same outcome.
+**`Blaze.Mir.Opt.permuteBlocks_call`** (`Blaze.Mir.Opt.Renumber`, `packages/proofs`): A checked permutation of blocks gives every call the same outcome.
 
 ```lean
 theorem permuteBlocks_call (orders : FnId → List BlockId) (prog : Program)
@@ -486,7 +486,7 @@ theorem permuteBlocks_call (orders : FnId → List BlockId) (prog : Program)
     (renumber orders prog).call fuel id base args = prog.call fuel id base args
 ```
 
-**`Blaze.Mir.Opt.removeDeadBlocks_correct`** (`Blaze.Mir.Opt.Renumber`, `tools/lean`): Dead-block removal, when its check passes, runs as the program does from every state the reachability invariant holds of.
+**`Blaze.Mir.Opt.removeDeadBlocks_correct`** (`Blaze.Mir.Opt.Renumber`, `packages/proofs`): Dead-block removal, when its check passes, runs as the program does from every state the reachability invariant holds of.
 
 ```lean
 theorem removeDeadBlocks_correct (prog : Program) (h : checkDead prog = true) (fuel : Nat)
@@ -495,7 +495,7 @@ theorem removeDeadBlocks_correct (prog : Program) (h : checkDead prog = true) (f
       run prog fuel st
 ```
 
-**`Blaze.Mir.Opt.removeDeadBlocks_call`** (`Blaze.Mir.Opt.Renumber`, `tools/lean`): Dead-block removal, when its check passes, gives every call the same outcome.
+**`Blaze.Mir.Opt.removeDeadBlocks_call`** (`Blaze.Mir.Opt.Renumber`, `packages/proofs`): Dead-block removal, when its check passes, gives every call the same outcome.
 
 ```lean
 theorem removeDeadBlocks_call (prog : Program) (h : checkDead prog = true) (fuel : Nat)
@@ -503,7 +503,7 @@ theorem removeDeadBlocks_call (prog : Program) (h : checkDead prog = true) (fuel
     (removeDeadBlocks prog).call fuel id base args = prog.call fuel id base args
 ```
 
-**`Blaze.Mir.Stutter.run_target`** (`Blaze.Mir.Opt.Sim`, `tools/lean`): Under a stuttering simulation with bound K, a target run of n steps that ends is the source's run of K * n steps.
+**`Blaze.Mir.Stutter.run_target`** (`Blaze.Mir.Opt.Sim`, `packages/proofs`): Under a stuttering simulation with bound K, a target run of n steps that ends is the source's run of K * n steps.
 
 ```lean
 theorem Stutter.run_target {src tgt : Program} {f : State → State} {Inv : State → Prop}
@@ -512,7 +512,7 @@ theorem Stutter.run_target {src tgt : Program} {f : State → State} {Inv : Stat
       Blaze.Mir.run src (K * n) st = Blaze.Mir.run tgt n (f st)
 ```
 
-**`Blaze.Mir.Stutter.run_source`** (`Blaze.Mir.Opt.Sim`, `tools/lean`): Under a stuttering simulation, a source run of n steps that ends is the target's run of n steps.
+**`Blaze.Mir.Stutter.run_source`** (`Blaze.Mir.Opt.Sim`, `packages/proofs`): Under a stuttering simulation, a source run of n steps that ends is the target's run of n steps.
 
 ```lean
 theorem Stutter.run_source {src tgt : Program} {f : State → State} {Inv : State → Prop}
@@ -521,7 +521,7 @@ theorem Stutter.run_source {src tgt : Program} {f : State → State} {Inv : Stat
     Blaze.Mir.run tgt n (f st) = Blaze.Mir.run src n st
 ```
 
-**`Blaze.Mir.Opt.threadGotos_target`** (`Blaze.Mir.Opt.Thread`, `tools/lean`): A run of the goto-threaded program that ends in n steps is the program's run of 2 * n steps.
+**`Blaze.Mir.Opt.threadGotos_target`** (`Blaze.Mir.Opt.Thread`, `packages/proofs`): A run of the goto-threaded program that ends in n steps is the program's run of 2 * n steps.
 
 ```lean
 theorem threadGotos_target (prog : Program) (n : Nat) (st : State)
@@ -529,7 +529,7 @@ theorem threadGotos_target (prog : Program) (n : Nat) (st : State)
     run prog (2 * n) st = run (threadGotos prog) n st
 ```
 
-**`Blaze.Mir.Opt.threadGotos_source`** (`Blaze.Mir.Opt.Thread`, `tools/lean`): A run of the program that ends in n steps is the goto-threaded program's run of n steps.
+**`Blaze.Mir.Opt.threadGotos_source`** (`Blaze.Mir.Opt.Thread`, `packages/proofs`): A run of the program that ends in n steps is the goto-threaded program's run of n steps.
 
 ```lean
 theorem threadGotos_source (prog : Program) (n : Nat) (st : State)
@@ -537,7 +537,7 @@ theorem threadGotos_source (prog : Program) (n : Nat) (st : State)
     run (threadGotos prog) n st = run prog n st
 ```
 
-**`Blaze.Mir.Opt.threadGotos_call_source`** (`Blaze.Mir.Opt.Thread`, `tools/lean`): A call that ends in n steps gives the same outcome in the goto-threaded program.
+**`Blaze.Mir.Opt.threadGotos_call_source`** (`Blaze.Mir.Opt.Thread`, `packages/proofs`): A call that ends in n steps gives the same outcome in the goto-threaded program.
 
 ```lean
 theorem threadGotos_call_source (prog : Program) (n : Nat) (id : FnId) (base : List Slot)
@@ -545,7 +545,7 @@ theorem threadGotos_call_source (prog : Program) (n : Nat) (id : FnId) (base : L
     (threadGotos prog).call n id base args = prog.call n id base args
 ```
 
-**`Blaze.Mir.Opt.threadGotos_call_target`** (`Blaze.Mir.Opt.Thread`, `tools/lean`): A call of the goto-threaded program that ends in n steps gives the same outcome in the program with 2 * n steps.
+**`Blaze.Mir.Opt.threadGotos_call_target`** (`Blaze.Mir.Opt.Thread`, `packages/proofs`): A call of the goto-threaded program that ends in n steps gives the same outcome in the program with 2 * n steps.
 
 ```lean
 theorem threadGotos_call_target (prog : Program) (n : Nat) (id : FnId) (base : List Slot)
@@ -553,7 +553,7 @@ theorem threadGotos_call_target (prog : Program) (n : Nat) (id : FnId) (base : L
     prog.call (2 * n) id base args = (threadGotos prog).call n id base args
 ```
 
-**`Blaze.Mir.Opt.threadGotosN_target`** (`Blaze.Mir.Opt.Thread`, `tools/lean`): After k rounds of goto threading, a run that ends in n steps is the program's run of 2 ^ k * n steps.
+**`Blaze.Mir.Opt.threadGotosN_target`** (`Blaze.Mir.Opt.Thread`, `packages/proofs`): After k rounds of goto threading, a run that ends in n steps is the program's run of 2 ^ k * n steps.
 
 ```lean
 theorem threadGotosN_target (prog : Program) :
@@ -564,7 +564,7 @@ theorem threadGotosN_target (prog : Program) :
     have t1 : run (threadGotosN k prog) (2 * n) st = run (threadGotos (threadGotosN k prog)) n st
 ```
 
-**`Blaze.Mir.Opt.threadGotosN_source`** (`Blaze.Mir.Opt.Thread`, `tools/lean`): A run of the program that ends in n steps is the run of n steps after any number of rounds of goto threading.
+**`Blaze.Mir.Opt.threadGotosN_source`** (`Blaze.Mir.Opt.Thread`, `packages/proofs`): A run of the program that ends in n steps is the run of n steps after any number of rounds of goto threading.
 
 ```lean
 theorem threadGotosN_source (prog : Program) :
@@ -575,7 +575,7 @@ theorem threadGotosN_source (prog : Program) :
     have ih : run (threadGotosN k prog) n st = run prog n st
 ```
 
-**`Blaze.Mir.run_refines`** (`Blaze.Mir.Opt.SwitchSame`, `tools/lean`): When every step of the target refines the step of the source, every run of the target refines the run of the source, with the same fuel.
+**`Blaze.Mir.run_refines`** (`Blaze.Mir.Opt.SwitchSame`, `packages/proofs`): When every step of the target refines the step of the source, every run of the target refines the run of the source, with the same fuel.
 
 ```lean
 theorem run_refines (src tgt : Program)
@@ -583,14 +583,14 @@ theorem run_refines (src tgt : Program)
     ∀ (fuel : Nat) (st : State), (run tgt fuel st).Refines (run src fuel st)
 ```
 
-**`Blaze.Mir.Opt.switchToGoto_refines`** (`Blaze.Mir.Opt.SwitchSame`, `tools/lean`): A switchInt whose arms all go to one block made a goto refines the program: the same run, unless the program's is undefined.
+**`Blaze.Mir.Opt.switchToGoto_refines`** (`Blaze.Mir.Opt.SwitchSame`, `packages/proofs`): A switchInt whose arms all go to one block made a goto refines the program: the same run, unless the program's is undefined.
 
 ```lean
 theorem switchToGoto_refines (prog : Program) (fuel : Nat) (st : State) :
     (run (switchToGoto prog) fuel st).Refines (run prog fuel st)
 ```
 
-**`Blaze.Mir.execStmt_mapStack`** (`Blaze.Mir.Opt.MemMap`, `tools/lean`): A statement commutes with any map on the stack that leaves memory alone.
+**`Blaze.Mir.execStmt_mapStack`** (`Blaze.Mir.Opt.MemMap`, `packages/proofs`): A statement commutes with any map on the stack that leaves memory alone.
 
 ```lean
 theorem execStmt_mapStack (adts : List AdtDecl) {M : List Frame → List Frame} (hM : MemMap M) (st : State) :
@@ -607,7 +607,7 @@ theorem execStmt_mapStack (adts : List AdtDecl) {M : List Frame → List Frame} 
 end Blaze.Mir
 ```
 
-**`Blaze.Mir.execBlockFrom_top`** (`Blaze.Mir.Opt.Merge`, `tools/lean`): A block that does not end in a call does the same whatever block the running frame is at.
+**`Blaze.Mir.execBlockFrom_top`** (`Blaze.Mir.Opt.Merge`, `packages/proofs`): A block that does not end in a call does the same whatever block the running frame is at.
 
 ```lean
 theorem execBlockFrom_top (adts : List AdtDecl) (sig : FnId → Option FnSig) (c : BlockId)
@@ -638,7 +638,7 @@ theorem execBlockFrom_append (adts : List AdtDecl) (sig : FnId → Option FnSig)
           execBlockFrom adts sig st' (rest ++ s2) term2
 ```
 
-**`Blaze.Mir.Opt.mergeGotos_target`** (`Blaze.Mir.Opt.Merge`, `tools/lean`): A run of the block-merged program that ends in n steps is the program's run of 2 * n steps, for every choice of targets merged.
+**`Blaze.Mir.Opt.mergeGotos_target`** (`Blaze.Mir.Opt.Merge`, `packages/proofs`): A run of the block-merged program that ends in n steps is the program's run of 2 * n steps, for every choice of targets merged.
 
 ```lean
 theorem mergeGotos_target (pick : Body → BlockId → Bool) (prog : Program) (n : Nat) (st : State)
@@ -646,7 +646,7 @@ theorem mergeGotos_target (pick : Body → BlockId → Bool) (prog : Program) (n
     run prog (2 * n) st = run (mergeGotos pick prog) n st
 ```
 
-**`Blaze.Mir.Opt.mergeGotos_source`** (`Blaze.Mir.Opt.Merge`, `tools/lean`): A run of the program that ends in n steps is the block-merged program's run of n steps.
+**`Blaze.Mir.Opt.mergeGotos_source`** (`Blaze.Mir.Opt.Merge`, `packages/proofs`): A run of the program that ends in n steps is the block-merged program's run of n steps.
 
 ```lean
 theorem mergeGotos_source (pick : Body → BlockId → Bool) (prog : Program) (n : Nat) (st : State)
@@ -654,7 +654,7 @@ theorem mergeGotos_source (pick : Body → BlockId → Bool) (prog : Program) (n
     run (mergeGotos pick prog) n st = run prog n st
 ```
 
-**`Blaze.Mir.Opt.mergeGotos_call_source`** (`Blaze.Mir.Opt.Merge`, `tools/lean`): A call that ends in n steps gives the same outcome in the block-merged program.
+**`Blaze.Mir.Opt.mergeGotos_call_source`** (`Blaze.Mir.Opt.Merge`, `packages/proofs`): A call that ends in n steps gives the same outcome in the block-merged program.
 
 ```lean
 theorem mergeGotos_call_source (pick : Body → BlockId → Bool) (prog : Program) (n : Nat)
@@ -663,7 +663,7 @@ theorem mergeGotos_call_source (pick : Body → BlockId → Bool) (prog : Progra
     (mergeGotos pick prog).call n id base args = prog.call n id base args
 ```
 
-**`Blaze.Mir.Opt.threadAll_target`** (`Blaze.Mir.Opt.ThreadCalls`, `tools/lean`): With every target threaded, a call's return target too, a run that ends in n steps from the mapped state is the program's run of 2 * n steps.
+**`Blaze.Mir.Opt.threadAll_target`** (`Blaze.Mir.Opt.ThreadCalls`, `packages/proofs`): With every target threaded, a call's return target too, a run that ends in n steps from the mapped state is the program's run of 2 * n steps.
 
 ```lean
 theorem threadAll_target (prog : Program) (n : Nat) (st : State)
@@ -673,7 +673,7 @@ theorem threadAll_target (prog : Program) (n : Nat) (st : State)
       run (threadAll prog) n (st.mapStack (retargetStack (threadMap prog)))
 ```
 
-**`Blaze.Mir.Opt.threadAll_source`** (`Blaze.Mir.Opt.ThreadCalls`, `tools/lean`): A run of the program that ends in n steps is the run of n steps of the program with every target threaded, from the mapped state.
+**`Blaze.Mir.Opt.threadAll_source`** (`Blaze.Mir.Opt.ThreadCalls`, `packages/proofs`): A run of the program that ends in n steps is the run of n steps of the program with every target threaded, from the mapped state.
 
 ```lean
 theorem threadAll_source (prog : Program) (n : Nat) (st : State)
@@ -681,7 +681,7 @@ theorem threadAll_source (prog : Program) (n : Nat) (st : State)
     run (threadAll prog) n (st.mapStack (retargetStack (threadMap prog))) = run prog n st
 ```
 
-**`Blaze.Mir.Opt.threadAll_call_source`** (`Blaze.Mir.Opt.ThreadCalls`, `tools/lean`): A call that ends in n steps gives the same outcome with every target threaded.
+**`Blaze.Mir.Opt.threadAll_call_source`** (`Blaze.Mir.Opt.ThreadCalls`, `packages/proofs`): A call that ends in n steps gives the same outcome with every target threaded.
 
 ```lean
 theorem threadAll_call_source (prog : Program) (n : Nat) (id : FnId) (base : List Slot)
@@ -689,14 +689,14 @@ theorem threadAll_call_source (prog : Program) (n : Nat) (id : FnId) (base : Lis
     (threadAll prog).call n id base args = prog.call n id base args
 ```
 
-**`Blaze.Mir.State.read_ok`** (`Blaze.Mir.Opt.Ptr`, `tools/lean`): When every pointer in memory satisfies P, a read gives a value whose pointers satisfy P.
+**`Blaze.Mir.State.read_ok`** (`Blaze.Mir.Opt.Ptr`, `packages/proofs`): When every pointer in memory satisfies P, a read gives a value whose pointers satisfy P.
 
 ```lean
 theorem State.read_ok {P : Pointer → Prop} {st : State} (hm : MemOk P st) (p : Pointer)
     (v : Value) (h : st.read p = Outcome.ok v) : Value.Ok P v
 ```
 
-**`Blaze.Mir.State.write_ok`** (`Blaze.Mir.Opt.Ptr`, `tools/lean`): A write of a value whose pointers satisfy P keeps every pointer in memory satisfying P.
+**`Blaze.Mir.State.write_ok`** (`Blaze.Mir.Opt.Ptr`, `packages/proofs`): A write of a value whose pointers satisfy P keeps every pointer in memory satisfying P.
 
 ```lean
 theorem State.write_ok {P : Pointer → Prop} {st : State} (hm : MemOk P st) (p : Pointer)
@@ -704,7 +704,7 @@ theorem State.write_ok {P : Pointer → Prop} {st : State} (hm : MemOk P st) (p 
     MemOk P st'
 ```
 
-**`Blaze.Mir.evalPlace_ptr`** (`Blaze.Mir.Opt.Borrow`, `tools/lean`): A place whose base local may be borrowed, or that goes through a dereference, evaluates to a pointer to frame 0 or to a local its frame's function may borrow.
+**`Blaze.Mir.evalPlace_ptr`** (`Blaze.Mir.Opt.Borrow`, `packages/proofs`): A place whose base local may be borrowed, or that goes through a dereference, evaluates to a pointer to frame 0 or to a local its frame's function may borrow.
 
 ```lean
 theorem evalPlace_ptr {B : FnId → Local → Prop} {st : State} (hs : StateOk B st) (place : Place)
@@ -712,7 +712,7 @@ theorem evalPlace_ptr {B : FnId → Local → Prop} {st : State} (hs : StateOk B
     (h : evalPlace st place = Outcome.ok q) : PtrOk B st.ids q
 ```
 
-**`Blaze.Mir.execStmt_okAt`** (`Blaze.Mir.Opt.BorrowExec`, `tools/lean`): A statement whose refs are of places that may be borrowed, or through a dereference, keeps every pointer in memory naming frame 0 or a borrowed local.
+**`Blaze.Mir.execStmt_okAt`** (`Blaze.Mir.Opt.BorrowExec`, `packages/proofs`): A statement whose refs are of places that may be borrowed, or through a dereference, keeps every pointer in memory naming frame 0 or a borrowed local.
 
 ```lean
 theorem execStmt_okAt {B : FnId → Local → Prop} {ids : List (Nat × FnId)} (adts : List AdtDecl)
@@ -732,7 +732,7 @@ theorem execStmt_okAt {B : FnId → Local → Prop} {ids : List (Nat × FnId)} (
 end Blaze.Mir
 ```
 
-**`Blaze.Mir.step_borrows`** (`Blaze.Mir.Opt.BorrowStep`, `tools/lean`): Every step keeps the borrow invariant: memory holds only pointers to frame 0 or to a local the function of its frame may borrow, and no pointer names a frame not yet made.
+**`Blaze.Mir.step_borrows`** (`Blaze.Mir.Opt.BorrowStep`, `packages/proofs`): Every step keeps the borrow invariant: memory holds only pointers to frame 0 or to a local the function of its frame may borrow, and no pointer names a frame not yet made.
 
 ```lean
 theorem step_borrows {B : FnId → Local → Prop} {prog : Program} (hf : ProgFine B prog)
@@ -741,7 +741,7 @@ theorem step_borrows {B : FnId → Local → Prop} {prog : Program} (hf : ProgFi
   | { base
 ```
 
-**`Blaze.Mir.State.setSlot_comm`** (`Blaze.Mir.Opt.SlotAlgebra`, `tools/lean`): Replacements of two different slots commute.
+**`Blaze.Mir.State.setSlot_comm`** (`Blaze.Mir.Opt.SlotAlgebra`, `packages/proofs`): Replacements of two different slots commute.
 
 ```lean
 theorem State.setSlot_comm (st : State) (p q : Pointer) (a b : Slot)
@@ -749,7 +749,7 @@ theorem State.setSlot_comm (st : State) (p q : Pointer) (a b : Slot)
     (st.setSlot p a).setSlot q b = (st.setSlot q b).setSlot p a
 ```
 
-**`Blaze.Mir.State.write_setSlot_other`** (`Blaze.Mir.Opt.SlotAlgebra`, `tools/lean`): A write to another slot commutes with the replacement of a slot.
+**`Blaze.Mir.State.write_setSlot_other`** (`Blaze.Mir.Opt.SlotAlgebra`, `packages/proofs`): A write to another slot commutes with the replacement of a slot.
 
 ```lean
 theorem State.write_setSlot_other (st : State) (p q : Pointer) (slot : Slot) (v : Value)
@@ -758,14 +758,14 @@ theorem State.write_setSlot_other (st : State) (p q : Pointer) (slot : Slot) (v 
       Outcome.map (fun s => State.setSlot s p slot) (st.write q v)
 ```
 
-**`Blaze.Mir.State.write_setSlot_same`** (`Blaze.Mir.Opt.SlotAlgebra`, `tools/lean`): A write of a whole slot gives the same state whatever the slot was replaced by before.
+**`Blaze.Mir.State.write_setSlot_same`** (`Blaze.Mir.Opt.SlotAlgebra`, `packages/proofs`): A write of a whole slot gives the same state whatever the slot was replaced by before.
 
 ```lean
 theorem State.write_setSlot_same (st : State) (f l : Nat) (slot : Slot) (v : Value) :
     (st.setSlot { frame
 ```
 
-**`Blaze.Mir.execStmt_put`** (`Blaze.Mir.Opt.SlotExec`, `tools/lean`): A statement that does not mention a local its function does not borrow does the same whatever that local's slot holds.
+**`Blaze.Mir.execStmt_put`** (`Blaze.Mir.Opt.SlotExec`, `packages/proofs`): A statement that does not mention a local its function does not borrow does the same whatever that local's slot holds.
 
 ```lean
 theorem execStmt_put {B : FnId → Local → Prop} {g : List (Nat × FnId)} {f l : Nat}
@@ -779,7 +779,7 @@ theorem execStmt_put {B : FnId → Local → Prop} {g : List (Nat × FnId)} {f l
       have hr2 : Hides B g f l r.2
 ```
 
-**`Blaze.Mir.run_refines_inv`** (`Blaze.Mir.Opt.RemoveOverwritten`, `tools/lean`): When every step of the target refines the step of the source on the states an invariant holds of, and the source's steps keep it, every run from such a state refines.
+**`Blaze.Mir.run_refines_inv`** (`Blaze.Mir.Opt.RemoveOverwritten`, `packages/proofs`): When every step of the target refines the step of the source on the states an invariant holds of, and the source's steps keep it, every run from such a state refines.
 
 ```lean
 theorem run_refines_inv (src tgt : Program) (Inv : State → Prop)
@@ -788,14 +788,14 @@ theorem run_refines_inv (src tgt : Program) (Inv : State → Prop)
     ∀ (fuel : Nat) (st : State), Inv st → (run tgt fuel st).Refines (run src fuel st)
 ```
 
-**`Blaze.Mir.Opt.checkBorrows_sound`** (`Blaze.Mir.Opt.RemoveOverwritten`, `tools/lean`): A program checkBorrows accepts takes references only to locals its borrowed-set lists, or through a dereference.
+**`Blaze.Mir.Opt.checkBorrows_sound`** (`Blaze.Mir.Opt.RemoveOverwritten`, `packages/proofs`): A program checkBorrows accepts takes references only to locals its borrowed-set lists, or through a dereference.
 
 ```lean
 theorem checkBorrows_sound (borrowed : Body → Local → Bool) (prog : Program)
     (h : checkBorrows borrowed prog = true) : ProgFine (BorrowedIn borrowed prog) prog
 ```
 
-**`Blaze.Mir.Opt.removeOverwritten_refines`** (`Blaze.Mir.Opt.RemoveOverwritten`, `tools/lean`): Removing a store that its own block overwrites before its local is mentioned refines the program, from every state the borrow invariant holds of; the Rust DeadStoreElimination also removes stores dead by liveness across blocks and unwinding, which is not specified here.
+**`Blaze.Mir.Opt.removeOverwritten_refines`** (`Blaze.Mir.Opt.RemoveOverwritten`, `packages/proofs`): Removing a store that its own block overwrites before its local is mentioned refines the program, from every state the borrow invariant holds of; the Rust DeadStoreElimination also removes stores dead by liveness across blocks and unwinding, which is not specified here.
 
 ```lean
 theorem removeOverwritten_refines (borrowed : Body → Local → Bool) (prog : Program)
@@ -804,7 +804,7 @@ theorem removeOverwritten_refines (borrowed : Body → Local → Bool) (prog : P
     (run (removeOverwritten borrowed prog) fuel st).Refines (run prog fuel st)
 ```
 
-**`Blaze.Mir.Opt.removeOverwritten_call`** (`Blaze.Mir.Opt.RemoveOverwritten`, `tools/lean`): Removing a store its own block overwrites refines every call whose base slots and arguments have pointers into frame 0 only.
+**`Blaze.Mir.Opt.removeOverwritten_call`** (`Blaze.Mir.Opt.RemoveOverwritten`, `packages/proofs`): Removing a store its own block overwrites refines every call whose base slots and arguments have pointers into frame 0 only.
 
 ```lean
 theorem removeOverwritten_call (borrowed : Body → Local → Bool) (prog : Program)
@@ -816,7 +816,7 @@ theorem removeOverwritten_call (borrowed : Body → Local → Bool) (prog : Prog
       (prog.call fuel id base args)
 ```
 
-**`Blaze.Mir.Opt.validateWith_sound`** (`Blaze.Mir.Opt.Witness`, `tools/lean`): The witness validator is sound: when a script of rewrites proved for every call takes one program to another, every call that ends, and not in undefined behaviour, gives the same outcome with the same fuel.
+**`Blaze.Mir.Opt.validateWith_sound`** (`Blaze.Mir.Opt.Witness`, `packages/proofs`): The witness validator is sound: when a script of rewrites proved for every call takes one program to another, every call that ends, and not in undefined behaviour, gives the same outcome with the same fuel.
 
 ```lean
 theorem validateWith_sound (a b : Program) (w : List Rewrite) (h : validateWith a b w = true)
@@ -825,7 +825,7 @@ theorem validateWith_sound (a b : Program) (w : List Rewrite) (h : validateWith 
     (hu : ∀ (why : Undefined), r ≠ Outcome.undefined why) : b.call n id base args = r
 ```
 
-**`Blaze.Mir.Opt.validateWith_sound_frameZero`** (`Blaze.Mir.Opt.Witness`, `tools/lean`): The same for any script, removeOverwritten and removeDead among its rewrites, for the calls whose base slots and arguments have pointers into frame 0 only.
+**`Blaze.Mir.Opt.validateWith_sound_frameZero`** (`Blaze.Mir.Opt.Witness`, `packages/proofs`): The same for any script, removeOverwritten and removeDead among its rewrites, for the calls whose base slots and arguments have pointers into frame 0 only.
 
 ```lean
 theorem validateWith_sound_frameZero (a b : Program) (w : List Rewrite)
@@ -835,7 +835,7 @@ theorem validateWith_sound_frameZero (a b : Program) (w : List Rewrite)
     (hu : ∀ (why : Undefined), r ≠ Outcome.undefined why) : b.call n id base args = r
 ```
 
-**`Blaze.Mir.evalRvalue_sym`** (`Blaze.Mir.Opt.Sym`, `tools/lean`): An rvalue of the scalar, move-free subset evaluates to the value of its symbolic expression over the block's initial locals, and leaves the state as it was.
+**`Blaze.Mir.evalRvalue_sym`** (`Blaze.Mir.Opt.Sym`, `packages/proofs`): An rvalue of the scalar, move-free subset evaluates to the value of its symbolic expression over the block's initial locals, and leaves the state as it was.
 
 ```lean
 theorem evalRvalue_sym {st0 : State} {σ : List (Local × Expr)} {st : State}
@@ -847,7 +847,7 @@ theorem evalRvalue_sym {st0 : State} {σ : List (Local × Expr)} {st : State}
     have ⟨ea, eb, ha, hb, he⟩
 ```
 
-**`Blaze.Mir.execStmts_sym`** (`Blaze.Mir.Opt.SymBlock`, `tools/lean`): Executing a block's statements is the meaning of their symbolic trace: each expression evaluated in the block's initial state and written to its local.
+**`Blaze.Mir.execStmts_sym`** (`Blaze.Mir.Opt.SymBlock`, `packages/proofs`): Executing a block's statements is the meaning of their symbolic trace: each expression evaluated in the block's initial state and written to its local.
 
 ```lean
 theorem execStmts_sym (adts : List AdtDecl) (st0 : State) :
@@ -858,7 +858,7 @@ theorem execStmts_sym (adts : List AdtDecl) (st0 : State) :
     have e : ([] : List (Local × Expr)) = tr
 ```
 
-**`Blaze.Mir.execStmts_same`** (`Blaze.Mir.Opt.SymBlock`, `tools/lean`): Statement lists with one symbolic trace do the same from every state.
+**`Blaze.Mir.execStmts_same`** (`Blaze.Mir.Opt.SymBlock`, `packages/proofs`): Statement lists with one symbolic trace do the same from every state.
 
 ```lean
 theorem execStmts_same (adts : List AdtDecl) (s1 s2 : List Statement)
@@ -866,14 +866,14 @@ theorem execStmts_same (adts : List AdtDecl) (s1 s2 : List Statement)
     (st : State) : execStmts adts st s1 = execStmts adts st s2
 ```
 
-**`Blaze.Mir.symEq_sound`** (`Blaze.Mir.Opt.SymEq`, `tools/lean`): Programs whose blocks are equal or have one symbolic form run alike, for every fuel and every state.
+**`Blaze.Mir.symEq_sound`** (`Blaze.Mir.Opt.SymEq`, `packages/proofs`): Programs whose blocks are equal or have one symbolic form run alike, for every fuel and every state.
 
 ```lean
 theorem symEq_sound (a b : Program) (h : symEq a b = true) (fuel : Nat) (st : State) :
     run b fuel st = run a fuel st
 ```
 
-**`Blaze.Mir.Opt.validateSym_sound`** (`Blaze.Mir.Opt.SymEq`, `tools/lean`): When a script of proved rewrites takes one program to a program symbolically equal to another, every call whose caller hands over pointers into frame 0 only, that ends and not in undefined behaviour, gives the same outcome.
+**`Blaze.Mir.Opt.validateSym_sound`** (`Blaze.Mir.Opt.SymEq`, `packages/proofs`): When a script of proved rewrites takes one program to a program symbolically equal to another, every call whose caller hands over pointers into frame 0 only, that ends and not in undefined behaviour, gives the same outcome.
 
 ```lean
 theorem validateSym_sound (a b : Program) (w : List Rewrite) (h : validateSym a b w = true)
@@ -882,7 +882,7 @@ theorem validateSym_sound (a b : Program) (w : List Rewrite) (h : validateSym a 
     (hu : ∀ (why : Undefined), r ≠ Outcome.undefined why) : b.call n id base args = r
 ```
 
-**`Blaze.Mir.Opt.simplifyCfg_call`** (`Blaze.Mir.Opt.SimplifyCfg`, `tools/lean`): SimplifyCfg composed from the proved passes keeps every call that ends, and not in undefined behaviour: the same outcome with the same fuel.
+**`Blaze.Mir.Opt.simplifyCfg_call`** (`Blaze.Mir.Opt.SimplifyCfg`, `packages/proofs`): SimplifyCfg composed from the proved passes keeps every call that ends, and not in undefined behaviour: the same outcome with the same fuel.
 
 ```lean
 theorem simplifyCfg_call (k : Nat) (prog : Program) (n : Nat) (id : FnId) (base : List Slot)
@@ -893,118 +893,118 @@ theorem simplifyCfg_call (k : Nat) (prog : Program) (n : Nat) (id : FnId) (base 
 
 ## V9
 
-**`Blaze.Lir.Aegraph.aegraph_add_zero`** (`Blaze.Lir.Aegraph`, `tools/lean`): Adding zero to any 64-bit LIR scalar leaves it unchanged.
+**`Blaze.Lir.Aegraph.aegraph_add_zero`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Adding zero to any 64-bit LIR scalar leaves it unchanged.
 
 ```lean
 theorem aegraph_add_zero (x : BitVec 64) :
     x + 0 = x
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_sub_self`** (`Blaze.Lir.Aegraph`, `tools/lean`): Subtracting any 64-bit LIR scalar from itself yields zero.
+**`Blaze.Lir.Aegraph.aegraph_sub_self`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Subtracting any 64-bit LIR scalar from itself yields zero.
 
 ```lean
 theorem aegraph_sub_self (x : BitVec 64) :
     x - x = 0
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_mul_one`** (`Blaze.Lir.Aegraph`, `tools/lean`): Multiplying any 64-bit LIR scalar by one leaves it unchanged.
+**`Blaze.Lir.Aegraph.aegraph_mul_one`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Multiplying any 64-bit LIR scalar by one leaves it unchanged.
 
 ```lean
 theorem aegraph_mul_one (x : BitVec 64) :
     x * 1 = x
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_mul_zero`** (`Blaze.Lir.Aegraph`, `tools/lean`): Multiplying any 64-bit LIR scalar by zero yields zero.
+**`Blaze.Lir.Aegraph.aegraph_mul_zero`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Multiplying any 64-bit LIR scalar by zero yields zero.
 
 ```lean
 theorem aegraph_mul_zero (x : BitVec 64) :
     x * 0 = 0
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_xor_self`** (`Blaze.Lir.Aegraph`, `tools/lean`): Bitwise XOR of any 64-bit LIR scalar with itself yields zero.
+**`Blaze.Lir.Aegraph.aegraph_xor_self`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Bitwise XOR of any 64-bit LIR scalar with itself yields zero.
 
 ```lean
 theorem aegraph_xor_self (x : BitVec 64) :
     x ^^^ x = 0
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_neg_neg`** (`Blaze.Lir.Aegraph`, `tools/lean`): Two's-complement negation of a 64-bit LIR scalar is an involution.
+**`Blaze.Lir.Aegraph.aegraph_neg_neg`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Two's-complement negation of a 64-bit LIR scalar is an involution.
 
 ```lean
 theorem aegraph_neg_neg (x : BitVec 64) :
     -(-x) = x
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_not_not`** (`Blaze.Lir.Aegraph`, `tools/lean`): Bitwise NOT of a 64-bit LIR scalar is an involution.
+**`Blaze.Lir.Aegraph.aegraph_not_not`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Bitwise NOT of a 64-bit LIR scalar is an involution.
 
 ```lean
 theorem aegraph_not_not (x : BitVec 64) :
     ~~~(~~~x) = x
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_add_comm`** (`Blaze.Lir.Aegraph`, `tools/lean`): Addition of 64-bit LIR scalars commutes, justifying commutative GVN canonicalization.
+**`Blaze.Lir.Aegraph.aegraph_add_comm`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Addition of 64-bit LIR scalars commutes, justifying commutative GVN canonicalization.
 
 ```lean
 theorem aegraph_add_comm (x y : BitVec 64) :
     x + y = y + x
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_mul_comm`** (`Blaze.Lir.Aegraph`, `tools/lean`): Multiplication of 64-bit LIR scalars commutes, justifying commutative GVN canonicalization.
+**`Blaze.Lir.Aegraph.aegraph_mul_comm`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Multiplication of 64-bit LIR scalars commutes, justifying commutative GVN canonicalization.
 
 ```lean
 theorem aegraph_mul_comm (x y : BitVec 64) :
     x * y = y * x
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_select_same`** (`Blaze.Lir.Aegraph`, `tools/lean`): Selecting between identical 64-bit LIR operands returns that operand regardless of condition.
+**`Blaze.Lir.Aegraph.aegraph_select_same`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Selecting between identical 64-bit LIR operands returns that operand regardless of condition.
 
 ```lean
 theorem aegraph_select_same (cond : Bool) (x : BitVec 64) :
     select cond x x = x
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_mul_pow2_shl`** (`Blaze.Lir.Aegraph`, `tools/lean`): Multiplying a 64-bit LIR scalar by 2^k (1 <<< k, k < 64) equals shifting it left by k.
+**`Blaze.Lir.Aegraph.aegraph_mul_pow2_shl`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Multiplying a 64-bit LIR scalar by 2^k (1 <<< k, k < 64) equals shifting it left by k.
 
 ```lean
 theorem aegraph_mul_pow2_shl (x : BitVec 64) (k : Nat) (hk : k < 64) :
     x * ((1 : BitVec 64) <<< k) = x <<< k
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_udiv_pow2_lshr`** (`Blaze.Lir.Aegraph`, `tools/lean`): Unsigned division of a 64-bit LIR scalar by 2^k (1 <<< k, k < 64) equals logical right shift by k.
+**`Blaze.Lir.Aegraph.aegraph_udiv_pow2_lshr`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Unsigned division of a 64-bit LIR scalar by 2^k (1 <<< k, k < 64) equals logical right shift by k.
 
 ```lean
 theorem aegraph_udiv_pow2_lshr (x : BitVec 64) (k : Nat) (hk : k < 64) :
     x / ((1 : BitVec 64) <<< k) = x >>> k
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_urem_pow2_and`** (`Blaze.Lir.Aegraph`, `tools/lean`): Unsigned remainder of a 64-bit LIR scalar by 2^k (1 <<< k, k < 64) equals masking with (1 <<< k) - 1.
+**`Blaze.Lir.Aegraph.aegraph_urem_pow2_and`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Unsigned remainder of a 64-bit LIR scalar by 2^k (1 <<< k, k < 64) equals masking with (1 <<< k) - 1.
 
 ```lean
 theorem aegraph_urem_pow2_and (x : BitVec 64) (k : Nat) (hk : k < 64) :
     x % ((1 : BitVec 64) <<< k) = x &&& (((1 : BitVec 64) <<< k) - 1)
 ```
 
-**`Blaze.Lir.Aegraph.aegraph_add_self_shl1`** (`Blaze.Lir.Aegraph`, `tools/lean`): Adding a 64-bit LIR scalar to itself equals shifting it left by 1.
+**`Blaze.Lir.Aegraph.aegraph_add_self_shl1`** (`Blaze.Lir.Aegraph`, `packages/proofs`): Adding a 64-bit LIR scalar to itself equals shifting it left by 1.
 
 ```lean
 theorem aegraph_add_self_shl1 (x : BitVec 64) :
     x + x = x <<< 1
 ```
 
-**`BlazeLir.refines_refl`** (`BlazeLir.Semantics`, `tools/lean`): Alive2-style LIR outcome refinement is reflexive.
+**`BlazeLir.refines_refl`** (`BlazeLir.Semantics`, `packages/proofs`): Alive2-style LIR outcome refinement is reflexive.
 
 ```lean
 theorem refines_refl {α : Type} (x : Outcome α) : Refines x x
 ```
 
-**`BlazeLir.refines_trans`** (`BlazeLir.Semantics`, `tools/lean`): Alive2-style LIR outcome refinement is transitive, enabling pass composition.
+**`BlazeLir.refines_trans`** (`BlazeLir.Semantics`, `packages/proofs`): Alive2-style LIR outcome refinement is transitive, enabling pass composition.
 
 ```lean
 theorem refines_trans {α : Type} {a b c : Outcome α}
     (hab : Refines a b) (hbc : Refines b c) : Refines a c
 ```
 
-**`BlazeLir.assume_bce_refinement`** (`BlazeLir.Refinement`, `tools/lean`): Under Op::Assume (i < len), eliding the bounds check on memory load refines the original checked load for all inputs.
+**`BlazeLir.assume_bce_refinement`** (`BlazeLir.Refinement`, `packages/proofs`): Under Op::Assume (i < len), eliding the bounds check on memory load refines the original checked load for all inputs.
 
 ```lean
 theorem assume_bce_refinement (mem : Mem) (base len i : BitVec 64) :
@@ -1012,7 +1012,7 @@ theorem assume_bce_refinement (mem : Mem) (base len i : BitVec 64) :
             (assumeThen (i.ult len) (uncheckedLoad mem base i))
 ```
 
-**`BlazeLir.bce_implies_sound`** (`BlazeLir.Refinement`, `tools/lean`): The linear inequality checker used by LIR BCE is sound for 64-bit unsigned index bounds.
+**`BlazeLir.bce_implies_sound`** (`BlazeLir.Refinement`, `packages/proofs`): The linear inequality checker used by LIR BCE is sound for 64-bit unsigned index bounds.
 
 ```lean
 theorem bce_implies_sound (known query : IntCond) (res : Bool) (a b : BitVec 64)
@@ -1021,7 +1021,7 @@ theorem bce_implies_sound (known query : IntCond) (res : Bool) (a b : BitVec 64)
     evalIntCond query a b = res
 ```
 
-**`BlazeLir.loop_versioning_bce_hoist_refinement`** (`BlazeLir.Refinement`, `tools/lean`): Loop-versioning BCE hoisting (checking the loop upper bound once before entering an unchecked fast path) is observationally identical to per-iteration bounds checking.
+**`BlazeLir.loop_versioning_bce_hoist_refinement`** (`BlazeLir.Refinement`, `packages/proofs`): Loop-versioning BCE hoisting (checking the loop upper bound once before entering an unchecked fast path) is observationally identical to per-iteration bounds checking.
 
 ```lean
 theorem loop_versioning_bce_hoist_refinement
@@ -1029,7 +1029,7 @@ theorem loop_versioning_bce_hoist_refinement
     versionedSumLoop mem base len n = checkedSumLoop mem base len n 0#64 0#64
 ```
 
-**`BlazeLir.soa_disjoint_store_load_forwarding`** (`BlazeLir.Refinement`, `tools/lean`): Storing to a NoAlias SoA slab column c2 leaves loads from any disjoint column c1 unchanged.
+**`BlazeLir.soa_disjoint_store_load_forwarding`** (`BlazeLir.Refinement`, `packages/proofs`): Storing to a NoAlias SoA slab column c2 leaves loads from any disjoint column c1 unchanged.
 
 ```lean
 theorem soa_disjoint_store_load_forwarding
@@ -1043,7 +1043,7 @@ theorem soa_disjoint_store_load_forwarding
     mem (soaAddr base cap c1 i1)
 ```
 
-**`BlazeLir.pic_devirt_guard_refinement`** (`BlazeLir.Refinement`, `tools/lean`): Guarded monomorphic PIC devirtualization is observationally identical to the indirect vtable call for all inputs when the expected vtable resolves to the direct callee.
+**`BlazeLir.pic_devirt_guard_refinement`** (`BlazeLir.Refinement`, `packages/proofs`): Guarded monomorphic PIC devirtualization is observationally identical to the indirect vtable call for all inputs when the expected vtable resolves to the direct callee.
 
 ```lean
 theorem pic_devirt_guard_refinement
@@ -1056,7 +1056,7 @@ theorem pic_devirt_guard_refinement
     callIndirect resolve evalFn vt x
 ```
 
-**`BlazeLir.pic_devirt_bimorphic_refinement`** (`BlazeLir.Refinement`, `tools/lean`): Guarded bimorphic two-entry PIC devirtualization is observationally identical to the indirect call for all inputs.
+**`BlazeLir.pic_devirt_bimorphic_refinement`** (`BlazeLir.Refinement`, `packages/proofs`): Guarded bimorphic two-entry PIC devirtualization is observationally identical to the indirect call for all inputs.
 
 ```lean
 theorem pic_devirt_bimorphic_refinement
@@ -1069,47 +1069,47 @@ theorem pic_devirt_bimorphic_refinement
     callIndirect resolve evalFn vt x
 ```
 
-**`BlazeLir.egraph_add_zero`** (`BlazeLir.Refinement`, `tools/lean`): E-graph algebraic identity: x + 0 = x on 64-bit bitvectors.
+**`BlazeLir.egraph_add_zero`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph algebraic identity: x + 0 = x on 64-bit bitvectors.
 
 ```lean
 theorem egraph_add_zero (x : BitVec 64) : x + 0#64 = x
 ```
 
-**`BlazeLir.egraph_xor_self`** (`BlazeLir.Refinement`, `tools/lean`): E-graph algebraic identity: x ^ x = 0 on 64-bit bitvectors.
+**`BlazeLir.egraph_xor_self`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph algebraic identity: x ^ x = 0 on 64-bit bitvectors.
 
 ```lean
 theorem egraph_xor_self (x : BitVec 64) : x ^^^ x = 0#64
 ```
 
-**`BlazeLir.egraph_add_assoc_const`** (`BlazeLir.Refinement`, `tools/lean`): E-graph constant reassociation: (x + c1) + c2 = x + (c1 + c2) on 64-bit bitvectors.
+**`BlazeLir.egraph_add_assoc_const`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph constant reassociation: (x + c1) + c2 = x + (c1 + c2) on 64-bit bitvectors.
 
 ```lean
 theorem egraph_add_assoc_const (x c1 c2 : BitVec 64) :
     (x + c1) + c2 = x + (c1 + c2)
 ```
 
-**`BlazeLir.egraph_sub_const_reassoc`** (`BlazeLir.Refinement`, `tools/lean`): E-graph subtraction reassociation: (x - c1) - c2 = x - (c1 + c2) on 64-bit bitvectors.
+**`BlazeLir.egraph_sub_const_reassoc`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph subtraction reassociation: (x - c1) - c2 = x - (c1 + c2) on 64-bit bitvectors.
 
 ```lean
 theorem egraph_sub_const_reassoc (x c1 c2 : BitVec 64) :
     (x - c1) - c2 = x - (c1 + c2)
 ```
 
-**`BlazeLir.egraph_add_sub_cancel`** (`BlazeLir.Refinement`, `tools/lean`): E-graph cancellation: x + (y - x) = y on 64-bit bitvectors.
+**`BlazeLir.egraph_add_sub_cancel`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph cancellation: x + (y - x) = y on 64-bit bitvectors.
 
 ```lean
 theorem egraph_add_sub_cancel (x y : BitVec 64) :
     x + (y - x) = y
 ```
 
-**`BlazeLir.egraph_add_neg_self`** (`BlazeLir.Refinement`, `tools/lean`): E-graph negation cancellation: x + (-x) = 0 on all 64-bit bitvectors including i64::MIN.
+**`BlazeLir.egraph_add_neg_self`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph negation cancellation: x + (-x) = 0 on all 64-bit bitvectors including i64::MIN.
 
 ```lean
 theorem egraph_add_neg_self (x : BitVec 64) :
     x + (-x) = 0#64
 ```
 
-**`BlazeLir.egraph_mul_3_5_9_shift_add`** (`BlazeLir.Refinement`, `tools/lean`): E-graph strength reduction: multiplying by 3, 5, or 9 equals (x << k) + x for k in {1, 2, 3}.
+**`BlazeLir.egraph_mul_3_5_9_shift_add`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph strength reduction: multiplying by 3, 5, or 9 equals (x << k) + x for k in {1, 2, 3}.
 
 ```lean
 theorem egraph_mul_3_5_9_shift_add (x : BitVec 64) :
@@ -1118,35 +1118,35 @@ theorem egraph_mul_3_5_9_shift_add (x : BitVec 64) :
     x * 9#64 = x + (x <<< 3)
 ```
 
-**`BlazeLir.egraph_rotl_or_eq_add`** (`BlazeLir.Refinement`, `tools/lean`): E-graph rotate fusion: (x << k) | (x >>> (64 - k)) equals (x << k) + (x >>> (64 - k)) for 0 < k < 64.
+**`BlazeLir.egraph_rotl_or_eq_add`** (`BlazeLir.Refinement`, `packages/proofs`): E-graph rotate fusion: (x << k) | (x >>> (64 - k)) equals (x << k) + (x >>> (64 - k)) for 0 < k < 64.
 
 ```lean
 theorem egraph_rotl_or_eq_add (x : BitVec 64) (k : Nat) (hk0 : 0 < k) (hk64 : k < 64) :
     (x <<< k) ||| (x >>> (64 - k)) = (x <<< k) + (x >>> (64 - k))
 ```
 
-**`BlazeLir.egraph_u4_mask_idempotent`** (`BlazeLir.Refinement`, `tools/lean`): Sub-byte unsigned u4 masking (& 0xF) is idempotent on 64-bit bitvectors.
+**`BlazeLir.egraph_u4_mask_idempotent`** (`BlazeLir.Refinement`, `packages/proofs`): Sub-byte unsigned u4 masking (& 0xF) is idempotent on 64-bit bitvectors.
 
 ```lean
 theorem egraph_u4_mask_idempotent (x : BitVec 64) :
     mask4 (mask4 x) = mask4 x
 ```
 
-**`BlazeLir.egraph_i4_sext_idempotent`** (`BlazeLir.Refinement`, `tools/lean`): Sub-byte signed i4 sign extension from 4 bits to 64 bits is idempotent.
+**`BlazeLir.egraph_i4_sext_idempotent`** (`BlazeLir.Refinement`, `packages/proofs`): Sub-byte signed i4 sign extension from 4 bits to 64 bits is idempotent.
 
 ```lean
 theorem egraph_i4_sext_idempotent (x : BitVec 64) :
     sext4 (sext4 x) = sext4 x
 ```
 
-**`BlazeLir.egraph_trunc_zext_roundtrip`** (`BlazeLir.Refinement`, `tools/lean`): Zero-extending a 32-bit bitvector to 64 bits and truncating back to 32 bits is the identity.
+**`BlazeLir.egraph_trunc_zext_roundtrip`** (`BlazeLir.Refinement`, `packages/proofs`): Zero-extending a 32-bit bitvector to 64 bits and truncating back to 32 bits is the identity.
 
 ```lean
 theorem egraph_trunc_zext_roundtrip (x : BitVec 8) :
     (x.zeroExtend 64).truncate 8 = x
 ```
 
-**`BlazeLir.poison_gvn_counterexample`** (`BlazeLir.Refinement`, `tools/lean`): Constructive counterexample proving that GVN-replacing a flagless add with a dominating nuw add without stripping NUW violates Alive2 refinement on wrapping inputs (u64::MAX, 1).
+**`BlazeLir.poison_gvn_counterexample`** (`BlazeLir.Refinement`, `packages/proofs`): Constructive counterexample proving that GVN-replacing a flagless add with a dominating nuw add without stripping NUW violates Alive2 refinement on wrapping inputs (u64::MAX, 1).
 
 ```lean
 theorem poison_gvn_counterexample :
@@ -1155,14 +1155,14 @@ theorem poison_gvn_counterexample :
 
 ## V10
 
-**`BlazeDiff.diff_correct`** (`BlazeDiff.Correct`, `tools/lean/analysis`): The meaning of diff c x e is the derivative of the meaning of e in variable x, wherever every node is inside its rule's domain.
+**`BlazeDiff.diff_correct`** (`BlazeDiff.Correct`, `packages/proofs/analysis`): The meaning of diff c x e is the derivative of the meaning of e in variable x, wherever every node is inside its rule's domain.
 
 ```lean
 theorem diff_correct (c : ℝ) (env : ℕ → ℝ) (x : ℕ) (e : Expr) (h : DiffAt env x e) :
     HasDerivAt (fun t => e.eval (Function.update env x t)) ((diff c x e).eval env) (env x)
 ```
 
-**`BlazeDiff.gradient_correct`** (`BlazeDiff.Correct`, `tools/lean/analysis`): Each entry of the gradient is the partial derivative in its variable.
+**`BlazeDiff.gradient_correct`** (`BlazeDiff.Correct`, `packages/proofs/analysis`): Each entry of the gradient is the partial derivative in its variable.
 
 ```lean
 theorem gradient_correct (c : ℝ) (env : ℕ → ℝ) (vars : List ℕ) (e : Expr)
@@ -1171,7 +1171,7 @@ theorem gradient_correct (c : ℝ) (env : ℕ → ℝ) (vars : List ℕ) (e : Ex
       HasDerivAt (fun t => e.eval (Function.update env x t)) ((diff c x e).eval env) (env x)
 ```
 
-**`BlazeDiff.jacobian_correct`** (`BlazeDiff.Correct`, `tools/lean/analysis`): Each entry of the Jacobian is the partial derivative of its root in its variable.
+**`BlazeDiff.jacobian_correct`** (`BlazeDiff.Correct`, `packages/proofs/analysis`): Each entry of the Jacobian is the partial derivative of its root in its variable.
 
 ```lean
 theorem jacobian_correct (c : ℝ) (env : ℕ → ℝ) (vars : List ℕ) (roots : List Expr)
@@ -1180,7 +1180,7 @@ theorem jacobian_correct (c : ℝ) (env : ℕ → ℝ) (vars : List ℕ) (roots 
       HasDerivAt (fun t => e.eval (Function.update env x t)) ((diff c x e).eval env) (env x)
 ```
 
-**`BlazeDiff.hessian_entry_correct`** (`BlazeDiff.Correct`, `tools/lean/analysis`): Differentiating a derivative again gives the second partial derivative, where the first derivative is inside the rules' domains.
+**`BlazeDiff.hessian_entry_correct`** (`BlazeDiff.Correct`, `packages/proofs/analysis`): Differentiating a derivative again gives the second partial derivative, where the first derivative is inside the rules' domains.
 
 ```lean
 theorem hessian_entry_correct (c : ℝ) (env : ℕ → ℝ) (x y : ℕ) (e : Expr)
@@ -1189,7 +1189,7 @@ theorem hessian_entry_correct (c : ℝ) (env : ℕ → ℝ) (x y : ℕ) (e : Exp
       ((diff c y (diff c x e)).eval env) (env y)
 ```
 
-**`BlazeDiff.abs_tangent_at_kink`** (`BlazeDiff.Kink`, `tools/lean/analysis`): At 0 the generated tangent of abs is the argument's tangent times the choice.
+**`BlazeDiff.abs_tangent_at_kink`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): At 0 the generated tangent of abs is the argument's tangent times the choice.
 
 ```lean
 theorem abs_tangent_at_kink (c a1 a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) :
@@ -1197,14 +1197,14 @@ theorem abs_tangent_at_kink (c a1 a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop
       { a0
 ```
 
-**`BlazeDiff.abs_choice_is_subgradient`** (`BlazeDiff.Kink`, `tools/lean/analysis`): A choice in [-1, 1] is a subgradient of the absolute value at 0.
+**`BlazeDiff.abs_choice_is_subgradient`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): A choice in [-1, 1] is a subgradient of the absolute value at 0.
 
 ```lean
 theorem abs_choice_is_subgradient (c : ℝ) (h1 : -1 ≤ c) (h2 : c ≤ 1) (y : ℝ) :
     |(0 : ℝ)| + c * (y - 0) ≤ |y|
 ```
 
-**`BlazeDiff.min_tangent_at_tie`** (`BlazeDiff.Kink`, `tools/lean/analysis`): At a tie the generated tangent of min is c * t0 + (1 - c) * t1.
+**`BlazeDiff.min_tangent_at_tie`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): At a tie the generated tangent of min is c * t0 + (1 - c) * t1.
 
 ```lean
 theorem min_tangent_at_tie (c a a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) :
@@ -1212,7 +1212,7 @@ theorem min_tangent_at_tie (c a a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) 
       { a0
 ```
 
-**`BlazeDiff.max_tangent_at_tie`** (`BlazeDiff.Kink`, `tools/lean/analysis`): At a tie the generated tangent of max is c * t0 + (1 - c) * t1.
+**`BlazeDiff.max_tangent_at_tie`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): At a tie the generated tangent of max is c * t0 + (1 - c) * t1.
 
 ```lean
 theorem max_tangent_at_tie (c a a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) :
@@ -1220,21 +1220,21 @@ theorem max_tangent_at_tie (c a a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) 
       { a0
 ```
 
-**`BlazeDiff.max_choice_is_subgradient`** (`BlazeDiff.Kink`, `tools/lean/analysis`): A choice in [0, 1] is a subgradient of max at a tie.
+**`BlazeDiff.max_choice_is_subgradient`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): A choice in [0, 1] is a subgradient of max at a tie.
 
 ```lean
 theorem max_choice_is_subgradient (c : ℝ) (h0 : 0 ≤ c) (h1 : c ≤ 1) (a u v : ℝ) :
     max a a + (c * (u - a) + (1 - c) * (v - a)) ≤ max u v
 ```
 
-**`BlazeDiff.min_choice_is_supergradient`** (`BlazeDiff.Kink`, `tools/lean/analysis`): A choice in [0, 1] is a supergradient of min at a tie.
+**`BlazeDiff.min_choice_is_supergradient`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): A choice in [0, 1] is a supergradient of min at a tie.
 
 ```lean
 theorem min_choice_is_supergradient (c : ℝ) (h0 : 0 ≤ c) (h1 : c ≤ 1) (a u v : ℝ) :
     min u v ≤ min a a + (c * (u - a) + (1 - c) * (v - a))
 ```
 
-**`BlazeDiff.sqrt_tangent_at_kink`** (`BlazeDiff.Kink`, `tools/lean/analysis`): At 0 the generated tangent of sqrt is the choice times the argument's tangent (a convention: there is no subgradient).
+**`BlazeDiff.sqrt_tangent_at_kink`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): At 0 the generated tangent of sqrt is the choice times the argument's tangent (a convention: there is no subgradient).
 
 ```lean
 theorem sqrt_tangent_at_kink (c a1 a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) :
@@ -1242,7 +1242,7 @@ theorem sqrt_tangent_at_kink (c a1 a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Pro
       { a0
 ```
 
-**`BlazeDiff.select_tangent`** (`BlazeDiff.Kink`, `tools/lean/analysis`): The generated tangent of select is its taken arm's tangent.
+**`BlazeDiff.select_tangent`** (`BlazeDiff.Kink`, `packages/proofs/analysis`): The generated tangent of select is its taken arm's tangent.
 
 ```lean
 theorem select_tangent (c a0 a1 a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) :
@@ -1250,7 +1250,7 @@ theorem select_tangent (c a0 a1 a2 t0 t1 t2 o : ℝ) (n : Blaze.I32) (p : Prop) 
       { a0
 ```
 
-**`BlazeDiff.rewrites_sound`** (`BlazeDiff.RewriteProofs`, `tools/lean/analysis`): Every fast_math rewrite of the simplifier is an identity over the reals under its stated condition.
+**`BlazeDiff.rewrites_sound`** (`BlazeDiff.RewriteProofs`, `packages/proofs/analysis`): Every fast_math rewrite of the simplifier is an identity over the reals under its stated condition.
 
 ```lean
 theorem rewrites_sound : Rewrite.AllSound
@@ -1258,7 +1258,7 @@ theorem rewrites_sound : Rewrite.AllSound
 
 ## V11
 
-**`Blaze.Mir.execStmt_putFar`** (`Blaze.Mir.Opt.SlotExecFar`, `tools/lean`): A statement does the same whatever a slot of a frame that is not running holds, when no pointer in memory is into it.
+**`Blaze.Mir.execStmt_putFar`** (`Blaze.Mir.Opt.SlotExecFar`, `packages/proofs`): A statement does the same whatever a slot of a frame that is not running holds, when no pointer in memory is into it.
 
 ```lean
 theorem execStmt_putFar {B : FnId → Local → Prop} {g : List (Nat × FnId)} {f l : Nat}
@@ -1272,7 +1272,7 @@ theorem execStmt_putFar {B : FnId → Local → Prop} {g : List (Nat × FnId)} {
       have hr2 : HidesFar B g f l r.2
 ```
 
-**`Blaze.Mir.execStmt_puts`** (`Blaze.Mir.Opt.Puts`, `tools/lean`): A statement does the same through a list of replaced slots, each hidden and of another frame or of a local the statement does not mention.
+**`Blaze.Mir.execStmt_puts`** (`Blaze.Mir.Opt.Puts`, `packages/proofs`): A statement does the same through a list of replaced slots, each hidden and of another frame or of a local the statement does not mention.
 
 ```lean
 theorem execStmt_puts {B : FnId → Local → Prop} {g : List (Nat × FnId)} (adts : List AdtDecl)
@@ -1286,7 +1286,7 @@ theorem execStmt_puts {B : FnId → Local → Prop} {g : List (Nat × FnId)} (ad
     have hr : RepOk B g st.top s r
 ```
 
-**`Blaze.Mir.execStmt_absorb`** (`Blaze.Mir.Opt.Puts`, `tools/lean`): A statement through a list of replaced slots gives its state with the slots it did not store to replaced: a store to a whole replaced local forgets it.
+**`Blaze.Mir.execStmt_absorb`** (`Blaze.Mir.Opt.Puts`, `packages/proofs`): A statement through a list of replaced slots gives its state with the slots it did not store to replaced: a store to a whole replaced local forgets it.
 
 ```lean
 theorem execStmt_absorb {B : FnId → Local → Prop} {g : List (Nat × FnId)} (adts : List AdtDecl)
@@ -1300,7 +1300,7 @@ theorem execStmt_absorb {B : FnId → Local → Prop} {g : List (Nat × FnId)} (
     have hr : RepFits B g top s r
 ```
 
-**`Blaze.Mir.Opt.stmtLive_dead`** (`Blaze.Mir.Opt.Liveness`, `tools/lean`): Under a liveness certificate the check accepts, a local dead before a statement is stored to whole by it, or is not mentioned and is dead after it.
+**`Blaze.Mir.Opt.stmtLive_dead`** (`Blaze.Mir.Opt.Liveness`, `packages/proofs`): Under a liveness certificate the check accepts, a local dead before a statement is stored to whole by it, or is not mentioned and is dead after it.
 
 ```lean
 theorem stmtLive_dead (n : Nat) (before after : List Local) (s : Statement) (l : Local)
@@ -1308,7 +1308,7 @@ theorem stmtLive_dead (n : Nat) (before after : List Local) (s : Statement) (l :
     isOverwrite l s = true ∨ (stmtFine l s = true ∧ has l after = false)
 ```
 
-**`Blaze.Mir.ret_puts`** (`Blaze.Mir.Opt.PutsTerm`, `tools/lean`): A return through a list of replaced slots: the entries that are the destination's whole slot leave the list, and those of the frame that returned replace nothing.
+**`Blaze.Mir.ret_puts`** (`Blaze.Mir.Opt.PutsTerm`, `packages/proofs`): A return through a list of replaced slots: the entries that are the destination's whole slot leave the list, and those of the frame that returned replace nothing.
 
 ```lean
 theorem ret_puts (st : State) (c : Frame) (rest : List Frame) (hsk : st.skel = c :: rest)
@@ -1316,7 +1316,7 @@ theorem ret_puts (st : State) (c : Frame) (rest : List Frame) (hsk : st.skel = c
     (h0 : ∀ (r : Rep), r ∈ reps → Off r.1 r.2.1 { frame
 ```
 
-**`Blaze.Mir.callOn_puts`** (`Blaze.Mir.Opt.PutsTerm`, `tools/lean`): A call through a list of replaced slots: entering a function keeps the list, and an intrinsic's write of its destination forgets the entries that are its whole slot.
+**`Blaze.Mir.callOn_puts`** (`Blaze.Mir.Opt.PutsTerm`, `packages/proofs`): A call through a list of replaced slots: entering a function keeps the list, and an intrinsic's write of its destination forgets the entries that are its whole slot.
 
 ```lean
 theorem callOn_puts (sig : FnId → Option FnSig) (reps : List Rep) (st : State)
@@ -1350,7 +1350,7 @@ def dropTop : List Frame → List Frame
 def State.pop (st : State) : State
 ```
 
-**`Blaze.Mir.run_refines_rel`** (`Blaze.Mir.Opt.RemoveOverwritten`, `tools/lean`): When from related states the source's step is undefined or the two programs' steps are related, every run of the target refines the source's run from a related state.
+**`Blaze.Mir.run_refines_rel`** (`Blaze.Mir.Opt.RemoveOverwritten`, `packages/proofs`): When from related states the source's step is undefined or the two programs' steps are related, every run of the target refines the source's run from a related state.
 
 ```lean
 theorem run_refines_rel (src tgt : Program) (R : State → State → Prop)
@@ -1359,7 +1359,7 @@ theorem run_refines_rel (src tgt : Program) (R : State → State → Prop)
     ∀ (fuel : Nat) (s t : State), R s t → (run tgt fuel t).Refines (run src fuel s)
 ```
 
-**`Blaze.Mir.Opt.removeDead_refines`** (`Blaze.Mir.Opt.RemoveDead`, `tools/lean`): Global dead-store elimination under a liveness certificate the check accepts refines the program: every run is the program's, unless the program's is undefined, from every state the borrow invariant holds of whose frames are ordered.
+**`Blaze.Mir.Opt.removeDead_refines`** (`Blaze.Mir.Opt.RemoveDead`, `packages/proofs`): Global dead-store elimination under a liveness certificate the check accepts refines the program: every run is the program's, unless the program's is undefined, from every state the borrow invariant holds of whose frames are ordered.
 
 ```lean
 theorem removeDead_refines (cert : List (List (List (List Local))))
@@ -1369,7 +1369,7 @@ theorem removeDead_refines (cert : List (List (List (List Local))))
     (run (removeDead cert borrowed prog) fuel st).Refines (run prog fuel st)
 ```
 
-**`Blaze.Mir.Opt.removeDead_call`** (`Blaze.Mir.Opt.RemoveDead`, `tools/lean`): Global dead-store elimination refines every call whose base slots and arguments have pointers into frame 0 only.
+**`Blaze.Mir.Opt.removeDead_call`** (`Blaze.Mir.Opt.RemoveDead`, `packages/proofs`): Global dead-store elimination refines every call whose base slots and arguments have pointers into frame 0 only.
 
 ```lean
 theorem removeDead_call (cert : List (List (List (List Local))))
@@ -1381,7 +1381,7 @@ theorem removeDead_call (cert : List (List (List (List Local))))
       (prog.call fuel id base args)
 ```
 
-**`Blaze.Mir.Opt.removeDeadStoresChecked_preserves`** (`Blaze.Mir.Opt.Witness`, `tools/lean`): Global dead-store elimination with its certificate is a rewrite of the witness validator: it keeps every call that ends, and not in undefined behaviour, whose base slots and arguments have pointers into frame 0 only.
+**`Blaze.Mir.Opt.removeDeadStoresChecked_preserves`** (`Blaze.Mir.Opt.Witness`, `packages/proofs`): Global dead-store elimination with its certificate is a rewrite of the witness validator: it keeps every call that ends, and not in undefined behaviour, whose base slots and arguments have pointers into frame 0 only.
 
 ```lean
 theorem removeDeadStoresChecked_preserves (cert : List (List (List (List Local)))) :
@@ -1390,14 +1390,14 @@ theorem removeDeadStoresChecked_preserves (cert : List (List (List (List Local))
 
 ## V13
 
-**`blaze_core.busy.next_is_bounded.spec.proof`** (`BlazeCore.Busy`, `tools/lean`): The statement generated from blaze-core's theorem function next_is_bounded holds of its model: for every number of tries and every time waited, busy::next does not panic and its wait is positive, at most the cap and at most what is left of the bound (so the waits of an exec that met ETXTBSY end, on the bound exactly).
+**`blaze_core.busy.next_is_bounded.spec.proof`** (`BlazeCore.Busy`, `packages/proofs`): The statement generated from blaze-core's theorem function next_is_bounded holds of its model: for every number of tries and every time waited, busy::next does not panic and its wait is positive, at most the cap and at most what is left of the bound (so the waits of an exec that met ETXTBSY end, on the bound exactly).
 
 ```lean
 theorem blaze_core.busy.next_is_bounded.spec.proof :
     blaze_core.busy.next_is_bounded.spec.statement
 ```
 
-**`blaze_core.busy.next_is_the_doubling_schedule.spec.proof`** (`BlazeCore.Busy`, `tools/lean`): The statement generated from blaze-core's theorem function next_is_the_doubling_schedule holds of its model: for every number of tries and every time waited, busy::next (one shift) gives the wait of busy::doubling (the loop that doubles and caps), which returns.
+**`blaze_core.busy.next_is_the_doubling_schedule.spec.proof`** (`BlazeCore.Busy`, `packages/proofs`): The statement generated from blaze-core's theorem function next_is_the_doubling_schedule holds of its model: for every number of tries and every time waited, busy::next (one shift) gives the wait of busy::doubling (the loop that doubles and caps), which returns.
 
 ```lean
 theorem blaze_core.busy.next_is_the_doubling_schedule.spec.proof :
@@ -1406,14 +1406,14 @@ theorem blaze_core.busy.next_is_the_doubling_schedule.spec.proof :
 
 ## V14
 
-**`blaze_core.world.clock.a_timer_never_fires_early.spec.proof`** (`BlazeCore.World.Clock`, `tools/lean`): The statement generated from blaze-core's theorem function a_timer_never_fires_early holds of its model: for every clock, wait and reading, a timer the clock world allows fired waited at least its time (or its deadline did not fit a u64 and the reading is the last there is), the clock after the reading allows none before it, and nothing overflows or panics.
+**`blaze_core.world.clock.a_timer_never_fires_early.spec.proof`** (`BlazeCore.World.Clock`, `packages/proofs`): The statement generated from blaze-core's theorem function a_timer_never_fires_early holds of its model: for every clock, wait and reading, a timer the clock world allows fired waited at least its time (or its deadline did not fit a u64 and the reading is the last there is), the clock after the reading allows none before it, and nothing overflows or panics.
 
 ```lean
 theorem blaze_core.world.clock.a_timer_never_fires_early.spec.proof :
     blaze_core.world.clock.a_timer_never_fires_early.spec.statement
 ```
 
-**`BlazeCore.World.DiskAllows.allows_orders`** (`BlazeCore.World.DiskAllows`, `tools/lean`): In the checked-in model of disk.rs, a cut `Disk::allows` accepts has one share per file, and if it keeps, whole or in part, a change of any file made after a barrier of any file completed, it keeps whole every change that barrier covers.
+**`BlazeCore.World.DiskAllows.allows_orders`** (`BlazeCore.World.DiskAllows`, `packages/proofs`): In the checked-in model of disk.rs, a cut `Disk::allows` accepts has one share per file, and if it keeps, whole or in part, a change of any file made after a barrier of any file completed, it keeps whole every change that barrier covers.
 
 ```lean
 theorem allows_orders (fuel : Nat) (d : Disk) (cut : Slice Kept)
@@ -1428,7 +1428,7 @@ theorem allows_orders (fuel : Nat) (d : Disk) (cut : Slice Kept)
           b.covers.val ≤ (cut.val[j1]).whole.val
 ```
 
-**`BlazeCore.World.DiskAllows.allows_total`** (`BlazeCore.World.DiskAllows`, `tools/lean`): `Disk::allows` neither panics nor runs out of fuel, for every disk and every cut.
+**`BlazeCore.World.DiskAllows.allows_total`** (`BlazeCore.World.DiskAllows`, `packages/proofs`): `Disk::allows` neither panics nor runs out of fuel, for every disk and every cut.
 
 ```lean
 theorem allows_total (fuel : Nat) (d : Disk) (cut : Slice Kept)
@@ -1436,7 +1436,7 @@ theorem allows_total (fuel : Nat) (d : Disk) (cut : Slice Kept)
     ∃ b, Disk.allows fuel d cut = Result.ok b
 ```
 
-**`BlazeCore.World.DiskBytes.cut_appended`** (`BlazeCore.World.DiskBytes`, `tools/lean`): Of the disk world's model: a crash cuts a file within the bounds whose changes not synced are all appends, by any share that fits it, to a prefix of what it read as that begins with all its durable bytes; the file keeps its name and has no change and nothing to undo left.
+**`BlazeCore.World.DiskBytes.cut_appended`** (`BlazeCore.World.DiskBytes`, `packages/proofs`): Of the disk world's model: a crash cuts a file within the bounds whose changes not synced are all appends, by any share that fits it, to a prefix of what it read as that begins with all its durable bytes; the file keeps its name and has no change and nothing to undo left.
 
 ```lean
 theorem cut_appended (fuel : Nat) (f : File) (k : Kept) (hs : Small f) (ha : AllAppend f)
@@ -1446,7 +1446,7 @@ theorem cut_appended (fuel : Nat) (f : File) (k : Kept) (hs : Small f) (ha : All
       f'.durable.val <+: f.durable.val ++ appended f
 ```
 
-**`BlazeCore.World.DiskBytes.cut_synced`** (`BlazeCore.World.DiskBytes`, `tools/lean`): Of the disk world's model: a share that fits a file with no change not synced keeps nothing and tears nothing, and the crash leaves the file's durable bytes and name as they were.
+**`BlazeCore.World.DiskBytes.cut_synced`** (`BlazeCore.World.DiskBytes`, `packages/proofs`): Of the disk world's model: a share that fits a file with no change not synced keeps nothing and tears nothing, and the crash leaves the file's durable bytes and name as they were.
 
 ```lean
 theorem cut_synced (fuel : Nat) (f : File) (k : Kept) (hs : Small f) (hc : f.changes.val = [])
@@ -1456,7 +1456,7 @@ theorem cut_synced (fuel : Nat) (f : File) (k : Kept) (hs : Small f) (hc : f.cha
         f'.name = f.name ∧ f'.changes.val = [] ∧ f'.undo = none
 ```
 
-**`BlazeCore.World.DiskBytes.sync_all`** (`BlazeCore.World.DiskBytes`, `tools/lean`): Of the disk world's model: a sync that covers every change of a file within the bounds, whatever kinds they are, leaves no change and nothing to undo, and its durable bytes are what the file read as.
+**`BlazeCore.World.DiskBytes.sync_all`** (`BlazeCore.World.DiskBytes`, `packages/proofs`): Of the disk world's model: a sync that covers every change of a file within the bounds, whatever kinds they are, leaves no change and nothing to undo, and its durable bytes are what the file read as.
 
 ```lean
 theorem sync_all (fuel : Nat) (f : File) (covers : Usize) (hs : Small f)
@@ -1465,28 +1465,28 @@ theorem sync_all (fuel : Nat) (f : File) (covers : Usize) (hs : Small f)
       r.changes.val = [] ∧ r.undo = none ∧ r.name = f.name ∧ r.durable.val = v.val
 ```
 
-**`blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement generated from blaze-core's theorem function a_crash_keeps_what_a_barrier_ordered holds of its model: from every well-formed disk within the bounds, after a barrier of a file that covers all its changes and then an append to any file, a cut a crash is allowed to make that keeps any part of that append keeps whole every change the barrier covered; and nothing panics or fails to end.
+**`blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.proof`** (`BlazeCore.World.Disk`, `packages/proofs`): The statement generated from blaze-core's theorem function a_crash_keeps_what_a_barrier_ordered holds of its model: from every well-formed disk within the bounds, after a barrier of a file that covers all its changes and then an append to any file, a cut a crash is allowed to make that keeps any part of that append keeps whole every change the barrier covered; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.proof :
     blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.statement
 ```
 
-**`blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement generated from blaze-core's theorem function a_crash_cuts_an_appended_file_to_a_prefix holds of its model: from every well-formed disk within the bounds, a file whose changes not synced are all appends and that no crash may undo is, after every cut a crash is allowed to make, still there, begins with all its durable bytes and is a prefix of what it read as; and nothing panics or fails to end.
+**`blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof`** (`BlazeCore.World.Disk`, `packages/proofs`): The statement generated from blaze-core's theorem function a_crash_cuts_an_appended_file_to_a_prefix holds of its model: from every well-formed disk within the bounds, a file whose changes not synced are all appends and that no crash may undo is, after every cut a crash is allowed to make, still there, begins with all its durable bytes and is a prefix of what it read as; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof :
     blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.statement
 ```
 
-**`blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement generated from blaze-core's theorem function a_crash_keeps_a_synced_file holds of its model: from every well-formed disk within the bounds, once a sync of a file that covers all its changes has completed, after every cut a crash is allowed to make the file is there and reads as it did, whatever undone writes and renames of other files are put back; and nothing panics or fails to end.
+**`blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.proof`** (`BlazeCore.World.Disk`, `packages/proofs`): The statement generated from blaze-core's theorem function a_crash_keeps_a_synced_file holds of its model: from every well-formed disk within the bounds, once a sync of a file that covers all its changes has completed, after every cut a crash is allowed to make the file is there and reads as it did, whatever undone writes and renames of other files are put back; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.proof :
     blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.statement
 ```
 
-**`blaze_core.world.asks.a_synced_append_survives_a_crash.spec.proof`** (`BlazeCore.World.Asks`, `tools/lean`): The statement generated from blaze-core's theorem function a_synced_append_survives_a_crash holds of its model, the disk world with effects in flight: from every well-formed disk within the bounds with nothing in flight, bytes are appended to a file and told done, a sync of the file is asked, and while it is in flight more is appended to the file (done or failed part way) and other syncs of it are asked and told, in any order and with any answers the world allows; once the first sync is told, after every crash the world allows the file is there and begins with everything it read as when that sync was asked; and nothing panics or fails to end.
+**`blaze_core.world.asks.a_synced_append_survives_a_crash.spec.proof`** (`BlazeCore.World.Asks`, `packages/proofs`): The statement generated from blaze-core's theorem function a_synced_append_survives_a_crash holds of its model, the disk world with effects in flight: from every well-formed disk within the bounds with nothing in flight, bytes are appended to a file and told done, a sync of the file is asked, and while it is in flight more is appended to the file (done or failed part way) and other syncs of it are asked and told, in any order and with any answers the world allows; once the first sync is told, after every crash the world allows the file is there and begins with everything it read as when that sync was asked; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.asks.a_synced_append_survives_a_crash.spec.proof :
@@ -1495,28 +1495,28 @@ theorem blaze_core.world.asks.a_synced_append_survives_a_crash.spec.proof :
 
 ## V16
 
-**`blaze_core.wait.retry.a_retry_waits_what_is_left.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement generated from blaze-core's theorem function a_retry_waits_what_is_left holds of its model: from every state of a blocking wait and every reading of the clock after a call that was not ready, the wait ends exactly when its deadline has passed at that reading, and where it goes on the next call is given what is left of the deadline at that reading, never an earlier timeout; and nothing panics.
+**`blaze_core.wait.retry.a_retry_waits_what_is_left.spec.proof`** (`BlazeCore.Wait.Retry`, `packages/proofs`): The statement generated from blaze-core's theorem function a_retry_waits_what_is_left holds of its model: from every state of a blocking wait and every reading of the clock after a call that was not ready, the wait ends exactly when its deadline has passed at that reading, and where it goes on the next call is given what is left of the deadline at that reading, never an earlier timeout; and nothing panics.
 
 ```lean
 theorem blaze_core.wait.retry.a_retry_waits_what_is_left.spec.proof :
     blaze_core.wait.retry.a_retry_waits_what_is_left.spec.statement
 ```
 
-**`blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement generated from blaze-core's theorem function a_stopped_clock_ends_the_wait holds of its model: from every state of a blocking wait, 65,536 calls in a row that return not ready with the clock at or before the wait's last reading do not all say again: the deadline passes or the wait fails, naming the clock.
+**`blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.proof`** (`BlazeCore.Wait.Retry`, `packages/proofs`): The statement generated from blaze-core's theorem function a_stopped_clock_ends_the_wait holds of its model: from every state of a blocking wait, 65,536 calls in a row that return not ready with the clock at or before the wait's last reading do not all say again: the deadline passes or the wait fails, naming the clock.
 
 ```lean
 theorem blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.proof :
     blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.statement
 ```
 
-**`blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement generated from blaze-core's theorem function a_wait_ends_by_its_deadline holds of its model: for every start, deadline or none, event or none, lateness and list of answers, the real retry loop (drive), its calls answered from the list, each answer one the blocking call's world allows (interrupted, woken for nothing or timed out early at any moment before the event, read up to the lateness after), does not fail or panic, ends at most the lateness past its deadline, says the deadline passed only at a reading that has passed it and never where the event came the lateness or more before it, and with no deadline ends only ready.
+**`blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.proof`** (`BlazeCore.Wait.Retry`, `packages/proofs`): The statement generated from blaze-core's theorem function a_wait_ends_by_its_deadline holds of its model: for every start, deadline or none, event or none, lateness and list of answers, the real retry loop (drive), its calls answered from the list, each answer one the blocking call's world allows (interrupted, woken for nothing or timed out early at any moment before the event, read up to the lateness after), does not fail or panic, ends at most the lateness past its deadline, says the deadline passed only at a reading that has passed it and never where the event came the lateness or more before it, and with no deadline ends only ready.
 
 ```lean
 theorem blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.proof :
     blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.statement
 ```
 
-**`blaze_core.wait.reaping.a_reaped_child_is_reported.spec.proof`** (`BlazeCore.Wait.Reaping`, `tools/lean`): The statement generated from blaze-core's theorem function a_reaped_child_is_reported holds of its model: for a child that runs or has exited with any status, every moment its exit comes relative to the reap's calls (between the first look and the wait, during the wait, or never), the kernel told the exit or the deadline where both come in one wait, and every deadline or none, the real reap against the children's world never fails, reports a child it reaped with the status it exited with and leaves it reaped, and where it ends at its deadline there was one, the child is not reaped and had not exited when the wait began.
+**`blaze_core.wait.reaping.a_reaped_child_is_reported.spec.proof`** (`BlazeCore.Wait.Reaping`, `packages/proofs`): The statement generated from blaze-core's theorem function a_reaped_child_is_reported holds of its model: for a child that runs or has exited with any status, every moment its exit comes relative to the reap's calls (between the first look and the wait, during the wait, or never), the kernel told the exit or the deadline where both come in one wait, and every deadline or none, the real reap against the children's world never fails, reports a child it reaped with the status it exited with and leaves it reaped, and where it ends at its deadline there was one, the child is not reaped and had not exited when the wait began.
 
 ```lean
 theorem blaze_core.wait.reaping.a_reaped_child_is_reported.spec.proof :
@@ -1525,7 +1525,7 @@ theorem blaze_core.wait.reaping.a_reaped_child_is_reported.spec.proof :
 
 ## V17
 
-**`Blaze.Threads.two_ends`** (`Blaze.ThreadsAuto`, `tools/lean`): The induction principle for two threads run by a schedule (Blaze.Threads.two): an invariant over the two threads' remaining programs, the shared world and the schedule steps left, which every step of either thread with any pick of the world's keeps, gives, for every schedule, that the run ends and how each thread stood satisfies what the invariant gives with no step left.
+**`Blaze.Threads.two_ends`** (`Blaze.ThreadsAuto`, `packages/proofs`): The induction principle for two threads run by a schedule (Blaze.Threads.two): an invariant over the two threads' remaining programs, the shared world and the schedule steps left, which every step of either thread with any pick of the world's keeps, gives, for every schedule, that the run ends and how each thread stood satisfies what the invariant gives with no step left.
 
 ```lean
 theorem two_ends {α β : Type} (Inv : Nat → Prog α → Prog β → World → Prop)
@@ -1539,7 +1539,7 @@ theorem two_ends {α β : Type} (Inv : Nat → Prog α → Prog β → World →
     ∃ ea eb w', (two schedule a b).exec w = .ok ((ea, eb), w') ∧ Post ea eb w'
 ```
 
-**`Blaze.Tests.ThreadsPark.no_unpark_is_lost`** (`Blaze.Tests.ThreadsParkProof`, `tools/lean`): Of a park and an unpark on one word ordered as packages/core/src/wait/parking.rs orders their atomics, written by hand as programs over Blaze.Threads (a futex wait and wake, a compare-and-swap, a swap): for every schedule of the two threads and every pick of the world's (spurious returns, timeouts), no run ends with the unpark returned and the park asleep with no wake coming; where both returned the token was taken once and the word is empty, or the park left at its timeout before the token came and it is still there; and a park with no time limit returns only with a token.
+**`Blaze.Tests.ThreadsPark.no_unpark_is_lost`** (`Blaze.Tests.ThreadsParkProof`, `packages/proofs`): Of a park and an unpark on one word ordered as packages/core/src/wait/parking.rs orders their atomics, written by hand as programs over Blaze.Threads (a futex wait and wake, a compare-and-swap, a swap): for every schedule of the two threads and every pick of the world's (spurious returns, timeouts), no run ends with the unpark returned and the park asleep with no wake coming; where both returned the token was taken once and the word is empty, or the park left at its timeout before the token came and it is still there; and a park with no time limit returns only with a token.
 
 ```lean
 theorem no_unpark_is_lost (timed : Bool) (schedule : List Step) :
@@ -1554,42 +1554,42 @@ theorem no_unpark_is_lost (timed : Bool) (schedule : List Step) :
       (∀ took, parked = .Done took → timed = false → took = true)
 ```
 
-**`blaze_core.wait.parking.no_unpark_is_lost.spec.proof`** (`BlazeCore.Wait.Parking`, `tools/lean`): The statement generated from blaze-core's theorem function no_unpark_is_lost holds of its model, the real park and unpark of wait/parking.rs as programs over shared cells: for every schedule of the two as two threads one atomic operation at a time, every choice of the kernel's (a wait returned for nothing, or told its time ran out where the park has a deadline), every reading of a clock that stands still and every deadline or none, no run ends with the unpark returned and the park asleep with no wake coming; where both returned the park took the token and the word is empty, or it left without it (at its deadline, or because its clock stood still) before the token came and the token is still there; a park says its deadline passed only where it has one; and nothing panics.
+**`blaze_core.wait.parking.no_unpark_is_lost.spec.proof`** (`BlazeCore.Wait.Parking`, `packages/proofs`): The statement generated from blaze-core's theorem function no_unpark_is_lost holds of its model, the real park and unpark of wait/parking.rs as programs over shared cells: for every schedule of the two as two threads one atomic operation at a time, every choice of the kernel's (a wait returned for nothing, or told its time ran out where the park has a deadline), every reading of a clock that stands still and every deadline or none, no run ends with the unpark returned and the park asleep with no wake coming; where both returned the park took the token and the word is empty, or it left without it (at its deadline, or because its clock stood still) before the token came and the token is still there; a park says its deadline passed only where it has one; and nothing panics.
 
 ```lean
 theorem blaze_core.wait.parking.no_unpark_is_lost.spec.proof :
     blaze_core.wait.parking.no_unpark_is_lost.spec.statement
 ```
 
-**`blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.proof`** (`BlazeCore.Wait.ParkingTime`, `tools/lean`): The statement generated from the theorem function a_park_left_alone_returns_or_sleeps holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: after every schedule of the two over one word (empty or holding a token), every script of clock readings, every choice of the kernel's and every deadline or none, eight more steps of the park alone with the kernel quiet leave it returned or asleep, never running (31 reachable states; the longest run alone is six steps).
+**`blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.proof`** (`BlazeCore.Wait.ParkingTime`, `packages/proofs`): The statement generated from the theorem function a_park_left_alone_returns_or_sleeps holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: after every schedule of the two over one word (empty or holding a token), every script of clock readings, every choice of the kernel's and every deadline or none, eight more steps of the park alone with the kernel quiet leave it returned or asleep, never running (31 reachable states; the longest run alone is six steps).
 
 ```lean
 theorem blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.proof :
     blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.statement
 ```
 
-**`blaze_core.wait.parking.a_park_keeps_its_deadline.spec.proof`** (`BlazeCore.Wait.ParkingDeadline`, `tools/lean`): The statement generated from the theorem function a_park_keeps_its_deadline holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: for every schedule, every script of clock readings, every choice of the kernel's and every deadline or none, a park that says its deadline passed has one and the clock when the schedule ends is at or past it, and a park asleep when the schedule ends has a deadline the clock has not reached.
+**`blaze_core.wait.parking.a_park_keeps_its_deadline.spec.proof`** (`BlazeCore.Wait.ParkingDeadline`, `packages/proofs`): The statement generated from the theorem function a_park_keeps_its_deadline holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: for every schedule, every script of clock readings, every choice of the kernel's and every deadline or none, a park that says its deadline passed has one and the clock when the schedule ends is at or past it, and a park asleep when the schedule ends has a deadline the clock has not reached.
 
 ```lean
 theorem blaze_core.wait.parking.a_park_keeps_its_deadline.spec.proof :
     blaze_core.wait.parking.a_park_keeps_its_deadline.spec.statement
 ```
 
-**`blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.proof`** (`BlazeCore.Wait.ParkingToken`, `tools/lean`): The statement generated from the theorem function a_park_is_ready_exactly_for_a_token holds of the models of the real park and unpark on the timed kernel and the world's clock: for every schedule, script of clock readings, choice of the kernel's and deadline, a token waiting as the park begins is taken (the park is never asleep, and where it returned it said Ready), and a park with no token and no step of the unpark's never says Ready.
+**`blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.proof`** (`BlazeCore.Wait.ParkingToken`, `packages/proofs`): The statement generated from the theorem function a_park_is_ready_exactly_for_a_token holds of the models of the real park and unpark on the timed kernel and the world's clock: for every schedule, script of clock readings, choice of the kernel's and deadline, a token waiting as the park begins is taken (the park is never asleep, and where it returned it said Ready), and a park with no token and no step of the unpark's never says Ready.
 
 ```lean
 theorem blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.proof :
     blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.statement
 ```
 
-**`blaze_core.handoff.no_hand_back_is_missed.spec.proof`** (`BlazeCore.Handoff`, `tools/lean`): The statement generated from the theorem function no_hand_back_is_missed holds of the models of the real Wake::wake and Wake::drain in the weak-memory world (Prog.valueWeak): a sender's relaxed store of its slot and its wake, the driver's drain and its relaxed read of the slot, as two threads on every schedule and with every value each read may see under its ordering: where both returned, the driver saw the slot or the sender was told to wake it. The first theorem of blaze's code against weak memory.
+**`blaze_core.handoff.no_hand_back_is_missed.spec.proof`** (`BlazeCore.Handoff`, `packages/proofs`): The statement generated from the theorem function no_hand_back_is_missed holds of the models of the real Wake::wake and Wake::drain in the weak-memory world (Prog.valueWeak): a sender's relaxed store of its slot and its wake, the driver's drain and its relaxed read of the slot, as two threads on every schedule and with every value each read may see under its ordering: where both returned, the driver saw the slot or the sender was told to wake it. The first theorem of blaze's code against weak memory.
 
 ```lean
 theorem blaze_core.handoff.no_hand_back_is_missed.spec.proof :
     blaze_core.handoff.no_hand_back_is_missed.spec.statement
 ```
 
-**`BlazeCore.HandoffModel.no_hand_back_is_missed`** (`BlazeCore.HandoffModel`, `tools/lean`): The same of a hand-written model of the two threads whose swaps' ordering is a parameter, at AcqRel; with Relaxed the file has the run, by evaluation, in which a hand-back is missed (the control).
+**`BlazeCore.HandoffModel.no_hand_back_is_missed`** (`BlazeCore.HandoffModel`, `packages/proofs`): The same of a hand-written model of the two threads whose swaps' ordering is a parameter, at AcqRel; with Relaxed the file has the run, by evaluation, in which a hand-back is missed (the control).
 
 ```lean
 theorem no_hand_back_is_missed (schedule : List Step) (flagged : Bool) :
@@ -1598,13 +1598,13 @@ theorem no_hand_back_is_missed (schedule : List Step) (flagged : Bool) :
 
 ## V18
 
-**`BlazeAarch64.decode_encInst`** (`BlazeAarch64.Encode`, `tools/lean`): Every 32-bit AArch64 encoder mirroring crates/blaze-emit/src/enc.rs round-trips losslessly through the Armv8-A binary decoder.
+**`BlazeAarch64.decode_encInst`** (`BlazeAarch64.Encode`, `packages/proofs`): Every 32-bit AArch64 encoder mirroring crates/blaze-emit/src/enc.rs round-trips losslessly through the Armv8-A binary decoder.
 
 ```lean
 theorem decode_encInst (inst : ArmInst) : decode (encInst inst) = some inst
 ```
 
-**`BlazeAarch64.subs_sets_nzcv_exact`** (`BlazeAarch64.Encode`, `tools/lean`): 64-bit SUBS computes x - y and sets PSTATE.NZCV according to Armv8-A AddWithCarry(x, ~y, 1).
+**`BlazeAarch64.subs_sets_nzcv_exact`** (`BlazeAarch64.Encode`, `packages/proofs`): 64-bit SUBS computes x - y and sets PSTATE.NZCV according to Armv8-A AddWithCarry(x, ~y, 1).
 
 ```lean
 theorem subs_sets_nzcv_exact (x y : BitVec 64) :
@@ -1615,70 +1615,70 @@ theorem subs_sets_nzcv_exact (x y : BitVec 64) :
     ((addWithCarry x (~~~y) true).2.v = true ↔ (x - y).toInt ≠ x.toInt - y.toInt)
 ```
 
-**`BlazeAarch64.cmp_lt_unsigned_iff_lo`** (`BlazeAarch64.Encode`, `tools/lean`): After CMP x, y, condition LO holds iff x < y unsigned across all 64-bit values.
+**`BlazeAarch64.cmp_lt_unsigned_iff_lo`** (`BlazeAarch64.Encode`, `packages/proofs`): After CMP x, y, condition LO holds iff x < y unsigned across all 64-bit values.
 
 ```lean
 theorem cmp_lt_unsigned_iff_lo (x y : BitVec 64) :
     Cond.eval .lo (addWithCarry x (~~~y) true).2 = true ↔ x.toNat < y.toNat
 ```
 
-**`BlazeAarch64.cmp_ge_unsigned_iff_hs`** (`BlazeAarch64.Encode`, `tools/lean`): After CMP x, y, condition HS holds iff x >= y unsigned across all 64-bit values.
+**`BlazeAarch64.cmp_ge_unsigned_iff_hs`** (`BlazeAarch64.Encode`, `packages/proofs`): After CMP x, y, condition HS holds iff x >= y unsigned across all 64-bit values.
 
 ```lean
 theorem cmp_ge_unsigned_iff_hs (x y : BitVec 64) :
     Cond.eval .hs (addWithCarry x (~~~y) true).2 = true ↔ y.toNat ≤ x.toNat
 ```
 
-**`BlazeAarch64.cmp_eq_iff_eq`** (`BlazeAarch64.Encode`, `tools/lean`): After CMP x, y, condition EQ holds iff x = y across all 64-bit values.
+**`BlazeAarch64.cmp_eq_iff_eq`** (`BlazeAarch64.Encode`, `packages/proofs`): After CMP x, y, condition EQ holds iff x = y across all 64-bit values.
 
 ```lean
 theorem cmp_eq_iff_eq (x y : BitVec 64) :
     Cond.eval .eq (addWithCarry x (~~~y) true).2 = true ↔ x = y
 ```
 
-**`BlazeAarch64.cmp_lt_signed_iff_lt`** (`BlazeAarch64.Encode`, `tools/lean`): After CMP x, y, condition LT holds iff x < y in 64-bit two's complement, including i64::MIN and i64::MAX boundaries.
+**`BlazeAarch64.cmp_lt_signed_iff_lt`** (`BlazeAarch64.Encode`, `packages/proofs`): After CMP x, y, condition LT holds iff x < y in 64-bit two's complement, including i64::MIN and i64::MAX boundaries.
 
 ```lean
 theorem cmp_lt_signed_iff_lt (x y : BitVec 64) :
     Cond.eval .lt (addWithCarry x (~~~y) true).2 = true ↔ x.toInt < y.toInt
 ```
 
-**`BlazeAarch64.cmp_le_signed_iff_le`** (`BlazeAarch64.Encode`, `tools/lean`): After CMP x, y, condition LE holds iff x <= y in 64-bit two's complement, including i64::MIN and i64::MAX boundaries.
+**`BlazeAarch64.cmp_le_signed_iff_le`** (`BlazeAarch64.Encode`, `packages/proofs`): After CMP x, y, condition LE holds iff x <= y in 64-bit two's complement, including i64::MIN and i64::MAX boundaries.
 
 ```lean
 theorem cmp_le_signed_iff_le (x y : BitVec 64) :
     Cond.eval .le (addWithCarry x (~~~y) true).2 = true ↔ x.toInt ≤ y.toInt
 ```
 
-**`BlazeAarch64.cmp_gt_signed_iff_gt`** (`BlazeAarch64.Encode`, `tools/lean`): After CMP x, y, condition GT holds iff x > y in 64-bit two's complement.
+**`BlazeAarch64.cmp_gt_signed_iff_gt`** (`BlazeAarch64.Encode`, `packages/proofs`): After CMP x, y, condition GT holds iff x > y in 64-bit two's complement.
 
 ```lean
 theorem cmp_gt_signed_iff_gt (x y : BitVec 64) :
     Cond.eval .gt (addWithCarry x (~~~y) true).2 = true ↔ y.toInt < x.toInt
 ```
 
-**`BlazeAarch64.cmp_ge_signed_iff_ge`** (`BlazeAarch64.Encode`, `tools/lean`): After CMP x, y, condition GE holds iff x >= y in 64-bit two's complement.
+**`BlazeAarch64.cmp_ge_signed_iff_ge`** (`BlazeAarch64.Encode`, `packages/proofs`): After CMP x, y, condition GE holds iff x >= y in 64-bit two's complement.
 
 ```lean
 theorem cmp_ge_signed_iff_ge (x y : BitVec 64) :
     Cond.eval .ge (addWithCarry x (~~~y) true).2 = true ↔ y.toInt ≤ x.toInt
 ```
 
-**`BlazeAarch64.store64_load64_same`** (`BlazeAarch64.SotaRefinement`, `tools/lean`): Loading 64 little-endian bytes from an address immediately after storing v returns v bit-for-bit.
+**`BlazeAarch64.store64_load64_same`** (`BlazeAarch64.SotaRefinement`, `packages/proofs`): Loading 64 little-endian bytes from an address immediately after storing v returns v bit-for-bit.
 
 ```lean
 theorem store64_load64_same (m : Mem) (a v : BitVec 64) :
     load64 (store64 m a v) a = v
 ```
 
-**`BlazeAarch64.store64_load64_disjoint`** (`BlazeAarch64.SotaRefinement`, `tools/lean`): Storing 64 bits at an 8-byte range disjoint from a load address leaves the loaded 64-bit value unchanged.
+**`BlazeAarch64.store64_load64_disjoint`** (`BlazeAarch64.SotaRefinement`, `packages/proofs`): Storing 64 bits at an 8-byte range disjoint from a load address leaves the loaded 64-bit value unchanged.
 
 ```lean
 theorem store64_load64_disjoint (m : Mem) (a1 a2 v : BitVec 64) (hdisj : Disjoint8 a1 a2) :
     load64 (store64 m a1 v) a2 = load64 m a2
 ```
 
-**`BlazeAarch64.movz_movk_exact_u64`** (`BlazeAarch64.SotaRefinement`, `tools/lean`): Executing raw emitted MOVZ + MOVK x 3 words reconstructs any arbitrary 64-bit constant bit-for-bit.
+**`BlazeAarch64.movz_movk_exact_u64`** (`BlazeAarch64.SotaRefinement`, `packages/proofs`): Executing raw emitted MOVZ + MOVK x 3 words reconstructs any arbitrary 64-bit constant bit-for-bit.
 
 ```lean
 theorem movz_movk_exact_u64 (s : ArmState) (rd : Reg) (imm : BitVec 64)
@@ -1689,7 +1689,7 @@ theorem movz_movk_exact_u64 (s : ArmState) (rd : Reg) (imm : BitVec 64)
     stepsArch 4 s = some { writeGpr s rd imm with pc
 ```
 
-**`BlazeAarch64.sota_lir_block_refines_aarch64`** (`BlazeAarch64.SotaRefinement`, `tools/lean`): CompCert-style forward simulation: executing the raw 32-bit AArch64 words emitted by Sota LIR lowering produces the exact register and memory state of LIR semantics.
+**`BlazeAarch64.sota_lir_block_refines_aarch64`** (`BlazeAarch64.SotaRefinement`, `packages/proofs`): CompCert-style forward simulation: executing the raw 32-bit AArch64 words emitted by Sota LIR lowering produces the exact register and memory state of LIR semantics.
 
 ```lean
 theorem sota_lir_block_refines_aarch64 (ra : VReg → Reg) (blk : List LirOp)
@@ -1704,7 +1704,7 @@ theorem sota_lir_block_refines_aarch64 (ra : VReg → Reg) (blk : List LirOp)
       StatesMatch ra (execLirBlock blk ls) as'
 ```
 
-**`BlazeAarch64.regalloc_disjoint_intervals_sound`** (`BlazeAarch64.SotaRefinement`, `tools/lean`): Disjoint live-interval register coloring (mra.rs) writes the defined virtual register while preserving every other live virtual register bit-for-bit.
+**`BlazeAarch64.regalloc_disjoint_intervals_sound`** (`BlazeAarch64.SotaRefinement`, `packages/proofs`): Disjoint live-interval register coloring (mra.rs) writes the defined virtual register while preserving every other live virtual register bit-for-bit.
 
 ```lean
 theorem regalloc_disjoint_intervals_sound (iv : VReg → Interval) (ra : VReg → Reg)
@@ -1716,7 +1716,7 @@ theorem regalloc_disjoint_intervals_sound (iv : VReg → Interval) (ra : VReg �
       readGpr (writeGpr s (ra dst) val) (ra v) = readGpr s (ra v)
 ```
 
-**`BlazeAarch64.aapcs64_callee_saved_preserved`** (`BlazeAarch64.SotaRefinement`, `tools/lean`): Executing the raw 6-word STP prologue and 6-word LDP epilogue restores SP and all 12 AAPCS64 callee-saved registers (x19..x28, x29, x30) identically.
+**`BlazeAarch64.aapcs64_callee_saved_preserved`** (`BlazeAarch64.SotaRefinement`, `packages/proofs`): Executing the raw 6-word STP prologue and 6-word LDP epilogue restores SP and all 12 AAPCS64 callee-saved registers (x19..x28, x29, x30) identically.
 
 ```lean
 theorem aapcs64_callee_saved_preserved (s0 sBody : ArmState)
@@ -1735,7 +1735,7 @@ theorem aapcs64_callee_saved_preserved (s0 sBody : ArmState)
       (∀ r, IsCalleeSaved r → readGpr sEnd r = readGpr s0 r)
 ```
 
-**`BlazeAarch64.aarch64_fuel_terminates`** (`BlazeAarch64.BareMetalSafety`, `tools/lean`): Any bare-metal AArch64 loop instrumented with SUBS x27, x27, #weight and B.LE trap (weight >= 1) exits or traps in at most initial_fuel + 1 iterations.
+**`BlazeAarch64.aarch64_fuel_terminates`** (`BlazeAarch64.BareMetalSafety`, `packages/proofs`): Any bare-metal AArch64 loop instrumented with SUBS x27, x27, #weight and B.LE trap (weight >= 1) exits or traps in at most initial_fuel + 1 iterations.
 
 ```lean
 theorem aarch64_fuel_terminates
@@ -1765,7 +1765,7 @@ theorem aarch64_fuel_terminates
          ∃ sF, bodyStep sF = .exited sEnd)
 ```
 
-**`BlazeAarch64.aarch64_slh_speculative_slice_isolation`** (`BlazeAarch64.BareMetalSafety`, `tools/lean`): The raw 5-word SLH sequence [CMP; B.HS; CSEL LO; CSDB; LDR] keeps every issued load address strictly inside [base, base + len) both architecturally and under adversarial Spectre v1 branch misprediction.
+**`BlazeAarch64.aarch64_slh_speculative_slice_isolation`** (`BlazeAarch64.BareMetalSafety`, `packages/proofs`): The raw 5-word SLH sequence [CMP; B.HS; CSEL LO; CSDB; LDR] keeps every issued load address strictly inside [base, base + len) both architecturally and under adversarial Spectre v1 branch misprediction.
 
 ```lean
 theorem aarch64_slh_speculative_slice_isolation
@@ -1789,7 +1789,7 @@ theorem aarch64_slh_speculative_slice_isolation
           addr.toNat < (readGpr st0.arch base).toNat + (readGpr st0.arch len).toNat
 ```
 
-**`BlazeAarch64.aarch64_slice_mask_containment`** (`BlazeAarch64.BareMetalSafety`, `tools/lean`): Executing raw [AND; ADD] power-of-two bitmasking base + (off & (2^k - 1)) produces an effective address strictly inside [base, base + 2^k) for every 64-bit untrusted offset.
+**`BlazeAarch64.aarch64_slice_mask_containment`** (`BlazeAarch64.BareMetalSafety`, `packages/proofs`): Executing raw [AND; ADD] power-of-two bitmasking base + (off & (2^k - 1)) produces an effective address strictly inside [base, base + 2^k) for every 64-bit untrusted offset.
 
 ```lean
 theorem aarch64_slice_mask_containment
@@ -1809,7 +1809,7 @@ theorem aarch64_slice_mask_containment
       (readGpr s' addrReg).toNat < (readGpr s baseReg).toNat + 2 ^ k
 ```
 
-**`BlazeAarch64.aarch64_end_to_end_witness`** (`BlazeAarch64.BareMetalSafety`, `tools/lean`): Non-vacuity witness stepping raw emitted 32-bit words through BTI c, MSR SSBS #0, fuel check, SLH bounds check, CSDB, LDR, and RET to LR.
+**`BlazeAarch64.aarch64_end_to_end_witness`** (`BlazeAarch64.BareMetalSafety`, `packages/proofs`): Non-vacuity witness stepping raw emitted 32-bit words through BTI c, MSR SSBS #0, fuel check, SLH bounds check, CSDB, LDR, and RET to LR.
 
 ```lean
 theorem aarch64_end_to_end_witness :
@@ -1823,7 +1823,7 @@ theorem aarch64_end_to_end_witness :
       sRet.trapped = none
 ```
 
-**`BlazeAarch64.aarch64_fuel_trap_witness`** (`BlazeAarch64.BareMetalSafety`, `tools/lean`): Non-vacuity trap witness showing exhausted fuel on the same raw 32-bit snippet deterministically halts in BRK #0x0BAD.
+**`BlazeAarch64.aarch64_fuel_trap_witness`** (`BlazeAarch64.BareMetalSafety`, `packages/proofs`): Non-vacuity trap witness showing exhausted fuel on the same raw 32-bit snippet deterministically halts in BRK #0x0BAD.
 
 ```lean
 theorem aarch64_fuel_trap_witness :
@@ -1834,7 +1834,7 @@ theorem aarch64_fuel_trap_witness :
       sTrapped.ssbs = false
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_rejects_svc`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): The zero-TCB binary verifier rejects any raw AArch64 blob containing an SVC #imm16 supervisor syscall word.
+**`BlazeAarch64.verifyAarch64Blob_rejects_svc`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): The zero-TCB binary verifier rejects any raw AArch64 blob containing an SVC #imm16 supervisor syscall word.
 
 ```lean
 theorem verifyAarch64Blob_rejects_svc (words : List (BitVec 32)) (policy : VerifyPolicy)
@@ -1842,7 +1842,7 @@ theorem verifyAarch64Blob_rejects_svc (words : List (BitVec 32)) (policy : Verif
     verifyAarch64Blob words policy = false
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_rejects_mrs`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): The zero-TCB binary verifier rejects any raw AArch64 blob containing an MRS system-register/timer read (including CNTVCT_EL0).
+**`BlazeAarch64.verifyAarch64Blob_rejects_mrs`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): The zero-TCB binary verifier rejects any raw AArch64 blob containing an MRS system-register/timer read (including CNTVCT_EL0).
 
 ```lean
 theorem verifyAarch64Blob_rejects_mrs (words : List (BitVec 32)) (policy : VerifyPolicy)
@@ -1850,7 +1850,7 @@ theorem verifyAarch64Blob_rejects_mrs (words : List (BitVec 32)) (policy : Verif
     verifyAarch64Blob words policy = false
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_rejects_unguarded_indirect`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): The zero-TCB binary verifier rejects any raw AArch64 blob containing unguarded BR, BLR, BL, or non-LR RET indirect transfers.
+**`BlazeAarch64.verifyAarch64Blob_rejects_unguarded_indirect`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): The zero-TCB binary verifier rejects any raw AArch64 blob containing unguarded BR, BLR, BL, or non-LR RET indirect transfers.
 
 ```lean
 theorem verifyAarch64Blob_rejects_unguarded_indirect (words : List (BitVec 32)) (policy : VerifyPolicy)
@@ -1859,7 +1859,7 @@ theorem verifyAarch64Blob_rejects_unguarded_indirect (words : List (BitVec 32)) 
     verifyAarch64Blob words policy = false
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_entry_hardening`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): Any blob accepted under Slh starts with BTI c (0xD503_245F), and under Strict starts with BTI c followed by MSR SSBS, #0 (0xD503_403F).
+**`BlazeAarch64.verifyAarch64Blob_entry_hardening`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): Any blob accepted under Slh starts with BTI c (0xD503_245F), and under Strict starts with BTI c followed by MSR SSBS, #0 (0xD503_403F).
 
 ```lean
 theorem verifyAarch64Blob_entry_hardening (words : List (BitVec 32)) (policy : VerifyPolicy)
@@ -1869,7 +1869,7 @@ theorem verifyAarch64Blob_entry_hardening (words : List (BitVec 32)) (policy : V
       decode w0 = some .btiC ∧ decode w1 = some (.msrSsbs false))
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_speculative_slice_isolation`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): Zero-TCB isolation: any raw AArch64 blob accepted by verifyAarch64Blob executes zero forbidden instructions and confines every architectural and Spectre v1 speculative tenant load/store strictly to [x26, x26 + 2^k).
+**`BlazeAarch64.verifyAarch64Blob_speculative_slice_isolation`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): Zero-TCB isolation: any raw AArch64 blob accepted by verifyAarch64Blob executes zero forbidden instructions and confines every architectural and Spectre v1 speculative tenant load/store strictly to [x26, x26 + 2^k).
 
 ```lean
 theorem verifyAarch64Blob_speculative_slice_isolation
@@ -1912,7 +1912,7 @@ theorem verifyAarch64Blob_speculative_slice_isolation
     (readGpr stEnd.arch LR_REG = hostRetPc ∨ stEnd.arch.code stEnd.arch.pc = none)
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_terminates`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): Zero-TCB termination: any raw AArch64 blob accepted by verifyAarch64Blob halts in at most F0 * (words.length + 2) + words.length + 2 steps with zero infinite loops.
+**`BlazeAarch64.verifyAarch64Blob_terminates`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): Zero-TCB termination: any raw AArch64 blob accepted by verifyAarch64Blob halts in at most F0 * (words.length + 2) + words.length + 2 steps with zero infinite loops.
 
 ```lean
 theorem verifyAarch64Blob_terminates
@@ -1933,7 +1933,7 @@ theorem verifyAarch64Blob_terminates
       stepVeriArch hostcalls sEnd = none
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_sound`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): Master zero-TCB soundness theorem: any raw 32-bit AArch64 blob accepted by verifyAarch64Blob guarantees policy entry hardening, zero forbidden instructions, architectural and speculative [x26, x26 + 2^k) memory isolation, and bounded termination regardless of how the binary was produced.
+**`BlazeAarch64.verifyAarch64Blob_sound`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): Master zero-TCB soundness theorem: any raw 32-bit AArch64 blob accepted by verifyAarch64Blob guarantees policy entry hardening, zero forbidden instructions, architectural and speculative [x26, x26 + 2^k) memory isolation, and bounded termination regardless of how the binary was produced.
 
 ```lean
 theorem verifyAarch64Blob_sound
@@ -1984,21 +1984,21 @@ theorem verifyAarch64Blob_sound
       let addr
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_witness_accepts`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): Positive non-vacuity witness: a complete 14-word strict-hardened loop with BTI c, MSR SSBS #0, SLH load, power-of-two masked store, fuel-metered backedge, RET, and BRK passes verifyAarch64Blob under Strict.
+**`BlazeAarch64.verifyAarch64Blob_witness_accepts`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): Positive non-vacuity witness: a complete 14-word strict-hardened loop with BTI c, MSR SSBS #0, SLH load, power-of-two masked store, fuel-metered backedge, RET, and BRK passes verifyAarch64Blob under Strict.
 
 ```lean
 theorem verifyAarch64Blob_witness_accepts :
     verifyAarch64Blob tenantVerifiedLoop .strict = true
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_hostcall_trampoline_accepts`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): Positive witness: a strict-hardened blob dispatching a verified x23 hostcall trampoline (ldr x16, [x23, #8]; blr x16) passes verifyAarch64Blob under Strict.
+**`BlazeAarch64.verifyAarch64Blob_hostcall_trampoline_accepts`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): Positive witness: a strict-hardened blob dispatching a verified x23 hostcall trampoline (ldr x16, [x23, #8]; blr x16) passes verifyAarch64Blob under Strict.
 
 ```lean
 theorem verifyAarch64Blob_hostcall_trampoline_accepts :
     verifyAarch64Blob tenantVerifiedHostcall .strict = true
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_witness_rejects_planted_bugs`** (`BlazeAarch64.BinaryVerifier`, `tools/lean`): Planted-bug negative controls: verifyAarch64Blob rejects SVC #0, MRS CNTVCT_EL0, raw BR, unguarded tenant LDR, unmetered loop B ., unguarded BLR, wrong-base hostcall load, guard-bypass branch into BLR, and clobbering x23.
+**`BlazeAarch64.verifyAarch64Blob_witness_rejects_planted_bugs`** (`BlazeAarch64.BinaryVerifier`, `packages/proofs`): Planted-bug negative controls: verifyAarch64Blob rejects SVC #0, MRS CNTVCT_EL0, raw BR, unguarded tenant LDR, unmetered loop B ., unguarded BLR, wrong-base hostcall load, guard-bypass branch into BLR, and clobbering x23.
 
 ```lean
 theorem verifyAarch64Blob_witness_rejects_planted_bugs :
@@ -2025,7 +2025,7 @@ theorem verifyAarch64Blob_witness_rejects_planted_bugs :
       encBlr HOSTCALL_SCRATCH_REG] .basic = false
 ```
 
-**`BlazeAarch64.export_constants_match_verified_isa`** (`BlazeAarch64.ExportConstants`, `tools/lean`): Single-source consistency: every exported Rust 32-bit security word, pinned ABI register index, and verifier opcode mask matches the verified Armv8-A encoder and decoder universally.
+**`BlazeAarch64.export_constants_match_verified_isa`** (`BlazeAarch64.ExportConstants`, `packages/proofs`): Single-source consistency: every exported Rust 32-bit security word, pinned ABI register index, and verifier opcode mask matches the verified Armv8-A encoder and decoder universally.
 
 ```lean
 theorem export_constants_match_verified_isa :

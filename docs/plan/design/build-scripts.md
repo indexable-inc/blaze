@@ -432,9 +432,9 @@ hidapi-rusb `pkg-config`. Those programs come only from the base tool set
 ([base-tools.md](base-tools.md), D192); any other spawn is refused by name.
 
 **The compiler** (D69). The LLVM project's release of the LLVM the nightly reports
-(`probe::LLVM`, 23.1.4), pinned by sha256 in `tools/pins/clang.json` and fetched once to
+(`probe::LLVM`, 23.1.4), pinned by sha256 in `packages/pins/data/clang.json` and fetched once to
 `~/.blaze/toolchain/clang/<sha256>/`; the machine's clang is never used. blaze's LLVM fork
-(`tools/pins/llvm.json`) carries no clang yet; when its archive does, the
+(`packages/pins/data/llvm.json`) carries no clang yet; when its archive does, the
 pin moves to it. C library headers: on macOS the installed SDK, granted read-only and keyed by
 its version and the headers read; on Linux a pinned glibc sysroot.
 

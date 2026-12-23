@@ -21,7 +21,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 - **Be highly opinionated.** One way to do each thing, one format, no style options or config files for taste. Choose the best default and delete the knob. Drop what only served human habit (editor and vendor folders, badges, alternative spellings). Keep a setting only where the correct answer differs between users.
 - Keep agent files vendor-neutral: `AGENTS.md` and `.agents/`. No folder for one vendor's agent.
-- Give each concept one home and one unique, searchable name. Check [homes](tools/homes.txt) before you add one.
+- Give each concept one home and one unique, searchable name. Check [homes](compiler/tools/dev/homes.txt) before you add one.
 - Comment only why, invariants and traps.
 - Before you write docs, instructions, tool output or a report, read the [writing skill](.agents/skills/writing/SKILL.md).
 - Judge a language, API or tool design by the model that writes and reads it, in replies too. Typing comfort, looks and editor completion are no argument. [What counts, in order](docs/philosophy.md#10-design-the-language-for-models).
@@ -87,7 +87,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - When a change is hard, first make it easy in a separate commit: same behavior, only what this change needs. Hard means one list edited in many places, a function with several jobs, or a rule without one home.
 - Prevent a repeat with the first that works: type, lint or simulation, test, written rule.
 - When you repeat a lookup, workaround, command or costly retry, improve the tool now. Test it, name it in the skill for that task (here only if every task needs it), delete the old path.
-- Write new tools and checks in Zig, under `tools/dev/` or as build steps. `dev rules` rejects Python and shell files.
+- Write new tools and checks in Zig, under `compiler/tools/dev/` or as build steps. `dev rules` rejects Python and shell files.
 - Fix misleading guidance where you find it, or record a checked fact in `.agents/know.md`.
 - In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks clones and nested decisions in Zig and Rust. Default Zig compiler, `--rust` for crates, `--production` excludes test and generated paths, `--history` adds frequently co-edited files, `--unused` flags Rust private functions named once in scope. Review `operator?` at both lines. Review differences before merging copies. `dev reach` finds unimported files.
 - Call code done only when a real command uses it.
@@ -95,7 +95,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 ## Check
 
-First `export PATH=<checkout>/tools/bin:$PATH`. `zig build dev` in `compiler/` puts `dev` there, and a `zig` that queues heavy builds machine-wide. `dev` lists commands, `dev COMMAND --help` explains one.
+First `export PATH=<checkout>/compiler/tools/bin:$PATH`. `zig build dev` in `compiler/` puts `dev` there, and a `zig` that queues heavy builds machine-wide. `dev` lists commands, `dev COMMAND --help` explains one.
 
 - Rust, from the root: `blaze check .`. Exit 0 complete, 1 errors, 2 incomplete. One crate: `blaze test DIR`.
 - Zig, in `compiler/`: `zig build check`, also on battery.
@@ -116,8 +116,9 @@ What counts as evidence:
 
 ## Map
 
-- `compiler/`: native compiler, Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
+- `compiler/`: native compiler, Zig 0.17.1. Its tools are in `compiler/tools/`. [Rust front end](compiler/src/rust/README.md) for check and ladder.
 - `packages/NAME/`: every package, one folder each: source kept here, or a `package.bl` that pins a tool outside ([Blazepkgs](.agents/skills/blazepkgs/SKILL.md)). The folder has no `blaze-` prefix; the crate inside still does.
+- Keep the root as it is: `compiler`, `packages`, `docs`. A new tool goes to `compiler/tools/` if it serves the compiler, else it is a package.
 - `packages/bstd` is going away: add new code to a package of its own, never to bstd ([plan](docs/plan/design/packages.md)).
 - std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline). The checkout holds only the patch. Its public API stays Rust's. What is inside is ours to change.
 

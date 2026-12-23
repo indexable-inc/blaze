@@ -28,7 +28,7 @@ also misses a `static` atomic.
 - **Not built:** the `blaze check` hook in `crates/blaze-ladder/src/front2/check.rs`, the
   `BodyFacts` and `EffectFacts` adapters over checked records, the in-signature effect-row
   grammar (waiting on widening `blaze-solve` `FnPtrHeader`), and the type-parameter attribute
-  column (`#[blaze::pure] F`). The active switch in `tools/switches.txt` replaces `Immutable` /
+  column (`#[blaze::pure] F`). The active switch in `compiler/tools/dev/switches.txt` replaces `Immutable` /
   `AssumedPure` in `packages/bstd/src/sync/memo.rs` with `crates/blaze-effects`.
 
 ## The fifth word
@@ -245,7 +245,7 @@ where F: FnOnce(&K) -> V
 ```
 
 The `Immutable` bound and `AssumedPure` are deleted when the check runs on bstd (the
-`tools/switches.txt` row). `&Records`, whose `Cell`s live behind the frame and are reached
+`compiler/tools/dev/switches.txt` row). `&Records`, whose `Cell`s live behind the frame and are reached
 through shared pointers, is `state` by this check too. The beginnings search either keeps its
 counted escape (a `trusted` row on the call) or moves its cache into an argument it holds by
 `&mut`.
