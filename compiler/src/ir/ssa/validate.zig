@@ -457,8 +457,74 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
     var batch: Batch = .{ .module = module, .failed = try .init(allocator, team) };
     defer batch.failed.deinit(allocator);
     try jobs.each(team, module, order, &batch, Batch.run);
-    return batch.failed.check();
+    try batch.failed.check();
+    return places(allocator, module);
 }
+
+/// `str_ptr` and `global_addr` name what holds their byte or starts there, never what ends there. This finds an address
+/// where an object ends and none starts. Where another starts, the number is right for that one, and nothing here can
+/// tell that a pass meant the first.
+fn places(a: Allocator, m: *const Module) ValidateError!void {
+    if (m.pieces.items.len == 0) return;
+    const all = [2]Area{ try .init(a, m, false), try .init(a, m, true) };
+    defer for (all) |x| x.deinit(a);
+    for (m.functions.items) |*f| for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |op, at, len| switch (op) {
+        .str_ptr => try all[0].check(m, at, len),
+        .global_addr => try all[1].check(m, at, 0),
+        else => {},
+    };
+}
+
+const Area = struct {
+    global: bool,
+    /// In order.
+    starts: []u32,
+    /// How far the pieces up to this one go. Two constants can share bytes.
+    ends: []u32,
+
+    fn init(a: Allocator, m: *const Module, global: bool) ValidateError!Area {
+        const Piece = Module.Piece;
+        var list: std.ArrayList(Piece) = .empty;
+        defer list.deinit(a);
+        for (m.pieces.items) |p| if (p.global == global) try list.append(a, p);
+        std.mem.sortUnstable(Piece, list.items, {}, struct {
+            fn less(_: void, x: Piece, y: Piece) bool {
+                return x.at < y.at;
+            }
+        }.less);
+        const starts = try a.alloc(u32, list.items.len);
+        errdefer a.free(starts);
+        const ends = try a.alloc(u32, list.items.len);
+        var end: u32 = 0;
+        for (list.items, starts, ends) |p, *s, *e| {
+            end = @max(end, std.math.add(u32, p.at, p.len) catch std.math.maxInt(u32));
+            s.* = p.at;
+            e.* = end;
+        }
+        return .{ .global = global, .starts = starts, .ends = ends };
+    }
+    fn deinit(x: Area, a: Allocator) void {
+        a.free(x.starts);
+        a.free(x.ends);
+    }
+
+    /// `len`: how many bytes the code may read there, or 0 if it does not say.
+    fn check(x: Area, m: *const Module, at: u32, len: u32) ValidateError!void {
+        const n = std.sort.upperBound(u32, x.starts, at, struct {
+            fn order(key: u32, start: u32) std.math.Order {
+                return std.math.order(key, start);
+            }
+        }.order);
+        if (n == 0) return;
+        const end = x.ends[n - 1];
+        // What the optimizer adds is in no piece.
+        if (at > end or at == end and (len != 0 or x.starts[n - 1] == at)) return;
+        if (at < end) return if (len > end - at) error.OperandOutOfBounds;
+        // A program can name the end of a section.
+        for (m.sections.items) |s| if (s.global == x.global and s.at + s.len == at) return;
+        return error.OperandOutOfBounds;
+    }
+};
 
 const Batch = struct {
     module: *const Module,
@@ -488,6 +554,45 @@ fn checkQuads(tys: []const IrType, args: []const ValueId) ValidateError!void {
 
 test "call argument bounds precede quad type lookup" {
     try std.testing.expectError(error.OperandOutOfBounds, checkQuads(&.{.u64}, &.{ 0, 1 }));
+}
+
+test "an address where an object ends and none starts names nothing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { bool, u32, u32, bool }{
+        // The first object has 8 bytes and the second one starts there. A gap follows, then the last one.
+        .{ true, 0, 0, true },
+        .{ true, 7, 0, true },
+        .{ true, 8, 0, true },
+        .{ true, 12, 0, false },
+        .{ true, 16, 0, true },
+        .{ true, 24, 0, false },
+        .{ false, 0, 8, true },
+        .{ false, 4, 5, false },
+        .{ false, 12, 0, false },
+        // A table of the optimizer, right behind what the front end placed.
+        .{ false, 24, 4, true },
+    }) |row| {
+        var m: Module = .{};
+        for ([_]bool{ false, true }) |global| {
+            const start = if (global) try m.addGlobal(a, &@as([32]u8, @splat(0)), 8) else try m.addAlignedRodata(a, &@as([32]u8, @splat(0)), 8);
+            for ([_][2]u32{ .{ 16, 8 }, .{ 0, 8 }, .{ 8, 4 } }) |p| try m.pieces.append(a, .{ .at = start + p[0], .len = p[1], .alignment = 8, .global = global });
+        }
+        var b = try ssa.SsaBuilder.init(a, "names", &.{}, .ptr);
+        b.switchToBlock(try b.createBlock());
+        const first = for (m.pieces.items) |p| {
+            if (p.global == row[0]) break p.at - 16;
+        } else unreachable;
+        try b.ret(if (row[0]) try b.globalAddr(first + row[1]) else try b.strPtr(first + row[1], row[2]));
+        _ = try m.addFunction(a, try b.finish());
+        try if (row[3]) validateModule(a, &m) else t.expectError(error.OperandOutOfBounds, validateModule(a, &m));
+        if (row[3] or !row[0]) continue;
+        // The end of a section is such an address, and the program knows it by name.
+        try m.sections.append(a, .{ .name = "own", .global = true, .at = first, .len = row[1], .alignment = 8 });
+        try validateModule(a, &m);
+    }
 }
 
 test "phi coverage follows distinct reachable predecessors in any order" {
