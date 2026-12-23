@@ -53,8 +53,8 @@ impl git_view::Transactions for Branch<'_, '_> {
         if head != read || self.snapshot.head != read || self.snapshot.read != read {
             return Ok(Receipt { landing: code_store::Landing::Retry(head), allocated: 0, guesses: 0 });
         }
-        let mut allocated = 0;
-        let mut guesses = 0;
+        let mut allocated = 0usize;
+        let mut guesses = 0usize;
         let changes = self.changes.get_mut(..edits.changes.len()).ok_or(Error::Scratch)?;
         for (out, change) in changes.iter_mut().zip(edits.changes.iter()) {
             let id = match change.previous {
@@ -72,13 +72,13 @@ impl git_view::Transactions for Branch<'_, '_> {
                     if self.snapshot.rows.iter().any(|r| r.id == id) {
                         return Err(Error::Identity);
                     }
-                    allocated += 1;
+                    allocated = allocated.checked_add(1).ok_or(Error::Scratch)?;
                     id
                 }
             };
             if change.evidence == Some(git_view::Evidence::Guess) {
                 *self.guesses.get_mut(guesses).ok_or(Error::Scratch)? = id;
-                guesses += 1;
+                guesses = guesses.checked_add(1).ok_or(Error::Scratch)?;
             }
             let edit = match change.next {
                 None => code_store::Edit::Remove,
@@ -109,7 +109,7 @@ impl git_view::Transactions for Branch<'_, '_> {
         };
         // No concurrent changes can exist at the checked head.
         let mut checks = [];
-        let proposal = self.snapshot.propose(&tx, &[], self.rows, &mut checks, &mut [])
+        let proposal = self.snapshot.propose(&tx, &[], mut self.rows, &mut checks, &mut [])
             .map_err(Error::Transaction)?;
         let append = proposal.verdict(code_store::Verdict::Open).ok_or(Error::Identity)?;
         let landing = code_store::disk::land(self.cx, self.store, branch, &append).map_err(Error::Disk)?;
@@ -142,7 +142,7 @@ fn load<'a>(cx: &runtime::Cx, db: &store::Store<'_>, id: store::Digest)
 /// it copies the spelling; for an edited definition it prints the new tree.
 pub fn project<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_store::Snapshot<'_>,
     scratch: &mut [code_store::Row],
-    mut print: impl FnMut(code_store::Id, &[u8], &[u8], &mut git_view::Buffer<'a>) -> Result<(), store::Error>)
+    move mut print: impl FnMut(code_store::Id, &[u8], &[u8], &mut git_view::Buffer<'a>) -> Result<(), store::Error>)
     -> Result<git_view::State<'a>, Error> using alloc: own::Alloc<'a>
 {
     let mut files = git_view::Files::new_in(alloc);
@@ -150,11 +150,11 @@ pub fn project<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_stor
         Some(head) => load(cx, db, code_store::disk::record(cx, db, head).map_err(Error::Disk)?.message)?,
         None => git_view::Buffer::new_in(alloc),
     };
-    let mut n = 0;
+    let mut n = 0usize;
     for row in snapshot.rows {
         if row.value.is_some() {
             *scratch.get_mut(n).ok_or(Error::Scratch)? = *row;
-            n += 1;
+            n = n.checked_add(1).ok_or(Error::Scratch)?;
         }
     }
     let mut rows = &mut scratch[..n];
@@ -201,7 +201,7 @@ pub fn project<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_stor
 pub fn restore<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_store::Snapshot<'_>,
     scratch: &mut [code_store::Row]) -> Result<git_view::State<'a>, Error> using alloc: own::Alloc<'a>
 {
-    project(cx, db, snapshot, scratch, |_, _, text, out| {
+    project(cx, db, snapshot, mut scratch, |_, _, text, out| {
         with alloc = alloc { out.try_extend_from_slice(text) }.map_err(|_| store::Error::Scratch)
     })
 }
@@ -265,7 +265,7 @@ pub fn saved<'a>(cx: &runtime::Cx, dir: &Dir, folder: &git_view::Folder<'_>,
         Some(file) => core::slice::from_ref(file),
         None => &[],
     };
-    folder.save(branch, before, actual.as_slice()).map_err(Error::View)?.map(Some)
+    folder.save(mut branch, before, actual.as_slice()).map_err(Error::View)?.map(Some)
 }
 
 fn disk_path(write: &git_view::Write<'_, '_>) -> Result<path::Path, Error> {
@@ -322,18 +322,18 @@ pub fn round_trip<'a>(branch: &mut Branch<'_, '_>, name: &str,
     reopened: &mut [code_store::Row]) -> Result<Receipt, Error> using alloc: own::Alloc<'a>
 {
     let folder = git_view::Folder { branch: name, read: branch.snapshot.head };
-    let receipt = folder.receive(branch, source, id, first_parent).map_err(Error::View)??;
+    let receipt = (folder.receive(mut branch, source, id, first_parent).map_err(Error::View)?)?;
     let head = match receipt.landing {
         code_store::Landing::Published(root) => Some(root),
         code_store::Landing::Retry(_) => return Ok(receipt),
     };
     let code_store::disk::Open::Ready(snapshot) =
-        code_store::disk::open(branch.cx, branch.store, head, head, reopened).map_err(Error::Disk)?
+        code_store::disk::open(branch.cx, branch.store, head, head, mut reopened).map_err(Error::Disk)?
     else {
         return Err(Error::Identity);
     };
-    let mut state = restore(branch.cx, branch.store, &snapshot, branch.rows)?;
-    let result = git_view::export_commit(destination, &mut state, None).map_err(Error::View)?;
+    let mut state = restore(branch.cx, branch.store, &snapshot, mut branch.rows)?;
+    let result = git_view::export_commit(mut destination, &mut state, None).map_err(Error::View)?;
     if result != id {
         return Err(Error::View(git_view::Error::Object(result)));
     }
