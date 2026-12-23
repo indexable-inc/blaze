@@ -217,7 +217,7 @@ fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'
                 } else {
                     defmerge::read(text, syntax::Extensions::NONE)
                 };
-                match parsed {
+                match move parsed {
                     Err(defmerge::Error::Parse) => {}
                     Err(why) => return Err(Error::Definitions(why)),
                     Ok(parsed) => {

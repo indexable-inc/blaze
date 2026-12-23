@@ -129,7 +129,8 @@ fn load<'a>(cx: &runtime::Cx, db: &store::Store<'_>, id: store::Digest)
     -> Result<git_view::Buffer<'a>, Error> using alloc: own::Alloc<'a>
 {
     let mut scratch = cx.bytes();
-    let store::Value::File(bytes) = db.get(&id, &mut scratch).map_err(Error::Disk)? else {
+    let value = db.get(&id, &mut scratch).map_err(Error::Disk)?;
+    let store::Value::File(bytes) = move value else {
         return Err(Error::Metadata);
     };
     let mut out = git_view::Buffer::new_in(alloc);
@@ -221,7 +222,8 @@ fn observe<'a>(cx: &runtime::Cx, dir: &Dir, name: &path::Path)
         None => (dir.own_entries(cx).map_err(Error::Fs)?, text),
         Some((parent, leaf)) => {
             let parent = path::Path::new(parent).map_err(|_| Error::Path)?;
-            let Some(entries) = dir.entries_confined(cx, &parent).map_err(Error::Fs)? else {
+            let listing = dir.entries_confined(cx, &parent).map_err(Error::Fs)?;
+            let Some(entries) = move listing else {
                 return Ok(None);
             };
             (entries, leaf)
@@ -327,9 +329,9 @@ pub fn round_trip<'a>(branch: &mut Branch<'_, '_>, name: &str,
         code_store::Landing::Published(root) => Some(root),
         code_store::Landing::Retry(_) => return Ok(receipt),
     };
-    let code_store::disk::Open::Ready(snapshot) =
-        code_store::disk::open(branch.cx, branch.store, head, head, mut reopened).map_err(Error::Disk)?
-    else {
+    let opened =
+        code_store::disk::open(branch.cx, branch.store, head, head, mut reopened).map_err(Error::Disk)?;
+    let code_store::disk::Open::Ready(snapshot) = move opened else {
         return Err(Error::Identity);
     };
     let mut state = restore(branch.cx, branch.store, &snapshot, mut branch.rows)?;
@@ -338,4 +340,47 @@ pub fn round_trip<'a>(branch: &mut Branch<'_, '_>, name: &str,
         return Err(Error::View(git_view::Error::Object(result)));
     }
     Ok(receipt)
+}
+
+#[test]
+fn publish_and_reopen_root_commit() {
+    let io = runtime::io::Io::sim(73);
+    let cx = io.cx(core::time::Duration::MAX, 32 << 20).unwrap();
+    let parent = entry::fs::Fs::need(&io).unwrap()
+        .open_dir(&cx, &path::Path::new("data").unwrap()).unwrap();
+    store::with_store(&cx, &parent, &path::Path::new("code").unwrap(), |db| {
+        let grant = own::testing::heap().alloc();
+        with alloc = grant {
+            let mut source = git::storage::MemStore::new(grant);
+            let mut target = git::storage::MemStore::new(grant);
+            let mut state = git_view::State {
+                files: git_view::Files::new_in(grant),
+                original: git_view::Buffer::new_in(grant),
+            };
+            state.files.push_in(git_view::File {
+                path: git_view::Buffer::from_slice_in(b"data.bin", grant),
+                mode: 0o100644,
+                content: git_view::Content::Bytes(git_view::Buffer::from_slice_in(b"\0\xff", grant)),
+            });
+            let signature = git::storage::Signature {
+                name: "Test", email: "test@example.org", timestamp: 1, tz: "+0000",
+            };
+            let id = git_view::export_commit(&mut source, &mut state, Some(git_view::Metadata {
+                parents: &[], author: signature, committer: signature, message: "root\n",
+            })).unwrap();
+            let snapshot = code_store::Snapshot { read: None, head: None, rows: &[], concurrent: 0 };
+            let empty = code_store::Row { id: 0, value: None };
+            let mut rows = [empty];
+            let mut changes = [code_store::Change { id: 0, edit: code_store::Edit::Remove }];
+            let mut branch = Branch {
+                cx: &cx, store: db, snapshot: &snapshot, fresh: &[1], author: b"", message: b"",
+                changes: &mut changes, rows: &mut rows, guesses: &mut [],
+            };
+            let receipt = round_trip(&mut branch, "main", &source, &mut target, id, None, &mut [empty]).unwrap();
+            assert!(matches!(receipt.landing, code_store::Landing::Published(_)));
+            assert_eq!(receipt.allocated, 1);
+            assert_eq!(target.object_count(), 3);
+        }
+        Ok(())
+    }).unwrap();
 }
