@@ -1037,3 +1037,13 @@ test "rust.world record labels survive reuse and field reordering" {
     const moved = try std.mem.replaceOwned(u8, a, src, "x: i32, y: i32", "y: i32, x: i32");
     try std.testing.expectEqualStrings((try Run.of(a, moved, null)).text, (try Run.of(a, moved, first.left)).text);
 }
+
+test "rust.world ambiguous literals ask once at the function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .inEdition(a, "fn point(x:i32,y:i32){} fn flag(on:bool){} fn other(x:u8,y:i32){} fn run(){point(1,2);point(3,4);flag(true);other(1,2);}", .blaze);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::point"), "named_arguments @point"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::flag"), "named_arguments @flag"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try r.facts(a, "crate::other"), "named_arguments"));
+}
