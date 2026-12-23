@@ -20,6 +20,7 @@ pub const why_inlined = @import("opt/inliner.zig").why_inlined;
 pub const OptStats = @import("opt/driver.zig").OptStats;
 pub const layoutPrivate = @import("opt/private_layout.zig").run;
 pub const layoutHeap = @import("opt/private_layout.zig").heap;
+pub const explainHeapLayout = @import("opt/private_layout.zig").explain;
 pub const optimizeFunc = @import("opt/driver.zig").optimizeFunc;
 pub const optimizeFuncDev = @import("opt/driver.zig").optimizeFuncDev;
 pub const OptLevel = @import("opt/driver.zig").OptLevel;

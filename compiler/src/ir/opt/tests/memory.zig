@@ -881,6 +881,19 @@ test "sparse private rows become columns on the stack and heap" {
             f.attrs.cold = true;
             try std.testing.expect(!(if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a)));
             f.attrs.cold = false;
+            if (heap) {
+                const first_call = std.mem.findScalar(Op, f.insts.items(.op), .call).?;
+                const report = try opt.explainHeapLayout(a, &f, &funcs, @intCast(first_call));
+                try std.testing.expectEqual(case == .sparse, report.columns);
+                if (case == .sparse) try std.testing.expectEqual(1, report.reads.alone[3]);
+                if (case == .dense) try std.testing.expectEqual(1, report.reads.together[0][3]);
+                if (case == .observer) {
+                    const pin = report.pin.?;
+                    try std.testing.expect(pin.reason == .call);
+                    try std.testing.expectEqual(2, f.insts.get(pin.instruction).aux);
+                    try std.testing.expect(pin.remedy().len > 0);
+                }
+            }
             try std.testing.expectEqual(case == .sparse, if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a));
             if (case != .sparse) continue;
             const ops = f.insts.items(.op);
