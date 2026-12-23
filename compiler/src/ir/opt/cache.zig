@@ -3,7 +3,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const digest = @import("../ssa/digest.zig");
-const saved = @import("../../codegen/native_store.zig");
+const saved = @import("pack.zig");
 const squeeze = @import("../../fast/squeeze.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;
@@ -12,7 +12,8 @@ pub const Session = struct {
     home: []const u8,
     io: std.Io,
     options: saved.Options,
-    target: @import("../../codegen/executable.zig").Target,
+    target: []const u8,
+    cpu: @import("../../cpu_features.zig").CpuFeatures,
     hits: usize = 0,
 };
 
@@ -31,7 +32,7 @@ pub const Cache = struct {
         const cold = try a.alloc(bool, m.functions.items.len);
         for (m.functions.items, cold) |*f, *bit| bit.* = f.attrs.cold;
         return .{
-            .store = try .openPack(a, s.io, s.home, s.options, s.target, s.target.features(), m, round.index),
+            .store = try .openPack(a, s.io, s.home, s.options, s.target, s.cpu, m, round.index),
             .cold = cold,
             .layout = layout,
         };
