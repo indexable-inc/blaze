@@ -93,15 +93,37 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 }
 
 const from_cargo_usage = "blaze from-cargo [--compare] [DIR [PACKAGE...]]";
-const merge_usage = "blaze merge-driver BASE OURS THEIRS PATH";
+const merge_usage = "blaze merge-file BASE OURS THEIRS [PATH]";
 
 fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
     const dir = std.Io.Dir.cwd();
     var inputs: [3]Bytes = undefined;
     for (&inputs, args[0..3]) |*input, path| input.* = try dir.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
-    const result = try @import("project/merge.zig").merge(a, args[3], inputs[0], inputs[1], inputs[2]);
-    try @import("store/publication.zig").write(io, dir, args[1], &.{result.text}, .{ .kind = .private });
-    return @intFromBool(result.conflicts.len != 0);
+    const path = if (args.len == 4) args[3] else args[1];
+    const merge = @import("project/merge.zig").merge;
+    var result = try merge(a, path, inputs[0], inputs[1], inputs[2]);
+    // Git's temporary names carry no extension. Try the source readers
+    // only when no logical path was supplied.
+    if (args.len == 3 and result.used_lines and std.fs.path.extension(path).len == 0) {
+        for ([_]Bytes{ "source.bl", "source.zig" }) |name| {
+            result = try merge(a, name, inputs[0], inputs[1], inputs[2]);
+            if (!result.used_lines) break;
+        }
+    }
+    var text = result.text;
+    var conflict = result.conflicts.len != 0;
+    if (result.used_lines) {
+        const git = try std.process.run(a, io, .{
+            .argv = &.{ "git", "merge-file", "-p", "--", args[1], args[0], args[2] },
+            .stdout_limit = .limited(256 * 1024 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        });
+        if (git.term != .exited or git.term.exited > 127) return error.GitMergeFailed;
+        text = git.stdout;
+        conflict = git.term.exited != 0;
+    }
+    if (!eq(text, inputs[1])) try @import("store/publication.zig").write(io, dir, args[1], &.{text}, .{ .kind = .private });
+    return @intFromBool(conflict);
 }
 
 /// One line a command, so that two branches can each add one.
@@ -144,11 +166,11 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const args = argv[1..];
     const a = init.arena.allocator();
     const io = init.io;
-    if (eq(cmd, "merge-driver")) {
-        if (args.len != 4) return diagnose("usage: " ++ merge_usage, .{});
+    if (eq(cmd, "merge-file") or eq(cmd, "merge-driver")) {
+        if (args.len < 3 or args.len > 4) return diagnose("usage: " ++ merge_usage, .{});
         return mergeDriver(a, io, args) catch |err| {
             // Git treats statuses through 128 as completed merges with conflicts.
-            try stderr.print("blaze merge-driver: {s}: {t}\n", .{ args[3], err });
+            try stderr.print("blaze merge-file: {s}: {t}\n", .{ args[1], err });
             return 129;
         };
     }
