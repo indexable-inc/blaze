@@ -4,9 +4,9 @@
 //! Plants: [`Plant::SubdirKeepsParent`] (the subdirectory reaches its parent) and
 //! [`Plant::OpenCreates`] (a read-only open of a missing file makes it).
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, path, root, world, write_synced};
+use super::{control_case, path, root, world, write_synced};
 use crate::Plant;
 
 /// The names a call picks from: some written before, some never.
@@ -40,19 +40,19 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, calls }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let top = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("top")).map_err(|e| format!("harness: {e}"))?;
-    write_synced(&cx, &top, &path("secret"), b"parent's").map_err(|e| format!("harness: {e}"))?;
+    let top = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("top"))?;
+    write_synced(&cx, &top, &path("secret"), b"parent's")?;
     let sub = top.subdir(&path("sub"));
     // Where `sub` is: the oracle's yardstick, whatever the narrowing says.
-    let beneath = blaze_core::FileName::new("top/sub").ok_or("harness: the name top/sub")?;
+    let beneath = blaze_core::FileName::new("top/sub").ok_or_else(|| Broke::Harness("the name top/sub".to_owned()))?;
     if plant == Plant::None && sub.name().name() != Some(&beneath) {
-        return Err(format!("subdir sub of top is named {}, not {beneath}", sub.name()));
+        return Err(Broke::Oracle(format!("subdir sub of top is named {}, not {beneath}", sub.name())));
     }
-    write_synced(&cx, &sub, &path("f"), b"one").map_err(|e| format!("harness: {e}"))?;
-    write_synced(&cx, &sub, &path("deep/h"), b"two").map_err(|e| format!("harness: {e}"))?;
+    write_synced(&cx, &sub, &path("f"), b"one")?;
+    write_synced(&cx, &sub, &path("deep/h"), b"two")?;
     let read_only = sub.read_only();
     io.record();
     for (at, &(call, name, through_read_only)) in plan.calls.iter().enumerate() {
@@ -86,10 +86,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
         let touched = io.touched();
         for (file, changes) in &touched[before..] {
             if !file.is_under(&beneath) {
-                return Err(format!("call {at} ({call:?} of {name}) reached {file}, outside {beneath}"));
+                return Err(Broke::Oracle(format!("call {at} ({call:?} of {name}) reached {file}, outside {beneath}")));
             }
             if through_read_only && *changes {
-                return Err(format!("call {at} ({call:?} of {name}) through a read-only directory changed {file}"));
+                return Err(Broke::Oracle(format!("call {at} ({call:?} of {name}) through a read-only directory changed {file}")));
             }
         }
     }
@@ -100,15 +100,15 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// `top/sub`, and a call through its read-only narrowing changes nothing.
 #[test]
 fn a_narrowed_directory_reaches_only_beneath_it() {
-    blaze_sim::check(Config::cases(100), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(100), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_subdir_that_keeps_its_parent() {
-    control(Plant::SubdirKeepsParent, plan, run);
+    control_case(Plant::SubdirKeepsParent, plan, run);
 }
 
 #[test]
 fn the_oracle_catches_a_read_only_open_that_creates() {
-    control(Plant::OpenCreates, plan, run);
+    control_case(Plant::OpenCreates, plan, run);
 }
