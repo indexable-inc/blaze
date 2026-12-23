@@ -6,6 +6,15 @@ A program that wants one module of [bstd](src) gets the names of all of them.
 Move each module to its own package so a path such as `yaml::parse` can select just that dependency.
 Repeating the dependency in a manifest would give the two lists a chance to disagree.
 
+## Write or adopt, never depend
+
+Blaze is self-contained. For every crates.io dependency, tests included, take the first option that fits.
+
+1. Remove it if nothing needs it.
+2. Use an existing package and add what it lacks.
+3. Write the small part we need as a tested package in `packages/NAME`.
+4. Adopt larger work in `packages/NAME` with its licence and origin. Keep only what we use and maintain it here.
+
 ## Migration
 
 1. Start with modules that depend on no others. Leave a re-export in bstd while callers move.

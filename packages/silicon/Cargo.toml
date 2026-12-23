@@ -19,5 +19,8 @@ blaze-hw-probe.workspace = true
 blaze-std.workspace = true
 blaze-text.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+blaze-objc = { path = "../objc" }
+
 [lints]
 workspace = true

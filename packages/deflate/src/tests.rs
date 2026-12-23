@@ -2,7 +2,7 @@
 //!
 //! - inflate of deflate is the input, for every level, shape and split of either side;
 //! - deflate's bytes are a function of the input and the level, never of the split;
-//! - both directions agree with the reference (`miniz_oxide`, a dev-dependency);
+//! - both directions agree with the reference (`blaze-miniz`, a dev-dependency);
 //! - a stream that would pass the caller's bounds is refused at them, and only then: the bounds
 //!   are drawn down to their least legal values (D165) and each refusal is reached;
 //! - each frame's checksum is checked.
@@ -339,12 +339,12 @@ fn round_trip(tape: &Tape, plant: impl Planted<DeflatePlant>) -> Result<(), Brok
             return Err(Broken::Oracle(TripBroken::ShortNotRefused { got }));
         }
     }
-    let theirs = miniz_oxide::inflate::decompress_to_vec(&whole)
+    let theirs = blaze_miniz::inflate::decompress_to_vec(&whole)
         .map_err(|e| Broken::Oracle(TripBroken::ReferenceRefuses { error: format(heap(), format_args!("{e:?}")) }))?;
     if theirs[..] != data[..] {
         return Err(Broken::Oracle(TripBroken::ReferenceDiffers));
     }
-    let reference = miniz_oxide::deflate::compress_to_vec(&data, 6);
+    let reference = blaze_miniz::deflate::compress_to_vec(&data, 6);
     let ours = decompress(&reference, LOOSE, &splits(tape, "reference splits"), NoPlant)
         .map_err(|e| Broken::Oracle(TripBroken::TheirsRefused { why: e.why }))?;
     if ours[..] != data[..] {
@@ -774,7 +774,7 @@ fn zlib_round_trip_and_prefix() {
         let level = level(tape);
         let mut first = empty();
         zlib(&data, level, heap(), &mut first).map_err(harness)?;
-        let theirs = miniz_oxide::inflate::decompress_to_vec_zlib(&first)
+        let theirs = blaze_miniz::inflate::decompress_to_vec_zlib(&first)
             .map_err(|e| Broken::Oracle(TripBroken::ReferenceRefuses { error: format(heap(), format_args!("{e:?}")) }))?;
         if theirs[..] != data[..] {
             return Err(Broken::Oracle(TripBroken::ReferenceDiffers));
@@ -1196,7 +1196,7 @@ fn corpus() -> Buffer<Buffer<u8>> {
             streams.push(compress(file, level, &[], NoPlant));
         }
         for level in [1, 6, 9] {
-            streams.push(Vec::from_iter_in(miniz_oxide::deflate::compress_to_vec(file, level), heap()));
+            streams.push(Vec::from_iter_in(blaze_miniz::deflate::compress_to_vec(file, level), heap()));
         }
     }
     streams
@@ -1247,7 +1247,7 @@ fn every_fast_loop_plant_is_caught_by_its_invariant() {
 fn the_fast_loop_equals_the_careful_decoder_at_every_truncation() {
     let file = include_bytes!("tables.rs");
     let ours = compress(file, Level::Default, &[], NoPlant);
-    let theirs = miniz_oxide::deflate::compress_to_vec(file, 9);
+    let theirs = blaze_miniz::deflate::compress_to_vec(file, 9);
     for stream in [ours.as_slice(), theirs.as_slice()] {
         for keep in 0..=stream.len() {
             if let Err(why) = fast_equals_careful(&stream[..keep], LOOSE, file.len() + 300, &[], NoPlant) {

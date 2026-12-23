@@ -61,6 +61,7 @@ When a commit or PR uses someone's idea, diagnosis, workaround or patch, cite th
 
 ## Code
 
+- [Write or adopt, never depend](packages/bstd/packages.md#write-or-adopt-never-depend). No Blaze code, tests included, depends on crates.io.
 - Use `blaze eval` or `blaze repl` for bulk edits and checks. Writes need `--grant fs=rw:PATH`. If `eval` is missing, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Fix missing calls in bstd.
 - A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](packages/session/session-layers.md).
 - **Write functions, not programs.** Capabilities and typed values in, a value out: no flag parser, no printed result, no `main` except for what a system starts. [Why and how](compiler/design/call-any-function.md).

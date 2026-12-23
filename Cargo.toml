@@ -186,10 +186,10 @@ blaze-cad-poly.opt-level = 2
 blaze-cad-print.opt-level = 2
 # These speed up local tests.
 rustc-hash.opt-level = 3
-foldhash.opt-level = 3
+blaze-foldhash.opt-level = 3
 blaze-hash.opt-level = 3
 blaze-text-size.opt-level = 3
-miniz_oxide.opt-level = 3
+blaze-miniz.opt-level = 3
 # Every key's digest is hashed in tests and build dependencies: optimized, as a build dependency is not by default.
 blake3.opt-level = 3
 blaze-blake3.opt-level = 3 # every key's digest: its tests hash every length to 4 KiB at 16 alignments
@@ -506,16 +506,13 @@ blaze-yaml = { path = "packages/yaml" }
 blaze-zip = { path = "packages/zip" }
 blaze-zstd = { path = "packages/zstd" }
 edition = { path = "packages/edition", version = "0.0.0" }
-foldhash = "0.2.0"
 libc = "0.2.191"
-miniz_oxide = { version = "0.9.1", default-features = false }
 objc2-core-foundation = "0.3.2"
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMTime", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "objc2-core-audio-types"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 parser = { path = "packages/parser", version = "0.0.0", features = ["trace", "mem"] }
 rustc_lexer = { path = "packages/rustc_lexer" }
-tar = { version = "0.4.46", default-features = false }
 test-utils = { path = "packages/test-utils", version = "0.0.0" }
 ast-merge-langs = { path = "packages/astlog/langs" }
 astlog = { path = "packages/astlog/cli" }
@@ -627,7 +624,6 @@ ratex-parser = "=0.1.14"
 ratex-types = "=0.1.14"
 read-fonts = "=0.45.0"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
-rustc_apfloat = "0.2.3"
 syn = "2.0.117"
 syntax = { path = "packages/syntax", version = "0.0.0" }
 syntax-tree = { path = "packages/syntax-tree", version = "0.0.0" }
