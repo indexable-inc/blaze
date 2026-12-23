@@ -35,7 +35,12 @@ fn cell(s: S) ?S {
 }
 
 fn link(s: S) ?S {
-    if (s.len < 3 or std.mem.findScalar(u8, "-*+", s[0]) == null or !std.ascii.isWhitespace(s[1])) return null;
+    if (s.len < 3) return null;
+    var marker: usize = 0;
+    while (marker < s.len and std.ascii.isDigit(s[marker])) marker += 1;
+    if (marker > 9 or marker + 1 >= s.len or !std.ascii.isWhitespace(s[marker + 1])) return null;
+    const markers: S = if (marker == 0) "-*+" else ".)";
+    if (std.mem.findScalar(u8, markers, s[marker]) == null) return null;
     const sep = std.mem.find(u8, s, "](") orelse return null;
     if (std.mem.findScalar(u8, s[2..sep], '[') == null) return null;
     const target = s[sep + 2 ..];
@@ -166,6 +171,7 @@ test "merge Markdown headings, linked list items and table rows" {
     const x = "| x | one |\n";
     const y = "| y | two |\n";
     try expect(h, h ++ a, h ++ b, h ++ a ++ b);
+    try expect(h, h ++ "1. [A](a)\n", h ++ "1. [B](b)\n", h ++ "1. [A](a)\n1. [B](b)\n");
     try expect(table, table ++ x, table ++ y, table ++ x ++ y);
     try expect(h, h ++ a, h ++ a, h ++ a);
     try expect(h, h, h ++ b, h ++ b);
