@@ -74,7 +74,41 @@ pub const Root = struct {
     },
 };
 
+/// A function item can cross sessions without carrying an address or a local Def.
+pub const FunctionRef = struct {
+    path: S,
+    digest: S,
+
+    fn resolve(ref: FunctionRef, queue: *Queue) !Def {
+        const root = queue.root orelse return error.InvalidRoot;
+        const q = queue.q;
+        var parts = std.mem.splitSequence(u8, ref.path, "::");
+        if (!std.mem.eql(u8, parts.first(), root.options.name)) return error.InvalidRoot;
+        var scope = root.table.root;
+        while (parts.next()) |name| {
+            const last = parts.peek() == null;
+            const found = root.table.lookup(scope, if (last) .values else .types, try root.intern(name)) orelse return error.MissingRoot;
+            if (found != .def or found.def.owner() != root.options.id or q.parent(found.def) != scope) return error.InvalidRoot;
+            scope = found.def;
+            if (!last and q.kind(scope) != .module) return error.InvalidRoot;
+        }
+        if (q.kind(scope) != .fn_) return error.InvalidRoot;
+        if (try @import("../items/entry.zig").refusal(q, scope, root.options.id)) |why| {
+            queue.out.fault = why;
+            return error.InvalidMain;
+        }
+        const sig = queue.ts.get((try q.signature(scope)).sig).sig;
+        if (queue.ts.items(sig.tys)[0].term() != T.unit) return error.InvalidRootType;
+        if (!std.mem.eql(u8, ref.digest, &try @import("quote.zig").functionDigest(queue, scope))) {
+            queue.out.fault = "The function changed. Compile again with a fresh reference.";
+            return error.InvalidRoot;
+        }
+        return scope;
+    }
+};
+
 pub const Product = struct {
+    function: ?FunctionRef = null,
     cell: ?*@import("cell.zig").Cell = null,
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
@@ -2286,13 +2320,13 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     var wrap = false;
     {
         // `items/entry.zig` says why, where the crate was checked.
-        const d = if (root.harness != Def.none) root.harness else try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
+        const d = if (out.function) |ref| try ref.resolve(&queue) else if (root.harness != Def.none) root.harness else try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
         const params = queue.ts.items(sig.tys);
         if (sig.flags.variadic) return error.GapMainAbi;
-        if (root.harness == Def.none and has(&q, root.table.root, .no_main)) {
+        if (out.function == null and root.harness == Def.none and has(&q, root.table.root, .no_main)) {
             // The C runtime passes the arguments in any case.
             const plain = switch (params.len) {
                 1 => true,

@@ -163,7 +163,8 @@ fn prefix(p: *P, r: bool) E!I {
         .l_brace => {
             if (p.tokens.editionAt(p.pos).isBlaze() and
                 ((p.identAt(1) and (p.peek(2) == .colon or p.peek(2) == .comma)) or
-                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) {
+                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace)))
+            {
                 if (p.changes != null) return record(p, at, .none);
                 return p.fail("write records with parentheses, as in (a: 1, b:)");
             }
@@ -355,6 +356,13 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
         }
     }
 }
+// The colon makes a label unambiguous even when the parameter needs a raw identifier.
+fn argumentLabel(p: *P) bool {
+    if (p.peek(1) != .colon or !p.tokens.editionAt(p.pos).isBlaze()) return false;
+    const tag = @backingInt(p.tag());
+    return tag <= @backingInt(Tag.kw_gen) and @as(@import("lexer.zig").TokenTag, @fromBackingInt(tag)).isAnyKeywordOrIdent();
+}
+
 fn arguments(p: *P) E!t.List {
     _ = try p.expect(.l_paren);
     const mark = p.mark();
@@ -363,7 +371,7 @@ fn arguments(p: *P) E!t.List {
         const saved = p.setRow(false);
         defer p.row = saved;
         const at = p.at();
-        const field = p.namedElement(0);
+        const field = argumentLabel(p);
         const update = named and p.tag() == .dot_dot;
         if (named and !field and !update) return p.fail("positional arguments must precede named arguments");
         named = named or field;
@@ -420,7 +428,10 @@ fn fieldValue(p: *P, shorthand: bool, argument: bool) E!I {
         _ = try p.expect(.colon);
         return p.add(at, .{ .expr_path = .{ .path = path } });
     }
-    _ = try p.name();
+    if (argument) {
+        if (!argumentLabel(p)) return p.fail("expected an argument name");
+        _ = p.bump();
+    } else _ = try p.name();
     _ = try p.expect(.colon);
     return if (argument) marked(p, false, 0) else expr(p);
 }

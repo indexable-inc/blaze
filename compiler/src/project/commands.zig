@@ -733,12 +733,49 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 }
 
 const samples = @import("../ir/opt/profile.zig");
+pub const Artifact = struct {
+    pub const Info = struct {
+        digest: S,
+        functions: []const native.Inventory.Function,
+        size_bytes: u64,
+        target: S,
+        touches: []const S,
+    };
+    info: Info,
+    bytes: S,
+
+    fn link(inv: native.Inventory, image: *const executable.Image, product: *const mono.Product, name: S) !Artifact {
+        const a = inv.a;
+        const names_list = switch (image.*) {
+            inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names,
+        };
+        if (names_list.len != inv.functions.len) return error.InvalidSymbol;
+        for (inv.functions, names_list) |*row, symbol| row.name = try a.dupe(u8, symbol);
+        const bytes = try image.link(a, product.entry, name);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        const target: Target = std.meta.activeTag(image.*);
+        return .{ .bytes = bytes, .info = .{
+            .digest = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
+            .functions = inv.functions,
+            .size_bytes = bytes.len,
+            .target = target.triple(),
+            .touches = try caps.touches(a, product.capabilities),
+        } };
+    }
+};
+
+pub const FunctionRef = mono.FunctionRef;
+
+pub const Compiled = struct { a: A, function: FunctionRef, program: ?Artifact = null };
 pub fn sampleProgram(a: A, q: anytype, product: *const mono.Product, target: Target) !samples.Program {
     const symbols = try @import("../rust/mono/symbols.zig").of(a, q, product.owners, product.module.functions.items.len);
     return .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
 }
 
 const Optimization = struct {
+    function: ?FunctionRef = null,
+    inventory: ?*native.Inventory = null,
     goal: native.Goal,
     counts: ?S = null,
     project_samples: bool = false,
@@ -752,6 +789,8 @@ const Optimization = struct {
 };
 
 pub const BuildOptions = struct {
+    /// Return one linked value in the caller's arena without publishing a file.
+    result: ?*Compiled = null,
     profile: ?union(enum) { counts: S, map: S } = null,
     sample_run: bool = false,
     goal: native.Goal = .build,
@@ -834,23 +873,8 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
     return buildRows(io, given, w, null);
 }
 
-fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
-    var arena: Arena = .init(general);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var local: Rows = .{ .a = a, .count_only = true };
-    const rows = requested orelse &local;
-    var o = given;
-    o.rows = rows;
-    _ = try fetched(a, io, &o, w);
-    const lease = try acquire(io);
-    defer lease.release();
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| done(l, w, o.stays);
-    for (made.programs) |file| try w.print("built {s}\n", .{file});
-    for (made.modules) |file| try w.print("built {s}\n", .{file});
-    try w.flush();
-    return made.status;
+pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
+    return compile(io, .{ .build = given }, null, w, requested);
 }
 
 const grants = @import("grants.zig");
@@ -997,40 +1021,61 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
 /// Builds one program and runs it. After that the status is the program's own.
 /// Fetched programs receive only explicit user grants and the runtime baseline.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
+    return compile(io, given, args, w, null);
+}
+
+fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
+    var local: Rows = .{ .a = a, .count_only = true };
     var o = given.build;
-    if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
-    try confined.supported();
-    if (given.member) |name| {
-        o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
-            try notDone(a, w, "read", o.dir, err);
-            return 2;
-        }) orelse return 1;
-        o.single_package = true;
-    }
-    if (given.saved) return error.UnresolvedGrants;
+    if (launch != null) {
+        if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
+        try confined.supported();
+        if (given.member) |name| {
+            o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
+                try notDone(a, w, "read", o.dir, err);
+                return 2;
+            }) orelse return 1;
+            o.single_package = true;
+        }
+        if (given.saved) return error.UnresolvedGrants;
+    } else o.rows = requested orelse &local;
     const isolated = try fetched(a, io, &o, w);
     const others = isolated or given.restricted;
-    o.sample_run = !others and o.goal != .size and Target.host == .aarch64_macos;
+    o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
     const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
     // The program does not wait for this.
     defer if (made.library) |l| done(l, w, o.stays);
+    const args = launch orelse {
+        for (made.programs) |file| try w.print("built {s}\n", .{file});
+        for (made.modules) |file| try w.print("built {s}\n", .{file});
+        try w.flush();
+        return made.status;
+    };
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
         try w.writeAll("the package has several programs: add --bin NAME\n");
         return 1;
     }
     try w.flush();
+    var run_options = given;
+    run_options.build.sample_run = o.sample_run;
+    return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
+}
+
+/// Session images and fetched programs receive only explicit grants.
+pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool, file: S, args: []const S) !u8 {
+    const others = isolated or given.restricted;
     const started: []const S = if (given.restricted and !isolated) &.{"."} else &.{};
     var captured: S = "";
     const status = try confined.run(a, io, .{
-        .sample_report = if (o.sample_run and !made.alone) &captured else null,
-        .package = if (isolated or made.alone) null else made.dir,
+        .sample_report = if (given.build.sample_run and package_dir != null) &captured else null,
+        .package = if (isolated) null else package_dir,
         .isolated = isolated,
         .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
         .keep = others,
@@ -1042,10 +1087,10 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         .write = given.write,
         .net = given.net or !others,
         .env = if (others) given.env else null,
-    }, made.programs[0], args);
+    }, file, args);
     if (status == 0 and captured.len != 0) {
-        const counts = importSamples(a, io, made.programs[0], captured) catch return status;
-        saveSamples(io, made.dir, "run-samples", counts) catch {};
+        const counts = importSamples(a, io, file, captured) catch return status;
+        saveSamples(io, package_dir.?, "run-samples", counts) catch {};
     }
     return status;
 }
@@ -1256,7 +1301,8 @@ fn store(o: BuildOptions) !S {
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var map: ?ProfileMap = null;
-    var optimization = Optimization{ .goal = o.goal };
+    var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
+    var optimization = Optimization{ .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else null, .goal = o.goal };
     if (o.profile) |profile| {
         if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
         switch (profile) {
@@ -1288,7 +1334,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
-    const audit_caps = o.limits.len != 0 or o.caps_default != null;
+    const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and optimization.map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
@@ -1307,12 +1353,16 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var bins: std.ArrayList(usize) = .empty;
     var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
+        if (o.result != null) {
+            if (ownLibrary(&u, l.dir) and std.mem.eql(u8, u.package.dir, l.dir)) try bins.append(a, i);
+            continue;
+        }
         if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
         if (!matchesTarget(o.bin, u.target.name)) continue;
         starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
-    var entries: []const Def = if (o.tests or o.bin != null) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
+    var entries: []const Def = if (o.result != null or o.tests or o.bin != null) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
     if (bins.items.len == 0 and entries.len == 0) {
         if (o.module) |name| try w.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, l.dir }) else if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
         // As for cargo, a package without tests has passed them.
@@ -1332,6 +1382,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
         return .{ .status = 1, .library = l.library };
     }
+    if (o.result != null and (asked != 1 or entries.len != 0 or o.tests or o.goal == .size or o.profile != null or o.output != null)) return error.InvalidTarget;
     if (o.output != null and asked + entries.len != 1) {
         try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
         return .{ .status = 1, .library = l.library };
@@ -1349,7 +1400,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
-        const out = (if (at < asked) o.output else null) orelse blk: {
+        const out = if (o.result != null) "" else (if (at < asked) o.output else null) orelse blk: {
             // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
             const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
@@ -1369,6 +1420,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
         if (p.image) |compiled| {
+            if (o.result) |result| {
+                result.program = try Artifact.link(inventory, &compiled, &p.product, name);
+                continue;
+            }
             var copy = compiled;
             const image = &copy;
             var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
@@ -1414,7 +1469,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try modules.append(a, out);
     }
     // Nobody notes the archives and the system's libraries that a script asked for.
-    if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    if (status == 0 and !linked and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
@@ -1537,7 +1592,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .test_child = child, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .function = optimization.function, .test_child = child, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
@@ -1566,7 +1621,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
     if (refused) |err| {
-        if (entry != null) {
+        if (entry != null or optimization.function != null) {
             try w.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
             if (product.at != Def.none and !product.at.isMade()) if (try db.crates.unkept[product.at.crate].find(db.crates.unkept[product.at.crate].row(product.at).place, null)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
@@ -1610,10 +1665,10 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
         return null;
     } else product.module;
-    var image = try native.build(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
+    var image = try native.measured(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.inventory);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
+        inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
@@ -2309,7 +2364,7 @@ test "project.world a crate that does no input or output can be tested" {
     var out = Io.Writer.Allocating.init(arena.allocator());
     errdefer std.debug.print("{s}", .{out.written()});
     const head = "#![feature(register_tool, custom_inner_attributes)] #![register_tool(blaze)] #![blaze::sans_io] ";
-    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); }", &out.writer);
+    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); println!(\"doubled\"); }", &out.writer);
     try t.expectEqual(1, made.programs.len);
     try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
