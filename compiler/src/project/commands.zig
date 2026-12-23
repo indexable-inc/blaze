@@ -153,6 +153,10 @@ const Built = struct {
 /// What `load` does beside loading.
 const How = struct { rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
 
+fn matchesTarget(bin: ?S, name: S) bool {
+    return std.mem.eql(u8, bin orelse return true, name);
+}
+
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
 /// that.
 const Records = struct {
@@ -164,14 +168,11 @@ const Records = struct {
     fn choose(x: *Records, a: A, p: *const project.Package, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
         var chosen: std.ArrayList(usize) = .empty;
-        const from: []const usize = if (x.o.tests) all: {
-            var some: std.ArrayList(usize) = .empty;
-            for (units, 0..) |u, i| if (u.harness) try some.append(a, i);
-            break :all some.items;
-        } else p.roots;
-        for (from) |i| if (x.o.bin) |name| {
-            if (std.mem.eql(u8, units[i].target.name, name)) try chosen.append(a, i);
-        } else try chosen.append(a, i);
+        if (x.o.tests) {
+            for (units, 0..) |u, i| if (u.harness and matchesTarget(x.o.bin, u.target.name)) try chosen.append(a, i);
+        } else {
+            for (p.roots) |i| if (matchesTarget(x.o.bin, units[i].target.name)) try chosen.append(a, i);
+        }
         if (chosen.items.len == 0) {
             try w.print("this package has no {s} {s}\n", .{ if (x.o.tests) "tests of" else "program", x.o.bin orelse "or library" });
             return null;
@@ -1193,7 +1194,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
         if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
-        if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
+        if (!matchesTarget(o.bin, u.target.name)) continue;
         starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
