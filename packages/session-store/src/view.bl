@@ -86,3 +86,64 @@ fn rename_only_bound_words() {
     assert!(print(b"g()", &[binding], |_| Ok(b"x"), |_| Ok(())).is_err());
     assert!(print(input, &[binding,binding], |_| Ok(b"x"), |_| Ok(())).is_err());
 }
+
+type Dir = entry::fs::Dir<entry::fs::ReadWrite>;
+type Error = git_view_store::Error;
+
+/// Only materialize into a caller-owned view. Starting from empty means
+/// checkout never asks the adapter to remove a leaf.
+pub fn checkout<'a>(cx: &runtime::Cx, dir: &Dir, state: &git_view::State<'a>)
+    -> Result<(),Error> using alloc: own::Alloc<'a>
+{
+    let empty = git_view::State {
+        files: git_view::Files::new_in(alloc), original: git_view::Buffer::new_in(alloc),
+    };
+    git_view_store::follow(cx, dir, &empty, state)
+}
+
+/// Build the identity lookup used by git_view_store::saved. A printed
+/// caller has different bytes after a rename, even though its stored syntax
+/// has not changed. Match by file and emission order at the published head.
+/// Refuse a parser that grouped the output differently, or a sparse order
+/// that requires a whole-file renumbering before a partial save.
+pub fn saved<'a>(dir: &Dir, folder: &git_view::Folder<'_>, branch: &mut git_view_store::Branch<'_, '_>,
+    view: &git_view::State<'a>, path: &path::Path, ordered: &mut [code_store::Row],
+    lookup: &mut [code_store::Row]) -> Result<Option<git_view_store::Receipt>,Error>
+    using alloc: own::Alloc<'a>
+{
+    if folder.read != branch.snapshot.head || folder.read != branch.snapshot.read {
+        return Err(Error::Identity);
+    }
+    let db = branch.store;
+    let owner = db.put(path.as_str().as_bytes()).map_err(Error::Disk)?;
+    let rows = branch.snapshot.file(owner, mut ordered).map_err(Error::Transaction)?;
+    let prior = view.files.iter().find(|f| f.path.as_slice() == path.as_str().as_bytes());
+    let files = match prior {
+        Some(file) => core::slice::from_ref(file),
+        None => &[],
+    };
+    let items = git_view::items(files).map_err(Error::View)?;
+    if items.len() != rows.len() { return Err(Error::Identity); }
+    let lookup = lookup.get_mut(..branch.snapshot.rows.len()).ok_or(Error::Scratch)?;
+    lookup.copy_from_slice(branch.snapshot.rows);
+    for (row, item) in rows.iter().zip(items.iter()) {
+        match row.value {
+            Some(code_store::Value::Definition { place, .. }) if place == item.place && item.name.is_some() => {}
+            Some(code_store::Value::File { .. }) if item.name.is_none() => {}
+            None | Some(code_store::Value::Definition { .. }) | Some(code_store::Value::File { .. }) =>
+                return Err(Error::Identity),
+        }
+        let slot = lookup.iter_mut().find(|r| r.id == row.id).ok_or(Error::Identity)?;
+        slot.value = Some(code_store::disk::intern(db, item.path, item.name, item.place,
+            item.bytes, item.mode).map_err(Error::Disk)?);
+    }
+    let snapshot = code_store::Snapshot {
+        head: folder.read, read: folder.read, rows: lookup, concurrent: 0,
+    };
+    let mut mapped = git_view_store::Branch {
+        cx: branch.cx, store: db, snapshot: &snapshot, fresh: branch.fresh,
+        author: branch.author, message: branch.message, changes: branch.changes,
+        rows: branch.rows, guesses: branch.guesses,
+    };
+    git_view_store::saved(branch.cx, dir, folder, mut mapped, view, path)
+}

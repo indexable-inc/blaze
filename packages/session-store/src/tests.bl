@@ -31,3 +31,32 @@ fn one_row_rename_and_atomic_landing() {
         assert_eq!(main.read().get(1), a.read().get(1));
     });
 }
+
+#[test]
+fn ten_agents_one_thousand_transactions() {
+    let heap = own::HeapArena::new();
+    let arena = heap.arena();
+    let rows = arena.try_put_iter((0u32..2000).map(|i| item(u128::from(i)))).unwrap();
+    let snapshot = code_store::Snapshot { head: None, read: None, rows, concurrent: 0 };
+    let mut main = crate::open(arena, "main", &snapshot).unwrap();
+    let mut batches: [&[code_store::Change];1000] = [&[];1000];
+    for (i,batch) in batches.iter_mut().enumerate() {
+        let id = u128::try_from(i).unwrap() * 2;
+        let replace = |key| code_store::Change { id: key, edit: code_store::Edit::Put(
+            code_store::Value::Definition { name: [1;32], owner: [2;32], syntax: [4;32],
+                place: 0, mode: 0o100644 }) };
+        *batch = match (i / 10) % 4 {
+            0 => arena.try_put_slice(&[replace(id)]).unwrap(),
+            1 => arena.try_put_slice(&[code_store::rename(id, [5;32])]).unwrap(),
+            2 => arena.try_put_slice(&[code_store::relocate(id, [2;32], 1)]).unwrap(),
+            _ => arena.try_put_slice(&[replace(id),replace(id + 1)]).unwrap(),
+        };
+    }
+    let report = crate::measure::run(mut main, &batches, || crate::measure::Sample {
+        ns: 0, bytes: heap.used(),
+    }, |_| Ok(())).unwrap();
+    assert_eq!(report.conflicts, 0);
+    assert_eq!(main.time(), 10);
+    assert_eq!(main.at(0).unwrap().changes(main.read()).count(), 1250);
+    assert_eq!(report.extra_agent.bytes, core::mem::size_of::<&str>());
+}

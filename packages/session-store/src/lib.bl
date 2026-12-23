@@ -52,6 +52,8 @@ impl<'a> State<'a> {
 }
 
 pub struct Branch<'a> {
+    imported: State<'a>,
+    family: &'a u8,
     base: State<'a>,
     name: transact::Named<'a, State<'a>>,
 }
@@ -64,13 +66,15 @@ pub fn open<'a>(arena: own::Arena<'a>, label: &'a str, snapshot: &code_store::Sn
         if let Some(value) = row.value { rows.insert(row.id, value)?; }
     }
     let base = State { rows, root: snapshot.head };
-    Ok(Branch { base, name: transact::World::new(arena).name(label, base)? })
+    let family = arena.try_put(0u8).map_err(|e| e.why)?;
+    Ok(Branch { imported: base, family, base, name: transact::World::new(arena).name(label, base)? })
 }
 
 impl<'a> Branch<'a> {
     pub fn branch(self, label: &'a str) -> Result<Self,own::AllocFailure> {
         let base = self.read();
-        Ok(Self { base, name: transact::World::new(base.rows.arena()).name(label, base)? })
+        Ok(Self { imported: self.imported, family: self.family, base,
+            name: transact::World::new(base.rows.arena()).name(label, base)? })
     }
 
     pub fn read(self) -> State<'a> { self.name.read() }
@@ -103,6 +107,7 @@ impl<'a> Branch<'a> {
     pub fn land(mut self, child: &Self, check: impl Fn(State<'a>) -> Result<(),Problem>)
         -> Result<(),Error>
     {
+        if !core::ptr::eq(self.family, child.family) { return Err(Error::WrongName); }
         self.name.land(|s| {
             for c in child.base.rows.changes(child.read().rows) {
                 if s.get(c.key) != c.before { return Err(Problem::Conflict(c.key)); }
@@ -112,7 +117,7 @@ impl<'a> Branch<'a> {
         })
     }
 
-    pub fn definition<'b>(&'b self, id: Id) -> Definition<'b,'a> {
+    pub fn definition(self, id: Id) -> Definition<'_,'a> {
         Definition { branch: &self, id }
     }
 }
@@ -138,3 +143,5 @@ impl<'b,'a> Definition<'b,'a> {
 #[cfg(test)]
 mod tests;
 pub mod view;
+pub mod disk;
+pub mod measure;
