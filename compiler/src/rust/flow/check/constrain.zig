@@ -2054,7 +2054,17 @@ pub fn Constraints(comptime Q: type) type {
                     else => {},
                 },
                 .term => |v| if (s.ts.tag(v) == .ct_param and !try s.quiet(t)) {
-                    const param = (try s.q.generics(s.item)).at(s.ts.field(v, .ct_param, .index));
+                    const generics = try s.q.generics(s.item);
+                    const index = s.ts.field(v, .ct_param, .index);
+                    // Inline members follow the declared parameters. Their values
+                    // have no declaration and each expanded copy is checked anew.
+                    if (index >= generics.count()) {
+                        if (s.ts.tag(t) != .ref or s.ts.field(t, .ref, .mutability) != .not) return error.GapMemberLoop;
+                        const inner = s.ts.field(t, .ref, .ty);
+                        if (inner == T.prim(.str) or (s.ts.tag(inner) == .param and s.ts.field(inner, .param, .index) == index)) return t;
+                        return error.GapMemberLoop;
+                    }
+                    const param = generics.at(index);
                     try s.sub(try s.declared(try s.q.typeOf(param.def), .unknown), t);
                 },
                 .bytes, .assembly => {},

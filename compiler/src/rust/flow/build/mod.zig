@@ -533,6 +533,17 @@ const Builder = struct {
                 return s.project(try s.place(u.value), .deref);
             },
             .field => |f| {
+                // Metadata is a constant per copy, never a projection into the token.
+                const base = s.t.expr_ty[@backingInt(f.value)];
+                if (r == .builtin and s.h.unrolled != 0 and s.ts.tag(base) == .param) {
+                    const t = s.t.expr_ty[i];
+                    const p = try s.temp(t, o);
+                    if (s.ts.tag(t) == .ref and s.ts.field(t, .ref, .ty) == base) {
+                        s.region += 1;
+                        try s.assign(p, .{ .ref = .{ .kind = .shared, .region = @fromBackingInt(s.region), .place = try s.place(f.value) } }, o);
+                    } else try s.assign(p, .{ .use = try s.memberConstant(t, base, f.name) }, o);
+                    return p;
+                }
                 if (r != .field) return error.GapUnresolvedField;
                 return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.t.expr_ty[i] } });
             },
@@ -564,6 +575,13 @@ const Builder = struct {
         }
     }
 
+    // The loop's own parameter supplies a symbolic value only for generic flow.
+    // Instances build a fresh graph after replacing every member.
+    fn memberConstant(s: *Builder, t: T, key: T, name: ids.Symbol) !g.Operand {
+        if (s.ts.tag(key) != .param) return error.GapMemberLoop;
+        const k = try s.ts.make(.{ .ct_param = .{ .index = s.ts.field(key, .param, .index), .name = name } });
+        return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
+    }
     pub fn bind(s: *Builder, p: hir.Pat, v: ?g.Operand, o: O) anyerror!void {
         const i = @backingInt(p);
         switch (s.h.pats[i]) {
@@ -827,7 +845,7 @@ const Builder = struct {
         const o = s.h.expr_origins[@backingInt(e)];
         const node = s.h.exprs[@backingInt(e)];
         // What the head of a `for` made ends with the loop in every edition, also where the loop is a block's tail.
-        const loops = node == .match and node.match.source == .for_;
+        const loops = node == .inline_for or (node == .match and node.match.source == .for_);
         if (loops) s.root = e;
         s.rooted = s.root == e;
         defer s.rooted = rooted;
@@ -1154,8 +1172,34 @@ const Builder = struct {
             .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
             .task_context => try @import("future.zig").context(s, d, t, o),
             .zero_sized => try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o),
-            // Each instance unrolls its loops first. A generic body keeps them.
-            .inline_for, .member => return error.GapMemberLoop,
+            .inline_for => |v| {
+                if (hir.reflection(s.h.exprs[@backingInt(v.domain)]) == null) try s.discard(v.domain);
+                const head = try s.block();
+                const round = try s.block();
+                const done = try s.block();
+                const exit = try s.block();
+                try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = mark });
+                s.finish(.{ .goto = head }, o);
+                s.start(head);
+                // The number of members is unknown. Borrow checking follows both edges.
+                s.finish(.{ .false_edge = .{ .real = done, .imaginary = round } }, o);
+                s.start(round);
+                const key = s.t.pat_ty[@backingInt(v.pat)];
+                const value: g.Operand = if (s.ts.tag(key) == .ref)
+                    try s.memberConstant(key, s.ts.field(key, .ref, .ty), .empty)
+                else
+                    .{ .constant = .{ .ty = key, .value = .zero_sized } };
+                try s.bind(v.pat, value, o);
+                try s.discard(v.body);
+                try s.end(mark, o);
+                s.finish(.{ .goto = head }, o);
+                s.start(done);
+                try s.assign(d, .{ .use = unit }, o);
+                s.finish(.{ .goto = exit }, o);
+                s.start(exit);
+                _ = s.labels.pop();
+            },
+            .member => return error.GapMemberLoop,
             .err => return error.GapErrorExpression,
         }
     }

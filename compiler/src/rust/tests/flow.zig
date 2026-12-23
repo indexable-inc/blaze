@@ -3281,6 +3281,35 @@ fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: [
     return .accepted;
 }
 
+test "rust.flow generic variant loops check every iteration before expansion" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
+    const domains =
+        \\ #[lang="blaze_enum"] trait Enum {}
+        \\ #[lang="phantom_data"] struct Owns<T>;
+        \\ #[lang="blaze_variants"] struct Variants<T> { t: Owns<T> }
+        \\ struct Token(u8);
+    ;
+    const good = try outcome(false, a, ts, symbols,
+        \\fn name<E: Enum>() -> &'static str {
+        \\    inline for v in variants::<E>() { let i = v.index; return v.name; }
+        \\    ""
+        \\}
+    ++ domains);
+    try t.expect(good == .accepted);
+    const bad = try outcome(false, a, ts, symbols,
+        \\fn twice<E: Enum>(x: Token) {
+        \\    inline for _ in variants::<E>() { let moved = x; }
+        \\}
+    ++ domains);
+    try t.expect(bad == .fault);
+    try t.expectEqual(382, bad.fault);
+}
+
 test "rust.flow copy repeats keep the typed length without expanding operands" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
