@@ -820,6 +820,7 @@ pub const Walk = struct {
             .lifetime => try w.lifetime(t.token(n)),
             .param => |p| {
                 try w.visit(p.ty);
+                try w.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (w.pattern != null) try w.visit(p.pat);
             },

@@ -20,6 +20,7 @@ pub fn hasDefaults(q: anytype, member: Def) bool {
     const tr = &q.source(member).tree;
     for (tr.list(node.item_fn.params)) |param| {
         if (tr.tag(param) != .param) continue;
+        if (tr.as(.param, param).default != .none) return true;
         const input = tr.as(.param, param).ty;
         if (input == .none or tr.tag(input) != .ty_record) continue;
         for (tr.list(tr.as(.ty_record, input).elems)) |field|
@@ -29,7 +30,7 @@ pub fn hasDefaults(q: anytype, member: Def) bool {
 }
 
 pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
-    if (hasDefaults(q, member)) return q.fail(member, "put record defaults on the trait declaration");
+    if (hasDefaults(q, member)) return q.fail(member, "put defaults on the trait declaration");
     const sig = try q.signature(member);
     const expected = try q.signature(decl);
     if (sig.has_self != expected.has_self) return q.fail(member, if (sig.has_self) "E0185" else "E0186");

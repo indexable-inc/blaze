@@ -317,7 +317,20 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
             p.tree.as(.ty_fn, p.tree.as(.ty_impl, typ).callback).params.len != 0)
             return p.fail("write a code parameter as `code check: fn() -> T` or use a type bounded by FnOnce() -> T");
     }
-    return p.add(at, .{ .param = .{ .attrs = attrs, .pat = pat, .ty = typ, .mode = if (flags.variadic) .rust else mode, .code = if (code) .yes else .no } });
+    var default: t.Index = .none;
+    if (p.tokens.editionAt(@backingInt(at)).isBlaze() and p.eat(.eq)) {
+        if (kind != .item or flags.is_extern or flags.variadic or code)
+            return p.fail("only a value parameter of a native function can have a default");
+        default = try expr.expr(p);
+    }
+    return p.add(at, .{ .param = .{
+        .attrs = attrs,
+        .pat = pat,
+        .ty = typ,
+        .default = default,
+        .mode = if (flags.variadic) .rust else mode,
+        .code = if (code) .yes else .no,
+    } });
 }
 
 // A 2015 trait declaration can start a parameter with a type. Distinguish
