@@ -21,14 +21,14 @@ pub fn main(init: std.process.Init) !u8 {
     return rc;
 }
 
-/// Becomes the older compiler for the commands in the table of cli/older.zig, and for words after `check` and `build`
+/// Becomes the older compiler for the commands in the table of cli/older.zig, and for words after `check`, `build` and `run`
 /// that this one does not know. `--old` and `--new` choose by hand.
 /// Returns the words that are for this compiler, or null when they are `argv` as it is.
 fn handOver(init: std.process.Init, argv: []const Bytes) !?[]const Bytes {
     const a = init.arena.allocator();
     if (eq(argv[0], "--new")) return if (argv.len == 1) diagnose("--new needs a command", .{}) else argv[1..];
     const asked = eq(argv[0], "--old");
-    const unknown = (eq(argv[0], "check") and checkOptions(argv[1..]) == null) or (eq(argv[0], "build") and commands.BuildOptions.parse(argv[1..]) == null);
+    const unknown = (eq(argv[0], "check") and checkOptions(argv[1..]) == null) or (eq(argv[0], "build") and commands.BuildOptions.parse(argv[1..]) == null) or (eq(argv[0], "run") and try commands.RunOptions.parse(a, argv[1..][0..beforeArguments(argv[1..])]) == null);
     if (!asked and !unknown and older.row(argv[0]) == null) return null;
     const program = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(init.io, a), older.file });
     std.Io.Dir.cwd().access(init.io, program, .{}) catch |err| {
@@ -40,6 +40,13 @@ fn handOver(init: std.process.Init, argv: []const Bytes) !?[]const Bytes {
     try env.put("BLAZE_NO_UPDATE_CHECK", "1");
     const words = try std.mem.concat(a, Bytes, &.{ &.{program}, argv[@intFromBool(asked)..] });
     return std.process.replace(init.io, .{ .argv = words, .environ_map = &env });
+}
+
+/// How many words stand before `--`.
+fn beforeArguments(args: []const Bytes) usize {
+    return for (args, 0..) |arg, i| {
+        if (eq(arg, "--")) break i;
+    } else args.len;
 }
 
 fn checkOptions(args: []const Bytes) ?struct { of: Bytes, fresh: bool } {
@@ -75,13 +82,15 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
         return commands.build(io, o, stderr);
     }
-    if (eq(cmd, "run") or eq(cmd, "test")) {
-        const end = for (args, 0..) |arg, i| {
-            if (eq(arg, "--")) break i;
-        } else args.len;
-        const o = commands.BuildOptions.parse(args[0..end]) orelse return diagnose("usage: blaze {s} [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{cmd});
-        if (eq(cmd, "test")) return commands.runTests(io, o, args[@min(end + 1, args.len)..], stderr);
+    if (eq(cmd, "run")) {
+        const end = beforeArguments(args);
+        const o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: blaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]", .{});
         return commands.run(io, o, args[@min(end + 1, args.len)..], stderr);
+    }
+    if (eq(cmd, "test")) {
+        const end = beforeArguments(args);
+        const o = commands.BuildOptions.parse(args[0..end]) orelse return diagnose("usage: blaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
+        return commands.runTests(io, o, args[@min(end + 1, args.len)..], stderr);
     }
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
@@ -99,7 +108,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves run, test and more: blaze --old --help\n");
+        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n");
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});

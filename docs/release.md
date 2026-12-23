@@ -24,10 +24,9 @@ command in the table of `compiler/src/cli/older.zig`, and for options that it do
 soon as it can. `blaze --old COMMAND` and `blaze --new COMMAND` choose by hand.
 
 The native compiler alone is not complete. Without the older one, as on Linux on x86-64, there is no `ci`, `inspect`,
-`why`, `explain`, `clean`, `gc`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `peer` or `warm-toolchain`,
-and programs run confined to their package. On Linux neither compiler runs native build scripts yet, so ripgrep
-and other projects with one cannot be checked in full or run. There `blaze test` is the native one's too, and gives
-tests no network and no temporary directory; `blaze --old test` does on ARM64, where users may make namespaces.
+`why`, `explain`, `clean`, `gc`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `peer` or `warm-toolchain`. On Linux neither compiler runs native build scripts yet, so ripgrep
+and other projects with one cannot be checked in full or run. `blaze run` and `blaze test` are the native one's everywhere. Tests get
+no network; `blaze --old test` gives it on ARM64, where users may make namespaces.
 
 | system | archive holds |
 |---|---|
