@@ -399,6 +399,9 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         }
         const key: ?reuse.Round = if (opts.cache) |session| .{ .session = session, .index = round } else null;
         mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, team, key, .{ .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed }));
+        for (funcs, modified) |*f, changed| if (changed) {
+            sroa.promoteLocal(f, funcs);
+        };
         if (work) |*w| {
             try w.refresh(scratch, funcs, modified, round == 1);
         } else {
