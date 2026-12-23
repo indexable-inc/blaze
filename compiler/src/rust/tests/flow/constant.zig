@@ -24,6 +24,8 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const seconds = &@import("../../flow/check/loans.zig").seconds;
+    const before = seconds.load(.monotonic);
     var failed: usize = 0;
     for ([_]struct { []const u8, u16 }{
         .{ "const fn f(_x: D) {}", 493 },
@@ -92,7 +94,12 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "const F: &[&'static u8] = &[&1, { let x = 2; &x }];", 597 },
         .{ "const F: &[for<'a> fn(&'a u8) -> &'static u8] = &[g]; fn g<'a>(x: &'a u8) -> &'a u8 { x }", 308 },
         .{ "fn f<'a>(_x: &'a u8) -> &'static [&'static u8] { const { &[&1, &2] } }", 0 },
-        .{ "fn f<'a>(_x: &'a u8) -> &'static [Option<&'static u8>] { &[Option::None::<&'a u8>] }", 1 },
+        .{ "fn f<'a>() -> &'static [Option<&'static u8>] { &[Option::None::<&'a u8>] }", 1 },
+        .{ "fn f<'a>() -> &'static [&'static u8] { &[Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl<'a> Sam<'a> { const X: &'a u8 = &1; }", 1 },
+        .{ "fn f<'a>() -> &'static [Wr<'static>] { &[Wr::<'a> { v: &1 }] } struct Wr<'a> { v: &'a u8 }", 1 },
+        .{ "fn f<'a>() -> &'static [&'static u8] { &[&Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl Sam<'static> { const X: u8 = 1; }", 1 },
+        .{ "fn f<'a>() -> &'static [u8] { &[Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl Sam<'static> { const X: u8 = 1; }", 1 },
+        .{ "fn f<'a>() -> &'static [u8] { &[<&'a u8 as Q>::X] } trait Q { const X: u8; } impl Q for &'static u8 { const X: u8 = 1; }", 1 },
     }) |row| {
         const symbols = try a.create(rust.names.Symbols);
         try symbols.init(a);
@@ -117,4 +124,6 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         std.debug.print("row failed: expected {d}, got {any}: {s}\n", .{ row[1], got, row[0] });
     }
     if (failed != 0) return error.RowsFailed;
+    // The shortcut for a table was taken, and the full check agreed with it.
+    try t.expect(seconds.load(.monotonic) > before + 1);
 }

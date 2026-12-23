@@ -18,7 +18,7 @@
 //! --crates=FILE --ledger=FILE scores the crates that the file names, a NAME-VERSION on each line.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
-//! --without-outputs.
+//! --without-outputs. --second=FILE has the full borrow check confirm each body that its shortcut accepts.
 //! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
 //! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
 //! --limit=300: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
@@ -57,6 +57,8 @@ const Io = std.Io;
 
 pub const Rung = enum { lex, syntax, graph, names, items, bodies, flow, code, run, reject, tests };
 
+/// See `--second`. The processes that score a part need it too.
+pub var second_file: ?[]const u8 = null;
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
 const Result = struct {
@@ -205,6 +207,11 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             since = arg["--since=".len..];
         } else if (std.mem.startsWith(u8, arg, "--limit=")) {
             limit = try std.fmt.parseInt(u32, arg["--limit=".len..], 10);
+        } else if (std.mem.startsWith(u8, arg, "--second=")) {
+            second_file = arg["--second=".len..];
+            const fd = std.c.open(try a.dupeSentinel(u8, second_file.?, 0), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return error.SecondFile;
+            @import("../rust/flow/check/loans.zig").second = fd;
         } else if (std.mem.startsWith(u8, arg, "--part=")) {
             part = arg["--part=".len..];
         } else if (std.mem.startsWith(u8, arg, "--stage=")) {

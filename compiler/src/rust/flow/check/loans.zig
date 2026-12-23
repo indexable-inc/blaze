@@ -1668,6 +1668,15 @@ fn Analysis(comptime Q: type) type {
             if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());
             return proof;
         }
+
+        /// The proof of a body that `prove` need not check. Where asked, the full check has to find the same.
+        fn shortcut(s: *S) !Proof {
+            if (!@import("builtin").is_test and second == null) return .{};
+            const same = if (s.run()) |p| p.held and p.fault == null and p.loans == .accepted else |_| false;
+            _ = seconds.fetchAdd(1, .monotonic);
+            if (second) |fd| _ = std.c.write(fd, if (same) "." else "X", 1);
+            return if (same) .{} else error.ShortcutDiffers;
+        }
     };
 }
 
@@ -1720,10 +1729,14 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         // Nobody else relates the lifetimes of the promoted constants. Each of them lists them all.
         for (b.promoted) |x| {
             if (!try constantData(q, ts, x)) break;
-        } else return .{};
+        } else return s.shortcut();
     }
     return s.run();
 }
+/// A file that gets a character for each body whose shortcut the full check was asked about. Set: ask. Tests always do.
+pub var second: ?std.c.fd_t = null;
+/// How many bodies that was here.
+pub var seconds: std.atomic.Value(u32) = .init(0);
 
 /// Whether no lifetime around the body is one that it cannot choose, as those of its impl or function are.
 fn chosen(q: anytype, owner: ids.Def) !bool {

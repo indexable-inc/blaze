@@ -332,6 +332,7 @@ pub const Workers = struct {
             p.corpus,
         });
         if (p.bodies) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--bodies={s}", .{at}));
+        if (@import("mod.zig").second_file) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--second={s}", .{at}));
         if (p.together) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--together={s}", .{at}));
         var child = try std.process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = argv.items });
         var progress: Progress = .{ .p = p, .at = p.end, .n = p.crates };
