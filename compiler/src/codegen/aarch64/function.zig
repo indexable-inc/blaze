@@ -147,7 +147,7 @@ pub fn compileFunction(
             if (scalars.len != 0) switch (scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .abs => {
+                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .abs, .ror32 => {
                     try emit.emitScalar(allocator, code, func, locs[lhss[i]], dst, scalars[i]);
                     continue;
                 },
