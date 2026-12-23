@@ -155,6 +155,57 @@ test "rust.code fills, overlapping copies and volatile accesses" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code copies and fills of every short length, at every distance, touch their range alone" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = 72;
+    var src: std.Io.Writer.Allocating = .init(a);
+    try src.writer.writeAll(core ++
+        \\#[rustc_intrinsic] unsafe fn write_bytes<T>(d:*mut T,v:u8,n:usize);
+        \\#[rustc_intrinsic] unsafe fn copy<T>(s:*const T,d:*mut T,n:usize);
+        \\#[rustc_intrinsic] unsafe fn copy_nonoverlapping<T>(s:*const T,d:*mut T,n:usize);
+        \\#[repr(C)] pub struct Job { dst:*mut u8, src:*const u8, n:usize, v:u8 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(kind:i32, p:*mut Job) -> i32 { unsafe {
+        \\  let d=(*p).dst; let s=(*p).src; let n=(*p).n; let v=(*p).v;
+        \\  match kind { 0=>copy_nonoverlapping(s,d,n), 1=>copy(s,d,n), 2=>write_bytes(d,v,n), 3=>copy(s as *const u32,d as *mut u32,n/4),
+    );
+    // The same lengths where the compiler sees them.
+    for (0..most) |n| try src.writer.print("{d}=>copy_nonoverlapping(s,d,{d}),{d}=>copy(s,d,{d}),{d}=>write_bytes(d,v,{d}),\n", .{ 100 + n, n, 200 + n, n, 300 + n, n });
+    try src.writer.writeAll("_=>{} } } 37 }");
+    var out: @import("../../mono/mod.zig").Product = .{};
+    try @import("../../compile.zig").single(a, src.written(), null, &out);
+    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    defer image.deinit();
+    const Job = extern struct { dst: [*]u8, src: [*]const u8, n: usize, v: u8 };
+    const run = try image.getFn(*const fn (i32, *Job) callconv(.c) i32, out.entry);
+    var start: [6000]u8 = undefined;
+    for (&start, 0..) |*byte, i| byte.* = @truncate(i *% 167 +% i / 251);
+    const from = 80;
+    for ([_]usize{ 127, 128, 129, 1000, 4096 } ++ @as([most]usize, std.simd.iota(usize, most))) |n| {
+        for (0..2 * most + 1) |shift| {
+            // `copy` may go either way over itself.
+            const to = from + shift - most;
+            for ([_]i32{ 0, 1, 2, 3, 100, 200, 300 }) |kind| {
+                if (kind >= 100 and n >= most) continue;
+                if (kind == 3 and n % 4 != 0) continue;
+                const apart = to + n <= from or from + n <= to;
+                if (!apart and (kind == 0 or kind == 100)) continue;
+                var got = start;
+                var want = start;
+                if (kind == 2 or kind == 300) @memset(want[to..][0..n], 0xa5) else @memcpy(want[to..][0..n], start[from..][0..n]);
+                var job: Job = .{ .dst = got[to..].ptr, .src = got[from..].ptr, .n = n, .v = 0xa5 };
+                try t.expectEqual(37, run(if (kind >= 100) kind + @as(i32, @intCast(n)) else kind, &job));
+                t.expectEqualSlices(u8, &want, &got) catch |err| {
+                    std.debug.print("kind {d} length {d} from {d} to {d}\n", .{ kind, n, from, to });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
 test "rust.code whole array copies preserve every byte" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

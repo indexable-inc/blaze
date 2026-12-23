@@ -395,7 +395,10 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
     const dst = try c.operand(op.to);
     const n = try c.operand(op.count);
     if (size == 0) return;
-    try transferBytes(c, dst, unitOf(size), try b.mul(n, try b.constU64(size)), .{ .copy = src }, .{ .ascending = true, .empty = true });
+    const transfer = @import("transfer.zig");
+    const bytes = try b.mul(n, try b.constU64(size));
+    if (try transfer.known(c, .copy, dst, src, bytes) or try transfer.called(c, .memcpy, dst, src, bytes)) return;
+    try transferBytes(c, dst, unitOf(size), bytes, .{ .copy = src }, .{ .ascending = true, .empty = true });
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);
