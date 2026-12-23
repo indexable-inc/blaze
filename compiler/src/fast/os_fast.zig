@@ -229,6 +229,7 @@ pub const Win = struct {
     pub extern "advapi32" fn RegCloseKey(key: *anyopaque) callconv(.winapi) u32;
     pub extern "advapi32" fn OpenSCManagerW(machine: ?[*:0]const u16, database: ?[*:0]const u16, access: u32) callconv(.winapi) ?*anyopaque;
     pub extern "advapi32" fn CloseServiceHandle(handle: *anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "ws2_32" fn getaddrinfo(name: [*:0]const u8, service: ?[*:0]const u8, hints: ?*const anyopaque, out: *?*anyopaque) callconv(.winapi) i32;
     pub extern "ws2_32" fn WSAStartup(version: u16, out: *anyopaque) callconv(.winapi) i32;
     pub extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
     pub extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) i32;

@@ -41,6 +41,24 @@ jobs:
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
 
+  # Not in a pull request: it installs the last release there, and that one may have no build for Windows.
+  windows:
+    if: inputs.version
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      BLAZE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install
+        shell: powershell
+        run: Get-Content -Raw site\install.ps1 | Invoke-Expression
+      - uses: ./.github/actions/zig
+      - name: Use it as a new user does, on a small program and on ripgrep
+        shell: bash
+        working-directory: compiler
+        run: zig build release -- installed "$HOME/.blaze/bin/blaze.exe" "$BLAZE_VERSION" "$RUNNER_TEMP/use"
+
   # The action that other repositories use: `uses: indexable-inc/blaze@main`.
   action:
     strategy:

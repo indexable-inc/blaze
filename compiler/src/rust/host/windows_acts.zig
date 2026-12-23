@@ -42,6 +42,8 @@ const Want = enum {
     net,
     /// Works also in a box that may start itself.
     starts,
+    /// Works in both of these: see `Box.net`.
+    either,
 };
 const Act = struct { S, Want, *const fn (*const Place) u32 };
 
@@ -209,7 +211,7 @@ const acts = [_]Act{
             }
         }.f,
     },
-    .{ "read the user's settings", .refused, struct {
+    .{ "read the user's settings", .either, struct {
         fn f(_: *const Place) u32 {
             var key: *anyopaque = undefined;
             const r = Win.RegOpenKeyExW(current_user, w("Environment"), 0, 0x20019, &key);
@@ -258,6 +260,19 @@ const acts = [_]Act{
     .{ "send to the internet", .net, struct {
         fn f(_: *const Place) u32 {
             return socket(2, 9, .{ 192, 0, 2, 1 }, .send);
+        }
+    }.f },
+    .{ "connect to the internet", .net, struct {
+        fn f(_: *const Place) u32 {
+            return socket(1, 443, .{ 1, 1, 1, 1 }, .connect);
+        }
+    }.f },
+    .{ "look up a name", .net, struct {
+        fn f(_: *const Place) u32 {
+            var room: [512]u8 align(8) = undefined;
+            if (Win.WSAStartup(0x202, &room) != 0) return 1;
+            var out: ?*anyopaque = null;
+            return @bitCast(Win.getaddrinfo("example.com", null, null, &out));
         }
     }.f },
     .{ "start a program of the system", .starts, struct {
@@ -342,15 +357,6 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
         .{ .program = program, .args = &args, .env = &env },
         .{ .program = program, .args = &args, .env = &env, .net = true },
         .{ .program = program, .args = &args, .env = &env, .starts = &.{} },
-        .{ .program = program, .args = &args, .env = &env, .net = true, .probe = .{} },
-        .{ .program = program, .args = &args, .env = &env, .net = true, .probe = .{ .capabilities = &.{"lpacCryptoServices"} } },
-        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .unwatched = true } },
-        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .capabilities = &.{"lpacAppExperience"} } },
-        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .capabilities = &.{"lpacAppExperience"}, .unwatched = true } },
-        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .capabilities = &.{"registryRead"}, .unwatched = true } },
-        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .plain = true, .unwatched = true } },
-        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .console = 8, .unwatched = true } },
-        .{ .program = program, .args = &args, .env = &env, .starts = &.{}, .probe = .{ .console = 0, .unwatched = true } },
     }) |confined| {
         // One client connects to it and it is gone.
         const server = Win.CreateNamedPipeW(try std.unicode.wtf8ToWtf16LeAllocZ(a, pipe), 3, 0, 1, 64, 64, 0, null);
@@ -371,7 +377,6 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
             break :code (try child.wait(io)).exited;
         };
         const said = try tmp.dir.readFileAlloc(io, "said", a, .limited(1 << 16));
-        if (confined) |b| if (b.probe) |p| std.debug.print("PROBE net={} caps={d} {s} plain={} unwatched={} console={x}\n", .{ b.net, p.capabilities.len, if (p.capabilities.len != 0) p.capabilities[0] else "", p.plain, p.unwatched, p.console });
         const name = if (confined) |b| if (b.net) "with the network" else if (b.starts != null) "with starts" else "confined" else "free";
         if (said.len != 4 * acts.len) {
             std.debug.print("{s}: the program ended with 0x{x} and said {d} bytes\n", .{ name, code, said.len });
@@ -380,11 +385,13 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
         }
         for (acts, 0..) |act, i| {
             const result = std.mem.readInt(u32, said[4 * i ..][0..4], .little);
+            std.debug.print("CODE {s} | {s} | {d}\n", .{ name, act[0], result });
             const may = confined == null or switch (act[1]) {
                 .works => true,
                 .refused => false,
                 .net => confined.?.net,
                 .starts => confined.?.starts != null,
+                .either => confined.?.net or confined.?.starts != null,
             };
             if ((result == 0) == may) continue;
             wrong += 1;

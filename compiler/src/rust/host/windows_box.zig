@@ -24,10 +24,11 @@ pub const Box = struct {
     read: []const S = &.{},
     write: []const S = &.{},
     /// The internet and the local network. Windows gives no container the addresses of this machine.
+    /// With this or with `starts` it can also read the registry, the user's part too: Windows has no smaller right that
+    /// opens a socket or starts a process.
     net: bool = false,
     /// What it may start beside itself. Null: no process at all.
     starts: ?[]const S = null,
-    probe: ?struct { capabilities: []const S = &.{}, plain: bool = false, unwatched: bool = false, console: u32 = 0x08000000 } = null,
     /// Null: those of this process.
     streams: ?[3]W.HANDLE = null,
 };
@@ -69,11 +70,11 @@ const Sid = struct {
         return s;
     }
     /// As `DeriveCapabilitySidsFromName` has it.
-    fn capability(name: S) Sid {
-        var wide: [128]u8 = undefined;
+    fn capability(comptime name: S) Sid {
+        var wide: [2 * name.len]u8 = undefined;
         for (name, 0..) |c, i| wide[2 * i ..][0..2].* = .{ std.ascii.toUpper(c), 0 };
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(wide[0 .. 2 * name.len], &digest, .{});
+        std.crypto.hash.sha2.Sha256.hash(&wide, &digest, .{});
         var parts: [10]u32 = undefined;
         parts[0..2].* = .{ 3, 1024 };
         for (parts[2..], 0..) |*p, i| p.* = std.mem.readInt(u32, digest[4 * i ..][0..4], .little);
@@ -324,29 +325,13 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
     var handles: [3]W.HANDLE = undefined;
     for (&handles, streams) |*to, s| to.* = s.theirs.?;
 
-    const capabilities = comptime [_]Sid{ .of(&.{ 3, 1 }), .of(&.{ 3, 2 }), .of(&.{ 3, 3 }) };
-    // What sockets ask the registry for.
-    const more = [_]Sid{ .capability("registryRead"), .capability("lpacCryptoServices"), .capability("lpacIdentityServices"), .capability("lpacInstrumentation") };
-    var given: [capabilities.len + more.len]Capability = undefined;
-    for (given[0..capabilities.len], &capabilities) |*to, *s| to.* = .{ .sid = &s.bytes };
-    for (given[capabilities.len..], &more) |*to, *s| to.* = .{ .sid = &s.bytes };
-    var probes: [8]Sid = undefined;
-    var probed: [16]Capability = undefined;
-    var n_probed: u32 = 0;
-    if (box.probe) |p| {
-        if (box.net) for (given[0..3]) |c| {
-            probed[n_probed] = c;
-            n_probed += 1;
-        };
-        for (p.capabilities, 0..) |name, i| {
-            probes[i] = .capability(name);
-            probed[n_probed] = .{ .sid = &probes[i].bytes };
-            n_probed += 1;
-        }
-    }
-    const security: Capabilities = if (box.probe != null) .{ .container = &sid.bytes, .list = &probed, .count = n_probed } else .{ .container = &sid.bytes, .list = &given, .count = if (box.net) given.len else 0 };
+    // Without the first Windows opens no socket and starts no process here. The next two are those of Windows' own TLS.
+    const capabilities = comptime [_]Sid{ .capability("registryRead"), .capability("lpacCryptoServices"), .capability("lpacIdentityServices"), .of(&.{ 3, 1 }), .of(&.{ 3, 2 }), .of(&.{ 3, 3 }) };
+    var given: [capabilities.len]Capability = undefined;
+    for (&given, &capabilities) |*to, *s| to.* = .{ .sid = &s.bytes };
+    const security: Capabilities = .{ .container = &sid.bytes, .list = &given, .count = if (box.net) given.len else if (box.starts != null) 1 else 0 };
     // Else it would have all that Windows gives to every container.
-    const policy: u32 = if (box.probe != null and box.probe.?.plain) 0 else 1;
+    const policy: u32 = 1;
     var size: usize = 0;
     _ = Win.InitializeProcThreadAttributeList(null, 4, 0, &size);
     const list = try a.alignedAlloc(u8, .@"16", size);
@@ -367,7 +352,7 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
     const block = try box.env.createWindowsBlock(a, .{});
     var process: W.PROCESS.INFORMATION = undefined;
     // SUSPENDED, UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO. What it starts shares a console that nobody sees; alone it has none.
-    const console: u32 = if (box.starts == null) 0x8 else if (box.probe) |p| p.console else 0x08000000;
+    const console: u32 = if (box.starts == null) 0x8 else 0x08000000;
     if (Win.CreateProcessW(try wideZ(a, box.program), try commandLine(a, box.program, box.args), null, null, .TRUE, 0x4 | 0x400 | 0x80000 | console, block.slice.ptr, if (box.cwd) |p| try wideZ(a, p) else null, &start, &process) == .FALSE) return failed("start", box.program);
     defer W.CloseHandle(process.hProcess);
     defer W.CloseHandle(process.hThread);
@@ -375,7 +360,7 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
     for (&streams) |*s| try s.started();
 
     var watch: Watch = .{ .a = a, .job = job, .box = &box };
-    if (box.starts != null and !(box.probe != null and box.probe.?.unwatched)) try watch.begin();
+    if (box.starts != null) try watch.begin();
     interrupted.store(job, .seq_cst);
     _ = Win.SetConsoleCtrlHandler(interrupt, .TRUE);
     defer {
