@@ -53,7 +53,12 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             c.impl_region = &header;
             c.shown = true;
         },
-        .field, .type_alias => {},
+        .field => if (try params.fieldOwner(q, d)) |owner| {
+            const g = try q.generics(owner);
+            if (g.count() != 0 and g.at(0).synthetic and g.at(0).sort == .region)
+                c.output = try q.types.make(.{ .re_param = .{ .index = 0, .name = .empty } });
+        },
+        .type_alias => {},
         .param_const, .assoc_type => c.named = true,
         else => return q.fail(d, "definition has no declared type"),
     }
