@@ -1,8 +1,6 @@
 # Blaze source guide
 
-- [Compiler map](compiler/README.md) links the pure cores to their crate roots.
-- [Edition and dual canonical projection](../../docs/plan/design/edition.md) covers safe defaults,
-  `|>`, postfix `.match` and the identity contract for the `.rs` mirror and `.cdb` snapshot.
-- [bstd](../skills/bstd/SKILL.md) covers allocation lifetimes and persistence.
-  See [unified containers](../../docs/plan/design/using-alloc-unification.md) for `cap::Vec`,
-  allocator brands and checked bstd APIs.
+- [Compiler map](compiler/README.md) — pure cores and crate roots.
+- [Edition](../../docs/plan/design/edition.md) — safe defaults, `|>`, postfix `.match`, shared identity of the `.rs` mirror and `.cdb` snapshot.
+- [bstd](../skills/bstd/SKILL.md) — allocation lifetimes and persistence.
+- [Unified containers](../../docs/plan/design/using-alloc-unification.md) — `cap::Vec`, allocator brands and checked bstd APIs.

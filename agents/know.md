@@ -1,15 +1,11 @@
 # What we know about this repository
 
-Look facts up with `blaze know <path or words>`. Do it before working in an unfamiliar area.
+Before unfamiliar work, run `blaze know <path or words>`. It checks each matching claim
+and hides stale ones. `zig build test` fails until you correct or delete broken facts.
 
-Each fact is a claim, the check that proves it, and what to do about it. `blaze know`
-runs the check first and hides facts that no longer hold, so nothing here can quietly go
-stale. `zig build test` fails until a broken fact is corrected or deleted.
-
-Add a fact when something cost you time and the code does not say it. Pick a check that
-breaks exactly when the claim stops being true: a symbol name, a config line. Use
-`seen: <date>` only for behaviour of the machine that no file can confirm. Do not record
-what reading the code would tell you, or how a task went.
+Record costly surprises that code alone cannot explain. Skip task histories.
+Choose a symbol or config line that changes with the claim. Use `seen: <date>`
+only for machine behaviour no file can verify.
 
     ## <the claim, as one sentence>
     about: <paths this matters for>
@@ -25,13 +21,13 @@ Zig is at `~/.local/zig`. Run `zig build` from `compiler/`.
 ## A "failed command" line from `zig build test` can be a pass
 about: compiler
 seen: 2026-12-21
-Zig prints it for any step that wrote to stderr. Trust the exit code and the "Build Summary" line.
+Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## All Rust backends compile from LIR through one interface
 about: crates/blaze-emit, crates/blaze-tier
 holds: crates/blaze-tier/src/seam.rs has `Reference`
-Reference is the oracle, Fast is the baseline, Optimizer is the default on AArch64 and x86-64.
-A selector that refuses a function returns an error. It never falls back silently.
+Reference = oracle. Fast = baseline. Optimizer = AArch64 and x86-64 default.
+Selector refusal returns an error. No silent fallback.
 
 ## The store core does no I/O, so simulation runs the real code
 about: crates/blaze-cas
@@ -101,8 +97,9 @@ Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
 ## Instances are seldom the same across crates with their own lock files
 about: compiler/src/rust/mono docs/plan/design/body-store.md
 holds: docs/plan/design/body-store.md has `Would stored instances be found by other crates`
-Sharing by the crate's key would save 7 to 10% over 53 related crates, and most dependency edges find nothing: features
-and versions differ. Storing them pays for the next build of the same root (85%).
+Across 53 related crates, sharing by crate key would save 7–10% of instructions. Different
+features and versions prevent most hits. Target same-root rebuilds. Instances independent
+of root items account for 85% of instructions.
 
 ## Fetching published records is off unless asked for
 about: crates/blaze-remote
@@ -122,7 +119,7 @@ Edits there are lost unless the bump script changes too.
 ## tools/gate.txt is the only list of checks
 about: scripts
 holds: scripts/src/bin/gate.rs has `const LIST: &str = "tools/gate.txt"`
-A check that is not listed there fails the gate itself.
+Unlisted checks fail the gate.
 
 ## Status regions leak into scrollback, not the visible screen
 about: crates/blaze-screen
@@ -153,13 +150,13 @@ Run `blaze know --check` after renaming tests.
 ## A new type in the library database must be one that an image can hold
 about: compiler/src/rust, compiler/src/project/library_image.zig
 holds: compiler/src/project/library_image.zig has `pub const Root = struct {`
-Builds save the library session as one mapped file (`~/.blaze/store/images-1`). `anyopaque`, functions and untagged
-unions do not compile there: see the head of `store/heap_image.zig`. Pointers into a value need `pointed`.
+Library session = one mapped file (`~/.blaze/store/images-1`). Exclude `anyopaque`, functions
+and untagged unions (see `store/heap_image.zig` header). Interior pointers need `pointed`.
 Count new kinds of saved answers in `Table.bodies`, or no build writes them.
 
 ## Recorded answers of UI tests can be the old trait solver's
 about: compiler/src/ladder/reject.zig, compiler/src/rust/types/solve
 holds: compiler/src/ladder/reject.zig has `twice_as_deep`
-Ask `tools/bin/dev rustc`, the build that the UI corpus comes from. An older nightly answers differently.
-It uses the new solver, which goes twice as deep and past the limit often only warns. `-Znext-solver=no` gives the
-recorded E0275. Where the default solver accepts, add the file to `decided` in `reject.zig`.
+Use the corpus build from `tools/bin/dev rustc`. Older nightlies differ. The new solver goes twice
+as deep and often only warns past the limit. `-Znext-solver=no` reproduces E0275. Add files
+the default solver accepts to `decided` in `reject.zig`.
