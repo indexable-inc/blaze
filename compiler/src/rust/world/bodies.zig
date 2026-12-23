@@ -353,10 +353,12 @@ pub const Bodies = struct {
         // The compiler runs a constant, not the program.
         const env: ?ty.Term = if (follow and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn)) try b.effects.given(d) else null;
         var children: std.ArrayList(g.Body) = .empty;
-        switch (try flows.family(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates.inReuseKey()[d.crate].options.edition, true, &children, .whole)) {
+        var seen: flows.Observations = .{ .want_ranges = if (b.request) |r| r.wants(.range) else false };
+        switch (try flows.observed(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates.inReuseKey()[d.crate].options.edition, true, &children, .whole, if (seen.want_ranges) &seen else null)) {
             .fault => |f| return b.lost(d, @tagName(f.code)),
             .body => |*body| try b.graph(scratch, owner, env, body),
         }
+        for (seen.ranges.items) |x_range| try b.detail(owner, x_range.at, .{ .range = .{ .min = x_range.lo, .max = x_range.hi } });
         for (children.items) |*child| try b.graph(scratch, owner, env, child);
     }
 

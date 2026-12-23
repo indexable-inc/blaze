@@ -50,6 +50,7 @@ const Step = struct {
 pub const Observations = struct {
     const Origin = @FieldType(g.BlockInfo, "origin");
     const Interval = struct { at: Origin, lo: i128, hi: i128 };
+    want_ranges: bool,
     ranges: std.ArrayList(Interval) = .empty,
 };
 
@@ -88,6 +89,8 @@ fn Walk(comptime Q: type) type {
         ways: []u32 = &.{},
         now: State = undefined,
         point: u32 = 0,
+        observe: ?*Observations = null,
+        output: A,
         changed: bool = false,
         /// `tmp = &mut x` whose only use steps the range in `x`.
         steppers: IdMap(g.Local, u32) = .empty,
@@ -604,7 +607,20 @@ fn Walk(comptime Q: type) type {
                 .repeat, .thread_local, .unchecked, .size_of, .align_of, .runtime_check => {},
             }
             const to = try w.overwrite(p) orelse return;
-            if (result) |id| w.set(to, id);
+            if (result) |id| {
+                w.set(to, id);
+                if (w.observe) |out| {
+                    if (w.integer(w.nodes.items[to].ty) and w.b.statement_origins.len != 0) {
+                        // A query has its own fuel. It cannot affect a proof.
+                        var reader = w.t;
+                        reader.ask();
+                        const r = reader.range(&w.now.facts, id, terms.Terms.deep);
+                        if (r.lo <= r.hi and r.lo >= std.math.minInt(i128) and r.hi <= std.math.maxInt(i128)) {
+                            try out.ranges.append(w.output, .{ .at = w.b.statement_origins[w.point - 1], .lo = @intCast(r.lo), .hi = @intCast(r.hi) });
+                        }
+                    }
+                }
+            }
             for (copies.items) |c| w.set(c.to, c.value);
         }
 
@@ -995,7 +1011,7 @@ fn operation(message: @FieldType(@FieldType(g.Terminator, "assert"), "message"))
 /// `strict` tells which sources follow the rules of the blaze edition. With
 /// `panics` the function may panic, so what is not proved keeps its check.
 pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool, observations: ?*Observations) !Result {
-    _ = observations;
+    const first = if (observations) |out| out.ranges.items.len else 0;
     for (b.blocks) |block| {
         if (block.terminator == .assert) break;
     } else return .{ .body = b.* };
@@ -1003,7 +1019,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
-    var w: W = .{ .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
+    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
     try w.prepare();
     w.labels = try a.alloc(Step, w.nodes.items.len);
     var it = w.steps.iterator();
@@ -1016,12 +1032,18 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     while (true) : (rounds += 1) {
         // Widening ends every chain long before this.
         if (rounds == 64) return error.GapRangeProofRounds;
+        if (observations) |out| if (out.want_ranges) {
+            // Only the last, stable round describes all paths.
+            out.ranges.items.len = first;
+            w.observe = out;
+        };
         w.changed = false;
         const before = try a.dupe(Id, w.fixed);
         for (blocks) |i| if (w.entry[i] != null) try w.walk(i);
         w.changed = w.changed or !std.mem.eql(Id, before, w.fixed);
         if (!w.changed) break;
     }
+    w.observe = null;
     const out = try gpa.dupe(g.BlockInfo, b.blocks);
     const statements = try gpa.dupe(g.Statement, b.statements);
     for (blocks) |i| {
