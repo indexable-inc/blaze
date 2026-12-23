@@ -81,15 +81,17 @@ design because rustc, LLVM or POSIX has it.
 
 ## 2. Rust always works, and Blaze is its own language
 
-A crate's edition picks the language it is written in. There are two kinds, with opposite duties.
+The ending of a file says its language: `.rs` is Rust, `.bl` is Blaze. They have opposite duties.
 
 - **A Rust edition is frozen.** On 2015, 2018, 2021 or 2024, if rustc accepts a crate, blaze must
   give it the same behavior. A difference is a bug in blaze.
-- **A Blaze edition is the best language we know how to design.** It owes nothing to Rust's syntax,
+- **Blaze is the best language we know how to design.** It owes nothing to Rust's syntax,
   defaults or habits. Keep what Rust got right because it is right, never because it is Rust's.
   Valid Rust may be an error there, or mean something else.
-- **A Blaze edition is not frozen either.** When a better design turns up, change the edition and
-  move our code in the same commit. A new edition name is for code that we cannot move ourselves.
+- **There is one Blaze, and it is not frozen.** When a better design turns up, change the language,
+  and bring the rewrite that moves all code to it, in the same commit. A project names a release,
+  not an edition. [One Blaze, without editions](/compiler/design/one-blaze.md) has the rules. The
+  names `blaze-2026.11` and `blaze-2027` stay only until our packages have moved.
 - **The two mix freely.** Either kind of crate can depend on the other, with one type system
   underneath. That boundary is the one thing a Blaze edition must keep.
 - **Do not split a feature without a reason.** One that cannot change valid Rust may work in every

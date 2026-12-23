@@ -241,6 +241,7 @@ mod scratch {
     }
 
     impl<T> Drop for VecGuard<'_, T> {
+        #[blaze::consumes]
         fn drop(&mut self) {
             replace_linear(&mut self.values, Vec::new()).drop_with(self.alloc);
         }
@@ -639,6 +640,7 @@ pub struct Model<'a> {
 }
 
 impl Drop for Model<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Snapshot restoration rebuilds the name sets with this same grant.
         let alloc = self.alloc;

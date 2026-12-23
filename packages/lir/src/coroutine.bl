@@ -458,6 +458,7 @@ impl<A: Allocator> OwnedLayout<A> {
 }
 
 impl<A: Allocator> Drop for OwnedLayout<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let arena = Erased::new(&self.alloc);
         let empty = self.layout.empty();

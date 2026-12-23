@@ -95,6 +95,7 @@ pub struct StyleSet<'a> {
 }
 
 impl Drop for StyleSet<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
@@ -292,6 +293,7 @@ pub struct ExtTable<'a> {
 }
 
 impl Drop for ExtTable<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
@@ -467,6 +469,7 @@ pub struct LinkTable<'a> {
 }
 
 impl Drop for LinkTable<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.links, Vec::new()).drop_with_each(self.alloc, self.alloc);
         replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
@@ -890,6 +893,7 @@ struct TrackedPins<'a> {
 }
 
 impl Drop for TrackedPins<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.items, Vec::new()).drop_with(self.alloc);
     }

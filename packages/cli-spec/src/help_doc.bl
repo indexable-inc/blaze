@@ -70,6 +70,7 @@ const _: () = assert!(core::mem::size_of::<HelpItem>() == 80);
 const _: () = assert!(core::mem::size_of::<HelpExample>() == 48);
 
 impl Drop for HelpDoc<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.command, String::new()).drop_with(self.alloc);
         take_option(&mut self.summary).drop_with(self.alloc);

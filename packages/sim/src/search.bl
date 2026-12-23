@@ -589,6 +589,7 @@ pub struct Search {
 }
 
 impl Drop for Search {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = crate::root_alloc();
         replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);

@@ -352,6 +352,7 @@ pub struct Regex<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Regex<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.nfa.storage);
         replace_linear(&mut self.named_captures, cap::Vec::new()).drop_with(erased.handle());
