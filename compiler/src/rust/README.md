@@ -29,7 +29,7 @@ Stages, each one a rung of `zig build ladder`
 
 Order, lowest first; a part imports itself and the parts before it, and `zig build check` refuses the rest:
 base files, `syntax`, `package`, `names`, `types`, `layout`, `items`, `body`, `flow`, `code`, `mono`, `host`,
-`session.zig`, `mod.zig`, `tests`. `items` asks for closures and constants through `Database.Above`, which `mono` fills in.
+`session.zig` with `check.zig`, `world`, `mod.zig`, `tests`. `items` asks for closures and constants through `Database.Above`, which `mono` fills in.
 A test that needs a higher part goes to `tests/`.
 Blaze extensions: [states and tests](extensions.md).
 

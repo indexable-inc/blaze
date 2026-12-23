@@ -79,7 +79,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, tests: bool = false, stored_macros: bool = false };
+const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false };
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
     const backing = general;
     const start = now();
@@ -99,7 +99,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
-    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers };
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .graph = options, .pool = workers };
     const ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
@@ -231,6 +231,46 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     };
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
+}
+
+/// One crate of a package as records for a database, see `rust/world/`. All of it is written even where something is wrong
+/// or was not checked; then the answer is that of `check`.
+pub fn world(io: Io, dir: S, bin: ?S, out: *Io.Writer, w: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(general);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lease = try pool.acquirePool(io, try threads());
+    defer lease.release();
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main }) catch |err| {
+        try notDone(a, w, "read", dir, err);
+        return 2;
+    };
+    defer if (l.library) |x| keep(x, w);
+    var chosen: ?usize = null;
+    for (l.package.roots) |i| {
+        if (bin) |name| if (!std.mem.eql(u8, l.package.plan.units[i].target.name, name)) continue;
+        if (chosen != null) {
+            try w.writeAll("this package has no library and several programs; name one with --bin:");
+            for (l.package.roots) |x| try w.print(" {s}", .{l.package.plan.units[x].target.name});
+            try w.writeByte('\n');
+            return 2;
+        }
+        chosen = i;
+    }
+    const unit = l.package.plan.units[
+        chosen orelse {
+            try w.print("this package has no program {s}\n", .{bin orelse "or library"});
+            return 2;
+        }
+    ];
+    const crate = l.package.plan.built[chosen.?] orelse {
+        try w.print("the crate {s} was not read\n", .{unit.crate_name});
+        return 2;
+    };
+    const records = try @import("../rust/world/mod.zig").World.of(a, crate, l.dir, files.again);
+    try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple() }, out);
+    try report.flat(a, w, l.dir, l.report);
+    return l.report.status();
 }
 
 pub const BuildOptions = struct {

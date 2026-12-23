@@ -1,0 +1,208 @@
+//! What each item of a crate names: which other items its head and its body use, and which written word means which item.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const defs = @import("../names/defs.zig");
+const tree = @import("../syntax/tree.zig");
+const tokens = @import("../syntax/tokens.zig");
+const id = @import("id.zig");
+const imports = @import("../names/imports.zig");
+const Outline = @import("outline.zig").Outline;
+const none = @import("outline.zig").none;
+const Map = @import("../map.zig").Map;
+const Def = ids.Def;
+const Place = defs.Place;
+const Symbol = ids.Symbol;
+const A = std.mem.Allocator;
+
+pub const Use = extern struct { owner: u32, hidden: u32, target: Def };
+
+/// What a written word means.
+const Mark = struct {
+    const unknown = std.math.maxInt(u32);
+    /// No item: a local, a parameter, a field.
+    const nothing = unknown - 1;
+    /// One macro call gave it several meanings.
+    const several = unknown - 2;
+};
+
+pub const Uses = struct {
+    a: A,
+    o: *Outline,
+    all: Map(Use, void) = .empty,
+    targets: std.ArrayList(Def) = .empty,
+    numbers: Map(Def, u32) = .empty,
+    /// By file: of each token, a place in `targets` or a `Mark`.
+    marks: []const []u32,
+
+    pub fn of(a: A, o: *Outline) !Uses {
+        const marks = try a.alloc([]u32, o.files.len);
+        for (marks, o.files) |*to, f| {
+            to.* = try a.alloc(u32, o.c.view(f.buffer).tokens.tags.len);
+            @memset(to.*, Mark.unknown);
+        }
+        var u: Uses = .{ .a = a, .o = o, .marks = marks };
+        for (o.definitions) |x| if (x.def != Def.none) if (x.extent.name.unwrap()) |name| {
+            try u.word(x.place.buffer, @backingInt(name), x.def);
+        };
+        for (0..o.homes.len) |i| try u.buffer(@fromBackingInt(@as(u32, @intCast(i))));
+        return u;
+    }
+
+    fn buffer(u: *Uses, b: ids.Buffer) !void {
+        const c = u.o.c;
+        const t = c.ast(b);
+        for (0..t.len()) |i| {
+            const p: Place = .{ .buffer = b, .node = @fromBackingInt(@as(u32, @intCast(i))) };
+            switch (t.tag(p.node)) {
+                .path => try u.path(p),
+                .item_use => if (c.owners.get(p)) |d| {
+                    const at: Place = .{ .buffer = b, .node = t.as(.item_use, p.node).tree };
+                    var prefix: [128]Symbol = undefined;
+                    try u.useTree(c.scope(d), at, &prefix, 0, .scope);
+                },
+                .pat_bind => {
+                    const name = @backingInt(t.as(.pat_bind, p.node).name);
+                    const r = c.path(p);
+                    if (r != null and r.?.res == .def) try u.means(b, name, r.?) else try u.word(b, name, null);
+                },
+                inline .field, .variant, .param_type, .param_const, .assoc_eq, .assoc_bound, .pat_field, .expr_struct_field => |tag| {
+                    const x = t.as(tag, p.node);
+                    const name: ?tree.Token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
+                    // An associated type is found by the bounds.
+                    if (tag != .assoc_eq and tag != .assoc_bound) if (name) |token| try u.word(b, @backingInt(token), null);
+                },
+                .item_extern_crate => if (c.owners.get(p)) |d| {
+                    const x = t.as(.item_extern_crate, p.node);
+                    const name = c.column(d, .name);
+                    if (c.table.@"extern"(name) catch unreachable) |root| {
+                        try u.target(b, @backingInt(x.name), root);
+                        try u.word(b, @backingInt(x.name), root);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// A path that names resolution followed. What is left of it depends on types.
+    fn path(u: *Uses, p: Place) !void {
+        const c = u.o.c;
+        const t = c.ast(p.buffer);
+        const r = c.path(p) orelse return;
+        const segments = t.list(t.as(.path, p.node).segments);
+        if (segments.len == 0) return;
+        if (r.unresolved >= segments.len) return;
+        const known = segments.len - r.unresolved;
+        try u.means(p.buffer, @backingInt(t.token(segments[known - 1])), r);
+        if (known == 1 or u.written(p.buffer, @backingInt(t.token(segments[0]))) == null) return;
+        const scope = c.scopeAt(p) orelse return;
+        const names = try u.a.alloc(Symbol, segments.len);
+        defer u.a.free(names);
+        for (segments, names) |n, *to| to.* = c.symbol(p, t.token(n));
+        for (1..known) |n| if (c.table.resolve(scope, .types, names[0..n], c.start(p))) |x| {
+            if (x.unresolved == 0 and x.res == .def) try u.word(p.buffer, @backingInt(t.token(segments[n - 1])), x.res.def);
+        };
+    }
+
+    fn useTree(u: *Uses, scope: Def, p: Place, prefix: *[128]Symbol, above: usize, begin: imports.Start) !void {
+        const c = u.o.c;
+        const t = c.ast(p.buffer);
+        const x = t.as(.use_tree, p.node);
+        var len = above;
+        var start = begin;
+        const r = if (x.kind == .nested) null else c.path(p);
+        if (r) |found| if (found.res == .def) try u.target(p.buffer, @backingInt(t.token(p.node)), found.res.def);
+        if (x.prefix != .none) {
+            const at: Place = .{ .buffer = p.buffer, .node = x.prefix };
+            const segments = t.list(t.as(.path, x.prefix).segments);
+            if (above == 0 and start == .scope) start = c.useStart(at);
+            if (above + segments.len > prefix.len) return error.ImportTooDeep;
+            for (segments, 0..) |n, i| {
+                const token = t.token(n);
+                prefix[len] = c.symbol(at, token);
+                len += 1;
+                const last = i + 1 == segments.len and x.kind == .simple;
+                const found = (if (last) r else c.table.resolve(scope, .types, prefix[0..len], start)) orelse continue;
+                if (found.unresolved != 0) continue;
+                // `use hex::hex;` brings a name that its own first word would find.
+                const own = !last and len == 1 and start == .scope and r != null and std.meta.eql(r.?, found);
+                if (own) {
+                    if (c.table.@"extern"(prefix[0]) catch unreachable) |root| try u.word(p.buffer, @backingInt(token), root);
+                } else if (found.res == .def) try u.word(p.buffer, @backingInt(token), found.res.def) else try u.word(p.buffer, @backingInt(token), null);
+            }
+        }
+        for (t.list(x.children)) |n| try u.useTree(scope, .{ .buffer = p.buffer, .node = n }, prefix, len, start);
+    }
+
+    /// The word at a token means `r`, as far as it is resolved.
+    fn means(u: *Uses, b: ids.Buffer, token: u32, r: defs.Partial) !void {
+        switch (r.res) {
+            .def => |d| {
+                try u.target(b, token, d);
+                try u.word(b, token, d);
+            },
+            .self_type, .self_constructor => |d| try u.target(b, token, d),
+            .arbitrary_int, .prim, .local, .label, .tool, .static_lifetime, .inferred_lifetime, .bound_lifetime => try u.word(b, token, null),
+            .qualified, .err => {},
+        }
+    }
+
+    /// The item around a token uses the one that `d` is a part of.
+    pub fn target(u: *Uses, b: ids.Buffer, token: u32, d: Def) !void {
+        const c = u.o.c;
+        const at = u.o.owner(b, token);
+        const item = id.itemOf(c, d);
+        if (item == u.o.definitions[at].def) return;
+        try u.all.put(u.a, .{ .owner = at, .hidden = @intFromBool(u.o.hidden(b, token)), .target = item }, {});
+    }
+
+    /// Null: it names no item.
+    pub fn word(u: *Uses, b: ids.Buffer, token: u32, d: ?Def) !void {
+        const at = u.written(b, token) orelse return;
+        const mark = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
+        const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
+        slot.* = if (slot.* == Mark.unknown or slot.* == mark) mark else Mark.several;
+    }
+
+    fn number(u: *Uses, d: Def) !u32 {
+        const e = try u.numbers.getOrPut(u.a, d);
+        if (!e.found_existing) {
+            e.value_ptr.* = @intCast(u.targets.items.len);
+            try u.targets.append(u.a, d);
+        }
+        return e.value_ptr.*;
+    }
+
+    /// Where a person wrote the identifier at a token. Null for what a macro added, and for keywords.
+    fn written(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
+        const c = u.o.c;
+        if (!tokens.isIdentLike(c.view(b).tokens.tags[token])) return null;
+        var at: ids.Span = .{ .buffer = b, .token = token };
+        while (!u.o.isSource(at.buffer)) {
+            const o = c.view(at.buffer).origin(at.token);
+            if (o.context != .root or @backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
+            at = o.span;
+        }
+        // A macro can give its own word the place of another one.
+        const v = c.view(at.buffer).tokens;
+        return if (at.token < v.tags.len and v.text.at(at.token) == c.view(b).tokens.text.at(token)) at else null;
+    }
+
+    /// What the word at a token of a file means. `unknown` where nothing said.
+    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, nothing, item: Def } {
+        return switch (u.marks[file][token]) {
+            Mark.unknown => .unknown,
+            Mark.several => .several,
+            Mark.nothing => .nothing,
+            else => |n| .{ .item = u.targets.items[n] },
+        };
+    }
+};
+
+/// The item that has the name which leads to `d`. A field, a variant or a parameter is none.
+fn named(c: anytype, d: Def) ?Def {
+    if (id.kindOf(c, d) != null) return d;
+    if (c.column(d, .kind) != .constructor) return null;
+    const parent = c.column(d, .parent);
+    return if (id.kindOf(c, parent) != null) parent else null;
+}

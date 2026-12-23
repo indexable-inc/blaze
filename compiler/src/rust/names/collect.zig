@@ -439,6 +439,7 @@ const Walk = struct {
         var sub = ctx;
         var module_buf = p.buffer;
         var module_items: tree.List = .{};
+        var module_root: ?Place = null;
         if (node == .item_mod) {
             const x = node.item_mod;
             if (x.inline_ == .inline_) {
@@ -454,12 +455,15 @@ const Walk = struct {
                 m.macro_use = m.macro_use or inner.macro_use;
                 if (inner.stability != .inherited) m.stability = inner.stability;
                 if (inner.places.len != 0) m.places = try std.mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
+                module_root = file;
                 module_buf = file.buffer;
                 module_items = root.items;
             }
         }
 
         const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
+        // Also the root of its file, as for the crate itself.
+        if (module_root) |file| try c.owners.put(c.work, file, c.ast(file.buffer).len(), d);
         sub.parent = d;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;

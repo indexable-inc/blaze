@@ -92,6 +92,25 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
     }
 }
 
+/// The same faults, `file:line: cause` each, for programs.
+pub fn flat(a: A, w: *Io.Writer, dir: S, r: check.Report) !void {
+    var all: std.ArrayList(Line) = .empty;
+    for (r.faults) |*f| {
+        if (f.cause == .cut) continue;
+        const spot = if (f.at) |at| try at.crate.find(at.place, at.token) else null;
+        const file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "";
+        try all.append(a, .{ .fault = f, .spot = spot, .file = try paths.shown(a, dir, file) });
+    }
+    for (try sorted(all.items)) |line| {
+        try w.print("{s}:{d}: ", .{ line.file, if (line.spot) |s| s.line() else 1 });
+        if (line.fault.certain) try sentence(w, line.fault.*) else {
+            try w.writeAll("not checked: ");
+            try skip(w, line.fault.*);
+        }
+        try w.writeByte('\n');
+    }
+}
+
 /// What was checked only as far as anyone can without these. Once for the whole answer.
 pub fn without(w: *Io.Writer, lacks: []const names.Lack) !void {
     if (lacks.len == 0) return;
