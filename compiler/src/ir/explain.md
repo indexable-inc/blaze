@@ -69,3 +69,35 @@ Check surviving edges and phi predecessor labels under the permutation.
 Recompute liveness from roots through operand and phi edges. No discarded
 value may still be needed and no effect may disappear without proof.
 The final stage maps to after by index. Without stages use before.
+
+## Machine evidence
+
+`offset` is a byte offset from the start of the module's code, `frame`
+is the allocator's size in bytes. `words` is the compiled image slice,
+unsigned little-endian u32 on Arm, bytes on x86. The final file can
+resolve address sites. Check every relocation and compare all other bits.
+`relocations` groups patches by operation, with pos in function units,
+rd (255 absent) and value (function ID, data offset or symbol index).
+A machine body has null homes and its original Machine.Ref array instead.
+
+`homes` describes allocation *before* Arm peephole changes. If a backend
+changed the graph, `lowered` is the actual allocation input in its own
+after namespace and `lowering` is unknown. Otherwise use after.
+All SSA references here use local indices. Look up each operand and
+result in locations by index. {tag,val} means reg number, spill or
+stack_obj byte offset from body SP, remat constant index or none.
+vectors overrides with a nonzero vector register. ranges lists
+[index,start,end,extra] in emission order, half-open in units. Empty
+ranges emit nothing. A fused run can share its first mark (extra names
+the loop bound, otherwise 4294967295). starts are block positions.
+jumps, landings and relocations have the layouts in
+[the allocation check](../codegen/regalloc_check.zig). frame holds
+entry_sp, incoming stack arguments, alignment gap and frame base
+relative to body SP, plus body_end and end positions. units is the
+original code. cuts maps its boundaries into words, 4294967295 inside
+a rewrite, empty for identity. Verify every rewrite between cuts.
+moves includes transfers throughout units, including prologue and
+epilogue, as [pos,next,kind,rd,rd2,a,b,base,index,disp,width] from Step.
+decoded is the end of the decoded prefix. Derive the full stream from
+units, including implicit register reads and writes. Check the ABI,
+spills, reloads, branches and joins against the locations and SSA.

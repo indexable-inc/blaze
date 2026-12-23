@@ -142,6 +142,13 @@ pub const Trace = struct {
     states: std.ArrayList(Snapshot) = .empty,
     next: Id = 0,
     enabled: bool = true,
+    length: usize = 0,
+    machine: S = "",
+    lowered: ?F = null,
+
+    pub fn lower(t: *Trace, f: *const F) !void {
+        t.lowered = try @import("verify_packet.zig").cloneFunction(t.arena.allocator(), f);
+    }
 
     pub fn get(m: *const ssa.Module, i: usize) ?*Trace {
         const t = &(m.traces orelse return null)[i];
@@ -299,7 +306,7 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool) !void {
     }
 }
 
-pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S) !void {
+pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, image: anytype) !void {
     var out: W.Allocating = .init(a);
     const w = &out.writer;
     for (m.functions.items, 0..) |*f, i| {
@@ -359,7 +366,23 @@ pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S) !
             if (k > 0) try w.writeByte(',');
             try json(w, .{ .pass = s.pass, .blocks = s.blocks, .values = s.remap, .extra = s.f.insts.len - (if (s.scalar != null) s.extra else s.f.insts.len) });
         }
-        try w.writeAll("]}}\n");
+        try w.writeAll("]}");
+        if (t.lowered) |body| {
+            try w.writeAll(",\"lowering\":[\"unknown\",\"selection\"],\"lowered\":");
+            try graph(w, .{ .base = -1, .f = body, .pass = "selection" });
+        }
+        if (t.machine.len != 0) try w.writeAll(t.machine) else {
+            try w.writeAll(",\"homes\":null,\"relocations\":");
+            if (f.machine) |body| try json(w, body.refs) else try w.writeAll("[]");
+        }
+        const offset = image.fn_byte_offsets.items[i];
+        try w.print(",\"offset\":{d},\"frame\":{d},\"words\":[", .{ offset, image.fn_frame_sizes.items[i] });
+        const units = if (@hasField(@TypeOf(image), "words")) image.words.items[offset / 4 ..][0..if (f.machine) |body| body.code.len / 4 else t.length] else image.bytes.items[offset..][0..image.fn_byte_lens.items[i]];
+        for (units, 0..) |word, k| {
+            if (k > 0) try w.writeByte(',');
+            try json(w, word);
+        }
+        try w.writeAll("]}\n");
     }
     ex.bytes = out.written();
 }

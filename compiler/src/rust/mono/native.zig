@@ -49,7 +49,9 @@ pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Ta
     };
     if (ex) |log| {
         try explain.Trace.capture(&module, "native");
-        try explain.write(a, log, &module, @tagName(options.goal), target.triple());
+        switch (image) {
+            inline else => |machine| try explain.write(a, log, &module, @tagName(options.goal), target.triple(), machine),
+        }
     }
     return image;
 }
