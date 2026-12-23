@@ -26,6 +26,7 @@ pub const Value = struct { key: Str, value: Str };
 const package = @import("../package/cfg.zig");
 /// The Rust release whose language and library this compiler has.
 pub const release = "1.102.0";
+pub const release_number = version(release).?;
 pub const Set = struct {
     flags: []const Str = &.{},
     values: []const Value = &.{},
@@ -196,7 +197,18 @@ pub fn code(err: Error) @import("defs.zig").Code {
 }
 
 /// `1.90` or `1.90.1`. rustc takes any other text for a release still to come, with a warning.
-fn version(text: Str) ?[3]u16 {
+pub fn version(text: Str) ?[3]u16 {
+    return parseVersion(text, 2);
+}
+
+/// Unlike cfg(version), staged library declarations also use a major release
+/// alone or refer to the release of the library being built.
+pub fn stableSince(text: Str) ?[3]u16 {
+    if (eq(text, "CURRENT_RUSTC_VERSION")) return release_number;
+    return parseVersion(text, 1);
+}
+
+fn parseVersion(text: Str, min_parts: usize) ?[3]u16 {
     var parts = std.mem.splitScalar(u8, text, '.');
     var out: [3]u16 = @splat(0);
     var i: usize = 0;
@@ -205,7 +217,7 @@ fn version(text: Str) ?[3]u16 {
         for (part) |ch| if (!std.ascii.isDigit(ch)) return null;
         out[i] = std.fmt.parseInt(u16, part, 10) catch return null;
     }
-    return if (i < 2) null else out;
+    return if (i < min_parts) null else out;
 }
 
 const Cursor = struct {

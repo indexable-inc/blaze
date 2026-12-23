@@ -116,7 +116,11 @@ pub const Attrs = struct {
     /// The crate's `#![feature(..)]`.
     features: std.ArrayList(ids.Symbol) = .empty,
     /// `#[stable]` ends what an unstable parent hands down.
-    stability: union(enum) { inherited, stable, unstable: ids.Symbol } = .inherited,
+    stability: union(enum) {
+        inherited,
+        stable: struct { feature: ids.Symbol, since: [3]u16 },
+        unstable: ids.Symbol,
+    } = .inherited,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
     /// The function is a procedural macro.
@@ -484,22 +488,13 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         out.prelude_import = true;
         return;
     }
-    if (word == known("stable")) {
-        out.stability = .stable;
+    if (word == known("feature")) {
+        var i = start + 1;
+        while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try out.features.append(c.a, v.tokens.text.at(i));
         return;
     }
-    if (word == known("unstable") or word == known("feature")) {
-        var i = start + 1;
-        if (word == known("feature")) {
-            while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try out.features.append(c.a, v.tokens.text.at(i));
-            return;
-        }
-        while (i + 2 < end) : (i += 1) if (v.tokens.text.at(i) == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
-            out.stability = .{ .unstable = try c.symbols.intern(std.mem.trim(u8, v.word(i + 2), "\"")) };
-            return;
-        };
-        return c.fault(at, .invalid_attribute, name);
-    }
+    if (word == known("stable") or word == known("unstable"))
+        return readStability(c, v, at, out, name, start, end);
     if (word == known("rustc_builtin_macro")) {
         out.builtin = if (start == end) .empty else try c.symbols.intern(v.word(start + 1));
         return;
@@ -560,6 +555,40 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     if (isInert(name) or c.proc(at) != null) return;
     if (@import("builtin.zig").deferred(name)) return;
     try unresolved(c, place, at, name);
+}
+
+/// Shapes checked the keys. The feature also names a stable API on a release
+/// before its stabilization. Compare with the consuming crate only at lookup.
+fn readStability(c: *Crate, v: tt.View, at: Place, out: *Attrs, name: Str, start: u32, end: u32) !void {
+    const tags = v.tokens.tags;
+    var feature: ?ids.Symbol = null;
+    var since: ?[3]u16 = null;
+    var i = start + 1;
+    while (i + 2 < end) : (i += 1) {
+        if (tags[i + 1] != .eq) continue;
+        const is_feature = v.tokens.text.at(i) == known("feature");
+        if (!is_feature and !eq(v.word(i), "since")) continue;
+        const first = i + 2;
+        const last = if (tags[first] == .open_none) v.mate(first) else first;
+        const r = (cfg.Range{ .start = first, .end = last + 1 }).ungroup(v);
+        const tag = tags[r.start];
+        if (r.end != r.start + 1 or (tag != .str_lit and tag != .raw_str_lit)) return c.fault(at, .invalid_attribute, name);
+        const value = lexer.unescapeStringLit(c.scratch.allocator(), v.word(r.start), @fromBackingInt(@backingInt(tag))) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
+        };
+        if (is_feature) {
+            feature = try c.symbols.intern(value);
+        } else {
+            since = cfg.stableSince(value) orelse return c.fault(at, .invalid_attribute, name);
+        }
+        i = last;
+    }
+    const gate = feature orelse return c.fault(at, .invalid_attribute, name);
+    out.stability = if (eq(name, "stable"))
+        .{ .stable = .{ .feature = gate, .since = since orelse return c.fault(at, .invalid_attribute, name) } }
+    else
+        .{ .unstable = gate };
 }
 
 fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {

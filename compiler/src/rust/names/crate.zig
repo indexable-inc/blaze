@@ -19,6 +19,7 @@ const discovery_mod = @import("found.zig");
 const modules = @import("modules.zig");
 const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
+const cfg = @import("cfg.zig");
 const builtin = @import("builtin.zig");
 const proc_mod = @import("proc.zig");
 const entry = @import("../syntax/entry.zig");
@@ -75,7 +76,7 @@ pub const Options = struct {
     harness: bool = false,
     /// Threads that read and parse this crate's files ahead of its walk.
     queue: ?*files_mod.Queue = null,
-    cfg: @import("cfg.zig").Set = .{},
+    cfg: cfg.Set = .{},
     env: []const builtin.Env = &.{},
     /// Unpacked from a registry's archive. A program can hold a package under test and the published copy of the same
     /// version, which a dev-dependency needs, and their types differ.
@@ -154,6 +155,7 @@ pub const Crate = struct {
     work: A,
     files: *files_mod.Files,
     options: Options,
+    rust_release: [3]u16 = cfg.release_number,
     symbols: *Symbols,
     table: imports.Table,
     discovery: ?*discovery_mod.Cache = null,
@@ -420,7 +422,7 @@ pub const Crate = struct {
         var d = item;
         while (d != Def.none) : (d = h.column(d, .parent)) switch (h.metadata.items[d.index].stability) {
             .inherited => {},
-            .stable => return null,
+            .stable => |s| return if (std.mem.order(u16, &c.rust_release, &s.since) == .lt) s.feature else null,
             .unstable => |feature| return feature,
         };
         return null;
@@ -1123,6 +1125,7 @@ pub fn build(a: A, o: Options) !Crate {
     const files = try a.create(files_mod.Files);
     files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
     var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
+    c.rust_release = cfg.version(o.cfg.version) orelse return error.InvalidCfg;
     c.table.prelude = o.prelude;
     if (o.edition == .blaze2027) {
         c.discovery = try a.create(discovery_mod.Cache);
@@ -1543,6 +1546,52 @@ test "rust.names file!() is the printed path wherever it stands, and an include 
             const v = c.view(@fromBackingInt(@as(u32, @intCast(i))));
             if (v.tokens.tags.len == 2 and std.mem.eql(u8, v.word(0), want)) break;
         } else return error.TestExpectedEqual;
+    }
+}
+
+test "rust.names stable since follows the consumer release through inherited items" {
+    const t = std.testing;
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (!std.mem.eql(u8, file, "provider")) return
+            \\fn call() { provider::api::child(); provider::api::current(); }
+            ;
+            return
+            \\#[stable(since = "1.100.1", feature = "parent")]
+            \\pub mod api {
+            \\    pub fn child() {}
+            \\    #[stable(feature = "old", since = r"1.9")] pub fn early() {}
+            \\    #[stable(feature = "now", since = "CURRENT_RUSTC_VERSION")] pub fn current() {}
+            \\    #[unstable(feature = "experimental", issue = "none")] pub fn future() {}
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    const api = lib.lookup(lib.rootModule().?, .types, try syms.intern("api")).?.def;
+    const child = lib.lookup(api, .values, try syms.intern("child")).?.def;
+    const early = lib.lookup(api, .values, try syms.intern("early")).?.def;
+    const current = lib.lookup(api, .values, try syms.intern("current")).?.def;
+    const future = lib.lookup(api, .values, try syms.intern("future")).?.def;
+    for ([_]struct { Str, bool, bool }{
+        .{ "1.99", true, true },
+        .{ "1.100", true, true },
+        .{ "1.100.1", false, true },
+        .{ cfg.release, false, false },
+    }) |case| {
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .cfg = .{ .version = case[0] }, .deps = &.{.{ .name = "provider", .crate = &lib }} });
+        try t.expectEqual(case[1], c.gated(child));
+        try t.expect(!c.gated(early));
+        try t.expectEqual(case[2], c.gated(current));
+        try t.expectEqualStrings("experimental", c.text(c.needs(future).?));
+        var uses: std.ArrayList(@import("stability.zig").Use) = .empty;
+        try @import("stability.zig").uses(a, &c, &uses);
+        try t.expectEqual(@as(usize, @intFromBool(case[1])) + @intFromBool(case[2]), uses.items.len);
     }
 }
 
