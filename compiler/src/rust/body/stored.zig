@@ -189,6 +189,8 @@ pub fn checked(q: *Worker, d: Def) query.Error!*const Checked {
 /// Memory that a worker's checks share. A check can need the value of a constant, whose body is
 /// checked meanwhile, so it is emptied only between outermost checks.
 pub const Room = struct {
+    /// Of `solved` and of the room itself: tables of megabytes for each worker, which are not worth keeping.
+    tables: std.heap.ArenaAllocator,
     solved: Solved,
     arena: std.heap.ArenaAllocator,
     local: ty.Types.Local,
@@ -197,11 +199,15 @@ pub const Room = struct {
     pub fn enter(q: *Worker) A.Error!*Room {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
-            const room = try q.a.create(Room);
-            room.solved = .{ .wide = try .create(q.a), .sources = if (q.reads != null) try .create(q.a, .wide) else null };
+            var tables: std.heap.ArenaAllocator = .init(backing);
+            errdefer tables.deinit();
+            const room = try tables.allocator().create(Room);
+            room.solved = .{ .wide = try .create(tables.allocator()), .sources = if (q.reads != null) try .create(tables.allocator(), .wide) else null };
             room.arena = .init(backing);
             room.depth = 0;
             try room.local.init(backing);
+            // Nothing takes from it after this.
+            room.tables = tables;
             q.checker = room;
             break :new room;
         };
@@ -212,8 +218,10 @@ pub const Room = struct {
                 const backing = room.local.allocator();
                 room.local.deinit();
                 room.local.init(backing) catch |err| {
+                    var tables = room.tables;
                     room.arena.deinit();
                     q.checker = null;
+                    tables.deinit();
                     return err;
                 };
             }
@@ -223,19 +231,23 @@ pub const Room = struct {
     }
 };
 
-/// Frees what the worker's checks and the constants in its types used. Results stay.
+/// Frees what the checks and the constants in types used, of the worker and of those below that it borrowed. Results stay.
 pub fn release(q: *Worker) void {
+    if (q.lent) |w| release(w);
     q.giveBack();
-    if (q.evaluator_scratch) |arena| {
-        arena.deinit();
-        q.evaluator_scratch = null;
+    if (q.evaluator_memory) |memory| {
+        for (memory) |*arena| arena.deinit();
+        (q.query_scratch orelse q.a).destroy(memory);
+        q.evaluator_memory = null;
         q.evaluator = null;
     }
     const room: *Room = @ptrCast(@alignCast(q.checker orelse return));
     std.debug.assert(room.depth == 0);
+    var tables = room.tables;
     room.arena.deinit();
     room.local.deinit();
     q.checker = null;
+    tables.deinit();
 }
 
 /// Releases the workers that programs above `db` used. None of these programs runs any more.

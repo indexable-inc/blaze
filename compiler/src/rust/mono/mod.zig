@@ -313,17 +313,24 @@ pub const Queue = struct {
     /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
     pub fn evaluator(q: *DB.Worker) !*Queue {
         if (q.evaluator) |queue| return @ptrCast(@alignCast(queue));
-        const a = q.a;
+        const backing = q.query_scratch orelse q.a;
+        const memory = try backing.create([2]std.heap.ArenaAllocator);
+        memory.* = .{ .init(backing), .init(backing) };
+        errdefer {
+            for (memory) |*arena| arena.deinit();
+            backing.destroy(memory);
+        }
+        // An answer has only terms that all threads know and symbols, so nothing of this outlives the worker.
+        const a = memory[0].allocator();
         const queue = try a.create(Queue);
         const out = try a.create(Product);
         out.* = .{};
         const local = try a.create(tys.Types.Local);
         try local.init(a);
-        const arena = try a.create(std.heap.ArenaAllocator);
-        arena.* = .init(q.query_scratch orelse a);
+        const arena = &memory[1];
         queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
         queue.attach();
-        q.evaluator_scratch = arena;
+        q.evaluator_memory = memory;
         return queue;
     }
 
