@@ -7,12 +7,12 @@
 #![forbid(unsafe_code)]
 
 pub type Digest = [u8; 32];
-type Dir = runtime::fs::Dir<runtime::fs::ReadWrite>;
-type Bytes<'a> = runtime::mem::Bytes<'a>;
+type Dir = blaze_runtime::fs::Dir<blaze_runtime::fs::ReadWrite>;
+type Bytes<'a> = blaze_runtime::mem::Bytes<'a>;
 
 #[derive(Debug)]
 pub enum Error {
-    Fs(runtime::fs::FsError),
+    Fs(blaze_runtime::fs::FsError),
     Name,
     Order,
     Corrupt,
@@ -35,7 +35,7 @@ pub struct Tree<'a> {
 }
 
 fn check_name(last: Option<&str>, name: &str) -> Result<(), Error> {
-    runtime::fs::Leaf::new(name).map_err(|_| Error::Name)?;
+    blaze_runtime::fs::Leaf::new(name).map_err(|_| Error::Name)?;
     if last.is_some_and(|prev| prev >= name) {
         return Err(Error::Order);
     }
@@ -57,33 +57,33 @@ impl<'a> Tree<'a> {
     }
 }
 
-fn path(name: &str) -> Result<path::Path, Error> {
-    path::Path::new(name).map_err(|_| Error::Name)
+fn path(name: &str) -> Result<blaze_path::Path, Error> {
+    blaze_path::Path::new(name).map_err(|_| Error::Name)
 }
 
-fn object(id: &Digest) -> Result<path::Path, Error> {
+fn object(id: &Digest) -> Result<blaze_path::Path, Error> {
     let mut name = [0; 64];
-    Ok(path("objects")?.join(&path(hex::encode_array_str(id, &mut name))?))
+    Ok(path("objects")?.join(&path(blaze_hex::encode_array_str(id, &mut name))?))
 }
 
-fn root_path(name: &str) -> Result<path::Path, Error> {
+fn root_path(name: &str) -> Result<blaze_path::Path, Error> {
     // Reserve dot names for the runtime's unpublished temporary files.
     if name.starts_with('.') {
         return Err(Error::Name);
     }
-    let leaf = runtime::fs::Leaf::new(name).map_err(|_| Error::Name)?;
+    let leaf = blaze_runtime::fs::Leaf::new(name).map_err(|_| Error::Name)?;
     Ok(path("roots")?.join(leaf.as_path()))
 }
 
 pub struct Store<'a> {
     dir: Dir,
-    cx: &'a runtime::Cx,
+    cx: &'a blaze_runtime::Cx,
 }
 
 pub fn with_store<T>(
-    cx: &runtime::Cx,
+    cx: &blaze_runtime::Cx,
     parent: &Dir,
-    folder: &path::Path,
+    folder: &blaze_path::Path,
     action: impl FnOnce(&Store<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let dir = parent.subdir(folder);
@@ -95,12 +95,12 @@ pub fn with_store<T>(
 
 impl Store<'_> {
     fn publish(&self, bytes: &[u8]) -> Result<Digest, Error> {
-        let id = blake3::hash(bytes);
+        let id = blaze_blake3::hash(bytes);
         let file = object(&id)?;
-        let content = runtime::fs::Content::bytes(bytes);
+        let content = blaze_runtime::fs::Content::bytes(bytes);
         match self.dir.publish_new_synced(self.cx, &file, content).map_err(Error::Fs)? {
-            runtime::fs::Put::Made => {}
-            runtime::fs::Put::Held => {
+            blaze_runtime::fs::Put::Made => {}
+            blaze_runtime::fs::Put::Held => {
                 // The filesystem checked the length only.
                 self.get(&id, &mut self.cx.bytes())?;
             }
@@ -137,7 +137,7 @@ impl Store<'_> {
         into.clear();
         self.dir.read_all(self.cx, &object(id)?, into).map_err(Error::Fs)?;
         let bytes = into.as_slice();
-        if blake3::hash(bytes) != *id {
+        if blaze_blake3::hash(bytes) != *id {
             return Err(Error::Corrupt);
         }
         match bytes.split_first() {
@@ -147,3 +147,88 @@ impl Store<'_> {
         }
     }
 }
+
+impl Store<'_> {
+    pub fn root(&self, name: &str) -> Result<Option<Digest>, Error> {
+        let file = root_path(name)?;
+        if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_none() {
+            return Ok(None);
+        }
+        let mut bytes = self.cx.bytes();
+        self.dir.read_all(self.cx, &file, &mut bytes).map_err(Error::Fs)?;
+        Ok(Some(bytes.as_slice().try_into().map_err(|_| Error::Corrupt)?))
+    }
+
+    /// A previous collection may have stopped halfway through an unrooted
+    /// tree. Check the entire closure before making a new root visible.
+    pub fn pin(&self, name: &str, id: Digest) -> Result<(), Error> {
+        let file = root_path(name)?;
+        self.trace(Some(id))?;
+        self.dir.publish_synced(self.cx, &file, blaze_runtime::fs::Content::bytes(&id)).map_err(Error::Fs)?;
+        Ok(())
+    }
+
+    pub fn unpin(&self, name: &str) -> Result<(), Error> {
+        self.dir.remove_synced(self.cx, &root_path(name)?).map_err(Error::Fs)
+    }
+
+    pub fn collect(&self) -> Result<usize, Error> {
+        self.trace(None)
+    }
+
+    /// With a candidate, validate only. Otherwise mark all roots before
+    /// touching any object. The work list also bounds stack use for deep trees.
+    fn trace(&self, candidate: Option<Digest>) -> Result<usize, Error> {
+        let mut work = blaze_own::Vec::new_in(self.cx.frame());
+        let mut live = blaze_hash::HashSet::new_in(self.cx.frame());
+        if let Some(id) = candidate {
+            work.try_push(id).map_err(|_| Error::Scratch)?;
+        } else if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
+            for i in 0..roots.len() {
+                let name = roots.name(i);
+                if !name.starts_with('.') {
+                    let id = self.root(name)?.ok_or(Error::Corrupt)?;
+                    work.try_push(id).map_err(|_| Error::Scratch)?;
+                }
+            }
+        }
+        let mut bytes = self.cx.bytes();
+        while let Some(id) = work.pop() {
+            if live.contains(&id) {
+                continue;
+            }
+            live.try_reserve(1).map_err(|_| Error::Scratch)?;
+            live.insert(id);
+            if let Value::Tree(mut tree) = self.get(&id, &mut bytes)? {
+                while let Some(entry) = tree.next_entry()? {
+                    work.try_push(entry.child).map_err(|_| Error::Scratch)?;
+                }
+            }
+        }
+        if candidate.is_some() {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        if let Some(objects) = self.dir.entries(self.cx, &path("objects")?).map_err(Error::Fs)? {
+            for i in 0..objects.len() {
+                let name = objects.name(i);
+                if name.starts_with('.') {
+                    continue;
+                }
+                let mut id = [0; 32];
+                if name.len() != 64 || blaze_hex::decode_into(name.as_bytes(), &mut id).is_err() {
+                    return Err(Error::Corrupt);
+                }
+                if !live.contains(&id) {
+                    let file = objects.path(i).map_err(|_| Error::Name)?;
+                    self.dir.remove_synced(self.cx, &file).map_err(Error::Fs)?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests;
