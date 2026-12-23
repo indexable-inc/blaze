@@ -27,7 +27,7 @@ const Ref = recording.Ref;
 const Term = ty.Term;
 const Arg = ty.Arg;
 pub const Status = enum { yes, no, ambiguous, overflow };
-pub const Result = struct { status: Status, failed: ?Term = null };
+pub const Result = struct { status: Status, failed: ?Term = null, field: ?Def = null };
 pub const yes: Result = .{ .status = .yes };
 pub const ambiguous: Result = .{ .status = .ambiguous };
 pub fn no(t: Term) Result {
@@ -297,7 +297,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 /// from itself, yet passes the question on, as in `struct S(AtomicPtr<S>)`: `S: Sized` needs `<*mut S as P>::Storage`,
 /// whose impl needs `S: Sized`.
 const Cycle = enum { fails, passes, holds };
-const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
+const Frame = struct { key: Term, cycle: Cycle, above: ?*Frame, fields: bool = false };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Rewriting = struct { alias: Term, depth: usize, up: ?*const Rewriting };
 const Held = struct { origin: Ref, low: usize, regional: bool, reads: Set };
@@ -372,7 +372,7 @@ pub fn Solver(comptime Q: type) type {
         cache: *Cache,
         env: Term,
         /// The innermost open goal.
-        stack: ?*const Frame = null,
+        stack: ?*Frame = null,
         /// Open goals that count as one with the goal above them.
         rewritten: usize = 0,
         /// Whether a goal that is open is there only to be refuted.
@@ -631,7 +631,9 @@ pub fn Solver(comptime Q: type) type {
                     // Going round again ends at the trait goal in between.
                     if (cycle == .passes and guarded) break;
                     s.cycles +%= 1;
-                    if (all and !g.isLocal() and !s.env.isLocal()) {
+                    // A repeated field goal can close through e.g. Box<T>. The
+                    // written impl search must have finished before this edge.
+                    if ((all or above.fields) and !g.isLocal() and !s.env.isLocal()) {
                         s.low = @min(s.low, i);
                         return yes;
                     }
@@ -673,7 +675,7 @@ pub fn Solver(comptime Q: type) type {
             const inside = s.held.count();
             errdefer s.held.shrinkRetainingCapacity(inside);
             defer if (place == 0) s.held.clearAndFree(s.table.a);
-            const frame: Frame = .{ .key = key, .cycle = cycle, .above = s.stack };
+            var frame: Frame = .{ .key = key, .cycle = cycle, .above = s.stack };
             s.stack = &frame;
             s.depth += 1;
             defer {
@@ -762,7 +764,7 @@ pub fn Solver(comptime Q: type) type {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.store(k, if (regional) k | regional_bit else k);
             }
-            if (global and independent and before == s.cycles and result.status == .no and result.failed == g)
+            if (global and independent and before == s.cycles and result.status == .no and result.failed == g and result.field == null)
                 s.store(k, rejected);
             if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
@@ -771,6 +773,8 @@ pub fn Solver(comptime Q: type) type {
                 if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
             if (regional and s.depth == 1) try s.oweGoal(g, !inner);
+            // A cached rejection has no room for the offending field.
+            if (result.field != null) return result;
             // What every search shares needs no copy here.
             if (global and independent and !indebted and before == s.cycles and (result.status == .yes or result.failed == g)) return result;
             if (again) |k2| if (before == s.cycles) {
@@ -1160,6 +1164,14 @@ pub fn Solver(comptime Q: type) type {
             if (sole) |id| if (kind == .is_projection and try s.contradicts(id, tr, trait_args, kind.is_projection)) return no(g);
             if (r) |answer| return answer;
             if (neg) return refused orelse no(g);
+            if (comptime @hasDecl(@TypeOf(s.q.*), "recipe")) {
+                if (kind == .is_trait and constness == .not and ts.tag(t) == .adt) {
+                    const a = ts.get(t).adt;
+                    if (s.q.recipe(tr, a.def)) |op| {
+                        return @import("given.zig").prove(s, g, tr, trait_args, a, op);
+                    }
+                }
+            }
             // An impl that names a type turns off an auto trait's structural
             // rule. Elsewhere a blanket impl's condition says nothing about
             // the types that the language covers itself.
