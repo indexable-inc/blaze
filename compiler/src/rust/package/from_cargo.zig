@@ -235,52 +235,50 @@ const Conversion = struct {
     }
 
     fn project(c: *Conversion, w: *std.Io.Writer) !void {
-        try w.writeAll("Project {\n");
-        if (c.name.len != 0) try w.print("    name: \"{s}\",\n", .{c.name});
+        if (c.name.len != 0) try w.print("name: \"{s}\",\n", .{c.name});
         const license = try c.common("CARGO_PKG_LICENSE");
-        if (license.len != 0) try w.print("    license: \"{s}\",\n", .{license});
+        if (license.len != 0) try w.print("license: \"{s}\",\n", .{license});
         const authors = try c.common("CARGO_PKG_AUTHORS");
         if (authors.len != 0) {
             var each = std.mem.splitScalar(u8, authors, ':');
-            try w.writeAll("    authors: [");
+            try w.writeAll("authors: [");
             while (each.next()) |author| try w.print("{s}\"{s}\"", .{ if (author.ptr == authors.ptr) "" else ", ", author });
             try w.writeAll("],\n");
         }
         const repository = try c.common("CARGO_PKG_REPOSITORY");
-        if (repository.len != 0) try w.print("    repository: \"{s}\",\n", .{repository});
+        if (repository.len != 0) try w.print("repository: \"{s}\",\n", .{repository});
         if (c.uses.count() != 0) {
-            try w.writeAll("    uses: {\n");
+            try w.writeAll("uses: (\n");
             for (try sorted(c.a, c.uses.keys())) |name| {
                 const use = c.uses.get(name).?;
-                try w.writeAll("        ");
+                try w.writeAll("    ");
                 try key(w, name);
                 if (use.features.count() == 0 and use.defaults) {
                     try w.print("\"{s}\",\n", .{use.version});
                     continue;
                 }
-                try w.print("{{ version: \"{s}\"", .{use.version});
+                try w.print("(version: \"{s}\"", .{use.version});
                 if (use.features.count() != 0) {
                     try w.writeAll(", features: ");
                     try list(w, try sorted(c.a, use.features.keys()));
                 }
-                try w.print("{s} }},\n", .{if (use.defaults) "" else ", default_features: false"});
+                try w.print("{s}),\n", .{if (use.defaults) "" else ", default_features: false"});
             }
-            try w.writeAll("    },\n");
+            try w.writeAll("),\n");
         }
         var any = false;
         for (c.packages) |p| {
             const facts = c.facts.get(p.dir).?;
             if (facts.on.count() == 0) continue;
-            if (!any) try w.writeAll("    packages: {\n");
+            if (!any) try w.writeAll("packages: (\n");
             any = true;
-            try w.writeAll("        ");
+            try w.writeAll("    ");
             try key(w, short(p));
-            try w.writeAll("{ features: ");
+            try w.writeAll("(features: ");
             try list(w, try sorted(c.a, facts.on.keys()));
-            try w.writeAll(" },\n");
+            try w.writeAll("),\n");
         }
-        if (any) try w.writeAll("    },\n");
-        try w.writeAll("    ..\n}\n");
+        if (any) try w.writeAll("),\n");
     }
 
     /// The lines of comment right above the feature `name`.
@@ -302,7 +300,7 @@ const Conversion = struct {
             const equals = std.mem.findScalar(u8, line, '=') orelse continue;
             if (!eq(std.mem.trim(u8, line[0..equals], " \t\"'"), name)) continue;
             var said = std.mem.tokenizeAny(u8, manifest[from..start], "\r\n");
-            while (said.next()) |text| try w.print("        // {s}\n", .{std.mem.trimStart(u8, std.mem.trim(u8, text, " \t"), "# ")});
+            while (said.next()) |text| try w.print("    // {s}\n", .{std.mem.trimStart(u8, std.mem.trim(u8, text, " \t"), "# ")});
             return;
         }
     }
@@ -310,32 +308,30 @@ const Conversion = struct {
     /// Whether the package has something to say.
     fn describe(c: *Conversion, facts: Facts, w: *std.Io.Writer) !bool {
         if (facts.edition == null and facts.features.len == 0 and facts.call_grant == null) return false;
-        try w.writeAll("Package {\n");
-        if (facts.edition) |edition| try w.print("    edition: \"{s}\",\n", .{edition});
+        if (facts.edition) |edition| try w.print("edition: \"{s}\",\n", .{edition});
         if (facts.features.len != 0) {
-            try w.writeAll("    features: {\n");
+            try w.writeAll("features: (\n");
             for (facts.features) |feature| {
                 try comments(w, facts.manifest, feature.name);
-                try w.writeAll("        ");
+                try w.writeAll("    ");
                 try key(w, feature.name);
                 try list(w, feature.values);
                 try w.writeAll(",\n");
             }
-            try w.writeAll("    },\n");
+            try w.writeAll("),\n");
         }
         if (facts.default.len != 0) {
-            try w.writeAll("    default: ");
+            try w.writeAll("default: ");
             try list(w, facts.default);
             try w.writeAll(",\n");
         }
         if (facts.tests.count() != 0) {
-            try w.writeAll("    test: ");
+            try w.writeAll("test: ");
             try list(w, try sorted(c.a, facts.tests.keys()));
             try w.writeAll(",\n");
         }
-        if (facts.call_grant) |name| try w.print("    call_grant: \"{s}\",\n", .{name});
-        if (facts.call_context) |name| try w.print("    call_context: \"{s}\",\n", .{name});
-        try w.writeAll("    ..\n}\n");
+        if (facts.call_grant) |name| try w.print("call_grant: \"{s}\",\n", .{name});
+        if (facts.call_context) |name| try w.print("call_context: \"{s}\",\n", .{name});
         return true;
     }
 };
@@ -536,28 +532,22 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
     // Nothing for the user to do by hand.
     try t.expectEqual(1, std.mem.count(u8, out.written(), "\n"));
     try t.expectEqualStrings(
-        \\Project {
-        \\    name: "ours",
-        \\    packages: {
-        \\        json: { features: ["fast"] },
-        \\    },
-        \\    ..
-        \\}
+        \\name: "ours",
+        \\packages: (
+        \\    json: (features: ["fast"]),
+        \\),
         \\
     , try tmp.dir.readFileAlloc(io, "project.bl", a, .limited(4096)));
     try t.expectEqualStrings(
-        \\Package {
-        \\    edition: "2021",
-        \\    features: {
-        \\        // What each needs.
-        \\        base: [],
-        \\        fast: ["check/deep"],
-        \\        testing: [],
-        \\    },
-        \\    default: ["base"],
-        \\    test: ["testing"],
-        \\    ..
-        \\}
+        \\edition: "2021",
+        \\features: (
+        \\    // What each needs.
+        \\    base: [],
+        \\    fast: ["check/deep"],
+        \\    testing: [],
+        \\),
+        \\default: ["base"],
+        \\test: ["testing"],
         \\
     , try tmp.dir.readFileAlloc(io, "packages/json/package.bl", a, .limited(4096)));
     try t.expectError(error.PathAlreadyExists, convert(a, io, root, &.{}, &out.writer));

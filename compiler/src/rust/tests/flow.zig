@@ -2271,6 +2271,12 @@ test "rust.flow a projection lasts as long as its arguments, whatever else was p
     });
 }
 
+test "rust.flow a closure unsized to a higher-ranked object proves its output projection" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'v>(st:&mut Store<'v>,k:u8){let a=|_| Answer(k); let b=|_:&Store<'v>,i| (||a(i))(); take(st,&b);} struct Answer(u8); struct Store<'v>(&'v u8); fn take<'v>(_:&mut Store<'v>,_:&dyn Fn(&Store<'v>,u8)->Answer){}", 0 },
+    });
+}
+
 test "rust.flow a lifetime that a signature inside an object needs is known" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,I>(p:P<'a,I>) {n::<'a,I>()} struct P<'a,I> {m:&'a dyn Fn(&'a [I])->i32} fn n<'a:'a,T:'a>(){}", 0 },

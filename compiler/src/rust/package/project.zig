@@ -453,10 +453,10 @@ test "rust.package project reaches two of three members and prints a cycle" {
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_]S{ "app", "modules/math-core/src", "unused" }) |dir| try tmp.dir.createDirPath(io, dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
-        \\Project { uses: { absent: "1.0.0" }, packages: { "math-core": { features: ["wide"] } }, .. }
+        \\uses: (absent: "1.0.0"), packages: ("math-core": (features: ["wide"]))
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "unreadable as a Cargo manifest" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/package.bl", .data = "Package { features: { wide: [\"deep\"], deep: [] }, .. }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/package.bl", .data = "features: (wide: [\"deep\"], deep: [])" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/main.bl", .data = "use math_core::add; fn main() { add(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "unused/lib.bl", .data = "use absent::broken;" });
@@ -491,10 +491,10 @@ test "rust.package project reads folders of Rust packages with names, features, 
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_][2]S{
-        .{ "project.bl", "Project { name: \"top\", license: \"MIT\", packages: { json: { features: [\"fast\"] } }, .. }" },
-        .{ "packages/json/package.bl", "Package { edition: \"blaze-2026.11\", features: { fast: [\"core/wide\"], slow: [], \"for-tests\": [] }, test: [\"for-tests\"], .. }" },
+        .{ "project.bl", "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"]))" },
+        .{ "packages/json/package.bl", "edition: \"blaze-2026.11\", features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]" },
         .{ "packages/json/src/lib.bl", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
-        .{ "packages/core/package.bl", "Package { features: { wide: [] }, .. }" },
+        .{ "packages/core/package.bl", "features: (wide: [])" },
         .{ "packages/core/src/lib.bl", "pub fn y() { core::mem::drop(1); }" },
         .{ "packages/slow/src/lib.rs", "" },
         .{ "packages/bench/src/lib.bl", "use json::y; use derive::Row;" },
@@ -579,12 +579,12 @@ test "rust.package project locks a vendored Cargo crate only on request" {
     try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "pub fn run() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "fn main() { rusty::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
-        \\Project { uses: { rusty: "^1" }, .. }
+        \\uses: (rusty: "^1")
     });
     try t.expectError(error.ExpectedExactVersion, graph.plan(a, &cache, root, .own));
     try t.expect(std.mem.find(u8, cache.clash, "1.2.3") != null);
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
-        \\Project { uses: { rusty: { version: "1.2.3", features: ["fast"], default_features: false } }, .. }
+        \\uses: (rusty: (version: "1.2.3", features: ["fast"], default_features: false))
     });
     try t.expectError(error.MissingProjectLock, graph.plan(a, &cache, root, .own));
     try updateLock(a, &cache, root);

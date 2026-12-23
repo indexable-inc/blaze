@@ -20,6 +20,8 @@ pub fn data(m: *const ssa.Module) u64 {
 /// `h` is a hasher with `update`.
 pub fn add(h: anytype, x: anytype) void {
     const V = @TypeOf(x);
+    // A per-build observer is never part of the module content.
+    if (V == @FieldType(ssa.Module, "traces")) return;
     switch (@typeInfo(V)) {
         .void => {},
         .bool, .int, .float, .@"enum" => std.hash.autoHash(h, if (@typeInfo(V) == .float) @as(@Int(.unsigned, @bitSizeOf(V)), @bitCast(x)) else x),
