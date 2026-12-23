@@ -15,6 +15,7 @@ const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const imports = @import("imports.zig");
+const discovery_mod = @import("found.zig");
 const modules = @import("modules.zig");
 const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
@@ -154,6 +155,8 @@ pub const Crate = struct {
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
+    discovery: ?*discovery_mod.Cache = null,
+    found_paths: Map(Place, Str) = .empty,
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     /// It declares `blaze_code_of`, which reads the bodies of closures when instances are made.
@@ -291,6 +294,9 @@ pub const Crate = struct {
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
         if (c.loads(other)) return true;
+        if (c.options.edition == .blaze2027) for (c.options.deps) |dep| {
+            if (dep.crate.options.id == other and !dep.crate.procedural) return true;
+        };
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
     }
@@ -399,7 +405,7 @@ pub const Crate = struct {
         return if (c.enables(feature)) null else feature;
     }
     /// The feature that the item is behind, enabled or not.
-    fn unstable(c: *const Crate, item: Def) ?Symbol {
+    pub fn unstable(c: *const Crate, item: Def) ?Symbol {
         const h = c.home(item);
         var d = item;
         while (d != Def.none) : (d = h.column(d, .parent)) switch (h.metadata.items[d.index].stability) {
@@ -737,8 +743,24 @@ pub const Crate = struct {
         const marked = std.fmt.bufPrint(&buf, "{s} {d}", .{ word, @backingInt(ctx) }) catch return c.intern(try std.fmt.allocPrint(c.a, "{s} {d}", .{ word, @backingInt(ctx) }));
         return c.intern(marked);
     }
-    /// `begin` is what `start` says, or `useStart` where the path stands as one in a `use` does.
-    pub fn resolvePath(c: *Crate, owner: Def, p: Place, begin: imports.Start, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
+    pub fn invalidateFound(c: *const Crate) void {
+        if (c.discovery) |cache| cache.index = null;
+    }
+    pub fn candidates(c: *const Crate, module: Def, name: Symbol, ns: defs.Namespace, prefix: bool, a: A) A.Error![]const discovery_mod.Found {
+        return discovery_mod.candidates(c, module, name, ns, prefix, a);
+    }
+    pub fn foundTraits(c: *const Crate, parents: []const Def, module: Def, a: A) A.Error![]const discovery_mod.Found {
+        return discovery_mod.traits(c, parents, module, a);
+    }
+    pub fn canFind(c: *const Crate, d: Def) bool {
+        return discovery_mod.eligible(c, d);
+    }
+    pub fn foundMacro(c: *Crate, module: Def, seg: []const Symbol, p: Place, sort: imports.Sort) A.Error!?defs.Res {
+        const r = try discovery_mod.resolve(c, module, seg, .macros, p, sort) orelse return null;
+        return if (r.unresolved == 0) r.res else null;
+    }
+
+    pub fn resolvePath(c: *Crate, owner: Def, p: Place, begin: imports.Start, ns: defs.Namespace, first: ?defs.Res, discover: bool) !defs.Partial {
         try c.owners.put(c.work, p, c.ast(p.buffer).len(), owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
@@ -800,6 +822,9 @@ pub const Crate = struct {
             if (in_constant) .constant_local else .outer_local
         else
             .unresolved_path;
+        if (discover and code == .unresolved_path and !global and c.options.edition == .blaze2027 and ns != .macros and scope_id == c.scope(owner)) {
+            if (try discovery_mod.resolve(c, scope_id, seg, ns, p, null)) |r| return r;
+        }
         if (code == .unresolved_path and seg.len > 1 and ns != .macros) {
             const lost = c.absent(scope_id, seg, begin);
             if (lost.unstable) {
@@ -1036,6 +1061,10 @@ pub fn build(a: A, o: Options) !Crate {
     files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
     var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
     c.table.prelude = o.prelude;
+    if (o.edition == .blaze2027) {
+        c.discovery = try a.create(discovery_mod.Cache);
+        c.discovery.?.* = .{};
+    }
     for (o.deps) |dep| {
         const other = dep.crate;
         try c.know(other);
