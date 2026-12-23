@@ -1,6 +1,6 @@
 //! Diagnostics for people, in rustc's layout: what is wrong first, then what was not checked and why.
 const std = @import("std");
-const Rows = @import("../cli/repl_rows.zig").Rows;
+const Rows = @import("rows.zig").Rows;
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
 const files = @import("files.zig");

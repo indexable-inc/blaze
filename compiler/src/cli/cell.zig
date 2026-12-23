@@ -253,7 +253,7 @@ test "repl passes a bounded answer through confined stdin to a quoted query" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rows: @import("repl_rows.zig").Rows = .{ .a = a };
+    var rows: @import("../project/rows.zig").Rows = .{ .a = a };
     for ([_]S{ "E0308", "E0507" }) |code| try rows.add(.{ .crate = "demo", .file = "lib.rs", .line = 4, .code = code, .message = "example" });
     const req = (try project.parse(a, "project.check().where(.code == \"E0507\")")).?;
     const dir = try prepare(a, t.io, try req.expression(a), true);

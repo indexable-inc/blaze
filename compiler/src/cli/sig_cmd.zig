@@ -64,7 +64,7 @@ fn execute(a: A, io: std.Io, o: Options, out: *W, err: *W) !u8 {
 const output = @import("sig_print.zig");
 const Record = output.Record;
 
-const Rows = @import("repl_rows.zig").Rows;
+const Rows = @import("../project/rows.zig").Rows;
 
 pub fn collect(a: A, io: std.Io, path: S, err: *W, rows: *Rows) !u8 {
     return commands.inspect(a, io, ".", null, err, Request{ .o = .{ .path = path }, .out = err, .rows = rows });

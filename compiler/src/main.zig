@@ -92,7 +92,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         if (eq(arg, "--json")) break true;
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
-    var rows: @import("cli/repl_rows.zig").Rows = .{ .a = a, .count_only = true };
+    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
         const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows);

@@ -33,7 +33,6 @@ comptime {
     _ = @import("cli/repl_cmd.zig");
     _ = @import("cli/repl_input.zig");
     _ = @import("cli/repl_project.zig");
-    _ = @import("cli/repl_rows.zig");
     _ = @import("cli/repl_session.zig");
     _ = @import("cli/repl_store.zig");
     _ = @import("cli/self_cmd.zig");
@@ -146,6 +145,7 @@ comptime {
     _ = @import("project/program_image.zig");
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
+    _ = @import("project/rows.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
