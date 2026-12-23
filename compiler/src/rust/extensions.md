@@ -42,7 +42,6 @@ applicable stages work and link the exact Zig test name to its file.
 | Default arguments | `opts: { a: bool = false }`, `f({ .. })` | pending | — |
 | Views | `&self.{a}` | pending | — |
 | Unique references | `&uniq T` | pending | — |
-| Handles | `#![blaze::handles]`, `#[lang = "blaze_handle"]` | pending | — |
 | Implied bounds | `fn total<I>(it: Wrapper<I>) -> I::Item` in `blaze-2027` or with `#![feature(blaze_implied_bounds)]` | pending | [rust.items implied bounds follow the edition of the header](tests/solve.zig) |
 | Anonymous parameters | `fn len(pool: &Pool<_, _>)`, `impl Block<_>` for type or const arguments in `blaze-2027` or with `#![feature(blaze_anon_params)]` | pending | [rust.body anonymous parameters are independent and inferred at the call](tests/solve.zig) |
 | Constant predicates | `where const { COND }` | pending | — |

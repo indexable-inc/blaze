@@ -110,7 +110,6 @@ pub const Feature = enum {
     /// The 2026.11 workspace still calls macros from Rust dependencies.
     no_user_macros,
     scoped_impls,
-    handles,
     implied_bounds,
     anonymous_params,
     early_drop,
@@ -125,7 +124,7 @@ pub const Feature = enum {
 pub fn enabled(feature: Feature, ed: Edition) bool {
     return switch (feature) {
         .unions, .pattern_types, .arbitrary_ints, .using_params, .with_bindings, .named_impls, .via, .records, .named_args, .views, .uniq, .const_predicates, .const_exprs, .sealed, .specialization, .pipes, .postfix_match, .effects, .reflection, .contracts, .linear => true,
-        .macro_extensions, .scoped_impls, .handles, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow, .const_closures => ed.isBlaze(),
+        .macro_extensions, .scoped_impls, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow, .const_closures => ed.isBlaze(),
         .gen_keyword => ed == .rust2024 or ed.isBlaze(),
         .modes, .no_user_macros => ed == .blaze2027,
     };
