@@ -14,6 +14,7 @@ gone.
 dev versus                          # everything; fetches the pinned release of Blood once
 dev versus cli-bwc packages         # some suites
 dev versus --blaze EXE --tsv FILE   # another compiler, and every number behind the table
+dev versus --blaze EXE --runs 1     # a quick round for a new compiler. Nothing counts as won in it.
 ```
 
 Apple silicon only. The exit code is 0 when every workload was measured and won, so it is 1 today.
@@ -37,7 +38,7 @@ loop made for speed, and nothing in a program or a package may know the input of
 ## How it is measured
 
 - Both sides must give the same output and exit code at each of three sizes before anything counts.
-- Five or more runs of each side, alternating. The median of each counter by itself.
+- Five runs of each side, alternating, before anything counts as won. The median of each counter by itself.
 - Cycles, instructions and peak memory are those that the system counts for the process. The sandbox that confines both
   programs starts before the counters.
 - **Too little work** is a failure: each side must spend 20 times the cycles of starting, measured with the least valid
