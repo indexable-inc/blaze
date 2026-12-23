@@ -99,6 +99,11 @@ fn narrow<T, U: TryFrom<T, Error = core::num::TryFromIntError>>(
     }
 }
 
+/// An object can contain names forbidden on the host. Never use this for checkout.
+pub(crate) fn object_entry(name: &[u8], _mode: u32) -> bool {
+    !name.is_empty() && !name.contains(&0) && !name.contains(&b'/')
+}
+
 /// Keep raw byte names portable across Git trees and checkout hosts.
 pub(crate) fn valid_git_component(name: &[u8]) -> bool {
     !name.is_empty()
