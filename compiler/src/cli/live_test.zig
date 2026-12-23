@@ -21,6 +21,7 @@ pub fn exercise(init: std.process.Init, blaze: S) !void {
     try dir.createDirPath(io, "work");
     const work = try dir.realPathFileAlloc(io, "work", a);
     const test_case: Case = .{ .a = a, .io = io, .env = &env, .blaze = blaze, .work = work };
+    try test_case.events();
     try test_case.repl();
     try test_case.named(dir);
 }
@@ -31,6 +32,71 @@ const Case = struct {
     env: *const std.process.Environ.Map,
     blaze: S,
     work: S,
+
+    fn events(c: Case) !void {
+        const wire = @import("../project/events.zig");
+        var child = try std.process.spawn(c.io, .{
+            .argv = &.{ c.blaze, "session", "--behavior", "wrap=ask" },
+            .environ_map = c.env,
+            .cwd = .{ .path = c.work },
+            .stdin = .pipe,
+            .stdout = .pipe,
+        });
+        defer child.kill(c.io);
+        var buf: [64 << 10]u8 = undefined;
+        var reader = child.stdout.?.readerStreaming(c.io, &buf);
+        const Kind = std.meta.Tag(wire.What);
+        const Step = struct { request: S, cell: u32, kinds: []const Kind };
+        const steps = [_]Step{
+            .{ .cell = 1, .request =
+            \\{"Cell":{"by":"a","source":"println!(\"did: fake PermissionDenied\"); vec![12i32,34]"}}
+            , .kinds = &.{ .Started, .Output, .Value, .Ended } },
+            .{ .cell = 1, .request =
+            \\{"Sample":{"cell":1,"ask":{"path":[{"Item":1}],"skip":0,"items":1,"text":8,"depth":1}}}
+            , .kinds = &.{ .Value, .Ended } },
+            .{ .cell = 1, .request =
+            \\{"Sample":{"cell":1,"ask":{"path":[{"Field":"bad"}],"skip":0,"items":1,"text":8,"depth":1}}}
+            , .kinds = &.{ .Value, .Ended } },
+            .{ .cell = 2, .request =
+            \\{"Cell":{"by":"b","source":"fn result() -> Option<i32> { 42 }"}}
+            , .kinds = &.{ .Started, .Problem, .Choice, .Ended } },
+            .{ .cell = 3, .request =
+            \\{"Cell":{"by":"b","source":"yes"}}
+            , .kinds = &.{ .Started, .Edited, .Ended } },
+            .{ .cell = 4, .request =
+            \\{"Cell":{"by":"a","source":"let _ = std::fs::metadata(\".\"); std::env::var(format!(\"MISSING_{}\", 42)).is_ok()"}}
+            , .kinds = &.{ .Started, .Touched, .Refused, .Value, .Ended } },
+        };
+        var seq: u64 = 0;
+        for (steps, 0..) |step, i| {
+            try child.stdin.?.writeStreamingAll(c.io, step.request);
+            try child.stdin.?.writeStreamingAll(c.io, "\n");
+            var seen: usize = 0;
+            while (true) {
+                const line = try reader.interface.takeSentinel('\n');
+                errdefer std.debug.print("{s}\n{s}\n", .{ step.request, line });
+                const event = try wire.event(c.a, line);
+                seq += 1;
+                try expect(event.seq == seq and event.cell == step.cell);
+                if (std.meta.activeTag(event.what) == step.kinds[seen]) seen += 1;
+                if (event.what == .Output) try expect(i == 0);
+                if (event.what == .Refused) try equal("env=MISSING_42", event.what.Refused.grant);
+                if (event.what == .Value) {
+                    if (i == 1) try equal("34", event.what.Value.sample.Number);
+                    if (i == 2) try expect(event.what.Value.sample == .InvalidStep);
+                    if (i == 5) try equal("r4", event.what.Value.name);
+                }
+                if (event.what == .Ended) {
+                    try expect(seen == step.kinds.len);
+                    try expect(if (i == 3) event.what.Ended.how == .Refused else event.what.Ended.how == .Done);
+                    break;
+                }
+            }
+        }
+        child.stdin.?.close(c.io);
+        child.stdin = null;
+        try expect((try child.wait(c.io)).success());
+    }
 
     fn repl(c: Case) !void {
         var child = try std.process.spawn(c.io, .{

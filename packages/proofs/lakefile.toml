@@ -18,10 +18,10 @@ name = "BlazeCore"
 srcDir = "../core/lean"
 globs = ["BlazeCore.+"]
 
-# blaze-std's proofs, beside its `src/`.
+# blaze-runtime's proofs, beside its `src/`.
 [[lean_lib]]
 name = "BlazeStd"
-srcDir = "../bstd/lean"
+srcDir = "../runtime/lean"
 globs = ["BlazeStd.+"]
 
 # Machine-checked Safe-Rust core extension proofs (partial-borrow views, lexical regions,

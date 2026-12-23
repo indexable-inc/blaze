@@ -80,6 +80,9 @@ pub const CastKind = enum {
     dyn_star,
     /// Between `T` and `T via W`: the same value, so its loans go with it.
     witness,
+    /// From a borrow of a value to a borrow of one of its members, whichever the loop is at. The generic function is
+    /// checked with it, and an instance has the field itself.
+    member,
 };
 pub const Aggregate = union(enum) {
     array: ty.Ty,

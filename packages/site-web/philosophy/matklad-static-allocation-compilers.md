@@ -17,9 +17,9 @@ arena that only grows, and the work on one chunk uses a fixed amount of memory. 
 indexes instead of pointers, so they are easy to write to disk. The author offers it as an idea to
 try.
 
-Blaze aims to reset each worker's frame after every item and keep the results as records ([parallel](../../../compiler/src/rust/parallel.md),
-[memory](../../mem/src/lib.rs)).
+Blaze aims to reset each worker's frame after every item and keep the results as records ([parallel](/compiler/src/rust/parallel.md),
+[memory](/packages/mem/src/lib.bl)).
 
 Blaze does not fix the scratch size at startup, as TigerBeetle would. A frame may grow, and a
 refused allocation fails that one job with a typed error
-([bounds](../../mem/bounds-have-parents.md)).
+([bounds](/packages/mem/bounds-have-parents.md)).

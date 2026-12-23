@@ -16,7 +16,7 @@ An edit must not wait for analysis that is already running. The server can copy 
 the old work, or keep a finished snapshot beside a pending syntax tree and combine them. The author
 likes the last for Zig, and accepts that answers are sometimes stale or missing.
 
-Blaze has the same shape in [memory](../../mem/src/lib.rs): the next revision is built while
+Blaze has the same shape in [memory](/packages/mem/src/lib.bl): the next revision is built while
 readers keep the current one, and the old one is freed when nobody holds it.
 
 Blaze does not accept a quietly stale answer. An agent acts on what it is told and does not look

@@ -1,5 +1,6 @@
 # Build output, at the top only: a `target*/` below it is source.
 /target*/
+/packages/*/target/
 .blaze/
 .wrangler/
 

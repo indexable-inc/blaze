@@ -37,5 +37,13 @@ fixture name after the compiler paths to restrict the verdict to that workload.
   XOR with the input word before summing. This excludes CRC calculation and compression.
 - `regex` sums ASCII word characters across all 128 byte values. Blood's Unicode
   predicate and Blaze's byte predicate agree in this domain.
-- `vt` sums private-use code points over 32 sweeps of U+0000 through U+10FFFF.
+- `vt` sums private-use code points over 32 sweeps of U+0000 through U+10FFFF. Both sides extract the predicate alone. Blood 0.0.19 lacks the zstd interface used elsewhere by the terminal.
   The runner stages the VT package's `ui.tokens` dependency from the same checkout.
+- `arrow` sums one-based valid row indices for 121–128 row batches with the
+  same 16 bitmap bytes. Both drivers use the original LSB-first readers
+  extracted from Arrow and arrow-ipc. No IPC or array construction is timed.
+- `binfmt` rounds 16-bit file offsets up to powers of two from 1 through 32768.
+  Inputs stay within the domain where both APIs return the same result.
+- `xz` computes the CRC-32 of empty input, `a`, `abc` and `123456789`.
+  This measures short checksums, including a full eight-byte group and tail,
+  using the XZ and DEFLATE implementations.

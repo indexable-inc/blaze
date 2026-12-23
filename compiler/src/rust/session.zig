@@ -34,7 +34,7 @@ fn ask(s: *Session, lanes: u32) !Database {
     }
     if (s.global == null) {
         const g = try s.a.create(Global);
-        if (s.base) |b| try g.initAbove(s.a, b.types.global, b.crates.len) else try g.init(s.a);
+        if (s.base) |b| try g.initAbove(s.a, b.types.global, b.offsets.len) else try g.init(s.a);
         if (s.common) |c| {
             g.insert(&c.of.words, &c.own);
         }

@@ -16,6 +16,7 @@ const help =
     \\project.check().where(.code == "E0507")
     \\project.check().fix()  project.fix("job.rs:12", "a")
     \\project.build()  project.test()  project.sig("path")
+    \\call PACKAGE.FUNCTION [arguments]
     \\:help  :sig PATH  :quit
     \\
 ;
@@ -80,21 +81,7 @@ pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
     return 2;
 }
 
-pub fn emit(result: engine.Result, json: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
-    if (json) {
-        try std.json.Stringify.value(.{
-            .status = result.status,
-            .did = result.did,
-            .output = result.output,
-            .diagnostics = result.diagnostics_text,
-        }, .{}, out);
-        try out.writeByte('\n');
-    } else {
-        try out.writeAll(result.output);
-        try err.writeAll(result.diagnostics_text);
-    }
-    return result.status;
-}
+pub const emit = @import("render.zig").emit;
 
 pub fn directive(a: A, io: Io, session: *Session, line: S, json: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
     try session.forget(a);
@@ -234,7 +221,7 @@ test "repl JSON reports edits separately and omits private session data" {
         status: u8,
         output: S,
         diagnostics: S,
-        did: []const behavior.Did,
+        did: []const struct { name: S, edit: S },
     }, a, out.written(), .{});
     try t.expectEqualStrings("42\n", reply.output);
     try t.expectEqualStrings("question", reply.did[0].name);

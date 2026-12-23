@@ -38,7 +38,7 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-sim.workspace = true
 # What `fold` is a port of: `fold_is_foldhash` holds it to this, and `hash_cost` measures its
 # random-seeded form.
-foldhash.workspace = true
+foldhash = { package = "blaze-foldhash", path = "../foldhash" }
 
 [lints]
 workspace = true

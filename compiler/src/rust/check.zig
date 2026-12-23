@@ -51,6 +51,8 @@ pub const Edit = struct {
 };
 
 pub const Fix = struct {
+    leaves: u32 = 0,
+    adds: u32 = 0,
     producer: enum { imports, question, wrap, borrow, clone, other } = .other,
     name: S,
     kind: enum { sure, choice },
@@ -125,7 +127,7 @@ pub const Depth = enum {
 
 /// One function, constant or static, from its tree to moves and borrows. `a` holds only scratch and the answer.
 pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def, depth: Depth, cost: *Cost) !Outcome {
-    const edition = q.db.crates[d.crate].options.edition;
+    const edition = q.db.crates.inReuseKey()[d.crate].options.edition;
     const start = now();
     const meter = Meter.start(.thread);
     const prior = q.faults.items.len;
@@ -268,7 +270,7 @@ const Lane = struct {
 
     fn refuse(l: *Lane, d: Def, err: anyerror) A.Error!void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const c = l.q.db.crates[d.crate];
+        const c = l.q.db.crates.forReport(d.crate);
         const at: Site = .{ .crate = c, .place = c.column(d, .place) };
         try l.queries();
         // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
@@ -281,7 +283,7 @@ const Lane = struct {
     fn queries(l: *Lane) A.Error!void {
         for (l.q.faults.items[l.taken..]) |f| {
             if (@import("items/error_set.zig").told(f)) continue;
-            const c = l.q.db.crates[f.def.crate];
+            const c = l.q.db.crates.forReport(f.def.crate);
             var place = c.column(f.def, .place);
             if (f.node != .none) place.node = f.node;
             try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = place } });
@@ -292,7 +294,7 @@ const Lane = struct {
     /// A change to what a caller sees is always a choice. The project retries it.
     fn endFix(l: *Lane, d: Def, failure: S) ![]const Fix {
         const q = &l.q;
-        const c = q.db.crates[d.crate];
+        const c = q.db.crates.forReport(d.crate);
         const place = c.column(d, .place);
         if (c.view(place.buffer).tokens.origin != .file) return &.{};
         const node = q.node(d);
@@ -319,8 +321,8 @@ const Lane = struct {
     }
 
     fn body(l: *Lane, d: Def) !void {
-        const c = l.q.db.crates[d.crate];
-        l.q.current = c.options.id;
+        const c = l.q.db.crates.forReport(d.crate);
+        l.q.current = d.owner();
         _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         var cost: Cost = .{};
         defer {
@@ -339,8 +341,8 @@ const Lane = struct {
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
                     .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
                     .implied_by = if (f.implied_by == Def.none) null else .{
-                        .crate = l.q.db.crates[f.implied_by.crate],
-                        .place = l.q.db.crates[f.implied_by.crate].column(f.implied_by, .place),
+                        .crate = l.q.db.crates.forReport(f.implied_by.crate),
+                        .place = l.q.db.crates.forReport(f.implied_by.crate).column(f.implied_by, .place),
                     },
                     .left = f.left,
                     .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
@@ -491,7 +493,7 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, repo
     var rest: std.ArrayList(u32) = .empty;
     for (db.definitions[lower..], 0..) |d, i| {
         if (d == Def.none) continue;
-        const has = hasBody(db.crates[d.crate], d, db.crates[d.crate].row(d).kind);
+        const has = hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].row(d).kind);
         out.bodies += @intFromBool(has);
         for ([_]reads.Ask{ .answer, .rule, .body }) |ask| {
             const what = i * 4 + @backingInt(ask);
@@ -505,7 +507,7 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, repo
 
 fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth, pause: ?Pause) !Report {
     var out: std.ArrayList(Fault) = .empty;
-    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
+    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.offsets.len);
     @memset(states, .{});
     var targets: std.ArrayList(Def) = .empty;
     var all: std.ArrayList(Def) = .empty;
@@ -582,11 +584,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     if (edit) |e| {
         known = e.base.below;
         own = e.base.bodies;
-        for (e.added) |d| own += @intFromBool(hasBody(db.crates[d.crate], d, db.crates[d.crate].column(d, .kind)));
-        for (e.gone) |d| own -= @intFromBool(hasBody(db.crates[d.crate], d, db.crates[d.crate].column(d, .kind)));
+        for (e.added) |d| own += @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
+        for (e.gone) |d| own -= @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
         total = known + own;
     } else if (all.items.len == 0 and (past == null or past.?.also == null)) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
-    const refused = try a.alloc(std.atomic.Value(bool), db.crates.len);
+    const refused = try a.alloc(std.atomic.Value(bool), db.offsets.len);
     @memset(refused, .init(false));
     // What is missing in a crate that is not open could be the reason for anything.
     const all_open = for (states) |state| {
@@ -644,7 +646,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             var some: std.ArrayList(Def) = .empty;
             for (list.*) |d| if (states[d.crate].open) try some.append(a, d);
             for (e.added) |d| {
-                const c = db.crates[d.crate];
+                const c = db.crates.unkept[d.crate];
                 if (states[d.crate].open and (ask != .body or hasBody(c, d, c.column(d, .kind)))) try some.append(a, d);
             }
             list.* = some.items;

@@ -43,7 +43,7 @@ expression from stdin.
 Sessions live under `~/.blaze/repl`. Names have 1–64 ASCII letters, digits, underscores or hyphens, are case
 sensitive. Close one writer before opening another.
 
-On Apple silicon macOS the REPL, named eval and MCP use a live host when the sandbox permits it.
+On Apple silicon macOS the REPL, eval and MCP use a live host when the sandbox permits it.
 This integration awaits runtime testing. Keep the same compiler, directory, grants and granted environment
 when reopening a name. A named host exits after 30 idle minutes. Its values and items are then gone.
 Behavior settings remain on disk.
@@ -58,9 +58,10 @@ undo()
 v.len()
 ```
 
-The last expression gives `1`. A stored expression result has the name `rN`, counting successful code cells
-from one. Undo frees that number. A borrowed temporary can only be printed, and a display that consumes
-a query leaves `()`. Bind a query before displaying it to keep it.
+The last expression gives `1`. A stored expression result has the name `rN`, where N counts submitted cells
+from one. Failed cells and undo leave gaps. A borrowed temporary has only its initial sample.
+Describing a query leaves it unevaluated. Use `.run()?` for its rows.
+The [session pipe](session.md) lets a reader ask for a different part of a stored value.
 
 A panic or a stopped cell leaves the previous values intact. `undo()` restores one of the last eight
 states per call. Neither reverses effects outside the process, such as a file write.
@@ -124,6 +125,7 @@ An ordinary cell can read the current directory. It cannot write, use the networ
 Tests launched by `project.test` inherit the environment. A cell can read up
 to 1 MiB of project rows. Input is limited to 1 MiB per cell and captured
 output to 64 MiB.
+Live cells name the grant for a missing variable when the standard library looks it up.
 
 ## Give it to an agent
 
@@ -146,6 +148,7 @@ Each server has a session of its own in memory, which ends with the server.
 Name one with `blaze mcp --session dev` to keep it. No other process can open
 that session while the server runs.
 
+In live sessions, lines from program output and values start with `| `.
 A failed cell returns `isError`. The server keeps the first 24 KiB and last
 8 KiB of long answers and reports how much it omitted.
 

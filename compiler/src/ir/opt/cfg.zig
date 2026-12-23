@@ -143,7 +143,7 @@ pub fn simplifyTracked(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
     _ = walk(f, terms, ids);
     if (trace != null) @memset(values, NONE);
 
-    var out: Function = .{ .name = f.name, .attrs = f.attrs, .param_noalias_mask = f.param_noalias_mask, .param_types = f.param_types, .param_count = f.param_count, .ret_type = f.ret_type, .convention = f.convention };
+    var out = f.emptyBody();
     errdefer out.deinit(a);
     try out.insts.ensureTotalCapacity(a, f.insts.len);
     var copies: std.ArrayListUnmanaged(u32) = .empty;

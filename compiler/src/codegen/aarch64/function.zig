@@ -104,12 +104,13 @@ pub fn compileFunction(
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
 
+    var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
+    defer machine.deinit(scratch);
+    if (mode == .native) selection.prepare(&machine, func);
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
     const locs = allocation.locs;
     const use_count = allocation.use_count;
     try arithmetic.prune(scratch, func, scalars, use_count);
-    var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
-    defer machine.deinit(scratch);
     const has_calls = allocation.has_calls;
     const vectors: []const u5 = if (mode == .native and !has_calls) try regalloc.vectorSlots(scratch, func, use_count) else &.{};
     const locals_base = allocation.locals_base;
@@ -142,14 +143,15 @@ pub fn compileFunction(
             i += 3;
         }
         if (mode == .native) selection.block(&machine, func, allocation, scalars, vectors, i, blk.inst_end);
+        var held: mir.VReg = .zero;
         while (i < blk.inst_end) : (i += 1) {
-            if (check.on) try marks.append(scratch, .{ .inst = i, .pos = @intCast(code.items.len) });
+            if (check.on and held == .zero) try marks.append(scratch, .{ .inst = i, .pos = @intCast(code.items.len) });
             const op = ops[i];
             const dst = locs[i];
             if (scalars.len != 0) switch (scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .abs => {
+                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .abs, .ror32 => {
                     try emit.emitScalar(allocator, code, func, locs[lhss[i]], dst, scalars[i]);
                     continue;
                 },
@@ -162,12 +164,8 @@ pub fn compileFunction(
                     continue;
                 },
                 .fp => {
-                    try arithmetic.emitFloat(allocator, code, func, mode, locs, i, inst, .zero);
-                    if (inst.fp.forward) {
-                        const held = mir.VReg.of(i);
-                        i += 1;
-                        try arithmetic.emitFloat(allocator, code, func, mode, locs, i, machine.get(i), held);
-                    }
+                    try arithmetic.emitFloat(allocator, code, func, mode, locs, i, inst, held);
+                    held = if (inst.fp.forward) mir.VReg.of(i) else .zero;
                     continue;
                 },
                 .folded => continue,
@@ -298,6 +296,7 @@ pub fn compileFunction(
                 .sub,
                 .mul,
                 .umulh,
+                .smulh,
                 .adds_c,
                 .subs_b,
                 .udiv,
@@ -514,6 +513,7 @@ pub fn compileFunction(
                 },
             }
         }
+        std.debug.assert(held == .zero);
     }
 
     try frame.finish(allocator, code, mode, &allocation, div_trap_patches.items, fuel_trap_patches.items, branch_patches.items, block_word_off);

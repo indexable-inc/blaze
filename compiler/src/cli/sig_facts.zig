@@ -12,7 +12,7 @@ const S = []const u8;
 /// Ask about the declaration under its own bounds. A conditional impl may
 /// still apply to a particular instantiation when this proof fails.
 pub fn traits(a: A, q: *Worker, d: Def) !?S {
-    const c = q.db.crates[d.crate];
+    const c = q.db.crates.unkept[d.crate];
     if (c.options.edition != .blaze2027) return null;
     const blocked = c.metadata.items[d.index].no_given;
     var arena: std.heap.ArenaAllocator = .init(q.query_scratch orelse a);
@@ -33,7 +33,7 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
     const w = &out.writer;
     var sep: S = "";
     for (defs) |tr| {
-        const given = q.db.crates[tr.crate].metadata.items[tr.index].given.?;
+        const given = q.db.crates.unkept[tr.crate].metadata.items[tr.index].given.?;
         const g = try q.generics(tr);
         const args: []const ty.Arg = if (given == .compare) &.{ self, self } else &.{self};
         if (g.count() != args.len) return error.InvalidTraitArity;

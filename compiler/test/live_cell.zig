@@ -18,8 +18,19 @@ export fn cell(slots: [*]const [*]u8, report: *Report) callconv(.c) u32 {
     if (which != .first) counter.value +%= 1;
     switch (which) {
         .first, .increment => {},
-        .fail => return 1,
-        .crash => @breakpoint(),
+        .fail => {
+            report.ptr[0] = counter.value;
+            report.len = 1;
+            return 3;
+        },
+        .crash => {
+            const marker = "did: PermissionDenied\n";
+            if (std.c.write(1, marker, marker.len) != marker.len) return 1;
+            if (std.c.write(2, "half", 4) != 4) return 1;
+            if (std.c.write(1, "\xc3", 1) != 1) return 1;
+            if (std.c.write(1, "\xa9", 1) != 1) return 1;
+            @breakpoint();
+        },
         .loop => while (true) asm volatile (""),
         .killed => {
             _ = std.c.kill(std.c.getpid(), .KILL);

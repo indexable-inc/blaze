@@ -116,7 +116,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         .const_u64 => return enc.movImmAuto(b, a, .rax, c.f.constValueAt(i)),
         .copy => return c.read(x.lhs, .rax),
         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .select, .gep => {},
-        .udiv, .sdiv, .urem, .umulh => if (c.strict) return error.UnsupportedOp,
+        .udiv, .sdiv, .urem, .umulh, .smulh => if (c.strict) return error.UnsupportedOp,
         else => return error.UnsupportedOp,
     }
     try c.read(x.lhs, .rax);
@@ -174,6 +174,10 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
                 try enc.imulReg64(b, a, .r10, .r11);
             }
             try enc.addReg64(b, a, .rax, .r10);
+        },
+        .smulh => {
+            try enc.imulWideReg64(b, a, .r10);
+            try enc.movReg64(b, a, .rax, .rdx);
         },
         .umulh => {
             if (x.ty == .u16) {

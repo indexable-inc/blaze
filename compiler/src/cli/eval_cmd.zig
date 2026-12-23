@@ -41,6 +41,7 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
     if (flags.session != null and line.len != 0 and line[0] == ':') return repl.directive(a, io, &session, line, flags.json, stdout, stderr);
     const stream = flags.session == null and !flags.json;
     const request: engine.Cell = .{
+        .runtime = if (flags.session == null and @import("live_runtime.zig").supported) &session.runtime else null,
         .text = expr,
         .options = cell.options,
         .stream_stdout = stream,

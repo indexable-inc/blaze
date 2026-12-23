@@ -53,7 +53,7 @@ fn checkOptions(args: []const Bytes) ?struct { of: Bytes, fresh: bool } {
 }
 
 fn catalogName(word: Bytes) bool {
-    if (eq(word, ".") or eq(word, "..") or std.mem.endsWith(u8, word, ".rs")) return false;
+    if (eq(word, ".") or eq(word, "..") or @import("rust/paths.zig").isSource(word)) return false;
     if (std.mem.findAny(u8, word, "/\\") != null) return false;
     if (word.len >= 2 and std.ascii.isAlphabetic(word[0]) and word[1] == ':') return false;
     return !std.mem.startsWith(u8, word, "github:") and !std.mem.startsWith(u8, word, "gh:");
@@ -79,7 +79,7 @@ const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
 const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
+const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
@@ -92,6 +92,7 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     return 0;
 }
 
+const from_cargo_usage = "blaze from-cargo [--compare] [DIR [PACKAGE...]]";
 const merge_usage = "blaze merge-driver BASE OURS THEIRS PATH";
 
 fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
@@ -105,9 +106,11 @@ fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
 
 /// One line a command, so that two branches can each add one.
 const protocol = @import("cli/session.zig");
-const help = protocol.help ++
+const cells = @import("cli/session_cmd.zig");
+const help = cells.help ++ protocol.help ++
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
     "blaze lock [DIR]\n" ++
+    from_cargo_usage ++ "\n" ++
     merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
     "  --explain FILE creates JSON Lines for a checker. --explain-only TEXT selects symbols containing TEXT.\n" ++
@@ -154,9 +157,12 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "session")) {
-        if (args.len == 0) return protocol.run(io, ci, stdout, question);
-        try stdout.writeAll(protocol.help);
-        return if (args.len == 1 and eq(args[0], "--help")) 0 else 1;
+        if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
+        if (args.len == 1 and eq(args[0], "--help")) {
+            try stdout.writeAll(cells.help ++ protocol.help);
+            return 0;
+        }
+        return cells.run(a, io, args);
     }
     if (eq(cmd, "check") or eq(cmd, "test") or eq(cmd, "world")) return question(a, io, ci, cmd, args, stdout, stderr, null);
 
@@ -165,6 +171,14 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         const dir = try std.Io.Dir.cwd().realPathFileAlloc(io, if (args.len == 0) "." else args[0], a);
         try @import("project/package.zig").lock(a, io, dir, stderr);
         return 0;
+    }
+    if (eq(cmd, "from-cargo")) {
+        const compare = args.len != 0 and eq(args[0], "--compare");
+        const given = args[@intFromBool(compare)..];
+        for (given) |arg| if (std.mem.startsWith(u8, arg, "-")) return diagnose("usage: " ++ from_cargo_usage, .{});
+        const dirs = try a.dupe(Bytes, if (given.len == 0) &.{"."} else given);
+        for (dirs) |*dir| dir.* = try std.Io.Dir.cwd().realPathFileAlloc(io, dir.*, a);
+        return @import("project/package.zig").fromCargo(a, io, dirs, compare, stdout);
     }
     if (eq(cmd, "explain")) return @import("cli/explain.zig").run(args, stdout);
     if (eq(cmd, "toolchain") or eq(cmd, "warm-toolchain")) return @import("cli/env_cmd.zig").toolchain(args, stdout);
@@ -184,6 +198,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);
     if (eq(cmd, "run")) {
+        if (try @import("cli/call.zig").shell(a, io, args, stderr)) |status| return status;
         const end = beforeArguments(args);
         var o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: " ++ run_usage, .{});
         const name = o.build.dir;
@@ -227,6 +242,56 @@ test "pkgs: reject unsupported options" {
     const a = arena.allocator();
     for ([_][]const Bytes{ &.{"--caps-default"}, &.{ "--caps-default", "none", "--caps-default", "clock" }, &.{ "--caps-default", "all", "ripgrep" } }) |args| {
         try t.expect(try commands.RunOptions.parse(a, args) == null);
+    }
+}
+
+test "pkgs: run and session call an unmarked function by its parameter types" {
+    @import("project/confined.zig").supported() catch return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='numbers'\nversion='1.0.0'\nedition='2024'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\#![feature(default_field_values)]
+        \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
+        \\pub struct Scale(u32);
+        \\impl std::str::FromStr for Scale {
+        \\    type Err = ();
+        \\    fn from_str(s: &str) -> Result<Self, ()> {
+        \\        s.strip_suffix('x').ok_or(())?.parse().map(Scale).map_err(|_| ())
+        \\    }
+        \\}
+        \\pub fn total(pair: Pair, scale: Scale) -> Result<u32, u32> {
+        \\    if scale.0 == 0 { return Err(pair.x); }
+        \\    Ok((pair.x + pair.y) * scale.0)
+        \\}
+        \\pub fn callback(f: fn()) { f() }
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const call = @import("cli/call.zig");
+    const target = try std.mem.concat(a, u8, &.{ dir, ".total" });
+    var err: std.Io.Writer.Allocating = .init(a);
+    try t.expectEqual(@as(?u8, 2), try call.shell(a, t.io, &.{ try std.mem.concat(a, u8, &.{ dir, ".totla" }), "--x", "1" }, &err.writer));
+    try t.expect(std.mem.find(u8, err.written(), "total") != null);
+    try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer));
+    const Case = struct { input: Bytes, status: u8, contains: Bytes };
+    for ([_]Case{
+        .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "Ok(18)" },
+        .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "Ok(27)" },
+        .{ .input = ".total --x 2", .status = 2, .contains = "scale" },
+        .{ .input = ".total --x bad --scale 3x", .status = 2, .contains = "u32" },
+        .{ .input = ".callback --unknown", .status = 2, .contains = "from code" },
+    }) |case| {
+        const text = try std.mem.concat(a, u8, &.{ "call ", dir, case.input });
+        const result = try @import("cli/cell.zig").evaluate(a, t.io, .{ .options = .{ .build = .{} }, .text = text });
+        errdefer std.debug.print("{s}{s}", .{ result.diagnostics_text, result.output });
+        try t.expectEqual(case.status, result.status);
+        try t.expect(std.mem.find(u8, if (case.status == 0) result.output else result.diagnostics_text, case.contains) != null);
     }
 }
 

@@ -33,6 +33,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
 
 fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, module_opt: ?*const Module, hot_cold_layout: bool, trace: anytype) !OptStats {
     const tracing = @TypeOf(trace) != void;
+    if (tracing) try trace.record(func, "untracked");
     const release = level == .release;
     var stats: OptStats = .{};
     const orig_n = func.insts.len;
@@ -120,9 +121,13 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
             if (op.accessWidth() == 0 or ops[ptr] != .gep) continue;
             scalar.address(@intCast(i), if (op.isStore()) &auxs[i] else &rhss[i]);
         };
+        if (tracing and has_gep) try trace.record(func, "address");
         EscapeScan.direct(func, local);
     }
-    if (release and has_store) _ = @import("dse.zig").run(func, local);
+    if (release and has_store) {
+        const changed = @import("dse.zig").run(func, local);
+        if (tracing and changed) try trace.record(func, "dse");
+    }
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
 
@@ -186,6 +191,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .sub,
                 .mul,
                 .umulh,
+                .smulh,
                 .adds_c,
                 .subs_b,
                 .udiv,

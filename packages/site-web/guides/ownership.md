@@ -94,4 +94,4 @@ Use `blaze sig PATH` to inspect the inferred Rust references and lifetimes.
 | E0382 at `read(x)` after `keep(move x)` | Read the value before giving it away. |
 | E0594 in `fn reset(x: X)` | Change the parameter to `mut x: X` and pass `mut x` at the call. |
 
-The [paired programs](../../../compiler/src/rust/tests/ownership.zig) run the Blaze form next to the Rust one.
+The [paired programs](/compiler/src/rust/tests/ownership.zig) run the Blaze form next to the Rust one.

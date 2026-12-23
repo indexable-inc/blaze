@@ -465,6 +465,7 @@ const Graph = struct {
                 .copy,
                 .nop,
                 .umulh,
+                .smulh,
                 .adds_c,
                 .subs_b,
                 .call_indirect,

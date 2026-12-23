@@ -23,7 +23,7 @@ Each goal keeps its own test results.
 
 ## Ask one process about several packages
 
-Use the `blaze session` protocol in `blaze --help`. Start in the directory
+Use the [`blaze session` protocol](session.md). Start in the directory
 where you would run the commands. Drain the process's stderr separately
 for crashes and optional `BLAZE_TIMES` traces. An invalid request can return
 status 1 with a null id. Discard incomplete replies and treat unanswered
@@ -80,4 +80,4 @@ for access grants and [the REPL](repl.md) for interactive queries.
 ## Choose an edition
 
 Stay on a Rust edition if the package relies on macros. To try the experimental
-[Blaze language](../../../compiler/design/the-language.md), set `edition = "blaze-2027"` under `[package]`.
+[Blaze language](/compiler/design/the-language.md), set `edition = "blaze-2027"` under `[package]`.

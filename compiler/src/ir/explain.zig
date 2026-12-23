@@ -351,7 +351,7 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
             if (dst == ssa.NONE) {
                 if (!cfg and op.isSideEffecting()) {
                     try comma(w, first);
-                    try json(w, .{ x.id(i), null, .{ "unknown", "memory" } });
+                    try json(w, .{ x.id(i), null, .{ "unknown", if (op == .call) "effects" else "memory" } });
                 }
                 continue;
             }

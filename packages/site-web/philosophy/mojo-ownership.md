@@ -19,7 +19,7 @@ returns a reference or a type holds one.
 
 This shows a shipped language where the signature decides and the call stays plain, as the
 [philosophy](philosophy.md#2-rust-always-works-and-blaze-is-its-own-language) describes. Blaze
-also plans [early drop](../../../compiler/src/rust/flow/early-drop.md), but only for values that merely free memory.
+also plans [early drop](/compiler/src/rust/flow/early-drop.md), but only for values that merely free memory.
 
 Mojo destroys guards after the last use too. Blaze keeps those to the end of the scope, because Rust
 readers and Rust crates expect a lock to be held there. Mojo's strings copy when written to, a

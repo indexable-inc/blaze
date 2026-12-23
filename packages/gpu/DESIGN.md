@@ -2,8 +2,8 @@
 
 ## Today
 
-Connect the kernel types in `packages/gpu/src/lib.rs` and the verifier in
-`packages/gpu-emit/src/verify.rs` to the native compiler.
+Connect the kernel types in `packages/gpu/src/lib.bl` and the verifier in
+`packages/gpu-emit/src/verify.bl` to the native compiler.
 
 Collect device code from each kernel entry instantiated by the host. Share types
 and generic arguments across the boundary. One descriptor carries the entry name,
@@ -26,5 +26,5 @@ Compare a tiled integer matrix product on CPU and Metal. Instantiate one
 generic kernel at two types on CUDA. Check that a device fault reaches the host
 with its entry name and source location.
 
-Use the same collector for [shaders](../gpu-emit/shaders.md), [ray tracing](raytracing.md)
-and [differentiation](../algebra/autodiff.md).
+Use the same collector for [shaders](/packages/gpu-emit/shaders.md), [ray tracing](raytracing.md)
+and [differentiation](/packages/algebra/autodiff.md).

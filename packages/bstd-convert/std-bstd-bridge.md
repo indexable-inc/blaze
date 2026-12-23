@@ -2,11 +2,12 @@
 
 ## Today
 
-Use the [conversion catalog](src/catalog.rs)
-and [allocator bridge](../bstd/src/bridge.rs) as the starting
-point for a checked migration. As [bstd splits](../bstd/packages.md), point each
+Use the [conversion catalog](/packages/bstd-convert/src/catalog.bl)
+and [allocator bridge](/packages/own/src/bridge.bl) as the starting
+point for a checked migration. As [bstd splits](/packages/bstd/packages.md), point each
 mapping at the package that owns the algorithm. Keep a single implementation
-for both editions.
+for both editions. The adapter types require the `std` feature of `blaze-own`.
+Use [`blaze_runtime::mem::scratch_frame`](/packages/runtime/src/mem.bl) for a bounded frame.
 
 ## Order of changes
 

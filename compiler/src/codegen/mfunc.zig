@@ -1,5 +1,5 @@
-//! Selected operations retain SSA positions for the allocation proof. One
-//! block is live at a time. Only selected rows need operand writes.
+//! Function-wide SSA positions survive physical allocation and its proof.
+//! Only selected rows need operand writes.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 
@@ -47,7 +47,7 @@ pub const Float = packed struct(u8) {
     op: enum(u3) { add, sub, mul, div, neg, sqrt },
     bank: enum(u1) { s, d },
     forward: bool = false,
-    _: u3 = 0,
+    distance: u3 = 0, // possible same-bank consumer in this block
 };
 
 // v16..v31 are promoted stack slots. Zero asks the emitter for a
@@ -76,13 +76,11 @@ const Rows = std.MultiArrayList(Inst);
 
 pub const MFunc = struct {
     rows: Rows.Slice = .empty,
-    base: u32 = 0,
 
     pub fn init(a: std.mem.Allocator, blocks: []const ssa.BlockInfo) !MFunc {
-        var largest: u32 = 0;
-        for (blocks) |b| largest = @max(largest, b.inst_end - b.inst_start);
+        const count = if (blocks.len == 0) 0 else blocks[blocks.len - 1].inst_end;
         var rows: Rows = .empty;
-        try rows.setCapacity(a, largest);
+        try rows.setCapacity(a, count);
         return .{ .rows = rows.slice() };
     }
 
@@ -91,22 +89,20 @@ pub const MFunc = struct {
     }
 
     pub fn begin(m: *MFunc, first: u32, end: u32) void {
-        m.base = first;
-        std.debug.assert(end - first <= m.rows.capacity);
-        m.rows.len = end - first;
-        @memset(m.rows.items(.op), .expand);
+        m.rows.len = m.rows.capacity;
+        @memset(m.rows.items(.op)[first..end], .expand);
     }
 
     pub fn op(m: *const MFunc, i: u32) Op {
-        return m.rows.items(.op)[i - m.base];
+        return m.rows.items(.op)[i];
     }
 
     pub fn set(m: *MFunc, i: u32, inst: Inst) void {
-        m.rows.set(i - m.base, inst);
+        m.rows.set(i, inst);
     }
 
     pub fn get(m: *const MFunc, i: u32) Inst {
         if (m.rows.len == 0 or m.op(i) == .expand) return .{ .op = .expand };
-        return m.rows.get(i - m.base);
+        return m.rows.get(i);
     }
 };

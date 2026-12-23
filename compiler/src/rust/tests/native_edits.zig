@@ -2,7 +2,7 @@
 const std = @import("std");
 const t = std.testing;
 const mono = @import("../mono/mod.zig");
-const native = @import("../mono/native.zig");
+const native = @import("../../codegen/native.zig");
 const executable = @import("../../codegen/executable.zig");
 const A = std.mem.Allocator;
 const S = []const u8;

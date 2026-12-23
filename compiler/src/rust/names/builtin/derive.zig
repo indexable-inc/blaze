@@ -586,33 +586,33 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         fn read(a: std.mem.Allocator, file: Str) !Str {
             var out: Bytes = .empty;
             if (!std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
-                \\#[lang="sized"] trait Size {}
-                \\#[lang="unsize"] trait Widen<T:?Size> {}
-                \\#[lang="coerce_pointee_validated"] trait Validated {}
-                \\#[lang="dispatch_from_dyn"] trait Dispatch<T> {}
-                \\#[lang="coerce_unsized"] trait Coerce<T> {}
-                \\#[lang="From"] trait Convert<T> { #[lang="from"] fn make(x:T)->Self; }
-                \\#[lang="reborrow"] trait Again {}
-                \\#[lang="coerce_shared"] trait Share<T> {}
-                \\#[lang="const_param_ty"] trait Const {}
-                \\#[lang="structural_peq"] trait Structural {}
-                \\#[lang="Ordering"] enum Order { Smaller, Equal, Larger }
-                \\#[lang="Option"] enum Maybe<T> { No, Yes(T) }
-                \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(x:&Self)->Self;}
-                \\#[rustc_diagnostic_item="Copy"] trait Bits {}
-                \\#[rustc_diagnostic_item="PartialEq"] trait Same {fn eq(x:&Self,y:&Self)->bool;}
-                \\#[rustc_diagnostic_item="Eq"] trait Total {#[rustc_diagnostic_item="assert_receiver_is_total_eq"] fn check(x:&Self);}
-                \\#[rustc_diagnostic_item="Default"] trait Init {fn init()->Self;}
-                \\#[rustc_diagnostic_item="Ord"] trait Compare {fn cmp(x:&Self,y:&Self)->Order;}
-                \\#[rustc_diagnostic_item="PartialOrd"] trait Partial {fn cmp(x:&Self,y:&Self)->Maybe<Order>;}
-                \\trait State {}
-                \\#[rustc_diagnostic_item="Hash"] trait Digest {fn hash<H:State>(x:&Self,h:&mut H);}
-                \\struct Result;
-                \\#[rustc_diagnostic_item="Formatter"] struct Printer<'a>(&'a str);
-                \\#[rustc_diagnostic_item="Debug"] trait Show {fn fmt(x:&Self,p:&mut Printer<'_>)->Result;}
+                \\#[lang="sized"] pub trait Size {}
+                \\#[lang="unsize"] pub trait Widen<T:?Size> {}
+                \\#[lang="coerce_pointee_validated"] pub trait Validated {}
+                \\#[lang="dispatch_from_dyn"] pub trait Dispatch<T> {}
+                \\#[lang="coerce_unsized"] pub trait Coerce<T> {}
+                \\#[lang="From"] pub trait Convert<T> { #[lang="from"] fn make(x:T)->Self; }
+                \\#[lang="reborrow"] pub trait Again {}
+                \\#[lang="coerce_shared"] pub trait Share<T> {}
+                \\#[lang="const_param_ty"] pub trait Const {}
+                \\#[lang="structural_peq"] pub trait Structural {}
+                \\#[lang="Ordering"] pub enum Order { Smaller, Equal, Larger }
+                \\#[lang="Option"] pub enum Maybe<T> { No, Yes(T) }
+                \\#[rustc_diagnostic_item="Clone"] pub trait Duplicate {fn dup(x:&Self)->Self;}
+                \\#[rustc_diagnostic_item="Copy"] pub trait Bits {}
+                \\#[rustc_diagnostic_item="PartialEq"] pub trait Same {fn eq(x:&Self,y:&Self)->bool;}
+                \\#[rustc_diagnostic_item="Eq"] pub trait Total {#[rustc_diagnostic_item="assert_receiver_is_total_eq"] fn check(x:&Self);}
+                \\#[rustc_diagnostic_item="Default"] pub trait Init {fn init()->Self;}
+                \\#[rustc_diagnostic_item="Ord"] pub trait Compare {fn cmp(x:&Self,y:&Self)->Order;}
+                \\#[rustc_diagnostic_item="PartialOrd"] pub trait Partial {fn cmp(x:&Self,y:&Self)->Maybe<Order>;}
+                \\pub trait State {}
+                \\#[rustc_diagnostic_item="Hash"] pub trait Digest {fn hash<H:State>(x:&Self,h:&mut H);}
+                \\pub struct Result;
+                \\#[rustc_diagnostic_item="Formatter"] pub struct Printer<'a>(&'a str);
+                \\#[rustc_diagnostic_item="Debug"] pub trait Show {fn fmt(x:&Self,p:&mut Printer<'_>)->Result;}
                 \\impl<'a> Printer<'a> {
-                \\    fn tuple(x:&Self,s:&str,xs:&[&dyn Show])->Result {Result}
-                \\    fn record(x:&Self,s:&str,n:&[&str],xs:&[&dyn Show])->Result {Result}
+                \\    pub fn tuple(x:&Self,s:&str,xs:&[&dyn Show])->Result {Result}
+                \\    pub fn record(x:&Self,s:&str,n:&[&str],xs:&[&dyn Show])->Result {Result}
                 \\}
             );
             if (!std.mem.eql(u8, file, "items.rs")) {
@@ -643,7 +643,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         const build = @import("../crate.zig").build;
         const apart = edition == .blaze2027;
         const macros = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "macros.rs", .read = fixture.read, .edition = .rust2024 });
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{} });
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{}, .libraries = if (apart) &.{&macros} else &.{} });
         for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
         try t.expectEqual(0, c.faults().len);
         const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;

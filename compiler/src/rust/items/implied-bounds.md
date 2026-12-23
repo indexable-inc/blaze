@@ -4,7 +4,7 @@
 
 [Header bounds](bounds.zig) and
 [anonymous parameters](generics.zig)
-await [verification](../tests/solve.zig).
+await [verification](/compiler/src/rust/tests/solve.zig).
 
 The proposed `blaze::implied_bound_written` lint should offer to remove a
 bound only when the header as written supplies it. An alias can hide a

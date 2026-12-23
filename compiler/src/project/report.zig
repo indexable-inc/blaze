@@ -9,7 +9,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
-const Line = struct {
+pub const Line = struct {
     fault: *const check.Fault,
     /// As it is shown.
     file: S,
@@ -63,9 +63,9 @@ pub fn places(a: A, r: check.Report) ![]const Where {
     return out.items;
 }
 
-const Lines = struct { wrong: []Line, open: []Line, cut: usize };
+pub const Lines = struct { wrong: []Line, open: []Line, cut: usize };
 
-fn collect(a: A, dir: S, r: check.Report) !Lines {
+pub fn collect(a: A, dir: S, r: check.Report) !Lines {
     var errors: std.ArrayList(Line) = .empty;
     var skipped: std.ArrayList(Line) = .empty;
     var cut: usize = 0;
@@ -83,7 +83,7 @@ fn collect(a: A, dir: S, r: check.Report) !Lines {
 }
 
 // Several numbers are guesses between rustc's own cases.
-fn diagnosticCode(f: check.Fault) ?u16 {
+pub fn diagnosticCode(f: check.Fault) ?u16 {
     return if (f.certain and f.codes.len == 1 and f.codes[0] < 1000) f.codes[0] else null;
 }
 
@@ -148,6 +148,8 @@ fn attempt(a: A, dir: S, before: []const Line, target: *const Line, fix: *check.
         }
     }
     fix.removed = gone.written();
+    fix.leaves = @intCast(std.mem.countScalar(bool, matched, true));
+    fix.adds = @intCast(matched.len - fix.leaves);
     for (after.wrong, matched) |new, taken| {
         if (taken) continue;
         var first = Io.Writer.Allocating.init(a);
@@ -158,7 +160,7 @@ fn attempt(a: A, dir: S, before: []const Line, target: *const Line, fix: *check.
     }
     fix.outcome = if (remains) .unchanged else if (after.open.len != 0 or result.status() == 2)
         .incomplete
-    else if (fix.first.len != 0) .then else .checks;
+    else if (fix.adds != 0) .then else .checks;
 }
 
 pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows) !void {
@@ -195,13 +197,7 @@ fn proposalsFor(a: A, f: check.Fault, source: S, cell: bool) ![]const check.Fix 
     return fixes.items;
 }
 
-pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows, db: ?*const Database) !void {
-    var local: Rows = .{ .a = a, .count_only = true };
-    const budget = rows orelse &local;
-    const lines = try collect(a, dir, r);
-    const wrong = lines.wrong;
-    const open = lines.open;
-    const cut = lines.cut;
+pub fn tryFixes(a: A, dir: S, wrong: []Line, budget: *Rows, db: ?*const Database) !void {
     var label: usize = 0;
     var previous: ?Line = null;
     for (wrong) |*line| {
@@ -237,6 +233,16 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         annotated.fixes = fixes;
         line.fault = annotated;
     }
+}
+
+pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows, db: ?*const Database) !void {
+    var local: Rows = .{ .a = a, .count_only = true };
+    const budget = rows orelse &local;
+    const lines = try collect(a, dir, r);
+    const wrong = lines.wrong;
+    const open = lines.open;
+    const cut = lines.cut;
+    try tryFixes(a, dir, wrong, budget, db);
     if (rows) |result| {
         for ([_][]Line{ wrong, open }) |group| for (group) |line| {
             const f = line.fault.*;
@@ -264,7 +270,7 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         try sentence(w, line.fault.*);
         try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
-        try show(a, w, line, line.fault.*);
+        try show(a, w, line, line.fault.*, budget.replay);
         if (budget.cell == null and line.fault.fixes.len != 0) try remedies(w, line.file, if (line.spot) |s| s.line() else 1, line.fault.fixes);
     }
     for (open) |line| {
@@ -272,7 +278,7 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         try skip(w, line.fault.*);
         try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
-        try show(a, w, line, null);
+        try show(a, w, line, null, budget.replay);
     }
     if (wrong.len != 0) {
         try w.print("error: could not compile `{s}` due to {d} error{s}\n", .{ name, wrong.len, if (wrong.len == 1) "" else "s" });
@@ -371,11 +377,41 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault) !void {
-    const file = line.file;
-    const spot = line.spot orelse return w.print(" --> {s}\n\n", .{file});
-    const number = spot.line();
-    const start = spot.text.lines[number - 1];
+const Position = struct { file: S, line: usize, wrapper_column: ?usize = null };
+
+// Generated main has one line before the declarations and one after the cell.
+fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
+    const raw: Position = .{ .file = file, .line = number };
+    const source = replay orelse return raw;
+    if (!std.mem.eql(u8, file, "src/main.rs")) return raw;
+    if (number <= 1) return .{ .file = "cell", .line = 1, .wrapper_column = 1 };
+    const n = number - 1;
+    if (n <= source.earlier) return .{ .file = "session", .line = n };
+    const last = 1 + std.mem.countScalar(u8, source.expr, '\n');
+    if (n <= last) return .{ .file = "cell", .line = n - source.earlier };
+    const start = if (std.mem.lastIndexOfScalar(u8, source.expr, '\n')) |i| i + 1 else 0;
+    return .{ .file = "cell", .line = last - source.earlier, .wrapper_column = width(source.expr[start..]) + 1 };
+}
+
+test "replay positions ignore the wrappers and preserve dependency locations" {
+    const t = std.testing;
+    const src: Rows.Replay = .{ .expr = "fn f() {}\n1 +\n é", .earlier = 1 };
+    const file = "src/main.rs";
+    try t.expectEqualDeep(Position{ .file = "cell", .line = 1, .wrapper_column = 1 }, position(file, 1, src));
+    try t.expectEqualDeep(Position{ .file = "session", .line = 1 }, position(file, 2, src));
+    try t.expectEqualDeep(Position{ .file = "cell", .line = 1 }, position(file, 3, src));
+    try t.expectEqualDeep(Position{ .file = "cell", .line = 2, .wrapper_column = 3 }, position(file, 5, src));
+    try t.expectEqualDeep(Position{ .file = "dep/lib.rs", .line = 7 }, position("dep/lib.rs", 7, src));
+}
+
+fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Replay) !void {
+    const spot = line.spot orelse return w.print(" --> {s}\n\n", .{line.file});
+    const original = spot.line();
+    const mapped = position(line.file, original, replay);
+    const number = mapped.line;
+    const file = mapped.file;
+    if (mapped.wrapper_column) |column| return w.print(" --> {s}:{d}:{d}\n\n", .{ file, number, column });
+    const start = spot.text.lines[original - 1];
     const rest = (try spot.text.read(a, files.again))[start..];
     const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
     const at = spot.offset - start;

@@ -33,6 +33,9 @@ const table = .{
     .{ "(bit_and x 0)", "0" },
     .{ "(bit_and x ones)", "x" },
     .{ "(mul x 0)", "0" },
+    .{ "(smulh x 0)", "0" },
+    .{ "(umulh x 0)", "0" },
+    .{ "(umulh x 1)", "0" },
     .{ "(mul x 1)", "x" },
     .{ "(mul x A)", "(shl x log2A)", "pow2(A)" },
     .{ "(udiv x 1)", "x" },
@@ -219,6 +222,11 @@ pub fn value(comptime T: type, comptime n: usize, comptime op: Op, a: @Vector(n,
         .add => a +% b,
         .sub => a -% b,
         .mul => a *% b,
+        .smulh => blk: {
+            const D = @Vector(n, @Int(.signed, 2 * w));
+            const high: S = @truncate((@as(D, sa) * @as(D, sb)) >> @splat(w));
+            break :blk @bitCast(high);
+        },
         .umulh => blk: {
             const D = @Vector(n, @Int(.unsigned, 2 * w));
             break :blk @truncate((@as(D, a) * @as(D, b)) >> @splat(w));
@@ -547,7 +555,7 @@ test {
 
 test "what counts as a boolean is 0 or 1 for every pair of bytes" {
     const facts = Facts{ .ops = &.{}, .tys = &.{}, .lhs = &.{}, .rhs = &.{}, .aux = &.{}, .is_const = .{ .words = &.{}, .bit_len = 0 }, .is_bool = .{ .words = &.{}, .bit_len = 0 }, .values = &.{} };
-    inline for (.{ .add, .sub, .mul, .umulh, .adds_c, .subs_b, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule }) |op| {
+    inline for (.{ .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule }) |op| {
         const all = samples(u8);
         var most: u8 = 0;
         for (all) |b| most = @max(most, @reduce(.Max, value(u8, 256, op, all, @splat(b))));

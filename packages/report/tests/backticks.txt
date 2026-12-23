@@ -1,5 +1,5 @@
 # Messages that put an interpolation between backticks by hand, a crate a line: what is left to
-# port to `blaze_report::say` with typed spans. `tests/backticks.rs` holds each
+# port to `blaze_report::say` with typed spans. `tests/backticks.bl` holds each
 # crate to its number: it only goes down.
 bgit 36
 blaze-audit 73

@@ -91,7 +91,7 @@ vectors overrides with a nonzero vector register. ranges lists
 ranges emit nothing. A fused run can share its first mark (extra names
 the loop bound, otherwise 4294967295). starts are block positions.
 jumps, landings and relocations have the layouts in
-[the allocation check](../codegen/regalloc_check.zig). frame holds
+[the allocation check](/compiler/src/codegen/regalloc_check.zig). frame holds
 entry_sp, incoming stack arguments, alignment gap and frame base
 relative to body SP, plus body_end and end positions. units is the
 original code. cuts maps its boundaries into words, 4294967295 inside

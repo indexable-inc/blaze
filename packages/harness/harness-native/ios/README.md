@@ -1,7 +1,7 @@
 # harness on iOS
 
-The same app as the Mac's: its core, scenes and renderer are shared, and `src/ios.rs` is the UIKit shell in place of
-AppKit's `src/window.rs`. This folder holds what a bundle needs besides the binary.
+The same app as the Mac's: its core, scenes and renderer are shared, and `src/ios.bl` is the UIKit shell in place of
+AppKit's `src/window.bl`. This folder holds what a bundle needs besides the binary.
 
 In the simulator (it runs on the Mac, so it reaches the Mac's daemon socket through `HARNESS_HOME`):
 
