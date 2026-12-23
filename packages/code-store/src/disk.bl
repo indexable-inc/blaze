@@ -66,15 +66,14 @@ fn table(
 fn append(cx: &Cx, store: &Store<'_>, request: &super::Append<'_>) -> Result<Digest, Error> {
     let p = request.proposal;
     let tx = p.transaction;
-    let changes = table(cx, store, p.delta.len(), |i: usize| {
-        let row: &super::Row = &p.delta[i];
-        Ok((row.id, value(store, row)?))
-    })?;
     let marker = store.tree(&[])?;
     let mut root = index(cx, store, p.parent)?.root;
-    for row in p.delta {
-        root = Some(insert(cx, store, root, (row.id, value(store, row)?), 0)?.1);
-    }
+    let changes = table(cx, store, p.delta.len(), |i: usize| {
+        let row: &super::Row = &p.delta[i];
+        let item = (row.id, value(store, row)?);
+        root = Some(insert(cx, store, root, item, 0)?.1);
+        Ok(item)
+    })?;
     let checks = table(cx, store, p.check.len(), |i: usize| Ok((p.check[i], marker)))?;
     let mut entries = [
         Entry { name: "author", child: tx.author },
