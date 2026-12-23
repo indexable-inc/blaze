@@ -1439,7 +1439,7 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
     let end = bgwt.len() - 4;
     let crc = blaze_deflate::crc32(&bgwt[..end]);
     bgwt[end..].copy_from_slice(&crc.to_le_bytes());
-    let counting = blaze_own::Erased::new(blaze_own::testing::Counting::new(heap()));
+    let counting = blaze_own::Erased::new(blaze_own::testing::Counting::new(heap().alloc()));
     let truncated = with alloc = counting.handle() { decode_worktrees(&bgwt, 64) };
     assert_eq!(truncated.unwrap_err().kind, ErrorKind::Malformed);
     assert!(counting.inner().allocations() > 0);
