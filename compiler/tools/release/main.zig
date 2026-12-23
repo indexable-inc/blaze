@@ -282,6 +282,50 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
     return 0;
 }
 
+/// #3361. Match the two metadata requests without downloading either package.
+fn installedProbes(a: A, io: Io, program: S, dir: S) !u8 {
+    const at = try std.fs.path.join(a, &.{ dir, "probes" });
+    try cwd().deleteTree(io, at);
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src", "probe" }));
+    try put(a, io, at, "Cargo.toml", "[package]\nname = \"probes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    try put(a, io, at, "src/nightly.rs", "#[cfg(not(anyhow_build_probe))] pub fn bad() -> bool { 0u8 }\n");
+    try put(a, io, at, "src/probe/proc_macro_span.rs", "#[cfg(not(procmacro2_build_probe))] pub fn bad() -> bool { 0u8 }\n");
+    try put(a, io, at, "build.rs",
+        \\use std::{env, fs, process::Command};
+        \\fn main() {
+        \\    let out = env::var("OUT_DIR").unwrap();
+        \\    let probe = format!("{out}/probe");
+        \\    fs::create_dir_all(&probe).unwrap();
+        \\    for (cfg, edition, name, file) in [
+        \\        ("--cfg=anyhow_build_probe", "--edition=2018", "--crate-name=anyhow", "src/nightly.rs"),
+        \\        ("--cfg=procmacro2_build_probe", "--edition=2021", "--crate-name=proc_macro2", "src/probe/proc_macro_span.rs"),
+        \\    ] {
+        \\        let status = Command::new(env::var_os("RUSTC").unwrap())
+        \\            .args([cfg, edition, name, "--crate-type=lib", "--cap-lints=allow", "--emit=dep-info,metadata"])
+        \\            .arg("--out-dir").arg(&probe).arg(file).arg("--target").arg(env::var_os("TARGET").unwrap())
+        \\            .status().unwrap();
+        \\        assert!(status.success());
+        \\        println!("cargo:rerun-if-changed={file}");
+        \\    }
+        \\    fs::write(format!("{out}/made.rs"), "pub const PROBED: bool = true;").unwrap();
+        \\}
+    );
+    try put(a, io, at, "src/main.rs",
+        \\include!(concat!(env!("OUT_DIR"), "/made.rs"));
+        \\fn main() { assert!(PROBED); }
+    );
+    for ([_]bool{ true, false }) |should_run| {
+        const result = try execute(a, io, &.{ program, "build" }, at);
+        const ran = std.mem.find(u8, result.stderr, "  ran 1 build script\n") != null;
+        if (!passes(result) or ran != should_run) {
+            print("probes: expected script execution={}, got {any}\n{s}{s}\n", .{ should_run, result.term, tail(result.stdout), tail(result.stderr) });
+            return 1;
+        }
+    }
+    print("probes: unchanged build reused both metadata probes\n", .{});
+    return 0;
+}
+
 fn make(a: A, io: Io, dir: S) !S {
     const at = try std.fs.path.join(a, &.{ dir, "hello" });
     try cwd().deleteTree(io, at);
@@ -438,6 +482,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         if (builtin.cpu.arch == .x86_64) bad |= try installedPackages(a, io, program, dir);
         bad |= try installedElf(a, io, program, dir);
         bad |= try installedNative(a, io, program, dir);
+        bad |= try installedProbes(a, io, program, dir);
     }
     var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
     var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
