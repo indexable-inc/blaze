@@ -14,6 +14,7 @@ pub trait ByteStream {
 pub enum ClientError<E> {
     Transport(E),
     Refused(Vec<crate::Problem>),
+    ExpectedFunctionItem,
     UnexpectedReply,
     Wire(crate::WireError),
     /// A transport claimed more bytes than the buffer holds.
@@ -43,9 +44,11 @@ impl<'a, S: ByteStream> Session<'a, S> {
         Self { stream, alloc, limit, buffer: [0; 4096], start: 0, end: 0, disconnected: false }
     }
 
-    /// Use on an idle stream. Pipelined readers use send and next_event.
-    pub fn compile(mut self, function: &str, target: &str) -> Result<crate::Program, ClientError<S::Error>> {
-        self.send(crate::Request::Compile { function: function.to_string(), target: target.to_string() })?;
+    /// Compile a public library function on an idle stream. Pass the item before coercion to a pointer.
+    pub fn compile<F: Fn()>(mut self, f: F, r#for: &str) -> Result<crate::Program, ClientError<S::Error>> {
+        let target = r#for;
+        let function = crate::FunctionRef::of(f).ok_or(ClientError::ExpectedFunctionItem)?;
+        self.send(crate::Request::Compile { function, target: target.to_string() })?;
         let mut program = None;
         let mut problems = Vec::new();
         loop {
@@ -243,6 +246,22 @@ mod tests {
             limit,
         )
     }
+
+    #[test]
+    fn compile_sends_the_function_item() {
+        let mut session = connect(b"", 7, 4096);
+        assert!(matches!(session.compile(|| {}, "target"), Err(super::ClientError::ExpectedFunctionItem)));
+        assert!(session.stream.output.is_empty());
+        assert!(matches!(session.compile(example, "target"), Err(super::ClientError::UnexpectedReply)));
+        let sent = session.stream.output.strip_suffix(b"\n").unwrap();
+        let function = crate::FunctionRef::of(example).unwrap();
+        assert!(function.path.ends_with("::example"));
+        assert_eq!(function.digest.len(), 64);
+        assert_eq!(crate::decode::<crate::Request>(sent, session.alloc).unwrap(),
+            crate::Request::Compile { function, target: "target".into() });
+    }
+
+    fn example() {}
 
     #[test]
     fn events_cross_reads_and_share_reads() {

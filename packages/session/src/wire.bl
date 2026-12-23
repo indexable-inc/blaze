@@ -278,6 +278,14 @@ impl Wire for crate::Event {
     }
 }
 
+impl Wire for crate::FunctionRef {
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+
+    fn parse(value: &Json<'_>) -> Result<Self, WireError> {
+        Ok(Self { digest: field(value, "digest")?, path: field(value, "path")? })
+    }
+}
+
 impl Wire for crate::FunctionCode {
     fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
 
