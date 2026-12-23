@@ -164,11 +164,11 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try c.wants("double(\"a\")", true, &.{ "error", "cell:1:" });
     try c.wants("fn double() -> i32 { \"no\" }", true, &.{"error"});
     try c.wants("double(4)", false, &.{"Some(8)\n"});
-    try c.wants("struct Point { x: i32 }", false, &.{});
+    try c.wants("type Point(x: i32)", false, &.{});
     // This line and the missing `mut` are the first things that differ from Rust, so the answer must say what to write.
     try c.wants("impl Point { fn across(&self) -> i32 { self.x } }", true, &.{ "write `self`", "cell:1:" });
     try c.wants("impl Point { fn across(self) -> i32 { self.x } }", false, &.{});
-    try c.wants("Point { x: 7 }.across()", false, &.{"7\n"});
+    try c.wants("Point(x: 7).across()", false, &.{"7\n"});
     try c.wants("use std::collections::BTreeSet;", false, &.{});
     try c.wants("BTreeSet::from([2, 1, 2]).len()", false, &.{"2\n"});
     const binding = try c.cell("let v = vec![1]");
@@ -217,8 +217,8 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     const grant = try std.fmt.allocPrint(a, "fs=rw:{s}", .{dir});
     var other = try Client.open(a, io, env, program, &.{ "--limit", patient, "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
     try other.hello();
-    try other.wants("struct Sample { n: i32 }", false, &.{});
-    try other.wants("fn sample() -> Option<Sample> { Sample { n: 42 } }", true, &.{"accept: yes"});
+    try other.wants("type Sample(n: i32)", false, &.{});
+    try other.wants("fn sample() -> Option<Sample> { Sample(n: 42) }", true, &.{"accept: yes"});
     const accepted = try other.cell("yes");
     if (accepted.failed or accepted.did.len != 1) return error.ExpectedOneEdit;
     try expect("wrap", accepted.did[0].object.get("name").?.string, true);
@@ -227,7 +227,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try other.wants("match sample() { Some(s) => s.n, None => 0 }", false, &.{"42\n"});
     try other.wants("behavior.wrap = auto", false, &.{"wrap = auto"});
     try other.wants("behavior.say = off", false, &.{"say = off"});
-    const quiet = try other.cell("fn another() -> Option<Sample> { Sample { n: 7 } }");
+    const quiet = try other.cell("fn another() -> Option<Sample> { Sample(n: 7) }");
     if (quiet.failed or quiet.did.len != 1 or std.mem.find(u8, quiet.text, "did: ") != null) return error.ExpectedSilentEdit;
     try other.wants("double(21)", true, &.{"error"});
     try other.wants("{ std::fs::write(\"new.txt\", \"text\")?; std::fs::read_to_string(\"new.txt\")?.len() }", false, &.{"4\n"});
