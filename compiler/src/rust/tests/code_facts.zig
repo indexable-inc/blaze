@@ -38,3 +38,33 @@ test "rust.code facts a match over every variant tests one variant less" {
     const open = try probe(a, "fn probe(x:i32)->i32{match x{1=>1,2=>2,_=>3}}" ++ main ++ "probe(1)+probe(2)+probe(9)}");
     try t.expectEqual(2, count(open, .branch));
 }
+
+test "rust.code facts a unique borrow is alone unless its target must not move, and a slice has its length beside it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try probe(a,
+        \\#[lang="unpin"] auto trait Unpin{} struct Two{a:u64,b:u64} struct Pinned{a:u64} impl !Unpin for Pinned{}
+        \\fn call(){} fn probe(x:&mut Two,y:&mut Pinned,z:&Two,w:&mut [u64],v:&[u32])->u64{x.a=1;y.a=2;call();z.b}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
+        \\    let mut x=Two{a:0,b:0};let mut y=Pinned{a:0};let z=Two{a:0,b:3};probe(&mut x,&mut y,&z,&mut [],&[]) as i32
+        \\}
+    );
+    // The words are x, y, z, w and its length, v and its length.
+    try t.expectEqual(0b0001001, f.param_noalias_mask);
+    for (0..f.insts.len) |i| {
+        const x = f.insts.get(i);
+        if (x.op != .param) continue;
+        const proof = f.borrow(@intCast(i)) orelse {
+            try t.expect(x.aux == 4 or x.aux == 6);
+            continue;
+        };
+        try t.expectEqual(x.aux == 3 or x.aux == 5, proof.counted);
+        try t.expectEqual(@as(u8, switch (x.aux) {
+            3, 1 => 8,
+            5 => 4,
+            else => 16,
+        }), proof.bytes);
+        try t.expectEqual(@as(u64, if (proof.counted) 0 else proof.bytes), proof.whole());
+    }
+}

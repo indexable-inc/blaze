@@ -1,10 +1,17 @@
-//! A load is what the same address held at an earlier load or store on every way here, if nothing wrote in between.
-//! A load of a constant is the constant.
+//! A load is what the same address held at an earlier load or store on every way here, if nothing that may write there
+//! ran in between. A load of a constant is the constant.
+//!
+//! Every write makes a new version of all memory. A load goes back from the version it sees to the last write that can
+//! change its bytes, or to the last block where different ones of those meet. Two loads that arrive at the same one
+//! read the same value, if one of them is on every way to the other: whatever was written after it was elsewhere.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Plan = @import("rewrite.zig");
 const EscapeScan = @import("store_forward.zig").EscapeScan;
+const Access = @import("memory_ssa.zig").Access;
+const Place = @import("memory_ssa.zig").Place;
+const runs = @import("passes.zig").runs;
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const Id = ssa.ValueId;
@@ -13,26 +20,57 @@ const NONE = ssa.NONE;
 
 /// Which memory there is: the last write, or the block where different ones meet.
 const Version = u32;
+/// What an input promises not to change.
+const always: Version = NONE - 1;
 
 const Memory = struct {
     f: *const F,
     callees: ssa.CalleeFacts,
+    tree: *const ssa.DomInfo,
+    /// The version that each write replaced, and the one that each block leaves.
+    before: []Version,
+    out: []Version,
+    owner: []Block,
+    /// Exclusive inputs whose address only loads and stores of this function use. No call can reach their bytes.
+    unshared: u32 = 0,
+    /// The blocks that one search went through.
+    seen: []u32,
+    epoch: u32 = 0,
+    queue: []Block,
+    fuel: usize,
     /// Stack slots that only direct loads and stores reach. Nothing else sees them, so they are not part of this memory.
     own: Bitset,
     /// At the start of each block.
     in: []Version,
 
     /// The versions are the greatest that agree with every edge. Null when that takes too long to find.
-    fn of(f: *F, order: []const Block, callees: ssa.CalleeFacts, scratch: A) !?Memory {
-        var m: Memory = .{ .f = f, .callees = callees, .own = try Bitset.init(scratch, f.insts.len), .in = try scratch.alloc(Version, f.blocks.items.len) };
+    fn of(f: *F, tree: *const ssa.DomInfo, callees: ssa.CalleeFacts, scratch: A) !?Memory {
+        const order = tree.rpo_order;
+        const blocks = f.blocks.items.len;
+        var m: Memory = .{
+            .f = f,
+            .callees = callees,
+            .tree = tree,
+            .own = try Bitset.init(scratch, f.insts.len),
+            .in = try scratch.alloc(Version, blocks),
+            .out = try scratch.alloc(Version, blocks),
+            .before = try scratch.alloc(Version, f.insts.len),
+            .owner = try scratch.alloc(Block, f.insts.len),
+            .seen = try scratch.alloc(u32, blocks),
+            .queue = try scratch.alloc(Block, blocks),
+            .fuel = 64 * f.insts.len,
+        };
+        @memset(m.seen, 0);
+        for (f.blocks.items, 0..) |info, b| @memset(m.owner[info.inst_start..info.inst_end], @intCast(b));
         EscapeScan.direct(f, m.own);
-        const last = try scratch.alloc(Version, f.blocks.items.len);
+        const last_write = try scratch.alloc(Version, blocks);
         @memset(m.in, NONE);
-        @memset(last, NONE);
+        @memset(last_write, NONE);
+        @memset(m.out, NONE);
         for (order) |b| {
             const info = f.blocks.items[b];
             for (info.inst_start + 1..info.inst_end) |i| if (m.writes(i)) {
-                last[b] = @intCast(i);
+                last_write[b] = @intCast(i);
             };
         }
         m.in[0] = m.met(0);
@@ -43,7 +81,7 @@ const Memory = struct {
                 if (m.in[b] == m.met(b)) continue;
                 var one: Version = NONE;
                 for (f.predsOf(b)) |p| {
-                    const out = if (last[p] != NONE) last[p] else m.in[p];
+                    const out = if (last_write[p] != NONE) last_write[p] else m.in[p];
                     if (out == NONE or out == one) continue;
                     if (one != NONE) {
                         one = m.met(b);
@@ -54,9 +92,113 @@ const Memory = struct {
                 changed = changed or m.in[b] != one;
                 m.in[b] = one;
             }
-            if (!changed) return m;
+            if (!changed) break;
+        } else return null;
+        for (order) |b| {
+            var version = m.in[b];
+            const info = f.blocks.items[b];
+            for (info.inst_start + 1..info.inst_end) |i| if (m.writes(i)) {
+                m.before[i] = version;
+                version = @intCast(i);
+            };
+            m.out[b] = version;
         }
-        return null;
+        m.unshared = unsharedInputs(f);
+        return m;
+    }
+
+    fn unsharedInputs(f: *const F) u32 {
+        var exclusive = f.param_noalias_mask;
+        if (exclusive == 0) return 0;
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (use.value >= f.insts.len) continue;
+                const from = f.insts.get(Place.of(f, use.value, true).from);
+                if (from.op != .param or from.aux >= ssa.MAX_PARAMS) continue;
+                switch (x.op) {
+                    // The address of an access, and an address made from it, which has the same origin.
+                    .load8, .load16, .load32, .load64, .load128 => continue,
+                    .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
+                    .copy, .reinterpret, .add, .gep => if (Place.of(f, @intCast(i), true).from == Place.of(f, use.value, true).from) continue,
+                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
+                    else => {},
+                }
+                exclusive &= ~(@as(u32, 1) << @intCast(from.aux));
+            }
+        }
+        return exclusive;
+    }
+
+    /// Whether write `i` may change what `load` reads. Both belong to one activation, and the address of the load
+    /// was not made again in between.
+    fn touches(m: *const Memory, i: Id, load: Access) bool {
+        const x = m.f.insts.get(i);
+        if (x.op.isStore() and x.op.accessWidth() != 0) return Access.init(m.f, x.lhs, x.aux, x.op.accessWidth()).overlaps(load, m.f);
+        if (x.op != .call and x.op != .call_indirect) return true;
+        const from = m.f.insts.get(load.origin.from);
+        if (from.op == .param and from.aux < ssa.MAX_PARAMS and m.unshared & (@as(u32, 1) << @intCast(from.aux)) != 0) return false;
+        const written = Access.ofCall(m.f, i, m.callees) orelse return true;
+        return written.overlaps(load, m.f);
+    }
+
+    /// The last version before `start`, or itself, in which the bytes of `load` may be new.
+    fn last(m: *Memory, load: Access, start: Version) Version {
+        if (!runs(.disjoint)) return start;
+        if (load.frozen(m.f)) return always;
+        var version = start;
+        while (m.fuel != 0) {
+            m.fuel -= 1;
+            if (version < m.f.insts.len) {
+                if (m.touches(version, load)) return version;
+                version = m.before[version];
+            } else version = m.above(@intCast(version - m.f.insts.len), load) orelse return version;
+        }
+        return version;
+    }
+
+    /// The one version that all ways into block `b` bring for these bytes. A way back to `b` that does not write
+    /// them brings nothing new.
+    fn above(m: *Memory, b: Block, load: Access) ?Version {
+        // Behind the place where the address is made, the same name is an address of an earlier turn.
+        const made = m.owner[load.ptr];
+        if (made == b or !m.tree.dominates(made, b)) return null;
+        m.epoch += 1;
+        m.seen[b] = m.epoch;
+        m.queue[0] = b;
+        var count: usize = 1;
+        var one: Version = NONE;
+        while (count != 0) {
+            count -= 1;
+            for (m.f.predsOf(m.queue[count])) |p| {
+                var version = m.out[p];
+                while (version != NONE) {
+                    if (m.fuel == 0) return null;
+                    m.fuel -= 1;
+                    if (version < m.f.insts.len) {
+                        if (!m.touches(version, load)) {
+                            version = m.before[version];
+                            continue;
+                        }
+                    } else {
+                        const c: Block = @intCast(version - m.f.insts.len);
+                        if (m.seen[c] == m.epoch) break;
+                        // A block on every way to `b` is an answer. Any other one is asked for its own ways in.
+                        if (!m.tree.dominates(c, b)) {
+                            m.seen[c] = m.epoch;
+                            m.queue[count] = c;
+                            count += 1;
+                            break;
+                        }
+                    }
+                    if (one != NONE and one != version) return null;
+                    one = version;
+                    break;
+                }
+            }
+        }
+        return if (one == NONE) null else one;
     }
 
     fn met(m: *const Memory, b: Block) Version {
@@ -75,7 +217,19 @@ const Memory = struct {
     }
 };
 
-const Key = struct { op: ssa.Op, ty: ssa.IrType, ptr: Id, offset: u32, version: Version };
+/// The address is the value it was made from and a distance, so two pointers to one place are the same.
+const Key = struct {
+    op: ssa.Op,
+    ty: ssa.IrType,
+    from: Id,
+    at: u64,
+    version: Version,
+
+    fn of(op: ssa.Op, ty: ssa.IrType, access: Access, version: Version) Key {
+        if (access.origin.known) return .{ .op = op, .ty = ty, .from = access.origin.from, .at = access.origin.at, .version = version };
+        return .{ .op = op, .ty = ty, .from = access.ptr, .at = access.offset, .version = version };
+    }
+};
 
 /// Leaves a copy or a constant where the load was.
 pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
@@ -88,7 +242,7 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
     var changed = if (module) |all| try constants(gpa, f, all, a) else false;
     if (loads == 1) return changed;
     const tree = try ssa.computeDominators(a, f);
-    const m = try Memory.of(f, tree.rpo_order, callees, a) orelse return changed;
+    var m = try Memory.of(f, &tree, callees, a) orelse return changed;
     const order = try a.alloc(Block, tree.rpo_order.len);
     for (tree.rpo_order) |b| order[tree.tin[b]] = b;
     var held: std.AutoHashMapUnmanaged(Key, struct { value: Id, block: Block }) = .empty;
@@ -101,12 +255,14 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
                 version = @intCast(i);
                 if (x.op != .store64 and x.op != .store128) continue;
                 const ty = f.insts.items(.ty)[x.rhs];
-                if (x.op == .store128 or ty == .u64 or ty == .ptr) try held.put(a, .{ .op = if (x.op == .store128) .load128 else .load64, .ty = ty, .ptr = x.lhs, .offset = x.aux, .version = version }, .{ .value = x.rhs, .block = b });
+                const op: ssa.Op = if (x.op == .store128) .load128 else .load64;
+                if (x.op == .store128 or ty == .u64 or ty == .ptr) try held.put(a, .of(op, ty, .init(f, x.lhs, x.aux, op.accessWidth()), version), .{ .value = x.rhs, .block = b });
                 continue;
             }
             if (!x.op.isLoad()) continue;
             if (x.lhs < f.insts.len and m.own.get(x.lhs)) continue;
-            const slot = try held.getOrPut(a, .{ .op = x.op, .ty = x.ty, .ptr = x.lhs, .offset = x.rhs, .version = version });
+            const access: Access = .init(f, x.lhs, x.rhs, x.op.accessWidth());
+            const slot = try held.getOrPut(a, .of(x.op, x.ty, access, m.last(access, version)));
             // Blocks come in the order of the tree, so whoever does not dominate this one dominates none that follows.
             if (slot.found_existing and tree.dominates(slot.value_ptr.block, b)) {
                 f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = slot.value_ptr.value });
@@ -250,4 +406,88 @@ test "what orders memory ends what is known of it, and is never reused itself" {
             else => 2,
         }), std.mem.countScalar(ssa.Op, f.insts.items(.op), .atomic_load));
     }
+}
+
+test "a write elsewhere does not end what is known of a load, and one to the same bytes does" {
+    const t = std.testing;
+    const Case = enum { field, overlap, unique, shared, promised, call_elsewhere, call_here, call_anywhere, apart, taken };
+    for (std.enums.values(Case)) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "elsewhere", &.{ .ptr, .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const n = try b.param(2);
+        if (case == .promised) b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = 16 });
+        // The same place under two names.
+        const field = try b.add(p, try b.constU64(8));
+        const first = try b.load64(p, 8);
+        if (case == .taken) _ = try b.call(1, .void, &.{ q, p });
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+        b.switchToBlock(body);
+        switch (case) {
+            .field => try b.store64(field, i, 8),
+            .overlap => try b.store32(field, i, 4),
+            .unique, .shared, .promised => try b.store64(q, i, 8),
+            .call_elsewhere, .call_here => _ = try b.call(0, .void, &.{ p, i }),
+            .call_anywhere, .apart, .taken => _ = try b.call(1, .void, &.{ q, i }),
+        }
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(done);
+        try b.ret(try b.add(first, try b.load64(field, 0)));
+        var f = try b.finish();
+        if (case == .unique or case == .apart or case == .taken) f.param_noalias_mask = 1;
+        const at: u8 = if (case == .call_here) 12 else 16;
+        const callees = [_]ssa.Attributes{ .{ .writes_only_arg0 = true, .written_first = at, .written_end = at + 4 }, .{} };
+        const kept = switch (case) {
+            .field, .unique, .promised, .call_elsewhere, .apart => true,
+            .overlap, .shared, .call_here, .call_anywhere, .taken => false,
+        };
+        errdefer std.debug.print("{s}\n", .{@tagName(case)});
+        try t.expectEqual(kept, try run(a, &f, &callees, null, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (kept) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    }
+}
+
+test "an address made in a loop is another one in each turn" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // for i in 0..n { sum += p[i]; p[i + 1] = sum; } The store is beside the load of its turn, and is the next one's.
+    var b = try ssa.SsaBuilder.init(a, "running", &.{ .ptr, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const n = try b.param(1);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const at = try b.gep(p, i, 8);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+    b.switchToBlock(body);
+    const seen = try b.load64(at, 0);
+    try b.store64(at, try b.add(seen, seen), 8);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    b.switchToBlock(done);
+    try b.ret(try b.load64(at, 0));
+    var f = try b.finish();
+    try t.expect(!try run(a, &f, &.{}, null, a));
 }

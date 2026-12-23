@@ -241,6 +241,11 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     };
     proof.alignment = @intCast(@min(info.alignment, 128));
     proof.frozen = ref.mutability == .not and (frozen or c.ts.tag(elem) == .prim);
+    // Nothing says so of a length on the stack.
+    if (c.ts.tag(ref.ty) == .slice and info.size != 0 and info.size <= 255) {
+        proof.counted = true;
+        proof.bytes = @intCast(info.size);
+    }
     // A slice may be empty. Only a statically covered prefix is stable.
     if (elem == ref.ty and info.metadata == .none) proof.bytes = @intCast(@min(info.size, 255));
     if (c.ts.tag(ref.ty) == .array) {
@@ -300,7 +305,10 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
                 // Rust validity requires a non-null, aligned data word. A raw
                 // pointer or slice length never receives this certificate.
                 const frozen = i <= ssa.MAX_PARAMS and opts.frozen_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
-                c.b.insts.items(.rhs)[v] = @bitCast(reference(c, local.ty, @intCast(index - first), frozen));
+                var proof = reference(c, local.ty, @intCast(index - first), frozen);
+                // The function carries this in its mask, which `Function.borrow` reads.
+                proof.exclusive = i <= ssa.MAX_PARAMS and opts.exclusive_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
+                c.b.insts.items(.rhs)[v] = @bitCast(proof);
             }
             if (try values.inMemory(c.ts, c.records, local.ty)) {
                 try values.put(c, dest, .{ .memory = v });

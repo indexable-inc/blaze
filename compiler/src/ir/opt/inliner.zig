@@ -536,8 +536,13 @@ const Scope = struct {
     last: *u32,
 
     fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
-        const proof = f.borrow(@intCast(ci)) orelse return arg;
+        var proof = f.borrow(@intCast(ci)) orelse return arg;
         if (s.id == NONE) return arg;
+        // The next input of the caller is not the length.
+        if (proof.counted) {
+            proof.counted = false;
+            proof.bytes = 0;
+        }
         return plan.emit(.{ .op = .copy, .ty = f.insts.items(.ty)[ci], .lhs = arg, .rhs = @bitCast(proof), .aux = s.id });
     }
 

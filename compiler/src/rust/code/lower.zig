@@ -233,7 +233,7 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
         try unwind.finish(&c, end, opts);
     };
     var f = try b.finishLocated(if (locations) |loc| loc.out else null);
-    if (opts.variadic_definition == .none and opts.slots.len == 0) f.param_noalias_mask = exclusiveInputs(ts, body, &plan);
+    if (opts.variadic_definition == .none and opts.slots.len == 0) f.param_noalias_mask = exclusiveInputs(ts, body, &plan) | exclusiveBorrows(&f);
     return f;
 }
 
@@ -242,6 +242,17 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
 fn neverRuns(body: *const graph.Body, id: graph.Block) !bool {
     if (@backingInt(id) >= body.blocks.len) return error.InvalidTarget;
     return body.blocks[@backingInt(id)].terminator == .unreachable_;
+}
+
+/// Inputs whose type is a unique borrow of something that may move.
+fn exclusiveBorrows(f: *const ssa.Function) u32 {
+    var mask: u32 = 0;
+    for (0..f.insts.len) |i| {
+        const x = f.insts.get(i);
+        if (x.op != .param) continue;
+        if (ssa.Borrow.decode(x)) |proof| mask |= @as(u32, @intFromBool(proof.exclusive)) << proof.input;
+    }
+    return mask;
 }
 
 // Only primitive data can be proved free of interior mutability, embedded

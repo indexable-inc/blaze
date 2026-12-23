@@ -202,6 +202,12 @@ const Passes = struct {
         p.scratch.reset();
         changed = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator()) or changed;
         try p.done("autovec");
+        if (runs(.joined_checks) and try @import("checked.zig").run(p.allocator, p.func, p.scratch.allocator())) {
+            try p.done("checked");
+            try p.scalar();
+            changed = true;
+        }
+        p.scratch.reset();
         changed = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator()) or changed;
         try p.done("scev");
         return changed;
