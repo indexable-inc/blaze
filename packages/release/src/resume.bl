@@ -1,0 +1,125 @@
+//! Keep a partial object under its expected store digest, separate from
+//! published objects. Persist accepted bytes before advancing the durable
+//! length. Reopen that prefix after a crash or cancellation. A lost reply
+//! leaves the same range pending. Only verified() may feed the store.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Request {
+    Offline |
+    Range(digest: crate::Digest, offset: usize, remaining: usize) |
+    Ready
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Error {
+    InvalidLength |
+    WrongRange |
+    WrongDigest
+}
+
+sealed type Download<'a>(
+    digest: crate::Digest,
+    bytes: &'a mut [u8],
+    received: usize,
+    corrupt: bool,
+)
+
+impl<'a> Download<'a> {
+    /// The caller bounds the size before allocating. The size and digest
+    /// describe the entire stored object, including the file or tree tag.
+    pub fn open(digest: crate::Digest, bytes: &'a mut [u8], saved: usize) -> Result<Self, Error> {
+        if bytes.is_empty() || saved > bytes.len() {
+            return Err(Error::InvalidLength);
+        }
+        let mut transfer = Download { digest, bytes, received: saved, corrupt: false };
+        transfer.check()?;
+        Ok(move transfer)
+    }
+
+    fn check(mut self) -> Result<(), Error> {
+        if self.received == self.bytes.len() && blaze_blake3::hash(self.bytes) != self.digest {
+            self.corrupt = true;
+            return Err(Error::WrongDigest);
+        }
+        Ok(())
+    }
+
+    pub fn saved(self) -> Result<usize, Error> {
+        if self.corrupt { return Err(Error::WrongDigest); }
+        Ok(self.received)
+    }
+
+    pub fn next(self, online: bool) -> Result<Request, Error> {
+        let offset = self.saved()?;
+        let remaining = self.bytes.len() - offset;
+        if remaining == 0 { return Ok(Request::Ready); }
+        if !online { return Ok(Request::Offline); }
+        Ok(Request::Range { digest: self.digest, offset, remaining })
+    }
+
+    /// Give the actual response offset (zero for a whole-body reply).
+    /// Reject duplicates, holes and changes to the declared object size
+    /// before writing any bytes. Discard a corrupt partial as a unit.
+    pub fn accept(mut self, offset: usize, total: usize, chunk: &[u8]) -> Result<(), Error> {
+        if offset != self.saved()? || total != self.bytes.len() ||
+            chunk.is_empty() || chunk.len() > total - offset {
+            return Err(Error::WrongRange);
+        }
+        let end = offset + chunk.len();
+        self.bytes[offset..end].copy_from_slice(chunk);
+        self.received = end;
+        self.check()
+    }
+
+    pub fn verified(self) -> Option<&[u8]> {
+        if !self.corrupt && self.received == self.bytes.len() {
+            return Some(&self.bytes[..]);
+        }
+        None
+    }
+}
+
+#[test]
+fn resume_at_every_cut_including_a_complete_offline_hit() {
+    let object = b"\x00function";
+    let digest = blaze_blake3::hash(object);
+    let size = object.len();
+    for cut in 0..=size {
+        let mut scratch = [0; 9];
+        let saved = {
+            let mut first = Download::open(digest, &mut scratch, 0).unwrap();
+            if cut > 0 { first.accept(0, size, &object[..cut]).unwrap(); }
+            first.saved().unwrap()
+        };
+        let mut resumed = Download::open(digest, &mut scratch, saved).unwrap();
+        if cut < size {
+            assert!(resumed.verified().is_none());
+            assert_eq!(resumed.next(false), Ok(Request::Offline));
+            let retry = Request::Range { digest, offset: cut, remaining: size - cut };
+            assert_eq!(resumed.next(true), Ok(retry));
+            // No delivery, then another request and a delayed duplicate.
+            assert_eq!(resumed.next(true), Ok(retry));
+            resumed.accept(cut, size, &object[cut..]).unwrap();
+            assert_eq!(resumed.accept(cut, size, &object[cut..]), Err(Error::WrongRange));
+        }
+        assert_eq!(resumed.next(false), Ok(Request::Ready));
+        assert_eq!(resumed.verified().unwrap(), &object[..]);
+    }
+}
+
+#[test]
+fn a_lying_peer_cannot_overwrite_a_prefix_or_publish_bad_bytes() {
+    let digest = blaze_blake3::hash(b"\x00abc");
+    let mut scratch = [0; 4];
+    {
+        let mut transfer = Download::open(digest, &mut scratch, 1).unwrap();
+        assert_eq!(transfer.accept(0, 4, b"fake"), Err(Error::WrongRange));
+        assert_eq!(transfer.accept(1, 5, b"abc"), Err(Error::WrongRange));
+        assert_eq!(transfer.accept(1, 4, b"abcd"), Err(Error::WrongRange));
+        assert_eq!(transfer.saved(), Ok(1));
+        assert_eq!(transfer.accept(1, 4, b"abd"), Err(Error::WrongDigest));
+        assert_eq!(transfer.next(true), Err(Error::WrongDigest));
+        assert!(transfer.verified().is_none());
+    }
+    assert!(matches!(Download::open(digest, &mut scratch, 4), Err(Error::WrongDigest)));
+}
