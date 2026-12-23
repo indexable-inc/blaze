@@ -239,7 +239,7 @@ impl Default for Faults {
     fn default() -> Faults {
         Faults {
             fail_one_in: 0,
-            max_latency: const { Duration::from_micros(200) },
+            max_latency: Duration::from_micros(200),
             no_clone: false,
             lose_change_one_in: 0,
             interrupt_one_in: 0,
