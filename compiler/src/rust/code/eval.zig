@@ -855,22 +855,17 @@ pub const Frame = struct {
                 return call.target orelse error.UnreachableExecuted;
             },
             .direct => |*c| {
-                try self.enter(c.body, depth);
-                const registers = try self.a.dupe(numbers.Register, c.about.registers);
-                defer self.a.free(registers);
+                var child = try self.enter(c.body, c.about, fuel, depth);
+                defer child.release();
+                const registers = child.registers;
                 for (c.args) |arg| switch (arg.from) {
                     .bits => |bits| try registers[arg.to].put(bits),
                     .held => |h| try registers[arg.to].put(h.take(self.registers)),
                 };
-                const rooms = try self.a.alloc(Room, c.about.numbers.places);
-                defer self.a.free(rooms);
-                @memset(rooms, .{});
-                var child = self.below(c.body, c.about, rooms, registers, fuel);
-                defer child.elements.deinit(self.a);
                 for (c.about.whole) |i| try child.live(i);
                 try child.run(fuel, bodies, depth + 1);
                 if (c.to) |to| try self.registers[to].put((numbers.Held{ .register = c.from.?, .part = .bits, .after = .moved }).take(registers));
-                try self.leave(rooms);
+                try self.leave(child.rooms);
                 return c.target;
             },
         }
@@ -943,16 +938,22 @@ pub const Frame = struct {
         }
         return .{ .direct = .{ .body = body, .about = about, .args = args, .from = from, .to = to, .target = target } };
     }
-    fn enter(self: *Frame, callee: *const graph.Body, depth: u8) !void {
+    fn enter(self: *Frame, callee: *const graph.Body, about: *Locals, fuel: *u64, depth: u8) !Frame {
         // The same as `recursion_limit` of rustc.
         if (depth >= 127) return error.EvalDepthLimit;
         try self.step(1);
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;
+        const rooms = try self.a.alloc(Room, about.numbers.places);
+        errdefer self.a.free(rooms);
+        @memset(rooms, .{});
+        const registers = try self.a.dupe(numbers.Register, about.registers);
+        return .{ .a = self.a, .ts = self.ts, .body = callee, .rooms = rooms, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source, .caller = self };
     }
-    /// A frame that this one calls.
-    fn below(self: *Frame, body: *const graph.Body, about: *Locals, rooms: []Room, registers: []numbers.Register, fuel: *u64) Frame {
-        return .{ .a = self.a, .ts = self.ts, .body = body, .rooms = rooms, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source, .caller = self };
+    fn release(self: *Frame) void {
+        self.elements.deinit(self.a);
+        self.a.free(self.registers);
+        self.a.free(self.rooms);
     }
     /// The end of a frame that this one called.
     fn leave(self: *Frame, rooms: []const Room) !void {
@@ -968,14 +969,9 @@ pub const Frame = struct {
     }
 
     fn callBody(self: *Frame, callee: *const graph.Body, about: *Locals, operands: []const graph.Operand, dest: ?Dest, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
-        try self.enter(callee, depth);
-        const rooms = try self.a.alloc(Room, about.numbers.places);
-        defer self.a.free(rooms);
-        @memset(rooms, .{});
-        const registers = try self.a.dupe(numbers.Register, about.registers);
-        defer self.a.free(registers);
-        var child = self.below(callee, about, rooms, registers, fuel);
-        defer child.elements.deinit(self.a);
+        var child = try self.enter(callee, about, fuel, depth);
+        defer child.release();
+        const registers = child.registers;
         for (about.whole) |i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
         // valid across the call, and expire when the owning frame returns.
@@ -1021,7 +1017,7 @@ pub const Frame = struct {
                 .slot => |s| if (s.t != ty.Ty.unit) try child.assign(s, .{ .use = .{ .move = .of(.ret) } }),
             },
         };
-        try self.leave(rooms);
+        try self.leave(child.rooms);
     }
 
     fn run(self: *Frame, fuel: *u64, bodies: *const Bodies, depth: u8) !void {
