@@ -1159,6 +1159,17 @@ pub const Render = struct {
 };
 
 test "reduce.printed source parses back to the same tree" {
+    try roundTrip(.rust2024, &.{
+        "#![no_std] use a::{self, b as _, c::*}; pub(in a::b) mod m { extern \"C\" { fn f(x: u8, ...); static mut S: u8; } } extern crate alloc as x;",
+        "struct U; pub struct T<'a: 'b, X: ?Sized + 'a = u8, const N: usize = 3>(pub &'a X, [u8; N]) where X: Fn(u8) -> u8; #[repr(u8)] enum E { A = 1, B(u8), C { x: u8 } } union V { a: u8 }",
+        "unsafe impl<T> !Send for S<T> where for<'a> &'a T: Tr<Item = u8, G<'a>: Copy> {} auto trait Q {} trait R: S { type A<'x>: B where Self: 'x; const C: u8 = 1; fn f(&'a mut self, _: impl Fn()) -> Self::A<'_>; }",
+        "async fn f(mut self: Box<Self>) -> impl Tr + use<'a, T> { let (a, ref mut b @ [_, .., 1..=2], &mut C { x, y: Some(z), .. }): (u8,) = <T as A>::b::<u8> else { return }; 'l: loop { break 'l } }",
+        "fn g() { x.0.1 += -1 * !y as u8 << 2; if let Some(x) = a && b { S { x, y: 1, ..z } } else if c {} else { [0; 3] }; for i in 0.. { match i { 1 | 2 if q => {} _ => a?.b::<T>(1)[2].await } } |x: u8, (y, _)| -> u8 { x } }",
+        "macro_rules! m { ($($x:expr),* $(,)?) => { $crate::f($($x),*) } } fn h() { m!(1, a >= b); let r#fn = &raw const p; unsafe { const { 1 } } ; (move || (1,), .., ..=2) }",
+    });
+}
+
+fn roundTrip(ed: ids.Edition, sources: []const S) !void {
     const T = std.testing;
     const parse = @import("../rust/syntax/parse.zig");
     var arena = std.heap.ArenaAllocator.init(T.allocator);
@@ -1167,20 +1178,13 @@ test "reduce.printed source parses back to the same tree" {
     const syms = try a.create(@import("../rust/symbols.zig").Symbols);
     try syms.init(a);
     defer syms.deinit();
-    for ([_]S{
-        "#![no_std] use a::{self, b as _, c::*}; pub(in a::b) mod m { extern \"C\" { fn f(x: u8, ...); static mut S: u8; } } extern crate alloc as x;",
-        "struct U; pub struct T<'a: 'b, X: ?Sized + 'a = u8, const N: usize = 3>(pub &'a X, [u8; N]) where X: Fn(u8) -> u8; #[repr(u8)] enum E { A = 1, B(u8), C { x: u8 } } union V { a: u8 }",
-        "unsafe impl<T> !Send for S<T> where for<'a> &'a T: Tr<Item = u8, G<'a>: Copy> {} auto trait Q {} trait R: S { type A<'x>: B where Self: 'x; const C: u8 = 1; fn f(&'a mut self, _: impl Fn()) -> Self::A<'_>; }",
-        "async fn f(mut self: Box<Self>) -> impl Tr + use<'a, T> { let (a, ref mut b @ [_, .., 1..=2], &mut C { x, y: Some(z), .. }): (u8,) = <T as A>::b::<u8> else { return }; 'l: loop { break 'l } }",
-        "fn g() { x.0.1 += -1 * !y as u8 << 2; if let Some(x) = a && b { S { x, y: 1, ..z } } else if c {} else { [0; 3] }; for i in 0.. { match i { 1 | 2 if q => {} _ => a?.b::<T>(1)[2].await } } |x: u8, (y, _)| -> u8 { x } }",
-        "macro_rules! m { ($($x:expr),* $(,)?) => { $crate::f($($x),*) } } fn h() { m!(1, a >= b); let r#fn = &raw const p; unsafe { const { 1 } } ; (move || (1,), .., ..=2) }",
-    }) |src| {
-        const first = try tt.lex(a, syms, src, .rust2024);
+    for (sources) |src| {
+        const first = try tt.lex(a, syms, src, ed);
         const one = try parse.parse(a, &first.tokens, .file, 0);
         try T.expectEqual(0, one.tree.faults().len);
         var r: Render = .init(a, &one.tree, first);
         try r.root();
-        const again = try tt.lex(a, syms, r.out.items, .rust2024);
+        const again = try tt.lex(a, syms, r.out.items, ed);
         const two = try parse.parse(a, &again.tokens, .file, 0);
         errdefer std.debug.print("{s}\n", .{r.out.items});
         try T.expectEqual(0, two.tree.faults().len);
