@@ -146,6 +146,8 @@ use std::{fmt, time::Duration};
 
 use blaze_sim::{Broke, Config, Tape};
 
+blaze_sim::trace_failures!();
+
 use crate::{
     Plant,
     cx::Cx,
