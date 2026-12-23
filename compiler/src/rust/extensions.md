@@ -37,7 +37,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Scoped selection | `with W { f(x) }`, blaze edition; each goal raised in the block either uses `W` or is refused (`witness_unreached`), as for `f::<T>(x)`, `<T as Trait>::f(x)` and a container built outside. `W` for a language trait other than the operators, `==`, `<` and `Clone` is refused (`GapScopedSyntaxTrait`) | syntax, names, body, flow, code | [rust.ext_types a with scope runs the impl it names](tests/body/scope.zig) |
 | Witness conversion | `#[blaze::converts(T)]` | pending | — |
 | Implementation capabilities | `impl W: Trait for T using log: Log {}` | pending; refused by name | [rust.ext_types using and with are refused by name where they have no meaning](tests/body/given.zig) |
-| Records | `{ a: T, b: U }` | pending | — |
+| Records | `{ a: T, b: U }` | partial, unverified. Closed records and complete patterns | [rust.ext_comptime line descriptions](tests/comptime.zig) |
 | Named arguments | `f({ a: x })` | pending | — |
 | Default arguments | `opts: { a: bool = false }`, `f({ .. })` | pending | — |
 | Views | `&self.{a}` | pending | — |
@@ -110,7 +110,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Reflection | `#[blaze::reflect]` opens private fields to `fields_of` | types | [rust.ext_comptime refuses by name and names the field](tests/comptime.zig) |
 | Marks | `#[blaze::mark(M)]` | pending | — |
 | Attribute definitions | `#[blaze::attr]` | pending | — |
-| Reflected types | `type_of!(desc)` | pending | — |
+| Reflected types | `const { ROW }` in a type | partial, unverified. [Status](/compiler/design/type-of.md) | [rust.ext_comptime line descriptions](tests/comptime.zig) |
 | Multiple target versions | `#[blaze::multiversion]` | pending | — |
 | Portable SIMD | `#![blaze::simd]`, `native_lanes!()` | pending | — |
 | Differentiation | `#[blaze::differentiable]` | pending | — |
