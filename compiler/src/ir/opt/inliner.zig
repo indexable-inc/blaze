@@ -453,12 +453,7 @@ fn bindParameter(scratch: Allocator, params: *std.ArrayListUnmanaged(Fixup), slo
 
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
-    var result = caller.*;
-    result.insts = .{};
-    result.blocks = .empty;
-    result.block_preds = .empty;
-    result.phi_incomings = .empty;
-    result.call_args = .empty;
+    var result = caller.emptyBody();
     errdefer result.deinit(allocator);
     try result.insts.ensureTotalCapacity(allocator, caller.insts.len + added);
     const starts = try scratch.alloc(BlockId, caller.blocks.items.len);
