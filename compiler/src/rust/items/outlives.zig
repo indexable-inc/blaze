@@ -6,7 +6,9 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const outlives = @import("../types/outlives.zig");
-const concat = @import("../types/solve/root.zig").concat;
+const infer = @import("../types/infer.zig");
+const solve = @import("../types/solve/root.zig");
+const concat = solve.concat;
 const bounds = @import("../types/solve/bounds.zig");
 const Reason = @import("../state.zig").Reason;
 const query = @import("../types/query.zig");
@@ -122,6 +124,7 @@ fn Checker(comptime Q: type) type {
         built: bool = false,
         /// A projection in a header could be a type that says more.
         hidden: bool = false,
+        env: ?Term = null,
         facts: Facts = .empty,
         /// How many of them `close` is through with.
         closed: usize = 0,
@@ -133,10 +136,43 @@ fn Checker(comptime Q: type) type {
             if (err != error.Reported) return err;
         }
 
+        /// The language asks this of the values of the projections in `t`, and of the impls that give them.
         fn written(c: *Self, t: Term) anyerror!void {
             var walk: Needs = .{ .c = c };
-            _ = try walk.visit(t);
+            const flags = c.ts.flags(t);
+            if (!(flags.has_param or flags.has_region)) return;
+            var value = t;
+            if (flags.has_alias) {
+                var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+                var cache: solve.Cache = .{};
+                var solver = solve.Solver(Q).init(c.q, &table, &cache, try c.clausesAround());
+                if ((try solver.normalize(&value)).status != .yes) return error.GapUnnormalizedAlias;
+                value = try table.resolve(value);
+                for (table.owed.items) |debt| switch (debt.need) {
+                    .predicate => |i| try walk.declared((try outlives.declared(c.q, debt.def))[i], try table.resolve(debt.args)),
+                    .header => try walk.need(try table.resolve(debt.subject), .re_static, "E0477"),
+                    // Only a table that erases lifetimes owes these.
+                    .goal, .result => return error.UnexpectedDebt,
+                };
+            }
+            _ = try walk.visit(value);
             try c.say(walk.code);
+        }
+        fn clausesAround(c: *Self) !Term {
+            if (c.env) |known| return known;
+            var env: std.ArrayList(ty.Arg) = .empty;
+            var d = c.owner;
+            for (0..64) |_| {
+                for (try c.q.predicates(d)) |p| if (!outlives.is(c.ts, p)) try env.append(c.a, .of(.ty, p));
+                if (c.q.kind(d) == .trait) try env.append(c.a, .of(.ty, try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try c.q.identity(d), .polarity = .positive, .constness = .not } })));
+                d = c.q.parent(d) orelse break;
+                switch (c.q.kind(d)) {
+                    .impl, .trait, .fn_, .assoc_fn => {},
+                    else => break,
+                }
+            } else return error.PredicateParentDepth;
+            c.env = try c.ts.list(env.items);
+            return c.env.?;
         }
 
         /// A clause is assumed, but the types it names are not.
