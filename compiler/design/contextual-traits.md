@@ -2,9 +2,8 @@
 
 ## What exists
 
-[Below the syntax](/compiler/design/syntax-without-habits.md#below-the-syntax)
-asks for a choice per call. Keep the witness we already have. Paths below
-start at `compiler/src/rust/`.
+Use existing witnesses for [call choices](/compiler/design/syntax-without-habits.md#below-the-syntax).
+Paths below start at `compiler/src/rust/`.
 
 - `tests/witness.zig:3–35` declares `impl W:Ord for S`. A plain impl is the
   default. `S via W` selects W, including its associated types. Slices can
@@ -43,9 +42,9 @@ checks even when paired with a receiver for a Rust call. No ambient
 
 Infer ordinary inputs first. Match an explicit witness by path against
 the full goal, otherwise forward the enclosing bound for that same goal,
-otherwise use the unique unnamed impl. Require a label at the call if
-two enclosing roles fit. Reject an inapplicable explicit choice even if
-a default exists. Defer open goals, report missing inputs at the call.
+otherwise use the unique unnamed impl. Write `by: default` to bypass
+forwarding. Require a label if two roles fit. Never retry a bad choice.
+Defer open goals, report missing inputs at the call.
 Normalize `T::Out` under the selected bound (`by::Out` to disambiguate).
 An expected output checks that result and never selects a different impl.
 
@@ -112,9 +111,8 @@ tests, domain types, storage and Rust formatting bridges.
 
 ## Landing order
 
-Report both overlap sites first. Then bind one explicit role through
-named arguments, test slice sort and rejected map reads, then generalize
-families, vtables and finally the domain. Keep contextual syntax out of
-Rust macro matching. Canonicalize default choices away before instance
-lookup. Expected identical default machine code. Compare emitted bodies
-and instance counts for omitted and explicit defaults before shipping.
+After overlap diagnostics, bind one role through named arguments. Test
+slice sort and rejected map reads before families, vtables and the domain.
+Keep Rust macro matching unchanged. Erase default choices before instance
+lookup. Expected identical machine code. Compare bodies and instance
+counts for old calls, omitted defaults and `by: default`.
