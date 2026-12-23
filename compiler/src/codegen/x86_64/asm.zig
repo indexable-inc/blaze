@@ -652,12 +652,12 @@ fn regMem(o: *Output, store: u8, load: u8, dst: Operand, src: Operand) Error!voi
 fn move(o: *Output, dst: Operand, src: Operand, kind: enum { mov, movabs }) Error!void {
     // `movabs` with an address of eight bytes is another instruction.
     try need(kind == .mov or src == .imm);
-    if (isReg(dst, .control) or isReg(src, .control) or isReg(dst, .debug) or isReg(src, .debug)) {
-        const to = dst.reg.class != .gp;
-        const special = (if (to) dst else src).reg;
-        const r = if (to) src else dst;
+    const to_special = isReg(dst, .control) or isReg(dst, .debug);
+    if (to_special or isReg(src, .control) or isReg(src, .debug)) {
+        const special = (if (to_special) dst else src).reg;
+        const r = if (to_special) src else dst;
         try need(isGp(r) and r.reg.size == 8);
-        const op = [_]u8{ 0x0f, @as(u8, 0x20) + @as(u8, @intFromBool(special.class == .debug)) + @as(u8, if (to) 2 else 0) };
+        const op = [_]u8{ 0x0f, @as(u8, 0x20) + @as(u8, @intFromBool(special.class == .debug)) + @as(u8, if (to_special) 2 else 0) };
         try emit(o, .{ .op = &op, .reg = special.n, .rm = r });
         return;
     }
@@ -1384,9 +1384,12 @@ test "codegen.x86_64.asm branches, symbols and refusals" {
     try t.expectEqual(asmr.Ref{ .at = 7, .symbol = 4, .kind = .call }, o.refs.items[0]);
     try t.expectEqual(asmr.Ref{ .at = 33, .symbol = 5, .kind = .{ .address = 0 } }, o.refs.items[1]);
     inline for (.{
-        .{ "frobnicate rax", error.UnknownInstruction },            .{ "add rax, ebx", error.InvalidOperands },      .{ "mov [rax], 5", error.InvalidOperands },
-        .{ "add rax, 0x80000000", error.ImmediateRange },           .{ "mov ah, sil", error.InvalidOperands },       .{ "mov rax, [rbx + rsp*2]", error.InvalidOperands },
-        .{ "vaddpd zmm0 {k8}, zmm1, zmm2", error.InvalidOperands }, .{ ".section .init", error.UnknownInstruction }, .{ "mov rax, [\x013]", error.InvalidOperands },
+        .{ "mov [rax], cr3", error.InvalidOperands },               .{ "mov [rbx], dr6", error.InvalidOperands },
+        .{ "frobnicate rax", error.UnknownInstruction },            .{ "add rax, ebx", error.InvalidOperands },
+        .{ "mov [rax], 5", error.InvalidOperands },                 .{ "add rax, 0x80000000", error.ImmediateRange },
+        .{ "mov ah, sil", error.InvalidOperands },                  .{ "mov rax, [rbx + rsp*2]", error.InvalidOperands },
+        .{ "vaddpd zmm0 {k8}, zmm1, zmm2", error.InvalidOperands }, .{ ".section .init", error.UnknownInstruction },
+        .{ "mov rax, [\x013]", error.InvalidOperands },
     }) |bad| {
         o = .{ .a = arena.allocator() };
         try t.expectError(bad[1], asmr.assemble(&o, bad[0], Target.comments, &target));
