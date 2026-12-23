@@ -594,6 +594,8 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
         const def = switch (n) {
             .field => |x| blk: {
                 const base = ts.get(adjusted(t, x.value));
+                // What `inline for` knows about a member, as in `v.name`. No declaration gives it, so nothing hides it.
+                if (base == .param and r == .builtin) continue;
                 if (base == .tuple) continue;
                 if (base != .adt or r != .field) return error.FieldVisibility;
                 const adt = try q.adt(base.adt.def);

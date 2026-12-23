@@ -62,10 +62,12 @@ pub fn pointer(c: *lower.Context, item: ty.Ty) !ssa.ValueId {
 pub const Functions = struct {
     by_type: IdMap(ty.Ty, memory.Pointer) = .empty,
     by_address: IdMap(u32, ty.Ty) = .empty,
+    pure: IdMap(u32, void) = .empty,
 
     pub fn deinit(f: *Functions, a: std.mem.Allocator) void {
         f.by_type.deinit(a);
         f.by_address.deinit(a);
+        f.pure.deinit(a);
     }
     pub fn reify(f: *Functions, frame: *eval.Frame, dst: eval.Slot, op: g.Operand) !void {
         try calls.checkItem(op);
@@ -78,7 +80,12 @@ pub const Functions = struct {
             },
         };
         if (frame.ts.tag(item) != .fn_def or frame.ts.tag(dst.t) != .fn_ptr) return error.GapFunctionItem;
-        try frame.mem.writePointer(dst.address, dst.by(8), try f.address(frame, item));
+        const ptr = try f.address(frame, item);
+        if (frame.ts.field(frame.ts.field(dst.t, .fn_ptr, .sig), .sig, .flags).pure) {
+            if (frame.loaded.stage == .running) return error.GapConstPureFunctionPointer;
+            try f.pure.put(frame.a, ptr.id, {});
+        }
+        try frame.mem.writePointer(dst.address, dst.by(8), ptr);
     }
     pub fn address(f: *Functions, frame: *eval.Frame, item: ty.Ty) !memory.Pointer {
         if (f.by_type.get(item)) |known| return known;

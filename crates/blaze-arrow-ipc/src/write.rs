@@ -166,6 +166,7 @@ struct Body<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Body<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = &self.storage;
         let _buffers = LinearGuard::new(replace_linear(&mut self.buffers, cap::Vec::new()), |v| v.drop_with_fn(storage, drop));
@@ -405,6 +406,7 @@ struct Dict<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Dict<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.slots, cap::Vec::new()).drop_with_fn(&self.storage, drop);
     }
@@ -511,6 +513,7 @@ pub struct StreamWriter<A: Allocator + Clone> {
 }
 
 impl<A: Allocator + Clone> Drop for StreamWriter<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // A field or metadata string can run a user allocator's destructor.
         // Keep the remaining buffers guarded even if that destructor unwinds.

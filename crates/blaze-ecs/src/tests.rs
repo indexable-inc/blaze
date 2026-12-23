@@ -2465,6 +2465,14 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
         let total_grouped: usize =
             grouped.groups.as_slice().iter().map(|g| grouped.group_entities(g).len()).sum();
         assert_eq!(total_grouped, 3);
+        for group in grouped.groups.as_slice() {
+            if group.group_key == red {
+                assert_eq!(grouped.group_entities(group), &[e2]);
+            } else {
+                assert_eq!(group.group_key, blue);
+                assert_eq!(grouped.group_entities(group), &[e1, e3]);
+            }
+        }
         grouped.free();
 
         // `order_by` sorts deterministically by Pos.x ascending: e2(10), e3(20), e1(30)!

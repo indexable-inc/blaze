@@ -230,16 +230,17 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         w.write_uint(self.suspend_point_id)?;
         w.write_bytes(self.state_snapshot.as_slice())?;
 
-        let entry_count = if plant.has(DurablePlant::DropLastEntryOnEncode) && !self.entries.is_empty() {
-            self.entries.len() - 1
-        } else {
-            self.entries.len()
-        };
-        let Ok(count) = u64::try_from(entry_count) else {
+        let mut entries = self.entries();
+        if plant.has(DurablePlant::DropLastEntryOnEncode) {
+            if let Some((_, prefix)) = entries.split_last() {
+                entries = prefix;
+            }
+        }
+        let Ok(count) = u64::try_from(entries.len()) else {
             return Err(DurableError::Cbor { at: w.pos, why: "array length too large" });
         };
         w.write_array(count)?;
-        for entry in self.entries.as_slice().iter().take(entry_count) {
+        for entry in entries {
             w.write_array(4)?;
             w.write_uint(entry.seq)?;
             w.write_bytes(&entry.schema_hash.0)?;

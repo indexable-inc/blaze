@@ -382,6 +382,7 @@ pub struct Monomial<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for Monomial<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.powers, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }
@@ -544,6 +545,7 @@ pub struct Poly<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for Poly<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.terms, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }

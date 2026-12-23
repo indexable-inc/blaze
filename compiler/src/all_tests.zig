@@ -97,6 +97,7 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
+    _ = @import("ir/opt/validate.zig");
     _ = @import("ir/ssa/placement.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
@@ -346,6 +347,7 @@ comptime {
     _ = @import("rust/tests/items/written.zig");
     _ = @import("rust/tests/kept.zig");
     _ = @import("rust/tests/linear.zig");
+    _ = @import("rust/tests/linear_library.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/assembly.zig");
     _ = @import("rust/tests/mono/callable.zig");

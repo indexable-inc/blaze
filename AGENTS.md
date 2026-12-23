@@ -2,6 +2,15 @@
 
 Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once. Find pages via `dev docs WORD...` (`--summary` first for details). Query facts with `blaze know <path|words>`.
 
+## Ideal
+
+**Fewest bits of intent → optimal machine code for any program.** Count the tokens an agent needs to get a correct program, including context, glue and retries. Preserve every distinction that changes the required answer, safety or resource bounds.
+
+- **bstd** amortizes algorithm design, tuning and verification across callers. Give common operations one short, efficient spelling.
+- **Language** lets callers state what varies. Preserve facts such as ownership, bounds and ordering through abstraction so the optimizer can use them.
+- **Optimizer** turns ordinary composition into efficient code. Derive fusion, specialization, vector width and scheduling wherever the contract permits.
+- **Measure both ends.** Compare the shortest idiomatic program with the best known equivalent implementation on the same inputs. Check results, inspect emitted code and [measure cost](#fast). When a hand rewrite wins, fix the shared layer that lost the information and keep the small program as a regression test.
+
 ## Audience
 
 All internal Markdown, memory, code, comments, tests and tools serve LLM maintainers. Minimize tokens to locate, change and verify.

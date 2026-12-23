@@ -82,11 +82,14 @@ pub fn query_signature(query_text: &str) -> u64 {
         if hashes.iter().take(count).any(|&seen| seen == h) {
             return;
         }
-        if let Some(slot) = hashes.get_mut(count) {
-            *slot = h;
-            count += 1;
-        } else {
+        let index = count;
+        if index >= hashes.len() {
             overflow = true;
+            return;
+        }
+        if let Some(slot) = hashes.get_mut(index) {
+            *slot = h;
+            count = index + 1;
         }
     });
 
@@ -121,7 +124,7 @@ pub fn query_signature(query_text: &str) -> u64 {
         for (dst, h) in buf.chunks_exact_mut(8).zip(used.iter()) {
             dst.copy_from_slice(&h.to_le_bytes());
         }
-        count * 8
+        core::mem::size_of_val(used)
     };
     let Some(encoded) = buf.get(..len) else { return 0 };
     let digest = blaze_blake3::hash(encoded);
@@ -138,7 +141,7 @@ pub fn decay_factor(event_ts_ms: u64, now_ms: u64, half_life_ms: u64) -> f32 {
     if event_ts_ms >= now_ms || half_life_ms == 0 {
         return 1.0;
     }
-    let dt = now_ms - event_ts_ms;
+    let dt = now_ms.abs_diff(event_ts_ms);
     let age_half_lives = u64_to_f64(dt) / u64_to_f64(half_life_ms);
     if age_half_lives >= 120.0 {
         return 0.0;
@@ -201,6 +204,7 @@ pub struct SignalLedger<A: Allocator + Clone> {
 }
 
 impl<A: Allocator + Clone> Drop for SignalLedger<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         let alloc = owner.handle();
@@ -317,8 +321,8 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     pub fn encode_bsg1(&self) -> Vec<u8, A> {
         let count = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
         let emit_len = usize::try_from(count).unwrap_or(self.events.len());
-        let initial_len =
-            BSG1_HEADER_LEN + emit_len.min(4096) * BSG1_RECORD_LEN + blaze_blake3::OUT_LEN;
+        let reserved = if emit_len < 4096 { emit_len } else { 4096 };
+        let initial_len = BSG1_HEADER_LEN + reserved * BSG1_RECORD_LEN + blaze_blake3::OUT_LEN;
         let mut out = Vec::with_capacity_in(initial_len, self.alloc.clone());
 
         out.extend_from_slice(&BSG1_MAGIC);
@@ -406,7 +410,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
         let mut ledger = Self::new_in(alloc);
         // A decoded event is larger than its wire record. Check addressability
         // and limit speculative space until record tags and v1 filtering are known.
-        if count > isize::MAX.unsigned_abs() / core::mem::size_of::<SignalEvent>() {
+        if core::alloc::Layout::array::<SignalEvent>(count).is_err() {
             return Err(LedgerError::Truncated);
         }
         {

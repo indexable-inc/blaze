@@ -90,6 +90,8 @@ pub const Integer = struct {
 
     /// Shifting by the width or more wraps. A width that is no power of two divides.
     pub fn amount(t: Integer, b: *Builder, n: V) !V {
+        // Keep immediate shifts visible to instruction selection. Overflow checks use the original operand.
+        if (b.constantOf(n)) |by| return if (by < t.bits) n else b.constU64(by % t.bits);
         if (std.math.isPowerOfTwo(t.bits)) return b.bitAnd(n, try b.constU64(t.bits - 1));
         return b.urem(n, try b.constU64(t.bits));
     }
@@ -135,7 +137,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     c.location = entry.location;
     const entered = try unwind.entered(&c, a, opts);
     defer if (entered) |x| a.free(x);
-    if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
+    if (opts.variadic_definition != .none) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
         c.site = .{ .crate = body.owner.crate, .origin = block.origin };
@@ -236,7 +238,6 @@ pub const Context = struct {
     b: *Builder,
     direct: ?[]V,
     block_base: u32 = 0,
-    va_target: ?@import("abi.zig").Target = null,
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,

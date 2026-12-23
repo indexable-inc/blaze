@@ -242,7 +242,7 @@ pub fn Printer(comptime Queue: type) type {
                 .ct_unevaluated => return error.GapTypeNameConstant,
                 .pattern => return error.GapTypeNamePattern,
                 .infer, .placeholder, .err, .re_infer, .re_placeholder, .ct_infer => return error.GapOpenInstance,
-                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }
         }
 

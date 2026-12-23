@@ -113,7 +113,7 @@ const Machine = struct {
 };
 
 /// Windows raises structured exceptions, so no landing pad is made there.
-const no_runtime = @import("builtin").os.tag == .windows;
+pub const no_runtime = @import("builtin").os.tag == .windows;
 
 const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
     \\#[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
@@ -174,7 +174,7 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
     if (!no_runtime) try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 4 });
 }
 
-fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimized: bool) !void {
+pub fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimized: bool) !void {
     // The exception that `catch_unwind` hands over is the one thrown.
     const entry = "fn got(p:*mut i32,e:*mut u8){if e as usize==0x1234 {unsafe{*p=*p+1000000}}} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,got) {if n<1000000 {n=-1}}} n}";
     var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };

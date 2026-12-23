@@ -8,6 +8,10 @@ const unseen = std.math.maxInt(u32);
 // idempotent, so a component settles in one pass without requeuing callers.
 // `cycle`: what each member of a cycle has by that alone.
 pub fn settle(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits) ![]Bits {
+    return settleMasked(Bits, a, starts, edges, local, cycle, null);
+}
+
+pub fn settleMasked(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits, trusted: ?[]const Bits) ![]Bits {
     const n = local.len;
     const rev = try a.alloc(usize, n + 1);
     @memset(rev, 0);
@@ -55,8 +59,10 @@ pub fn settle(Bits: type, a: A, starts: []const usize, edges: []const u32, local
         var i: usize = 0;
         var summary: Bits = 0;
         var recursive = false;
+        var masked = false;
         while (i < count) : (i += 1) {
             const v = stack[i];
+            if (trusted) |m| masked = masked or m[v] != 0;
             summary |= local[v];
             for (edges[starts[v]..starts[v + 1]]) |next| {
                 if (next == v) recursive = true;
@@ -71,13 +77,36 @@ pub fn settle(Bits: type, a: A, starts: []const usize, edges: []const u32, local
         }
         for (stack[0..count]) |v| {
             if (recursive or count > 1) local[v] |= cycle;
-            rows[v] = summary | local[v];
+            if (!masked) rows[v] = summary | local[v];
+        }
+        if (!masked) continue;
+
+        // Trust cuts only selected effects at one vertex. Members of this
+        // component can disagree, so propagate changes to their callers.
+        const masks = trusted.?;
+        for (stack[0..count]) |v| cursor[v] = 1;
+        while (count != 0) {
+            count -= 1;
+            const v = stack[count];
+            cursor[v] = 0;
+            var bits = local[v];
+            for (edges[starts[v]..starts[v + 1]]) |next| bits |= rows[next];
+            bits &= ~masks[v];
+            if (bits == rows[v]) continue;
+            rows[v] = bits;
+            // Callers outside this component have yet to be visited.
+            for (callers[rev[v]..rev[v + 1]]) |caller| {
+                if (seen[caller] or cursor[caller] != 0) continue;
+                stack[count] = caller;
+                count += 1;
+                cursor[caller] = 1;
+            }
         }
     }
     return rows;
 }
 
-pub fn witness(a: A, starts: []const usize, edges: []const u32, local: []const Row, root: u32, mask: Row) ![]const u32 {
+pub fn witness(a: A, starts: []const usize, edges: []const u32, local: []const Row, rows: []const Row, root: u32, mask: Row) ![]const u32 {
     const parent = try a.alloc(u32, local.len);
     @memset(parent, unseen);
     const queue = try a.alloc(u32, local.len);
@@ -97,7 +126,7 @@ pub fn witness(a: A, starts: []const usize, edges: []const u32, local: []const R
             }
         }
         for (edges[starts[v]..starts[v + 1]]) |next| {
-            if (parent[next] != unseen) continue;
+            if (parent[next] != unseen or rows[next] & mask == 0) continue;
             parent[next] = v;
             queue[len] = next;
             len += 1;

@@ -63,6 +63,7 @@ const Written = struct {
     sites: []const record.Site,
     data: []const record.Datum,
     calls: []const u32,
+    pure: []const u32,
     effects: @FieldType(record.Code, "effects"),
     made: bool,
 };
@@ -243,7 +244,7 @@ pub const Kept = struct {
         f.phi_incomings = .fromOwnedSlice(@constCast(b.phis));
         f.call_args = .fromOwnedSlice(@constCast(b.args));
         const out = try k.a.create(Record);
-        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .sites = x.sites, .data = x.data, .calls = x.calls, .effects = x.effects, .made = x.made } } };
+        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .sites = x.sites, .data = x.data, .calls = x.calls, .pure = x.pure, .effects = x.effects, .made = x.made } } };
         return .{ .record = out, .from = .{ .held = i } };
     }
 
@@ -312,6 +313,7 @@ pub const Kept = struct {
             .sites = code.sites,
             .data = code.data,
             .calls = code.calls,
+            .pure = code.pure,
             .effects = code.effects,
             .made = code.made,
         };

@@ -127,59 +127,25 @@ pub(crate) const ML_ENC_PACKED: [u32; 128] = [
     pack_seq(42, 5, 99), pack_seq(42, 5, 99), pack_seq(42, 5, 99), pack_seq(42, 5, 99),
 ];
 
-/// Branchless single-LUT LL encoder for valid `lit_len < 131_072` (no `Option` overhead).
-#[inline(always)]
-pub(crate) fn encode_ll_raw(lit_len: u32) -> (u8, u32, u32) {
-    if lit_len < 64 {
-        let idx = lit_len.widen_to::<usize>() & 63;
-        let packed = LL_ENC_PACKED.get(idx).copied().unwrap_or(0);
-        let code = packed.truncate_to::<u8>();
-        let bits = (packed >> 8) & 0xFF;
-        let base = packed >> 16;
-        return (code, lit_len - base, bits);
-    }
-    if lit_len < 128 {
-        return (25, lit_len - 64, 6);
-    }
-    let bits = 31u32 - lit_len.leading_zeros();
-    let code = (bits + 19).truncate_to::<u8>();
-    let base = 1u32 << bits;
-    (code, lit_len - base, bits)
-}
-
-/// Branchless single-LUT ML encoder for valid `match_len in 3..=131_074` (no `Option` overhead).
-#[inline(always)]
-pub(crate) fn encode_ml_raw(match_len: u32) -> (u8, u32, u32) {
-    let m = match_len.saturating_sub(3);
-    if m < 128 {
-        let idx = m.widen_to::<usize>() & 127;
-        let packed = ML_ENC_PACKED.get(idx).copied().unwrap_or(0);
-        let code = packed.truncate_to::<u8>();
-        let bits = (packed >> 8) & 0xFF;
-        let base = packed >> 16;
-        return (code, match_len - base, bits);
-    }
-    let bits = 31u32 - m.leading_zeros();
-    let code = (bits + 36).truncate_to::<u8>();
-    let base = (1u32 << bits) + 3;
-    (code, match_len - base, bits)
-}
-
-/// Branchless OF encoder for valid `offset_value >= 1` (no `Option` overhead).
-#[inline(always)]
-pub(crate) fn encode_of_raw(offset_value: u32) -> (u8, u32, u32) {
-    let bits = 31u32 - offset_value.leading_zeros();
-    let code = bits.truncate_to::<u8>();
-    (code, offset_value - (1u32 << bits), bits)
-}
-
 /// Fast branchless single-LUT LL encoder for `lit_len: u32` (`0..=131_071`).
 #[inline(always)]
 pub(crate) fn encode_ll_fast(lit_len: u32) -> Option<(u8, u32, u32)> {
     if lit_len >= 131_072 {
         return None;
     }
-    Some(encode_ll_raw(lit_len))
+    if lit_len < 64 {
+        let idx = lit_len.widen_to::<usize>() & 63;
+        let packed = *LL_ENC_PACKED.get(idx)?;
+        let code = packed.truncate_to::<u8>();
+        let bits = (packed >> 8) & 0xFF;
+        let base = packed >> 16;
+        return Some((code, lit_len.checked_sub(base)?, bits));
+    }
+    if lit_len < 128 {
+        return Some((25, lit_len - 64, 6));
+    }
+    let (log, extra, bits) = encode_of_fast(lit_len)?;
+    Some((log.checked_add(19)?, extra, bits))
 }
 
 /// Fast branchless single-LUT ML encoder for `match_len: u32` (`3..=131_074`).
@@ -188,16 +154,24 @@ pub(crate) fn encode_ml_fast(match_len: u32) -> Option<(u8, u32, u32)> {
     if match_len < 3 || match_len >= 131_075 {
         return None;
     }
-    Some(encode_ml_raw(match_len))
+    let m = match_len - 3;
+    if m < 128 {
+        let idx = m.widen_to::<usize>() & 127;
+        let packed = *ML_ENC_PACKED.get(idx)?;
+        let code = packed.truncate_to::<u8>();
+        let bits = (packed >> 8) & 0xFF;
+        let base = packed >> 16;
+        return Some((code, match_len.checked_sub(base)?, bits));
+    }
+    let (log, extra, bits) = encode_of_fast(m)?;
+    Some((log.checked_add(36)?, extra, bits))
 }
 
 /// Fast branchless OF encoder for `offset_value: u32` (`>= 1`).
 #[inline(always)]
 pub(crate) fn encode_of_fast(offset_value: u32) -> Option<(u8, u32, u32)> {
-    if offset_value == 0 {
-        return None;
-    }
-    Some(encode_of_raw(offset_value))
+    let bits = offset_value.checked_ilog2()?;
+    Some((bits.truncate_to::<u8>(), offset_value ^ 1u32.checked_shl(bits)?, bits))
 }
 
 /// Encode a literal length (`0..=131_071`) into `(ll_code, extra_val, extra_bits)` in O(1).
@@ -245,7 +219,7 @@ impl<'a> FwdBitReader<'a> {
             return 0;
         }
         let byte_idx = self.bit_pos / 8;
-        let bit_off = (self.bit_pos & 7).truncate_to::<u32>();
+        let bit_off = self.bit_pos & 7;
         let b0 = self.bytes.get(byte_idx).copied().unwrap_or(0);
         let b1 = self.bytes.get(byte_idx + 1).copied().unwrap_or(0);
         let b2 = self.bytes.get(byte_idx + 2).copied().unwrap_or(0);
@@ -286,17 +260,22 @@ impl<F: FnMut(u8) -> Result<(), AllocFailure>> FwdBitWriter<F> {
     }
 
     #[inline]
-    pub(crate) fn write(&mut self, val: u32, n: u32) -> Result<(), AllocFailure> {
+    pub(crate) fn write(&mut self, val: u32, n: u32) -> Result<(), ZstdError> {
+        let bits = self.bits;
+        if n > 32 || bits >= 8 {
+            return Err(ZstdError::CorruptFse);
+        }
         if n == 0 {
             return Ok(());
         }
-        let masked = if n >= 32 { u64::from(val) } else { u64::from(val) & ((1u64 << n) - 1) };
-        self.buf |= masked << self.bits;
-        self.bits += n;
+        let masked = u64::from(val) & ((1u64 << n) - 1);
+        self.buf |= masked << bits;
+        self.bits = bits + n;
         while self.bits >= 8 {
+            let pending = self.bits;
             (self.write_byte)(self.buf.truncate_to::<u8>())?;
             self.buf >>= 8;
-            self.bits -= 8;
+            self.bits = pending - 8;
         }
         Ok(())
     }
@@ -309,24 +288,25 @@ impl<F: FnMut(u8) -> Result<(), AllocFailure>> FwdBitWriter<F> {
     }
 }
 
+fn header_cutoff(threshold: i32, remaining: i32) -> Option<i32> {
+    threshold.checked_mul(2)?.checked_sub(1)?.checked_sub(remaining)
+}
+
 fn write_fse_header_inner(
     norm: &[i16],
     accuracy_log: u8,
     write_byte: impl FnMut(u8) -> Result<(), AllocFailure>,
-) -> Result<bool, AllocFailure> {
-    if !(5..=MAX_FSE_LOG).contains(&accuracy_log) || norm.len() > MAX_FSE_SYMBOLS {
+) -> Result<bool, ZstdError> {
+    if accuracy_log < 5 || accuracy_log > MAX_FSE_LOG || norm.len() > MAX_FSE_SYMBOLS {
         return Ok(false);
     }
-    let table_size: i32 = 1i32 << u32::from(accuracy_log);
+    let table_size: i32 = 1i32 << accuracy_log;
     let mut sum: i32 = 0;
     for &p in norm {
-        if p == -1 {
-            sum += 1;
-        } else if p > 0 {
-            sum += i32::from(p);
-        } else if p < -1 {
+        if p < -1 {
             return Ok(false);
         }
+        sum = sum.checked_add(if p == -1 { 1 } else { i32::from(p) }).ok_or(ZstdError::CorruptFse)?;
     }
     if sum != table_size {
         return Ok(false);
@@ -345,7 +325,7 @@ fn write_fse_header_inner(
             break;
         };
         let prob = i32::from(prob_i16);
-        let max: i32 = (2 * threshold - 1) - remaining;
+        let max = header_cutoff(threshold, remaining).ok_or(ZstdError::CorruptFse)?;
         let count: i32 = prob + 1;
         let small_bits = nb_bits.wrapping_sub(1);
 
@@ -354,7 +334,8 @@ fn write_fse_header_inner(
         } else if count < threshold {
             bw.write(u32::from_ne_bytes(count.to_ne_bytes()), nb_bits)?;
         } else {
-            bw.write(u32::from_ne_bytes((count + max).to_ne_bytes()), nb_bits)?;
+            let encoded = count.checked_add(max).ok_or(ZstdError::CorruptFse)?;
+            bw.write(u32::from_ne_bytes(encoded.to_ne_bytes()), nb_bits)?;
         }
 
         if prob == -1 {
@@ -362,7 +343,7 @@ fn write_fse_header_inner(
         } else if prob > 0 {
             remaining -= prob;
         }
-        idx += 1;
+        idx = idx.saturating_add(1);
 
         while remaining < threshold && nb_bits > 1 {
             nb_bits -= 1;
@@ -370,11 +351,11 @@ fn write_fse_header_inner(
         }
 
         if prob == 0 && remaining > 1 {
-            let mut zeros: usize = 0;
-            while norm.get(idx) == Some(&0) {
-                zeros += 1;
+            let start = idx;
+            while idx < norm.len() && norm.get(idx) == Some(&0) {
                 idx += 1;
             }
+            let mut zeros = idx.checked_sub(start).ok_or(ZstdError::CorruptFse)?;
             while zeros >= 3 {
                 bw.write(3, 2)?;
                 zeros -= 3;
@@ -530,12 +511,10 @@ impl SeqTables {
 
     #[inline(always)]
     pub(crate) fn max_seq_bits(&self) -> u32 {
-        u32::from(self.ll_max_eb)
-            + u32::from(self.of_max_eb)
-            + u32::from(self.ml_max_eb)
-            + u32::from(self.ll_log)
-            + u32::from(self.of_log)
-            + u32::from(self.ml_log)
+        [self.ll_max_eb, self.of_max_eb, self.ml_max_eb, self.ll_log, self.of_log, self.ml_log]
+            .into_iter()
+            .map(u32::from)
+            .sum()
     }
 
     #[inline(always)]
@@ -543,8 +522,13 @@ impl SeqTables {
         self.entries.get_masked(state)
     }
 
-    fn compile_inner(&mut self, dec: &FseDecTable, kind: SeqKind, log: u8) -> bool {
-        let table_size = 1usize << u32::from(log);
+    fn compile_inner(
+        &mut self,
+        dec: &FseDecTable,
+        kind: SeqKind,
+        log: u8,
+        table_size: usize,
+    ) -> bool {
         let mut max_eb: u8 = 0;
         match kind {
             SeqKind::Ll => {
@@ -619,7 +603,7 @@ impl SeqTables {
         if log > MAX_FSE_LOG {
             return Err(ZstdError::CorruptFse);
         }
-        if !self.compile_inner(dec, kind, log) {
+        if !self.compile_inner(dec, kind, log, 1usize << log) {
             return Err(ZstdError::CorruptSequences);
         }
         Ok(())
@@ -661,7 +645,7 @@ impl FseDecTable {
             return false;
         }
         let log_u32 = u32::from(accuracy_log);
-        let table_size = 1usize << log_u32;
+        let table_size = 1usize << accuracy_log;
         let table_mask = table_size - 1;
         let step = (table_size >> 1) + (table_size >> 3) + 3;
 
@@ -732,8 +716,11 @@ impl FseDecTable {
             let next_state = symbol_next.get_masked(sym_idx);
             symbol_next.set_masked(sym_idx, next_state.wrapping_add(1));
 
-            let high_bit = 15u32.wrapping_sub(next_state.leading_zeros());
-            let nb = log_u32.wrapping_sub(high_bit);
+            let Some(high_bit) = next_state.checked_ilog2() else { return false };
+            if high_bit > log_u32 {
+                return false;
+            }
+            let nb = log_u32 - high_bit;
             let base = (usize::from(next_state) << nb).wrapping_sub(table_size);
 
             self.entries.set_masked(
@@ -785,7 +772,7 @@ impl FseDecTable {
             return None;
         }
 
-        let table_size = 1i32 << u32::from(accuracy_log);
+        let table_size = 1i32 << accuracy_log;
         let mut remaining = table_size + 1;
         let mut threshold = table_size;
         let mut nb_bits: u32 = u32::from(accuracy_log) + 1;
@@ -817,7 +804,7 @@ impl FseDecTable {
             if nb_bits == 0 {
                 return None;
             }
-            let max: i32 = (2 * threshold - 1) - remaining;
+            let max = header_cutoff(threshold, remaining)?;
             let small_bits = nb_bits - 1;
             let small = i32::from_ne_bytes(reader.peek(small_bits).to_ne_bytes());
             let count: i32 = if small < max {
@@ -830,10 +817,10 @@ impl FseDecTable {
                 if !reader.consume(nb_bits) {
                     return None;
                 }
-                if full >= threshold { full - max } else { full }
+                if full >= threshold { full.checked_sub(max)? } else { full }
             };
 
-            let prob = count - 1;
+            let prob = count.checked_sub(1)?;
             // A single symbol filling the table requires RLE mode (RFC 8878 §3.1.1.3.2).
             if prob == table_size {
                 return None;
@@ -848,7 +835,7 @@ impl FseDecTable {
             }
 
             norm.set_masked(symbol, prob.truncate_to::<i16>());
-            symbol += 1;
+            symbol = symbol.checked_add(1)?;
             previous_is_zero = prob == 0;
 
             while remaining < threshold && nb_bits > 1 {
@@ -905,11 +892,11 @@ pub(crate) fn normalize_fse_counts(
         return None;
     }
     norm.fill(0);
-    let table_size: i32 = 1i32 << u32::from(accuracy_log);
-    let table_size_u64 = u64::try_from(table_size).ok()?;
+    let table_size: i32 = 1i32 << accuracy_log;
+    let table_size_u64 = 1u64 << accuracy_log;
     let total_u64 = u64::from(total);
     let mut max_sym: usize = 0;
-    let mut distinct: usize = 0;
+    let mut distinct = 0i32;
     let mut distributed: i32 = 0;
     let mut largest_sym: usize = 0;
     let mut largest_count: u32 = 0;
@@ -917,6 +904,9 @@ pub(crate) fn normalize_fse_counts(
     for (sym, &c) in counts.iter().enumerate() {
         if c == 0 {
             continue;
+        }
+        if distinct >= table_size {
+            return None;
         }
         distinct += 1;
         max_sym = sym;
@@ -932,23 +922,23 @@ pub(crate) fn normalize_fse_counts(
             i16::try_from(scaled).ok()?
         };
         *norm.get_mut(sym)? = p;
-        distributed += if p == -1 { 1 } else { i32::from(p) };
+        distributed = distributed.checked_add(if p == -1 { 1 } else { i32::from(p) })?;
     }
 
-    if distinct < 2 || i32::try_from(distinct).ok()? > table_size {
+    if distinct < 2 {
         return None;
     }
 
-    let diff = table_size - distributed;
+    let diff = table_size.checked_sub(distributed)?;
     if diff > 0 {
         let cur = i32::from(*norm.get(largest_sym)?);
         let eff = if cur == -1 { 1 } else { cur };
-        *norm.get_mut(largest_sym)? = i16::try_from(eff + diff).ok()?;
+        *norm.get_mut(largest_sym)? = i16::try_from(eff.checked_add(diff)?).ok()?;
     } else if diff < 0 {
-        let mut to_cut = -diff;
+        let mut to_cut = diff.checked_neg()?;
         let cur = i32::from(*norm.get(largest_sym)?);
-        if cur > to_cut + 1 {
-            *norm.get_mut(largest_sym)? = i16::try_from(cur - to_cut).ok()?;
+        if cur > to_cut.checked_add(1)? {
+            *norm.get_mut(largest_sym)? = i16::try_from(cur.checked_sub(to_cut)?).ok()?;
             to_cut = 0;
         }
         while to_cut > 0 {
@@ -961,7 +951,7 @@ pub(crate) fn normalize_fse_counts(
                 }
             }
             let s = best_s?;
-            *norm.get_mut(s)? -= 1;
+            *norm.get_mut(s)? = best_p.checked_sub(1)?;
             to_cut -= 1;
         }
     }
@@ -970,12 +960,12 @@ pub(crate) fn normalize_fse_counts(
     let mut check_sum: i32 = 0;
     for &p in norm.get(..=max_sym)? {
         if p == -1 {
-            check_sum += 1;
+            check_sum = check_sum.checked_add(1)?;
         } else if p > 0 {
             if i32::from(p) >= table_size {
                 return None;
             }
-            check_sum += i32::from(p);
+            check_sum = check_sum.checked_add(i32::from(p))?;
         }
     }
     if check_sum != table_size {
@@ -997,6 +987,35 @@ pub(crate) struct FseEncTable {
     table_size: u16,
     accuracy_log: u8,
     present_mask: u64,
+}
+
+#[inline]
+fn symbol_transform(log_u32: u32, count: u32, cursor: usize) -> Option<u64> {
+    if log_u32 > u32::from(MAX_ENC_LOG) {
+        return None;
+    }
+    let table_size_u32 = 1u32 << log_u32;
+    if count == 0 || count > table_size_u32 {
+        return None;
+    }
+    let cursor_u32 = cursor.truncate_to::<u32>();
+
+    // C `zstd` `FSE_symbolCompressionTransform`:
+    // `delta_nb_bits = (max_bits_out << 16) - min_state_plus`
+    // `delta_find_state = cumul - count` (wrapping u32, non-zero `delta_nb_bits` for all present symbols).
+    let (max_bits_out, min_state_plus) = if count == 1 {
+        (log_u32, table_size_u32)
+    } else {
+        let hb = (count - 1).checked_ilog2()?;
+        if hb > log_u32 {
+            return None;
+        }
+        let mbo = log_u32 - hb;
+        (mbo, count << mbo)
+    };
+    let delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
+    let delta_find_state = cursor_u32.wrapping_sub(count);
+    Some(u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32))
 }
 
 impl FseEncTable {
@@ -1060,7 +1079,7 @@ impl FseEncTable {
         self.state_table_biased.set_masked(0, 1);
         self.table_size = 1;
         self.accuracy_log = 0;
-        self.present_mask = 1u64 << u32::from(sym);
+        self.present_mask = 1u64 << sym_idx;
         Ok(())
     }
 
@@ -1082,8 +1101,7 @@ impl FseEncTable {
             return false;
         }
         let log_u32 = u32::from(log);
-        let table_size = 1usize << log_u32;
-        let table_size_u32 = 1u32 << log_u32;
+        let table_size = 1usize << log;
         let table_size_u16 = table_size.truncate_to::<u16>();
 
         let mut counts = Pow2Array::<u16, MAX_FSE_SYMBOLS>::splat(0);
@@ -1110,24 +1128,10 @@ impl FseEncTable {
             }
             present_mask |= 1u64 << sym;
             let count = u32::from(count_u16);
-            let cursor_u32 = cursor.truncate_to::<u32>();
-
-            // C `zstd` `FSE_symbolCompressionTransform`:
-            // `delta_nb_bits = (max_bits_out << 16) - min_state_plus`
-            // `delta_find_state = cumul - count` (wrapping u32, non-zero `delta_nb_bits` for all present symbols).
-            let (max_bits_out, min_state_plus) = if count == 1 {
-                (log_u32, table_size_u32)
-            } else {
-                let hb = 31u32.wrapping_sub(count.wrapping_sub(1).leading_zeros());
-                let mbo = log_u32.wrapping_sub(hb);
-                (mbo, count << mbo)
+            let Some(transform) = symbol_transform(log_u32, count, cursor) else {
+                return false;
             };
-            let delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
-            let delta_find_state = cursor_u32.wrapping_sub(count);
-            self.sym_tt.set_masked(
-                sym,
-                u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32),
-            );
+            self.sym_tt.set_masked(sym, transform);
             self.init_offset.set_masked(sym, cursor.truncate_to::<u8>());
             write_pos.set_masked(sym, cursor.truncate_to::<u16>());
 
@@ -1160,8 +1164,8 @@ impl FseEncTable {
             return false;
         }
         let log_u32 = u32::from(accuracy_log);
-        let table_size = 1usize << log_u32;
-        let table_size_u32 = 1u32 << log_u32;
+        let table_size = 1usize << accuracy_log;
+        let table_size_u32 = 1u32 << accuracy_log;
         let table_size_u16 = table_size.truncate_to::<u16>();
         let table_mask = table_size - 1;
         let step = (table_size >> 1) + (table_size >> 3) + 3;
@@ -1207,21 +1211,14 @@ impl FseEncTable {
                 return false;
             }
 
+            if sym >= MAX_FSE_SYMBOLS {
+                return false;
+            }
             present_mask |= 1u64 << sym;
-            let cursor_u32 = cursor.truncate_to::<u32>();
-            let (max_bits_out, min_state_plus) = if count == 1 {
-                (log_u32, table_size_u32)
-            } else {
-                let hb = 31u32.wrapping_sub(count.wrapping_sub(1).leading_zeros());
-                let mbo = log_u32.wrapping_sub(hb);
-                (mbo, count << mbo)
+            let Some(transform) = symbol_transform(log_u32, count, cursor) else {
+                return false;
             };
-            let delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
-            let delta_find_state = cursor_u32.wrapping_sub(count);
-            self.sym_tt.set_masked(
-                sym,
-                u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32),
-            );
+            self.sym_tt.set_masked(sym, transform);
             self.init_offset.set_masked(sym, cursor.truncate_to::<u8>());
             write_pos.set_masked(sym, cursor.truncate_to::<u16>());
             cursor = next_cursor;
@@ -1323,7 +1320,9 @@ impl FseEncTable {
         let delta_nb_bits = low_u32(packed);
         let delta_find_state = (packed >> 32).truncate_to::<u32>();
         let nb_bits = state.wrapping_add(delta_nb_bits) >> 16;
-        let bits_val = state & ((1u32 << nb_bits).wrapping_sub(1));
+        // The biased transition emits at most MAX_ENC_LOG (8) bits, a four-bit field.
+        let nb_bits = nb_bits & 0xf;
+        let bits_val = state & ((1u32 << nb_bits) - 1);
         let idx = (state >> nb_bits).wrapping_add(delta_find_state);
         let next_state = u32::from(self.state_table_biased.get_masked(idx.widen_to::<usize>()));
         (next_state, bits_val, nb_bits)
@@ -1344,6 +1343,39 @@ impl FseEncTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transform_requires_a_present_symbol_within_the_table() {
+        assert_eq!(symbol_transform(8, 0, 0), None);
+        assert_eq!(symbol_transform(8, 257, 0), None);
+        assert_eq!(symbol_transform(32, 2, 0), None);
+        assert_eq!(symbol_transform(8, 256, 0), Some(0xffff_ff00_0000_ff00));
+        assert_eq!(symbol_transform(8, 2, 2), Some(0x7fe00));
+    }
+
+    #[test]
+    fn sequence_codes_at_power_of_two_boundaries() {
+        assert_eq!(encode_ll_fast(127), Some((25, 63, 6)));
+        assert_eq!(encode_ll_fast(128), Some((26, 0, 7)));
+        assert_eq!(encode_ml_fast(130), Some((42, 31, 5)));
+        assert_eq!(encode_ml_fast(131), Some((43, 0, 7)));
+        assert_eq!(encode_of_fast(0), None);
+        assert_eq!(encode_of_fast(u32::MAX), Some((31, 0x7fff_ffff, 31)));
+    }
+
+    #[test]
+    fn fse_writer_packs_full_word_after_partial_byte() {
+        let mut expected = [0xd5u8, 0xff, 0xff, 0xff, 0x7f].into_iter();
+        let mut writer = FwdBitWriter::new(|byte| {
+            assert_eq!(expected.next(), Some(byte));
+            Ok(())
+        });
+        assert!(matches!(writer.write(0, 33), Err(ZstdError::CorruptFse)));
+        assert!(writer.write(0x55, 7).is_ok());
+        assert!(writer.write(u32::MAX, 32).is_ok());
+        assert!(writer.finish().is_ok());
+        assert_eq!(expected.next(), None);
+    }
 
     fn assert_norm_matches_dec(norm: &[i16], accuracy_log: u8) {
         let mut dec = FseDecTable::new_empty();
