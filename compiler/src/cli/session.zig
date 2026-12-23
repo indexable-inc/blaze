@@ -36,12 +36,15 @@ pub fn run(io: Io, ci: bool, out: *Io.Writer, execute: anytype) !u8 {
         const bytes = try a.alloc(u8, len);
         if (try r.readSliceShort(bytes) != len) return error.TruncatedRequest;
         const req = std.json.parseFromSliceLeaky(Request, a, bytes, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
             try answer(a, out, null, 1, "", try std.fmt.allocPrint(a, "invalid request: {t}\n", .{err}));
             continue;
         };
         var stdout: Io.Writer.Allocating = .init(a);
         var stderr: Io.Writer.Allocating = .init(a);
         const status = execute(a, io, ci, req.question, req.args, &stdout.writer, &stderr.writer, &state) catch |err| blk: {
+            // Do not reuse a project interrupted while building its answer.
+            if (err == error.OutOfMemory) return err;
             if (err != error.Diagnosed) try stderr.writer.print("blaze: {t}\n", .{err});
             break :blk @as(u8, 1);
         };
