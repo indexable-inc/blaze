@@ -12,26 +12,27 @@ pub mod mascot;
 
 pub use gpu::emit::emit_msl;
 
-gpu::entries![
-    harness::panel_vs,
-    harness::panel_fs,
-    harness::line_vs,
-    harness::line_fs,
-    harness::path_vs,
-    harness::path_fs,
-    harness::image_vs,
-    harness::image_fs,
-    harness::surface_vs,
-    harness::surface_fs,
-    harness::sprite_vs,
-    harness::sprite_fs,
-    harness::glyph_vs,
-    harness::glyph_fs,
-    mascot::mascot_vs,
-    mascot::mascot_fs,
-    mascot::mascot_quad_vs,
-    mascot::mascot_quad_fs,
-];
+/// Entry descriptors and function identities in device build order.
+pub static GPU_ENTRIES: gpu::Entries = gpu::Entries(&[
+    gpu::Entry { desc: &harness::panel_vs::ENTRY, code: gpu::Code(harness::panel_vs as *const ()) },
+    gpu::Entry { desc: &harness::panel_fs::ENTRY, code: gpu::Code(harness::panel_fs as *const ()) },
+    gpu::Entry { desc: &harness::line_vs::ENTRY, code: gpu::Code(harness::line_vs as *const ()) },
+    gpu::Entry { desc: &harness::line_fs::ENTRY, code: gpu::Code(harness::line_fs as *const ()) },
+    gpu::Entry { desc: &harness::path_vs::ENTRY, code: gpu::Code(harness::path_vs as *const ()) },
+    gpu::Entry { desc: &harness::path_fs::ENTRY, code: gpu::Code(harness::path_fs as *const ()) },
+    gpu::Entry { desc: &harness::image_vs::ENTRY, code: gpu::Code(harness::image_vs as *const ()) },
+    gpu::Entry { desc: &harness::image_fs::ENTRY, code: gpu::Code(harness::image_fs as *const ()) },
+    gpu::Entry { desc: &harness::surface_vs::ENTRY, code: gpu::Code(harness::surface_vs as *const ()) },
+    gpu::Entry { desc: &harness::surface_fs::ENTRY, code: gpu::Code(harness::surface_fs as *const ()) },
+    gpu::Entry { desc: &harness::sprite_vs::ENTRY, code: gpu::Code(harness::sprite_vs as *const ()) },
+    gpu::Entry { desc: &harness::sprite_fs::ENTRY, code: gpu::Code(harness::sprite_fs as *const ()) },
+    gpu::Entry { desc: &harness::glyph_vs::ENTRY, code: gpu::Code(harness::glyph_vs as *const ()) },
+    gpu::Entry { desc: &harness::glyph_fs::ENTRY, code: gpu::Code(harness::glyph_fs as *const ()) },
+    gpu::Entry { desc: &mascot::mascot_vs::ENTRY, code: gpu::Code(mascot::mascot_vs as *const ()) },
+    gpu::Entry { desc: &mascot::mascot_fs::ENTRY, code: gpu::Code(mascot::mascot_fs as *const ()) },
+    gpu::Entry { desc: &mascot::mascot_quad_vs::ENTRY, code: gpu::Code(mascot::mascot_quad_vs as *const ()) },
+    gpu::Entry { desc: &mascot::mascot_quad_fs::ENTRY, code: gpu::Code(mascot::mascot_quad_fs as *const ()) },
+]);
 
 #[cfg(test)]
 mod harness_tests;
