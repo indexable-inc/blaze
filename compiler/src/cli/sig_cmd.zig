@@ -85,7 +85,7 @@ const Request = struct {
             rec.* = try output.describe(a, dir, q, d);
             if (paths.get(d)) |path| rec.rust = try std.fmt.allocPrint(a, "{s} // {s}", .{ rec.rust, path });
             if (r.rows) |rows| {
-                const signature = if (rec.effects == null) rec.source orelse rec.rust else rec.rust;
+                const signature = if (rec.effects) |effects| try std.fmt.allocPrint(a, "{s}\neffects {s}", .{ rec.rust, effects }) else rec.source orelse rec.rust;
                 const message = if (rec.traits) |traits| try std.fmt.allocPrint(a, "{s}\ntraits {s}", .{ signature, traits }) else signature;
                 try rows.add(.{ .crate = q.db.crates.unkept[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = message });
             }
