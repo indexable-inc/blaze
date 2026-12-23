@@ -1,0 +1,343 @@
+//! Runs functions as they are written. The partial evaluator asks it for the result of a call, and the tests
+//! compare a program with what a pass or a code generator makes of it.
+const std = @import("std");
+const ssa = @import("mod.zig");
+const meaning = @import("meaning.zig");
+const Function = ssa.Function;
+const Inst = ssa.Inst;
+const NONE = ssa.NONE;
+const Interp = @This();
+
+pub const Limits = struct { fuel: u32 = 16_384, depth: u32 = 8 };
+const memory_bytes = 4096;
+const object_bytes = 1024;
+
+/// Unknown: the program does what this does not model, or ran out of fuel. Trap: the program stops there.
+pub const Error = error{ Unknown, Trap, OutOfMemory };
+
+/// A pointer keeps its object, so an access outside of it is found. The pointer itself may leave it and come back.
+pub const Value = union(enum) {
+    unknown,
+    word: u64,
+    rodata: u32,
+    slot: Slot,
+    packet: [2]u64,
+
+    pub const Slot = struct { base: u16, size: u16, off: u64 };
+
+    pub fn bits(v: Value) Error!u64 {
+        return if (v == .word) v.word else error.Unknown;
+    }
+};
+
+module: *const ssa.Module,
+a: std.mem.Allocator,
+fuel: u32,
+depth: u32,
+sp: u16 = 0,
+/// The operation that ended the run early.
+stopped: ?ssa.Op = null,
+mem: [memory_bytes]u8 = @splat(0),
+/// The bytes of `Module.globals` from the first that a program may name. Unknown without them.
+globals: ?Value.Slot = null,
+/// The bytes of `mem` that were written.
+written: std.StaticBitSet(memory_bytes) = .empty,
+/// Pointers stored at aligned offsets of `mem`.
+pointers: [memory_bytes / 8]Value = @splat(.unknown),
+
+pub fn init(a: std.mem.Allocator, module: *const ssa.Module, limits: Limits) Interp {
+    return .{ .module = module, .a = a, .fuel = limits.fuel, .depth = limits.depth };
+}
+
+pub fn allocate(m: *Interp, size: u32, alignment: u32) Error!Value.Slot {
+    if (size == 0 or size > object_bytes) return error.Unknown;
+    const natural = if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) 8 else @min(alignment, 64);
+    const base = std.mem.alignForward(u32, m.sp, @max(8, natural));
+    if (base + size > memory_bytes) return error.Unknown;
+    m.sp = @intCast(base + size);
+    const object: Value.Slot = .{ .base = @intCast(base), .off = 0, .size = @intCast(size) };
+    m.forget(object);
+    return object;
+}
+
+/// Gives the program its globals. Only for one whose run nothing else sees: it may write to them.
+pub fn give(m: *Interp) Error!void {
+    std.debug.assert(m.globals == null);
+    const bytes = m.module.globals.items;
+    if (bytes.len <= ssa.Module.runtime_globals_size or m.module.data_pointers.items.len != 0) return;
+    const own = bytes[ssa.Module.runtime_globals_size..];
+    m.globals = try m.allocate(@intCast(own.len), 8);
+    for (own, 0..) |byte, k| try m.store(.{ .slot = m.globals.? }, @intCast(k), 1, .{ .word = byte });
+}
+
+fn global(m: *const Interp, at: u32) Error!Value {
+    const object = m.globals orelse return error.Unknown;
+    if (at < ssa.Module.runtime_globals_size) return error.Unknown;
+    return .{ .slot = .{ .base = object.base, .size = object.size, .off = at - ssa.Module.runtime_globals_size } };
+}
+
+/// Nothing runs beside this program, so an ordered access is an access.
+fn ordered(m: *Interp, x: Inst, ptr: Value, v: Value) Error!Value {
+    const log = @backingInt(x.ty.atomicWidth() orelse return error.Unknown);
+    const width = @as(u32, 1) << log;
+    const old = if (x.op == .atomic_store) Value.unknown else try m.load(ptr, 0, width);
+    const new: u64 = switch (x.op) {
+        .atomic_load => return old,
+        .atomic_store, .atomic_rmw_xchg => try v.bits(),
+        .atomic_rmw_add => try old.bits() +% try v.bits(),
+        else => return error.Unknown,
+    };
+    try m.store(ptr, 0, width, .{ .word = new });
+    return old;
+}
+
+/// After this a load of any byte of the object fails.
+pub fn forget(m: *Interp, object: Value.Slot) void {
+    const end = @as(usize, object.base) + object.size;
+    m.written.setRangeValue(.{ .start = object.base, .end = end }, false);
+    @memset(m.pointers[object.base / 8 .. (end + 7) / 8], .unknown);
+}
+
+fn address(object: Value.Slot, off: u32, width: u32) Error!usize {
+    const at = object.off +% off;
+    if (at >= object.size or at + width > object.size) return error.Unknown;
+    return @intCast(object.base + at);
+}
+
+pub fn store(m: *Interp, ptr: Value, off: u32, width: u32, v: Value) Error!void {
+    if (ptr != .slot or v == .unknown or (v == .packet) != (width == 16)) return error.Unknown;
+    if (v == .packet) {
+        for (v.packet, 0..) |word, k| try m.store(ptr, off + @as(u32, @intCast(8 * k)), 8, .{ .word = word });
+        return;
+    }
+    const at = try address(ptr.slot, off, width);
+    @memset(m.pointers[at / 8 .. (at + width + 7) / 8], .unknown);
+    const pointer = v != .word;
+    if (pointer) {
+        if (width != 8 or at % 8 != 0) return error.Unknown;
+        m.pointers[at / 8] = v;
+    }
+    const word: u64 = if (pointer) 0 else v.word;
+    for (0..width) |k| m.mem[at + k] = @truncate(word >> @intCast(k * 8));
+    m.written.setRangeValue(.{ .start = at, .end = at + width }, true);
+}
+
+pub fn load(m: *const Interp, ptr: Value, off: u32, width: u32) Error!Value {
+    if (width == 16) {
+        const low = try m.load(ptr, off, 8);
+        const high = try m.load(ptr, off + 8, 8);
+        return .{ .packet = .{ try low.bits(), try high.bits() } };
+    }
+    const bytes = switch (ptr) {
+        .rodata => |base| blk: {
+            const start = @as(u64, base) + off;
+            if (start + width > m.module.rodata.items.len) return error.Unknown;
+            break :blk m.module.rodata.items[@intCast(start)..][0..width];
+        },
+        .slot => |object| blk: {
+            const at = try address(object, off, width);
+            if (width == 8 and at % 8 == 0 and m.pointers[at / 8] != .unknown) return m.pointers[at / 8];
+            for (at..at + width) |k| if (!m.written.isSet(k)) return error.Unknown;
+            break :blk m.mem[at..][0..width];
+        },
+        .word, .packet, .unknown => return error.Unknown,
+    };
+    var word: u64 = 0;
+    for (bytes, 0..) |byte, k| word |= @as(u64, byte) << @intCast(k * 8);
+    return .{ .word = word };
+}
+
+pub fn offset(m: *const Interp, base: Value, index: Value, scale: u32) Error!Value {
+    const i = try index.bits();
+    const delta = @as(i128, @as(i64, @bitCast(i))) * scale;
+    switch (base) {
+        .rodata => |off| {
+            const next = off + delta;
+            if (next < 0 or next > m.module.rodata.items.len) return .unknown;
+            return .{ .rodata = @intCast(next) };
+        },
+        .slot => |object| return .{ .slot = .{ .base = object.base, .size = object.size, .off = object.off +% i *% scale } },
+        .word => |w| return .{ .word = w +% i *% scale },
+        .packet, .unknown => return error.Unknown,
+    }
+}
+
+/// The operations on vectors that random programs have.
+fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
+    switch (op) {
+        .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
+        .vsplat64 => return .{ .packet = @splat(try l.bits()) },
+        else => if (l != .packet or r != .packet) return error.Unknown,
+    }
+    const a = l.packet;
+    const b = r.packet;
+    return switch (op) {
+        .vword0 => .{ .word = a[0] },
+        .vword1 => .{ .word = a[1] },
+        .vxor128 => .{ .packet = .{ a[0] ^ b[0], a[1] ^ b[1] } },
+        .vadd_u8x16 => .{ .packet = @bitCast(@as(@Vector(16, u8), @bitCast(a)) +% @as(@Vector(16, u8), @bitCast(b))) },
+        else => error.Unknown,
+    };
+}
+
+fn find(m: *const Interp, ptr: Value, needle: Value, len: Value) Error!Value {
+    const byte: u8 = @truncate(try needle.bits());
+    const n = try len.bits();
+    if (n > memory_bytes) return error.Unknown;
+    for (0..@intCast(n)) |k| {
+        const found = try m.load(ptr, @intCast(k), 1);
+        if (try found.bits() == byte) return .{ .word = k };
+    }
+    return .{ .word = n };
+}
+
+pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) Error!Value {
+    var words: [2]u64 = undefined;
+    if (l == .word and r == .word) {
+        words = .{ l.word, r.word };
+    } else if (op == .add) {
+        return if (r == .word) m.offset(l, r, 1) else m.offset(r, l, 1);
+    } else {
+        // Two pointers into one object differ by their offsets, wherever it is.
+        if (op != .sub and op != .cmp_eq and op != .cmp_ne and op != .cmp_ult and op != .cmp_ule) return error.Unknown;
+        // Nothing lies at address zero.
+        if (op != .sub and (l == .word and l.word == 0 or r == .word and r.word == 0) and l != .unknown and r != .unknown) {
+            words = .{ @intFromBool(l != .word), @intFromBool(r != .word) };
+        } else if (l == .rodata and r == .rodata) {
+            words = .{ l.rodata, r.rodata };
+        } else if (l == .slot and r == .slot and l.slot.base == r.slot.base) {
+            const anywhere = 1 << 40;
+            words = .{ anywhere +% l.slot.off, anywhere +% r.slot.off };
+        } else return error.Unknown;
+    }
+    return .{ .word = meaning.typed(op, ty, words[0], words[1]) orelse return error.Unknown };
+}
+
+pub fn unary(op: ssa.Op, from: ssa.IrType, to: ssa.IrType, v: Value) Error!Value {
+    const pointer = v == .rodata or v == .slot;
+    if (pointer and op == .reinterpret and (from == .ptr or from == .u64) and (to == .ptr or to == .u64)) return v;
+    return .{ .word = meaning.unary(op, from, to, try v.bits()) orelse return error.Unknown };
+}
+
+pub fn call(m: *Interp, id: ssa.FnId, args: []const Value) Error!Value {
+    if (id >= m.module.functions.items.len) return error.Unknown;
+    return m.run(&m.module.functions.items[id], args);
+}
+
+/// A pair is returned in memory, whose address is then the first argument.
+pub fn run(m: *Interp, f: *const Function, args: []const Value) Error!Value {
+    if (m.depth == 0 or f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return error.Unknown;
+    const pair = f.ret_type.isPair();
+    if (pair and f.ret_type != .pair64) return error.Unknown;
+    if (args.len != @as(usize, f.param_count) + @intFromBool(pair)) return error.Unknown;
+    const sp = m.sp;
+    m.depth -= 1;
+    defer {
+        m.depth += 1;
+        m.sp = sp;
+    }
+    const vals = try m.a.alloc(Value, f.insts.len);
+    defer m.a.free(vals);
+    @memset(vals, .unknown);
+    const frame: Frame = .{ .m = m, .f = f, .vals = vals, .params = args[@intFromBool(pair)..] };
+    var block: ssa.BlockId = 0;
+    var from: ssa.BlockId = NONE;
+    while (true) {
+        const end = try frame.body(block, from);
+        from = block;
+        block = switch (end.op.terminator() orelse return error.Unknown) {
+            .jump => end.aux,
+            .branch => if (try vals[end.lhs].bits() != 0) end.rhs else end.aux,
+            // Nothing here unwinds.
+            .unwind => end.aux,
+            .trap => return error.Trap,
+            .ret => {
+                if (!pair) return if (end.lhs == NONE) .{ .word = 0 } else vals[end.lhs];
+                if (end.lhs == NONE) return error.Unknown;
+                const words = [2]Value{ try m.load(vals[end.lhs], 0, 8), try m.load(vals[end.lhs], 8, 8) };
+                for (words, 0..) |w, k| try m.store(args[0], @intCast(8 * k), 8, w);
+                return args[0];
+            },
+        };
+    }
+}
+
+const Frame = struct {
+    m: *Interp,
+    f: *const Function,
+    vals: []Value,
+    params: []const Value,
+
+    /// Everything of a block but what it ends with.
+    fn body(c: *const Frame, block: ssa.BlockId, from: ssa.BlockId) Error!Inst {
+        const b = c.f.blocks.items[block];
+        var i = try c.phis(b.inst_start + 1, from);
+        while (i < b.inst_end - 1) : (i += 1) {
+            if (c.m.fuel == 0) return error.Unknown;
+            c.m.fuel -= 1;
+            errdefer if (c.m.stopped == null) {
+                c.m.stopped = c.f.insts.items(.op)[i];
+            };
+            c.vals[i] = try c.inst(i);
+        }
+        if (c.m.fuel == 0) return error.Unknown;
+        c.m.fuel -= 1;
+        return c.f.insts.get(i);
+    }
+
+    /// All phis of a block read what the predecessor left, so none sees another's new value.
+    fn phis(c: *const Frame, first: u32, from: ssa.BlockId) Error!u32 {
+        var next: [64]Value = undefined;
+        const ops = c.f.insts.items(.op);
+        var len: u32 = 0;
+        while (ops[first + len] == .phi) : (len += 1) {
+            if (len == next.len) return error.Unknown;
+            next[len] = for (c.f.phiArgsOf(first + len)) |arg| {
+                if (arg.block == from) break c.vals[arg.value];
+            } else return error.Unknown;
+        }
+        @memcpy(c.vals[first..][0..len], next[0..len]);
+        return first + len;
+    }
+
+    fn inst(c: *const Frame, i: u32) Error!Value {
+        const m = c.m;
+        const v = c.vals;
+        const x = c.f.insts.get(i);
+        const tys = c.f.insts.items(.ty);
+        switch (x.op) {
+            .nop => {},
+            .const_u64 => return .{ .word = x.constVal() },
+            .str_ptr => return .{ .rodata = x.lhs },
+            .copy => return v[x.lhs],
+            .param => return if (x.aux < c.params.len) c.params[x.aux] else error.Unknown,
+            .stack_alloc => {
+                if (x.aux != NONE) return error.Unknown;
+                // Each has one place in the frame, however often control comes past.
+                if (v[i] != .slot) return .{ .slot = try m.allocate(x.lhs, x.rhs) };
+                m.forget(v[i].slot);
+                return v[i];
+            },
+            .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
+            .v128 => return packet(ssa.VectorOp.decode(x.aux) orelse return error.Unknown, v[x.lhs], v[x.rhs]),
+            .load8, .load16, .load32, .load64, .load128 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
+            .store8, .store16, .store32, .store64, .store128 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
+            .global_addr => return m.global(x.lhs),
+            .atomic_fence => {},
+            .atomic_load => return m.ordered(x, v[x.lhs], .unknown),
+            .atomic_store, .atomic_rmw_add, .atomic_rmw_xchg => return m.ordered(x, v[x.lhs], v[x.rhs]),
+            .memchr => return m.find(v[x.lhs], v[x.rhs], v[x.aux]),
+            .select => return if (try v[x.lhs].bits() != 0) v[x.rhs] else v[x.aux],
+            .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return unary(x.op, tys[x.lhs], x.ty, v[x.lhs]),
+            .call => {
+                var args: [ssa.MAX_PARAMS + 1]Value = undefined;
+                const ids = c.f.callArgsOf(i);
+                if (ids.len > args.len) return error.Unknown;
+                for (ids, args[0..ids.len]) |id, *arg| arg.* = v[id];
+                return m.call(x.aux, args[0..ids.len]);
+            },
+            else => return if (x.op.operands() == .pair) m.binary(x.op, tys[x.lhs], v[x.lhs], v[x.rhs]) else error.Unknown,
+        }
+        return .unknown;
+    }
+};

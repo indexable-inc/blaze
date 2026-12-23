@@ -1,0 +1,104 @@
+//! What every program over files and streams does the same way: read the command line, answer `--help`,
+//! open what is named, say in the system's words what went wrong, and end well when the reader of its
+//! output has gone.
+//!
+//! ```blaze
+//! const TOOL: tool::Tool<'static> = tool::Tool { spec: cli::CommandSpec { name: "copy", .. }, failure: 1 };
+//! fn main() -> std::process::ExitCode { TOOL.main(run) }
+//! ```
+
+use std::io::{Error, Result, Write};
+use std::process::ExitCode;
+
+/// The parsed command line.
+pub type Matches<'a> = cli::Matches<'a, own::Alloc<'static>>;
+
+pub type Tool<'a>(
+    pub spec: cli::CommandSpec<'a>,
+    /// The status after a wrong command line or an output that cannot be written.
+    pub failure: u8,
+)
+
+impl Tool<'_> {
+    /// The whole program. `run` gives the status. Its error is one of writing the output: whatever it
+    /// could not read it has to tell itself, with [`Tool::complain`], and go on.
+    pub fn main(self, run: fn(&Tool<'_>, &Matches<'_>) -> Result<u8>) -> ExitCode {
+        let mut args = Vec::new();
+        for arg in std::env::args_os().skip(1) {
+            match arg.to_str() {
+                Some(text) => args.push(text.to_owned()),
+                None => return self.refuse(&format!("{} is not UTF-8", arg.display())),
+            }
+        }
+        let args: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
+        let done = match cli::parse_in(&self.spec, &args, own::Alloc::global()) {
+            Ok(cli::ParseOutcome::Matched(matches)) => run(self, &matches),
+            Ok(cli::ParseOutcome::Help { .. }) => match cli::format_help_in(&self.spec, false, own::Alloc::global()) {
+                Ok(help) => print(help.as_str()),
+                Err(error) => return self.refuse(&error.to_string()),
+            },
+            Ok(cli::ParseOutcome::Version { name, version }) => print(&format!("{name} {version}\n")),
+            Err(error) => return self.refuse(&format!("{error}\nTry '{} --help'.", self.spec.name)),
+        };
+        match done {
+            Ok(status) => ExitCode::from(status),
+            // The reader has what it wanted.
+            Err(error) if error.kind() == .BrokenPipe => ExitCode::SUCCESS,
+            Err(error) => self.refuse(&format!("write error: {}", why(&error))),
+        }
+    }
+
+    /// One line for the user, after the name of the program.
+    pub fn complain(self, text: &str) {
+        // Nobody is left to tell when this fails.
+        let _ = std::io::stderr().write_all(format!("{}: {text}\n", self.spec.name).as_bytes());
+    }
+
+    /// Says what is wrong and gives the status for it.
+    fn refuse(self, text: &str) -> ExitCode {
+        self.complain(text);
+        ExitCode::from(self.failure)
+    }
+}
+
+fn print(text: &str) -> Result<u8> {
+    std::io::stdout().write_all(text.as_bytes())?;
+    Ok(0)
+}
+
+/// Opens what the command line names: `-`, or no name at all, is the standard input.
+pub fn open(name: Option<&str>) -> Result<std::fs::File> {
+    match name {
+        None | Some("-") => Ok(std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?.into()),
+        Some(name) => std::fs::File::open(name),
+    }
+}
+
+/// The system's words, without the number that the standard library adds.
+pub fn why(error: &Error) -> String {
+    let text = error.to_string();
+    text.split(" (os error").next().unwrap_or(&text).to_owned()
+}
+
+/// A name on one line: a name with a newline is written as the shell reads it back.
+pub fn quoted(name: &str) -> std::borrow::Cow<'_, str> {
+    if !name.contains('\n') {
+        return name.into();
+    }
+    let parts: Vec<String> = name.split('\n').map(|part| format!("'{}'", part.replace('\'', "'\\''"))).collect();
+    let whole = parts.join("$'\\n'");
+    whole.strip_suffix("''").unwrap_or(&whole).to_owned().into()
+}
+
+#[test]
+fn a_name_stays_on_one_line() {
+    assert_eq!(quoted("a b"), "a b");
+    assert_eq!(quoted("a\nb'c"), "'a'$'\\n''b'\\''c'");
+    assert_eq!(quoted("a\n"), "'a'$'\\n'");
+}
+
+#[test]
+fn an_error_is_told_in_the_words_of_the_system() {
+    assert_eq!(why(&open(Some("/no/such/file")).unwrap_err()), "No such file or directory");
+    assert_eq!(why(&Error::other("made up")), "made up");
+}

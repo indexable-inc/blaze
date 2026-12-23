@@ -895,7 +895,8 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     if (active != null) l.leave() else if (stays) l.close();
 }
 
-const samples = @import("../ir/opt/profile.zig");
+const samples = @import("../ir/opt.zig").profile;
+const passes = @import("../ir/opt.zig").passes;
 pub const Inventory = native.Inventory;
 
 pub const Artifact = struct {
@@ -997,6 +998,8 @@ pub const BuildOptions = struct {
     explain_only: ?S = null,
     sample_run: bool = false,
     goal: native.Goal = .build,
+    /// Passes of the optimizer that the build goes without.
+    without: passes.Set = .empty,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
     rows: ?*Rows = null,
@@ -1029,7 +1032,7 @@ pub const BuildOptions = struct {
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--source-root", @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--bin", @"--module", @"-o" };
+        const Flag = enum { @"--source-root", @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--without", @"--bin", @"--module", @"-o" };
         while (words.next()) |arg| {
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
@@ -1058,6 +1061,10 @@ pub const BuildOptions = struct {
                     if (slot.* != null or word.len == 0 or word[0] == '-') return null;
                     slot.* = word;
                 },
+                .@"--without" => {
+                    if (o.without.count() != 0) return null;
+                    o.without = passes.parse(word) orelse return null;
+                },
                 .@"--bin" => o.bin = if (o.bin == null) word else return null,
                 .@"--module" => o.module = if (o.module == null) word else return null,
                 .@"-o" => o.output = if (o.output == null) word else return null,
@@ -1070,13 +1077,17 @@ pub const BuildOptions = struct {
         return if (o.bin != null and o.module != null) null else o;
     }
 
+    fn withoutKey(o: BuildOptions, a: A) !S {
+        return if (o.without.count() == 0) "" else std.fmt.allocPrint(a, "without {x} ", .{o.without.bits.mask});
+    }
+
     // Only the executable depends on the goal. Retain the existing key for ordinary builds.
     fn identity(o: BuildOptions, a: A, target: Target) !S {
         const prefix: S = switch (o.goal) {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return std.fmt.allocPrint(a, "{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
+        return std.fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ try o.withoutKey(a), if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
     }
 };
 
@@ -1267,6 +1278,7 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     } else o.rows = requested orelse &local;
     const isolated = try fetched(a, io, &o, w);
     const others = isolated or given.restricted;
+    passes.left_out = o.without;
     o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
     // `keep` uses it too.
@@ -1942,6 +1954,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
     };
     var hits: usize = 0;
+    product.module.entries = try a.dupe(@FieldType(mono.Product, "entry"), if (product.loads) |*x| &x.functions else &.{product.entry});
     if (optimization.map) |out| out.* = measured.template(a) catch |err| if (optimization.opportunistic) "" else return err;
     const input = if (optimization.counts) |counts| (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -2061,6 +2074,8 @@ test "native samples belong to a single speed build and key the whole executable
     const args = &.{ "--opt", "speed", "--profile", "counts" };
     try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?.counts);
     try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile.?.map);
+    try t.expect(BuildOptions.parse(&.{ "--without", "facts,loads" }).?.without.contains(.loads));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--without", "nothing" }));
     try t.expectEqual(null, BuildOptions.parse(&.{ "--explain-only", "f" }));
     try t.expectEqual(null, BuildOptions.parse(&.{ "--explain", "x", "--explain", "y" }));
     try t.expectEqualStrings("f", BuildOptions.parse(&.{ "--explain", "x", "--explain-only", "f" }).?.explain_only.?);
@@ -2695,6 +2710,116 @@ test "rust.check a confined program changes what an open file is only where it m
         // Linux refuses the right to run as another user, and macOS leaves it out.
         try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
         for ([_]S{ "app/inside", "app/set" }) |name| try tmp.dir.deleteFile(t.io, name);
+    }
+}
+
+test "rust.check a confined program changes a file by its path only where it may write" {
+    confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[profile.dev]\noverflow-checks=false\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside", .data = "s", .flags = .{ .permissions = .fromMode(0o644) } });
+    // The status is the number of the step that went wrong.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\#[cfg(target_os = "macos")] const NOFOLLOW: i32 = 0x20;
+        \\#[cfg(not(target_os = "macos"))] const NOFOLLOW: i32 = 0x100;
+        \\#[cfg(target_os = "macos")] const HERE: i32 = -2;
+        \\#[cfg(not(target_os = "macos"))] const HERE: i32 = -100;
+        \\unsafe extern "C" {
+        \\    fn creat(p: *const u8, mode: u32) -> i32;
+        \\    fn write(fd: i32, bytes: *const u8, len: usize) -> isize;
+        \\    fn close(fd: i32) -> i32;
+        \\    fn chmod(p: *const u8, mode: u32) -> i32;
+        \\    fn fchmodat(dir: i32, p: *const u8, mode: u32, flags: i32) -> i32;
+        \\    fn chown(p: *const u8, user: u32, group: u32) -> i32;
+        \\    fn utimensat(dir: i32, p: *const u8, times: *const u8, flags: i32) -> i32;
+        \\    fn symlink(to: *const u8, p: *const u8) -> i32;
+        \\    fn link(from: *const u8, p: *const u8) -> i32;
+        \\    fn unlink(p: *const u8) -> i32;
+        \\    fn rename(from: *const u8, to: *const u8) -> i32;
+        \\    fn execve(p: *const u8, args: *const *const u8, env: *const *const u8) -> i32;
+        \\    fn geteuid() -> u32;
+        \\    fn getegid() -> u32;
+        \\    fn pthread_create(id: *mut usize, how: *const u8, f: extern "C" fn(*const Args) -> *const u8, x: *const Args) -> i32;
+        \\}
+        \\#[repr(C)] struct Args { program: *const u8, own: *const u8, outside: *const u8, link: *const u8, other: *const u8, set: *const u8 }
+        \\// The name is now an own file and now a link to the other one.
+        \\extern "C" fn swap(args: *const Args) -> *const u8 {
+        \\    unsafe {
+        \\        let a = &*args;
+        \\        loop {
+        \\            close(creat(a.other, 420));
+        \\            rename(a.other, a.link);
+        \\            symlink(a.outside, a.other);
+        \\            rename(a.other, a.link);
+        \\        }
+        \\    }
+        \\}
+        \\#[unsafe(no_mangle)] extern "C" fn main(_: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        let a = &*args;
+        \\        let null = 0 as *const u8;
+        \\        let script = b"#!/bin/sh\nexit 7\n\0";
+        \\        let file = creat(a.own, 384);
+        \\        if write(file, script as *const u8, 17) != 17 { return 1; }
+        \\        close(file);
+        \\        if chmod(a.own, 493) != 0 { return 2; }
+        \\        if fchmodat(HERE, a.own, 448, NOFOLLOW) != 0 { return 3; }
+        \\        if chown(a.own, geteuid(), getegid()) != 0 { return 4; }
+        \\        if utimensat(HERE, a.own, null, 0) != 0 { return 5; }
+        \\        // A file that can be started is no permission to start it.
+        \\        let none = [null];
+        \\        let list = &none as *const [*const u8; 1] as *const *const u8;
+        \\        if execve(a.own, list, list) != -1 { return 6; }
+        \\        if chmod(a.outside, 511) == 0 { return 7; }
+        \\        if chown(a.outside, geteuid(), getegid()) == 0 { return 8; }
+        \\        if utimensat(HERE, a.outside, null, 0) == 0 { return 9; }
+        \\        if symlink(a.outside, a.link) != 0 { return 10; }
+        \\        if chmod(a.link, 511) == 0 { return 11; }
+        \\        unlink(a.link);
+        \\        if link(a.outside, a.link) == 0 && chmod(a.link, 511) == 0 { return 12; }
+        \\        unlink(a.link);
+        \\        close(creat(a.set, 2541));
+        \\        close(creat(a.set, 448));
+        \\        chmod(a.set, 2541);
+        \\        let mut id = 0usize;
+        \\        if pthread_create(&mut id, null, swap, args) != 0 { return 14; }
+        \\        let mut changed = 0;
+        \\        let mut i = 0;
+        \\        while i < 3000 { if chmod(a.link, 511) == 0 { changed += 1; } i += 1; }
+        \\        if changed == 0 { return 15; }
+        \\        42
+        \\    }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const outside = try tmp.dir.realPathFileAlloc(t.io, "outside", a);
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
+    const app = try std.fs.path.join(a, &.{ root, "target", "blaze", "app" });
+    var inside: [4]S = undefined;
+    for (&inside, [_]S{ "own", "link", "other", "set" }) |*to, name| to.* = try std.fs.path.join(a, &.{ root, name });
+    const before = (try tmp.dir.statFile(t.io, "outside", .{}));
+    // As `run` and as `test` start it.
+    for ([_]?[]const S{ null, &.{} }) |programs| {
+        try t.expectEqual(42, try confined.run(a, t.io, .{ .package = root, .test_of = programs, .read = &.{outside} }, app, &.{ inside[0], outside, inside[1], inside[2], inside[3] }));
+        const after = (try tmp.dir.statFile(t.io, "outside", .{}));
+        try t.expectEqual(before.permissions.toMode(), after.permissions.toMode());
+        try t.expectEqual(before.mtime, after.mtime);
+        try t.expectEqual(0o700, (try tmp.dir.statFile(t.io, "app/own", .{})).permissions.toMode() & 0o7777);
+        // Linux refuses the right to run as another user, and macOS leaves it out.
+        try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
+        for (inside) |made| Io.Dir.cwd().deleteFile(t.io, made) catch |err| if (err != error.FileNotFound) return err;
     }
 }
 

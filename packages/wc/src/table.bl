@@ -1,0 +1,50 @@
+//! The table that `wc` prints: one row for each input.
+
+/// The counts that are wanted, in columns of `width`, and the name if there is one.
+pub fn row(counts: &Counts, want: Want, width: usize, name: Option<&str>) -> String {
+    let columns = [
+        (want.lines, counts.lines),
+        (want.words, counts.words),
+        (want.chars, counts.chars),
+        (want.bytes, counts.bytes),
+        (want.width, counts.width),
+    ];
+    let mut row = String::new();
+    for (wanted, count) in columns {
+        if *wanted {
+            let gap = if row.is_empty() { "" } else { " " };
+            row += &format!("{gap}{count:>width$}");
+        }
+    }
+    if let Some(name) = name {
+        row.push(' ');
+        row += &tool::quoted(name);
+    }
+    row.push('\n');
+    row
+}
+
+/// How wide the columns are: as wide as the size of all inputs together. An input without a size, such as
+/// a pipe, asks for seven. `sizes` leaves out what could not be asked.
+pub fn width(want: Want, inputs: usize, sizes: &[Size]) -> usize {
+    let columns = [want.lines, want.words, want.chars, want.bytes, want.width].iter().filter(|&&w| w).count();
+    if inputs == 1 && columns == 1 {
+        return 1;
+    }
+    let mut total = 0u64;
+    let mut least = 1;
+    for size in sizes {
+        match *size {
+            .Known(bytes) => total = total.saturating_add(bytes),
+            .Unknown => least = 7,
+        }
+    }
+    let digits = total.checked_ilog10().map_or(1, |log| log as usize + 1);
+    digits.max(least)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Size {
+    Known(u64)
+    | Unknown
+}

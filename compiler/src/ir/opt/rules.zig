@@ -3,10 +3,11 @@
 //! this table has no code. The test below evaluates both sides of each line.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Op = ssa.Op;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const value = ssa.meaning.lanes;
 
 /// `x y` any value, `f` a value known to be 0 or 1, `A B C` constants. Lower
 /// lines see what an upper line left. Guards name the words' width W.
@@ -94,6 +95,7 @@ const table = .{
     .{ "(cmp_ule x 0)", "(cmp_eq x 0)" },
     .{ "(cmp_eq f 1)", "f" },
     .{ "(cmp_ne f 0)", "f" },
+    .{ "(bit_xor f 1)", "(cmp_eq f 0)" },
     // Floating-point comparisons have no such complements: NaN.
     .{ "(cmp_eq (cmp_eq x y) 0)", "(cmp_ne x y)" },
     .{ "(cmp_eq (cmp_ne x y) 0)", "(cmp_eq x y)" },
@@ -118,6 +120,7 @@ const table = .{
     .{ "(select A x y)", "x", "A!=0" },
     .{ "(select x y y)", "y" },
     .{ "(select f 1 0)", "f" },
+    .{ "(select f 0 1)", "(cmp_eq f 0)" },
     .{ "(select (cmp_lt x 0) (cmp_le 0 x) 0)", "0" },
     .{ "(select (cmp_le 0 x) (cmp_lt x 0) 0)", "0" },
     .{ "(gep x 0 A)", "x" },
@@ -245,50 +248,6 @@ fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
     };
 }
 
-/// What a binary integer operation means on each lane of words of type T.
-/// Shift counts wrap at the width. A zero divisor is the caller's to refuse.
-pub fn value(comptime T: type, comptime n: usize, comptime op: Op, a: @Vector(n, T), b: @Vector(n, T)) @Vector(n, T) {
-    const w = @bitSizeOf(T);
-    const V = @Vector(n, T);
-    const S = @Vector(n, @Int(.signed, w));
-    const count: @Vector(n, std.math.Log2Int(T)) = @truncate(b);
-    const yes: V = @splat(1);
-    const no: V = @splat(0);
-    const sa: S = @bitCast(a);
-    const sb: S = @bitCast(b);
-    return switch (op) {
-        .add => a +% b,
-        .sub => a -% b,
-        .mul => a *% b,
-        .smulh => blk: {
-            const D = @Vector(n, @Int(.signed, 2 * w));
-            const high: S = @truncate((@as(D, sa) * @as(D, sb)) >> @splat(w));
-            break :blk @bitCast(high);
-        },
-        .umulh => blk: {
-            const D = @Vector(n, @Int(.unsigned, 2 * w));
-            break :blk @truncate((@as(D, a) * @as(D, b)) >> @splat(w));
-        },
-        .adds_c => @select(T, a +% b < a, yes, no),
-        .subs_b, .cmp_ult => @select(T, a < b, yes, no),
-        .udiv => a / b,
-        .sdiv => @bitCast(@divTrunc(sa, sb)),
-        .urem => a % b,
-        .bit_and => a & b,
-        .bit_or => a | b,
-        .bit_xor => a ^ b,
-        .shl => a << count,
-        .lsr => a >> count,
-        .asr => @bitCast(sa >> count),
-        .cmp_eq => @select(T, a == b, yes, no),
-        .cmp_ne => @select(T, a != b, yes, no),
-        .cmp_lt => @select(T, sa < sb, yes, no),
-        .cmp_le => @select(T, sa <= sb, yes, no),
-        .cmp_ule => @select(T, a <= b, yes, no),
-        else => @compileError("no integer meaning: " ++ @tagName(op)),
-    };
-}
-
 pub const Replacement = union(enum) {
     value: Id,
     constant: u64,
@@ -305,8 +264,8 @@ pub const Facts = struct {
     lhs: []const Id,
     rhs: []const Id,
     aux: []const Id,
-    is_const: l1.DenseBitset,
-    is_bool: l1.DenseBitset,
+    is_const: Bitset,
+    is_bool: Bitset,
     values: []const u64,
 
     /// Limit the walk on shared expressions. Saturation can lose precision

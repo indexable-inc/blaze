@@ -12,6 +12,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
+| Test the optimizer alone, or it and the code generators | `zig build test-ir`, `zig build test-codegen` |
 | Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
@@ -71,8 +72,10 @@ linked bytes with fresh builds, run each result and check that omitting instruct
 the key causes a mismatch.
 
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
-with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
-`src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
+with tests needs its line in a list: `zig run lists.zig -- src --write` puts it into `src/ir_tests.zig`,
+`src/codegen_tests.zig` or `src/all_tests.zig` by its folder, and `zig build structure` fails when it is in none.
+Each of the three imports the one before, so `zig build test` still runs every test. A file whose tests only measure goes
+into `src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
 
 ## How source becomes a program
 
@@ -119,22 +122,20 @@ What the main commands do (`blaze --help` lists all):
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
 
-On Linux, a write grant permits writing content. Landlock cannot confine permission changes
-to a directory, so `blaze run` and `blaze test` deny path-based `chmod`, including Rust's
-`std::fs::set_permissions`, with `EPERM`. For a new script, request its mode at creation.
-The process umask still applies.
-
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .write(true).create_new(true).mode(0o700).open(path)?;
-
-This fails if the file already exists. An executable mode does not authorize starting a process.
+A write grant is the right to change all that lies below its directory: what a file holds, its mode, owner, times and
+`user.*` attributes. The same rule holds for `blaze run`, `blaze test`, build scripts and macros. On Linux Landlock covers
+only the bytes and names, so Blaze itself makes the other changes (`rust/host/linux_answers.zig`): it opens the file,
+judges the path that the kernel gives for what it opened, and changes that file. A file elsewhere keeps its mode, whether the
+program names it by a path, a link or an open file. No program can give a file to another user, or make one setuid or
+setgid, with one exception on Linux: `openat2` can create a setuid file where the program may write. A script made
+executable still does not start: that is a separate right, which only the package's own programs have, in tests.
 
 `ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as
 `blaze run`.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
-`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
+`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up. It also has the doors: other
+parts may import only `ir/ssa/mod.zig` from the SSA and only `ir/opt.zig` from the optimizer.
 
 ## Where to change things
 

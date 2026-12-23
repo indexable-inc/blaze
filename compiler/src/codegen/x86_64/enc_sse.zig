@@ -234,8 +234,17 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
         try enc.storeBase64(b, a, .rax, .r11, 0);
         return enc.storeBase64(b, a, .rdx, .r11, 8);
     }
+    if (op == .vwords) {
+        try c.read(args[0], .rax);
+        try c.read(args[1], .r10);
+        try c.read(args[2], .r11);
+        try enc.storeBase64(b, a, .rax, .r11, 0);
+        return enc.storeBase64(b, a, .r10, .r11, 8);
+    }
     try c.read(args[0], .rax);
     switch (op) {
+        .vword0 => return enc.loadBase64(b, a, .rax, .rax, 0),
+        .vword1 => return enc.loadBase64(b, a, .rax, .rax, 8),
         .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 => return horizontal(c, op),
         .vsplat64 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x6c\xc0"), // punpcklqdq
         .vsplat32 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x70\xc0\x00"), // pshufd

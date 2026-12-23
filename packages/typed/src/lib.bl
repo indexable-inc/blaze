@@ -1,0 +1,36 @@
+//! A typed value from any format and to any format, with nothing built in between.
+//!
+//! A type that is a [`Record`] gets both ways from its fields:
+//!
+//! ```ignore
+//! #[blaze::reflect]
+//! #[derive(Default)]
+//! type Price(amount: u32, currency: String)
+//! impl Record for Price {}
+//! ```
+//!
+//! [`Tell`] says a value piece by piece to a [`Sink`], which is what a format's writer is: a `Price`
+//! told to a JSON writer is JSON text. [`Take`] is the other way, from a [`Source`], which is what a
+//! format's reader is. A type with a form of its own implements the two for itself.
+//!
+//! A field has the name that stands in the text. A field that is not in the text is an error unless
+//! its type can be left out, as an `Option` can.
+
+mod key;
+mod take;
+mod tell;
+
+pub use key::Key;
+pub use take::{Source, Take, fill_fields, take_name};
+pub use tell::{Sink, Tell, tell_fields, tell_name};
+
+/// A type whose form is a map from the names of its fields to their values.
+///
+/// To take one its fields need a [`Default`], since a type cannot be made field by field yet.
+///
+/// A type that holds values of its own type cannot be one, since what its fields need would never end.
+/// It implements [`Tell`] with [`tell_fields`] and [`Take`] with [`fill_fields`].
+pub trait Record: core::reflect::Struct {}
+
+#[cfg(test)]
+mod tests;

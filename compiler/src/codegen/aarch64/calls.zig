@@ -333,6 +333,30 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     // Only a read-modify-write needs v0 distinct from both inputs.
     const load_acc = (neon == .vmla_f64x2 or neon == .vmla_u32x4) and out_reg == 0;
     var inputs: [2]u5 = if (load_acc) .{ 1, 2 } else .{ 0, 1 };
+    if (neon == .vwords) {
+        // FMOV clears the high half, so the other word can only come after it.
+        const low = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[0]], SCR0);
+        const high = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[1]], SCR1);
+        try self.code.append(self.allocator, 0x9e670000 | (@as(u32, low) << 5) | out_reg);
+        try self.code.append(self.allocator, 0x4e181c00 | (@as(u32, high) << 5) | out_reg);
+        if (out_reg != 0) return;
+        const out = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[2]], SCR0);
+        return self.code.append(self.allocator, enc.strQ(0, out, 0));
+    }
+    if (neon == .vword0 or neon == .vword1) {
+        const high = neon == .vword1;
+        const rd = dstRegOr(dst, SCR0);
+        if (plan.lhs != 0) {
+            const from: u32 = if (high) 0x4e183c00 else 0x9e660000;
+            try self.code.append(self.allocator, from | (@as(u32, plan.lhs) << 5) | rd);
+        } else {
+            const addr_v = if (inst_mir.lhs != .zero) inst_mir.lhs.id() else args[0];
+            const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
+            const folded: u32 = if (inst_mir.lhs != .zero) plan.lhs_off else 0;
+            try emit.emitLoadMem(self.allocator, self.code, .load64, rd, base, 16 * folded + @as(u32, if (high) 8 else 0));
+        }
+        return emitStoreToLoc(self.allocator, self.code, dst, rd);
+    }
     const scalar = neon == .splat or neon == .vsplat64 or neon == .vsplat32 or neon == .viota64;
     for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |*reg, j| {
         const v = args[j];
@@ -368,7 +392,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .load, .vload128 => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
         .vstore128 => {
             if (plan.rhs != 0) {
-                try self.code.append(self.allocator, enc.orr16B(plan.rhs, n, n));
+                if (plan.rhs != n) try self.code.append(self.allocator, enc.orr16B(plan.rhs, n, n));
             } else {
                 const addr_v = if (inst_mir.rhs != .zero) inst_mir.rhs.id() else args[1];
                 const imm12: u12 = if (inst_mir.rhs != .zero) plan.rhs_off else 0;
@@ -377,7 +401,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             }
             return;
         },
-        .cas128 => unreachable, // returned above
+        .cas128, .vwords, .vword0, .vword1 => unreachable, // returned above
         .splat, .vsplat64, .vsplat32, .viota64 => null,
         .vor128 => enc.orr16B(out_reg, n, m),
         .vadd_u8x16 => enc.neonBinary(0x4e208400, out_reg, n, m),

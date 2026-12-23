@@ -1,0 +1,283 @@
+use std::collections::BTreeMap;
+
+use blaze_text::Show;
+
+use crate::{Record, Sink, Source, Take, Tell, fill_fields, take_name, tell_fields};
+
+/// What a format writes and reads, in pieces.
+#[derive(Clone, PartialEq, Debug)]
+type Piece {
+    Null |
+    Bool(bool) |
+    Int(i64) |
+    Float(f64) |
+    Text(String) |
+    Key(String) |
+    /// A key in a spelling that `is_key` does not see through.
+    OddKey(String) |
+    List |
+    Map |
+    End
+}
+
+type Told(pieces: Vec<Piece>)
+
+impl Sink for Told {
+    type Error = String;
+
+    fn null(mut self) -> Result<(), String> { self.add(Piece::Null) }
+    fn bool(mut self, value: bool) -> Result<(), String> { self.add(Piece::Bool(value)) }
+    fn int(mut self, value: i64) -> Result<(), String> { self.add(Piece::Int(value)) }
+    fn uint(mut self, value: u64) -> Result<(), String> { self.add(Piece::Int(value as i64)) }
+    fn shown<T: Show + ?Sized>(mut self, value: &T) -> Result<(), String> { self.add(Piece::Text(to_string(value))) }
+    fn key_shown<T: Show + ?Sized>(mut self, key: &T) -> Result<(), String> { self.add(Piece::Key(to_string(key))) }
+    fn float(mut self, value: f64) -> Result<(), String> { self.add(Piece::Float(value)) }
+    fn text(mut self, value: &str) -> Result<(), String> { self.add(Piece::Text(value.to_string())) }
+    fn start_list(mut self, _len: usize) -> Result<(), String> { self.add(Piece::List) }
+    fn start_map(mut self, _len: usize) -> Result<(), String> { self.add(Piece::Map) }
+    fn key(mut self, key: &str) -> Result<(), String> { self.add(Piece::Key(key.to_string())) }
+    fn end(mut self) -> Result<(), String> { self.add(Piece::End) }
+}
+
+impl Told {
+    fn add(mut self, move piece: Piece) -> Result<(), String> {
+        self.pieces.push(move piece);
+        Ok(())
+    }
+}
+
+type Pieces(pieces: Vec<Piece>, at: usize)
+
+impl Pieces {
+    fn next(mut self) -> Piece {
+        self.at += 1;
+        self.pieces.get(self.at - 1).cloned().unwrap_or(Piece::End)
+    }
+
+    fn goes_on(mut self) -> bool {
+        let more = self.pieces.get(self.at).is_some_and(|next| next != &Piece::End);
+        if !more {
+            self.at += 1;
+        }
+        more
+    }
+
+    fn text_here(self) -> &str {
+        let here = self.pieces.get(self.at - 1);
+        if let Some(Piece::Text(text) | Piece::Key(text) | Piece::OddKey(text)) = here { text.as_str() } else { "" }
+    }
+}
+
+impl Source for Pieces {
+    type Error = String;
+
+    fn null(mut self) -> Result<bool, String> {
+        let null = self.pieces.get(self.at) == Some(&Piece::Null);
+        self.at += null as usize;
+        Ok(null)
+    }
+
+    fn bool(mut self) -> Result<bool, String> {
+        if let Piece::Bool(value) = self.next() { Ok(value) } else { Err(self.refused("a bool")) }
+    }
+
+    fn int(mut self) -> Result<i64, String> {
+        if let Piece::Int(value) = self.next() { Ok(value) } else { Err(self.refused("an int")) }
+    }
+
+    fn uint(mut self) -> Result<u64, String> {
+        u64::try_from(self.int()?).map_err(|_| self.refused("an int from 0 on"))
+    }
+
+    fn float(mut self) -> Result<f64, String> {
+        if let Piece::Float(value) = self.next() { Ok(value) } else { Err(self.refused("a float")) }
+    }
+
+    fn float32(mut self) -> Result<f32, String> {
+        Ok(self.float()? as f32)
+    }
+
+    fn text(mut self, mut out: String) -> Result<(), String> {
+        out.push_str(self.word()?);
+        Ok(())
+    }
+
+    fn word(mut self) -> Result<&str, String> {
+        if let Piece::Text(_) = self.next() { Ok(self.text_here()) } else { Err(self.refused("a text")) }
+    }
+
+    fn start_list(mut self) -> Result<bool, String> {
+        if self.next() == Piece::List { Ok(self.goes_on()) } else { Err(self.refused("a list")) }
+    }
+
+    fn more_in_list(mut self) -> Result<bool, String> { Ok(self.goes_on()) }
+
+    fn start_map(mut self) -> Result<bool, String> {
+        if self.next() == Piece::Map { Ok(self.goes_on()) } else { Err(self.refused("a map")) }
+    }
+
+    fn more_in_map(mut self) -> Result<bool, String> { Ok(self.goes_on()) }
+
+    fn is_key(mut self, name: &'static str) -> Result<bool, String> {
+        let same = if let Some(Piece::Key(key)) = self.pieces.get(self.at) { key == name } else { false };
+        self.at += same as usize;
+        Ok(same)
+    }
+
+    fn key(mut self) -> Result<&str, String> {
+        if let Piece::Key(_) | Piece::OddKey(_) = self.next() { Ok(self.text_here()) } else { Err(self.refused("a key")) }
+    }
+
+    fn unknown(mut self) -> Result<(), String> { Err(self.refused("a key of the type")) }
+    fn refused(self, what: &'static str) -> String { format!("not {what}: {}", self.at - 1) }
+    fn missing(self, key: &'static str) -> String { format!("no {key}") }
+}
+
+#[derive(Default, PartialEq, Debug)]
+type Order(id: u32, name: String, note: Option<String>, r#type: Kind, prices: Vec<(u8, f64)>, by: BTreeMap<u32, bool>)
+
+impl Record for Order {}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+type Kind {
+    #[default]
+    #[blaze::tag("first-one")]
+    First |
+    #[blaze::tag("second")]
+    Second
+}
+
+impl Tell for Kind {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        crate::tell_name(self, mut to)
+    }
+}
+
+impl Take for Kind {
+    fn take<S: Source>(mut from: S) -> Result<Kind, S::Error> {
+        take_name(mut from)
+    }
+}
+
+/// Holds one of its own type.
+#[derive(Default, PartialEq, Debug)]
+type Node(value: i8, next: Option<Box<Node>>)
+
+impl Tell for Node {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        tell_fields(self, mut to)
+    }
+}
+
+impl Take for Node {
+    fn take<S: Source>(mut from: S) -> Result<Node, S::Error> {
+        let mut node = Node::default();
+        fill_fields(mut node, mut from)?;
+        Ok(node)
+    }
+}
+
+fn told<T: Tell>(value: T) -> Vec<Piece> {
+    let mut told = Told { pieces: Vec::new() };
+    value.tell(mut told).unwrap();
+    told.pieces
+}
+
+fn taken<T: Take>(move pieces: Vec<Piece>) -> Result<T, String> {
+    let mut from = Pieces { pieces, at: 0 };
+    let value = T::take(mut from)?;
+    assert_eq!(from.at, from.pieces.len(), "all of it is read");
+    Ok(value)
+}
+
+fn order() -> Order {
+    let mut by = BTreeMap::new();
+    by.insert(3, true);
+    by.insert(12, false);
+    Order {
+        id: 7,
+        name: "tea".to_string(),
+        note: None,
+        r#type: Kind::Second,
+        prices: vec![(1, 2.5), (2, 0.25)],
+        by,
+    }
+}
+
+fn key(name: &str) -> Piece { Piece::Key(name.to_string()) }
+
+fn text(text: &str) -> Piece { Piece::Text(text.to_string()) }
+
+/// `id` 7 and a `name`, without the end of the map.
+fn start() -> Vec<Piece> {
+    vec![Piece::Map, key("id"), Piece::Int(7), key("name"), text("tea")]
+}
+
+/// The other fields that have to be there.
+fn rest() -> Vec<Piece> {
+    vec![key("type"), text("second"), key("prices"), Piece::List, Piece::End, key("by"), Piece::Map, Piece::End, Piece::End]
+}
+
+#[test]
+fn a_record_is_told_and_taken() {
+    let pieces = told(order());
+    assert_eq!(pieces.get(..5), start().get(..5));
+    assert!(pieces.contains(&key("12")), "a number as a key is written as a text");
+    assert_eq!(taken::<Order>(move pieces), Ok(order()));
+}
+
+#[test]
+fn a_type_that_holds_itself() {
+    let list = Node { value: -1, next: Some(Box::new(Node { value: 2, next: None })) };
+    assert_eq!(taken::<Node>(told(list)), Ok(list));
+}
+
+#[test]
+fn fields_in_any_order_and_spelling() {
+    let mut pieces = vec![Piece::Map, Piece::OddKey("name".to_string()), text("tea"), key("type"), text("second")];
+    pieces.extend([key("by"), Piece::Map, Piece::End, key("prices"), Piece::List, Piece::End]);
+    pieces.extend([key("note"), text("hot"), key("id"), Piece::Int(7), Piece::End]);
+    let order = taken::<Order>(move pieces).unwrap();
+    assert_eq!((order.id, order.name.as_str(), order.note.as_deref()), (7, "tea", Some("hot")));
+}
+
+#[test]
+fn what_is_missing_unknown_or_twice() {
+    let mut pieces = start();
+    pieces.extend(rest());
+    assert_eq!(taken::<Order>(move pieces).map(|order| order.note), Ok(None), "an option may be left out");
+
+    let mut pieces = start();
+    pieces.push(Piece::End);
+    assert_eq!(taken::<Order>(move pieces), Err("no type".to_string()));
+
+    let mut pieces = start();
+    pieces.extend([key("colour"), Piece::Int(1)]);
+    pieces.extend(rest());
+    assert_eq!(taken::<Order>(move pieces), Err("not a key of the type: 5".to_string()));
+
+    for twice in [key("id"), Piece::OddKey("id".to_string())] {
+        let mut pieces = start();
+        pieces.extend([twice.clone(), Piece::Int(1)]);
+        pieces.extend(rest());
+        assert_eq!(taken::<Order>(move pieces), Err("not a key that comes once: 5".to_string()));
+    }
+}
+
+#[test]
+fn what_does_not_fit() {
+    assert_eq!(taken::<u8>(vec![Piece::Int(255)]), Ok(255));
+    assert!(taken::<u8>(vec![Piece::Int(256)]).is_err());
+    assert!(taken::<i8>(vec![Piece::Int(-129)]).is_err());
+    assert!(taken::<Kind>(vec![text("Second")]).is_err(), "the tag is the name");
+    assert!(taken::<(bool, bool)>(vec![Piece::List, Piece::Bool(true), Piece::End]).is_err());
+    let twice = vec![Piece::Map, key("3"), Piece::Bool(true), key("3"), Piece::Bool(true), Piece::End];
+    assert!(taken::<BTreeMap<u32, bool>>(move twice).is_err());
+    assert!(taken::<BTreeMap<u32, bool>>(vec![Piece::Map, key("x"), Piece::Bool(true), Piece::End]).is_err());
+}
+
+fn to_string<T: Show + ?Sized>(value: &T) -> String {
+    let mut text = blaze_own::String::new_in(std::alloc::Global);
+    value.show(mut text);
+    text.as_str().to_string()
+}

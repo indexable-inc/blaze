@@ -12,6 +12,7 @@ const S = []const u8;
 
 pub const usage =
     \\dev fast test FILTER...       the edit loop on a Mac, 4 s: run the tests whose name contains a filter (`gate`: all)
+    \\                              less is compiled when every filter starts with `ir.` or `codegen.`
     \\dev fast blaze [OUT]          build a fast-iteration blaze binary in ~4 s (default: compiler/.zig-cache/fast/blaze)
     \\dev fast ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
     \\dev fast steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
@@ -21,6 +22,28 @@ pub const usage =
     \\  It needs a Zig of its own, built once per Mac: dev zig-fast
     \\
 ;
+
+/// The smallest test program that has every test the filters name.
+fn suite(filters: []const S) S {
+    var widest: enum { ir, codegen, all } = .ir;
+    for (filters) |filter| {
+        if (std.mem.startsWith(u8, filter, "ir.")) continue;
+        widest = if (widest != .all and std.mem.startsWith(u8, filter, "codegen.")) .codegen else .all;
+    }
+    return switch (widest) {
+        .ir => "-Mroot=src/ir_tests.zig",
+        .codegen => "-Mroot=src/codegen_tests.zig",
+        .all => "-Mroot=src/all_tests.zig",
+    };
+}
+
+test suite {
+    const t = std.testing;
+    try t.expectEqualStrings("-Mroot=src/ir_tests.zig", suite(&.{"ir.opt.gvn"}));
+    try t.expectEqualStrings("-Mroot=src/codegen_tests.zig", suite(&.{ "codegen.aarch64", "ir.opt" }));
+    try t.expectEqualStrings("-Mroot=src/all_tests.zig", suite(&.{ "ir.opt", "rust.mono", "codegen." }));
+    try t.expectEqualStrings("-Mroot=src/all_tests.zig", suite(&.{"gvn"}));
+}
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (builtin.os.tag != .macos) {
@@ -63,7 +86,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         .blaze, .steady => "-Ofast",
     };
     const tests = what == .@"test" or what == .random;
-    const root: S = if (tests) "-Mroot=src/all_tests.zig" else if (what == .blaze) "-Mroot=src/main.zig" else "-Mroot=src/ladder_main.zig";
+    const root: S = if (what == .@"test") suite(rest) else if (tests) "-Mroot=src/all_tests.zig" else if (what == .blaze) "-Mroot=src/main.zig" else "-Mroot=src/ladder_main.zig";
     // f16c: without it a conversion to f16 calls a routine that returns in ax, and this generator reads xmm0.
     try build.appendSlice(d.a, &.{ zig, if (tests) "test" else "build-exe", "-fno-llvm", "-target", "x86_64-macos", "-mcpu=baseline+f16c", "-lc", "--stack", "268435456", "--cache-dir", ".zig-cache", optimise, "--dep", "sources", root, sources });
     const any = "rust.reuse after any";

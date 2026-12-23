@@ -1497,7 +1497,7 @@ macro_rules! btree_lookup {
         }
 
         #[inline]
-        $vis fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+        $vis fn get_mut<Q: Ord + ?Sized>(#[blaze::consumes] &mut self, key: &Q) -> Option<&mut V>
         where
             K: Borrow<Q>,
         {
@@ -2312,7 +2312,7 @@ impl<'a, K: Ord, V, A: Allocator> Entry<'a, K, V, A> {
     }
 
     #[track_caller]
-    pub fn or_insert_with(self, make: impl FnOnce() -> V) -> &'a mut V {
+    pub fn or_insert_with(#[blaze::consumes] self, make: impl FnOnce() -> V) -> &'a mut V {
         match self {
             Entry::Vacant(free) => free.insert(make()),
             Entry::Occupied(there) => there.into_mut(),
@@ -2320,7 +2320,7 @@ impl<'a, K: Ord, V, A: Allocator> Entry<'a, K, V, A> {
     }
 
     #[track_caller]
-    pub fn or_insert_with_key(self, make: impl FnOnce(&K) -> V) -> &'a mut V {
+    pub fn or_insert_with_key(#[blaze::consumes] self, make: impl FnOnce(&K) -> V) -> &'a mut V {
         match self {
             Entry::Vacant(free) => {
                 let value = make(&free.key);
@@ -2388,11 +2388,11 @@ impl<'a, K: Ord, V, A: Allocator> OccupiedEntry<'a, K, V, A> {
         self.map.node_ref(self.at.node, self.at.height).leaf().val_ref(self.at.idx)
     }
 
-    pub fn get_mut(&mut self) -> &mut V {
+    pub fn get_mut(#[blaze::consumes] &mut self) -> &mut V {
         self.map.node_mut(self.at.node, self.at.height).into_leaf_mut().val_mut(self.at.idx)
     }
 
-    pub fn into_mut(self) -> &'a mut V {
+    pub fn into_mut(#[blaze::consumes] self) -> &'a mut V {
         self.map.node_mut(self.at.node, self.at.height).into_leaf_mut().val_mut(self.at.idx)
     }
 

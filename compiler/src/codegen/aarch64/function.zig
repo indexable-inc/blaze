@@ -39,9 +39,8 @@ const collectPhiMoves = emit.collectPhiMoves;
 const emitParallelMoves = emit.emitParallelMoves;
 const Calls = @import("calls.zig");
 const enc = @import("enc.zig");
-const reductions = @import("../../ir/opt/reductions.zig");
 
-const DomInfo = @import("../../ir/opt/dom.zig").DomInfo;
+const DomInfo = ssa.DomInfo;
 
 fn emitPrecompiled(
     allocator: Allocator,
@@ -119,7 +118,7 @@ const Emitter = struct {
                 .ordinary => {},
                 .dead => continue,
                 .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .abs, .ror32 => {
-                    try emit.emitScalar(e.allocator, e.code, e.func, e.allocation.locs[e.func.insts.items(.lhs)[i]], e.allocation.locs[i], e.scalars[i]);
+                    try emit.emitScalar(e.allocator, e.code, e.func, e.allocation.locs[e.func.insts.items(.lhs)[i]], e.allocation.locs[i], e.scalars[i], e.cpu.cssc);
                     continue;
                 },
             };
@@ -255,7 +254,7 @@ const Emitter = struct {
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),
             .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
-            .v128 => return error.UnsupportedOp,
+            .v128, .load128, .store128 => return error.UnsupportedOp,
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i, e.page_safe),
             // The unwinder put it in x0, which nothing before this has written.
@@ -591,7 +590,7 @@ pub fn compileFunction(
     if (source.machine) |m| {
         return emitPrecompiled(allocator, patch_allocator, m, syscall_target, code, call_patches, fn_addr_patches, rodata_patches, global_patches, extern_patches);
     }
-    var homes = try @import("../regalloc.zig").vectorHomes(scratch, source);
+    var homes = try @import("../vector_homes.zig").lower(scratch, source);
     defer if (homes) |*h| h.deinit(scratch);
     const original = if (homes) |*h| h else source;
     // Scalar locations cannot preserve vector lanes across spills or calls.
@@ -606,13 +605,9 @@ pub fn compileFunction(
     var lowered: ?Function = null;
     var page_safe = false;
     if (mode == .native) {
-        lowered = try reductions.lower(scratch, original);
-        const autovec = @import("../../ir/opt/autovec.zig");
-        if (autovec.searchCandidate(original)) {
-            var copy = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
-            page_safe = autovec.runPageSafe(&copy);
-            if (page_safe) lowered = copy else copy.deinit(scratch);
-        }
+        const loops = try @import("../../ir/opt.zig").lowerLoops(scratch, original);
+        lowered = loops.function;
+        page_safe = loops.page_safe;
     }
     defer if (lowered) |*f| f.deinit(scratch);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
@@ -624,8 +619,8 @@ pub fn compileFunction(
     defer machine.deinit(scratch);
     if (mode == .native) selection.prepare(&machine, func);
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
-    try arithmetic.prune(scratch, func, scalars, allocation.use_count);
-    const vectors: []const u5 = if (mode == .native) try regalloc.vectorSlotsFor(scratch, func, allocation.use_count, allocation.has_calls) else &.{};
+    try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
+    const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
 
@@ -646,7 +641,7 @@ pub fn compileFunction(
         .vectors = vectors,
         .cold = cold,
         .page_safe = page_safe,
-        .dom = if (mode.isSfi()) try @import("../../ir/opt.zig").computeDominators(scratch, func) else null,
+        .dom = if (mode.isSfi()) try ssa.computeDominators(scratch, func) else null,
         .code = code,
         .calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = allocation.locs, .landings = &unwind.landings, .landing_allocator = patch_allocator },
         .call_patches = call_patches,

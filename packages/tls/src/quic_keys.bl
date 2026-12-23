@@ -34,7 +34,8 @@ use crate::handshake::{
     HELLO_RETRY_REQUEST_RANDOM, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO,
     HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_NEW_SESSION_TICKET, HT_SERVER_HELLO, MAX_ALPN_LEN,
     NamedGroup, Reader, SeenExtensions, SignatureScheme, TLS_VERSION_13, TlsPolicy, Writer,
-    check_downgrade_sentinel, hybrid_client_secret, verify_certificate_verify_sig, x25519_secret,
+    check_downgrade_sentinel, cipher_suites_for_policy, hybrid_client_secret,
+    verify_certificate_verify_sig, x25519_secret,
 };
 use crate::key_schedule::{
     FixedLabel, HashAlgorithm, KeySchedule, MAX_HASH_LEN, MasterSecret, SecretBytes, TranscriptHash,
@@ -2384,17 +2385,7 @@ impl Drop for QuicClientEntropy {
 }
 
 fn client_suites_for_policy(policy: TlsPolicy) -> &'static [CipherSuite] {
-    match policy {
-        TlsPolicy::PostQuantumRequired => &[
-            CipherSuite::TlsAes256GcmSha384,
-            CipherSuite::TlsChacha20Poly1305Sha256,
-        ],
-        TlsPolicy::HybridPostQuantumPreferred | TlsPolicy::ClassicalOnly => &[
-            CipherSuite::TlsAes256GcmSha384,
-            CipherSuite::TlsChacha20Poly1305Sha256,
-            CipherSuite::TlsAes128GcmSha256,
-        ],
-    }
+    cipher_suites_for_policy(policy)
 }
 
 fn client_groups_for_policy(policy: TlsPolicy) -> &'static [NamedGroup] {

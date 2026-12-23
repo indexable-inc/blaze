@@ -198,58 +198,81 @@ pub fn count_leading_byte(bytes: &[u8], needle: u8, limit: usize) -> usize {
     bytes.get(..end).map_or(0, |prefix| scan_run(prefix, |v| v.eq(vector), |b| b == needle))
 }
 
+/// How many positions hold a pair that matches: `before` and `bytes` are read side by side.
+/// Byte counters take at most 255 chunks each before they are added up, so no lane overflows.
 #[inline]
-fn count_lanes<const STATS: bool>(
-    mut bytes: &[u8],
-    needle: u8,
-) -> crate::simd::CountedNewlines {
-    let len = bytes.len();
-    let vector = ByteChunk::splat(needle);
+fn count_pairs(
+    before: &[u8],
+    bytes: &[u8],
+    vector: impl Fn(ByteChunk, ByteChunk) -> ByteChunk,
+    scalar: impl Fn(u8, u8) -> bool,
+) -> usize {
     let one = ByteChunk::splat(1);
+    let (mut a, mut b) = (before, bytes);
     let mut count = 0;
-    while let Some((chunk, tail)) =
-        ByteChunk::load_unaligned(bytes).zip(bytes.get(ByteChunk::WIDTH..))
-    {
-        let mut lanes = chunk.eq(vector).and(one);
-        bytes = tail;
-        // Including the first chunk, each lane receives at most 255 increments.
-        for _ in 1..255 {
-            let Some(chunk) = ByteChunk::load_unaligned(bytes) else { break };
-            let Some(tail) = bytes.get(ByteChunk::WIDTH..) else { break };
-            lanes = lanes.wrapping_add(chunk.eq(vector).and(one));
-            bytes = tail;
+    loop {
+        let mut lanes = ByteChunk::splat(0);
+        let mut full = false;
+        for _ in 0..255 {
+            let (Some(x), Some(y)) = (ByteChunk::load_unaligned(a), ByteChunk::load_unaligned(b))
+            else {
+                break;
+            };
+            let (Some(a_tail), Some(b_tail)) = (a.get(ByteChunk::WIDTH..), b.get(ByteChunk::WIDTH..))
+            else {
+                break;
+            };
+            lanes = lanes.wrapping_add(vector(x, y).and(one));
+            (a, b) = (a_tail, b_tail);
+            full = true;
         }
         count += lanes.sum_bytes();
+        if !full {
+            return count + a.iter().zip(b).filter(|&(&x, &y)| scalar(x, y)).count();
+        }
     }
+}
+
+/// Counts LF bytes and reports the number of full chunks and trailing bytes.
+#[inline]
+pub fn count_newlines_with_stats(bytes: &[u8]) -> crate::simd::CountedNewlines {
+    let in_vectors = if is_hardware_simd_active() { bytes.len() / ByteChunk::WIDTH } else { 0 };
     crate::simd::CountedNewlines {
-        count: count + bytes.iter().filter(|&&b| b == needle).count(),
+        count: count_newlines(bytes),
         stats: crate::simd::ScanCursorStats {
-            vector_chunks: if STATS && is_hardware_simd_active() {
-                (len - bytes.len()) / ByteChunk::WIDTH
-            } else {
-                0
-            },
-            tail_bytes: if STATS && is_hardware_simd_active() { bytes.len() } else { len },
+            vector_chunks: in_vectors,
+            tail_bytes: bytes.len() - in_vectors * ByteChunk::WIDTH,
         },
     }
+}
+
+/// Counts the first bytes of words: a word is a run of anything but ASCII white space (tab to
+/// carriage return, and space). `after_space` says whether a word may start at the first byte.
+#[inline]
+pub fn count_ascii_words(bytes: &[u8], after_space: bool) -> usize {
+    let Some((&first, rest)) = bytes.split_first() else { return 0 };
+    let space = |v: ByteChunk| v.eq(ByteChunk::splat(b' ')).or(in_range(v, b'\t', b'\r'));
+    let is_space = |b: u8| matches!(b, b' ' | b'\t'..=b'\r');
+    usize::from(after_space && !is_space(first))
+        + count_pairs(bytes, rest, |a, b| space(a).andnot(space(b)), |a, b| is_space(a) && !is_space(b))
+}
+
+/// Counts the bytes that do not continue a UTF-8 sequence: the characters of valid UTF-8.
+#[inline]
+pub fn count_utf8_starts(bytes: &[u8]) -> usize {
+    bytes.len() - count_pairs(bytes, bytes, |_, b| in_range(b, 0x80, 0xBF), |_, b| b & 0xC0 == 0x80)
 }
 
 /// Counts all occurrences of a byte.
 #[inline]
 pub fn count_byte(bytes: &[u8], needle: u8) -> usize {
-    count_lanes::<false>(bytes, needle).count
+    count_pairs(bytes, bytes, |_, b| b.eq(ByteChunk::splat(needle)), |_, b| b == needle)
 }
 
 /// Counts LF bytes.
 #[inline]
 pub fn count_newlines(bytes: &[u8]) -> usize {
     count_byte(bytes, b'\n')
-}
-
-/// Counts LF bytes and reports the number of full chunks and trailing bytes.
-#[inline]
-pub fn count_newlines_with_stats(bytes: &[u8]) -> crate::simd::CountedNewlines {
-    count_lanes::<true>(bytes, b'\n')
 }
 
 /// Visits LF byte offsets in ascending order.

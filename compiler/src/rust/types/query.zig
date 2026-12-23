@@ -507,6 +507,7 @@ pub const LangItem = enum {
     blaze_variants,
     blaze_variant,
     blaze_variant_of,
+    blaze_test_start,
     blaze_variant_representing_type,
     va_arg_safe,
     blaze_unit_enum,
@@ -515,6 +516,14 @@ pub const LangItem = enum {
     end_fn,
     abandon,
 };
+
+/// The one definition that code made by the compiler names as `item`. `drop_with` is never one: a program can have several.
+pub fn named(q: anytype, item: LangItem) error{MissingLangItem}!Def {
+    return switch (item) {
+        .drop_with => error.MissingLangItem,
+        inline else => |x| q.lang(x) orelse error.MissingLangItem,
+    };
+}
 
 /// What evaluating a constant in a type gives.
 pub const Answer = union(enum) {

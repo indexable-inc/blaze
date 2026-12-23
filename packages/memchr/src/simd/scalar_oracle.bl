@@ -85,6 +85,22 @@ pub fn count_byte(bytes: &[u8], needle: u8) -> usize {
     bytes.iter().filter(|&&byte| byte == needle).count()
 }
 
+/// Number of words that start in the bytes: runs of anything but ASCII white space.
+pub fn count_ascii_words(bytes: &[u8], mut after_space: bool) -> usize {
+    let mut words = 0;
+    for &byte in bytes {
+        let space = matches!(byte, b' ' | b'\t'..=b'\r');
+        words += usize::from(after_space && !space);
+        after_space = space;
+    }
+    words
+}
+
+/// Number of bytes that do not continue a UTF-8 sequence.
+pub fn count_utf8_starts(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&byte| !(0x80..0xC0).contains(&byte)).count()
+}
+
 /// Number of line feeds.
 pub fn count_newlines(bytes: &[u8]) -> usize {
     count_byte(bytes, b'\n')

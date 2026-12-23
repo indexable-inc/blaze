@@ -75,7 +75,7 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
     product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     const add = "static mut N:u128=0; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let p=&raw mut N; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,1u128<<64|1); let v=atomic_load::<_,{O::Acquire},false>(p); if (o>>64) as u64==o as u64 && (v>>64) as u64==v as u64 {o as i32} else {-1}}}";
     try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, add }), null, &product);
-    var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+    var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     const Shared = struct {
         run: *const fn () callconv(.c) i32,
@@ -155,6 +155,74 @@ test "rust.code fills, overlapping copies and volatile accesses" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code copies and fills of every short length, at every distance, touch their range alone" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = 72;
+    var src: std.Io.Writer.Allocating = .init(a);
+    try src.writer.writeAll(core ++
+        \\#[rustc_intrinsic] unsafe fn write_bytes<T>(d:*mut T,v:u8,n:usize);
+        \\#[rustc_intrinsic] unsafe fn copy<T>(s:*const T,d:*mut T,n:usize);
+        \\#[rustc_intrinsic] unsafe fn copy_nonoverlapping<T>(s:*const T,d:*mut T,n:usize);
+        \\#[repr(C)] pub struct Job { dst:*mut u8, src:*const u8, n:usize, v:u8 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(kind:i32, p:*mut Job) -> i32 { unsafe {
+        \\  let d=(*p).dst; let s=(*p).src; let n=(*p).n; let v=(*p).v;
+        \\  match kind { 0=>copy_nonoverlapping(s,d,n), 1=>copy(s,d,n), 2=>write_bytes(d,v,n), 3=>copy(s as *const u32,d as *mut u32,n/4),
+    );
+    // The same lengths where the compiler sees them.
+    for (0..most) |n| try src.writer.print("{d}=>copy_nonoverlapping(s,d,{d}),{d}=>copy(s,d,{d}),{d}=>write_bytes(d,v,{d}),\n", .{ 100 + n, n, 200 + n, n, 300 + n, n });
+    try src.writer.writeAll("_=>{} } } 37 }");
+    var out: @import("../../mono/mod.zig").Product = .{};
+    try @import("../../compile.zig").single(a, src.written(), null, &out);
+    var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
+    defer image.deinit();
+    const Job = extern struct { dst: [*]u8, src: [*]const u8, n: usize, v: u8 };
+    const run = try image.getFn(*const fn (i32, *Job) callconv(.c) i32, out.entry);
+    var start: [6000]u8 = undefined;
+    for (&start, 0..) |*byte, i| byte.* = @truncate(i *% 167 +% i / 251);
+    const from = 80;
+    for ([_]usize{ 127, 128, 129, 1000, 4096 } ++ @as([most]usize, std.simd.iota(usize, most))) |n| {
+        for (0..2 * most + 1) |shift| {
+            // `copy` may go either way over itself.
+            const to = from + shift - most;
+            for ([_]i32{ 0, 1, 2, 3, 100, 200, 300 }) |kind| {
+                if (kind >= 100 and n >= most) continue;
+                if (kind == 3 and n % 4 != 0) continue;
+                const apart = to + n <= from or from + n <= to;
+                if (!apart and (kind == 0 or kind == 100)) continue;
+                var got = start;
+                var want = start;
+                if (kind == 2 or kind == 300) @memset(want[to..][0..n], 0xa5) else @memcpy(want[to..][0..n], start[from..][0..n]);
+                var job: Job = .{ .dst = got[to..].ptr, .src = got[from..].ptr, .n = n, .v = 0xa5 };
+                try t.expectEqual(37, run(if (kind >= 100) kind + @as(i32, @intCast(n)) else kind, &job));
+                t.expectEqualSlices(u8, &want, &got) catch |err| {
+                    std.debug.print("kind {d} length {d} from {d} to {d}\n", .{ kind, n, from, to });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+test "rust.code an array repeats an element of several words, short and long" {
+    const dispatch = @import("../programs.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]usize{ 1, 2, 3, 5, 7, 8, 9, 40 }) |n| {
+        // The elements have 24 bytes, 12 with a tail, and 3. Each field of each element is looked at.
+        const src = try std.fmt.allocPrint(arena.allocator(),
+            \\#[lang="copy"] trait Duplicable {{}} #[lang="drop"] trait Dispose {{}} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {{}} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{{loop{{}}}}
+            \\struct A(u64,u64,u32); struct B(u32,u32,u8); struct C(u8,u8,u8); impl Duplicable for A {{}} impl Duplicable for B {{}} impl Duplicable for C {{}}
+            \\fn all(x:u64)->i32{{ let a=[A(x,x+1,2);{0d}]; let b=[B(3,x as u32,5);{0d}]; let c=[C(6,7,x as u8);{0d}]; let mut i=0usize;
+            \\  while i<{0d} {{ if a[i].0!=x||a[i].1!=x+1||a[i].2!=2||b[i].0!=3||b[i].1!=x as u32||b[i].2!=5||c[i].0!=6||c[i].1!=7||c[i].2!=x as u8 {{return i as i32+100}} i+=1; }} 37 }}
+            \\fn f()->i32{{all(200)}}
+        , .{n});
+        try dispatch.expectSource(src, 37);
+    }
+}
+
 test "rust.code whole array copies preserve every byte" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -177,7 +245,7 @@ test "rust.code whole array copies preserve every byte" {
     const f = out.module.functions.items[out.entry];
     // One word-copy loop, no intermediate array copy or self-assignment.
     try t.expectEqual(1, std.mem.countScalar(@import("../../../ir/ssa/mod.zig").Op, f.insts.items(.op), .store64));
-    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
     defer image.deinit();
     const Buffers = extern struct { dst: [1027]u8, src: [1027]u8 };
     const run = try image.getFn(*const fn (i32, *Buffers) callconv(.c) i32, out.entry);
@@ -203,7 +271,7 @@ test "rust.code array assignment snapshots possibly overlapping pointees" {
     ;
     var out: @import("../../mono/mod.zig").Product = .{};
     try @import("../../compile.zig").single(a, src, null, &out);
-    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
     defer image.deinit();
     const Pair = extern struct { dst: *[17]u8, src: *const [17]u8 };
     const run = try image.getFn(*const fn (i32, *Pair) callconv(.c) i32, out.entry);
@@ -305,7 +373,7 @@ test "rust.code a type's identity does not depend on what else a build holds" {
         var product: mono.Product = .{};
         errdefer std.debug.print("{?s}: {s}\n", .{ product.fault, items });
         try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, items, reflective, main }), null, &product);
-        var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+        var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
         defer code.deinit();
         id.* = (try code.getFn(*const fn () callconv(.c) i32, 0))();
     }

@@ -1,0 +1,331 @@
+//! Uses what is known at each place. One walk over the dominator tree asks `facts.zig` for every value, and puts
+//! what is decided in place of what computes it: comparisons, masks, arms of a `select`, inputs of a phi, branches.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const cfg = @import("cfg.zig");
+const cost = @import("cost.zig");
+const facts = @import("facts.zig");
+const induction = @import("induction.zig");
+const Plan = @import("rewrite.zig");
+const divide = @import("divide.zig");
+const sink = @import("sink.zig");
+const thread = @import("thread.zig");
+const runs = @import("passes.zig").runs;
+const A = std.mem.Allocator;
+const F = ssa.Function;
+const Id = ssa.ValueId;
+const Block = ssa.BlockId;
+const NONE = ssa.NONE;
+const full = std.math.maxInt(u64);
+
+/// Whether anything changed. The function has no dead edge afterwards. The `last` round also takes divisions apart.
+pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
+    if (f.blocks.items.len == 0 or f.insts.len > cost.flow_insts or keepsBounds()) return false;
+    var tree = try ssa.computeDominators(scratch, f);
+    defer tree.deinit(scratch);
+    const sunk = runs(.sinking) and try sink.run(a, f, &tree, scratch);
+    var w: Walk = .{
+        .f = f,
+        .s = try facts.init(scratch, f, &tree),
+        .plan = .{ .a = scratch, .base = f.insts.len },
+        .last = last,
+    };
+    defer w.deinit(scratch);
+    const order = try scratch.alloc(Block, tree.rpo_order.len);
+    defer scratch.free(order);
+    for (tree.rpo_order) |b| order[tree.tin[b]] = b;
+    var open: std.ArrayList(struct { last: u32, before: facts.Mark }) = .empty;
+    defer open.deinit(scratch);
+    for (order, 0..) |b, at| {
+        while (open.items.len != 0 and open.getLast().last < at) w.s.leave(open.pop().?.before);
+        try open.append(scratch, .{ .last = tree.tout[b], .before = w.s.mark() });
+        try w.block(b);
+    }
+    try w.publish(a);
+    // Copies are only made in a graph without dead edges.
+    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, scratch);
+    if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
+    if (sunk or w.changed or w.edges or threaded) return true;
+    // Nothing moved, so what the walk settled is about the function as it is.
+    return runs(.wanted_bits) and try @import("wanted.zig").run(a, f, &w.s, order, scratch);
+}
+
+/// A build that shows which checks cost what leaves them all in.
+fn keepsBounds() bool {
+    const root = @import("root");
+    return @hasDecl(root, "keep_bounds") and root.keep_bounds;
+}
+
+const Walk = struct {
+    f: *F,
+    s: facts.Store,
+    plan: Plan,
+    last: bool,
+    /// Constants that this pass puts at the start of the function.
+    constants: std.AutoHashMapUnmanaged(u64, Id) = .empty,
+    /// Uses that get a constant. The walk goes on with the values, whose definitions say more.
+    decided: std.ArrayList(struct { user: Id, input: ssa.Operand, constant: Id }) = .empty,
+    /// Where the way into a block decides its branch.
+    ways: std.ArrayList(thread.Way) = .empty,
+    changed: bool = false,
+    /// A branch has one target left.
+    edges: bool = false,
+
+    fn deinit(w: *Walk, scratch: A) void {
+        w.constants.deinit(scratch);
+        w.decided.deinit(scratch);
+        w.ways.deinit(scratch);
+        w.plan.deinit();
+        w.s.deinit();
+    }
+
+    fn block(w: *Walk, b: Block) !void {
+        const f = w.f;
+        const s = &w.s;
+        s.block = b;
+        const preds = f.predsOf(b);
+        if (b != 0 and preds.len == 1) try w.passed(preds[0], b);
+        try induction.prove(s, b);
+        const info = f.blocks.items[b];
+        for (info.inst_start + 1..info.inst_end - 1) |i| {
+            const id: Id = @intCast(i);
+            if (f.insts.items(.op)[i] != .phi) try w.operands(id);
+            try s.define(id);
+            try w.result(id);
+        }
+        try w.operands(info.inst_end - 1);
+        w.end(b);
+        for (f.terminator(b).edges()) |to| {
+            if (to != NONE) try w.enter(b, to);
+        }
+    }
+
+    /// What the branch at the end of `from` says when it goes to `to`.
+    fn passed(w: *Walk, from: Block, to: Block) !void {
+        const x = w.f.terminator(from);
+        if (x.op != .branch or x.rhs == x.aux) return;
+        const taken = x.rhs == to;
+        try w.s.assume(x.lhs, taken, .{ .edge = .{ .branch = w.f.blocks.items[from].inst_end - 1, .taken = taken } });
+    }
+
+    /// The inputs of the phis of `to`, as they are on this edge.
+    fn enter(w: *Walk, from: Block, to: Block) !void {
+        const f = w.f;
+        const first = f.blocks.items[to].inst_start + 1;
+        // A block with one way in learns the same when the walk gets there. One where several meet may lack a phi and
+        // still branch on what each way knows, as the second arm of a match does after the first has tested the length.
+        const threads = f.predsOf(to).len > 1 and thread.fits(f, w.s.tree, to);
+        if (!threads and f.insts.items(.op)[first] != .phi) return;
+        const case = w.s.suppose();
+        defer w.s.forget(case);
+        try w.passed(from, to);
+        var phi = first;
+        while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
+            const x = f.insts.get(phi);
+            var inputs = f.operands(phi);
+            while (inputs.next()) |input| if (input.block == from) try w.simplify(phi, input);
+            for (f.phiArgsOf(phi), w.s.incoming[x.lhs..][0..x.rhs]) |arg, *range| {
+                if (arg.block == from) range.* = w.s.of(arg.value);
+            }
+        }
+        if (threads) try w.over(from, to);
+    }
+
+    /// Whether the branch of `block` is decided for whoever comes from `from`. Reads the block as this way runs it.
+    fn over(w: *Walk, from: Block, to: Block) !void {
+        const f = w.f;
+        const s = &w.s;
+        const start = f.terminator(from);
+        if (start.op != .jump and (start.op != .branch or start.rhs == start.aux)) return;
+        const info = f.blocks.items[to];
+        for (info.inst_start + 1..info.inst_end - 1) |i| {
+            const id: Id = @intCast(i);
+            if (f.insts.items(.op)[i] == .phi) {
+                for (f.phiArgsOf(i)) |arg| if (arg.block == from) try s.equal(id, arg.value, .operation);
+            } else try s.learn(id, s.transfer(id), .operation);
+        }
+        const end_ = f.terminator(to);
+        const r = s.of(end_.lhs);
+        if (r.has(0) and r.umax != 0) return;
+        try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
+    }
+
+    fn operands(w: *Walk, id: Id) !void {
+        var inputs = w.f.operands(id);
+        while (inputs.next()) |input| try w.simplify(id, input);
+    }
+
+    /// The simplest value that is the same here.
+    fn simplify(w: *Walk, user: Id, input: ssa.Operand) !void {
+        const f = w.f;
+        const v = w.arm(input.value);
+        if (v != input.value) {
+            input.set(f, user, v);
+            w.changed = true;
+        }
+        if (v >= f.insts.len or f.insts.items(.op)[v] == .const_u64) return;
+        const ty = f.insts.items(.ty)[v];
+        if (ty != .u64 and ty != .i1) return;
+        const c = w.known(v) orelse return;
+        if (!cost.immediate(c)) return;
+        const slot = try w.constants.getOrPut(w.plan.a, c);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = try w.plan.emit(ssa.Inst.makeConst(.u64, c));
+            try w.plan.stage(f.blocks.items[0].inst_start + 1, .insert);
+        }
+        try w.decided.append(w.plan.a, .{ .user = user, .input = input, .constant = slot.value_ptr.* });
+    }
+
+    fn publish(w: *Walk, a: A) !void {
+        if (w.plan.edits.items.len == 0) return;
+        w.changed = true;
+        const ready = try w.plan.prepare(a, w.f);
+        defer ready.deinit();
+        for (w.decided.items) |d| d.input.set(w.f, d.user, d.constant);
+        _ = ready.apply();
+    }
+
+    /// The one word that `id` is here. What was learned since a comparison ran may decide it now.
+    fn known(w: *const Walk, id: Id) ?u64 {
+        if (w.s.of(id).single()) |c| return c;
+        if (id >= w.f.insts.len or w.s.home[id] == w.s.block) return null;
+        const x = w.f.insts.get(id);
+        if (!x.op.isCompare()) return null;
+        return @intFromBool(w.s.decide(x.op, x.lhs, x.rhs) orelse return null);
+    }
+
+    /// The arm that a `select` has taken, wherever its condition is decided.
+    fn arm(w: *const Walk, id: Id) Id {
+        var v = id;
+        for (0..4) |_| {
+            if (v >= w.f.insts.len) break;
+            const x = w.f.insts.get(v);
+            if (x.op != .select) break;
+            const c = w.known(x.lhs) orelse break;
+            const to = if (c != 0) x.rhs else x.aux;
+            if (to >= w.f.insts.len or w.f.insts.items(.ty)[to] != x.ty) break;
+            v = to;
+        }
+        return v;
+    }
+
+    /// Another instruction in the place of `id`. What was decided about the inputs of the old one goes with it.
+    fn set(w: *Walk, id: Id, new: ssa.Inst) void {
+        while (w.decided.getLastOrNull()) |d| {
+            if (d.user != id) break;
+            w.decided.items.len -= 1;
+        }
+        w.f.insts.set(id, new);
+        w.changed = true;
+    }
+
+    /// Something simpler for the value that `id` defines.
+    fn result(w: *Walk, id: Id) !void {
+        const f = w.f;
+        const x = f.insts.get(id);
+        if (x.op == .select) if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
+        if (x.op == .const_u64 or x.op == .phi or !x.op.isPureValue() or x.ty != .u64 and x.ty != .i1) return;
+        const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
+            .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
+            .udiv => return w.divided(id),
+            .bit_and => for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
+                if (pair[0] >= f.insts.len or f.insts.items(.ty)[pair[0]] != x.ty) continue;
+                // Every bit that the mask can clear is clear.
+                if (w.s.of(pair[0]).zeros | w.s.of(pair[1]).ones == full) break .{ .op = .copy, .ty = x.ty, .lhs = pair[0] };
+            } else return,
+            .cmp_eq, .cmp_ne => return w.asked(id, x),
+            // Without a negative operand the sign says nothing.
+            .sdiv, .cmp_lt, .cmp_le => if (w.s.of(x.lhs).smin < 0 or w.s.of(x.rhs).smin < 0) return else signless: {
+                var plain = x;
+                plain.op = switch (x.op) {
+                    .sdiv => .udiv,
+                    .cmp_lt => .cmp_ult,
+                    else => .cmp_ule,
+                };
+                break :signless plain;
+            },
+            .asr => .{ .op = .copy, .ty = x.ty, .lhs = w.extended(x) orelse return },
+            else => return,
+        };
+        w.set(id, new);
+    }
+
+    /// One arm, if it is the constant of the other one wherever that one is taken: `p != 0 ? p : 0` is `p`.
+    fn kept(w: *Walk, x: ssa.Inst) !?Id {
+        for ([_]bool{ true, false }) |truth| {
+            const c = w.s.of(if (truth) x.rhs else x.aux).single() orelse continue;
+            const v = if (truth) x.aux else x.rhs;
+            if (v >= w.f.insts.len or w.f.insts.items(.ty)[v] != x.ty or !w.s.of(v).has(c)) continue;
+            const case = w.s.suppose();
+            defer w.s.forget(case);
+            try w.s.assume(x.lhs, truth, .operation);
+            if (w.s.of(v).single() == c) return v;
+        }
+        return null;
+    }
+
+    /// A test for which arm a `select` took is its condition: `(c ? p : 0) == 0` for a `p` that is not zero.
+    fn asked(w: *Walk, id: Id, x: ssa.Inst) !void {
+        const f = w.f;
+        for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
+            const c = w.s.of(pair[1]).single() orelse continue;
+            if (pair[0] >= f.insts.len or f.insts.items(.op)[pair[0]] != .select) continue;
+            const v = f.insts.get(pair[0]);
+            if (w.s.of(v.lhs).umax > 1 or f.insts.items(.ty)[v.lhs] != x.ty) continue;
+            const taken = w.s.arm(pair[0], .exact(c)) orelse continue;
+            if (w.s.armOf(pair[0], taken).single() != c) continue;
+            if (taken == (x.op == .cmp_eq)) return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
+            const zero = try w.plan.emit(ssa.Inst.makeConst(.u64, 0));
+            _ = try w.plan.emit(.{ .op = .cmp_eq, .ty = x.ty, .lhs = v.lhs, .rhs = zero });
+            try w.plan.stage(id, .replace);
+            w.changed = true;
+            return;
+        }
+    }
+
+    fn divided(w: *Walk, id: Id) !void {
+        if (try divide.rewrite(&w.plan, w.f, &w.s, id, w.last)) w.changed = true;
+    }
+
+    /// What `x` copies the sign bit of a narrower word into, if all bits there are that sign already.
+    fn extended(w: *const Walk, x: ssa.Inst) ?Id {
+        const f = w.f;
+        const by = w.s.of(x.rhs).single() orelse return null;
+        if (by > 63 or x.lhs >= f.insts.len) return null;
+        const up = f.insts.get(x.lhs);
+        if (up.op != .shl or up.ty != .u64 or w.s.of(up.rhs).single() != by) return null;
+        if (up.lhs >= f.insts.len or f.insts.items(.ty)[up.lhs] != x.ty) return null;
+        const r = w.s.of(up.lhs);
+        const most = @as(i64, std.math.maxInt(i64)) >> @intCast(by);
+        return if (r.smin >= -most - 1 and r.smax <= most) up.lhs else null;
+    }
+
+    /// Decides the branch at the end of `b`, or asks its condition directly.
+    fn end(w: *Walk, b: Block) void {
+        const f = w.f;
+        const id = f.blocks.items[b].inst_end - 1;
+        var x = f.insts.get(id);
+        if (x.op != .branch or x.rhs == x.aux) return;
+        for (0..4) |_| {
+            if (x.lhs >= f.insts.len) break;
+            const v = f.insts.get(x.lhs);
+            const truth = if (w.s.flag(v)) |test_| flag: {
+                x.lhs = test_.id;
+                break :flag test_.truth;
+            } else if (v.op == .select) select: {
+                // Only one arm is zero, and it always is.
+                const zero = w.s.arm(x.lhs, .exact(0)) orelse break;
+                if (w.s.armOf(x.lhs, zero).umax != 0) break;
+                x.lhs = v.lhs;
+                break :select !zero;
+            } else break;
+            if (!truth) std.mem.swap(Block, &x.rhs, &x.aux);
+            w.set(id, x);
+        }
+        const r: facts.Range = if (w.known(x.lhs)) |c| .exact(c) else w.s.of(x.lhs);
+        if (r.has(0) and r.umax != 0) return;
+        const to = if (r.umax == 0) x.aux else x.rhs;
+        w.set(id, .{ .op = .branch, .ty = .void, .lhs = x.lhs, .rhs = to, .aux = to });
+        w.edges = true;
+    }
+};

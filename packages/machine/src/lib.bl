@@ -294,7 +294,7 @@ impl<R, W, T, E> Step<R, W, T, E> {
 /// returned only after the cancelled operation completes, never before.
 #[blaze::linear]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Race<A, B> {
+pub struct Race<#[blaze::linear] A, #[blaze::linear] B> {
     pub first: A,
     pub second: B,
 }

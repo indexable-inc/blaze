@@ -1004,7 +1004,8 @@ impl ProbeRing {
         let mut params = UringParams { flags: wait_ring_setup().bits(), ..UringParams::default() };
         let fd = io_uring_setup(entries, &mut params)?;
         let (sq, cq) = (params.sq_off, params.cq_off);
-        if raw::unsigned(cq.cqes) % align_of::<Cqe>() != 0 {
+        const CQE_ALIGN_MASK: usize = align_of::<Cqe>() - 1;
+        if raw::unsigned(cq.cqes) & CQE_ALIGN_MASK != 0 {
             return Err(Errno::Fault);
         }
         // Mapping::word takes a u32 offset. Check the entire array in that domain

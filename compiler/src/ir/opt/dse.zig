@@ -3,7 +3,7 @@
 //! forgets an opportunity, never evidence of an alias.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Id = ssa.ValueId;
 const Function = ssa.Function;
 
@@ -92,8 +92,8 @@ pub fn run(f: *Function, forwarding_local: Bits, facts: []const ssa.Attributes) 
         var i = block.inst_start;
         while (i < block.inst_end) : (i += 1) {
             switch (ops[i]) {
-                .store8, .store16, .store32, .store64 => window.access(f, i, true, ops[i].accessWidth()),
-                .load8, .load16, .load32, .load64 => window.access(f, i, false, ops[i].accessWidth()),
+                .store8, .store16, .store32, .store64, .store128 => window.access(f, i, true, ops[i].accessWidth()),
+                .load8, .load16, .load32, .load64, .load128 => window.access(f, i, false, ops[i].accessWidth()),
                 .ret => for (window.pending[0..window.len]) |w| {
                     if (w.addr.base == .slot and forwarding_local.get(w.addr.ptr))
                         window.discard(f, w.id);

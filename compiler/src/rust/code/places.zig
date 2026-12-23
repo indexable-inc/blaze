@@ -457,6 +457,11 @@ fn scalarHomes(c: *C, homes: []Home, id: u32, t: ty.Ty, supplied: ?V) !void {
     }
 }
 
+/// The address that `tag` makes of a place. A reference points somewhere, a raw pointer need not.
+pub fn pointing(c: *C, tag: std.meta.Tag(g.Rvalue), address: V) !V {
+    return if (tag == .ref) c.b.know(address, .{ .nonzero = true }) else address;
+}
+
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     try thinWith(c.ts, dest.t, c.records);
     const v = switch (r) {
@@ -468,10 +473,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
         },
-        inline .ref, .raw_ref => |x| blk: {
+        inline .ref, .raw_ref => |x, tag| blk: {
             const src = try Slot.of(c, x.place);
             if (try pointee(c.ts, dest.t) != src.t) return error.PointerTypeMismatch;
-            break :blk try src.address(c);
+            break :blk try pointing(c, tag, try src.address(c));
         },
         .cast => |x| blk: {
             const src = try c.operandType(x.value);

@@ -1,0 +1,83 @@
+/// A stream that gives at most `most` bytes at once and is interrupted now and then.
+type Slow<'a>(rest: &'a [u8], most: usize, calls: usize)
+
+impl Read for Slow<'_> {
+    fn read(mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        if self.calls % 5 == 0 {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let count = self.rest.len().min(into.len()).min(self.most);
+        let (now, later) = self.rest.split_at(count);
+        into[..count].copy_from_slice(now);
+        self.rest = later;
+        Ok(count)
+    }
+}
+
+const TEXT: &[u8] = b"one\n\ntwo words\na line that is longer than most buffers here\nshort\n\n\nno newline";
+
+#[test]
+fn lines_come_whole_whatever_the_sizes() {
+    for text in [TEXT, &TEXT[..TEXT.len() - 10], b"", b"\n", b"x"] {
+        for size in 1..80 {
+            for most in [1, 2, 3, 7, 100] {
+                let mut pieces = Pieces::of_size(Slow { rest: text, most, calls: 0 }, size);
+                let mut all = Vec::new();
+                loop {
+                    let lines = pieces.lines().unwrap();
+                    if lines.is_empty() {
+                        break;
+                    }
+                    all.extend_from_slice(lines);
+                    assert!(lines.ends_with(b"\n") || all.len() == text.len(), "size {size}, reads of {most}");
+                }
+                assert_eq!(all, text);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_not_taken_stays() {
+    let mut pieces = Pieces::of_size(Slow { rest: b"abcdef", most: 4, calls: 0 }, 4);
+    assert!(pieces.held().is_empty());
+    assert!(pieces.more().unwrap());
+    assert_eq!(pieces.held(), b"abcd");
+    pieces.take(3);
+    assert!(pieces.more().unwrap());
+    assert_eq!(pieces.held(), b"def");
+    assert!(!pieces.more().unwrap());
+    pieces.take(9);
+    assert!(pieces.held().is_empty() && !pieces.more().unwrap());
+}
+
+#[test]
+fn an_error_is_told_and_loses_nothing() {
+    type Broken()
+    impl Read for Broken {
+        fn read(mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+    let mut pieces = Pieces::of_size((b"kept" as &[u8]).chain(Broken()), 8);
+    assert!(pieces.more().unwrap());
+    assert_eq!(pieces.lines().unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(pieces.held(), b"kept");
+}
+
+#[test]
+fn a_gather_writes_everything_in_order() {
+    for size in [0, 1, 5, 16, 1000] {
+        let mut out = Gather::of_size(Vec::new(), size);
+        let mut want = Vec::new();
+        for (i, line) in TEXT.split(|&b| b == b'\n').enumerate() {
+            out.put(line).unwrap();
+            want.extend_from_slice(line);
+            if i % 3 == 0 {
+                out.flush().unwrap();
+            }
+        }
+        assert_eq!(out.finish().unwrap(), want);
+    }
+}
