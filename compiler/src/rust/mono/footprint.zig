@@ -505,6 +505,18 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
         };
     }
     // What the harness does by itself is in no test, as the calls of the program's own allocator are.
+    // Only a named static outside the library can change the verdict below. Avoid walking
+    // and hashing the entire harness when no test reaches one.
+    var exposed: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var candidates = shared.iterator();
+    while (candidates.next()) |entry| {
+        const at = entry.key_ptr.*;
+        const def = g.spans[at - g.functions()].def;
+        if (def == Def.none) continue;
+        for (root.options.libraries) |l| {
+            if (@backingInt(l.options.id) == def.crate) break;
+        } else try exposed.put(work, at, entry.value_ptr.*);
+    }
     const last: u32 = @intCast(out.len + 1);
     order.clearRetainingCapacity();
     for (root.tests) |d| if (by.get(d).? != std.math.maxInt(u32)) {
@@ -515,13 +527,10 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
         try order.append(work, @intCast(i));
     };
     if (order.items.len == 0) return error.MissingMain;
-    try g.rest(seen, last, &order);
-    for (order.items) |at| if (g.kindOf(at) == .shared) if (shared.get(at)) |i| {
+    if (exposed.count() != 0) try g.rest(seen, last, &order);
+    for (order.items) |at| if (exposed.get(at)) |i| {
         const def = g.spans[at - g.functions()].def;
-        if (def == Def.none) continue;
-        for (root.options.libraries) |l| {
-            if (@backingInt(l.options.id) == def.crate) break;
-        } else for (out, 0..) |*t, x| if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
+        for (out, 0..) |*t, x| if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
             t.outside = try std.fmt.allocPrint(a, "it uses `{s}`, which the harness changes too", .{g.q.text(g.q.name(def))});
         };
     };
