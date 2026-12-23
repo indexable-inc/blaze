@@ -325,7 +325,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     }
                 },
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
-                    if (ty != .u8 and ty != .u16 and ty != .u32 and ty != .u64) return error.TypeMismatch;
+                    if (ty.atomicWidth() == null) return error.TypeMismatch;
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;

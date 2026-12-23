@@ -228,12 +228,12 @@ pub fn compileFunction(
                     const ptr = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR1);
                     const load = op == .atomic_load;
                     const rt = if (load) dstRegOr(dst, SCR0) else try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
-                    try code.append(allocator, switch (func.insts.items(.ty)[i]) {
-                        .u64 => if (load) enc.ldar64(rt, ptr) else enc.stlr64(rt, ptr),
-                        .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
-                        .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
-                        .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => return error.UnsupportedOp,
+                    const width = func.insts.items(.ty)[i].atomicWidth() orelse return error.UnsupportedOp;
+                    try code.append(allocator, switch (width) {
+                        .double => if (load) enc.ldar64(rt, ptr) else enc.stlr64(rt, ptr),
+                        .word => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
+                        .half => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
+                        .byte => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
                     });
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },
