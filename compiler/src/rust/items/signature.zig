@@ -102,10 +102,31 @@ pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!
     return if (std.mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
+fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_self: *bool) Error!ty.Ty {
+    const tr = &q.source(d).tree;
+    return switch (tr.get(param)) {
+        .param_self => |p| blk: {
+            // Only an impl and a trait have a `Self` that it can lead to.
+            if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
+            has_self.* = true;
+            const base = try lower.lower(q, d, c, p.ty);
+            if (p.by_ref == .yes) {
+                const region = try lower.lifetime(q, d, c, p.lifetime);
+                break :blk try q.types.make(.{ .ref = .{ .ty = base, .region = region, .mutability = if (p.mutability == .mut) .mut else .not } });
+            }
+            break :blk base;
+        },
+        .param => |p| blk: {
+            if (p.ty == .none) return q.fail(d, "inferred closure parameter");
+            break :blk try lower.lower(q, d, c, p.ty);
+        },
+        else => return q.fail(d, "parameter syntax"),
+    };
+}
+
 fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index) Error!query.Signature {
     if (flags.is_gen) return q.gap(d, "generator signature");
     if (flags.variadic and !variadic.has(q.text(abi))) return q.fail(d, "E0045");
-    const tr = &q.source(d).tree;
     const params = try q.active(d, list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
     var buf: [16]ty.Arg = undefined;
@@ -116,31 +137,14 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     c.said = &said;
     c.said_depth = 0;
     for (params[0..count], 0..) |param, i| {
-        const input = switch (tr.get(param)) {
-            .param_self => |p| blk: {
-                // Only an impl and a trait have a `Self` that it can lead to.
-                if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
-                has_self = true;
-                const base = try lower.lower(q, d, c, p.ty);
-                if (p.by_ref == .yes) {
-                    const region = try lower.lifetime(q, d, c, p.lifetime);
-                    break :blk try q.types.make(.{ .ref = .{ .ty = base, .region = region, .mutability = if (p.mutability == .mut) .mut else .not } });
-                }
-                break :blk base;
-            },
-            .param => |p| blk: {
-                if (p.ty == .none) return q.fail(d, "inferred closure parameter");
-                break :blk try lower.lower(q, d, c, p.ty);
-            },
-            else => return q.fail(d, "parameter syntax"),
-        };
+        const input = try parameter(q, d, c, param, i, &has_self);
         // A receiver says what its reference to Self says, or nothing.
         if (has_self and i == 0) said = .{};
         args[i] = .of(.ty, input);
     }
     c.input = false;
     c.said = null;
-    c.output = if (has_self) try borrowed(q, d, args[0].term(), said) else said.output();
+    c.output = if (has_self) (try borrowed(q, d, args[0].term())).output(said) else said.output();
     const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
     args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
     return .{
@@ -268,6 +272,10 @@ const SelfBorrow = struct {
     found: bool = false,
     nesting: u32 = 0,
 
+    fn output(w: SelfBorrow, said: Said) ?ty.Region {
+        return if (w.several) null else w.region orelse said.output();
+    }
+
     pub fn visit(w: *SelfBorrow, t: ty.Term) (ty.Error || error{TooDeep})!ty.Term {
         if (t == w.self) {
             w.found = true;
@@ -297,13 +305,13 @@ const SelfBorrow = struct {
 };
 
 /// The reference to Self counts, whatever else the inputs say.
-fn borrowed(q: anytype, d: Def, receiver: ty.Ty, said: Said) Error!?ty.Region {
+fn borrowed(q: anytype, d: Def, receiver: ty.Ty) Error!SelfBorrow {
     var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
     _ = borrow.visit(receiver) catch |err| switch (err) {
         error.OutOfMemory, error.GapTermSpace => |e| return e,
         error.TooDeep => return q.gap(d, "elision nesting"),
     };
-    return if (borrow.several) null else borrow.region orelse said.output();
+    return borrow;
 }
 
 pub fn declared(q: anytype, d: Def) Error!ty.Ty {
