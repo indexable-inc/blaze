@@ -17,6 +17,8 @@
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! --crates=FILE --ledger=FILE scores the crates that the file names, a NAME-VERSION on each line.
 //! src/ladder/shards.txt pins the parallel and cfg regressions. commands.zig owns the tiny script and macro fixtures.
+//! --score --verify-store=NEW_DIR [--crates=FILE] scores one target twice. The first pass fills an empty body store,
+//! the second reads those bodies without adding any. Keep empty.ledger and seeded.ledger for --same across shards.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
 //! --without-outputs. --second=FILE has the full borrow check confirm each body that its shortcut accepts.
@@ -154,7 +156,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 /// The system that crates are scored for when nothing else is said.
 pub const here = @import("../rust/package/mod.zig").machine;
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, together: ?[]const u8 = null, from: ?[]const u8 = null, forms: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, seed_only: bool = false, together: ?[]const u8 = null, from: ?[]const u8 = null, forms: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -170,6 +172,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var unite = false;
     var fetch = false;
     var score = false;
+    var verify_store: ?[]const u8 = null;
     var all = false;
     var explicit_rung = false;
     var build_scripts = false;
@@ -200,6 +203,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
         } else if (std.mem.eql(u8, arg, "--score")) {
             score = true;
+        } else if (std.mem.startsWith(u8, arg, "--verify-store=")) {
+            verify_store = arg["--verify-store=".len..];
+        } else if (std.mem.eql(u8, arg, "--seed-only")) {
+            opts.seed_only = true;
         } else if (std.mem.startsWith(u8, arg, "--ledger=")) {
             output = arg["--ledger=".len..];
         } else if (std.mem.eql(u8, arg, "--compare-part")) {
@@ -296,6 +303,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else try roots.append(a, arg);
     }
     opts.top = top orelse opts.top;
+    if (opts.seed_only and (part == null or opts.bodies == null)) return error.SeedOnlyNeedsWorkerAndBodies;
+    if (verify_store != null and (!score or part != null or output != null or opts.bodies != null or opts.from != null or since != null or opts.forms != null)) return error.VerifyStoreNeedsIndependentScores;
     if (opts.stored != null and (score or opts.rung != .code)) return error.StoredNeedsRungCode;
     if (opts.bodies != null and (opts.stored != null or !(score or part != null or @backingInt(opts.rung) >= @backingInt(Rung.bodies)))) return error.BodiesNeedRungBodies;
     if (opts.twice and (score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
@@ -317,7 +326,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (ranks != null and ((!score and !same and !ready and !build_scripts and opts.rung != .tests) or all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
-    if (crates != null and (!score or output == null)) return error.CratesRequireScoreAndLedger;
+    if (crates != null and (!score or (output == null and verify_store == null))) return error.CratesRequireScoreAndLedger;
     if (opts.from != null and (!score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
     // What is taken over is not made, and a part of the crates has a part of the forms.
     if (opts.forms != null and part == null and !sample and (!score or since != null or opts.from != null or opts.rung != .code)) return error.FormsRequireFullCodeScore;
@@ -358,7 +367,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject, .tests => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .forms = opts.forms, .limit = limit orelse 300, .without_outputs = without_outputs, .bodies = opts.bodies, .together = opts.together }, w);
+        const config: @import("score.zig").Options = .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .forms = opts.forms, .limit = limit orelse 300, .without_outputs = without_outputs, .bodies = opts.bodies, .together = opts.together };
+        if (verify_store) |dir| return @import("score.zig").verifyStore(a, io, config, dir, w);
+        return @import("score.zig").run(a, io, config, w);
     }
     if (systems != null and !build_scripts and !ready) return error.SystemsRequireScripts;
     if (ready) {

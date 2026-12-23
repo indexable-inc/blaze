@@ -59,10 +59,11 @@ would let the compiler check those arguments without spelling the call.
 
 ## Grants
 
-A runtime dependency identifies its capability trait and context by the
+An entry dependency identifies its capability trait and context by the
 `call-grant` and `call-context` paths in `[package.metadata.blaze]`.
+The entry package exports the driver’s `Cx` for the context path and the generated startup code.
 The compiler asks the trait solver about each concrete parameter.
-The [launcher](/packages/runtime/src/rt/launch.bl) uses the same
+The [launcher](/packages/entry/src/launch.bl) uses the same
 manifest and checked grant construction as the program entry. User types
 can implement the same trait.
 

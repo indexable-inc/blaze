@@ -105,7 +105,6 @@ mod verified_tests;
 #[cfg(test)]
 mod writer_tests;
 
-use crate::declared::Reflected;
 use crate::derive_record::usize_to_u64 as wire_size;
 use core::{
     fmt,
@@ -894,14 +893,10 @@ impl crate::declared::Declared for SpanRef {
         Part::Str("SpanRef"),
         Part::U64(1),
         Part::Str("anchor"),
-        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
-            Reflected::<SpanRef>::COUNT
-        }>("anchor"))),
+        Part::U64(wire_size(core::mem::offset_of!(SpanRef, anchor))),
         Part::Schema(<ContentId as Record>::SCHEMA),
         Part::Str("index"),
-        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
-            Reflected::<SpanRef>::COUNT
-        }>("index"))),
+        Part::U64(wire_size(core::mem::offset_of!(SpanRef, index))),
         Part::Schema(<u32 as Record>::SCHEMA),
     ]);
     type Layout = crate::declared::Fields<(ContentId, (u32, ()))>;
@@ -927,14 +922,10 @@ impl crate::declared::Declared for RelSpan {
         Part::Str("RelSpan"),
         Part::U64(1),
         Part::Str("start"),
-        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
-            Reflected::<RelSpan>::COUNT
-        }>("start"))),
+        Part::U64(wire_size(core::mem::offset_of!(RelSpan, start))),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
-        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
-            Reflected::<RelSpan>::COUNT
-        }>("len"))),
+        Part::U64(wire_size(core::mem::offset_of!(RelSpan, len))),
         Part::Schema(<u32 as Record>::SCHEMA),
     ]);
     type Layout = crate::declared::Fields<(u32, (u32, ()))>;

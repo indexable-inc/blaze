@@ -1,7 +1,3 @@
-Package {
-    edition: "2024",
-    features: {
-        protocol: [],
-    },
-    ..
-}
+features: (
+    protocol: [],
+),

@@ -119,14 +119,25 @@ fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
     switch (inst.op) {
         .udiv, .urem, .sdiv, .mul => return integer(p, u64, inst.op, x, y, c),
         .fdiv => {
+            if (inst.ty == .f32) {
+                const c32: u32 = @truncate(c);
+                const exponent = (c32 >> 23) & 255;
+                if (exponent == 0 or exponent == 255 or @as(u23, @truncate(c32)) != 0) return null;
+                const bits: u32 = if (exponent == 254) @as(u32, 1) << 22 else (254 - exponent) << 23;
+                return .{ .op = .fmul, .ty = .f32, .lhs = x, .rhs = try p.emit(Inst.makeConst(.f32, (c32 & (@as(u32, 1) << 31)) | bits)) };
+            }
             const exponent = (c >> 52) & 2047;
             if (exponent == 0 or exponent == 2047 or @as(u52, @truncate(c)) != 0) return null;
             // The reciprocal of 2^1023 is subnormal but still exact.
             const bits = if (exponent == 2046) @as(u64, 1) << 51 else (2046 - exponent) << 52;
-            return binary(.fmul, x, try imm(p, (c & (@as(u64, 1) << 63)) | bits));
+            return .{ .op = .fmul, .ty = inst.ty, .lhs = x, .rhs = try p.emit(Inst.makeConst(inst.ty, (c & (@as(u64, 1) << 63)) | bits)) };
         },
         .fmul, .fadd => {
-            if (inst.op == .fmul and c == 0x4000000000000000) return binary(.fadd, x, x);
+            const two_bits: u64 = if (inst.ty == .f32) 0x40000000 else 0x4000000000000000;
+            const one_bits: u64 = if (inst.ty == .f32) 0x3f800000 else 0x3ff0000000000000;
+            const neg0_bits: u64 = if (inst.ty == .f32) 0x80000000 else 0x8000000000000000;
+            const c_val: u64 = if (inst.ty == .f32) @as(u32, @truncate(c)) else c;
+            if (inst.op == .fmul and c_val == two_bits) return .{ .op = .fadd, .ty = inst.ty, .lhs = x, .rhs = x };
             // A raw GPR can carry a signaling NaN, and -0 + 0 is +0.
             // Integer conversions guarantee both hazards are absent.
             const converted = inner.op == .u64_to_f64 or inner.op == .i64_to_f64;
@@ -134,9 +145,9 @@ fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
                 .fadd, .fsub, .fmul, .fdiv, .fsqrt => true,
                 else => false,
             };
-            if ((inst.op == .fmul and quiet and c == 0x3ff0000000000000) or
-                (inst.op == .fadd and ((converted and c == 0) or (quiet and c == 0x8000000000000000))))
-                return .{ .op = .copy, .ty = .u64, .lhs = x };
+            if ((inst.op == .fmul and quiet and c_val == one_bits) or
+                (inst.op == .fadd and ((converted and c_val == 0) or (quiet and c_val == neg0_bits))))
+                return .{ .op = .copy, .ty = inst.ty, .lhs = x };
         },
         else => unreachable,
     }
@@ -153,15 +164,19 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         }
         const inst = f.insts.get(i);
         if (inst.lhs >= plan.base or inst.rhs >= plan.base) continue;
-        if (inst.ty != .u64 and inst.ty != .u32) continue;
+        const is_float_op = op == .fmul or op == .fdiv or op == .fadd;
+        if (is_float_op) {
+            if (!inst.ty.isFloat()) continue;
+        } else {
+            if (inst.ty != .u64 and inst.ty != .u32) continue;
+        }
         var replacement = try reduce(&plan, f, inst) orelse continue;
         replacement.ty = inst.ty;
         _ = try plan.emit(replacement);
         try plan.stage(@intCast(i), .replace);
     }
     if (plan.edits.items.len == 0) return 0;
-    try plan.prepare(a, f);
-    plan.apply(f);
+    _ = try plan.commit(a, f);
     return @intCast(plan.edits.items.len);
 }
 
@@ -197,10 +212,11 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var b = try ssa.SsaBuilder.init(a, "strength", &.{.u64}, .u64);
+    const ty: ssa.IrType = if (op == .fmul or op == .fdiv) .f64 else .u64;
+    var b = try ssa.SsaBuilder.init(a, "strength", &.{ty}, ty);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    try b.ret(try b.binop(op, .u64, try b.param(0), try b.constU64(c)));
+    try b.ret(try b.binop(op, ty, try b.param(0), try b.constTyped(ty, c)));
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(1, try run(a, &f, arena.allocator()));
@@ -256,16 +272,16 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var b = try ssa.SsaBuilder.init(a, "strict", &.{.u64}, .u64);
+    var b = try ssa.SsaBuilder.init(a, "strict", &.{.u64}, .f64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     const x = try b.param(0);
     const zero = try b.constU64(0);
     const quotient = try b.udiv(x, zero);
     const exceptional = try b.sdiv(quotient, try b.constU64(std.math.maxInt(u64)));
-    const raw = try b.fmul(exceptional, try b.constU64(0x3ff0000000000000));
-    const sum = try b.fadd(raw, zero);
-    try b.ret(try b.fdiv(sum, try b.constU64(0x4008000000000000)));
+    const raw = try b.fmul(try b.reinterpret(exceptional, .f64), try b.constTyped(.f64, 0x3ff0000000000000));
+    const sum = try b.fadd(raw, try b.constTyped(.f64, 0));
+    try b.ret(try b.fdiv(sum, try b.constTyped(.f64, 0x4008000000000000)));
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(0, try run(a, &f, arena.allocator()));
@@ -293,22 +309,59 @@ pub fn selectDiamonds(f: *ssa.Function) void {
         const join = blocks[x.aux];
         const id = join.inst_start + 1;
         const phi = f.insts.get(id);
-        if (phi.op != .phi or phi.rhs != 2 or phi.ty != .u64 or f.insts.items(.op)[id + 1] == .phi) continue;
+        if (phi.op != .phi or phi.rhs != 2 or f.insts.items(.op)[id + 1] == .phi) continue;
+        if (!phi.ty.isInt() and !phi.ty.isFloat() and phi.ty != .ptr) continue;
         const args = f.phiArgsOf(id);
         const yes: usize = @intFromBool(args[0].block != br.rhs);
         if (args[yes].block != br.rhs or args[1 - yes].block != br.aux) continue;
         const a = args[yes].value;
         const b = args[1 - yes].value;
-        const cmp = f.insts.get(br.lhs);
-        if (cmp.op != .cmp_lt and cmp.op != .cmp_le and cmp.op != .cmp_ult and cmp.op != .cmp_ule) continue;
         if (l == 3 or r == 3) {
+            if (phi.ty != .u64) continue;
+            const cmp = f.insts.get(br.lhs);
+            if (cmp.op != .cmp_lt and cmp.op != .cmp_le and cmp.op != .cmp_ult and cmp.op != .cmp_ule) continue;
             const sub = f.insts.get(if (l == 3) left.inst_start + 1 else right.inst_start + 1);
             if (sub.op != .sub or (constant(f, sub.lhs) orelse continue) != 0) continue;
             if (sub.rhs != (if (l == 3) b else a)) continue;
-        } else if (!((a == cmp.lhs and b == cmp.rhs) or (a == cmp.rhs and b == cmp.lhs))) continue;
+        } else if (l != 2 or r != 2) continue;
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = br.lhs, .rhs = a, .aux = b });
         const keep = if (r == 3) br.aux else br.rhs;
         f.insts.items(.rhs)[end] = keep;
         f.insts.items(.aux)[end] = keep;
     }
+}
+
+test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select diamond" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var b = try ssa.SsaBuilder.init(a, "f64_div", &.{ .f64, .f64 }, .f64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const half = try b.fdiv(x, try b.constTyped(.f64, @bitCast(@as(f64, 2.0))));
+    try b.declareVar(0, .f64);
+    try b.branch(try b.cmp(.fcmp_lt, half, y), left, right);
+    b.switchToBlock(left);
+    try b.writeVar(0, left, half);
+    try b.jump(join);
+    b.switchToBlock(right);
+    try b.writeVar(0, right, y);
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
+    selectDiamonds(&f);
+    _ = try @import("cfg.zig").simplifyCfg(a, &f);
+    try @import("validate.zig").validateFunc(a, &f, null);
+    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
+    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fmul) != null);
+    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .select) != null);
 }
