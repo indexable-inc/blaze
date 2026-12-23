@@ -1575,6 +1575,32 @@ const Trial = struct {
         try std.testing.expectEqual(0, made.status);
         return made;
     }
+    fn winner(t: *Trial, made: Made) !S {
+        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)).?;
+        for (p.record.passed) |pass| for (pass.inputs) |q| {
+            if (std.mem.startsWith(u8, q.given, "winner-")) return q.given;
+        };
+        return error.MissingWinner;
+    }
+    fn deadlock(t: *Trial, made: Made) !void {
+        const io = std.testing.io;
+        const file = made.programs[0];
+        const folder = try passed.room(t.a, io, file);
+        defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
+        try passed.tell(t.a, io, file, null, folder, &.{});
+        const args: []const S = &.{ "--ignored", "deadlock" };
+        if (builtin.os.tag == .macos) {
+            var env = try confined.environment(t.a);
+            try env.put(passed.variable, folder);
+            const got = try confined.capture(t.a, io, made.dir, file, args, true, &env);
+            errdefer std.debug.print("{s}{s}", .{ got.stdout, got.stderr });
+            try std.testing.expect(got.end == .term and got.end.term == .exited);
+            try std.testing.expectEqual(101, got.end.term.exited);
+            for ([_]S{ "deadlock", "sleeper", "join", "park" }) |word| try std.testing.expect(std.mem.find(u8, got.stderr, word) != null);
+        } else {
+            try std.testing.expectEqual(101, try confined.run(t.a, io, .{ .package = made.dir, .test_of = made.started, .told = folder, .quiet = true }, file, args));
+        }
+    }
     /// The tests that would run are `names`, in any order.
     fn runs(t: *Trial, made: Made, wants: []const S) !void {
         const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)) orelse return error.SkipZigTest;
@@ -1607,7 +1633,7 @@ test "rust.check tests run again only when something they can reach changed, and
     var trial: Trial = undefined;
     try trial.open(a);
     defer trial.close();
-    const always = "ignored x_command x_fd x_from x_inode x_modified x_thread x_write_one x_write_two";
+    const always = "deadlock ignored x_command x_detached x_fd x_from x_inode x_modified x_pthread x_write_one x_write_two";
     const dir = trial.tmp.dir;
     try dir.createDirPath(t.io, "app/entries");
     try dir.writeFile(t.io, .{ .sub_path = "app/entries/z", .data = "" });
@@ -1615,7 +1641,8 @@ test "rust.check tests run again only when something they can reach changed, and
     // One build for all edits that do not touch the same tests. `runs` and `fails` are besides those that always run.
     const Step = struct { edits: []const [2]S, runs: S, fails: S = "" };
     for ([_]Step{
-        .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_canonical t_dir t_file t_missing t_temp t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word" },
+        .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_canonical t_dir t_file t_missing t_temp t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word " ++
+            "t_barrier t_channel t_condvar t_counter t_deadlines t_join t_order t_timeout t_notify_timeout t_park_token t_spin" },
         .{ .edits = &.{
             .{ "a + b", "a - b" },                     .{ "\"word\" }", "\"ward\" }" }, .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]" }, .{ "\"cd\"", "\"ce\"" },
             .{ "self.0 * self.0", "self.0 + self.0" }, .{ ".max()", ".min()" },         .{ "K: i32 = 7", "K: i32 = 8" },     .{ "x > 2", "x > 3" },
@@ -1641,17 +1668,20 @@ test "rust.check tests run again only when something they can reach changed, and
         // One that failed runs until it passes, and one that passed does not.
         try trial.runs(made, &.{ always, step.fails });
         const first = try dir.readFileAlloc(t.io, "app/one", a, .limited(4096));
+        const winner = try trial.winner(made);
         // All of them say the same.
         try t.expectEqual(status, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, &.{}, &out.writer));
         try trial.runs(made, &.{ always, step.fails });
+        try t.expectEqualStrings(winner, try trial.winner(made));
         if (number != 0) continue;
+        try trial.deadlock(made);
         try t.expectEqualStrings(first, try dir.readFileAlloc(t.io, "app/one", a, .limited(4096)));
         const second = try dir.readFileAlloc(t.io, "app/two", a, .limited(4096));
         try t.expect(!std.mem.eql(u8, first, second));
         for ([_]S{ first, second }) |temp| try t.expectError(error.FileNotFound, Io.Dir.cwd().access(t.io, temp, .{}));
         for ([_][3]S{
             .{ "app/input", "one", "" },
-            .{ "app/input", "two", "t_file" },
+            .{ "app/input", "two", "t_file t_join" },
             .{ "app/missing", "", "t_missing" },
             .{ "app/entries/a", "", "t_dir" },
         }) |edit| {
@@ -1672,6 +1702,39 @@ test "rust.check tests run again only when something they can reach changed, and
         try trial.runs(made, &.{ always, "t_add t_dyn t_word" });
         try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
     }
+}
+
+test "rust.check tests run again after a bare atomic spin loses the fixed world" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try trial.build(
+        \\use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        \\#[test] fn spin() {
+        \\    let n = AtomicU32::new(0);
+        \\    let meet = || {
+        \\        n.fetch_add(1, SeqCst);
+        \\        while n.load(SeqCst) < 2 {}
+        \\    };
+        \\    std::thread::scope(|s| { s.spawn(meet); meet(); });
+        \\}
+    , &out.writer);
+    const env = try confined.environment(a);
+    for ([_]bool{ true, false }) |fixed| {
+        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir)) orelse return error.SkipZigTest;
+        try t.expectEqual(fixed, p.record.tests[0].fixed);
+        try t.expectEqual(fixed, p.record.tests[0].outside == null);
+        try t.expectEqual(1, p.rest);
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+    }
+    try trial.runs(made, &.{"spin"});
 }
 
 test "rust.check tests run again always where something else than their code can change them" {
