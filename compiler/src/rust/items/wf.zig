@@ -186,6 +186,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             // What an alias names is judged where it is used.
             if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
             for (try q.predicates(d)) |p| try c.clause(p);
+            var bare: std.ArrayList(Term) = .empty;
+            try @import("bounds.zig").unbounded(q, d, &bare, c.a);
+            for (bare.items) |t| try c.type_(try fold.eraseFree(c.ts, t));
             switch (q.kind(d)) {
                 .struct_, .union_, .enum_ => try c.fields(),
                 .impl => try c.implementation(),

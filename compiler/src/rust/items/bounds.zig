@@ -262,6 +262,27 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     return s.preds.items;
 }
 
+/// The types of `where T:` with no bound. No predicate comes of such a clause, but the type has to be one that can exist.
+pub fn unbounded(q: anytype, d: Def, out: *std.ArrayList(Term), a: std.mem.Allocator) Error!void {
+    const t = &q.source(d).tree;
+    const g = switch (q.node(d)) {
+        inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct" and @hasField(@TypeOf(x), "generics")) x.generics else return,
+    };
+    if (g == .none) return;
+    for (t.list(t.as(.generics, g).where_)) |n| if (t.tag(n) == .where_bound) {
+        const b = t.as(.where_bound, n);
+        if (b.bounds.len != 0) continue;
+        var c: Context = .{ .regions = b.binder.len, .binder = b.binder, .named = true };
+        const lowered = try lower.lower(q, d, &c, b.ty);
+        const regions = try a.alloc(ty.Arg, b.binder.len);
+        @memset(regions, .of(.region, .re_erased));
+        try out.append(a, if (regions.len == 0) lowered else @import("../types/fold.zig").open(q.types, lowered, try q.types.list(regions)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return q.gap(d, "binder of a where clause"),
+        });
+    };
+}
+
 pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     return switch (q.node(d)) {
         .item_trait => |x| x.bounds,
