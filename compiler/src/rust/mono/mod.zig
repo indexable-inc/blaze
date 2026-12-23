@@ -1947,6 +1947,7 @@ pub const Queue = struct {
     }
 
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
+        var timer = @import("../../accel/platform.zig").Timer.start();
         try self.sections.place(self, null);
         var i: usize = 0;
         var ahead = try record.Ahead.init(self, workers);
@@ -1958,6 +1959,7 @@ pub const Queue = struct {
             const end = self.jobs.items.len;
             while (i < end) : (i += 1) try self.prepare(i);
         }
+        timer.lap("mono discover");
         var held: []const ssa.DataPointer = &.{};
         if (self.out.archives.len != 0) {
             const Natives = @import("natives.zig").Natives;
@@ -1972,6 +1974,7 @@ pub const Queue = struct {
         }
         try @import("effects/mod.zig").check(self);
         try @import("effects/callbacks.zig").check(self);
+        timer.lap("mono effects");
         try self.pool.finish(&self.ids);
         if (self.root) |root| if (root.harness != Def.none) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
@@ -1982,6 +1985,7 @@ pub const Queue = struct {
             } else false;
         };
         try self.out.module.mergeDataPointers(self.a, held);
+        timer.lap("mono data");
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         const owners = try self.a.alloc(Def, n);
@@ -2003,10 +2007,12 @@ pub const Queue = struct {
             const lowered = try self.lower(j, self.a);
             self.out.module.functions.items[j] = lowered;
         }
+        timer.lap("mono emit");
         for (self.out.module.functions.items, owners) |*f, d| {
             try @import("slice_iteration.zig").lower(self, f);
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
+        timer.report("mono slices");
         self.out.at = Def.none;
     }
 };

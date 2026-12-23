@@ -30,6 +30,7 @@ pub const Output = struct {
     }
 
     pub fn holds(o: *Output, a: A, io: Io, home: S, m: *const ssa.Module, names: []const S, target: executable.Target, entry: u32) !bool {
+        var timer = @import("../accel/platform.zig").Timer.start();
         var h = Hash.init(.{});
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         h.update(&@import("sources").native);
@@ -39,6 +40,8 @@ pub const Output = struct {
             if (comptime !std.mem.eql(u8, field, "extern_sym_map")) add(&h, @field(m, field));
         }
         h.final(&o.key);
+        timer.lap("native module key");
+        defer timer.report("native verify image");
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, o.file));
         o.receipt = try std.fmt.allocPrint(a, "{s}/.blaze/store/test-images-1/{x:0>2}", .{ home, slot });
         var row: [64]u8 = undefined;

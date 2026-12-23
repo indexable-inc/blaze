@@ -19,10 +19,14 @@ pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, inp
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
+    var timer = @import("../../accel/platform.zig").Timer.start();
     const module = try optimized(scratch, a, input, options.goal);
+    timer.lap("native optimize");
     const cpu = target.features();
     var cache: ?saved.Store = if (home) |dir| try .open(scratch, io, dir, options, target, cpu, &module) else null;
     const store = if (cache) |*s| s else null;
+    timer.lap("native open");
+    defer timer.report("native generate");
     defer hits.* = if (store) |s| s.hits else 0;
     const x86 = @import("../../codegen/x86_64.zig");
     return switch (target) {

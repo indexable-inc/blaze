@@ -349,6 +349,7 @@ pub const Kept = struct {
         const lanes = k.lanes.?;
         var made: usize = 0;
         for (k.used.items) |x| made += @intFromBool(x.from == .made);
+        if (@import("../accel/platform.zig").timing()) std.debug.print("instances {d} made {d} lost {d}\n", .{ k.used.items.len, made, k.lost });
         if (made <= k.lost + k.rows.count() / 8 and k.file != null) return null;
         var arena: std.heap.ArenaAllocator = .init(k.backing);
         defer arena.deinit();
