@@ -117,7 +117,7 @@ pub fn synthesize_cell_source(prior_cells: &[&str], code: &str, input_json: &str
     // values and JSON-quote the Debug representation of other user types.
     src.push_str(
         r#"struct __BlazeWrap<T>(T);
-type __BlazeJson<'a> = ::core::result::Result<::blaze_own::String<&'a ::blaze_mem::Frame>, ::blaze_runtime::entry::Error>;
+type __BlazeJson<'a> = ::core::result::Result<::blaze_own::String<&'a ::blaze_mem::Frame>, ::blaze_entry::entry::Error>;
 
 trait __BlazeEmit<'a> {
     fn __blaze_emit(&self, frame: &'a ::blaze_mem::Frame) -> __BlazeJson<'a>;
@@ -154,7 +154,7 @@ impl<'a, T: ::core::fmt::Debug> __BlazeEmit<'a> for __BlazeWrap<T> {
         src.push_str(trimmed);
         src.push_str("\n\n");
     }
-    src.push_str("fn main(cx: &::blaze_runtime::cx::Cx, out: ::blaze_runtime::out::Out) -> ::core::result::Result<(), ::blaze_runtime::entry::Error> {\n");
+    src.push_str("fn main(cx: &::blaze_runtime::cx::Cx, out: ::blaze_entry::out::Out) -> ::core::result::Result<(), ::blaze_entry::entry::Error> {\n");
     if item {
         src.push_str("    out.line(cx, \"");
         src.push_str(CELL_JSON_SENTINEL);

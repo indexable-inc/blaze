@@ -448,7 +448,97 @@ test "rust.session a score takes the crates of one project together" {
     for ([_]S{ "syn-2.0.1", "syn_mid-0.6.0", "gix-ref-1.0.0", "gix-0.1.0", "serde-1.0.0", "gixy-1.0.0" }, all) |want, name| try std.testing.expectEqualStrings(want, name);
 }
 
+const StorePass = enum { empty, seeded };
+
+/// Never accept a pre-existing directory as evidence of an empty store. Only the first score writes bodies.
+pub fn verifyStore(a: A, io: Io, opts: Options, dir: S, w: *Io.Writer) !u8 {
+    if (names.depthOf(opts.stage) == null) return error.StoreNeedsBodies;
+    try Io.Dir.cwd().createDir(io, dir, .default_dir);
+    var paths: std.EnumArray(StorePass, S) = undefined;
+    for (std.enums.values(StorePass)) |pass| {
+        const path = try std.fs.path.join(a, &.{ dir, if (pass == .empty) "empty.ledger" else "seeded.ledger" });
+        paths.set(pass, path);
+        var config = opts;
+        config.bodies = dir;
+        config.output = path;
+        try w.print("store {t} target {s} jobs {d}\n", .{ pass, opts.target, opts.jobs });
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const status = try scoreOne(arena.allocator(), io, config, w, pass);
+        if (status != 0) return status;
+    }
+    return @import("compare.zig").identical(a, io, paths.get(.empty), paths.get(.seeded), w);
+}
+
+/// Count buffers opened from source files, not generated macro bodies or the files on disk.
+fn reportPass(w: *Io.Writer, pass: StorePass, made: u64, read: u64, roots: *const ledger.Roots, ranked: []const names.Package, first: usize) !bool {
+    try w.print("store {t} made {d} read {d}\n", .{ pass, made, read });
+    var complete = true;
+    for (ranked, first..) |pkg, rank| {
+        const name = std.fs.path.basename(pkg.root);
+        const root = roots.getPtr(name) orelse continue;
+        const files = root.cells.get(.lex);
+        if (!files.measured or root.age != 0) {
+            try w.print("store {t} rank {d} {s} files unmeasured\n", .{ pass, rank, name });
+            complete = false;
+        } else try w.print("store {t} rank {d} {s} files {d}\n", .{ pass, rank, name, files.total });
+    }
+    if (pass == .seeded and read == 0) {
+        try w.writeAll("no body was read from the seed\n");
+        return false;
+    }
+    return complete;
+}
+
+test "rust.session verified store needs fresh ranks and actual body reuse" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: Io.Writer.Allocating = .init(a);
+    const ranked = [_]names.Package{
+        .{ .root = "/c/a-1", .base = "/c" },
+        .{ .root = "/c/b-2", .base = "/c" },
+        .{ .root = "/c/c-3", .base = "/c" },
+    };
+    var roots: ledger.Roots = .empty;
+    // Finish in reverse order and leave the middle package out of the requested fixture list.
+    for ([_]usize{ 2, 0 }) |i| {
+        var root: ledger.Root = .{ .dir = ranked[i].root };
+        root.cells.set(.lex, .{ .measured = true, .total = i + 1 });
+        try roots.put(a, std.fs.path.basename(root.dir), root);
+    }
+    try t.expect(try reportPass(&out.writer, .empty, 10, 0, &roots, &ranked, 71));
+    try t.expectEqualStrings("store empty made 10 read 0\nstore empty rank 71 a-1 files 1\nstore empty rank 73 c-3 files 3\n", out.written());
+    try t.expect(!try reportPass(&out.writer, .seeded, 10, 0, &roots, &ranked, 71));
+    try t.expect(try reportPass(&out.writer, .seeded, 1, 9, &roots, &ranked, 71));
+    roots.getPtr("a-1").?.age = 1;
+    try t.expect(!try reportPass(&out.writer, .seeded, 1, 9, &roots, &ranked, 71));
+    roots.getPtr("a-1").?.age = 0;
+    roots.getPtr("a-1").?.cells.set(.lex, .{});
+    try t.expect(!try reportPass(&out.writer, .seeded, 1, 9, &roots, &ranked, 71));
+}
+
+test "rust.session verified store refuses mixed inputs and an existing store" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: Io.Writer.Allocating = .init(a);
+    const command = @import("mod.zig").command;
+    const verify = "--verify-store=.";
+    for ([_]S{ "--since=old", "--from=old", "--ledger=old", "--bodies=old", "--forms=old" }) |flag| {
+        try t.expectError(error.VerifyStoreNeedsIndependentScores, command(a, t.io, &.{ "--score", ".", verify, flag }, &out.writer));
+    }
+    try t.expectError(error.StoreNeedsBodies, command(a, t.io, &.{ "--score", ".", verify, "--rung=items" }, &out.writer));
+    try t.expectError(error.PathAlreadyExists, command(a, t.io, &.{ "--score", ".", verify, "--crates=list" }, &out.writer));
+}
+
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
+    return scoreOne(a, io, opts, w, null);
+}
+
+fn scoreOne(a: A, io: Io, opts: Options, w: *Io.Writer, pass: ?StorePass) !u8 {
     const files = @import("../project/files.zig");
     const stage = opts.stage;
     const corpus = opts.corpus;
@@ -483,6 +573,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.limit, all.len, w);
     workers.target = opts.target;
     workers.bodies = opts.bodies;
+    workers.seed_only = pass == .seeded;
     workers.together = opts.together;
     workers.answers = stage == .code;
     workers.from = opts.from;
@@ -492,7 +583,8 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
-    try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
+    // A second target can replace the root that a file count is supposed to describe.
+    if (pass == null) try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
     const libs = report.table.getPtr(.sysroot).count();
     try w.print("{t}  {d} sysroot units  {d} roots  {d:.2} s wall", .{ builtin.mode, libs, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
@@ -519,6 +611,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     } else try w.print("saved {s}\n", .{file});
     try whole(a, w, &report.table, stage);
     workers.remove();
+    if (pass) |p| if (!try reportPass(w, p, workers.spent.made, workers.spent.read, report.table.getPtrConst(.corpus), in_ranks, opts.ranks.first)) return 1;
     return 0;
 }
 

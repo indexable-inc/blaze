@@ -56,8 +56,8 @@ pub(crate) fn native() -> Io {
     let world = NativeWorld {
         root: &root,
         threads: 2,
-        env: crate::env::Vars::given(Vec::new()),
-        args: crate::args::ArgList::given(Vec::new()),
+        env: crate::io::Vars::given(Vec::new()),
+        args: crate::io::ArgList::given(Vec::new()),
         host_name: Arc::from(""),
         seed: Some(7),
         above: 0,
@@ -651,8 +651,8 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
         let root = std::env::temp_dir();
         let world = crate::rt::open_native_heap(
             blaze_core::testing::os(),
-            crate::args::ArgList::given(Vec::new()),
-            crate::env::Vars::given(Vec::new()),
+            crate::io::ArgList::given(Vec::new()),
+            crate::io::Vars::given(Vec::new()),
             &root,
             0,
             crate::mem::Heap::of(blaze_own::testing::heap()),
@@ -662,7 +662,7 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
             scope.join(cx).expect("an empty scope");
             let after = threads_now();
             std::eprintln!("threads before the world {before}, at the end of main {after}");
-            if after == before { crate::entry::Status::OK } else { crate::entry::Status::FAILED }
+            if after == before { crate::rt::Status::OK } else { crate::rt::Status::FAILED }
         });
         unreachable!("the entry exits the process");
     }

@@ -17,6 +17,8 @@
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! --crates=FILE --ledger=FILE scores the crates that the file names, a NAME-VERSION on each line.
 //! src/ladder/shards.txt pins the parallel and cfg regressions. commands.zig owns the tiny script and macro fixtures.
+//! --score --verify-store=NEW_DIR [--crates=FILE] scores one target twice. The first pass fills an empty body store,
+//! the second reads those bodies without adding any. Keep empty.ledger and seeded.ledger for --same across shards.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
 //! --without-outputs. --second=FILE has the full borrow check confirm each body that its shortcut accepts.
@@ -154,7 +156,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 /// The system that crates are scored for when nothing else is said.
 pub const here = @import("../rust/package/mod.zig").machine;
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, together: ?[]const u8 = null, from: ?[]const u8 = null, forms: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, seed_only: bool = false, together: ?[]const u8 = null, from: ?[]const u8 = null, forms: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -168,6 +170,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var opts: Options = .{};
     var flags: struct { unite: bool = false, fetch: bool = false, score: bool = false, all: bool = false, build_scripts: bool = false, ready: bool = false, without_outputs: bool = false, same: bool = false, sample: bool = false, plan: bool = false, slow: bool = false, blockers: bool = false, rows: bool = false, commands: bool = false } = .{};
     var roots: std.ArrayList([]const u8) = .empty;
+    var verify_store: ?[]const u8 = null;
     var explicit_rung = false;
     var systems: ?[]const u8 = null;
     var programs: @import("scripts.zig").Programs = .all;
@@ -188,13 +191,14 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         }
         if (std.mem.indexOfScalar(u8, arg, '=')) |at| {
             const value = arg[at + 1 ..];
-            const Option = enum { @"--rung", @"--ledger", @"--since", @"--forms", @"--from", @"--limit", @"--second", @"--part", @"--stage", @"--crates", @"--ranks", @"--systems", @"--names-root", @"--only", @"--target", @"--stored", @"--bodies", @"--together", @"--corpus", @"--top", @"--jobs" };
+            const Option = enum { @"--verify-store", @"--rung", @"--ledger", @"--since", @"--forms", @"--from", @"--limit", @"--second", @"--part", @"--stage", @"--crates", @"--ranks", @"--systems", @"--names-root", @"--only", @"--target", @"--stored", @"--bodies", @"--together", @"--corpus", @"--top", @"--jobs" };
             switch (std.meta.stringToEnum(Option, arg[0..at]) orelse return error.UnknownFlag) {
                 .@"--rung" => {
                     explicit_rung = true;
                     opts.rung = std.meta.stringToEnum(Rung, value) orelse return error.UnknownRung;
                 },
                 .@"--ledger" => output = value,
+                .@"--verify-store" => verify_store = value,
                 .@"--since" => since = value,
                 .@"--forms" => opts.forms = value,
                 .@"--from" => opts.from = value,
@@ -226,7 +230,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
                 .@"--jobs" => opts.jobs = try std.fmt.parseInt(u32, value, 10),
             }
         } else {
-            const Flag = enum { @"--score", @"--compare-part", @"--same", @"--compare", @"--plan", @"--blockers", @"--slow", @"--sample", @"--rows", @"--commands", @"--all", @"--fetch", @"--scripts", @"--ready", @"--without-outputs", @"--no-macros", @"--only-macros", @"--twice", @"--unite", @"--oracle", @"--unlocked", @"--failures", @"--all-files" };
+            const Flag = enum { @"--seed-only", @"--score", @"--compare-part", @"--same", @"--compare", @"--plan", @"--blockers", @"--slow", @"--sample", @"--rows", @"--commands", @"--all", @"--fetch", @"--scripts", @"--ready", @"--without-outputs", @"--no-macros", @"--only-macros", @"--twice", @"--unite", @"--oracle", @"--unlocked", @"--failures", @"--all-files" };
             switch (std.meta.stringToEnum(Flag, arg) orelse return error.UnknownFlag) {
                 inline .@"--unite", .@"--fetch", .@"--score", .@"--all", .@"--ready", .@"--same", .@"--sample", .@"--plan", .@"--slow", .@"--blockers", .@"--rows", .@"--commands" => |flag| @field(flags, @tagName(flag)[2..]) = true,
                 .@"--scripts" => flags.build_scripts = true,
@@ -239,6 +243,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
                 .@"--no-macros" => programs = .scripts,
                 .@"--only-macros" => programs = .macros,
                 .@"--twice" => opts.twice = true,
+                .@"--seed-only" => opts.seed_only = true,
                 .@"--oracle" => opts.oracle = true,
                 .@"--unlocked" => opts.unlocked = true,
                 .@"--failures" => opts.failures = true,
@@ -247,6 +252,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         }
     }
     opts.top = top orelse opts.top;
+    if (opts.seed_only and (part == null or opts.bodies == null)) return error.SeedOnlyNeedsWorkerAndBodies;
+    if (verify_store != null and (!flags.score or part != null or output != null or opts.bodies != null or opts.from != null or since != null or opts.forms != null)) return error.VerifyStoreNeedsIndependentScores;
     if (opts.stored != null and (flags.score or opts.rung != .code)) return error.StoredNeedsRungCode;
     if (opts.bodies != null and (opts.stored != null or !(flags.score or part != null or @backingInt(opts.rung) >= @backingInt(Rung.bodies)))) return error.BodiesNeedRungBodies;
     if (opts.twice and (flags.score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
@@ -268,7 +275,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (ranks != null and ((!flags.score and !flags.same and !flags.ready and !flags.build_scripts and opts.rung != .tests) or flags.all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
-    if (crates != null and (!flags.score or output == null)) return error.CratesRequireScoreAndLedger;
+    if (crates != null and (!flags.score or (output == null and verify_store == null))) return error.CratesRequireScoreAndLedger;
     if (opts.from != null and (!flags.score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
     // What is taken over is not made, and a part of the crates has a part of the forms.
     if (opts.forms != null and part == null and !flags.sample and (!flags.score or since != null or opts.from != null or opts.rung != .code)) return error.FormsRequireFullCodeScore;
@@ -309,7 +316,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject, .tests => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (flags.all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .forms = opts.forms, .limit = limit orelse 300, .without_outputs = flags.without_outputs, .bodies = opts.bodies, .together = opts.together }, w);
+        const config: @import("score.zig").Options = .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (flags.all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .forms = opts.forms, .limit = limit orelse 300, .without_outputs = flags.without_outputs, .bodies = opts.bodies, .together = opts.together };
+        if (verify_store) |dir| return @import("score.zig").verifyStore(a, io, config, dir, w);
+        return @import("score.zig").run(a, io, config, w);
     }
     if (systems != null and !flags.build_scripts and !flags.ready) return error.SystemsRequireScripts;
     if (flags.ready) {

@@ -349,7 +349,7 @@ const isolated_profile =
 ;
 /// Without both rules, sysctl shows the arguments and the environment of each process of this person. `deny default` does
 /// not cover that: either right is enough for it.
-const no_environments = "\n(deny process-info-pidinfo)\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
+const no_environments = "\n(deny process-info-pidinfo)\n(allow process-info-pidinfo (target self))\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
 const profile = isolated_profile ++ "\n(allow file-read* (subpath \"/dev\"))\n(allow file-write* (literal \"/dev/tty\"))";
 
 pub const Limit = enum { slow, loud };
@@ -596,7 +596,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     try policy.writer.writeAll(if (may.isolated) isolated_profile else profile);
     // The last rule that fits decides. Nobody but its own package may change a program.
     try policy.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
-    if (may.env != null) try policy.writer.writeAll(no_environments);
+    try policy.writer.writeAll(no_environments);
     if (may.net) try policy.writer.writeAll(internet);
     if (host) {
         try policy.writer.writeAll("\n(allow process-fork)\n(allow signal process-info-pidinfo (target same-sandbox))" ++
