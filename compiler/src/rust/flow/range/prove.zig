@@ -615,6 +615,39 @@ fn Walk(comptime Q: type) type {
             return if (n.whole and w.ts.tag(w.nodes.items[n.id].ty) == .ref) w.get(n.id) else null;
         }
 
+        fn returned(w: *W, d: ids.Def, to: u32) !void {
+            if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return;
+            if (d.crate != w.b.owner.crate or d == w.b.owner or d.isMade() or w.q.kind(d) != .fn_ or !w.integer(w.nodes.items[to].ty)) return;
+            const attrs = w.q.attrs(d);
+            const clauses = &w.q.db.crates.inReuseKey()[d.crate].builtins.attributes.contracts;
+            if (clauses.count() == 0) return;
+            for (attrs) |at| {
+                const clause = clauses.get(at) orelse continue;
+                if (clause.native and clause.ensures) break;
+            } else return;
+            w.q.read(d, .body);
+            const checked = try @import("../../body/stored.zig").checked(w.q, d);
+            if (checked.* != .body or checked.body.bounds.len == 0) return;
+            const r = w.typeRange(w.nodes.items[to].ty);
+            var lo = r.lo;
+            var hi = r.hi;
+            for (checked.body.bounds) |bound| {
+                const n: i130 = bound.number;
+                switch (bound.op) {
+                    .lt => hi = @min(hi, n - 1),
+                    .le => hi = @min(hi, n),
+                    .gt => lo = @max(lo, n + 1),
+                    .ge => lo = @max(lo, n),
+                    .eq => {
+                        lo = @max(lo, n);
+                        hi = @min(hi, n);
+                    },
+                    .ne, .and_, .or_, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => unreachable,
+                }
+            }
+            if (lo <= hi) try w.t.bound(&w.now.facts, w.get(to), lo, hi);
+        }
+
         fn call(w: *W, c: @FieldType(g.Terminator, "call")) !void {
             var result: ?Id = null;
             const args = w.b.operands[c.args.start..][0..c.args.len];
@@ -659,7 +692,10 @@ fn Walk(comptime Q: type) type {
             }
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;
-            const id = result orelse return;
+            const id = result orelse {
+                if (w.callee(c.callee)) |f| if (f.args.len == 0) try w.returned(f.def, to);
+                return;
+            };
             w.set(to, id);
             if (w.t.get(id).kind != .next) return;
             const some = w.child(to, .{ .parent = 0, .kind = .downcast, .index = 1 }) orelse return;

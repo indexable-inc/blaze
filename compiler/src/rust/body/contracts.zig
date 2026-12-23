@@ -1,0 +1,524 @@
+//! A finite model of primitive typed expressions. Never invoke user code during
+//! search. A missing operation, a panic or exhausted fuel leaves a hole in the
+//! domain, so an otherwise exhaustive traversal cannot discharge the clause.
+const std = @import("std");
+const h = @import("hir.zig");
+const Typed = @import("typed.zig").Typed;
+const ty = @import("../types/ty.zig");
+const primRange = @import("../flow/range/prove.zig").primRange;
+const A = std.mem.Allocator;
+const Int = i130;
+const budget = 256;
+const terms = @import("../flow/range/terms.zig");
+const stored = @import("stored.zig");
+
+pub const Finding = struct { index: u32, origin: h.Origin, tried: u32, call: []const u8 };
+
+/// A proved comparison of the returned scalar with a literal. Never
+/// export a test result, nor a comparison through a user-defined operator.
+pub const Bound = struct { op: h.Op, number: u128 };
+
+pub fn bounds(a: A, b: *const h.Body, t: *const Typed) A.Error![]const Bound {
+    var list: std.ArrayList(Bound) = .empty;
+    for (b.contracts) |c| {
+        if (!c.proved) continue;
+        const closure = b.exprs[@backingInt(c.condition)].closure;
+        const pat = b.pats[@backingInt(closure.params[0].pat)];
+        if (pat != .bind or pat.bind.sub != .none) continue;
+        const i = @backingInt(closure.body);
+        const expr = b.exprs[i];
+        if (expr != .binary or t.resolution[i] != .builtin) continue;
+        const op = expr.binary.op;
+        if (op != .lt and op != .le and op != .gt and op != .ge and op != .eq) continue;
+        const l = @backingInt(expr.binary.lhs);
+        const r = @backingInt(expr.binary.rhs);
+        const lhs = b.exprs[l];
+        const rhs = b.exprs[r];
+        if (lhs != .unary or lhs.unary.op != .deref or t.resolution[l] != .builtin or
+            rhs != .lit or rhs.lit != .int or t.resolution[r] != .builtin or t.expr_ty[l] != t.expr_ty[r]) continue;
+        const base = b.exprs[@backingInt(lhs.unary.value)];
+        if (base != .local or base.local != pat.bind.local) continue;
+        try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
+    }
+    return list.items;
+}
+
+const Domain = struct {
+    lo: Int,
+    hi: Int,
+    boolean: bool,
+
+    fn of(t: ty.Term) ?Domain {
+        const p = ty.primOf(t) orelse return null;
+        if (p == .char) return null;
+        const r = primRange(p) orelse return null;
+        return .{ .lo = r.lo, .hi = r.hi, .boolean = p == .bool };
+    }
+
+    fn fit(d: Domain, x: Int) ?Int {
+        return if (x >= d.lo and x <= d.hi) x else null;
+    }
+};
+
+const Input = struct {
+    local: h.Local,
+    field: ?usize = null,
+    prefix: []const u8 = "",
+    suffix: []const u8 = "",
+    label: []const u8 = "",
+    domain: Domain,
+    values: [budget]Int = undefined,
+    len: usize = 0,
+    value: Int = 0,
+
+    fn add(p: *Input, v: Int) void {
+        if (p.len == budget or p.domain.fit(v) == null or std.mem.indexOfScalar(Int, p.values[0..p.len], v) != null) return;
+        p.values[p.len] = v;
+        p.len += 1;
+    }
+
+    fn generate(p: *Input, body: *const h.Body) void {
+        const d = p.domain;
+        for ([_]Int{ 0, 1, -1, 2, -2, d.lo, d.hi, d.lo + 1, d.hi - 1 }) |v| p.add(v);
+        for (body.exprs) |n| {
+            if (p.len == budget) break;
+            if (n != .lit or n.lit != .int) continue;
+            const x: Int = n.lit.int.value;
+            const v = if (n.lit.int.negated) -x else x;
+            p.add(v);
+            p.add(v - 1);
+            p.add(v + 1);
+        }
+        var i: Int = 3;
+        while (p.len < budget and i <= d.hi) : (i += 1) {
+            p.add(i);
+            p.add(-i);
+        }
+    }
+};
+
+const Model = struct {
+    b: *const h.Body,
+    t: *const Typed,
+    args: []Input,
+    result: ?h.Local = null,
+    out: Int = 0,
+    fuel: usize = 0,
+    bindings: [32]struct { local: h.Local, value: Int } = undefined,
+    bound: usize = 0,
+    edges: []u2 = &.{},
+    novel: bool = false,
+    calls: []const ?*const stored.Checked.Body = &.{},
+
+    fn invoke(m: *Model, i: usize, depth: usize) ?Int {
+        if (m.calls.len == 0) return null;
+        const body = m.calls[i] orelse return null;
+        const actual = m.b.list(m.b.exprs[i].call.args);
+        if (actual.len != body.h.params.len or actual.len > 8) return null;
+        var child: Model = .{ .b = &body.h, .t = &body.t, .args = &.{} };
+        for (body.h.params, actual) |id, e| {
+            const pat = body.h.pats[@backingInt(id)];
+            if (pat != .bind or pat.bind.sub != .none or body.t.pat_ty[@backingInt(id)] != m.t.expr_ty[@backingInt(e)]) return null;
+            child.bindings[child.bound] = .{ .local = pat.bind.local, .value = m.eval(e, depth - 1) orelse return null };
+            child.bound += 1;
+        }
+        child.fuel = m.fuel;
+        defer m.fuel = child.fuel;
+        return child.eval(body.h.value, depth - 1);
+    }
+
+    fn edge(m: *Model, i: usize, taken: bool) void {
+        if (m.edges.len == 0) return;
+        const bit: u2 = if (taken) 2 else 1;
+        m.novel = m.novel or m.edges[i] & bit == 0;
+        m.edges[i] |= bit;
+    }
+
+    fn eval(m: *Model, e: h.Expr, depth: usize) ?Int {
+        if (depth == 0 or m.fuel == 0) return null;
+        m.fuel -= 1;
+        const i = @backingInt(e);
+        const d = Domain.of(m.t.expr_ty[i]) orelse return null;
+        if (m.t.adjust_at[i] != m.t.adjust_at[i + 1]) return null;
+        if (m.b.exprs[i] == .call) return d.fit(m.invoke(i, depth) orelse return null);
+        if (m.t.resolution[i] == .item) return null;
+        const v: Int = switch (m.b.exprs[i]) {
+            .lit => |l| switch (l) {
+                .bool => |x| @intFromBool(x),
+                .int => |x| x.value,
+                .byte => |x| x,
+                .float, .char, .str, .byte_str, .c_str => return null,
+            },
+            .local => |l| for (m.args) |*p| {
+                if (p.local == l and p.field == null) break p.value;
+            } else for (m.bindings[0..m.bound]) |binding| {
+                if (binding.local == l) break binding.value;
+            } else return null,
+            inline .field, .index => |x| blk: {
+                const base = m.b.exprs[@backingInt(x.value)];
+                if (base != .local) return null;
+                const field: usize = if (m.b.exprs[i] == .index)
+                    std.math.cast(usize, m.eval(m.b.exprs[i].index.index, depth - 1) orelse return null) orelse return null
+                else if (m.t.resolution[i] == .field) m.t.resolution[i].field else return null;
+                for (m.args) |*arg| {
+                    if (arg.local == base.local and arg.field == field) break :blk arg.value;
+                }
+                return null;
+            },
+            .block => |x| blk: {
+                const mark = m.bound;
+                defer m.bound = mark;
+                for (m.b.list(x.stmts)) |stmt| {
+                    if (stmt != .let or stmt.let.else_ != .none or stmt.let.assigned or m.bound == m.bindings.len) return null;
+                    const pat = m.b.pats[@backingInt(stmt.let.pat)];
+                    if (pat != .bind or pat.bind.sub != .none) return null;
+                    const init = m.eval(stmt.let.init.unwrap() orelse return null, depth - 1) orelse return null;
+                    m.bindings[m.bound] = .{ .local = pat.bind.local, .value = init };
+                    m.bound += 1;
+                }
+                break :blk m.eval(x.tail.unwrap() orelse return null, depth - 1) orelse return null;
+            },
+            .if_ => |x| blk: {
+                const taken = (m.eval(x.cond, depth - 1) orelse return null) == 1;
+                m.edge(i, taken);
+                break :blk m.eval(if (taken) x.then else x.else_.unwrap() orelse return null, depth - 1) orelse return null;
+            },
+            .unary => |x| switch (x.op) {
+                .neg => -(m.eval(x.value, depth - 1) orelse return null),
+                .not => if (d.boolean) 1 - (m.eval(x.value, depth - 1) orelse return null) else return null,
+                .deref => blk: {
+                    const n = m.b.exprs[@backingInt(x.value)];
+                    if (n != .local or m.result != n.local) return null;
+                    break :blk m.out;
+                },
+            },
+            .binary => |x| blk: {
+                const l = m.eval(x.lhs, depth - 1) orelse return null;
+                if (x.op == .and_ or x.op == .or_) m.edge(i, l != 0);
+                if (x.op == .and_ and l == 0) break :blk 0;
+                if (x.op == .or_ and l == 1) break :blk 1;
+                const r = m.eval(x.rhs, depth - 1) orelse return null;
+                break :blk switch (x.op) {
+                    .and_, .or_ => r,
+                    .eq => @intFromBool(l == r),
+                    .ne => @intFromBool(l != r),
+                    .lt => @intFromBool(l < r),
+                    .le => @intFromBool(l <= r),
+                    .gt => @intFromBool(l > r),
+                    .ge => @intFromBool(l >= r),
+                    .add => l + r,
+                    .sub => l - r,
+                    .mul => std.math.mul(Int, l, r) catch return null,
+                    .div, .rem => if (r == 0 or (l == d.lo and r == -1)) return null else if (x.op == .div) @divTrunc(l, r) else @rem(l, r),
+                    .bit_and => l & r,
+                    .bit_or => l | r,
+                    .bit_xor => l ^ r,
+                    .shl, .shr => return null,
+                };
+            },
+            .path, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
+        };
+        return d.fit(v);
+    }
+
+    const Answer = enum { excluded, unknown, pass, fail };
+    fn attempt(m: *Model, clause: h.Body.Contract) Answer {
+        m.fuel = 1024;
+        m.novel = false;
+        m.result = null;
+        for (m.b.contracts) |pre| {
+            if (!pre.native or pre.ensures) continue;
+            const accepted = (m.eval(pre.condition, 64) orelse return .unknown) == 1;
+            m.edge(@backingInt(pre.condition), accepted);
+            if (!accepted) return .excluded;
+        }
+        m.out = m.eval(m.b.value, 64) orelse return .unknown;
+        const closure = m.b.exprs[@backingInt(clause.condition)].closure;
+        const pat = m.b.pats[@backingInt(closure.params[0].pat)];
+        if (pat != .bind and pat != .wild) return .unknown;
+        if (pat == .bind) m.result = pat.bind.local;
+        return if ((m.eval(closure.body, 64) orelse return .unknown) == 0) .fail else .pass;
+    }
+
+    fn shrink(m: *Model, clause: h.Body.Contract) void {
+        var left: usize = budget;
+        for (m.args) |*p| {
+            var step = p.value;
+            while (step != 0 and left > 0) : (step = @divTrunc(step, 2)) {
+                left -= 1;
+                const old = p.value;
+                p.value -= step;
+                if (@abs(p.value) >= @abs(old) or m.attempt(clause) != .fail) p.value = old;
+            }
+        }
+    }
+
+    fn call(m: *Model, a: A, name: []const u8) ![]const u8 {
+        var w: std.Io.Writer.Allocating = .init(a);
+        try w.writer.print("{s}(", .{name});
+        for (m.args, 0..) |*p, i| {
+            if (i != 0) try w.writer.writeAll(", ");
+            try w.writer.writeAll(p.prefix);
+            if (p.label.len != 0) try w.writer.print("{s}: ", .{p.label});
+            if (p.domain.boolean) try w.writer.writeAll(if (p.value == 0) "false" else "true") else try w.writer.print("{d}", .{p.value});
+            try w.writer.writeAll(p.suffix);
+        }
+        try w.writer.writeByte(')');
+        return w.written();
+    }
+};
+
+/// Translate only total primitive operations. In particular the optimizer's
+/// mathematical sum is not the source sum until its range fits the type.
+const Proof = struct {
+    m: *Model,
+    table: terms.Terms,
+    facts: terms.Facts = .{},
+    output: ?terms.Id = null,
+    binding: ?h.Local = null,
+
+    fn term(p: *Proof, e: h.Expr, depth: usize) anyerror!?terms.Id {
+        if (depth == 0) return null;
+        const i = @backingInt(e);
+        const t = p.m.t;
+        const b = p.m.b;
+        const d = Domain.of(t.expr_ty[i]) orelse return null;
+        if (t.adjust_at[i] != t.adjust_at[i + 1] or t.resolution[i] == .item) return null;
+        const s = &p.table;
+        switch (b.exprs[i]) {
+            .local => |l| for (p.m.args) |*arg| {
+                if (arg.local == l) return try s.make(.{ .kind = .free, .b = @backingInt(l), .lo = d.lo, .hi = d.hi });
+            },
+            .lit => {
+                p.m.fuel = 1;
+                return try s.int(p.m.eval(e, 1) orelse return null);
+            },
+            .block => |x| if (x.stmts.len == 0) return p.term(x.tail.unwrap() orelse return null, depth - 1),
+            .unary => |x| switch (x.op) {
+                .deref => {
+                    const n = b.exprs[@backingInt(x.value)];
+                    if (n == .local and p.binding == n.local) return p.output;
+                },
+                .not => if (d.boolean) {
+                    const v = try p.term(x.value, depth - 1) orelse return null;
+                    return try s.truth(.not, v, v);
+                },
+                .neg => return null,
+            },
+            .binary => |x| {
+                const l = try p.term(x.lhs, depth - 1) orelse return null;
+                const r = try p.term(x.rhs, depth - 1) orelse return null;
+                const k: terms.Kind = switch (x.op) {
+                    .eq => return try s.truth(.eq, l, r),
+                    .ne => return try s.truth(.not, try s.truth(.eq, l, r), r),
+                    .lt => return try s.truth(.lt, l, r),
+                    .le => return try s.truth(.le, l, r),
+                    .gt => return try s.truth(.lt, r, l),
+                    .ge => return try s.truth(.le, r, l),
+                    .and_ => return try s.truth(.both, l, r),
+                    .add => .add,
+                    .sub => .sub,
+                    .mul => .mul,
+                    .rem => .rem,
+                    .div => .div,
+                    .bit_and => .bit_and,
+                    .bit_or => .bit_or,
+                    .bit_xor, .shl, .shr, .or_ => return null,
+                };
+                s.ask();
+                const bound = s.result(&p.facts, k, l, r, terms.Terms.deep) orelse return null;
+                if (bound.lo < d.lo or bound.hi > d.hi) return null;
+                return try s.op(k, l, r, d.lo, d.hi);
+            },
+            .if_, .path, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .field, .index, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
+        }
+        return null;
+    }
+
+    fn proves(p: *Proof, clause: h.Body.Contract) !bool {
+        const b = p.m.b;
+        for (b.contracts) |pre| {
+            if (!pre.native or pre.ensures) continue;
+            const id = try p.term(pre.condition, 64) orelse return false;
+            p.table.ask();
+            if (!try p.table.assume(&p.facts, id, 1, true)) return false;
+        }
+        p.output = try p.term(b.value, 64) orelse return false;
+        const closure = b.exprs[@backingInt(clause.condition)].closure;
+        const pat = b.pats[@backingInt(closure.params[0].pat)];
+        if (pat == .bind) p.binding = pat.bind.local else if (pat != .wild) return false;
+        const id = try p.term(closure.body, 64) orelse return false;
+        p.table.ask();
+        return p.table.decide(&p.facts, id) == true;
+    }
+};
+
+/// Flatten small products in declaration order. Private constructors, attributes
+/// that could constrain the representation and unknown domains stop generation.
+fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, slots: []Input) !?[]Input {
+    var used: usize = 0;
+    for (b.params) |id| {
+        const i = @backingInt(id);
+        const pat = b.pats[i];
+        if (pat != .bind or pat.bind.sub != .none or used == slots.len) return null;
+        const v = t.pat_ty[i];
+        const local = pat.bind.local;
+        if (Domain.of(v)) |d| {
+            slots[used] = .{ .local = local, .domain = d };
+            used += 1;
+            continue;
+        }
+        const start = used;
+        const k = ts.get(v);
+        if (k == .adt) {
+            const def = k.adt.def;
+            if (q.parent(def) != q.parent(b.owner) or k.adt.args != .no_args or q.attrs(def).len != 0) return null;
+            const info = try q.adt(def);
+            if (info.kind != .struct_ or info.sealed or info.flags.unsafe_fields or info.variants[0].shape != .record) return null;
+            const fields = info.variants[0].fields;
+            if (fields.len == 0 or fields.len > slots.len - used) return null;
+            for (fields, 0..) |field, j| {
+                if (q.column(field, .vis) != .public) return null;
+                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(try q.typeOf(field)) orelse return null, .label = q.text(q.name(field)) };
+                used += 1;
+            }
+            slots[start].prefix = try std.fmt.allocPrint(a, "{s} {{ ", .{q.text(q.name(def))});
+            slots[used - 1].suffix = " }";
+        } else if (k == .tuple and k.tuple.names == .empty) {
+            const fields = ts.items(k.tuple.elems);
+            if (fields.len == 0 or fields.len > slots.len - used) return null;
+            for (fields, 0..) |field, j| {
+                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(field.term()) orelse return null };
+                used += 1;
+            }
+            slots[start].prefix = "(";
+            slots[used - 1].suffix = if (fields.len == 1) ",)" else ")";
+        } else if (k == .array) {
+            const len = ts.get(k.array.len);
+            if (len != .ct_int or len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 != 0) return null;
+            const n = len.ct_int.w0;
+            if (n == 0 or n > slots.len - used) return null;
+            const domain = Domain.of(k.array.elem) orelse return null;
+            for (0..n) |j| {
+                slots[used] = .{ .local = local, .field = j, .domain = domain };
+                used += 1;
+            }
+            slots[start].prefix = "[";
+            slots[used - 1].suffix = "]";
+        } else return null;
+    }
+    return slots[0..used];
+}
+
+/// Ask for the typed source of direct helpers only. This records a body read
+/// for invalidation. The same bounded interpreter must understand every
+/// operation on the path. No native function or effect is dispatched.
+fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed) A.Error![]const ?*const stored.Checked.Body {
+    const calls = try a.alloc(?*const stored.Checked.Body, b.exprs.len);
+    @memset(calls, null);
+    var left: usize = 8;
+    var solved: @import("../types/solve/root.zig").Cache = .{};
+    for (b.exprs, 0..) |node, i| {
+        if (node != .call) continue;
+        const j = @backingInt(node.call.callee);
+        if (b.exprs[j] != .path or t.adjust_at[j] != t.adjust_at[j + 1]) continue;
+        const ty_ = ts.get(t.expr_ty[j]);
+        if (ty_ != .fn_def or ty_.fn_def.args != .no_args) continue;
+        const d = ty_.fn_def.def;
+        if (d == b.owner or d.crate != b.owner.crate or q.kind(d) != .fn_) continue;
+        if (t.resolution[i] == .item and t.resolution[i].item.def != d) continue;
+        const n = q.node(d);
+        if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.is_async) continue;
+        if (left == 0) break;
+        left -= 1;
+        const mark = q.mark();
+        defer q.forget(mark);
+        const child = stored.run(a, ts, q, d, &solved) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            continue;
+        };
+        if (q.since(mark) != null or child.t.faults.len != 0 or child.h.contracts.len != 0) continue;
+        const saved = try a.create(stored.Checked.Body);
+        saved.* = child;
+        calls[i] = saved;
+    }
+    return calls;
+}
+
+pub fn search(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, name: []const u8) A.Error![]const Finding {
+    for (b.contracts) |c| {
+        if (c.native and c.ensures) break;
+    } else return &.{};
+    var findings: std.ArrayList(Finding) = .empty;
+    const slots = try scratch.alloc(Input, 8);
+    const inputs = reflect(scratch, ts, q, b, t, slots) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
+    const supported = inputs != null;
+    const args = inputs orelse slots[0..0];
+    var total: usize = 1;
+    for (args) |*p| {
+        const d = p.domain;
+        total = @min(budget + 1, total * @as(usize, @intCast(@min(budget + 1, d.hi - d.lo + 1))));
+    }
+    var model: Model = .{ .args = args, .b = b, .t = t };
+    for (b.contracts, 0..) |clause, index_of_clause| {
+        if (!clause.native or !clause.ensures) continue;
+        var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
+        if (supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) continue;
+        if (supported and model.calls.len == 0) model.calls = try helpers(scratch, ts, q, b, t);
+        if (supported) for (args) |*p| {
+            if (p.len == 0) p.generate(b);
+        };
+        var finding: Finding = .{ .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
+        var complete = supported and total <= budget;
+        // Keep inputs opening a new edge. Change one argument at a time
+        // around them without disturbing exhaustive mixed-radix traversal.
+        var seeds: [32][8]Int = undefined;
+        var count: usize = 0;
+        if (supported and total > budget) {
+            if (model.edges.len == 0) model.edges = try scratch.alloc(u2, b.exprs.len);
+            @memset(model.edges, 0);
+        }
+        if (supported) for (0..@min(total, budget)) |k| {
+            var index = k;
+            for (args, 0..) |*p, i| {
+                const digit = if (total <= budget) index % p.len else if (k < 3) k % p.len else (k * (2 * i + 1) + i * (k / 4)) % p.len;
+                p.value = p.values[digit];
+                index /= p.len;
+            }
+            if (k >= 32 and count != 0 and k % 2 == 1 and args.len > 1) {
+                const seed = &seeds[(k / 2) % count];
+                for (args, 0..) |*p, j| {
+                    p.value = if (j == (k / 2 / count) % args.len) p.values[((k - 32) / 2) % p.len] else seed[j];
+                }
+            }
+            const answer = model.attempt(clause);
+            if (model.novel and count < seeds.len) {
+                for (args, 0..) |*p, j| seeds[count][j] = p.value;
+                count += 1;
+            }
+            switch (answer) {
+                .excluded => continue,
+                .unknown => complete = false,
+                .pass => finding.tried += 1,
+                .fail => {
+                    finding.tried += 1;
+                    model.shrink(clause);
+                    finding.call = model.call(a, name) catch return error.OutOfMemory;
+                    break;
+                },
+            }
+        };
+        if (!complete or finding.call.len != 0) try findings.append(a, finding);
+    }
+    return findings.items;
+}
+
+test "rust.contracts small domains enumerate every distinct value" {
+    for ([_]ty.Prim{ .bool, .i8, .u8 }) |p| {
+        var x: Input = .{ .domain = Domain.of(.prim(p)).?, .local = @fromBackingInt(0) };
+        var b: h.Body = undefined;
+        b.exprs = &.{};
+        x.generate(&b);
+        try std.testing.expectEqual(if (p == .bool) @as(usize, 2) else budget, x.len);
+    }
+}

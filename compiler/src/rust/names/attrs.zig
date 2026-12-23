@@ -356,6 +356,16 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
+        if (path.global == .no and word == known("blaze") and segments.len == 2) {
+            const clause = v.word(@backingInt(t.token(segments[1])));
+            const ensures = eq(clause, "ensures");
+            if (ensures or eq(clause, "requires")) {
+                if (attr.inner == .inner or t.tag(place.node) != .item_fn or t.as(.item_fn, place.node).body == .none or
+                    end - start < 3 or tags[start] != .l_paren)
+                    return c.fault(at, .invalid_attribute, clause);
+                return c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = ensures, .native = true });
+            }
+        }
         if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
             if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
                 return c.fault(at, .invalid_attribute, "#[blaze::given] requires a trait");

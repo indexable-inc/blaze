@@ -119,12 +119,13 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     if (comptime @TypeOf(names.*) == @import("../../names/crate.zig").Crate) {
         const clauses = &names.builtins.attributes.contracts;
         if (clauses.count() != 0) for (names.attrs(owner)) |attr| {
-            const ensures = clauses.get(attr) orelse continue;
+            const clause = clauses.get(attr) orelse continue;
             const saved = b.buffer;
             defer b.buffer = saved;
             b.buffer = attr.buffer;
+            const origin = b.origin(attr.node);
             const condition = try b.expr(try b.expand(attr.node));
-            try contracts.append(a, .{ .condition = condition, .ensures = ensures });
+            try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native });
         };
     }
     const inner = try b.expr(body);

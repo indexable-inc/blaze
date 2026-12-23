@@ -79,6 +79,8 @@ pub const Checked = union(enum) {
         from: ?*portable.Record = null,
         /// Of `hir.Body`.
         unrolled: u32,
+        findings: []const @import("contracts.zig").Finding = &.{},
+        bounds: []const @import("contracts.zig").Bound = &.{},
         /// Whether the type of a part names a projection, which only the arguments decide.
         projects: bool,
         opaque_defs: []const typed.Opaque,
@@ -119,10 +121,10 @@ pub const Checked = union(enum) {
 
         /// What the bytes in a file or an image hold.
         pub const squeezed = [_]type{ Front, Body };
-        pub const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
+        pub const Front = struct { bounds: []const @import("contracts.zig").Bound, findings: []const @import("contracts.zig").Finding, unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
         /// What is known without opening it.
         pub fn outside(k: *const Kept) Front {
-            return .{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides };
+            return .{ .bounds = k.bounds, .findings = k.findings, .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides };
         }
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
             const body = try k.open(scratch, .file);
@@ -137,7 +139,7 @@ pub const Checked = union(enum) {
         pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
             const found = r.find(item, .checked) orelse return null;
             const front = try r.one(a, Front, found.front);
-            const out: Kept = .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
+            const out: Kept = .{ .bytes = found.rest, .from = r, .bounds = front.bounds, .findings = front.findings, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
             if (squeeze.marked) {
                 // Opened once, so that later nobody finds that it cannot be read.
                 var arena = std.heap.ArenaAllocator.init(r.ts.allocator());
@@ -308,7 +310,19 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, .graph) else q.a, room.arena.allocator(), ts, b);
+                var body = b;
+                var findings: []const @import("contracts.zig").Finding = &.{};
+                if (b.h.contracts.len != 0) {
+                    const scratch = room.arena.allocator();
+                    findings = try @import("contracts.zig").search(q.a, scratch, ts, q, &b.h, &b.t, q.text(q.name(d)));
+                    const clauses = try scratch.dupe(hir.Body.Contract, b.h.contracts);
+                    for (clauses) |*clause| clause.proved = clause.native and clause.ensures;
+                    for (findings) |f| clauses[f.index].proved = false;
+                    body.h.contracts = clauses;
+                }
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, .graph) else q.a, room.arena.allocator(), ts, body);
+                kept.findings = findings;
+                if (body.h.contracts.len != 0) kept.bounds = try @import("contracts.zig").bounds(q.a, &body.h, &body.t);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {

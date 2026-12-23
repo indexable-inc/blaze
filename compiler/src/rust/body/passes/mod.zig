@@ -212,6 +212,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(a);
     try stack.append(a, .{ .e = b.value, .grant = grant });
+    for (b.contracts) |clause| if (clause.native) try stack.append(a, .{ .e = clause.condition, .grant = .{} });
     // Assembly label blocks start a safe context even inside unsafe blocks.
     for (b.exprs) |n| if (n == .asm_) {
         for (n.asm_.operands) |operand| if (operand == .label) {

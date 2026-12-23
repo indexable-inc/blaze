@@ -355,6 +355,7 @@ pub fn Context(comptime Q: type) type {
                 const def = c.b.exprs[@backingInt(e)].closure.def;
                 const predicate = try c.lambda.get(def);
                 if (predicate.kind != .fn_) return c.fault(e, .closure_kind, .err, .err);
+                if (clause.native) continue;
                 // The contract language item requires Copy + 'static. Erased
                 // lifetimes cannot establish that a captured borrow is static.
                 for (predicate.captures) |cap| {

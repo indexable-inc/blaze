@@ -130,7 +130,7 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
+const In = struct { expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
     const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;
@@ -201,6 +201,11 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const checked = try rust.body.stored.run(a, ts, &q, owner, &answers);
     const body = checked.h;
     const out = checked.t;
+    if (in.expected_failure) |call| {
+        const findings = try @import("../body/contracts.zig").search(a, a, ts, &q, &body, &out, q.text(q.name(owner)));
+        try std.testing.expectEqual(1, findings.len);
+        try std.testing.expectEqualStrings(call, findings[0].call);
+    }
     if (in.implied_by) |name| {
         try std.testing.expect(out.faults.len != 0);
         const source_def = out.faults[0].implied_by;
@@ -3055,4 +3060,32 @@ test "rust.names blaze-2027 refuses the same macros from blaze_runtime and other
             }
         }
     }
+}
+
+test "rust.contracts search respects requirements and distinguishes a sample from a proof" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "f(42)" },
+        \\#[blaze::requires(x > 41)]
+        \\#[blaze::ensures(|out| *out < 42)]
+        \\fn f(x: u32) -> u32 { x }
+    ));
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "" },
+        \\#[blaze::ensures(|out| *out != 1000000 || x == 1000000)]
+        \\fn f(x: u32) -> u32 { x }
+    ));
+}
+
+test "rust.contracts reflect the fields of a user record" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "same(Pair { left: true, right: false })" },
+        \\#[blaze::ensures(|out| *out)]
+        \\fn same(pair: Pair) -> bool { pair.left == pair.right }
+        \\struct Pair { pub left: bool, pub right: bool }
+    ));
+}
+
+test "rust.contracts search can interpret a user predicate" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "identity(7)" },
+        \\#[blaze::ensures(|out| allowed(*out))]
+        \\fn identity(x: u8) -> u8 { x }
+        \\fn allowed(n: u8) -> bool { n != 7 }
+    ));
 }
