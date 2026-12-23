@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(c.rows().run().unwrap(), vec![row]);
         let ty = row_type("(Build{target:String,failed:bool},Option<Build{target:String,failed:bool}>,)").unwrap();
         assert_eq!(ty.ty, "(Build,Option<Build>,)");
-        assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
+        assert_eq!(ty.declarations, ["type Build(target:String,failed:bool)"]);
         std::fs::remove_dir_all(move path).unwrap();
     }
 

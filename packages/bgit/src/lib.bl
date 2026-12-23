@@ -511,7 +511,7 @@ pub fn query_log_entries<'a>(
 
 /// Show the working tree and index status for the granted directory.
 pub fn status(
-    dir: blaze_entry::fs::Dir<blaze_entry::fs::ReadOnly>,
+    dir: blaze_file_system::Dir<blaze_file_system::ReadOnly>,
     heap: blaze_runtime::mem::Heap,
 ) -> io::Result<blaze_git::PromptStatus<'static>> {
     let start = match dir.name().name() {

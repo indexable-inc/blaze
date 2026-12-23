@@ -1,0 +1,24 @@
+//! The graphics device of a world: [`Gpu`] itself is a package that knows no world.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(custom_inner_attributes, register_tool)]
+#![register_tool(blaze)]
+
+use blaze_gpu_device::Gpu;
+
+use blaze_runtime::io::{Io, Missing};
+
+/// The graphics device, if this world has one: a native macOS world, no other yet.
+pub fn of(io: &Io) -> Option<Gpu> {
+    Gpu::offered(!io.is_sim())
+}
+
+/// The graphics device, or the name of the missing offer.
+pub fn need(io: &Io) -> Result<Gpu, Missing> {
+    of(io).ok_or(Missing { capability: "gpu" })
+}
+
+#[cfg(test)]
+mod tests;
