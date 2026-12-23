@@ -1,4 +1,8 @@
 //! Reflect a library signature into an ordinary confined start.
+const Rows = @import("../project/rows.zig").Rows;
+const sources = @import("sources");
+const modes = @import("../rust/names/modes.zig");
+const generated = @import("../rust/live_source.zig");
 const std = @import("std");
 const commands = @import("../project/commands.zig");
 const cell = @import("cell.zig");
@@ -107,6 +111,7 @@ const Param = struct {
     text: S,
     kind: enum { data, context, grant } = .data,
     fields: []const Field = &.{},
+    change: bool = false,
 
     fn reflect(a: A, q: *Worker, d: Def, name: S, t: ty.Term, runtime: ?Runtime) !Param {
         var p: Param = .{ .name = name, .text = try spelling(a, q, d, t) };
@@ -174,6 +179,7 @@ const Request = struct {
     cargo: *W,
     source: *W,
     grant_count: usize,
+    report: bool,
 
     pub fn write(r: Request, a: A, _: S, roots: []const *const Crate, q: *Worker, err: *W) !u8 {
         const sym = try q.symbol(r.function);
@@ -220,8 +226,14 @@ const Request = struct {
                 return Problem.report(.{ .no_text = .{ .name = r.function, .parameter = i + 1 } }, a, err);
             }
             const name = v.word(@backingInt(tr.as(.pat_bind, arg.pat).name));
-            const t = parts[i].term();
-            p.* = try Param.reflect(a, q, d, name, t, runtime);
+            // A look or change parameter travels by reference. Read an owned
+            // value of its written type, then let the call borrow that value.
+            const input = parts[i].term();
+            const through = shape.abi == .empty and modes.through(arg.mode, tr, arg.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)));
+            const t = if (through) q.types.get(input).ref.ty else input;
+            p.* = try Param.reflect(a, q, d, name, input, runtime);
+            if (through and p.kind == .data) p.* = try Param.reflect(a, q, d, name, t, runtime);
+            p.change = through and arg.mode == .change;
             if (p.kind != .data) grants = true;
             // Preserve a root re-export's spelling even when its definition has another name.
             if (p.kind == .data and q.types.tag(t) == .adt and q.types.items(q.types.get(t).adt.args).len == 0) {
@@ -236,32 +248,20 @@ const Request = struct {
             try dependency(a, r.cargo, "runtime", rt.name, rt.dir);
             try r.source.print("extern crate runtime as {s};\n", .{rt.crate.options.name});
         }
-        try generate(r.source, r.function, params, grants, r.grant_count);
+        try generate(r.source, r.function, params, grants, r.grant_count, r.report);
         return 0;
     }
 };
 
-fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !void {
-    try w.writeAll(
-        \\#[macro_use] mod arguments;
-        \\mod view;
-        \\use target::*;
-        \\fn main() -> std::process::ExitCode {
-        \\    match invoke() {
-        \\        Ok(code) => std::process::ExitCode::from(code),
-        \\        Err(e) => { eprintln!("{}", e); std::process::ExitCode::from(2) }
-        \\    }
-        \\}
-        \\fn invoke() -> Result<u8, arguments::Error> {
-        \\
-    );
+fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, report: bool) !void {
+    try w.writeAll(generated.Start.call);
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
         if (p.fields.len == 0) {
-            try w.print("check_text!({s}, \"{s}\")?;\n", .{ p.text, p.name });
+            try w.print("(&&&arguments::probe::<{s}>()).check_text(\"{s}\")?;\n", .{ p.text, p.name });
         } else {
-            try w.print("let scalar{d} = check_text!({s}, \"{s}\").is_ok(); if !scalar{d} {{\n", .{ i, p.text, p.name, i });
-            for (p.fields) |f| try w.print("check_text!({s}, \"{s}.{s}\")?;\n", .{ f.text, p.name, f.name });
+            try w.print("let scalar{d} = (&&&arguments::probe::<{s}>()).check_text(\"{s}\").is_ok(); if !scalar{d} {{\n", .{ i, p.text, p.name, i });
+            for (p.fields) |f| try w.print("(&&&arguments::probe::<{s}>()).check_text(\"{s}.{s}\")?;\n", .{ f.text, p.name, f.name });
             try w.writeAll("}\n");
         }
     }
@@ -274,12 +274,12 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
         for (p.fields) |f| try w.print("\"{s}\",", .{f.name});
         try w.writeAll("] }),");
     }
-    try w.print("], {d})?;\n", .{count});
+    try w.print("], arguments::words({d}))?;\n", .{count});
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
-        try w.print("let p{d} = ", .{i});
+        try w.print("let {s}p{d} = ", .{ if (p.change) "mut " else "", i });
         if (p.fields.len != 0) try w.print("if scalar{d} {{ ", .{i});
-        try w.print("read_text!({s}, \"{s}\", args.get(\"{s}\")?)?", .{ p.text, p.name, p.name });
+        try w.print("(&&&arguments::probe::<{s}>()).read_text(\"{s}\", args.get(\"{s}\")?)?", .{ p.text, p.name, p.name });
         if (p.fields.len != 0) {
             try w.print(" }} else {{ let mut record: {s} = {s} {{\n", .{ p.text, p.text[0 .. std.mem.findScalar(u8, p.text, '<') orelse p.text.len] });
             var defaults = false;
@@ -288,11 +288,11 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
                     defaults = true;
                     continue;
                 }
-                try w.print("{s}: read_text!({s}, \"{s}\", args.field(\"{s}\", \"{s}\").ok_or(arguments::Error::Missing(\"{s}\"))?)?,\n", .{ f.name, f.text, f.name, p.name, f.name, f.name });
+                try w.print("{s}: (&&&arguments::probe::<{s}>()).read_text(\"{s}\", args.field(\"{s}\", \"{s}\").ok_or(arguments::Error::Missing(\"{s}\"))?)?,\n", .{ f.name, f.text, f.name, p.name, f.name, f.name });
             }
             if (defaults) try w.writeAll("..");
             try w.writeAll("};\n");
-            for (p.fields) |f| if (f.default) try w.print("if let Some(s) = args.field(\"{s}\", \"{s}\") {{ record.{s} = read_text!({s}, \"{s}\", s)?; }}\n", .{ p.name, f.name, f.name, f.text, f.name });
+            for (p.fields) |f| if (f.default) try w.print("if let Some(s) = args.field(\"{s}\", \"{s}\") {{ record.{s} = (&&&arguments::probe::<{s}>()).read_text(\"{s}\", s)?; }}\n", .{ p.name, f.name, f.name, f.text, f.name });
             try w.writeAll("record }");
         }
         try w.writeAll(";\n");
@@ -307,16 +307,16 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
         var i = params.len;
         while (i != 0) {
             i -= 1;
-            if (params[i].kind == .grant) try w.print("let (values, p{d}) = values;\n", .{i});
+            if (params[i].kind == .grant) try w.print("let (values, {s}p{d}) = values;\n", .{ if (params[i].change) "mut " else "", i });
         }
     }
     try w.print("let answer = target::{s}(", .{name});
-    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("p{d},", .{i});
-    try w.writeAll("); let code = show_call!(answer);\n");
+    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("{s}p{d},", .{ if (p.change) "mut " else "", i });
+    try w.print("); let code = view::finish(answer, arguments::{s});\n", .{if (report) "reply" else "send"});
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
-fn prepare(a: A, io: Io, target: Target, count: usize, err: *W) !?S {
+fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
     const here = Io.Dir.cwd();
     const dir = here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
@@ -325,19 +325,36 @@ fn prepare(a: A, io: Io, target: Target, count: usize, err: *W) !?S {
     const m = try readManifest(a, io, dir);
     var cargo: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);
-    try cargo.writer.writeAll("[package]\nname = \"blaze-call\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\n");
+    try cargo.writer.writeAll(call_manifest);
     try dependency(a, &cargo.writer, "target", m.package.name, dir);
-    try source.writer.writeAll("#![feature(default_field_values)]\n#![allow(unused, incomplete_features)]\n");
-    const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count };
+    try source.writer.writeAll(features);
+    const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
-    const arguments = @embedFile("arguments.rs");
-    const view = @import("sources").view[0].text;
-    return try cell.publish(a, io, &.{
-        .{ .path = "Cargo.toml", .text = cargo.written() },
-        .{ .path = "src/main.rs", .text = source.written() },
-        .{ .path = "src/arguments.rs", .text = arguments },
-        .{ .path = "src/view.rs", .text = view },
-    }, @import("../store/bundle.zig").keyedDomainHash("package function", &.{ cargo.written(), source.written(), arguments, view }));
+    const files = try package(a, cargo.written(), source.written());
+    rows.replay = .{ .expr = "", .earlier = 0, .generated = try cell.generatedFiles(a, &files) };
+    var parts: [files.len * 2]S = undefined;
+    for (files, 0..) |file, i| {
+        parts[2 * i] = file.path;
+        parts[2 * i + 1] = file.text;
+    }
+    return try cell.publish(a, io, &files, @import("../store/bundle.zig").keyedDomainHash("package function", &parts));
+}
+
+const features = "#![feature(default_field_values, specialization)]\n#![allow(unused, incomplete_features)]\n";
+const call_manifest = generated.manifest("blaze-call") ++ "[dependencies]\nblaze-session = { path = \"blaze-session\" }\n";
+
+fn package(a: A, cargo: S, source: S) ![5 + sources.session.len]cell.File {
+    var files: [5 + sources.session.len]cell.File = undefined;
+    files[0] = .{ .path = "Cargo.toml", .text = cargo };
+    files[1] = .{ .path = generated.main_file, .text = source };
+    files[2] = .{ .path = "src/arguments.bl", .text = @embedFile("arguments.bl") };
+    files[3] = .{ .path = "src/view.bl", .text = sources.view[0].text };
+    files[4] = .{ .path = "blaze-session/Cargo.toml", .text = comptime generated.manifest("blaze-session") };
+    for (sources.session, files[5..]) |file, *dest| {
+        const name = if (std.mem.eql(u8, file.name, "live.bl")) "lib.bl" else file.name;
+        dest.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-session/src/", name }), .text = file.text };
+    }
+    return files;
 }
 
 fn refused(message: S) cell.Result {
@@ -354,12 +371,24 @@ fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S,
     for (options.write) |path| try words.append(a, try std.mem.concat(a, u8, &.{ "fs=rw:", path }));
     for (options.env) |key| try words.append(a, try std.mem.concat(a, u8, &.{ "env=", key }));
     var err: W.Allocating = .init(a);
-    options.build.dir = prepare(a, io, target, words.items.len, &err.writer) catch |e| {
+    var rows: Rows = .{ .a = a, .count_only = true };
+    options.build.dir = prepare(a, io, target, words.items.len, request.batch != null, &rows, &err.writer) catch |e| {
         try err.writer.print("Cannot call {s}.{s} ({t}). Use a local library package.\n", .{ target.package, target.function, e });
         return refused(err.written());
     } orelse return refused(err.written());
     try words.appendSlice(a, data);
-    return cell.execute(a, io, request, options, 0, words.items);
+    options.build.rows = &rows;
+    const report = if (request.batch != null) try cell.capture(a, io, options.build.dir) else null;
+    defer if (report) |file| file.close(io);
+    if (report) |file| {
+        options.input = null;
+        options.input_file = file;
+    }
+    var result = try cell.execute(a, io, request, options, 0, words.items);
+    if (report) |file| {
+        if (result.status <= 1) result.report = try cell.readOutput(a, io, file);
+    }
+    return result;
 }
 
 pub fn shell(a: A, io: Io, args: []const S, err: *W, capture: ?*W) !?u8 {
@@ -409,4 +438,42 @@ pub fn session(a: A, io: Io, request: cell.Cell, line: S) !cell.Result {
         try choices.append(a, try std.mem.concat(a, u8, &.{ "?", words.items[i + 1] }));
     }
     return invoke(a, io, request, target, choices.items, words.items[i..]);
+}
+
+test "cell edition checks a call with embedded arguments, session and view" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: W.Allocating = .init(a);
+    try source.writer.writeAll(features);
+    try generate(&source.writer, "total", &.{
+        .{ .name = "pair", .text = "Pair", .fields = &.{
+            .{ .name = "x", .text = "u32", .default = false },
+            .{ .name = "y", .text = "u32", .default = true },
+        } },
+        .{ .name = "scale", .text = "u32", .change = true },
+    }, false, 0, false);
+    const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
+    const target = [_]cell.File{
+        .{ .path = "numbers/Cargo.toml", .text = comptime generated.manifest("target") },
+        .{ .path = "numbers/src/lib.bl", .text =
+        \\#![feature(default_field_values)]
+        \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
+        \\pub fn total(pair: Pair, mut scale: u32) -> u32 { (pair.x + pair.y) * scale }
+        },
+    };
+    try cell.checkTemplate(a, &(files ++ target));
+}
+
+test "cell edition parses the grant and session reply branches of a call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: W.Allocating = .init(a);
+    try source.writer.writeAll(features);
+    try generate(&source.writer, "list", &.{
+        .{ .name = "cx", .text = "&Context", .kind = .context },
+        .{ .name = "source", .text = "Input", .kind = .grant },
+    }, true, 1, true);
+    try generated.expectTemplate(a, generated.main_file, source.written());
 }

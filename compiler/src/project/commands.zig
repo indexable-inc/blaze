@@ -814,6 +814,7 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
+    input_file: ?Io.File = null,
     input: ?S = null,
     output: ?Io.File = null,
     errors: ?Io.File = null,
@@ -986,6 +987,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
         .keep = others,
         .input = if (isolated and !given.stdin) "" else given.input,
+        .input_file = given.input_file,
         .output = given.output,
         .errors = given.errors,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),

@@ -451,6 +451,23 @@ pub const Queue = struct {
         return queue;
     }
 
+    const Diagnostics = struct { fault: ?S, site: ?code.constants.Site, step: ?Step, at: Def, mark: DB.Worker.Mark };
+
+    fn diagnostics(self: *Queue) Diagnostics {
+        return .{ .fault = self.out.fault, .site = self.out.flow_site, .step = self.out.step, .at = self.out.constant, .mark = self.q.mark() };
+    }
+
+    fn restore(self: *Queue, saved: Diagnostics) void {
+        self.q.forget(saved.mark);
+        self.out.fault = saved.fault;
+        self.out.flow_site = saved.site;
+        self.out.step = saved.step;
+        self.out.constant = saved.at;
+        if (self.evaluating.count() == 0) if (self.arena) |arena| {
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+        };
+    }
+
     /// The value of a constant that a type names. `args` hold no regions and no inference variables.
     /// `bounds` are those of the body whose parameters `args` can name. Null where they are no body's.
     pub fn constant(self: *Queue, def: Def, args: T, bounds: ?T) A.Error!Answer {
@@ -468,11 +485,7 @@ pub const Queue = struct {
         var kept = false;
         // What is not kept leaves the origin of what is, for one who asked without bounds.
         defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
-        const fault = self.out.fault;
-        const site = self.out.flow_site;
-        const step = self.out.step;
-        const at = self.out.constant;
-        const mark = self.q.mark();
+        const saved = self.diagnostics();
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -483,14 +496,7 @@ pub const Queue = struct {
             },
             else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("refusals.zig").words(self.scratch, err, self.out.fault)) } },
         };
-        self.q.forget(mark);
-        self.out.fault = fault;
-        self.out.flow_site = site;
-        self.out.step = step;
-        self.out.constant = at;
-        if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        };
+        self.restore(saved);
         if (answer != .cycle and (bounds == null or answer == .value)) {
             try self.answers.put(self.a, key, answer);
             kept = true;
@@ -501,11 +507,10 @@ pub const Queue = struct {
     /// Why a constant or static has no value: `at` is the one that failed first.
     pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
-        const out = .{ self.out.fault, self.out.flow_site, self.out.step, self.out.constant };
+        const saved = self.diagnostics();
         self.out.fault = null;
         self.out.flow_site = null;
         self.out.constant = .none;
-        const mark = self.q.mark();
         const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
             .err = err,
             .at = self.out.constant,
@@ -513,11 +518,7 @@ pub const Queue = struct {
             // forget clears the worker's reason even when another lane already reported it.
             .query = self.q.behind(err),
         };
-        self.q.forget(mark);
-        self.out.fault, self.out.flow_site, self.out.step, self.out.constant = out;
-        if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        };
+        self.restore(saved);
         return failed;
     }
 

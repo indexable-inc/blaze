@@ -23,17 +23,53 @@ fn opaque(ask: Ask, ty: &str) -> Sample {
     Sample::Opaque { ty: ty.to_string() }
 }
 
-macro_rules! scalar {
-    ($($ty:ty),*) => {$(
-        impl Describe for $ty {
-            fn describe(self, ask: Ask) -> Sample {
-                if !ask.path.is_empty() { return Sample::InvalidStep; }
-                Sample::Number(self.to_string())
-            }
-        }
-    )*};
+fn number(value: impl ToString, ask: Ask) -> Sample {
+    if !ask.path.is_empty() { return Sample::InvalidStep; }
+    Sample::Number(value.to_string())
 }
-scalar!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+
+impl Describe for u8 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u16 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u32 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u64 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u128 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for usize {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i8 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i16 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i32 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i64 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i128 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for isize {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for f32 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for f64 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
 
 impl Describe for () {
     fn describe(self, ask: Ask) -> Sample {
