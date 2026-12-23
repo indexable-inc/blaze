@@ -360,7 +360,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         const time = now();
         if (time - looked < look_each) continue;
         looked = time;
-        const sum = try s.tree.look();
+        const sum = try s.tree.?.look();
         if (sum.count > @import("linux_tree.zig").most) return .processes;
         if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));

@@ -139,6 +139,9 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         if (n < 0 || (size_t)n >= room-pos) return 64;
         pos += n;
     }
+    // The last rule that fits decides, so this one stands after all that allow writing.
+    int denied = snprintf(profile+pos, room-pos, "(deny file-write-setugid)");
+    if (denied < 0 || (size_t)denied >= room-pos) return 64;
     // The guest shall not see this variable, with or without tools.
     const char *most = getenv("MOST");
     if (!most || ((shims || tool) && limit(RLIMIT_NPROC, atoi(most))) || unsetenv("MOST")) return 65;
