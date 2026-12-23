@@ -22,7 +22,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [philosophy/README.md](philosophy/README.md): The articles behind docs/philosophy.md: what each one argues, what Blaze takes from it, where Blaze differs, and how to query them by principle and by stance.
 - [release.md](release.md): Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus, which nothing runs today.
 - [remote-cache.md](remote-cache.md): The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
-- [repl.md](repl.md): Use Blaze interactively or one cell at a time, keep declarations in a named session and query project diagnostics.
+- [repl.md](repl.md): Use Blaze interactively or one cell at a time, keep declarations in a named session, query project diagnostics and serve all of it to an agent with blaze mcp.
 - [terminal.md](terminal.md): What blaze shows while it works: the run line that the older compiler draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).
 - [toolchain.md](toolchain.md): blaze's own pinned nightly: what it is, how it is fetched and checked, and how its pin moves.
 - [usage.md](usage.md): Getting started: check, test, run and build a project, run a program from GitHub, evaluate an expression, and what does not work yet.
