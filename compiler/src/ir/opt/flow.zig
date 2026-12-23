@@ -10,6 +10,7 @@ const Plan = @import("rewrite.zig");
 const divide = @import("divide.zig");
 const sink = @import("sink.zig");
 const thread = @import("thread.zig");
+const runs = @import("passes.zig").runs;
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const Id = ssa.ValueId;
@@ -22,7 +23,7 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     if (f.blocks.items.len == 0 or f.insts.len > cost.flow_insts or keepsBounds()) return false;
     var tree = try ssa.computeDominators(scratch, f);
     defer tree.deinit(scratch);
-    const sunk = try sink.run(a, f, &tree, scratch);
+    const sunk = runs(.sinking) and try sink.run(a, f, &tree, scratch);
     var w: Walk = .{
         .f = f,
         .s = try facts.init(scratch, f, &tree),
@@ -42,11 +43,11 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     }
     try w.publish(a);
     // Copies are only made in a graph without dead edges.
-    const threaded = !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, scratch);
+    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, scratch);
     if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
     if (sunk or w.changed or w.edges or threaded) return true;
     // Nothing moved, so what the walk settled is about the function as it is.
-    return @import("wanted.zig").run(a, f, &w.s, order, scratch);
+    return runs(.wanted_bits) and try @import("wanted.zig").run(a, f, &w.s, order, scratch);
 }
 
 /// A build that shows which checks cost what leaves them all in.
@@ -219,6 +220,7 @@ const Walk = struct {
     fn result(w: *Walk, id: Id) !void {
         const f = w.f;
         const x = f.insts.get(id);
+        if (x.op == .select) if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
         if (x.op == .const_u64 or x.op == .phi or !x.op.isPureValue() or x.ty != .u64 and x.ty != .i1) return;
         const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
             .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
@@ -243,6 +245,20 @@ const Walk = struct {
             else => return,
         };
         w.set(id, new);
+    }
+
+    /// One arm, if it is the constant of the other one wherever that one is taken: `p != 0 ? p : 0` is `p`.
+    fn kept(w: *Walk, x: ssa.Inst) !?Id {
+        for ([_]bool{ true, false }) |truth| {
+            const c = w.s.of(if (truth) x.rhs else x.aux).single() orelse continue;
+            const v = if (truth) x.aux else x.rhs;
+            if (v >= w.f.insts.len or w.f.insts.items(.ty)[v] != x.ty or !w.s.of(v).has(c)) continue;
+            const case = w.s.suppose();
+            defer w.s.forget(case);
+            try w.s.assume(x.lhs, truth, .operation);
+            if (w.s.of(v).single() == c) return v;
+        }
+        return null;
     }
 
     /// A test for which arm a `select` took is its condition: `(c ? p : 0) == 0` for a `p` that is not zero.

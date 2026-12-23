@@ -856,7 +856,6 @@ pub const Module = struct {
         return offset;
     }
 
-    /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
     /// Nothing writes to these bytes of `globals` once the loader has filled in the addresses. The offsets go up.
     pub fn fix(self: *Module, allocator: Allocator, offset: u32, len: u32) !void {
         const list = self.fixed.items;
@@ -912,6 +911,7 @@ pub const Module = struct {
         return .{ .bytes = self.globals.items[offset..][0..len], .pointers = list[first..last], .at = offset };
     }
 
+    /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
     pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {
         const alignment: u32 = if (header.len == 0) 4 else 8;
         const at = std.mem.alignForward(usize, self.rodata.items.len, alignment);

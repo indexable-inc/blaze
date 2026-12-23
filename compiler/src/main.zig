@@ -85,7 +85,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 const pkgs_usage = "blaze pkgs [NAME]";
 const check_usage = "blaze check [--fresh] [DIR | FILE.rs] [--source-root DIR]";
 const opt_usage = " [--source-root DIR] [--opt build|speed|size]";
-const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
+const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--without PASS,...] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]\n  --inventory emits JSON lines before and during execution, --list stops after discovery. Use name filters or --exact. Require finished.complete=true.";
 const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 

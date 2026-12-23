@@ -10,7 +10,7 @@ const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 
-/// Whoever comes from `from` through `over` always leaves to `to`.
+/// Whoever comes from `from` through `over` always leaves to `to`. Without it, the copy asks where to go.
 pub const Way = struct { from: Block, over: Block, to: Block };
 
 /// Whether `over` may be copied for one way in. No loop gets a second entry, and nothing that writes is copied.
@@ -80,13 +80,29 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, scratch: A) !bool
         }
     }
     if (copies.items.len == 0) return false;
+    try settle(a, f, &copies, scratch);
+    return true;
+}
+
+/// Copies `over` for `from` alone, with the branch at its end. No way touches a block of another.
+pub fn whole(a: A, f: *F, ways: []const Way, scratch: A) !void {
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    var copies: std.ArrayList(repair.Copy) = .empty;
+    for (ways) |way| {
+        std.debug.assert(way.to == NONE and f.terminator(way.over).op == .branch);
+        try copy(a, f, arena.allocator(), &.{way}, &copies);
+    }
+    try settle(a, f, &copies, scratch);
+}
+
+fn settle(a: A, f: *F, copies: *std.ArrayList(repair.Copy), scratch: A) !void {
     std.mem.sort(repair.Copy, copies.items, {}, struct {
         fn less(_: void, x: repair.Copy, y: repair.Copy) bool {
             return if (x.value != y.value) x.value < y.value else x.block < y.block;
         }
     }.less);
     try repair.run(a, f, copies.items, scratch);
-    return true;
 }
 
 /// One copy at the end of the function for all of `ways`, which go over one block to one block.
@@ -117,7 +133,11 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
         try f.insts.append(a, x);
         try copies.append(s, .{ .value = @intCast(i), .block = new, .copy = id });
     }
-    try f.insts.append(a, .{ .op = .jump, .ty = .void, .aux = to });
+    var end = f.terminator(over);
+    if (to != NONE) end = .{ .op = .jump, .ty = .void, .aux = to };
+    const asked = end.lhs;
+    if (to == NONE and asked > info.inst_start and asked < info.inst_end) end.lhs = map[asked - info.inst_start];
+    try f.insts.append(a, end);
     // The edges in, the edge out, and what the phis on both ends say of them.
     const preds: u32 = @intCast(f.block_preds.items.len);
     for (ways) |way| {
@@ -126,7 +146,8 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
         leave(f, over, way.from);
     }
     try f.blocks.append(a, .{ .inst_start = start, .inst_end = @intCast(f.insts.len), .preds_start = preds, .preds_len = @intCast(ways.len) });
-    try arrive(a, f, to, over, new, map, info);
+    if (to == NONE) try arrive(a, f, end.rhs, over, new, map, info);
+    try arrive(a, f, end.aux, over, new, map, info);
 }
 
 fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {

@@ -227,3 +227,30 @@ test "a load is reused below it, and not where one way in writes" {
         try t.expectEqual(@as(usize, if (written) 2 else 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
 }
+
+test "what orders memory ends what is known of it, and is never reused itself" {
+    const t = std.testing;
+    for (0..3) |kind| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "ordered", &.{ .ptr, .ptr }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const flag = try b.param(1);
+        const first = try b.load64(p, 0);
+        // The writer sets the flag after the word. Volatile accesses are ordered ones as well.
+        const seen = if (kind == 0) try b.atomicLoad(.u64, flag) else first;
+        if (kind == 1) try b.atomicFence();
+        const again = if (kind == 2) try b.add(try b.atomicLoad(.u64, p), try b.atomicLoad(.u64, p)) else seen;
+        try b.ret(try b.add(try b.add(first, again), try b.load64(p, 0)));
+        var f = try b.finish();
+        try t.expect(!try run(a, &f, &.{}, null, a));
+        try t.expectEqual(2, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        try t.expectEqual(@as(usize, switch (kind) {
+            0 => 1,
+            1 => 0,
+            else => 2,
+        }), std.mem.countScalar(ssa.Op, f.insts.items(.op), .atomic_load));
+    }
+}

@@ -243,6 +243,34 @@ test "a tag made from a tested pointer asks the test once" {
     try t.expect(std.mem.countScalar(ssa.Op, ops, .select) + std.mem.countScalar(ssa.Op, ops, .branch) <= 1);
 }
 
+test "a pointer that is its own answer is not selected again, and one of two that may differ is" {
+    const t = std.testing;
+    // `NonNull::new(p).ok_or(..)?`: `p != 0 ? p : 0`, whichever way it is asked.
+    for (0..4) |form| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "again", &.{ .ptr, .u64 }, .ptr);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const zero = try b.constU64(0);
+        const none = try b.reinterpret(zero, .ptr);
+        const word = try b.reinterpret(p, .u64);
+        const c = switch (form) {
+            0 => try b.cmp(.cmp_ne, word, zero),
+            1 => try b.cmp(.cmp_eq, try b.cmp(.cmp_eq, word, zero), zero),
+            2 => try b.cmp(.cmp_eq, word, zero),
+            // Null here does not follow from the condition.
+            else => try b.cmp(.cmp_ne, word, try b.param(1)),
+        };
+        try b.ret(if (form == 2) try b.select(.ptr, c, none, p) else try b.select(.ptr, c, p, none));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, @intFromBool(form == 3)), std.mem.countScalar(ssa.Op, f.insts.items(.op), .select));
+    }
+}
+
 test "a sum of tested bytes cannot overflow in a loop that ends when its counter is the length" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

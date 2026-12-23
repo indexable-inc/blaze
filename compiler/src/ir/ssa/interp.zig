@@ -37,6 +37,8 @@ sp: u16 = 0,
 /// The operation that ended the run early.
 stopped: ?ssa.Op = null,
 mem: [memory_bytes]u8 = @splat(0),
+/// The bytes of `Module.globals` from the first that a program may name. Unknown without them.
+globals: ?Value.Slot = null,
 /// The bytes of `mem` that were written.
 written: std.StaticBitSet(memory_bytes) = .empty,
 /// Pointers stored at aligned offsets of `mem`.
@@ -55,6 +57,37 @@ pub fn allocate(m: *Interp, size: u32, alignment: u32) Error!Value.Slot {
     const object: Value.Slot = .{ .base = @intCast(base), .off = 0, .size = @intCast(size) };
     m.forget(object);
     return object;
+}
+
+/// Gives the program its globals. Only for one whose run nothing else sees: it may write to them.
+pub fn give(m: *Interp) Error!void {
+    std.debug.assert(m.globals == null);
+    const bytes = m.module.globals.items;
+    if (bytes.len <= ssa.Module.runtime_globals_size or m.module.data_pointers.items.len != 0) return;
+    const own = bytes[ssa.Module.runtime_globals_size..];
+    m.globals = try m.allocate(@intCast(own.len), 8);
+    for (own, 0..) |byte, k| try m.store(.{ .slot = m.globals.? }, @intCast(k), 1, .{ .word = byte });
+}
+
+fn global(m: *const Interp, at: u32) Error!Value {
+    const object = m.globals orelse return error.Unknown;
+    if (at < ssa.Module.runtime_globals_size) return error.Unknown;
+    return .{ .slot = .{ .base = object.base, .size = object.size, .off = at - ssa.Module.runtime_globals_size } };
+}
+
+/// Nothing runs beside this program, so an ordered access is an access.
+fn ordered(m: *Interp, x: Inst, ptr: Value, v: Value) Error!Value {
+    const log = @backingInt(x.ty.atomicWidth() orelse return error.Unknown);
+    const width = @as(u32, 1) << log;
+    const old = if (x.op == .atomic_store) Value.unknown else try m.load(ptr, 0, width);
+    const new: u64 = switch (x.op) {
+        .atomic_load => return old,
+        .atomic_store, .atomic_rmw_xchg => try v.bits(),
+        .atomic_rmw_add => try old.bits() +% try v.bits(),
+        else => return error.Unknown,
+    };
+    try m.store(ptr, 0, width, .{ .word = new });
+    return old;
 }
 
 /// After this a load of any byte of the object fails.
@@ -250,10 +283,20 @@ const Frame = struct {
             .str_ptr => return .{ .rodata = x.lhs },
             .copy => return v[x.lhs],
             .param => return if (x.aux < c.params.len) c.params[x.aux] else error.Unknown,
-            .stack_alloc => return if (x.aux == NONE) .{ .slot = try m.allocate(x.lhs, x.rhs) } else error.Unknown,
+            .stack_alloc => {
+                if (x.aux != NONE) return error.Unknown;
+                // Each has one place in the frame, however often control comes past.
+                if (v[i] != .slot) return .{ .slot = try m.allocate(x.lhs, x.rhs) };
+                m.forget(v[i].slot);
+                return v[i];
+            },
             .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
             .load8, .load16, .load32, .load64 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
             .store8, .store16, .store32, .store64 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
+            .global_addr => return m.global(x.lhs),
+            .atomic_fence => {},
+            .atomic_load => return m.ordered(x, v[x.lhs], .unknown),
+            .atomic_store, .atomic_rmw_add, .atomic_rmw_xchg => return m.ordered(x, v[x.lhs], v[x.rhs]),
             .memchr => return m.find(v[x.lhs], v[x.rhs], v[x.aux]),
             .select => return if (try v[x.lhs].bits() != 0) v[x.rhs] else v[x.aux],
             .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return unary(x.op, tys[x.lhs], x.ty, v[x.lhs]),

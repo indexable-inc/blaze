@@ -34,3 +34,7 @@ pub const threaded_insts = 8;
 pub fn threadGrowth(insts: usize) usize {
     return @max(64, insts / 8);
 }
+
+/// How long a question at the top of a loop is when each turn ends with a copy of it, and how many loops a round takes.
+pub const rotated_insts = 8;
+pub const rotated_loops = 64;

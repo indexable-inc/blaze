@@ -10,6 +10,9 @@ pub const optimizeFunc = pipeline.optimizeFunc;
 pub const optimizeFuncDev = pipeline.optimizeFuncDev;
 pub const optimizeScalar = pipeline.optimizeScalar;
 
+/// By name, so that a build can go without some.
+pub const passes = @import("opt/passes.zig");
+
 // A module.
 const driver = @import("opt/driver.zig");
 pub const Kept = driver.Kept;

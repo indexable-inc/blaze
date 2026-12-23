@@ -7,6 +7,7 @@ const Module = ssa.Module;
 const Trace = @import("../explain.zig").Trace;
 const cfg = @import("cfg.zig");
 const pipeline = @import("pipeline.zig");
+const runs = @import("passes.zig").runs;
 const sroa = @import("sroa.zig");
 const inlineActive = @import("inliner.zig").inlineActive;
 const max_clones = @import("specialize.zig").max_clones;
@@ -162,7 +163,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         total.merge(try each(.release, allocator, module, modified, team, .{ .kept = opts.kept, .round = round, .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed, .last = false }));
         const peval_mod = try scratch.alloc(bool, funcs.len);
         @memcpy(peval_mod, modified);
-        const peval_hits = try @import("peval.zig").runModule(allocator, module, peval_mod);
+        const peval_hits = if (runs(.evaluation)) try @import("peval.zig").runModule(allocator, module, peval_mod) else 0;
         if (peval_hits != 0) {
             for (modified, peval_mod) |*m, p| m.* = m.* or p;
         }
@@ -172,7 +173,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             work = try Work.init(scratch, changes.len);
         }
         const before = funcs.len;
-        const inlined = try inlineActive(allocator, module, 155, modified, round == 0, team, &work.?);
+        const inlined = if (runs(.inlining)) try inlineActive(allocator, module, 155, modified, round == 0, team, &work.?) else 0;
         if (peval_hits != 0) {
             for (modified[0..peval_mod.len], peval_mod) |*m, p| m.* = m.* or p;
         }
@@ -182,21 +183,21 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
     }
-    try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
+    if (runs(.tail_cycles)) try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
-    for (module.functions.items, 0..) |*f, i| {
+    if (runs(.dispatch)) for (module.functions.items, 0..) |*f, i| {
         if (try cfg.distributeDispatch(allocator, f)) changes[i] = true;
-    }
+    };
     try Trace.capture(module, "dispatch");
     // Charge stack space to the final caller, after all inlining. What stands for a division comes last, when no
     // pass wants to read the division any more.
     var divides = false;
     for (module.functions.items, 0..) |*f, i| {
-        sroa.promoteLocal(f, module.functions.items);
+        if (runs(.local_slots)) sroa.promoteLocal(f, module.functions.items);
         _ = pipeline.forget(f);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
-        if (try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
+        if (runs(.heap_layout) and try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
         for (f.insts.items(.op)) |op| switch (op) {
             .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
                 changes[i] = true;

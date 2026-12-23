@@ -12,11 +12,13 @@ comptime {
     _ = @import("ir/opt/loads.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/passes.zig");
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/reductions.zig");
     _ = @import("ir/opt/rewrite.zig");
+    _ = @import("ir/opt/rotate.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");

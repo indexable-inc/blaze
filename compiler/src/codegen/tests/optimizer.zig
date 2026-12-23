@@ -175,7 +175,9 @@ test "optimizer keeps faulting operations and stores on both sides of division a
     _ = try opt.optimizeFunc(a, &f);
     try ssa.validateFunc(a, &f, null);
     var rest: []const ssa.Op = f.insts.items(.op);
-    for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .load64, .ret }) |op| {
+    // Both loads read what was stored just before them.
+    try testing.expectEqual(null, std.mem.findScalar(ssa.Op, rest, .load64));
+    for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .ret }) |op| {
         const pos = std.mem.findScalar(ssa.Op, rest, op) orelse return error.MissingOrderedOperation;
         rest = rest[pos + 1 ..];
     }

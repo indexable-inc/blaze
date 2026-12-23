@@ -61,7 +61,7 @@ fn namespace(options: Options, target: S, cpu: @import("../cpu_features.zig").Cp
     h.update("blaze.pack.v2");
     h.update(&@import("sources").native);
     add(&h, @as(S, builtin.zig_version_string));
-    add(&h, .{ builtin.cpu.arch.endian(), @as(u8, @bitSizeOf(usize)), builtin.mode, builtin.is_test, target, cpu.mask(), personality, options.goal, round });
+    add(&h, .{ builtin.cpu.arch.endian(), @as(u8, @bitSizeOf(usize)), builtin.mode, builtin.is_test, target, cpu.mask(), personality, options.goal, round, @import("../ir/opt.zig").passes.key() });
     if (builtin.is_test) add(&h, options.omit_instructions);
     return h.finalResult();
 }

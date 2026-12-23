@@ -5,7 +5,9 @@ const Allocator = std.mem.Allocator;
 const ssa = @import("../ssa/mod.zig");
 const Function = ssa.Function;
 const autovec = @import("autovec.zig");
+const rotate = @import("rotate.zig");
 const pipeline = @import("pipeline.zig");
+const runs = @import("passes.zig").runs;
 
 pub const Lowered = struct {
     /// None if the function stays as it is.
@@ -16,12 +18,16 @@ pub const Lowered = struct {
 
 /// For one function that is about to be emitted. `f` may belong to someone else.
 pub fn lower(a: Allocator, f: *const Function) !Lowered {
-    const reduced: Lowered = .{ .function = try @import("reductions.zig").lower(a, f) };
-    if (!autovec.searchCandidate(f)) return reduced;
-    var copy = try f.clone(a);
-    if (autovec.runPageSafe(&copy)) return .{ .function = copy, .page_safe = true };
-    copy.deinit(a);
-    return reduced;
+    var made: Lowered = .{ .function = if (runs(.reductions)) try @import("reductions.zig").lower(a, f) else null };
+    errdefer if (made.function) |*g| g.deinit(a);
+    if (runs(.byte_search) and autovec.searchCandidate(if (made.function) |*g| g else f)) {
+        if (made.function == null) made.function = try f.clone(a);
+        made.page_safe = autovec.runPageSafe(&made.function.?);
+    }
+    if (!runs(.rotation) or !rotate.candidate(made.function orelse f.*)) return made;
+    if (made.function == null) made.function = try f.clone(a);
+    _ = try rotate.run(a, &made.function.?, a);
+    return made;
 }
 
 /// Vectors for the loops that map one array to another, for builds that skip the other passes. Columns may belong
