@@ -180,12 +180,12 @@ impl<D: Disk> Source for Files<D> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         cutoff: &Cell<Option<Size>>,
         move mut emit: impl FnMut(File) -> bool,
     ) -> Result<(), Error> {
-        let mut pending = Vec::from([Pending::List(self.root)]);
+        let mut pending = Vec::from([Pending::List(self.root.clone())]);
         while let Some(step) = pending.last_mut() {
             match move step {
                 Pending::List(dir) => {

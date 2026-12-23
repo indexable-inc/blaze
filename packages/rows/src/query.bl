@@ -17,7 +17,7 @@ pub trait Source: Sized {
     fn size(row: &Self::Row) -> Self::Size;
     fn explain(self) -> String;
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         cutoff: &Cell<Option<Self::Size>>,
         move emit: impl FnMut(Self::Row) -> bool,
@@ -118,11 +118,11 @@ impl<S: Source, P: Checks<S>> Query<S, P> {
         out
     }
     /// Stream matching rows until the consumer returns false.
-    pub fn drive(move self, move emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
+    pub fn drive(self, move emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
         self.source.scan(&self.tests, &Cell::new(None), move emit)
     }
     pub(crate) fn try_drive(
-        move self,
+        self,
         move mut emit: impl FnMut(S::Row) -> Result<bool, Error>,
     ) -> Result<(), Error> {
         let mut result = Ok(());
@@ -166,7 +166,7 @@ impl<S: Source, P: Checks<S>> Source for Limited<S, P> {
         self.0.explain() + "\ntake " + &self.1.to_string()
     }
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,
@@ -204,7 +204,7 @@ impl<S: Source, P: Checks<S>, K: Ord, F: Fn(&S::Row) -> K> Source for Sorted<S, 
         out
     }
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,

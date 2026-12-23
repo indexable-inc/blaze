@@ -29,7 +29,7 @@ where
     }
 
     pub(crate) fn texts(
-        move self,
+        self,
         move mut visit: impl FnMut(String, String) -> Result<bool, Error>,
     ) -> Result<usize, Error> {
         let disk = self.source.disk();
@@ -69,7 +69,7 @@ where
         self.input.explain() + "\nlines"
     }
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Line) -> bool,

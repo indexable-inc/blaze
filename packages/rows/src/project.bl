@@ -36,6 +36,13 @@ pub struct Row<'a> {
 
 pub struct Answer<'a>(&'a [u8], Vec<&'a str>);
 
+pub struct Package<'a> {
+    pub name: &'a str,
+    pub path: &'a str,
+}
+
+pub struct Packages<'a>(&'a [u8]);
+
 fn invalid() -> Error {
     io::ErrorKind::InvalidData.into()
 }
@@ -127,7 +134,11 @@ impl<'a, R: io::Read> Project<'a, R> {
         self.receive("sig", path)
     }
 
-    fn receive(move self, operation: &str, target: &str) -> Rows<'a> {
+    pub fn packages(move self) -> Result<Query<Packages<'a>>, Error> {
+        Ok(Query::new(Packages(self.payload("packages", "")?)))
+    }
+
+    fn payload(move self, operation: &str, target: &str) -> Result<&'a [u8], Error> {
         let Self { mut input, storage } = move self;
         let mut size = [0; 4];
         input.read_exact(&mut size)?;
@@ -137,11 +148,47 @@ impl<'a, R: io::Read> Project<'a, R> {
         if field(&mut rest)? != operation || field(&mut rest)? != target {
             return Err(invalid());
         }
+        Ok(rest)
+    }
+
+    fn receive(move self, operation: &str, target: &str) -> Rows<'a> {
+        let mut rest = self.payload(operation, target)?;
         let mut sources = Vec::new();
         for _ in 0..word(&mut rest)? {
             sources.push(field(&mut rest)?);
         }
         Ok(Query::new(Answer(rest, sources)))
+    }
+}
+
+impl<'a> Source for Packages<'a> {
+    type Row = Package<'a>;
+    type Entry = ();
+    type Size = ();
+    fn size(_: &Self::Row) {}
+    fn explain(self) -> String {
+        "project.packages".into()
+    }
+    fn scan(
+        self,
+        tests: &impl Checks<Self>,
+        _: &Cell<Option<()>>,
+        move mut emit: impl FnMut(Self::Row) -> bool,
+    ) -> Result<(), Error> {
+        let mut bytes = self.0;
+        while !bytes.is_empty() {
+            let row = Package { name: field(&mut bytes)?, path: field(&mut bytes)? };
+            if tests.row(&row) && !emit(move row) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Render for Package<'_> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
+        write!(out, "{}  {}", self.name, self.path)
     }
 }
 
@@ -157,7 +204,7 @@ impl<'a> Source for Answer<'a> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,
