@@ -88,6 +88,7 @@ comptime {
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");
+    _ = @import("codegen/vector_homes.zig");
     _ = @import("codegen/wasm.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
@@ -118,6 +119,7 @@ comptime {
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/inliner.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loops.zig");
