@@ -63,6 +63,14 @@ const Shape = struct {
 /// copied during integer conversions). Byte traffic has its own charge.
 pub const limit: u64 = 2_000_000;
 
+/// Approximate CPU time by calls and back edges, independent of host load. A
+/// generated table can spend 1024 more per output byte (long division and byte
+/// conversions for each limb). Cap the allowance so a huge declared result
+/// cannot buy an arbitrary run. Keep the original bound on bulk memory traffic.
+fn imageFuel(base: u64, bytes: u64) u64 {
+    return base +| @min(bytes *| 1024, base *| 4);
+}
+
 /// What frames ask again and again. A program whose bodies stay has one for all its evaluations, so that each body
 /// is decoded once: a constant in generic code is evaluated for every type, and calls the same functions each time.
 pub const Known = struct {
@@ -224,6 +232,7 @@ pub const Frame = struct {
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
     fuel: *u64,
+    traffic: ?*u64 = null,
     known: *Known,
     source: ?Source = null,
     caller: ?*const Frame = null,
@@ -262,7 +271,13 @@ pub const Frame = struct {
     /// Work on many bytes at once counts as steps of 1024 bytes each, so that a table of 16 MB, which `new` makes and
     /// two more functions hand on, is far from the limit.
     pub fn charge(self: *Frame, bytes: u64) !void {
-        return self.step(bytes / 1024);
+        const n = bytes / 1024;
+        if (n == 0) return;
+        if (self.traffic) |left| {
+            if (n > left.*) return error.EvalLimit;
+            left.* -= n;
+        }
+        try self.step(n);
     }
     fn step(self: *Frame, n: u64) !void {
         if (n > self.fuel.*) return error.EvalLimit;
@@ -956,7 +971,7 @@ pub const Frame = struct {
         try self.next_registers.resize(self.a, about.registers.len);
         const registers = self.next_registers.items;
         @memcpy(registers, about.registers);
-        return .{ .a = self.a, .ts = self.ts, .body = callee, .rooms = rooms, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source, .caller = self };
+        return .{ .a = self.a, .ts = self.ts, .body = callee, .rooms = rooms, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .traffic = self.traffic, .known = self.known, .source = self.source, .caller = self };
     }
     fn release(self: *Frame) void {
         self.elements.deinit(self.a);
@@ -1218,6 +1233,11 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     var frame: Frame = .{ .a = a, .ts = ts, .body = body, .rooms = rooms, .registers = registers, .about = about, .fuel = &remaining, .known = known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
     defer frame.release();
 
+    var traffic = fuel;
+    if (into != null) {
+        remaining = imageFuel(fuel, (try frame.shape(body.locals[0].ty)).size);
+        frame.traffic = &traffic;
+    }
     for (about.whole) |i| try frame.live(i);
     for (args, 1..) |value, i| {
         const t = body.locals[i].ty;

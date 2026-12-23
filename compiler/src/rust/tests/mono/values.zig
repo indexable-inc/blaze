@@ -355,3 +355,22 @@ test "rust.mono a constant inside the types of an item has a value, whatever par
     }
     try rows.end();
 }
+
+test "rust.mono generated tables can outlast the scalar budget but endless constants stop" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCodes(a, "",
+        \\const fn table() -> [u128; 342] {
+        \\    let mut n = 0u128;
+        \\    while n < 2000001 { n = n + 1; }
+        \\    [n; 342]
+        \\}
+        \\const T: [u128; 342] = table();
+        \\const CHECK: usize = 1 / ((T[341] == 2000001) as usize);
+    , &.{});
+    const endless = try report(a, "", "const FOREVER: () = loop {};");
+    for (endless.faults) |f| if (std.mem.eql(u8, f.reason, "EvalLimit")) return;
+    return error.MissingEvalLimit;
+}
