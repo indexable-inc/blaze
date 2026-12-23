@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use blaze_core::lock::Lock;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, root, world};
+use super::{control_case, root, world};
 use crate::{Cx, Plant, clock::Clock};
 
 /// Each task's frame: they allocate nothing in it.
@@ -47,10 +47,10 @@ fn sleep_in_place(cx: &Cx, clock: &Clock, ms: u64, what: &str) -> Result<(), Str
     }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let clock = Clock::need(&io)?;
     // Behind a lock: a task's closure is `Send`.
     let wrong: Lock<Option<String>> = Lock::new("test.wrong", None);
     let note = |found: Result<(), String>| {
@@ -80,18 +80,18 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     }
     let joined = scope.join(&cx);
     if let Some(why) = wrong.lock().take() {
-        return Err(why);
+        return Err(Broke::Oracle(why));
     }
-    joined.map_err(|e| format!("the scope: {e}"))
+    joined.map_err(|error| Broke::Oracle(format!("the scope: {error}")))
 }
 
 /// The invariant: a started task resumes from each wait on the worker it started on.
 #[test]
 fn a_started_task_never_changes_its_worker() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_task_that_migrates() {
-    control(Plant::TaskMigrates, plan, run);
+    control_case(Plant::TaskMigrates, plan, run);
 }
