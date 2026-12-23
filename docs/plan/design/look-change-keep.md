@@ -3,6 +3,7 @@ status: plan
 summary: "Ownership in the 2027 edition: a parameter looks (`x: T`), changes (`mut x: T`) or keeps (`move x: T`), a call says `mut` and `move`, `&` is left where a borrow is returned or stored, and no lifetime has to be written. Also `is`, `??`, `f\"{x}\"` and `blaze sig`."
 date: 2026-12-23
 phase: partial
+built: [compiler/src/rust/names/modes.zig]
 ---
 # Look, change or keep
 
@@ -28,6 +29,11 @@ caller has something to lose: its value may change, or be gone.
 
 Everything below is a way to write a Rust type. The checker, the borrow checker and the ABI see
 ordinary references, so a crate of either kind calls the other and nothing is less safe.
+
+## Today
+
+`compiler/src/rust/names/modes.zig` decides which parameters stand for borrowed places.
+See the [ownership guide](../../language/ownership.md) for Rust and Blaze examples.
 
 ## 1. Parameters
 

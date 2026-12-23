@@ -340,6 +340,7 @@ comptime {
     _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
+    _ = @import("rust/tests/ownership.zig");
     _ = @import("rust/tests/portable.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/quote.zig");

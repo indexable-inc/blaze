@@ -1,0 +1,501 @@
+//! docs/language/ownership.md. Every pair shares its inputs and expected result.
+const std = @import("std");
+const rust = @import("../mod.zig");
+const programs = @import("programs.zig");
+const S = []const u8;
+
+const closure = rust.mono.closure_fixture;
+const virtual = rust.mono.virtual_fixture;
+// Keep the language items in a Rust dependency. In particular Fn and Drop have Rust receivers.
+const base = closure[0..std.mem.indexOf(u8, closure, "#[unsafe(no_mangle)]").?] ++
+    \\impl Duplicable for bool {}
+    \\impl Duplicable for u8 {}
+    \\impl Duplicable for usize {}
+    \\impl<T:PointeeSized> Duplicable for &T {}
+    \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
+    \\#[lang="drop_glue"] pub fn glue<T:PointeeSized>(_: &mut T) {}
+    \\#[lang="Option"] pub enum Option<T> { #[lang="Some"] Some(T), #[lang="None"] None }
+    \\pub use Option::*;
+    \\pub enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
+    \\pub use Result::*;
+    \\#[lang="iterator"] pub trait Iterator { type Item; #[lang="next"] fn next(&mut self) -> Option<Self::Item>; }
+    \\pub fn sum(a:i32,b:i32)->i32 { a+b }
+    \\pub fn tick(n:&mut i32)->i32 { *n = *n+1; *n }
+    \\
+;
+const entry =
+    \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { f() }
+;
+const imports = "#![no_main] use dep::*;\n";
+const coercions = virtual[std.mem.indexOf(u8, virtual, "#[lang = \"unsize\"]").?..std.mem.indexOf(u8, virtual, "trait Get").?];
+const cart =
+    \\struct Item(i32);
+    \\struct Cart { item: Item }
+    \\
+;
+const parser =
+    \\fn f()->i32 {
+    \\    let text = "pear";
+    \\    let mut p = Parser { text, used:false };
+    \\    let first = p.word();
+    \\    let second = p.word();
+    \\    if first as *const str == text as *const str && second as *const str != first as *const str { 1 } else { 0 }
+    \\}
+;
+const parseBody = " { if self.used { return \"\"; } self.used = true; self.text } }\n" ++ parser;
+
+const Pair = struct {
+    expected: i32,
+    blaze: S,
+    ordinary: S,
+    library: S = "",
+};
+
+fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
+    inline for (.{ rust.ids.Edition.blaze2027, rust.ids.Edition.rust2024, rust.ids.Edition.blaze }) |edition| {
+        const src = comptime if (edition == .blaze2027) pair.blaze else pair.ordinary;
+        rows.check(programs.expectAcross(base ++ pair.library, imports ++ src ++ entry, .{ .rust2024, edition }, pair.expected));
+    }
+}
+
+test "rust.ownership cart and a parser whose result survives the next call" {
+    var rows: programs.Rows = .{};
+    runPair(&rows, .{
+        .expected = 37,
+        .blaze = cart ++
+            \\fn add(mut cart: Cart, move item: Item) { cart.item = item; }
+            \\fn total(cart: Cart) -> i32 { cart.item.0 }
+            \\fn f()->i32 {
+            \\    let mut cart = Cart { item: Item(0) };
+            \\    let item = Item(37);
+            \\    add(mut cart, move item);
+            \\    let n = total(cart);
+            \\    n
+            \\}
+        ,
+        .ordinary = cart ++
+            \\fn add(cart: &mut Cart, item: Item) { cart.item = item; }
+            \\fn total(cart: &Cart) -> i32 { cart.item.0 }
+            \\fn f()->i32 {
+            \\    let mut cart = Cart { item: Item(0) };
+            \\    let item = Item(37);
+            \\    add(&mut cart, item);
+            \\    let n = total(&cart);
+            \\    n
+            \\}
+        ,
+    });
+    runPair(&rows, .{
+        .expected = 1,
+        .blaze = "struct Parser { text: &str, used: bool } impl Parser { fn word(mut self) -> &str from self.text" ++ parseBody,
+        .ordinary = "struct Parser<'a> { text: &'a str, used: bool } impl<'a> Parser<'a> { fn word(&mut self) -> &'a str" ++ parseBody,
+    });
+    try rows.end();
+}
+
+test "rust.ownership pass a place on, or lend an owned value" {
+    var rows: programs.Rows = .{};
+    runPair(&rows, .{
+        .expected = 37,
+        .blaze = "struct X(i32);" ++
+            \\fn read(x: X) -> i32 { x.0 }
+            \\fn look(x: X) -> i32 { read(x) }
+            \\fn reset(mut x: X) { x = X(37); }
+            \\fn change(mut x: X) { reset(mut x); }
+            \\fn keep(move x: X) -> i32 { look(x) }
+            \\fn f()->i32 { let mut x = X(1); change(mut x); if read(x) == 37 { keep(move x) } else { 0 } }
+        ,
+        .ordinary = "struct X(i32);" ++
+            \\fn read(x: &X) -> i32 { x.0 }
+            \\fn look(x: &X) -> i32 { read(x) }
+            \\fn reset(x: &mut X) { *x = X(37); }
+            \\fn change(x: &mut X) { reset(x); }
+            \\fn keep(x: X) -> i32 { look(&x) }
+            \\fn f()->i32 { let mut x = X(1); change(&mut x); if read(&x) == 37 { keep(x) } else { 0 } }
+        ,
+    });
+    try rows.end();
+}
+
+test "rust.ownership match mut changes the next node in a linked list" {
+    // The stack supplies the box's storage. Only the box owns the node.
+    const list =
+        \\struct Node { value:i32, next:Option<Box<Node>> }
+        \\fn f()->i32 {
+        \\    let mut storage = Storage(Node { value:1, next:None });
+        \\    let mut head = Node { value:2, next:Some(Box(&mut storage.0 as *mut Node)) };
+        \\
+    ;
+    const read = " { Some(node) => node.value, None => 0 } }";
+    var rows: programs.Rows = .{};
+    runPair(&rows, .{
+        .library =
+        \\#[lang="owned_box"] pub struct Box<T>(pub *mut T);
+        \\#[lang="manually_drop"] pub struct Storage<T>(pub T);
+        ,
+        .expected = 37,
+        .blaze = list ++ "match mut head.next { Some(node) => node.value = 37, None => return 0 } match head.next" ++ read,
+        .ordinary = list ++ "match &mut head.next { Some(node) => node.value = 37, None => return 0 } match &head.next" ++ read,
+    });
+    try rows.end();
+}
+
+test "rust.ownership Ord and a generic largest borrow a slice" {
+    const order =
+        \\#[lang="Ordering"] pub enum Ordering { Less, Equal, Greater }
+        \\pub trait Ord { fn cmp(&self, other:&Self) -> Ordering; }
+    ;
+    const compare =
+        \\ { if self.0 < other.0 { Ordering::Less } else if self.0 > other.0 { Ordering::Greater } else { Ordering::Equal } } }
+        \\
+    ;
+    const decide =
+        \\    match first.cmp(best) {
+        \\        Ordering::Less => best,
+        \\        Ordering::Equal => best,
+        \\
+    ;
+    var rows: programs.Rows = .{};
+    runPair(&rows, .{
+        .library = order ++ coercions,
+        .expected = 37,
+        .blaze = "struct Rank(i32); impl Ord for Rank { fn cmp(self, other: Self) -> Ordering" ++ compare ++
+            \\fn largest<T: Ord>(items: [T]) -> &T {
+            \\    match items {
+            \\        [] => loop {},
+            \\        [only] => &only,
+            \\        [first, rest @ ..] => {
+            \\            let best = largest(rest);
+            \\
+        ++ decide ++ "Ordering::Greater => &first } } } } fn f()->i32 { let items = [Rank(9),Rank(37),Rank(2)]; largest(items).0 }",
+        .ordinary = "struct Rank(i32); impl Ord for Rank { fn cmp(&self, other: &Self) -> Ordering" ++ compare ++
+            \\fn largest<T: Ord>(items: &[T]) -> &T {
+            \\    match items {
+            \\        [] => loop {},
+            \\        [only] => only,
+            \\        [first, rest @ ..] => {
+            \\            let best = largest(rest);
+            \\
+        ++ decide ++ "Ordering::Greater => first } } } } fn f()->i32 { let items = [Rank(9),Rank(37),Rank(2)]; largest(&items).0 }",
+    });
+    try rows.end();
+}
+
+test "rust.ownership Iterator changes self and Add consumes both operands" {
+    var rows: programs.Rows = .{};
+    const next =
+        \\ { if self.0 { None } else { self.0 = true; Some(37) } } }
+        \\fn f()->i32 {
+        \\    let mut it = Once(false);
+        \\    let first = it.next();
+        \\    match it.next() { Some(n) => 0, None => match first { Some(n) => n, None => 0 } }
+        \\}
+    ;
+    const once = "struct Once(bool); impl Iterator for Once { type Item = i32; ";
+    runPair(&rows, .{
+        .expected = 37,
+        .blaze = once ++ "fn next(mut self) -> Option<i32>" ++ next,
+        .ordinary = once ++ "fn next(&mut self) -> Option<i32>" ++ next,
+    });
+    const plus = "struct Count(i32); impl Add for Count { type Output = Count; ";
+    const body = " { Count(sum(self.0, other.0)) } } fn f()->i32 { let a = Count(12); let b = Count(25); (a+b).0 }";
+    runPair(&rows, .{
+        .library = "#[lang=\"add\"] pub trait Add<Rhs=Self> { type Output; fn add(self, other:Rhs)->Self::Output; }",
+        .expected = 37,
+        .blaze = plus ++ "fn add(move self, move other: Self) -> Count" ++ body,
+        .ordinary = plus ++ "fn add(self, other: Self) -> Count" ++ body,
+    });
+    try rows.end();
+}
+
+test "rust.ownership Drop counts each moved value separately" {
+    var rows: programs.Rows = .{};
+    const counters =
+        \\fn f()->i32 {
+        \\    let mut a = 0;
+        \\    let mut b = 0;
+        \\    {
+        \\        let x = Watch(&mut a);
+        \\        let y = Watch(&mut b);
+        \\
+    ;
+    const result = " } if a == 1 && b == 1 { 37 } else { 0 } }";
+    runPair(&rows, .{
+        .expected = 37,
+        .blaze =
+        \\struct Watch(&mut i32);
+        \\impl Drop for Watch { fn drop(mut self) { tick(mut *self.0); } }
+        \\fn finish(move x: Watch) {}
+        \\
+        ++ counters ++ "finish(move x); let z = y;" ++ result,
+        .ordinary =
+        \\struct Watch<'a>(&'a mut i32);
+        \\impl Drop for Watch<'_> { fn drop(&mut self) { tick(self.0); } }
+        \\fn finish(x: Watch<'_>) {}
+        \\
+        ++ counters ++ "finish(x); let z = y;" ++ result,
+    });
+    try rows.end();
+}
+
+test "rust.ownership stored closure, trait object and callback" {
+    var rows: programs.Rows = .{};
+    const stored =
+        \\struct Filter<F> { accept:F }
+        \\fn f()->i32 {
+        \\    let limit = 5;
+        \\    let filter = Filter { accept: |x:i32| x > limit };
+        \\    if (filter.accept)(6) && !(filter.accept)(4) { 37 } else { 0 }
+        \\}
+    ;
+    runPair(&rows, .{ .expected = 37, .blaze = stored, .ordinary = stored });
+    runPair(&rows, .{
+        .library = coercions,
+        .expected = 37,
+        .blaze =
+        \\trait Shape { fn size(self) -> i32; }
+        \\struct Square(i32);
+        \\impl Shape for Square { fn size(self) -> i32 { self.0 } }
+        \\fn area(x: dyn Shape) -> i32 { x.size() }
+        \\fn f()->i32 { let x = Square(37); area(x) }
+        ,
+        .ordinary =
+        \\trait Shape { fn size(&self) -> i32; }
+        \\struct Square(i32);
+        \\impl Shape for Square { fn size(&self) -> i32 { self.0 } }
+        \\fn area(x: &dyn Shape) -> i32 { x.size() }
+        \\fn f()->i32 { let x = Square(37); area(&x) }
+        ,
+    });
+    const row = "struct Row(i32); ";
+    runPair(&rows, .{
+        .expected = 37,
+        .blaze = row ++
+            \\fn select(row: Row, f: impl Fn(&Row) -> bool) -> bool { f(row) }
+            \\fn f()->i32 { let row = Row(37); if select(row, |r| r.0 > 30) { row.0 } else { 0 } }
+        ,
+        .ordinary = row ++
+            \\fn select(row: &Row, f: &impl Fn(&Row) -> bool) -> bool { f(row) }
+            \\fn f()->i32 { let row = Row(37); if select(&row, &|r| r.0 > 30) { row.0 } else { 0 } }
+        ,
+    });
+    try rows.end();
+}
+
+// A one-element collection makes the three IntoIterator impls observable without an allocator.
+const iteration =
+    \\pub struct Items(pub i32);
+    \\pub struct Single<T>(pub Option<T>);
+    \\impl<T> Iterator for Single<T> {
+    \\    type Item = T;
+    \\    fn next(&mut self)->Option<T> { self.0.take() }
+    \\}
+    \\impl<T> Option<T> {
+    \\    fn take(&mut self)->Option<T> {
+    \\        // Exclusive access. Restore a valid value before anything can observe the slot.
+    \\        unsafe { let v = read_via_copy(self); write_via_move(self, None); v }
+    \\    }
+    \\}
+    \\#[rustc_intrinsic] unsafe fn read_via_copy<T>(p:*const T)->T;
+    \\#[rustc_intrinsic] unsafe fn write_via_move<T>(p:*mut T,v:T);
+    \\pub trait IntoIterator {
+    \\    type Item;
+    \\    type IntoIter:Iterator<Item=Self::Item>;
+    \\    #[lang="into_iter"] fn into_iter(self)->Self::IntoIter;
+    \\}
+    \\impl<'a> IntoIterator for &'a Items {
+    \\    type Item=&'a i32; type IntoIter=Single<&'a i32>;
+    \\    fn into_iter(self)->Self::IntoIter { Single(Some(&self.0)) }
+    \\}
+    \\impl<'a> IntoIterator for &'a mut Items {
+    \\    type Item=&'a mut i32; type IntoIter=Single<&'a mut i32>;
+    \\    fn into_iter(self)->Self::IntoIter { Single(Some(&mut self.0)) }
+    \\}
+    \\impl IntoIterator for Items {
+    \\    type Item=i32; type IntoIter=Single<i32>;
+    \\    fn into_iter(self)->Self::IntoIter { Single(Some(self.0)) }
+    \\}
+;
+
+test "rust.ownership for looks, changes and consumes" {
+    var rows: programs.Rows = .{};
+    runPair(&rows, .{
+        .library = iteration,
+        .expected = 37,
+        .blaze =
+        \\fn f()->i32 {
+        \\    let mut items = Items(7);
+        \\    let mut before = 0;
+        \\    for x in items { before = x; }
+        \\    for x in mut items { x = 30; }
+        \\    for x in move items { return sum(before, x); }
+        \\    0
+        \\}
+        ,
+        .ordinary =
+        \\fn f()->i32 {
+        \\    let mut items = Items(7);
+        \\    let mut before = 0;
+        \\    for x in &items { before = *x; }
+        \\    for x in &mut items { *x = 30; }
+        \\    for x in items { return sum(before, x); }
+        \\    0
+        \\}
+        ,
+    });
+    try rows.end();
+}
+
+test "rust.ownership is binds in conditions and guards" {
+    var rows: programs.Rows = .{};
+    runPair(&rows, .{
+        .expected = 37,
+        .blaze =
+        \\fn f()->i32 {
+        \\    let mut opt = Some(37);
+        \\    if opt is Some(n) && n > 30 {
+        \\        while opt is Some(v) {
+        \\            let old = v;
+        \\            opt = None;
+        \\            match old { 37 if opt is Some(_) => return 0, 37 if opt is None => return old, _ => return 0 }
+        \\        }
+        \\    }
+        \\    0
+        \\}
+        ,
+        .ordinary =
+        \\fn f()->i32 {
+        \\    let mut opt = Some(37);
+        \\    if let Some(n) = &opt && *n > 30 {
+        \\        while let Some(v) = &opt {
+        \\            let old = *v;
+        \\            opt = None;
+        \\            match old { 37 if match &opt { Some(_) => false, None => true } => return old, _ => return 0 }
+        \\        }
+        \\    }
+        \\    0
+        \\}
+        ,
+    });
+    try rows.end();
+}
+
+test "rust.ownership lazy defaults evaluate once on None and Err only" {
+    var rows: programs.Rows = .{};
+    const start = "fn f()->i32 { let mut calls = 0; ";
+    const finish = "if a==7 && b==1 && c==9 && d==2 { calls } else { 0 } }";
+    runPair(&rows, .{
+        .expected = 2,
+        .blaze = start ++
+            \\let a = Some(7) ?? tick(mut calls);
+            \\let b = None::<i32> ?? tick(mut calls);
+            \\let c = Ok::<i32,i32>(9) ?? tick(mut calls);
+            \\let d = Err::<i32,i32>(4) ?? tick(mut calls);
+            \\
+        ++ finish,
+        .ordinary = start ++
+            \\let a = match Some(7) { Some(x)=>x, None=>tick(&mut calls) };
+            \\let b = match None::<i32> { Some(x)=>x, None=>tick(&mut calls) };
+            \\let c = match Ok::<i32,i32>(9) { Ok(x)=>x, Err(e)=>tick(&mut calls) };
+            \\let d = match Err::<i32,i32>(4) { Ok(x)=>x, Err(e)=>tick(&mut calls) };
+            \\
+        ++ finish,
+    });
+    try rows.end();
+}
+
+test "rust.ownership f-string passes an expression to format" {
+    // The no_core fixture formats one decimal digit. Check both the template and the evaluated argument.
+    const format =
+        \\struct String(u8);
+        \\macro_rules! format {
+        \\    ("{}", $value:expr $(,)?) => { String(sum(48, $value as i32) as u8) };
+        \\}
+        \\fn f()->i32 { let n = 6i32;
+        \\
+    ;
+    var rows: programs.Rows = .{};
+    runPair(&rows, .{
+        .expected = 55,
+        .blaze = format ++ "let s:String = f\"{n + 1}\"; s.0 as i32 }",
+        .ordinary = format ++ "let s:String = format!(\"{}\", n + 1); s.0 as i32 }",
+    });
+    try rows.end();
+}
+
+test "rust.ownership callers use their own edition in either direction" {
+    const types = programs.items ++
+        \\#[lang="copy"] pub trait Copy {}
+        \\impl Copy for i32 {}
+        \\#[lang="drop"] pub trait Drop {}
+        \\#[lang="drop_glue"] pub fn glue<T>(_: &mut T) {}
+        \\pub struct X(pub i32);
+        \\
+    ;
+    const old = types ++ "pub fn put(x:&mut X,y:X){*x=y;} pub fn read(x:&X)->i32{x.0}";
+    const new = types ++ "pub fn put(mut x:X,move y:X){x=y;} pub fn read(x:X)->i32{x.0}";
+    const start = imports ++ "fn f()->i32{let mut x=X(2);let y=X(37);";
+    const ordinary = start ++ "put(&mut x,y);read(&x)}" ++ entry;
+    var rows: programs.Rows = .{};
+    rows.check(programs.expectAcross(old, start ++ "put(mut x,move y);read(x)}" ++ entry, .{ .rust2024, .blaze2027 }, 37));
+    rows.check(programs.expectAcross(new, ordinary, .{ .blaze2027, .rust2024 }, 37));
+    rows.check(programs.expectAcross(old, ordinary, .{ .rust2024, .blaze }, 37));
+    try rows.end();
+}
+
+const Refusal = struct { u16, S, S };
+
+fn refused(case: Refusal) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try rust.session.Session.init(a, &.{});
+    var product: rust.mono.Product = .{};
+    const prefix = programs.items ++
+        \\#[lang="copy"] trait Copy {}
+        \\impl Copy for i32 {}
+        \\#[lang="drop"] trait Drop {}
+        \\struct X(i32);
+        \\
+    ;
+    errdefer std.debug.print("expected {d} on {s} in {s}\n", .{ case[0], case[1], case[2] });
+    const c = try rust.compile.add(&session, try std.mem.concat(a, u8, &.{ prefix, case[2] }), &product, .blaze2027, &.{});
+    var db = try session.queries(1);
+    const report = try rust.check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
+    var found = false;
+    for (report.faults) |fault| {
+        if (fault.cause == .cut) continue;
+        try std.testing.expect(fault.codes.len != 0);
+        try std.testing.expectEqual(case[0], fault.codes[0]);
+        const at = fault.at orelse return error.MissingLocation;
+        const tokens = at.crate.view(at.place.buffer).tokens;
+        var i: usize = at.token orelse return error.MissingToken;
+        // The diagnostic can start on the borrow or on the place itself.
+        if (tokens.tags[i] == .amp or tokens.tags[i] == .kw_mut or tokens.tags[i] == .kw_move) i += 1;
+        try std.testing.expectEqualStrings(case[1], at.crate.text(tokens.text.at(i)));
+        found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "rust.ownership each refusal identifies the offending place" {
+    const x = "fn f(){ let mut x = X(1); ";
+    const keep = "fn keep(move x: X) -> i32 { x.0 } ";
+    const reset = "fn reset(mut x: X) { x = X(37); } ";
+    const read = "fn read(x: X) -> i32 { x.0 } ";
+    var rows: programs.Rows = .{};
+    for ([_]Refusal{
+        .{ 382, "x", keep ++ read ++ x ++ "keep(move x); read(x); }" },
+        .{ @backingInt(rust.typed.Code.unmarked_change), "x", reset ++ x ++ "reset(x); }" },
+        .{ @backingInt(rust.typed.Code.unmarked_keep), "x", keep ++ x ++ "keep(x); }" },
+        .{ @backingInt(rust.typed.Code.needless_change), "x", read ++ x ++ "read(mut x); }" },
+        .{ 507, "x", "fn take(x: X) -> X { x }" },
+        .{ 515, "local", "fn bad(a: X) -> &X { let local = X(3); &local }" },
+        .{ rust.check.lifetime, "b", "fn wrong(a: X, b: X) -> &X from a { &b }" },
+        .{ 594, "x", "fn reset(x: X) { x = X(37); }" },
+        .{ 499, "x", "fn both(mut a:X, mut b:X) {} " ++ x ++ "both(mut x, mut x); }" },
+        .{ 597, "text", "struct Parser { text: &X } fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }" },
+    }) |case| rows.check(refused(case));
+    try rows.end();
+}
