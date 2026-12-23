@@ -512,20 +512,24 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
 test "rust.names declarative attribute and bang arms share one macro" {
     const front = @import("../crate.zig");
     const fixture = struct {
-        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+        fn read(_: std.mem.Allocator, file: []const u8) anyerror![]const u8 {
+            if (std.mem.eql(u8, file, "provider")) return
+            \\#![no_core]
+            \\#[macro_export]
+            \\macro_rules! wrap {
+            \\    attr(seed = $n:literal) ($vis:vis fn $name:ident($p:ident: $ty:ty) $b:block) => {
+            \\        $vis fn $name() { let $p: $ty = $n; $b }
+            \\    };
+            \\    ($name:ident) => { struct $name; };
+            \\    attr() (struct $name:ident;) => { $crate::wrap!($name); };
+            \\}
+            ;
             return
-                \\#![no_core]
-                \\#[macro_export]
-                \\macro_rules! wrap {
-                \\    attr(seed = $n:literal) (fn $name:ident($p:ident: $ty:ty) $b:block) => {
-                \\        fn $name() { let $p: $ty = $n; $b }
-                \\    };
-                \\    ($name:ident) => { struct $name; };
-                \\    attr() (struct $name:ident;) => { wrap!($name); };
-                \\}
-                \\#[crate::wrap(seed = 7)] fn check(n: u32) { let _ = n; }
-                \\#[crate::wrap] struct Made;
-                \\wrap!(Direct);
+            \\#![no_core]
+            \\extern crate provider;
+            \\#[provider::wrap(seed = 7)] fn check(n: u32) { let _ = n; }
+            \\#[provider::wrap] struct Made;
+            \\provider::wrap!(Direct);
             ;
         }
     };
@@ -534,7 +538,9 @@ test "rust.names declarative attribute and bang arms share one macro" {
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
     try syms.init(a);
-    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
+    const provider = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    try std.testing.expectEqual(0, provider.faults().len);
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021, .libraries = &.{&provider} });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(5, c.sources().len);
