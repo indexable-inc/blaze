@@ -89,7 +89,7 @@ const Row = union(enum) {
         once: bool = false,
     },
     /// What a body calls at a place, or ends there. Without a function nobody knows what it is.
-    call: struct { owner: Item, token: ?u32, node: ?Node, why: Text },
+    call: struct { owner: Item, token: ?u32, site: ?table.Place = null, node: ?Node, why: Text },
     uses: struct { owner: Item, hidden: bool, target: Def },
     word: struct { owner: Item, token: u32, means: Def, shorthand: bool },
     unread: struct { owner: Item, why: S },
@@ -97,7 +97,7 @@ const Row = union(enum) {
 };
 
 pub const Bodies = struct {
-    const Call = struct { owner: u32, at: ?[2]u32, node: ?u32, why: S };
+    const Call = struct { owner: u32, at: ?[2]u32, site: ?table.Place, node: ?u32, why: S };
 
     a: A,
     o: *outline.Outline,
@@ -243,7 +243,7 @@ pub const Bodies = struct {
                 }
                 try b.facts.append(b.a, f);
             },
-            .call => |x| try b.calls.append(b.a, .{ .owner = @backingInt(x.owner), .at = b.bytes(@backingInt(x.owner), x.token), .node = if (x.node) |n| @backingInt(n) else null, .why = try b.shown(x.why) }),
+            .call => |x| try b.calls.append(b.a, .{ .owner = @backingInt(x.owner), .at = b.bytes(@backingInt(x.owner), x.token), .site = x.site, .node = if (x.node) |n| @backingInt(n) else null, .why = try b.shown(x.why) }),
             .uses => |x| try b.uses.add(@backingInt(x.owner), x.hidden, x.target),
             .word => |x| {
                 const at = &o.definitions[@backingInt(x.owner)];
@@ -574,6 +574,7 @@ pub const Bodies = struct {
                         try b.rows.append(b.a, .{ .call = .{
                             .owner = @fromBackingInt(owner),
                             .token = b.position(owner, block.origin.place.buffer, @backingInt(b.operation(block.origin))),
+                            .site = b.site(owner, block.origin),
                             .node = if (callee) |t| try b.effects.node(t, known) else null,
                             .why = reason,
                         } });
@@ -642,6 +643,18 @@ pub const Bodies = struct {
     fn reach(b: *Bodies, rows: []const effects.Rows) !void {
         var told: @import("../map.zig").Map(struct { owner: u32, node: u32 }, void) = .empty;
         for (b.calls.items) |call| {
+            if (b.request) |r| {
+                if (r.wants(.target)) {
+                    if (call.site) |place| if (call.node) |n| {
+                        const d = b.effects.owns.items[n].target;
+                        if (d != Def.none and !d.isMade()) {
+                            const name = try b.o.names.get(id.itemOf(b.o.c, d));
+                            try b.publish(call.owner, place, .{ .target = .{ .definition = name } });
+                        }
+                    };
+                }
+                continue;
+            }
             if (call.node) |n| if ((try told.getOrPut(b.a, .{ .owner = call.owner, .node = n })).found_existing) continue;
             const r: effects.Rows = if (call.node) |n| rows[n] else .{ .perhaps = effects.all };
             var more = false;

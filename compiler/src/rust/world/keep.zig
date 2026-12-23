@@ -82,6 +82,7 @@ pub const Keep = struct {
     pub fn key(k: *const Keep, what: What, d: Def, request: ?@import("fact.zig").Request) u128 {
         var h: Quick = .{};
         h.word(@backingInt(what));
+        h.bytes("call site");
         if (request) |r| {
             h.bytes("typed world v1");
             if (r.kind) |kind| h.bytes(@tagName(kind));
@@ -116,6 +117,7 @@ pub const Keep = struct {
     pub fn function(k: *Keep, term: Term, env: Term) A.Error!?u128 {
         var h: Quick = .{};
         h.word(@backingInt(What.call));
+        h.bytes("resolved target");
         for ([_]Term{ term, env }) |t| h.wide(k.walk.term(t) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TypeTooDeep, error.GapCrateIdentity => return null,
