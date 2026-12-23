@@ -15,6 +15,7 @@ const native_tool = @import("native_tool.zig");
 const cache = @import("cache.zig");
 const probes = @import("probes.zig");
 const libraries = @import("libraries.zig");
+const apple_sdk = @import("apple_sdk.zig");
 const Env = @import("../package/model.zig").Env;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -33,7 +34,7 @@ pub const Tools = struct {
     libraries: []const libraries.Library = &.{},
 
     /// What a script can start.
-    pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" };
+    pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" } ++ @import("../../base/names.zig").all;
 
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
@@ -42,6 +43,9 @@ pub const Tools = struct {
         return cache.finish(&h);
     }
 };
+
+/// The name in a request of `base/refuse.zig`, which only macOS compiles.
+pub const unsupported = "+unsupported";
 
 pub const Options = struct { worker: S, tools: Tools, source: S, out: S, reads: []const S, env: []const Env, probes: ?probes.Records };
 
@@ -61,8 +65,12 @@ pub const Broker = struct {
     commands: usize = 0,
     /// What the last command that failed wrote. Read it after `finish`.
     said: S = "",
+    /// Every command of the C toolchain and what it said, for `<out>.log` of a run that fails.
+    log: Io.Writer.Allocating,
     /// What the script asked `rustc`, each once. Read it after `finish`.
     asked: std.ArrayList(probes.Asked) = .empty,
+    /// Says which compiles read the Apple SDK. Made for the first one.
+    finder: ?apple_sdk.Finder = null,
     /// The system libraries that it wanted and that are not here, each once. Read it after `finish`.
     missing: std.ArrayList(S) = .empty,
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
@@ -85,6 +93,7 @@ pub const Broker = struct {
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
             .kept = .init(std.heap.smp_allocator),
+            .log = .init(std.heap.smp_allocator),
             .arena = .init(std.heap.smp_allocator),
         };
     }
@@ -101,6 +110,13 @@ pub const Broker = struct {
         Dir.cwd().deleteTree(b.io, b.dir) catch |err| std.debug.print("{s}: {t}\n", .{ b.dir, err });
         b.arena.deinit();
         b.kept.deinit();
+        b.log.deinit();
+    }
+
+    /// `text`: what the script said. A configure script asks a hundred things, and a refusal has room for the last.
+    pub fn keepLog(b: *Broker, a: A, text: []const S) !void {
+        for (text) |part| try b.log.writer.writeAll(part);
+        try Dir.cwd().writeFile(b.io, .{ .sub_path = try std.mem.concat(a, u8, &.{ b.o.out, ".log" }), .data = b.log.written() });
     }
 
     pub fn start(b: *Broker) !void {
@@ -168,10 +184,18 @@ pub const Broker = struct {
             break :blk bytes;
         };
         const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch return error.InvalidToolRequest;
+        if (std.mem.eql(u8, request.program, unsupported)) {
+            why.* = if (request.args.len == 1) request.args[0] else return error.InvalidToolRequest;
+            return error.UnsupportedBaseProgram;
+        }
         why.* = request.cwd;
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
+        for (request.args) |arg| if (native_tool.unknown(arg)) {
+            try b.write(a, name, ".err", try std.fmt.allocPrint(a, "error: unknown clang option: \"{s}\"\n", .{arg}));
+            return "1";
+        };
         const command = try native_tool.argv(a, .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
         // The output would be refused in the end, after all that is still to compile. The first command comes after the
@@ -181,7 +205,12 @@ pub const Broker = struct {
             why.* = link;
             return error.UnsupportedHostFile;
         };
-        const ran = try b.run(a, request.cwd, command);
+        const sdk = try b.apple(a, request.cwd, command, why);
+        const ran = if (sdk) |one|
+            try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
+        else
+            try b.run(a, request.cwd, command, &.{});
+        try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
             if (err != error.HostGuestFailed) return err;
@@ -197,6 +226,25 @@ pub const Broker = struct {
         try b.write(a, name, ".out", ran.stdout);
         try b.write(a, name, ".err", ran.stderr);
         return if (ran.term.exited == 0) "0" else "1";
+    }
+
+    /// The SDK, if `command` compiles for macOS and names a header that only the SDK has. The script's record then
+    /// holds which one it was. The script itself never reads it.
+    fn apple(b: *Broker, a: A, cwd: S, command: []const S, why: *S) !?apple_sdk.Sdk {
+        if (command.len < 4 or !std.mem.eql(u8, command[1], "-target") or std.mem.find(u8, command[2], "-macos") == null) return null;
+        const keep = b.kept.allocator();
+        if (b.finder == null) b.finder = .{ .a = keep, .io = b.io, .zig = try join(keep, &.{ b.o.tools.zig, "lib" }), .fixed = try std.mem.concat(keep, S, &.{ &.{b.o.source}, b.o.reads }), .out = b.o.out };
+        const finder = &b.finder.?;
+        const header = try finder.need(a, cwd, command[3..]) orelse return null;
+        const asked = apple_sdk.asked(finder.sdk);
+        for (b.asked.items) |old| {
+            if (std.meta.eql(old, asked)) break;
+        } else {
+            try b.asked.append(keep, asked);
+            if (b.o.probes) |records| if (finder.sdk) |sdk| try records.named(a, asked, sdk.version, sdk.build);
+        }
+        why.* = header;
+        return finder.sdk orelse error.MissingAppleSdk;
     }
 
     fn probed(b: *Broker, a: A, name: S, r: native_tool.Request, why: *S) !S {
@@ -237,13 +285,15 @@ pub const Broker = struct {
         return "1";
     }
 
-    pub fn run(b: *Broker, a: A, cwd: S, command: []const S) !std.process.RunResult {
+    /// `more`: what only this command reads.
+    pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !std.process.RunResult {
         const zig = try join(a, &.{ b.o.tools.zig, "zig" });
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
         var args: std.ArrayList(S) = .empty;
         try args.appendSlice(a, &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
         try args.appendSlice(a, b.o.reads);
+        try args.appendSlice(a, more);
         for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "ZIG_LIB_DIR" }, [_]S{ store, store, store, lib }) |name, value| {
             try args.append(a, try std.mem.concat(a, u8, &.{ name, "=", value }));
         }
@@ -279,14 +329,16 @@ const Fixture = struct {
     runner: host.Runner,
     count: usize = 0,
     secret: S,
+    zig: S,
 
     fn init(f: *Fixture, tool: S) !void {
         if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
         const root = testing.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
-        f.* = .{ .arena = .init(testing.allocator), .root = root, .runner = undefined, .secret = undefined };
+        f.* = .{ .arena = .init(testing.allocator), .root = root, .runner = undefined, .secret = undefined, .zig = undefined };
         const a = f.arena.allocator();
         f.secret = try join(a, &.{ root, "secret" });
         const zig = if (tool.len != 0) try join(a, &.{ root, tool }) else std.fs.path.dirname(testing.environ.getPosix("BLAZE_HOST_ZIG").?).?;
+        f.zig = try join(a, &.{ zig, "zig" });
         f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .tools = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
     }
 
@@ -297,10 +349,30 @@ const Fixture = struct {
         return path;
     }
 
-    fn script(f: *Fixture, case: S) !struct { S, @typeInfo(@typeInfo(@TypeOf(host.Runner.run)).@"fn".return_type.?).error_union.payload } {
+    const Ran = struct { S, @typeInfo(@typeInfo(@TypeOf(host.Runner.run)).@"fn".return_type.?).error_union.payload };
+
+    /// With programs already in OUT_DIR: a script might be refused the mode, and then their start would show nothing.
+    fn child(f: *Fixture, case: S) !Ran {
         const a = f.arena.allocator();
         const dir = try f.out(case);
-        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = f.runner.program.?.tools.?.shims }, .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, dir) }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = try join(a, &.{ f.runner.program.?.tools.?.zig, "zig" }) } };
+        for ([_]struct { S, std.posix.mode_t }{ .{ "plain", 0o755 }, .{ "setuid", 0o4755 }, .{ "setgid", 0o2755 } }) |file| {
+            const path = try join(a, &.{ dir, file[0] });
+            try Dir.cwd().copyFile(try join(a, &.{ f.root, "tool_fixture" }), Dir.cwd(), path, testing.io, .{});
+            try testing.expectEqual(0, std.c.chmod(try a.dupeSentinel(u8, path, 0), file[1]));
+            const info = try Dir.cwd().statFile(testing.io, path, .{});
+            // The system drops the bit without an error where the group of the directory is not one of the user's.
+            try testing.expectEqual(file[1], info.permissions.toMode() & 0o7777);
+        }
+        return f.in(dir, try std.mem.concat(a, u8, &.{ "child-", case }));
+    }
+
+    fn script(f: *Fixture, case: S) !Ran {
+        return f.in(try f.out(case), case);
+    }
+
+    fn in(f: *Fixture, dir: S, case: S) !Ran {
+        const a = f.arena.allocator();
+        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = try join(a, &.{ f.root, "shims" }) }, .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, dir) }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = f.zig } };
         const result = try f.runner.run(a, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, &env);
         try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ dir, ".tools" }), .{}));
         return .{ dir, result };
@@ -340,6 +412,38 @@ test "rust.host a confined script compiles C, twice with the same bytes" {
     try testing.expect(try it.next(testing.io) == null);
 }
 
+test "rust.host only the C compiler reads the Apple SDK, and nothing beside it" {
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const sdk = try apple_sdk.installed(a, testing.io) orelse return error.SkipZigTest;
+    _ = try f.script("flags");
+    try testing.expect(!apple_sdk.among(f.runner.asked));
+    _, const compiled = f.script("sdk") catch |err| {
+        std.debug.print("{s}\n", .{f.runner.diagnostic});
+        return err;
+    };
+    try testing.expectEqualStrings("cc=0\n", compiled.stdout);
+    try testing.expectEqualDeep(&[_]probes.Asked{apple_sdk.asked(sdk)}, f.runner.asked);
+    const settings = try join(a, &.{ sdk.dir, "SDKSettings.json" });
+
+    const beside = try join(a, &.{ std.fs.path.dirname(std.fs.path.dirname(sdk.dir).?).?, "usr/bin/clang" });
+    try Dir.cwd().access(testing.io, beside, .{});
+    f.secret = settings;
+    try testing.expectEqualStrings("read 1\n", (try f.script("read"))[1].stdout);
+    var h: Fixture = undefined;
+    try h.init("hostile");
+    defer h.arena.deinit();
+    const src = try join(a, &.{ f.root, "csrc" });
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = h.runner.program.?.tools.?, .source = src, .out = try f.out("sdk"), .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    defer b.deinit();
+    for ([_]struct { S, S, S }{ .{ "read", settings, "0" }, .{ "read", beside, "1" }, .{ "exec", beside, "1" }, .{ "write", settings, "1" } }) |case| {
+        const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{sdk.dir});
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
+    }
+}
+
 test "rust.host a supervisor that is stopped stops its script" {
     // A process has no signals there.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -370,6 +474,7 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "outside", error.NativeOutputOutsideOutDir, "t.o" },
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
+        .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -l" },
         .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
         .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {
@@ -378,6 +483,62 @@ test "rust.host a refused command or a limit fails the script by name" {
         try testing.expect(std.mem.find(u8, f.runner.diagnostic, case[2]) != null);
         try testing.expect(std.mem.find(u8, f.runner.diagnostic, "SECRET") == null);
     }
+}
+
+test "rust.host a script runs a configure script that starts what it compiled, and make" {
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    const dir, const result = f.script("base") catch |err| {
+        std.debug.print("{s}\n", .{f.runner.diagnostic});
+        return err;
+    };
+    try testing.expectEqualStrings("unknown 1\ncompiler works\nsize 8\n8\ne.o: e.c\nno input\nmade f\nsh=0\nran a b\nspawn 0\nran c\n", result.stdout);
+    const a = f.arena.allocator();
+    try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try join(a, &.{ dir, "..", try std.mem.concat(a, u8, &.{ std.fs.path.basename(dir), ".log" }) }), .{}));
+    try testing.expectEqualStrings("#define SIZE 8\n", try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "config.h" }), a, .limited(64)));
+}
+
+test "rust.host a script starts programs below its OUT_DIR, which have its confinement and its limits" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init("hostile");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const io = testing.io;
+    // "1" is the sandbox's refusal. `plain` shows that only the mode is what stops the two after it.
+    for ([_][2]S{
+        .{ "plain", "plain 0" },     .{ "setuid", "setuid 1" },     .{ "setgid", "setgid 1" },
+        .{ "symlink", "symlink 1" }, .{ "hardlink", "hardlink 1" }, .{ "dots", "dots 1" },
+        .{ "script", "script 1" },   .{ "write-out", "write 0" },   .{ "become", "write 0" },
+        .{ "connect", "connect 1" }, .{ "read", "read 1" },         .{ "write", "write 1" },
+        .{ "exec", "exec 1" },
+    }) |case| {
+        const result = try f.child(case[0]);
+        errdefer std.debug.print("child {s}: {s}\n", .{ case[0], result[1].stdout });
+        try testing.expectEqualStrings(case[1], std.mem.trimEnd(u8, result[1].stdout, "\n"));
+    }
+
+    const dir, _ = try f.child("leave");
+    const text = try Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32));
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+
+    try testing.expectError(error.HostProcessesExceeded, f.child("swarm"));
+    // Four processes, each below the limit that they exceed together.
+    var small = host.Limits.program;
+    small.memory = 256 << 20;
+    f.runner.limits = small;
+    try testing.expectError(error.HostMemoryExceeded, f.child("grow"));
+    small = host.Limits.program;
+    small.cpu = 1;
+    f.runner.limits = small;
+    try testing.expectError(error.HostTimeExceeded, f.child("burn"));
+    f.runner.limits = null;
+
+    // As proc macros run.
+    f.runner.program.?.tools = null;
+    try testing.expectEqualStrings("become 1\n", (try f.child("become"))[1].stdout);
 }
 
 test "rust.host neither a script nor its tool reaches past its grants" {
@@ -407,9 +568,9 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         .{ "write", inside, "0" },
         .{ "read", inside, "0" },
     }) |case| {
-        const ran = try b.run(a, src, &.{ case[0], case[1] });
+        const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{});
         errdefer std.debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
         try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
-    try testing.expectError(error.HostProcessesExceeded, host.Runner.ended((try b.run(a, src, &.{"forks"})).term));
+    try testing.expectError(error.HostProcessesExceeded, host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term));
 }

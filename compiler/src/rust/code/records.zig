@@ -1,5 +1,6 @@
 const enums = @import("enums.zig");
 const std = @import("std");
+const reads = @import("../types/reads.zig");
 const interchangeable = @import("../types/relate.zig").interchangeable;
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
@@ -33,6 +34,7 @@ pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
 /// Each record is written once and stays where it is.
 pub const Table = struct {
     at: IdMap(ty.Ty, *const Record) = .empty,
+    origins: reads.Origins(ty.Ty) = .{},
 
     pub const empty: Table = .{};
     /// Pointers that work, by how wide they are.
@@ -161,7 +163,7 @@ pub const Record = struct {
         if (adt.variants.len != 1) return error.InvalidRecord;
         const ids = adt.variants[0].fields;
         const fields = try cache.arena.alloc(ty.Ty, ids.len);
-        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
+        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").forCode(ts, try cache.fieldType(id, a.args));
         var info = try cache.get(t);
         const overlay = adt.kind == .union_;
         // Neither layout lists offsets, and in both every field is at zero.
@@ -195,17 +197,27 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty
 fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !void {
     const ts: ty.Types = cache.types;
     const t = ts.bare(whole);
+    const r = reads.from(cache.items);
     switch (ts.get(t)) {
         inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
         inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
-            if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .coroutine_closure and tag != .tuple) or table.contains(t)) return;
+            if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .coroutine_closure and tag != .tuple)) return;
+            if (table.contains(t)) return table.origins.met(r, t);
+            if (r) |x| x.open();
+            defer table.origins.close(r, t);
+            if (table.contains(p.ty)) table.origins.met(r, p.ty);
             const known = if (table.get(p.ty)) |pointee| if (pointee.refused == null) pointee.info.metadata else null else null;
             const metadata = if (known) |m| m else cache.metadata(p.ty);
             return if (metadata) |m| table.at.put(gpa, t, &Table.pointers[@backingInt(m)]) else |err| table.put(gpa, t, try failed(cache, err));
         },
         .adt, .closure, .coroutine, .coroutine_closure, .tuple => {
-            if (t == ty.Ty.unit or table.contains(t)) return;
+            if (t == ty.Ty.unit) return;
+            if (table.contains(t)) return table.origins.met(r, t);
+            if (r) |x| x.open();
+            defer if (r) |x| x.touch(x.close());
+            // A field can lead back to it.
+            table.origins.made(r, t);
             const rec = Record.query(cache, t) catch |err| try failed(cache, err);
             try table.put(gpa, t, rec);
             for (rec.fields) |field| try inside(table, gpa, cache, field);

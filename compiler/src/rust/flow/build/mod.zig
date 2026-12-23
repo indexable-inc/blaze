@@ -628,7 +628,12 @@ const Builder = struct {
             .ref => |mut| {
                 const src = switch (value) {
                     .copy, .move => |src| src,
-                    .constant => return error.GapRefTemporary,
+                    // The binding's own temporary: what the pattern tested is no place.
+                    .constant => temporary: {
+                        const own = try s.temp(s.ts.field(s.t.local_ty[@backingInt(s.h.pats[i].bind.local)], .ref, .ty), o);
+                        try s.assign(own, .{ .use = value }, o);
+                        break :temporary own;
+                    },
                 };
                 s.region += 1;
                 try s.assign(.of(l), .{ .ref = .{ .kind = if (mut == .mut) .mutable else .shared, .region = @fromBackingInt(s.region), .place = src } }, o);
@@ -733,6 +738,7 @@ const Builder = struct {
     }
     /// `let _ = e`. What the value borrows must still be there.
     fn ignore(s: *Builder, p: hir.Pat, e: E) anyerror!void {
+        try adjust.extends(s, p, e);
         const mark = s.active.items.len;
         const o = s.h.expr_origins[@backingInt(e)];
         const value = try s.temp(s.result(e), o);
@@ -984,16 +990,12 @@ const Builder = struct {
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
                                 if (l.init.unwrap()) |init| {
                                     // `_` looks at a place without a read or a move.
-                                    const seen = s.adjustments(init).len == 0 and switch (s.h.exprs[@backingInt(init)]) {
-                                        .local, .field, .index => true,
-                                        .path => s.t.resolution[@backingInt(init)] == .local,
-                                        .unary => |u| u.op == .deref,
-                                        else => false,
-                                    };
-                                    if (seen) {
+                                    if (s.adjustments(init).len == 0 and adjust.named(s, init)) {
+                                        const held = s.active.items.len;
                                         const looked = try s.place(init);
                                         try s.ascribe(l.pat, looked, at);
                                         try s.emit(.{ .mention = looked }, at);
+                                        try s.end(held, at);
                                     } else {
                                         try s.ignore(l.pat, init);
                                     }
@@ -1097,7 +1099,6 @@ const Builder = struct {
                 if (array != .array) return error.GapNonCopyRepeat;
                 // Few enough elements that none is copied.
                 if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
-                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                     if (n == 0) {
                         const kept = s.active.items.len;
                         const value = try s.temp(s.result(v.value), o);
@@ -1105,6 +1106,8 @@ const Builder = struct {
                         try s.end(kept, o);
                     }
                     const one = if (n == 1) try s.operand(v.value) else null;
+                    // Taken here: the element may have put operands of its own there.
+                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                     if (one) |x| try s.operands.append(s.a, x);
                     return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
                 };

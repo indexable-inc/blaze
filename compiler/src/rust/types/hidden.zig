@@ -35,7 +35,7 @@ pub fn find(s: anytype, method: Def, def: Def, args: T) anyerror!?T {
 }
 
 pub fn output(ts: ty.Types, sig: T) !T {
-    const tys = ts.items(ts.field(try fold.eraseAll(ts, sig), .sig, .tys));
+    const tys = ts.items(ts.field(try fold.forCode(ts, sig), .sig, .tys));
     return tys[tys.len - 1].term();
 }
 
@@ -75,7 +75,7 @@ pub fn Walk(comptime Context: type) type {
                 const x = s.found.items[i];
                 if (x.def == def) return x.value;
                 for (try s.context.q.itemBounds(x.def)) |raw| {
-                    const bound = try fold.eraseAll(ts, raw);
+                    const bound = try fold.forCode(ts, raw);
                     if (ts.tag(bound) != .is_projection) continue;
                     const p = ts.get(bound).is_projection;
                     if (p.term.sort != .ty or !ts.flags(p.term.term()).has_alias) continue;

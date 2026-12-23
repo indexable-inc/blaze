@@ -35,7 +35,7 @@ pub const Root = struct {
     base: reuse.Base,
     written: splice.Written,
 };
-pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 3);
+pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
 /// So many bodies that differ from the image cost more than a new one.
 const most = 32;
 
@@ -66,7 +66,7 @@ pub const Program = struct {
         h.update(&sources.library);
         h.update(&p.key);
         h.update(dense.one(&lower.identity()));
-        const above: u64 = if (l.dependencies) |d| (d.image orelse return null).identity() else 0;
+        const above: [2]u64 = if (l.dependencies) |d| .{ (d.names orelse return null).identity(), (d.image orelse return null).identity() } else @splat(0);
         h.update(dense.one(&above));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
@@ -149,6 +149,12 @@ pub const Program = struct {
             }
         };
         if (texts.count() != 0 and found == 0) return error.NotSpliced;
+        var methods: std.ArrayList(@import("../rust/items/index.zig").New) = .empty;
+        for (added.items) |d| {
+            const row = db.crates[d.crate].row(d);
+            if (row.kind == .assoc_fn) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
+        }
+        const sought = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
             const row = compared.files.get(file.path).?;
@@ -164,7 +170,7 @@ pub const Program = struct {
         if (at != own.len) return error.InvalidCrateOrder;
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;
-        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items };
+        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items, .sought = sought };
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -190,18 +196,17 @@ pub const Program = struct {
         // They come from terms.
         for (fresh.index.shapes) |*shape| shape.store(0, .monotonic);
         fresh.indexed = true;
+        // So that a new method does not copy all.
+        fresh.index.ranges = try db.index.ranges.clone(a);
+        try fresh.index.ranges.ensureUnusedCapacity(a, 2 * most);
         // An edited closure stands elsewhere, and growing copies all.
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const list = try a.alloc(File, p.witness.files.count());
         for (list, p.witness.files.keys(), p.witness.files.values()) |*to, file, is| to.* = .{ .path = file, .is = is };
-        const dir = try place.open();
-        defer dir.close(place.io);
-        var buf: Place.Name = .{};
         const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base, .written = try .of(a, own) };
         var strange: ?anyerror = null;
-        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.image.?.memory else &.{} };
-        _ = try Image.save(library_image.Above{ .bodies = true }, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
-        try @import("image_room.zig").trim(backing, place.io, dir, place.name(&buf), place.owner);
+        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{}, if (l.dependencies) |d| d.image.?.memory else &.{} };
+        _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
     }
 };
 
@@ -287,7 +292,7 @@ const Rig = struct {
         const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ rig.root, "home" }), dir, .{}, "");
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, rig.lanes);
         defer l.close();
-        var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
+        var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
         const app = try std.fs.path.join(mem, &.{ rig.root, "app" });
         var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
         const ready: project.Ready = try .of(mem, &cache, null, options);
@@ -310,7 +315,7 @@ const Rig = struct {
         // Each can wait for an answer of another.
         try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
         const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key } else null;
-        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow);
+        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow, null);
         var out: std.Io.Writer.Allocating = .init(a);
         try @import("report.zig").write(mem, &out.writer, rig.root, "app", report);
         const bodies = db.memo.bodies.load(.monotonic);
@@ -374,6 +379,39 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
     try compareSteps(&steps);
 }
 
+test "rust.reuse a check says the same when the names of the dependencies cannot be written" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    // So that the next check looks for what was edited since.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn f()->i32 {dep::one()}" });
+    for (0..3) |_| try t.expect(!(try rig.check(a, true)).faults);
+    var home = try tmp.dir.openDir(t.io, "home", .{ .iterate = true });
+    defer home.close(t.io);
+    var file: ?S = null;
+    var walker = try home.walk(a);
+    while (try walker.next(t.io)) |entry| if (std.mem.endsWith(u8, entry.path, ".below")) {
+        file = try a.dupe(u8, entry.path);
+    };
+    // No file can go where a directory is.
+    try home.deleteFile(t.io, file orelse return error.NoNames);
+    try home.createDirPath(t.io, file.?);
+    for ([_]S{ "pub fn f()->i32 {dep::two()}", "pub fn f()->i32 {true}", "pub fn f()->i32 {dep::one()} pub fn g() {}" }) |text| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
+        const whole = try rig.check(a, false);
+        const kept_ = try rig.check(a, true);
+        try t.expectEqualStrings(whole.text, kept_.text);
+        try t.expectEqual(null, kept_.edited);
+    }
+}
+
 test "rust.reuse a check of new functions in the image of a program says the same as one from nothing" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const head = "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} }\npub fn first(x:i32)->i32 {";
@@ -411,6 +449,20 @@ test "rust.reuse a check of new functions in the image of a program says the sam
         .{ .lib = lib ++ " pub fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {let _y=more();}", .edited = null },
     };
     try compareSteps(&steps);
+    // In an impl, with what is around it, called through a pointer and before an impl of a trait.
+    const own = "mod part; pub struct One<T>(pub T); impl<T> One<T> { pub const N:i32=1; pub fn get(&self)->i32 {1}";
+    const rest = " } pub trait Of { fn of(&self)->i32; fn or(&self)->i32 {1} } impl<T> Of for One<T> { fn of(&self)->i32 {1} } macro_rules! late { ()=>{2} } pub struct Two; impl Two { fn two(self)->i32 {";
+    try compareSteps(&.{
+        .{ .lib = own ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{ .lib = own ++ rest ++ "One(1).get()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{ .lib = own ++ " fn more(self)->T {self.0}" ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
+        .{ .lib = own ++ " pub fn more<'q>(&'q self)->&'q T where T:Of {let k=|| &self.0; k()}" ++ rest ++ "Self::later()+*One(1).more()} fn later()->i32 {late!()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {One(One(3)).more().get()}", .edited = 4 },
+        .{ .lib = own ++ " fn more(&self)->Self {Self(self.0)}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.more().get()}", .edited = 3 },
+        .{ .lib = own ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 1 },
+        .{ .lib = own ++ " fn more(&self)->i32 {2} fn more(&self)->i32 {2}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 3 },
+        // A method of a trait has the name, and the new one hides it.
+        .{ .lib = own ++ " pub fn or(&self)->i32 {2}" ++ rest ++ "One(1).or()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+    });
     // Before and after items that are not there for this system, and before and after a macro and a call.
     const off = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } none!{} ";
     try compareSteps(&.{

@@ -59,6 +59,8 @@ pub const Options = struct {
     name: Str,
     id: ids.Crate,
     read: modules.Read,
+    /// The text of `file`, when nobody shall read it.
+    source: ?Str = null,
     edition: ids.Edition,
     /// It is to run, so it needs a `main`.
     program: bool = false,
@@ -73,6 +75,9 @@ pub const Options = struct {
     queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
+    /// Unpacked from a registry's archive. A program can hold a package under test and the published copy of the same
+    /// version, which a dev-dependency needs, and their types differ.
+    published: bool = false,
     outputs: []const Proc = &.{},
     /// The system libraries that its build script wanted and that are not here: the crate can be checked, not linked.
     without: []const Str = &.{},
@@ -195,7 +200,7 @@ pub const Crate = struct {
     /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
     reader: @import("builtin/scope.zig").Reader = .items,
     current: Snapshot = .{},
-    /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block.
+    /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block and of each impl.
     /// Only for a crate that `options.again` keeps.
     stops: Map(Place, Snapshot) = .empty,
     ends: Map(Def, Snapshot) = .empty,
@@ -226,22 +231,29 @@ pub const Crate = struct {
         return error.NoSource;
     }
 
+    /// Makes what `other` declares readable, and its impls count here.
     pub fn borrow(c: *Crate, other: *const Crate) !void {
+        try c.know(other);
+        if (other.procedural) return;
+        for (other.loaded.items, 0..) |yes, i| c.loaded.items[i] = c.loaded.items[i] or yes;
+        c.loaded.items[@backingInt(other.options.id)] = true;
+    }
+
+    /// As for rustc, a dependency counts only once a path names it: a test sees no impl of a dev-dependency that
+    /// only another test uses.
+    fn know(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         const id = @backingInt(other.options.id);
         if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
             if (prev != other) return error.InvalidDependency;
-            // What a macro crate used first can be a dependency of its own.
-            if (c.loaded.items[id] or other.procedural) return;
+            return;
         };
         const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
         try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
         try c.loaded.appendNTimes(c.a, false, len - c.loaded.items.len);
         c.foreign.items[id] = other;
-        c.loaded.items[id] = !other.procedural;
-        for (other.foreign.items, 0..) |x, i| if (x) |crate| {
-            c.foreign.items[i] = crate;
-            if (!other.procedural and other.loaded.items[i]) c.loaded.items[i] = true;
+        for (other.foreign.items, c.foreign.items[0..other.foreign.items.len]) |x, *to| if (x) |crate| {
+            to.* = crate;
         };
         try c.table.borrow(&other.table);
     }
@@ -266,7 +278,7 @@ pub const Crate = struct {
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
         if (name == c.table.self_kw) return c.table.root;
-        if (c.table.externs.get(name)) |root| return root;
+        if (try c.table.@"extern"(name)) |root| return root;
         for (c.options.libraries) |lib| {
             if (lib.column(lib.table.root, .name) != name) continue;
             try c.borrow(lib);
@@ -656,7 +668,8 @@ pub const Crate = struct {
         const marked = std.fmt.bufPrint(&buf, "{s} {d}", .{ word, @backingInt(ctx) }) catch return c.intern(try std.fmt.allocPrint(c.a, "{s} {d}", .{ word, @backingInt(ctx) }));
         return c.intern(marked);
     }
-    pub fn resolvePath(c: *Crate, owner: Def, p: Place, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
+    /// `begin` is what `start` says, or `useStart` where the path stands as one in a `use` does.
+    pub fn resolvePath(c: *Crate, owner: Def, p: Place, begin: imports.Start, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
         try c.owners.put(c.work, p, c.ast(p.buffer).len(), owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
@@ -666,7 +679,6 @@ pub const Crate = struct {
         if (q.qself != .none and q.trait_len == 0) {
             return .{ .res = .{ .qualified = .{ .buffer = p.buffer, .node = q.qself } }, .unresolved = q.segments.len };
         }
-        const begin = c.start(p);
         const global = begin != .scope;
         var scope_id = c.scope(owner);
         const tok = t.token(t.list(q.segments)[0]);
@@ -862,6 +874,8 @@ pub const Crate = struct {
             _ = lexical.reset(.retain_capacity);
         }
         try c.table.finish();
+        var named = c.table.named.keyIterator();
+        while (named.next()) |root| if (root.owner() != c.options.id) try c.borrow(c.home(root.*));
         for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
         try c.issues.appendSlice(c.a, c.table.faults.items);
         c.ranges = try c.a.alloc(Slice, c.rows.len);
@@ -927,17 +941,18 @@ pub fn build(a: A, o: Options) !Crate {
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
-        try c.borrow(other);
+        try c.know(other);
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     defer files.over.store(true, .monotonic);
-    const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
+    const first = try files_mod.parse(a, c.scratch, o.symbols, o.source orelse try o.read(a, o.file), o.edition);
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
     // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
     const on = try attrs_mod.read(&c, p, node.attrs);
+    if (on == null) try c.inactive.put(a, p, {});
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
@@ -1218,6 +1233,7 @@ test "rust.names a path begins where the edition of the macro that wrote it says
             \\#[macro_export] macro_rules! use_dep { () => { mod ud { use m::X; fn f(_: X) {} } } }
             \\#[macro_export] macro_rules! use_own { () => { mod uo { use Own; fn f(_: Own) {} } } }
             \\#[macro_export] macro_rules! near { () => { mod n { mod k { pub struct N; } use k::N; fn f(_: N) {} } } }
+            \\#[macro_export] macro_rules! own_in { () => { mod v { pub mod w { pub(in inner::v) struct N; } fn f(_: w::N) {} } } }
             ;
         }
     };
@@ -1228,6 +1244,7 @@ test "rust.names a path begins where the edition of the macro that wrote it says
         .{ "own", .{ .neither = false, .caller = false, .macro = true, .both = true } },
         .{ "use_dep", .{ .neither = true, .caller = true, .macro = true, .both = false } },
         .{ "use_own", .{ .neither = false, .caller = false, .macro = true, .both = true } },
+        .{ "own_in", .{ .neither = false, .caller = false, .macro = true, .both = true } },
         .{ "near", .{ .neither = true, .caller = true, .macro = false, .both = false } },
     }) |row| inline for (comptime std.enums.values(Old)) |old| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1264,6 +1281,36 @@ test "rust.names a printed path replaces only the directory it stands for" {
     const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
     defer t.allocator.free(own);
     try t.expectEqualStrings("src/main.rs", own);
+}
+
+test "rust.names file!() is the printed path wherever it stands, and an include starts at the real one" {
+    const t = std.testing;
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "/a/app/src/text")) return "included";
+            if (!std.mem.eql(u8, file, "/a/app/src/lib.rs")) return error.FileNotFound;
+            return
+            \\#[rustc_builtin_macro] pub macro file(){}
+            \\#[rustc_builtin_macro] pub macro concat($($t:tt)*){}
+            \\#[rustc_builtin_macro] pub macro include_str($t:tt){}
+            \\const A:&str=file!(); const B:&str=concat!("<",file!()); const C:&str=concat!("<",include_str!("text"));
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "/a/app/src/lib.rs", .printed = .{ .dir = "/a/app", .as = "" }, .read = fixture.read, .edition = .rust2021 });
+    try t.expectEqual(0, c.faults().len);
+    for ([_]Str{ "\"src/lib.rs\"", "\"<src/lib.rs\"", "\"<included\"" }) |want| {
+        for (0..c.sources().len) |i| {
+            const v = c.view(@fromBackingInt(@as(u32, @intCast(i))));
+            if (v.tokens.tags.len == 2 and std.mem.eql(u8, v.word(0), want)) break;
+        } else return error.TestExpectedEqual;
+    }
 }
 
 test "rust.names an unresolved path names the segment that is not there, and an unstable module of another crate" {

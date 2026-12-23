@@ -12,7 +12,13 @@ const T = ty.Ty;
 pub fn find(queue: anytype, method: Def, def: Def, args: T) anyerror!T {
     const ts = queue.ts;
     const key = try ts.make(.{ .alias = .{ .kind = .opaque_, .def = def, .args = args } });
-    if (queue.hidden.get(key)) |known| return known;
+    const r = queue.q.reads;
+    if (queue.hidden.get(key)) |known| {
+        queue.origins.hidden.met(r, key);
+        return known;
+    }
+    if (r) |x| x.open();
+    defer queue.origins.hidden.close(r, key);
     const own = try query.front(queue.q, ts, method, args);
     var infer = solving.infer.Table.codegen(queue.scratch, ts);
     defer infer.deinit();

@@ -1,5 +1,5 @@
 //! The instruction behind each of LLVM's intrinsics for this processor, as text for the assembler.
-//! AVX-512 is in `vendor_texts.txt`, which `tools/vendor-texts.py` writes from what LLVM makes of each declaration.
+//! AVX-512 is in `vendor_texts.txt`, which `dev vendor texts` writes from what LLVM makes of each declaration.
 //! What nothing covers is unknown here, which the caller reports by name: AMX, Key Locker and XOP.
 const std = @import("std");
 const vendor = @import("../vendor.zig");
@@ -406,7 +406,7 @@ const rows = same(.tied, 0, &.{
     .{ .id = "xsetbv", .name = "xsetbv", .in = &.{ "ecx", "edx", "eax" } },
 };
 
-// Each line is a declaration of the library: `tools/vendor-cases.py` writes the file.
+// Each line is a declaration of the library: `dev vendor cases` writes the file.
 test "codegen.x86_64.vendor makes code for what the library declares" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

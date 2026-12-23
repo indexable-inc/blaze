@@ -101,7 +101,7 @@ pub const Checked = union(enum) {
             // A stored answer is read by many and changed only here.
             const k: *Kept = @constCast(kept);
             const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
-            if (before == Readers.bit(reader)) k.free(passing.a);
+            if (before == Readers.bit(reader)) k.free(passing.until.readers.a);
         }
 
         fn free(k: *Kept, a: A) void {
@@ -248,7 +248,7 @@ pub fn dismiss(db: *CrateDatabase) void {
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     // Who keeps what a check read has to run it.
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .checked)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
         for (found.expects) |x| try q.expectOf(d, x.def, x.ty);
         const out = try q.a.create(Checked);
         out.* = .{ .body = found };
@@ -275,7 +275,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, if (q.db.passing) |p| p.a else q.a, room.arena.allocator(), ts, b);
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d) else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
@@ -309,7 +309,8 @@ fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
         .judge = judged,
         .graph = true,
-        .graph_in_const = twice(q, d),
+        // The first graph takes this back where one serves both: whether it does is not asked for each body.
+        .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
         .closures = b.t.closures.len != 0,
         .suspended = for (b.t.closures) |cl| {
             if (cl.coroutine != null or cl.task.len != 0) break true;
@@ -333,18 +334,12 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
     return if (known.* == .body and known.body.from == null) &known.body else null;
 }
 
-/// Frees the bodies that some reader never came for. Nobody asks `db` any more.
-pub fn empty(db: *CrateDatabase) void {
-    const passing = db.passing orelse return;
-    for (0..db.memo.rows) |row| if (held(db, row)) |kept| kept.free(passing.a);
-}
-
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
     const home = q.db.crates[d.crate];
     q.whole(d);
     const h = try a.create(hir.Body);
     h.* = try lower(a, home, d, home.symbols);
-    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, home.options.edition, solved) };
+    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, solved) };
 }
 
 fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {

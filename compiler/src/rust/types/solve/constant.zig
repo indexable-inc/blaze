@@ -6,6 +6,7 @@ const Def = @import("../../ids.zig").Def;
 const Error = @import("../query.zig").Error;
 const cache = @import("../cache.zig");
 const Answer = @import("../query.zig").Answer;
+const asked = @import("../asked.zig");
 
 /// Null while the value depends on a parameter or an inference variable.
 pub fn value(q: anytype, term: ty.Term, ts: ty.Types) !?ty.Term {
@@ -16,12 +17,22 @@ pub fn value(q: anytype, term: ty.Term, ts: ty.Types) !?ty.Term {
     const chosen = q.kind(v.def) == .assoc_const and parent != null and q.kind(parent.?) == .trait;
     // Most constants need none of the arguments in scope. One answer then
     // serves every use, also where the arguments are still open.
-    if (!chosen) if (try settle(q, v.def, try written(q, v.def))) |t| return t;
+    if (!chosen) {
+        const answer = try written(q, v.def);
+        try note(q, .written, v.def, .no_args, answer);
+        if (try settle(q, v.def, answer)) |t| return t;
+    }
     if (v.args == ty.Term.no_args) return null;
     const args = try fold.erase(ts, v.args);
     const f = ts.flags(args);
     if (f.has_infer or f.has_param or f.has_placeholder or f.has_err) return null;
-    return settle(q, v.def, try above.constant(q, v.def, args));
+    const answer = try above.constant(q, v.def, args);
+    try note(q, .applied, v.def, args, answer);
+    return settle(q, v.def, answer);
+}
+
+fn note(q: anytype, what: asked.Ask.What, d: Def, args: ty.Term, answer: Answer) !void {
+    if (asked.Ask.constant(what, d, args, answer)) |x| try asked.Asked.note(q.db, x);
 }
 
 fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {

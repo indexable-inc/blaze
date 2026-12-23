@@ -18,7 +18,7 @@ const records = @import("records.zig");
 const abi = @import("abi.zig");
 const Shape = @import("../types/select.zig").Shape;
 const A = std.mem.Allocator;
-const Key = struct { source: ty.Ty, interface: ty.Ty };
+pub const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct {
     interface: ty.Ty,
     index: u32,
@@ -145,13 +145,13 @@ pub const Registry = struct {
         defer a.free(ids);
         for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
-            if (instance.symbol != null or instance.id >= functions or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
+            if (instance.symbol() != null or instance.id >= functions or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
             const sig = ts.get(instance.signature).sig;
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
             if (sig.flags.variadic or sig.abi != .empty or types.len < 2) return error.InvalidVtableSignature;
             const m = self.methods.get(slot) orelse return error.GapVtableMethod;
-            if (m.location and !instance.location) return error.InvalidVtable;
+            if (m.location and !instance.location()) return error.InvalidVtable;
             id.* = if (m.location) instance.id else try instance.pointer();
         }
         for (slots, 0..) |name, index| {
@@ -314,8 +314,8 @@ pub const Loaded = struct {
         return found;
     }
     pub fn of(self: *const Loaded, meta: mem.Pointer) !View {
-        if (meta.offset != 0) return error.InvalidVtable;
-        return self.tables.get(meta.id) orelse error.InvalidVtable;
+        if (meta.offset != 0) return error.NotAVtable;
+        return self.tables.get(meta.id) orelse error.NotAVtable;
     }
     fn select(self: *Loaded, ts: ty.Types, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
         const v = try self.of(meta);

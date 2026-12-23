@@ -1,10 +1,12 @@
-//! The published packages below a package, with their names and all that was found out about them, in one file that the
-//! next check maps. It lies above the library: its terms and symbols are those of the library's image, which has to be
-//! one of the same row (`library_image.Root.row`). Nothing above can change an answer here, because the answers are
+//! The published packages below a package, with their names and all that was found out about them, in two files that the
+//! next check maps. As for the library, the names have an image of their own, on which the answers lie. Both lie above the
+//! library: their terms and symbols are those of the library's image, which has to be one of the same row
+//! (`library_image.Root.row`). Nothing above can change an answer here, because the answers are
 //! computed by a database that does not know what is above.
 //! Only published packages: their unpacked sources never change, so their directory stands for them.
 const std = @import("std");
 const heap_image = @import("../store/heap_image.zig");
+const dense = @import("../store/dense.zig");
 const session = @import("../rust/session.zig");
 const library_names = @import("library_names.zig");
 const library_image = @import("library_image.zig");
@@ -24,20 +26,32 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Hash = std.crypto.hash.Blake3;
 
+/// The names of these crates, which are written as soon as they are read. The memory that reading takes is gone then.
+const Names = struct {
+    crates: []const *const Crate,
+    /// The last number in the row of the library that has their symbols.
+    on: u64,
+    /// `verdicts.content` of each.
+    contents: []const verdicts.Key,
+};
+pub const NamesImage = heap_image.Image(Names, sources.names_errors || library_names.usual_errors, 2);
+
+/// All that was found out about them, on their names.
 pub const Root = struct {
     global: *Global,
     db: *session.Database,
-    /// The last number in the row of the library that it lies on.
+    /// As in `Names`, for terms.
     on: u64,
-    /// `verdicts.content` of each crate above the library.
-    contents: []const verdicts.Key,
 };
-pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 2);
+pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 3);
 
 pub const Dependencies = struct {
     db: *session.Database,
-    place: Place,
-    image: ?Image,
+    /// Of the names.
+    below: Place,
+    /// Null where the crates are in `Library.strays`.
+    names: ?NamesImage,
+    image: ?Image = null,
     /// Why there is an image, and it was not used.
     refused: ?anyerror = null,
     /// False where a later run can read more of a crate: a script or a macro is missing.
@@ -50,7 +64,7 @@ pub const Dependencies = struct {
 
     /// Gives `plan` the crates of its published packages and puts `front` on them. Null where there are none, or
     /// where one has an impl that nobody can place: the program that uses it reports that.
-    pub fn put(a: A, backing: A, l: *const Library, plan: *session.Plan, keys: []const session.Key, front: *session.Session, published: S, reader: files.Reader, pool: *WorkPool) !?Dependencies {
+    pub fn put(a: A, backing: A, l: *Library, plan: *session.Plan, keys: []const session.Key, front: *session.Session, published: S, reader: files.Reader, pool: *WorkPool) !?Dependencies {
         var place = l.place orelse return null;
         if (l.names == null) return null;
         const part = try a.alloc(bool, plan.units.len);
@@ -61,69 +75,154 @@ pub const Dependencies = struct {
             count += @intFromBool(in.*);
         }
         if (count == 0) return null;
-        place.kind = .dependencies;
+        place.kind = .below;
         place.key = key(place.key, plan, keys, part);
+        const team: Team = .{ .pool = pool };
         // An earlier package of this process had the same ones. Their address is taken, so no image opens again.
-        // Those that it built itself were in its own memory.
-        if (l.dependencies) |d| if (d.image != null and std.mem.eql(u8, &d.place.key, &place.key)) {
+        // Those that have no image were in its own memory.
+        if (l.dependencies) |d| if (d.names != null and std.mem.eql(u8, &d.below.key, &place.key)) {
             try give(d.db, a, l, plan, front, part);
             var again = d;
-            again.team = .{ .pool = pool };
+            again.team = team;
             return again;
         };
+        var out = (try read(a, backing, l, place, plan, front, reader, pool, part, count)) orelse return null;
+        errdefer out.close();
+        try give(out.db, a, l, plan, front, part);
+        // The keys need the crates that `plan` has by now.
+        out.bodies = try shelf(if (out.names != null) l.front.a else a, backing, l, plan, keys, part, out.contents, out.db, team);
+        return out;
+    }
+
+    /// All but `bodies`. Null where one has an impl that nobody can place.
+    fn read(a: A, backing: A, l: *Library, place: Place, plan: *session.Plan, front: *session.Session, reader: files.Reader, pool: *WorkPool, part: []const bool, count: usize) !?Dependencies {
         // An image lives as long as the library, and so does what it learns.
         const long = l.front.a;
+        const team: Team = .{ .pool = pool };
         const contents = try long.alloc(?verdicts.Key, part.len);
         @memset(contents, null);
-        var refused: ?anyerror = null;
-        if (load(long, backing, l, place, count) catch |err| none: {
-            refused = err;
+        var out: Dependencies = .{ .db = undefined, .below = place, .names = null, .whole = true, .contents = contents, .bodies = undefined, .team = team };
+        const first = l.front.crates.items.len;
+        out.names = place.map(NamesImage, long) catch |err| none: {
+            out.refused = err;
             break :none null;
-        }) |image| {
-            var at: usize = 0;
-            for (part, contents) |in, *content| if (in) {
-                content.* = image.root.contents[at];
-                at += 1;
+        };
+        if (out.names) |x| if (l.image == null or std.mem.findScalar(u64, l.image.?.root.row, x.root.on) == null) {
+            x.close();
+            out.names = null;
+        };
+        errdefer out.close();
+        const lanes: u32 = @intCast(pool.threadCount());
+        var crates: []const *const Crate = undefined;
+        if (out.names == null) {
+            try l.strays.ensureUnusedCapacity(long, 1);
+            const memory = try backing.create(std.heap.ArenaAllocator);
+            memory.* = .init(backing);
+            // A package that is gone may have had them, so only the library knows when nobody reads them.
+            l.strays.appendAssumeCapacity(memory);
+            var made = front.*;
+            made.a = memory.allocator();
+            made.crates = try front.crates.clone(made.a);
+            made.lane = .init(backing);
+            defer made.lane.deinit();
+            try files.some(plan, &made, reader, pool, part);
+            made.lane.release();
+            crates = made.crates.items[first..];
+            const Hashing = struct {
+                crates: []const *const Crate,
+                out: []verdicts.Key,
+                fn one(s: @This(), _: usize, i: usize) void {
+                    s.out[i] = verdicts.content(s.crates[i]);
+                }
             };
-            const team: Team = .{ .pool = pool };
-            const db = image.root.db;
-            try give(db, a, l, plan, front, part);
-            // The keys need the crates that `plan` has by now.
-            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents, .bodies = try shelf(long, backing, l, plan, keys, part, contents, db, team), .team = team };
+            const hashed = try made.a.alloc(verdicts.Key, crates.len);
+            team.each(crates.len, Hashing{ .crates = crates, .out = hashed }, Hashing.one);
+            spread(part, hashed, contents);
+            for (crates) |c| for (c.faults()) |f| {
+                if (f.code.state() == .gap) out.whole = false;
+            };
+            // An image with this address is in use by another library of this process.
+            if (out.refused) |err| if (err == error.ImageAddressTaken) {
+                out.whole = false;
+            };
+            if (out.whole) {
+                const root: Names = .{ .crates = crates, .on = l.upcoming(place.io), .contents = hashed };
+                if (place.swap(NamesImage, &l.strange, &.{l.names.?.memory}, long, backing, &root, 0)) |x| {
+                    out.names = x;
+                    memory.deinit();
+                    backing.destroy(l.strays.pop().?);
+                } else |err| {
+                    out.refused = out.refused orelse err;
+                    out.whole = false;
+                }
+            }
         }
-        try files.some(plan, front, reader, pool, part);
-        const db = try a.create(session.Database);
-        db.* = try front.queries(@intCast(pool.threadCount()));
-        db.shared = true;
+        if (out.names) |x| {
+            crates = x.root.crates;
+            spread(part, x.root.contents, contents);
+        }
+        std.debug.assert(crates.len == count);
+        if (out.names != null) out.image = out.load(long, backing, l) catch |err| none: {
+            out.refused = err;
+            break :none null;
+        };
+        if (out.image) |x| {
+            out.db = x.root.db;
+            return out;
+        }
         // What comes above has a database and terms of its own.
-        front.global = null;
-        var q = db.worker(a, 0);
+        var own = try l.program(if (out.names != null) long else a, backing);
+        defer own.lane.deinit();
+        try own.crates.appendSlice(own.a, crates);
+        const db = try own.a.create(session.Database);
+        db.* = try own.queries(lanes);
+        db.shared = true;
+        out.db = db;
+        var q = db.worker(own.a, 0);
         q.query_scratch = backing;
         defer stored.release(&q);
-        q.buildIndex() catch |err| switch (err) {
-            error.Reported, error.Cycle => return null,
+        const placed = if (q.buildIndex()) |_| q.faults.items.len == 0 else |err| switch (err) {
+            error.Reported, error.Cycle => false,
             else => return err,
         };
-        if (q.faults.items.len != 0) return null;
-        front.base = db;
-        const Hashing = struct {
-            built: []const ?*const Crate,
-            out: []?verdicts.Key,
-            fn one(s: @This(), _: usize, i: usize) void {
-                if (s.built[i]) |c| s.out[i] = verdicts.content(c);
-            }
+        if (placed) return out;
+        // The program has all crates in memory of its own then.
+        for (part, plan.built) |in, *built| if (in) {
+            built.* = null;
         };
-        (Team{ .pool = pool }).each(part.len, Hashing{ .built = plan.built, .out = contents }, Hashing.one);
-        var whole = true;
-        for (db.crates[l.db.?.crates.len..]) |c| for (c.faults()) |f| {
-            if (f.code.state() == .gap) whole = false;
+        stored.dismiss(db);
+        out.close();
+        return null;
+    }
+
+    /// `some` has one for each unit of `part`, in their order.
+    fn spread(part: []const bool, some: []const verdicts.Key, out: []?verdicts.Key) void {
+        var at: usize = 0;
+        for (part, out) |in, *to| if (in) {
+            to.* = some[at];
+            at += 1;
         };
-        // An image with this address is in use by another library of this process.
-        if (refused) |err| if (err == error.ImageAddressTaken) {
-            whole = false;
-        };
-        const team: Team = .{ .pool = pool };
-        return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole, .contents = contents, .bodies = try shelf(a, backing, l, plan, keys, part, contents, db, team), .team = team };
+        std.debug.assert(at == some.len);
+    }
+
+    /// Unmaps what it stands on.
+    pub fn close(d: *Dependencies) void {
+        if (d.image) |x| x.close();
+        if (d.names) |x| x.close();
+        d.image = null;
+        d.names = null;
+    }
+
+    /// Where the answers on `names` lie. They point into it, so its bytes are part of their key.
+    fn answers(d: *const Dependencies) Place {
+        var h = Hash.init(.{});
+        text(&h, "answers of dependencies 1");
+        h.update(&d.below.key);
+        h.update(dense.one(&d.names.?.identity()));
+        var p = d.below;
+        p.kind = .dependencies;
+        h.final(&p.key);
+        return p;
     }
 
     fn shelf(a: A, backing: A, l: *const Library, plan: *const session.Plan, keys: []const session.Key, part: []const bool, contents: []const ?verdicts.Key, db: *session.Database, team: Team) !Bodies {
@@ -137,7 +236,7 @@ pub const Dependencies = struct {
             at += 1;
         };
         std.debug.assert(at == own.len);
-        return .open(a, backing, place.io, place.home, db, first, place.key, own, team);
+        return .open(a, backing, place.io, place.home, db, first, place.key, own, team, null);
     }
 
     fn give(db: *session.Database, a: A, l: *const Library, plan: *session.Plan, front: *session.Session, part: []const bool) !void {
@@ -151,16 +250,15 @@ pub const Dependencies = struct {
         front.base = db;
     }
 
-    fn load(a: A, backing: A, l: *const Library, place: Place, count: usize) !?Image {
+    fn load(d: *const Dependencies, a: A, backing: A, l: *const Library) !?Image {
         const on = l.image orelse return null;
-        const image = try place.map(Image, a) orelse return null;
+        const image = try d.answers().map(Image, a) orelse return null;
         const root = image.root;
         if (std.mem.findScalar(u64, on.root.row, root.on) == null) {
             image.close();
             return null;
         }
         const lower = l.db.?;
-        std.debug.assert(root.db.crates.len == lower.crates.len + count);
         root.global.mount(on.root.global);
         root.db.base = lower;
         root.db.index.base = &lower.index;
@@ -176,37 +274,36 @@ pub const Dependencies = struct {
 
     /// Everything is checked. What code needs of it is read from the files from now on.
     pub fn settle(d: *const Dependencies, backing: A) !void {
-        if (d.whole) try d.pruned(backing, try d.bodies.settle(backing, d.team));
+        if (!d.whole) return;
+        _ = try d.bodies.settle(backing, d.team);
+        try d.pruned(backing);
     }
 
-    fn pruned(d: *const Dependencies, backing: A, written: Bodies.Kept) !void {
-        if (written.files != 0) try d.bodies.prune(backing, std.Io.Clock.real.now(d.place.io).nanoseconds, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
+    /// For the pauses of the check of a program on these. Null when nothing here can be written.
+    pub fn relief(d: *const Dependencies, a: A, backing: A) !?Bodies.Relief {
+        return if (d.whole) try .init(&d.bodies, a, backing, d.team) else null;
+    }
+
+    fn pruned(d: *const Dependencies, backing: A) !void {
+        if (d.bodies.past.written.files == 0) return;
+        d.bodies.past.written = .{};
+        const time = std.Io.Clock.real.now(d.below.io).nanoseconds;
+        _ = try Bodies.prune(d.below.io, d.bodies.dir, backing, time, time, try @import("../store/gc.zig").volume(d.below.io, d.bodies.dir), Bodies.room);
     }
 
     /// `row` is that of the library, whose image has all terms and symbols by now.
     pub fn save(d: *const Dependencies, l: *const Library, strange: *?anyerror, backing: A, row: []const u64) !void {
-        try d.pruned(backing, try d.bodies.keep(backing, d.team));
-        const dir = try d.place.open();
-        defer dir.close(d.place.io);
-        var buf: Place.Name = .{};
-        const contents = try backing.alloc(verdicts.Key, d.db.crates.len - l.db.?.crates.len);
-        defer backing.free(contents);
-        var at: usize = 0;
-        for (d.contents) |content| if (content) |c| {
-            contents[at] = c;
-            at += 1;
-        };
-        std.debug.assert(at == contents.len);
-        const root: Root = .{ .contents = contents, .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
-        _ = try Image.save(library_image.Above{ .bodies = false }, strange, &.{l.names.?.memory}, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
-        try @import("image_room.zig").trim(backing, d.place.io, dir, d.place.name(&buf), d.place.owner);
+        _ = try d.bodies.keep(backing, d.team);
+        try d.pruned(backing);
+        const root: Root = .{ .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
+        _ = try d.answers().save(Image, library_image.Above{ .bodies = false }, strange, &.{ l.names.?.memory, d.names.?.memory }, backing, &root, if (d.image) |x| x.memory.len else 0);
     }
 };
 
 /// Of everything that the crates which `part` marks are made from. What the library is made of is in its row.
 fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.Key, part: []const bool) heap_image.Key {
     var h = Hash.init(.{});
-    for ([_]S{ "dependencies 3", &sources.library, &names, std.mem.asBytes(&@import("../fast/shape.zig").all(&.{Root})), std.mem.asBytes(&library_image.shaped) }) |s| text(&h, s);
+    for ([_]S{ "dependencies 4", &sources.library, &names, std.mem.asBytes(&@import("../fast/shape.zig").all(&.{ Names, Root })), std.mem.asBytes(&library_image.shaped) }) |s| text(&h, s);
     for (keys, part) |*unit, in| if (in) text(&h, unit);
     if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
         const macros = given orelse continue;
@@ -271,7 +368,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             return true;
         }
     };
-    for ([_]S{ "core", "app/src", "src/inner-1.0.0/src", "home" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_]S{ "core", "app/src", "src/inner-1.0.0/src", "home", "both" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     const a = arena.allocator();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/inner-1.0.0/Cargo.toml", .data = "[package]\nname='inner'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core });
@@ -295,7 +392,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "home" }), dir, .{}, "");
             var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
             defer l.close();
-            var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
+            var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
             const options: project.Options = .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null };
             {
                 // A package whose memory is gone when the next one opens.
@@ -313,7 +410,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             var from = at;
             if (l.dependencies) |d| from.contents = d.contents;
             try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, p.keys, from, team));
-            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null, .flow);
+            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null, .flow, null);
             var out: std.Io.Writer.Allocating = .init(a);
             try @import("report.zig").write(mem, &out.writer, root, "app", report);
             to.* = out.written();
@@ -330,5 +427,25 @@ test "rust.mono an image of the dependencies answers as they do" {
         errdefer std.debug.print("step {d}\n", .{n});
         try t.expectEqualStrings(said[0], said[1]);
         try t.expect(std.mem.find(u8, said[0], "inner") != null);
+    }
+    // One process saves what is below each of two packages, and the next one maps both.
+    for ([_]bool{ false, true }) |mapped| {
+        var held = std.heap.ArenaAllocator.init(t.allocator);
+        defer held.deinit();
+        const mem = held.allocator();
+        const dir = try std.fs.path.join(mem, &.{ root, "core" });
+        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "both" }), dir, .{}, "");
+        var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
+        defer l.close();
+        for ([_]S{ "outer", "outer-2" }) |version| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = try std.mem.concat(mem, u8, &.{ "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nouter={path='../src/", version, "'}\n" }) });
+            var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
+            var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = .{ .library = &l, .published = cache.src_dir } });
+            defer p.release();
+            try t.expectEqual(mapped, l.dependencies.?.image != null);
+            const size = try l.keep(t.allocator);
+            try t.expectEqual(mapped, size == null);
+            l.leave();
+        }
     }
 }

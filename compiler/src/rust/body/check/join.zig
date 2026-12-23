@@ -148,7 +148,7 @@ fn pointer(c: anytype, v: T) !?T {
     switch (c.ts.get(v)) {
         .fn_ptr => return v,
         // The length in `fn([u8; size_of::<u32>()])` is not a number yet.
-        .fn_def => |f| return try calls.normalized(c, try calls.pointer(c, f.def, f.args)),
+        .fn_def => |f| return if (!calls.addressed(c.q, f.def)) null else try calls.normalized(c, try calls.pointer(c, f.def, f.args)),
         .closure => |f| {
             const s = try c.lambda.get(f.def);
             if (s.captures.len != 0 or c.lambda.mentioned.contains(f.def)) return null;

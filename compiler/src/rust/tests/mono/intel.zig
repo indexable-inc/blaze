@@ -1,5 +1,5 @@
 //! x86-64 instructions that only some processors have, run on the host against what Zig computes for x86-64.
-//! `tools/fast.sh` runs these under Rosetta, which has AVX2 and FMA. A host without them skips, and says so.
+//! `dev fast` runs these under Rosetta, which has AVX2 and FMA. A host without them skips, and says so.
 const std = @import("std");
 const builtin = @import("builtin");
 const mono = @import("../../mono/mod.zig");

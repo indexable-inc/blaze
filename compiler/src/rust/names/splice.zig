@@ -55,8 +55,8 @@ pub const Splice = struct {
         }
         return switch (r.kind) {
             .closure, .anon_const, .opaque_type, .param_impl => null,
-            .fn_, .param_type, .param_const, .param_lifetime => if (s.whole) null else error.NotSpliced,
-            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .use, .extern_crate, .foreign_mod, .global_asm, .macro => error.NotSpliced,
+            .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => if (s.whole) null else error.NotSpliced,
+            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .const_, .static, .assoc_type, .assoc_const, .field, .use, .extern_crate, .foreign_mod, .global_asm, .macro => error.NotSpliced,
         };
     }
 };
@@ -102,16 +102,16 @@ fn isDoc(tag: syntax.Tag) bool {
     return tag == .doc_outer or tag == .doc_inner;
 }
 
-/// A place between two items of a module.
+/// A place between two items of a module, or of an impl without a trait.
 const Slot = struct {
     /// The token that comes next.
     at: u32,
-    module: Def,
+    parent: Def,
     after: tree.Index = .none,
 
-    /// What the place knows of `macro_rules!`: the same as the item after it, or as the end of the module.
+    /// What the place knows of `macro_rules!`: the same as the item after it, or as the end of all of them.
     fn site(s: Slot, c: *const Crate, b: ids.Buffer) !Crate.Snapshot {
-        if (s.after == .none) return c.ends.get(s.module) orelse error.NotSpliced;
+        if (s.after == .none) return c.ends.get(s.parent) orelse error.NotSpliced;
         const p: Place = .{ .buffer = b, .node = s.after };
         return if (c.owners.get(p)) |d| c.sites.items[own(c, d).index] else c.stops.get(p) orelse error.NotSpliced;
     }
@@ -132,7 +132,7 @@ fn slots(a: A, c: *const Crate, b: ids.Buffer) ![]const Slot {
 fn between(a: A, c: *const Crate, b: ids.Buffer, items: tree.List, end: u32, out: *std.ArrayList(Slot)) !void {
     const t = c.ast(b);
     // One without an item that is there has no definition to ask.
-    const module = for (t.list(items)) |n| {
+    const parent = for (t.list(items)) |n| {
         if (c.owners.get(.{ .buffer = b, .node = n })) |d| break c.row(own(c, d)).parent;
     } else return;
     for (t.list(items)) |n| {
@@ -142,7 +142,18 @@ fn between(a: A, c: *const Crate, b: ids.Buffer, items: tree.List, end: u32, out
                 if (x.attrs.len != 0) at = @min(at, @backingInt(t.token(t.list(x.attrs)[0])));
             },
         }
-        try out.append(a, .{ .at = at, .module = module, .after = n });
+        try out.append(a, .{ .at = at, .parent = parent, .after = n });
+        if (t.tag(n) == .item_impl) {
+            const x = t.as(.item_impl, n);
+            if (x.trait == .none and x.items.len != 0) {
+                const v = c.view(b);
+                const first = @backingInt(t.token(t.list(x.items)[0]));
+                var open = @backingInt(t.token(n));
+                while (v.tokens.tags[open] != .l_brace or v.mate(open) < first) open += 1;
+                try between(a, c, b, x.items, v.mate(open), out);
+            }
+            continue;
+        }
         if (t.tag(n) != .item_mod) continue;
         const inside = t.as(.item_mod, n);
         if (inside.inline_ != .inline_) continue;
@@ -150,7 +161,7 @@ fn between(a: A, c: *const Crate, b: ids.Buffer, items: tree.List, end: u32, out
         const open = @backingInt(inside.name) + 1;
         if (v.tokens.tags[open] == .l_brace) try between(a, c, b, inside.items, v.mate(open), out);
     }
-    try out.append(a, .{ .at = end, .module = module });
+    try out.append(a, .{ .at = end, .parent = parent });
 }
 
 /// The last token and the name of a function without attributes that starts at `from`, if one does.
@@ -277,7 +288,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         for (w.edits) |x| {
             if (x.new) |f| {
                 try functions.append(keep, try add(keep, a, c, file, f.slot, start, start + x.to - x.from, &added));
-                try around.append(keep, f.slot.module);
+                try around.append(keep, f.slot.parent);
             }
             start += x.to + 1 - x.from;
         }
@@ -500,7 +511,7 @@ fn read(p: *@import("../syntax/parse.zig").Parser) !tree.Index {
     return @import("../syntax/items.zig").item(p, try @import("../syntax/attrs.zig").attrs(p, false));
 }
 
-/// Gives its module the function in the tokens `start` to `end`, whose body nobody has walked yet.
+/// Gives its module or impl the function in the tokens `start` to `end`, whose body nobody has walked yet.
 fn add(keep: A, a: A, c: *Crate, file: File, slot: Slot, start: u32, end: u32, added: *std.ArrayList(Def)) !Def {
     c.current = try slot.site(c, file.buffer);
     const node = try parse(keep, a, c, file, start, end, .function);
@@ -509,7 +520,7 @@ fn add(keep: A, a: A, c: *Crate, file: File, slot: Slot, start: u32, end: u32, a
     c.splice = &s;
     defer c.splice = null;
     const at = added.items.len;
-    try @import("collect.zig").late(c, slot.module, .{ .buffer = file.buffer, .node = node });
+    try @import("collect.zig").late(c, slot.parent, .{ .buffer = file.buffer, .node = node });
     return if (added.items.len == at) error.NotSpliced else added.items[at];
 }
 

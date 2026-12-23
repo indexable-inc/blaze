@@ -1,306 +1,107 @@
+# Publishes a version, then installs it on clean machines. No channel moves: channel.yml does that.
+#   gh workflow run release.yaml -f version=0.20261222.0
 name: release
 
 on:
-  push:
-    tags: ["v[0-9]*"]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag to build and publish (e.g. v0.2, v0.2.1, v1.0, or canary v0.20261202.0)"
+      version:
+        description: A new version, 0.YYYYMMDD.N
         required: true
-        type: string
-      promote_stable:
-        description: "Also promote this release to the stable channel and Latest (all targets only)"
-        required: false
-        default: true
-        type: boolean
-      blaze_version:
-        description: "Optional Blaze release version override for bisects. If empty, uses BLAZE_VERSION or tracks R2 canary with .github/blaze-cli-version as the floor and fallback."
-        required: false
-        default: ""
-        type: string
-
-concurrency:
-  group: release-channels
-  cancel-in-progress: false
 
 permissions: {}
 
+concurrency: release
+
 env:
-  BLAZE_CORES: all
+  VERSION: ${{ inputs.version }}
 
 jobs:
-  build:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')
+  new:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: |
+          [[ "$VERSION" =~ ^0\.20[0-9]{6}\.[0-9]+$ ]] || { echo "::error::not a version: $VERSION"; exit 1; }
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://blaze-releases.ix.dev/v$VERSION/SHA256SUMS")
+          [ "$status" = 404 ] || { echo "::error::$VERSION is published already, or R2 does not answer ($status)"; exit 1; }
+
+  archive:
+    needs: new
     permissions:
       contents: read
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 240
-    outputs:
-      library: ${{ steps.library.outputs.digest }}
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
-      promote_stable: ${{ steps.meta.outputs.promote_stable }}
-      blaze_version: ${{ steps.meta.outputs.blaze_version }}
-    env:
-      RELEASE_TARGETS: aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 200
-      - id: meta
-        name: Validate release inputs and resolve metadata
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_STABLE: ${{ inputs.promote_stable }}
-          INPUT_BLAZE_VERSION: ${{ inputs.blaze_version }}
-        run: bash .github/scripts/release-meta.sh
-      - uses: ./.github/actions/blaze
-        with:
-          version: ${{ steps.meta.outputs.blaze_version }}
-          warm-toolchain: "false"
-          need-clang: "true"
-          cache-store: "false"
-          save-store: "false"
-      - uses: ./.github/actions/script
-        with:
-          job: release
-          version: ${{ steps.meta.outputs.blaze_version }}
-          setup-blaze: "false"
-          cache-store: "false"
-          save-store: "false"
-      - name: Archive library and stage toolchain shelf
-        run: bash .github/scripts/release-build.sh prepare
-      - name: Build, verify, and archive release targets
-        env:
-          BLAZE_RELEASE: ${{ steps.meta.outputs.version }}
-        run: bash .github/scripts/release-build.sh build
-      - id: library
-        run: |
-          set -euo pipefail
-          cd dist
-          sha256sum library-*.tar.xz | sha256sum | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: blaze-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu
-          path: |
-            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.gz*
-            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.gz*
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.gz*
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.bzex01*
-          if-no-files-found: error
-          compression-level: 0
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: blaze-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu
-          path: |
-            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.gz*
-            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.gz*
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.gz*
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.bzex01*
-          if-no-files-found: error
-          compression-level: 0
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: blaze-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin
-          path: |
-            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
-            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.bzex01*
-          if-no-files-found: error
-          compression-level: 0
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc
-          path: |
-            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.gz*
-            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.gz*
-            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.gz*
-            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.bzex01*
-          if-no-files-found: error
-          compression-level: 0
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: library
-          path: dist/library-*.tar.xz
-          if-no-files-found: error
-          compression-level: 0
+    uses: ./.github/workflows/archive.yml
+    with:
+      version: ${{ inputs.version }}
 
-  smoke-x86_64:
-    needs: [build]
-    permissions:
-      contents: read
-    runs-on: ubuntu-26.04
-    timeout-minutes: 12
-    env:
-      BLAZE_RELEASE: ${{ needs.build.outputs.version }}
-      TAG: ${{ needs.build.outputs.tag }}
-      TARGET: x86_64-unknown-linux-gnu
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: blaze-${{ needs.build.outputs.tag }}-x86_64-unknown-linux-gnu
-          path: dist
-      - uses: ./.github/actions/blaze
-        with:
-          install-pinned: "false"
-          warm-toolchain: "false"
-          cache-store: "false"
-          need-clang: "false"
-      - name: Verify single-file gzip stream and BZEX01 sysroot on x86-64
-        run: |
-          set -euo pipefail
-          bash .github/scripts/release-build.sh unpack
-          bash .github/scripts/release-smoke.sh "$RUNNER_TEMP/smoke-bin/blaze"
-
-  wasm:
-    needs: [build]
-    permissions:
-      contents: read
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 30
-    env:
-      BLAZE_RELEASE: ${{ needs.build.outputs.version }}
-      TAG: ${{ needs.build.outputs.tag }}
-      TARGET: aarch64-unknown-linux-gnu
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: blaze-${{ needs.build.outputs.tag }}-aarch64-unknown-linux-gnu
-          path: dist
-      - uses: ./.github/actions/blaze
-        with:
-          install-pinned: "false"
-          warm-toolchain: "false"
-          cache-store: "false"
-          need-clang: "false"
-      - name: Build and verify wasm32-unknown-unknown with the release CLI
-        run: |
-          set -euo pipefail
-          bash .github/scripts/release-build.sh unpack
-          bash .github/scripts/release-build.sh wasm
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: blaze-${{ needs.build.outputs.tag }}-wasm32-unknown-unknown
-          path: |
-            dist/blaze-${{ needs.build.outputs.tag }}-wasm32-unknown-unknown.gz*
-            dist/blaze-${{ needs.build.outputs.tag }}-wasm32-unknown-unknown.sha256
-            dist/sysroot-${{ needs.build.outputs.tag }}-wasm32-unknown-unknown.bzex01*
-          if-no-files-found: error
-          compression-level: 0
-
+  # No secret and no permission to publish here.
   attest:
-    outputs:
-      sums: ${{ steps.verify.outputs.sums }}
-    needs: [build, smoke-x86_64, wasm]
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 25
+    needs: archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
       attestations: write
-    env:
-      TAG: ${{ needs.build.outputs.tag }}
-      BLAZE_VERSION: ${{ needs.build.outputs.blaze_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .github/scripts
-            crates/blaze-toolchain
+      - uses: ./.github/actions/zig
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: blaze-*
           path: out
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: library
-          path: out
-      - id: verify
-        env:
-          BUILD_DIGEST: ${{ needs.build.outputs.library }}
-        run: bash .github/scripts/verify-assets.sh release attest
+      - run: |
+          (cd compiler && zig build release -- library library.patch ../native && zig build release -- zig ../native)
+          cd out && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
-          path: out/
+          path: |
+            out/
+            native/
           compression-level: 0
           if-no-files-found: error
 
   publish:
-    needs: [build, attest]
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 35
+    needs: attest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
     env:
-      TAG: ${{ needs.build.outputs.tag }}
-      VERSION: ${{ needs.build.outputs.version }}
-      PROMOTE_STABLE: ${{ needs.build.outputs.promote_stable }}
-      MAIN_CANARY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/script
-        with:
-          job: release
-          version: ${{ needs.build.outputs.blaze_version }}
-          cache-store: "false"
-          save-store: "false"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
-          path: out
-      - name: Recheck the attested inventory
-        env:
-          SIGNED_SUMS: ${{ needs.attest.outputs.sums }}
-        run: bash .github/scripts/verify-assets.sh release publish
-      - name: Generate supplemental B3SUMS
-        run: |
-          set -euo pipefail
-          mkdir supplemental
-          cp --reflink=auto out/* supplemental/
-          rm supplemental/SHA256SUMS
-          "$BLAZE_SCRIPTS/library_archive" '{"command":"sums","dir":"supplemental"}'
-          test -s supplemental/B3SUMS
-          test ! -L supplemental/B3SUMS
-          cp supplemental/B3SUMS out/
-      - name: Verify release archives and publish assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: bash .github/scripts/release-publish.sh
+      - run: |
+          (cd out && sha256sum --strict -c SHA256SUMS)
+          put() {
+            aws s3 cp "$1" "s3://blaze-releases/$2" --endpoint-url "$R2_ENDPOINT" \
+              --cache-control 'public,max-age=31536000,immutable' --only-show-errors
+          }
+          for file in native/*; do put "$file" "$file"; done
+          for file in out/*.tar.gz; do put "$file" "v$VERSION/${file#out/}"; done
+          # Last: a version exists when its checksums do.
+          put out/SHA256SUMS "v$VERSION/SHA256SUMS"
+          gh release create "v$VERSION" --title "blaze $VERSION" --target "$GITHUB_SHA" --notes "All changes: https://github.com/$GH_REPO/compare/$(gh release list --limit 1 --json tagName -q '.[0].tagName')...v$VERSION" --prerelease out/*
+
+  install:
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install.yml
+    with:
+      version: ${{ inputs.version }}

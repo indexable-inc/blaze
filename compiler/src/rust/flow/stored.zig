@@ -29,16 +29,18 @@ pub const Family = struct {
     body: Stored,
     /// The closures inside, in the same parameters.
     children: []const Stored,
+    /// The body of a constant or static, and it surely has a value: see `sure.zig`.
+    sure: bool = false,
 
     /// `Stored` in a file. The columns lie at `at` after the front, and then the bytes of the questions.
-    const Part = struct { head: g.Body, lens: Lens, at: u32, len: u32, asks: ?Asks };
+    const Part = struct { head: g.Head, lens: Lens, at: u32, len: u32, asks: ?Asks };
     const Asks = struct { drops: []const questions.Drop, asked: Ends, once: Ends };
     /// How long each is.
     const Ends = std.enums.EnumFieldStruct(questions.Side, u32, null);
     const Lens = struct { locals: u32, projections: u32, operands: u32, statements: u32, blocks: u32, targets: u32 };
     /// The promoted constants of a body are one list, which each of them holds too.
     const Whole = struct { body: Part, promoted: []const Part };
-    const Front = struct { body: Whole, children: []const Whole };
+    const Front = struct { body: Whole, children: []const Whole, sure: bool };
     /// What the bytes in a file or an image hold.
     pub const squeezed = [_]type{ Front, Stored.Columns };
 
@@ -48,7 +50,7 @@ pub const Family = struct {
         const body = try whole(scratch, &rest, &f.body);
         for (f.children, children) |*child, *to| to.* = try whole(scratch, &rest, child);
         var front = w.bytes(scratch);
-        try front.one(Front, &.{ .body = body, .children = children });
+        try front.one(Front, &.{ .body = body, .children = children, .sure = f.sure });
         try w.row(item, topic(in_const), &.{ front.bytes.items, rest.bytes.items });
     }
 
@@ -92,7 +94,7 @@ pub const Family = struct {
         const front = try r.one(a, Front, found.front);
         const children = try a.alloc(Stored, front.children.len);
         for (front.children, children) |*child, *to| to.* = try placedWhole(r, a, child, found.rest);
-        const out: Family = .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children };
+        const out: Family = .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children, .sure = front.sure };
         if (squeeze.marked) try out.prove(r.ts.allocator());
         return out;
     }
@@ -148,15 +150,14 @@ pub const Family = struct {
 /// A graph as it waits for its instances. Each needs columns of its own to put its answers into, so what they
 /// would copy is kept squeezed, in a tenth of the memory, and opened once per instance.
 pub const Stored = struct {
-    /// Without `promoted`, `statement_origins` and what `Columns` lists, which are empty here. Only `locals` has its
-    /// start, down to the last argument: that is the signature.
-    head: g.Body,
+    head: g.Head,
     promoted: []const *const Stored,
     bytes: []const u8,
     lens: [columns.len]u32,
     /// What the columns ask of the arguments. Null for a body that only one instance has, which asks the columns.
     questions: ?*const questions.Questions = null,
-    /// `bytes` are in the memory of `Database.passing`, and the instance frees them. They are empty from then on.
+    /// `bytes` are in the memory of `Database.passing`. The job of the instance frees them, see `Queue.prepare`, and
+    /// they are empty from then on. A record lane that makes the instance before does not: the program can still want its own.
     passed: bool = false,
     /// The file that has `bytes`, with numbers of its own. No image has one.
     from: ?*portable.Record = null,
@@ -167,18 +168,15 @@ pub const Stored = struct {
 
     /// The body in the memory of `a`, but for `bytes` in that of `passing`.
     pub fn of(a: A, passing: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
-        var out: Stored = .{ .head = whole, .promoted = promoted, .bytes = undefined, .lens = undefined };
-        out.head.promoted = &.{};
-        out.head.statement_origins = &.{};
+        // Only the checks read these, and they are done.
+        for ([_]usize{ whole.annotations.len, whole.written.len, whole.claims.len, whole.frozen.len }) |n| std.debug.assert(n == 0);
+        var out: Stored = .{ .head = try bodies.copy(a, g.Head.of(&whole)), .promoted = promoted, .bytes = undefined, .lens = undefined };
         var w: squeeze.Writer = .{ .by = {}, .a = scratch };
         inline for (columns, &out.lens) |name, *len| {
             const column = @field(whole, name);
             len.* = std.math.cast(u32, column.len) orelse return error.GapBodySize;
             try w.all(column);
-            @field(out.head, name) = &.{};
         }
-        out.head.locals = whole.locals[0..@min(whole.locals.len, whole.args + 1)];
-        out.head = try bodies.copy(a, out.head);
         out.bytes = try passing.dupe(u8, w.bytes.items);
         return out;
     }
@@ -224,7 +222,9 @@ pub const Stored = struct {
 
     /// The whole graph, but for its promoted constants.
     pub fn body(s: *const Stored, a: A) !g.Body {
-        var out = s.head;
+        var out: g.Body = undefined;
+        inline for (comptime std.meta.fieldNames(g.Head)) |name| @field(out, name) = @field(s.head, name);
+        inline for (.{ "statement_origins", "promoted", "annotations", "written", "claims", "frozen" }) |name| @field(out, name) = &.{};
         const opened = try s.open(a);
         inline for (columns) |name| @field(out, name) = @field(opened, name);
         return out;
@@ -238,17 +238,9 @@ pub const Stored = struct {
         };
     }
 
-    /// `body` for the one instance that has it.
-    pub fn take(s: *const Stored, a: A, passing: anytype) !g.Body {
-        const out = try s.body(a);
-        if (s.passed and passing.?.last()) s.free(passing.?.a);
-        return out;
-    }
-
-    /// With its constants.
-    fn drop(s: *const Stored, a: A) void {
-        if (s.passed) s.free(a);
-        for (s.promoted) |x| if (x.passed) x.free(a);
+    /// The job of the one instance is done, whoever made that instance and however often.
+    pub fn leave(s: *const Stored, passing: anytype) void {
+        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
     }
 
     fn free(s: *const Stored, a: A) void {
@@ -287,7 +279,7 @@ pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
 
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
         const out = try q.a.create(Graph);
         out.* = .{ .family = found };
         return .{ .kind = .graph, .body = out, .final = true, .mapped = true };
@@ -316,7 +308,11 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         final = q.cycles == cycles and err != error.Cycle;
     }
     if (final) switch ((try bodies.checked(q, d)).*) {
-        .body => |*b| b.leave(q.db, if (in_const and bodies.twice(q, d)) .graph_in_const else .graph),
+        .body => |*b| {
+            const two = bodies.twice(q, d);
+            b.leave(q.db, if (in_const and two) .graph_in_const else .graph);
+            if (!two) b.leave(q.db, .graph_in_const);
+        },
         .fault, .refused => {},
     };
     return .{ .kind = .graph, .body = out, .final = final };
@@ -333,10 +329,14 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     var children: std.ArrayList(g.Body) = .empty;
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
-        .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-            .file => .{ .settles = p.a },
-            .readers => if (!in_const and try once(q, d)) .{ .once = p.a } else .stays,
-        } else .stays, a, .{ .global = ts.global }, q, b, children.items) },
+        .body => |b| family: {
+            var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
+                .file => .{ .settles = p.of(d) },
+                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
+            } else .stays, a, .{ .global = ts.global }, q, b, children.items);
+            out.sure = (q.kind(d) == .const_ or q.kind(d) == .static) and @import("sure.zig").sure(q, &b);
+            break :family .{ .family = out };
+        },
     };
 }
 
@@ -360,19 +360,6 @@ fn constant(q: *Worker, d: Def) !bool {
         .trait => (try q.trait(owner)).flags.const_,
         else => false,
     };
-}
-
-/// Frees the graphs that no instance came for. Nobody asks `db` any more.
-pub fn empty(db: *@import("../items/mod.zig").CrateDatabase) void {
-    const passing = db.passing orelse return;
-    if (passing.until == .file) return;
-    for (0..db.memo.rows) |row| {
-        const answer = db.memo.found(.graph, row) orelse continue;
-        const known: *const Graph = @ptrCast(@alignCast(answer.body));
-        if (known.* != .family) continue;
-        known.family.body.drop(passing.a);
-        for (known.family.children) |*child| child.drop(passing.a);
-    }
 }
 
 /// How long the columns are needed.

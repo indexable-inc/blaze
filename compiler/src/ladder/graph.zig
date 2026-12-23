@@ -170,7 +170,7 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
     const index = try std.fs.path.join(a, &.{ base, "index" });
     const cases = try list(a, io, base, src);
     var lanes: [threads]Lane = undefined;
-    for (&lanes) |*lane| lane.* = .{ .cache = .{ .a = lane.keep.allocator(), .io = io, .index_dir = index, .src_dir = src } };
+    for (&lanes) |*lane| lane.* = .{ .cache = .{ .until = p.corpus_date, .a = lane.keep.allocator(), .io = io, .index_dir = index, .src_dir = src } };
     defer for (&lanes) |*lane| {
         lane.scratch.deinit();
         lane.keep.deinit();
@@ -273,7 +273,7 @@ fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, w: *Io.Writer) !
     const alloc = std.heap.smp_allocator;
     var keep = Arena.init(alloc);
     defer keep.deinit();
-    var cache: p.Cache = .{ .io = io, .a = keep.allocator(), .src_dir = src, .index_dir = index };
+    var cache: p.Cache = .{ .until = p.corpus_date, .io = io, .a = keep.allocator(), .src_dir = src, .index_dir = index };
     var scratch = Arena.init(alloc);
     defer scratch.deinit();
     var pending: std.ArrayList(struct { dir: S, opts: p.Options }) = .empty;

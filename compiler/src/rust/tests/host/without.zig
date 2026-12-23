@@ -15,13 +15,15 @@ const Case = struct {
     executions: usize = 0,
     /// Names the compiler that remembers what it refused.
     by: ?u8 = null,
+    /// Nobody makes the directory for the output.
+    bare: bool = false,
 
     fn run(c: *Case, name: S, source: S, libraries: []const host.libraries.Library, replay: bool) !host.Output {
         const a = c.a;
         const t = std.testing;
         const src = try join(a, &.{ c.base, "package" });
         const out = try join(a, &.{ c.base, name });
-        for ([_]S{ try join(a, &.{ src, "src" }), out }) |dir| try Dir.cwd().createDirPath(t.io, dir);
+        for ([_]S{ try join(a, &.{ src, "src" }), out }, [_]bool{ true, !c.bare }) |dir, make| if (make) try Dir.cwd().createDirPath(t.io, dir);
         const build = try join(a, &.{ src, "build.rs" });
         const lib = try join(a, &.{ src, "src", "lib.rs" });
         for ([_]S{ build, lib }, [_]S{ "fn main() { std::env::var(\"DOCS_RS\"); }", source }) |file, text| try Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = text });
@@ -78,6 +80,24 @@ test "rust.host a script without its system library has an output for checking o
     try t.expect(!std.mem.eql(u8, &whole.digest, &without.digest));
     try t.expectEqualDeep(whole, try c.run("library", plain, &have, true));
     try t.expectEqual(1, (try c.run("library", plain, &.{}, true)).without.len);
+
+    // Somebody changed the files of a run: a reader refuses them, and the script runs again.
+    const left = try join(a, &.{ base, "library" });
+    for ([_]enum { file, link, nothing }{ .file, .link, .nothing }) |change| {
+        switch (change) {
+            .file => try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ left, "stray" }), .data = "x" }),
+            .link => try Dir.cwd().symLink(t.io, "/etc/hosts", try join(a, &.{ left, "stray" }), .{}),
+            .nothing => {
+                try Dir.cwd().deleteTree(t.io, left);
+                c.bare = true;
+            },
+        }
+        defer c.bare = false;
+        try t.expectError(error.ChangedHostOutput, c.run("library", plain, &have, true));
+        try t.expectEqualDeep(whole, try c.run("library", plain, &have, false));
+        try t.expectEqual(1, c.executions);
+        try t.expectEqualDeep(whole, try c.run("library", plain, &have, true));
+    }
 
     for ([_][3]S{
         .{ "library-cfg", plain, "it sets the cfg `have_x`" },

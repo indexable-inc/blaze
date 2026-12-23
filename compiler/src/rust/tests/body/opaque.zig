@@ -45,7 +45,7 @@ test "rust.body opaque signatures stay nominal while hidden types must prove bou
     for (db.definitions) |d| {
         if (q.kind(d) != .fn_ or q.langOf(d) != null) continue;
         const b = try @import("../../body/lower/mod.zig").lower(a, &names, d, symbols);
-        const result = try @import("../../body/check/mod.zig").check(a, ts, &q, &b, .rust2024);
+        const result = try @import("../../body/check/mod.zig").check(a, ts, &q, &b);
         if (std.mem.eql(u8, q.text(q.name(d)), "routed")) {
             try t.expectEqual(0, result.faults.len);
             for (b.exprs) |node| if (node == .return_) return error.ResidualEscapedTryBlock;

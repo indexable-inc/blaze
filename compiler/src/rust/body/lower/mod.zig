@@ -222,11 +222,11 @@ fn Builder(comptime Names: type) type {
             if (p.res == .err) return error.RefusedName;
             return p;
         }
-        fn omitted(b: *B, i: I) bool {
+        pub fn omitted(b: *B, i: I) bool {
             const tr = b.tree();
             return tr.tag(i) == .path and tr.as(.path, i).global == .expected;
         }
-        fn named(b: *B, i: I) Error!*const h.Path {
+        pub fn named(b: *B, i: I) Error!*const h.Path {
             if (!b.omitted(i)) return b.path(i, try b.lookup(i));
             const tr = b.tree();
             const segs = tr.list(tr.as(.path, i).segments);
@@ -376,7 +376,7 @@ fn Builder(comptime Names: type) type {
                 else => return error.PatternSyntax,
             });
         }
-        fn unit(b: *B, i: I, p: *const h.Path) Error!h.PatNode {
+        pub fn unit(b: *B, i: I, p: *const h.Path) Error!h.PatNode {
             const constructor = p.rest.len == 0 and p.base == .res and (p.base.res != .def or switch (b.names.column(p.base.res.def, .kind)) {
                 .const_, .assoc_const, .param_const => false,
                 else => true,
@@ -409,7 +409,7 @@ fn Builder(comptime Names: type) type {
                 },
                 .pat_path => |x| try b.unit(i, try b.named(x.path)),
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
-                .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind == .closed } },
+                .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind != .half_open } },
                 .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },
                 .pat_deref => |x| .{ .deref = try b.pat(x.pat, param) },
                 .pat_box => |x| .{ .box = try b.pat(x.pat, param) },

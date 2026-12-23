@@ -30,16 +30,23 @@ test {
 }
 
 // One cache per worker and immutable source snapshot. Returned units borrow both arenas.
+/// The day the scored crates were downloaded, and with them every version that they needed then.
+pub const corpus_date = "2026-12-22T00:00:00Z";
+
 pub const Cache = struct {
     a: A,
     io: std.Io,
     index_dir: S,
     src_dir: S,
+    /// Versions published later than this do not exist. No default: a score asks the same question every time, whatever
+    /// others fetch into the shared index, and a build wants all there is.
+    until: ?S,
     /// Opt in with a thread-safe allocator. Each active frontier refreshes once per cache.
     online: ?A = null,
     headers: std.StringHashMapUnmanaged([]const index.Record) = .empty,
     missing: std.StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
+    together: ?*const m.Together = null,
     /// What `error.VersionConflict` is about.
     clash: S = "",
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
@@ -138,6 +145,7 @@ fn readLock(a: A, io: std.Io, dir: S) !Lock {
     return Lock.parse(a, src);
 }
 pub const Options = m.Options;
+pub const Together = m.Together;
 pub const resolve = solver.resolve;
 /// Borrows immutable sources and options. Unit emission can move across
 /// workers without retaining solver scratch.
@@ -158,7 +166,7 @@ pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = try readWorkspace(a, c, dir);
-    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";
     if (w.profile.len != 0) for (nodes) |*n| {
         n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
@@ -257,7 +265,7 @@ test "rust.package backtrack a compatible selection and split build features" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var c: Cache = .{ .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
+    var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
     const data =
         \\{"name":"child","vers":"1.1.0","deps":[],"features":{"extra":[]},"yanked":false}
         \\{"name":"child","vers":"1.0.0","deps":[],"features":{"extra":[]},"yanked":false}
@@ -288,7 +296,7 @@ test "rust.package resolver preference, links and locked yanks" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var c: Cache = .{ .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
+    var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
     const data =
         \\{"name":"child","vers":"1.0.0","deps":[],"features":{},"yanked":false}
         \\{"name":"child","vers":"1.1.0","deps":[],"features":{},"yanked":false,"links":"native","rust_version":"1.77"}
@@ -336,7 +344,7 @@ test "rust.package a published crate ignores its author's paths" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/Cargo.toml", .{c[0]}), .data = try std.fmt.allocPrint(a, "[package]\nname = \"{s}\"\nversion = \"1.0.0\"\n{s}\n", .{ name, c[1] }) });
     }
     const src_dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var c: Cache = .{ .a = a, .io = t.io, .src_dir = src_dir, .index_dir = "" };
+    var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = src_dir, .index_dir = "" };
     try c.headers.put(a, "middle", try index.parse(a, "{\"name\":\"middle\",\"vers\":\"1.0.0\",\"deps\":[{\"name\":\"inner\",\"req\":\"^1\",\"features\":[],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}],\"features\":{},\"yanked\":false}"));
     try c.headers.put(a, "inner", try index.parse(a, "{\"name\":\"inner\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{},\"yanked\":false}"));
     const units = try plan(a, &c, try std.fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .{});
