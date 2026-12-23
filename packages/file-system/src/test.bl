@@ -1,13 +1,10 @@
 //! Filesystem simulation and failure reporting for tests.
 use blaze_runtime::{Cx, Io};
-#[cfg(any(test, feature = "testing"))]
 use blaze_sim::Broke;
-#[cfg(any(test, feature = "testing"))]
 use alloc::string::ToString;
 use blaze_path::Path;
 use crate::{Content, Dir, FsError, ReadWrite};
 
-#[cfg(any(test, feature = "testing"))]
 impl From<FsError> for Broke {
     fn from(error: FsError) -> Self {
         Self::Harness(error.to_string())

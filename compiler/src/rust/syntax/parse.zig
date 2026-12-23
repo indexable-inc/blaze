@@ -20,7 +20,7 @@ pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
 }
 pub const RecordChanges = struct {
     typed: bool,
-    edits: std.ArrayList(struct { token: u32, text: []const u8 }) = .empty,
+    edits: std.ArrayList(struct { token: u32, original: []const u8, text: []const u8 }) = .empty,
 
     pub fn collect(changes: *RecordChanges, a: A, tokens: *const toks.Tokens) A.Error!void {
         var result = try run(a, tokens, .file, 0, true, changes);
@@ -227,12 +227,19 @@ pub const Parser = struct {
         if (typed and !changes.typed) return;
         if (text.len != 0 and text[0] == ')' and changes.edits.items.len != 0) {
             const last = &changes.edits.items[changes.edits.items.len - 1];
-            if (last.token == p.pos and last.text[0] == ':') {
+            if (last.token == p.pos and last.text.len == 1 and last.text[0] == ':') {
                 last.text = ":)";
+                last.original = "}";
                 return;
             }
         }
-        try changes.edits.append(p.a, .{ .token = p.pos, .text = text });
+        const original: []const u8 = if (text.len == 0) ".." else if (text[0] == ':') "" else if (text[0] == '(') "{" else "}";
+        try p.replaceToken(original, text);
+    }
+
+    pub fn replaceToken(p: *Parser, original: []const u8, text: []const u8) Error!void {
+        const changes = p.changes orelse return;
+        try changes.edits.append(p.a, .{ .token = p.pos, .original = original, .text = text });
     }
 
     pub fn namedElement(p: *const Parser, offset: u1) bool {

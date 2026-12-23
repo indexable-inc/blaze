@@ -133,7 +133,6 @@ pub mod blaze_2026_11 {
     pub use blaze_output::fmt::{print, println};
     pub use blaze_output::term::Term;
     pub use blaze_runtime::mem::Mem;
-    #[cfg(feature = "requests")]
     pub use blaze_entry::requests::Http;
 }
 

@@ -504,8 +504,6 @@ pub enum SetupError {
     VarName { name: &'static str },
     /// A `real` test's directory could not be made, or its world opened: what was said.
     Real { said: String<LaunchAlloc> },
-    /// A `real` test in a crate whose runtime is built without the `testing` feature.
-    RealNeedsTesting,
 }
 
 impl SetupError {
@@ -522,9 +520,6 @@ impl SetupError {
             }
             SetupError::Real { said } => {
                 out.str("a real test's directory: ").str(said.as_str());
-            }
-            SetupError::RealNeedsTesting => {
-                out.str("`real` needs runtime's `testing` feature in the crate's dev-dependencies");
             }
         }
     }
@@ -732,7 +727,6 @@ fn given_by_the_person(env: &crate::env::Env) -> SeedsGiven {
 
 /// A test with drawn parameters (D109): the person's seed, count and tape, the crate's kept
 /// tapes when the attribute says `kept`, then simtest/drawn.bl; a failure panics with its block.
-#[cfg(any(test, feature = "sim-draws"))]
 fn drawn_entry<B, R>(test: &Test, alloc: LaunchAlloc, body: &B)
 where
     B: Fn(&mut Given<'_>, &super::param::Draws<'_>) -> Result<R, Refused>,
@@ -773,9 +767,7 @@ where
     R: Outcome,
 {
     let alloc: LaunchAlloc = blaze_runtime::rt::process_heap(blaze_own::Heap::process()).shared();
-    // A test with drawn parameters: the drawn half's runner (simtest/drawn.bl). Without
-    // `sim-draws` no type is drawn (no blanket impl), so `drawn` is 0.
-    #[cfg(any(test, feature = "sim-draws"))]
+    // A test with drawn parameters: the drawn half's runner (simtest/drawn.bl).
     if test.planned.drawn > 0 {
         return drawn_entry(&test, alloc, &body);
     }
@@ -876,7 +868,6 @@ where
 }
 
 /// The test on the machine: its grants beneath a directory made for it, run once.
-#[cfg(any(test, feature = "testing"))]
 fn real<B, R>(test: &Test, body: &B, alloc: LaunchAlloc)
 where
     B: Fn(&mut Given<'_>) -> Result<R, Refused>,
@@ -937,18 +928,6 @@ where
     takes(test.manifest, &mut text);
     text.str("why: ").str(&why).str("\n");
     text.str("run again: blaze test -p ").str(test.package).str(" ").str(&listed(test.module, test.name)).str(" -- --exact");
-    panic!("{}", text.as_str());
-}
-
-#[cfg(not(any(test, feature = "testing")))]
-fn real<B, R>(test: &Test, _: &B, alloc: LaunchAlloc)
-where
-    B: Fn(&mut Given<'_>) -> Result<R, Refused>,
-    R: Outcome,
-{
-    let mut text = String::new_in(alloc);
-    text.str("blaze_entry::test: `").str(test.name).str("`: ");
-    SetupError::RealNeedsTesting.line(&mut text);
     panic!("{}", text.as_str());
 }
 

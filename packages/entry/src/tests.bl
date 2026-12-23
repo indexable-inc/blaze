@@ -106,9 +106,7 @@ mod par;
 mod par_upgrades;
 mod placement;
 mod reach;
-#[cfg(feature = "requests")]
 mod requests;
-#[cfg(feature = "requests")]
 mod requests_servers;
 mod scopes;
 mod simtest;
