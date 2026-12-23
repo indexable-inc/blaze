@@ -16,8 +16,9 @@ const help =
     \\project.check().where(.code == "E0507")
     \\project.check().fix()  project.fix("job.rs:12", "a")
     \\project.build()  project.test()  project.sig("path")
+    \\PACKAGE::FUNCTION()  PACKAGE  commands().where(.name == "demo::read")
     \\call PACKAGE.FUNCTION [arguments]
-    \\:help  :sig PATH  :quit
+    \\:help  :help PREFIX  :complete PREFIX  :sig PATH  :quit
     \\
 ;
 
@@ -75,6 +76,18 @@ pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (common.eq(line, ":help")) {
         try out.writeAll(help);
         return 0;
+    }
+    inline for (.{ ":complete ", ":help " }) |verb| {
+        if (std.mem.cutPrefix(u8, line, verb)) |raw| {
+            const prefix = std.mem.trim(u8, raw, " \t");
+            var rows: @import("../project/rows.zig").Rows = .{ .a = a };
+            const status = try @import("call.zig").collect(a, io, err, &rows, prefix);
+            for (rows.items.items) |row| {
+                if (!std.mem.startsWith(u8, row.crate, prefix)) continue;
+                if (comptime std.mem.eql(u8, verb, ":complete ")) try out.print("{s}\n", .{row.crate}) else try out.print("{s}({s})  {s}  {s}\n", .{ row.crate, row.file, row.code, row.message });
+            }
+            return status;
+        }
     }
     if (std.mem.cutPrefix(u8, line, ":sig ")) |path| return @import("sig_cmd.zig").run(a, io, &.{std.mem.trim(u8, path, " \t")}, out, err);
     try err.writeAll("unknown REPL command. Use :help, :sig PATH or :quit\n");

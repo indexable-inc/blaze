@@ -31,11 +31,13 @@ comptime {
     _ = @import("cli/call.zig");
     _ = @import("cli/cell.zig");
     _ = @import("cli/cell_events.zig");
+    _ = @import("cli/command_index.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/effects.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/explain.zig");
+    _ = @import("cli/launchers.zig");
     _ = @import("cli/mcp.zig");
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
