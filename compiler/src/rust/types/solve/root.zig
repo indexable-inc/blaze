@@ -72,21 +72,7 @@ const Pick = struct {
     };
     /// `ignores`: finding it ignored a lifetime. `owes`: it left a debt, which has no room here.
     const Answer = struct { inst: ?Instance, ignores: bool, owes: bool };
-    busy: std.atomic.Value(bool) = .init(false),
-    key: u128 = std.math.maxInt(u128),
-    answer: Answer = undefined,
-
-    fn get(slot: *Pick, key: u128) ?Answer {
-        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return null;
-        defer slot.busy.store(false, .release);
-        return if (slot.key == key) slot.answer else null;
-    }
-    fn put(slot: *Pick, key: u128, answer: Answer) void {
-        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return;
-        defer slot.busy.store(false, .release);
-        slot.key = key;
-        slot.answer = answer;
-    }
+    const Table = Memo(u128, Answer, 10, undefined);
 };
 /// How each nominal type uses its parameters, two bits each.
 pub const Variance = Memo(u32, u64, 9, 0);
@@ -99,6 +85,7 @@ fn Memo(comptime K: type, comptime V: type, comptime bits: comptime_int, comptim
         const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: K = std.math.maxInt(K), value: V = empty };
         slots: [len]Slot = @splat(.{}),
         pub fn at(key: K) usize {
+            if (K == u128) return Memo(u64, V, bits, empty).at(@truncate(key ^ (key >> 64)));
             const multiplier: K = 0x9e3779b97f4a7c15 >> (64 - @bitSizeOf(K));
             return (key *% multiplier) >> (@bitSizeOf(K) - bits);
         }
@@ -154,7 +141,7 @@ pub const Sources = struct {
     reach: [Variance.len]Ref,
     orders: [Orders.len]Ref,
     ends: [Ends.len]Ref,
-    picks: [1024]Ref,
+    picks: [Pick.Table.len]Ref,
 
     comptime {
         for (Cache.keeps.recorded) |name| if (!@hasField(Sources, name) and !std.mem.eql(u8, name, "wide")) @compileError("the table '" ++ name ++ "' of Cache needs a field of that name in Sources, and met() and made()");
@@ -201,7 +188,7 @@ pub const Cache = struct {
     reach: Variance = .{},
     orders: Orders = .{},
     ends: Ends = .{},
-    picks: [1024]Pick = @splat(.{}),
+    picks: Pick.Table = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
@@ -222,10 +209,6 @@ pub const Cache = struct {
     }
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return if (c.wide) |w| &w.slots[c.slotAt(k)] else &c.slots[c.slotAt(k)];
-    }
-    fn pickAt(k: u128) usize {
-        const h = (@as(u64, @truncate(k)) ^ @as(u64, @truncate(k >> 64))) *% 0x9e3779b97f4a7c15;
-        return h >> 54;
     }
     fn form(c: *Cache, k: u64) *Normal {
         return if (c.wide) |w| &w.forms[c.formAt(k)] else &c.forms[c.formAt(k)];
@@ -1483,8 +1466,8 @@ pub fn Solver(comptime Q: type) type {
                 .erased = s.table.erased,
                 .intercrate = s.table.intercrate,
             }) else 0;
-            const at = Cache.pickAt(key);
-            if (shared) if (s.cache.picks[at].get(key)) |hit| if (!hit.owes or debts == .ignored) {
+            const at = Pick.Table.at(key);
+            if (shared) if (s.cache.picks.get(key)) |hit| if (!hit.owes or debts == .ignored) {
                 s.cache.met(s.q, .picks, at);
                 s.regional = s.regional or hit.ignores;
                 return hit.inst;
@@ -1499,7 +1482,7 @@ pub fn Solver(comptime Q: type) type {
             const owed = s.table.owed.items.len;
             const inst = try s.selected(tr, args);
             if (shared and reads == s.closure_reads and cycles == s.cycles and (inst == null or !inst.?.args.isLocal())) {
-                s.cache.picks[at].put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
+                s.cache.picks.put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
                 s.cache.made(s.q, .picks, at);
             }
             return inst;
