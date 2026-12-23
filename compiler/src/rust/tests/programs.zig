@@ -734,21 +734,29 @@ test "rust.ext_named a default and separate arguments emit the same AArch64 inst
     defer arena.deinit();
     const a = arena.allocator();
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main(x: i32, _: *const u8) -> i32 { ";
-    var words: [2][]const u32 = undefined;
+    const native = @import("../../codegen/native.zig");
+    var words: [2]std.EnumArray(native.Goal, []const u32) = undefined;
     for ([_][]const u8{
-        "fn pick(value: i32, hide: bool) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(x, false) }",
+        // A record has its fields in the order of their names (design/records.md), and travels in the registers of that order.
+        "fn pick(hide: bool, value: i32) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(false, x) }",
         "fn pick(opts: (value: i32, hide: bool = false)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x)) }",
     }, &words) |src, *result| {
         var out: mono.Product = .{};
         try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ items, src }), null, &out, .blaze);
-        const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
-        result.* = image.words.items[0..image.code_words];
+        for (std.enums.values(native.Goal)) |goal| {
+            const image = (try native.emit(a, .aarch64_macos, &out.module, goal)).aarch64_macos;
+            result.set(goal, image.words.items[0..image.code_words]);
+        }
     }
-    try std.testing.expectEqualSlices(u32, words[0], words[1]);
+    for (std.enums.values(native.Goal)) |goal| {
+        errdefer std.debug.print("goal {t}: {any} and {any}\n", .{ goal, words[0].get(goal), words[1].get(goal) });
+        try std.testing.expectEqualSlices(u32, words[0].get(goal), words[1].get(goal));
+    }
 }
 
 test "rust.ext_named a method takes its defaults from the trait" {
     try expectSourceIn(.blaze,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
         \\trait Read { fn read(&self, opts: (value: i32 = 17)) -> i32; }
         \\struct Reader;
         \\impl Read for Reader {
@@ -786,6 +794,9 @@ test "rust.ext_named record update inherits fields from a single base" {
 
 test "rust.ext_named a place supplies nested struct types and defaults" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\#[lang="panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
         \\struct Point { x: i32, y: i32 = 2 }
         \\struct Line { start: Point, end: Point }
         \\fn origin() -> Point { (x: 0) }
@@ -800,6 +811,8 @@ test "rust.ext_named a place supplies nested struct types and defaults" {
 
 test "rust.ext_named typed constructors and empty records use field defaults" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
         \\struct Setting { value: i32 = 9 }
         \\fn f() -> i32 {
         \\    let initial: Setting = ();
@@ -811,6 +824,7 @@ test "rust.ext_named typed constructors and empty records use field defaults" {
 
 test "rust.ext_named evaluate arguments in source order and fill omitted parameters" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="panic_const_sub_overflow"] fn overflow() -> ! { loop {} }
         \\fn read(a: i32, b: i32 = 3) -> i32 { a - b }
         \\fn f() -> i32 {
         \\    let mut value = 1;
