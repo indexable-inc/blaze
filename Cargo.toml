@@ -584,7 +584,6 @@ ratex-parser = "=0.1.14"
 ratex-types = "=0.1.14"
 read-fonts = "=0.45.0"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
-rustc_apfloat = "0.2.3"
 syn = "2.0.117"
 syntax = { path = "packages/syntax", version = "0.0.0" }
 syntax-tree = { path = "packages/syntax-tree", version = "0.0.0" }

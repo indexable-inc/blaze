@@ -30,7 +30,6 @@ parser.workspace = true
 blaze-alloc-count.workspace = true
 # The tests' parallel loops (`bstd::par` on `Io::with_test_workers`, src/tests.rs `par_map`).
 blaze-std = { workspace = true, features = ["testing"] }
-rustc_apfloat.workspace = true
 
 test-utils.workspace = true
 
