@@ -21,6 +21,9 @@ pub const Error = A.Error || error{
     PartialPointer,
     OverlappingCopy,
     ReadOnly,
+    InvalidHeapLayout,
+    NotOnTheHeap,
+    NotMadeGlobal,
 };
 
 pub const Pointer = struct {
@@ -42,6 +45,8 @@ const Allocation = struct {
     below: u32,
     state: enum { live, resting, dead } = .live,
     frozen: bool = false,
+    /// The program asked for it, and it outlives the evaluation only when the program makes it global.
+    heap: enum { no, own, global } = .no,
     /// Why it has an address and no value: a static still being evaluated, or one that another image holds.
     closed: ?Error = null,
 };
@@ -157,6 +162,28 @@ pub const Memory = struct {
             self.tags.items.len = last.start;
             self.top = last.below;
         }
+    }
+
+    pub fn heap(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
+        const p = try self.alloc(a, size, alignment);
+        self.allocations.items[p.id - 1].heap = .own;
+        return p;
+    }
+    pub fn origin(self: *const Memory, id: u32) Error!@FieldType(Allocation, "heap") {
+        return (try self.allocation(.{ .id = id })).heap;
+    }
+    pub fn unheap(self: *Memory, p: Pointer, size: u64, alignment: u32) Error!void {
+        const info = try self.allocation(p);
+        if (p.offset != 0 or info.heap != .own) return error.NotOnTheHeap;
+        if (info.size != size or info.alignment != alignment) return error.InvalidHeapLayout;
+        try self.free(p);
+    }
+    /// Nothing writes to it from here on, and the constant may keep it.
+    pub fn publish(self: *Memory, p: Pointer) Error!void {
+        const info = try self.allocation(p);
+        if (p.offset != 0 or info.heap != .own) return error.NotOnTheHeap;
+        self.allocations.items[p.id - 1].heap = .global;
+        self.allocations.items[p.id - 1].frozen = true;
     }
 
     pub fn freeze(self: *Memory, p: Pointer) Error!void {

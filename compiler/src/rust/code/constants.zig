@@ -42,7 +42,7 @@ pub const Image = struct {
     static: bool = false,
     /// It is a `static mut`, so what it alone points at can be written to as well.
     mutable: bool = false,
-    /// It is the text of a literal. Nothing may write to that, also where a static that can be written to points at it.
+    /// It is the text of a literal, or memory made global. Nothing may write to that, also where a static that can be written to points at it.
     literal: bool = false,
     /// The foreign static, by its symbol in the module, that this stands for. Another image holds its bytes.
     external: ?u32 = null,
@@ -637,6 +637,8 @@ pub const Loaded = struct {
             try state.sources.put(frame.a, id, image);
             return image;
         }
+        const origin = try frame.mem.origin(id);
+        if (origin == .own) return error.NotMadeGlobal;
         const found = try frame.mem.contents(pool.allocator, id);
         errdefer pool.allocator.free(found.undef);
         defer pool.allocator.free(found.pointers);
@@ -647,6 +649,7 @@ pub const Loaded = struct {
         for (found.pointers, links) |from, *to| to.* = .{ .offset = from.offset, .target = try state.capture(frame, pool, from.target) };
         const it = &pool.images.items[@backingInt(image)];
         it.undef = found.undef;
+        it.literal = origin == .global;
         it.pointers = links;
         return image;
     }

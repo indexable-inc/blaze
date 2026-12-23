@@ -20,12 +20,15 @@ pub const Program = error{
     InvalidBool,
     InvalidChar,
     InvalidDiscriminant,
+    InvalidHeapLayout,
     InvalidPointerDistance,
     InvalidValue,
     Misaligned,
     MutableStaticInConstant,
     NonConstCall,
     NotAFunction,
+    NotMadeGlobal,
+    NotOnTheHeap,
     NotAVtable,
     OutOfBounds,
     OverlappingCopy,
@@ -216,12 +219,16 @@ pub fn said(err: Program) Said {
         error.InvalidBool => "a bool that is neither 0 nor 1",
         error.InvalidChar => "a char that is no Unicode scalar value",
         error.InvalidDiscriminant => "a tag that no variant has",
+        error.InvalidHeapLayout => "memory asked for or given back with a size or alignment that does not fit",
         error.InvalidPointerDistance => "a distance of pointers that is no number of elements",
         error.InvalidValue => "a value that its type does not allow",
         error.Misaligned => "an access that is not aligned",
         error.MutableStaticInConstant => "a read of memory that the program can change",
         error.NotAFunction => "a call of a pointer to no function",
         error.NotAVtable => "a trait object without a vtable",
+        // rustc has no code for this one.
+        error.NotMadeGlobal => return .{ .code = "", .text = "a constant keeps memory of `const_allocate` that was not made global" },
+        error.NotOnTheHeap => "a pointer that is not the start of memory of `const_allocate`, or that memory is global already",
         error.OutOfBounds => "a pointer outside its memory",
         error.OverlappingCopy => "a copy onto itself that must not overlap",
         error.PartialPointer => "a read of parts of a pointer",
@@ -244,5 +251,5 @@ pub fn words(a: std.mem.Allocator, err: anyerror, more: ?[]const u8) error{OutOf
     const found = said(program(err) orelse return more orelse @errorName(err));
     const reason = more orelse found.text;
     // The words are those of a constant that this one uses.
-    return if (std.mem.startsWith(u8, reason, "E0")) reason else std.fmt.allocPrint(a, "{s} {s}", .{ found.code, reason });
+    return if (found.code.len == 0 or std.mem.startsWith(u8, reason, "E0")) reason else std.fmt.allocPrint(a, "{s} {s}", .{ found.code, reason });
 }

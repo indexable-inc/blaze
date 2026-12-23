@@ -143,3 +143,47 @@ test "rust.mono the memory of a constant or static is a value of its type" {
     }
     try rows.end();
 }
+
+test "rust.mono a constant keeps memory it asked for only when it makes it global" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "#[rustc_intrinsic] const unsafe fn const_allocate(a: usize, b: usize) -> *mut u8 { loop {} } #[rustc_intrinsic] const unsafe fn const_deallocate(p: *mut u8, a: usize, b: usize) {} #[rustc_intrinsic] const unsafe fn const_make_global(p: *mut u8) -> *const u8 { p } " ++
+        "impl Copy for u8 {} impl Copy for usize {} impl<T: PointeeSized> Copy for *mut T {} const B: &u8 = &3; static S: u8 = 1; fn g() {} " ++
+        "const fn al(a: usize, b: usize) -> *mut u8 { unsafe { const_allocate(a, b) } } const unsafe fn de(p: *mut u8, a: usize, b: usize) { const_deallocate(p, a, b) } const unsafe fn mg(p: *mut u8) -> *const u8 { const_make_global(p) } ";
+    for ([_]struct { ?u16, S, S }{
+        .{ null, "&'static u8", "let p = al(1, 1); *p = 7; &*mg(p)" },
+        .{ 0, "&'static u8", "let p = al(1, 1); *p = 7; &*p" },
+        .{ 0, "*mut u8", "al(1, 1)" },
+        .{ null, "u8", "let p = al(1, 1); *p = 7; *p" },
+        .{ 80, "()", "al(1, 3);" },
+        .{ 80, "()", "al(1, 0x4000_0000);" },
+        .{ null, "()", "al(1, 0x2000_0000); al(1, 0);" },
+        .{ null, "()", "let p = al(4, 4); de(p, 4, 4);" },
+        .{ 80, "()", "let p = al(4, 4); de(p, 4, 4); de(p, 4, 4);" },
+        .{ 80, "()", "let p = al(4, 4); de(p, 2, 4);" },
+        .{ 80, "()", "let p = al(4, 4); de(p, 4, 2);" },
+        .{ 80, "()", "let mut x = 1u8; de(&mut x, 1, 1);" },
+        .{ 80, "()", "let p = al(4, 4); mg(p); de(p, 4, 4);" },
+        .{ null, "()", "de(B as *const u8 as *mut u8, 1, 1);" },
+        .{ 80, "()", "de(&raw const S as *mut u8, 1, 1);" },
+        .{ 80, "()", "de(0usize as *mut u8, 1, 1);" },
+        .{ 80, "()", "de(g as fn() as *mut u8, 0, 1);" },
+        .{ 80, "()", "mg(0usize as *mut u8);" },
+        .{ 80, "()", "let p = al(4, 4); mg(p); mg(p);" },
+        .{ 80, "()", "let p = al(4, 4); mg(&raw mut (*(p as *mut [u8; 4]))[1]);" },
+        .{ 80, "()", "let mut x = 1u8; mg(&mut x);" },
+        .{ 80, "&'static u8", "&*mg(B as *const u8 as *mut u8)" },
+        .{ 80, "&'static u8", "let p = al(1, 1); *p = 1; let q = mg(p); *p = 2; &*q" },
+        .{ 80, "&'static u8", "let p = al(4, 4); de(p, 4, 4); &*p" },
+        .{ 80, "&'static u8", "&*mg(al(1, 1))" },
+        .{ null, "&'static [u8; 0]", "&*(mg(al(0, 4)) as *const [u8; 0])" },
+    }) |case| {
+        const a = arena.allocator();
+        const source = try std.fmt.allocPrint(a, "const A: {s} = unsafe {{ {s} }};", .{ case[1], case[2] });
+        rows.check(expectCodes(a, more, source, if (case[0]) |code| &.{code} else &.{}));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
+}
