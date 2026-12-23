@@ -11,12 +11,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
 
-/// The first check also compiles and runs the scripts and macro crates that nobody ran before.
-const seconds = "600";
 const added = "\n#[allow(dead_code)] fn blaze_added_line() -> u32 { 1 }\n";
 
 const Cost = struct { ms: u64 = 0, instructions: u64 = 0 };
-const Ran = struct { status: ?u8, text: S, cost: Cost };
+const Ran = struct { status: u8, text: S, cost: Cost };
 
 /// Where a command or a ledger says that something is wrong. `package` is a name of the ledger.
 const Place = struct { package: S, file: S, line: u32, cause: S };
@@ -24,7 +22,7 @@ const Said = struct { places: []const Place = &.{}, whole: ?S = null };
 
 const Package = struct {
     name: S,
-    status: ?u8,
+    status: u8,
     /// Empty when the ledger has the same places.
     differs: []const S,
     /// Its own `compile_error!` refuses its default features. The score then takes those of docs.rs, which nobody asked
@@ -34,7 +32,7 @@ const Package = struct {
     warm: Cost,
     /// Null without a root file at a usual place.
     edit: ?Cost,
-    build: ?struct { status: ?u8, cold: Cost, warm: Cost, why: S },
+    build: ?struct { status: u8, cold: Cost, warm: Cost, why: S },
 };
 
 pub fn run(a: A, io: Io, blaze: S, file: S, out: S, corpus: S, ranks: Ranks, w: *Io.Writer) !u8 {
@@ -99,14 +97,27 @@ fn judge(a: A, io: Io, blaze: S, dir: S, name: S, table: *const ledger.Table) !P
     return p;
 }
 
-/// `time` counts the instructions of its own child, so the alarm is set before that child becomes the command.
+/// Elapsed time is benchmark data only. A signal cannot supply a compiler verdict.
 pub fn timed(a: A, io: Io, argv: []const S) !Ran {
-    const front = [_]S{ "/usr/bin/time", "-l", "/usr/bin/perl", "-e", "alarm shift; exec @ARGV", seconds };
+    const front = [_]S{ "/usr/bin/time", "-l" };
     const got = try std.process.run(a, io, .{ .argv = try std.mem.concat(a, S, &.{ &front, argv }), .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(256 << 20) });
-    return measured(got.stderr, if (got.term == .exited) got.term.exited else null);
+    return measured(got.stderr, try commandStatus(got.term));
 }
 
-fn measured(text: S, status: ?u8) !Ran {
+fn commandStatus(term: std.process.Child.Term) !u8 {
+    if (term != .exited) return error.CommandInterrupted;
+    if (term.exited > 2) return error.CommandAbnormalExit;
+    return term.exited;
+}
+
+test "rust.session interrupted commands have no comparable verdict" {
+    const t = std.testing;
+    for ([_]u8{ 0, 1, 2 }) |status| try t.expectEqual(status, try commandStatus(.{ .exited = status }));
+    try t.expectError(error.CommandInterrupted, commandStatus(.{ .signal = .ABRT }));
+    try t.expectError(error.CommandAbnormalExit, commandStatus(.{ .exited = 137 }));
+}
+
+fn measured(text: S, status: u8) !Ran {
     const mark = std.mem.lastIndexOf(u8, text, " real ") orelse return error.MissingTimes;
     const line = if (std.mem.lastIndexOfScalar(u8, text[0..mark], '\n')) |i| i + 1 else 0;
     const s = try std.fmt.parseFloat(f64, std.mem.trim(u8, text[line..mark], " "));
@@ -193,7 +204,7 @@ fn ownPackages(a: A, io: Io, blaze: S, base: S, w: *Io.Writer) !usize {
         }
         if (good) continue;
         wrong += 1;
-        try w.print("wrong {s}: status {?d}\n{s}", .{ p.name, last.status, last.text });
+        try w.print("wrong {s}: status {d}\n{s}", .{ p.name, last.status, last.text });
     }
     try w.print("{d} packages of a person's own with a script or macros: {d} wrong\n", .{ owned.len, wrong });
     try w.flush();
@@ -201,14 +212,12 @@ fn ownPackages(a: A, io: Io, blaze: S, base: S, w: *Io.Writer) !usize {
 }
 
 fn firstLine(r: Ran) S {
-    if (r.status == null) return "it did not end in " ++ seconds ++ " s, or it crashed";
     const end = std.mem.indexOfScalar(u8, r.text, '\n') orelse r.text.len;
     return r.text[0..end];
 }
 
 /// What a check printed. A place in another package has its whole path.
 fn said(a: A, name: S, r: Ran) !Said {
-    if (r.status == null) return .{ .whole = firstLine(r) };
     var places: std.ArrayList(Place) = .empty;
     var cause: S = "";
     var lines = std.mem.splitScalar(u8, r.text, '\n');

@@ -1,16 +1,16 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..276aec259781475554a1caabf2a922901bebccf2
+index 0000000000000000000000000000000000000000..e753a6a6d36798387d7cd80fc5536acec126366a
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+a0939901df469ea02cf73070774e6160a3fad64f06c446fbbe54fca89af64d97
++eff590f83d2c852603f777df89c7b0a24222e10b2c820fa647a87690f9d4de81
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
-index 0000000000000000000000000000000000000000..4a001ec66708eb7e21e2d7047ccd22f0e402250c
+index 0000000000000000000000000000000000000000..fe0530fa7cff6508c865b22d2df5a18e576ddf5e
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,43 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -48,9 +48,12 @@ index 0000000000000000000000000000000000000000..4a001ec66708eb7e21e2d7047ccd22f0
 +#   the attribute path `blaze::contract_test` names in every crate. Unstable under
 +#   `blaze_verify`; nothing else in library/ refers to it
 +#   (docs/v2/plan/lanes/contracts.md, part 2).
-+# - test/src/unchanged.rs (new), called from test/src/lib.rs: `blaze test`
++# - test/src/unchanged.rs (new), called by `test_main_env_args` in test/src/lib.rs: `blaze test`
 +#   names the tests that need no run and hears which ones passed (compiler/src/project/passed.zig).
 +#   Without `BLAZE_TESTS` in the environment nothing is different.
++# - std/src/sys/world.rs supplies the clock, random stream and environment of tests
++#   named in fixed by the compiler. test/src/unchanged.rs snapshots their inputs
++#   and test/src/lib.rs brackets the test body. Thread spawn inherits the world.
 diff --git a/core/src/blaze.rs b/core/src/blaze.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033
@@ -1951,17 +1954,35 @@ index 0000000000000000000000000000000000000000..72323626b20ccb381968d6b9b65d2fa4
 +    #[rustc_comptime]
 +    pub(super) fn blaze_fn_info<F>() -> super::FnInfo;
 +}
+diff --git a/std/src/hash/random.rs b/std/src/hash/random.rs
+index b9c21ab2d6a650c00f9963eccb9207b3153bb08e..392b96ed1ecde8d3fa623beda2fe0ff45bf90ced 100644
+--- a/std/src/hash/random.rs
++++ b/std/src/hash/random.rs
+@@ -53,6 +53,10 @@ impl RandomState {
+     #[must_use]
+     #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+     pub fn new() -> RandomState {
++        // A harness thread can run several tests. Its cached OS keys belong to none of them.
++        if let Some((k0, k1)) = crate::sys::world::keys() {
++            return RandomState { k0, k1 };
++        }
+         // Historically this function did not cache keys from the OS and instead
+         // simply always called `rand::thread_rng().gen()` twice. In #31356 it
+         // was discovered, however, that because we re-seed the thread-local RNG
 diff --git a/std/src/lib.rs b/std/src/lib.rs
-index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..7d2632ee364fd4fc21eabb16cc242c62973ebd46 100644
+index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..8a372c130797048645a47a7961c94bc19bea6651 100644
 --- a/std/src/lib.rs
 +++ b/std/src/lib.rs
-@@ -528,6 +528,9 @@ pub use core::convert;
+@@ -528,6 +528,12 @@ pub use core::convert;
  pub use core::default;
  #[unstable(feature = "field_projections", issue = "145383")]
  pub use core::field;
 +// blaze's compile-time reflection (`library/UPSTREAM` lists it among blaze's changes).
 +#[unstable(feature = "blaze_comptime", issue = "none")]
 +pub use core::reflect;
++#[doc(hidden)]
++#[unstable(feature = "blaze_test_world", issue = "none")]
++pub use sys::world::blaze_test_world;
  #[stable(feature = "futures_api", since = "1.36.0")]
  pub use core::future;
  #[stable(feature = "core_hint", since = "1.27.0")]
@@ -1977,10 +1998,10 @@ index 9d713ab8128298f2a900a765b3c2d0d1b9d22f32..f65fa8f2e26bdab118b331bc3237984d
 +#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
 +pub use core::num::arbitrary;
 diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
-index f9ecec0c7304f362606e1accbc73b4c1278bcedf..886aa47c56a0a1687f27d81fcff17144f5bfaa80 100644
+index f9ecec0c7304f362606e1accbc73b4c1278bcedf..ab390412f03d2a0f41c7561af8ef5963f529d14c 100644
 --- a/std/src/sys/env/unix.rs
 +++ b/std/src/sys/env/unix.rs
-@@ -68,9 +68,35 @@ pub fn env_read_lock() -> impl Drop {
+@@ -68,9 +68,36 @@ pub fn env_read_lock() -> impl Drop {
      ENV_LOCK.read().unwrap_or_else(PoisonError::into_inner)
  }
  
@@ -2012,10 +2033,374 @@ index f9ecec0c7304f362606e1accbc73b4c1278bcedf..886aa47c56a0a1687f27d81fcff17144
  /// Returns a vector of (variable, value) byte-vector pairs for all the
  /// environment variables of the current process.
  pub fn env() -> Env {
++    if let Some(x) = crate::sys::world::env() { return Env::new(x); }
 +    walked();
      unsafe {
          let _guard = env_read_lock();
          let mut result = Vec::new();
+@@ -110,6 +137,7 @@ pub fn env() -> Env {
+ }
+ 
+ pub fn getenv(k: &OsStr) -> Option<OsString> {
++    if let Some(x) = crate::sys::world::getenv(k) { return x; }
+     // environment variables with a nul byte can't be set, so their value is
+     // always None as well
+     run_with_cstr(k.as_bytes(), &|k| {
+@@ -130,6 +158,7 @@ pub fn getenv(k: &OsStr) -> Option<OsString> {
+ }
+ 
+ pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
++    if let Some(x) = crate::sys::world::change(k, Some(v)) { return x; }
+     run_with_cstr(k.as_bytes(), &|k| {
+         run_with_cstr(v.as_bytes(), &|v| {
+             let _guard = ENV_LOCK.write();
+@@ -139,6 +168,7 @@ pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
+ }
+ 
+ pub unsafe fn unsetenv(n: &OsStr) -> io::Result<()> {
++    if let Some(x) = crate::sys::world::change(n, None) { return x; }
+     run_with_cstr(n.as_bytes(), &|nbuf| {
+         let _guard = ENV_LOCK.write();
+         cvt(unsafe { libc::unsetenv(nbuf.as_ptr()) }).map(drop)
+diff --git a/std/src/sys/fs/mod.rs b/std/src/sys/fs/mod.rs
+index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b9f17d704 100644
+--- a/std/src/sys/fs/mod.rs
++++ b/std/src/sys/fs/mod.rs
+@@ -71,22 +71,29 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
+ }
+ 
+ pub fn remove_file(path: &Path) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &imp::unlink)
+ }
+ 
+ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
++    crate::sys::world::write(old);
++    crate::sys::world::write(new);
+     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))
+ }
+ 
+ pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
++    crate::sys::world::write(old);
++    crate::sys::world::write(new);
+     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))
+ }
+ 
+ pub fn remove_dir(path: &Path) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &imp::rmdir)
+ }
+ 
+ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
++    crate::sys::world::write(path);
+     // FIXME: use with_native_path on all platforms
+     #[cfg(not(windows))]
+     return imp::remove_dir_all(path);
+@@ -95,10 +102,17 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+ }
+ 
+ pub fn read_link(path: &Path) -> io::Result<PathBuf> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::readlink);
++        crate::sys::world::observe(b'r', path, result.as_ref().map(|p| p.as_os_str().as_encoded_bytes()));
++        return result;
++    }
+     with_native_path(path, &imp::readlink)
+ }
+ 
+ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
++    crate::sys::world::unsupported();
+     // FIXME: use with_native_path on all platforms
+     #[cfg(windows)]
+     return imp::symlink(original, link);
+@@ -109,32 +123,54 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
+ }
+ 
+ pub fn hard_link(original: &Path, link: &Path) -> io::Result<()> {
++    crate::sys::world::unsupported();
+     with_native_path(original, &|original| {
+         with_native_path(link, &|link| imp::link(original, link))
+     })
+ }
+ 
+ pub fn metadata(path: &Path) -> io::Result<FileAttr> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::stat);
++        imp::record_attr(b'm', path, result.as_ref());
++        return result;
++    }
+     with_native_path(path, &imp::stat)
+ }
+ 
+ pub fn symlink_metadata(path: &Path) -> io::Result<FileAttr> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::lstat);
++        imp::record_attr(b'l', path, result.as_ref());
++        return result;
++    }
+     with_native_path(path, &imp::lstat)
+ }
+ 
+ pub fn set_permissions(path: &Path, perm: FilePermissions) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_perm(path, perm.clone()))
+ }
+ 
+ pub fn set_permissions_nofollow(path: &Path, perm: FilePermissions) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_perm_nofollow(path, perm.clone()))
+ }
+ 
+ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::canonicalize);
++        crate::sys::world::observe(b'c', path, result.as_ref().map(|p| p.as_os_str().as_encoded_bytes()));
++        return result;
++    }
+     with_native_path(path, &imp::canonicalize)
+ }
+ 
+ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    crate::sys::world::write(to);
+     // FIXME: use with_native_path on all platforms
+     #[cfg(not(windows))]
+     return imp::copy(from, to);
+@@ -143,6 +179,16 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+ }
+ 
+ pub fn exists(path: &Path) -> io::Result<bool> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::stat);
++        crate::sys::world::observe(b'e', path, result.as_ref().map(|_| &[][..]));
++        return match result {
++            Ok(_) => Ok(true),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
++            Err(e) => Err(e),
++        };
++    }
+     // FIXME: use with_native_path on all platforms
+     #[cfg(not(windows))]
+     return imp::exists(path);
+@@ -151,9 +197,11 @@ pub fn exists(path: &Path) -> io::Result<bool> {
+ }
+ 
+ pub fn set_times(path: &Path, times: FileTimes) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_times(path, times.clone()))
+ }
+ 
+ pub fn set_times_nofollow(path: &Path, times: FileTimes) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_times_nofollow(path, times.clone()))
+ }
+diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
+index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba637f56a9 100644
+--- a/std/src/sys/fs/unix.rs
++++ b/std/src/sys/fs/unix.rs
+@@ -54,6 +54,7 @@ use crate::os::unix::prelude::*;
+ use crate::os::wasi::prelude::*;
+ use crate::path::{Path, PathBuf};
+ use crate::sync::Arc;
++use crate::sys::world;
+ use crate::sys::fd::FileDesc;
+ pub use crate::sys::fs::common::exists;
+ #[cfg(target_os = "wasi")]
+@@ -251,13 +252,18 @@ struct InnerReadDir {
+ }
+ 
+ pub struct ReadDir {
++    sorted: Option<crate::vec::IntoIter<io::Result<DirEntry>>>,
+     inner: Arc<InnerReadDir>,
+     end_of_stream: bool,
+ }
+ 
+ impl ReadDir {
+     fn new(inner: InnerReadDir) -> Self {
++        #[cfg(any())]
++        {
+         Self { inner: Arc::new(inner), end_of_stream: false }
++        }
++        Self { inner: Arc::new(inner), end_of_stream: false, sorted: None }
+     }
+ }
+ 
+@@ -832,6 +838,9 @@ impl Iterator for ReadDir {
+     type Item = io::Result<DirEntry>;
+ 
+     fn next(&mut self) -> Option<io::Result<DirEntry>> {
++        if let Some(entries) = &mut self.sorted {
++            return entries.next();
++        }
+         if self.end_of_stream {
+             return None;
+         }
+@@ -1047,6 +1056,9 @@ impl DirEntry {
+     }
+ 
+     pub fn metadata(&self) -> io::Result<FileAttr> {
++        if world::current().is_some() {
++            return crate::sys::fs::symlink_metadata(&self.path());
++        }
+         cfg_select! {
+             // Use directory handle where possible
+             not(any(
+@@ -1075,6 +1087,9 @@ impl DirEntry {
+     }
+ 
+     pub fn file_type(&self) -> io::Result<FileType> {
++        if world::current().is_some() {
++            return self.metadata().map(|m| m.file_type());
++        }
+         // Use `entry.d_type` if available.
+         #[cfg(not(any(
+             target_os = "solaris",
+@@ -1228,7 +1243,45 @@ impl fmt::Debug for OpenOptions {
+ }
+ 
+ impl File {
++    // Capture the opened file, including length and permissions visible via
++    // File::metadata. Positional reads leave the caller's offset alone.
++    fn record_input(&self, path: &Path) {
++        let Ok(attr) = self.file_attr() else { return world::unsupported() };
++        if !attr.file_type().is_file() || attr.size() > 16 << 20 {
++            return world::unsupported();
++        }
++        let mut bytes = vec![0; attr.size() as usize];
++        let mut pos = 0;
++        while pos < bytes.len() {
++            match self.read_at(&mut bytes[pos..], pos as u64) {
++                Ok(0) | Err(_) => return world::unsupported(),
++                Ok(n) => pos += n,
++            }
++        }
++        // Some virtual files advertise a length of zero but yield data.
++        if !matches!(self.read_at(&mut [0], attr.size()), Ok(0)) {
++            return world::unsupported();
++        }
++        world::observe(b'f', path, Ok(&bytes));
++        record_attr(b'm', path, Ok(&attr));
++    }
++
+     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
++        if world::current().is_some() {
++            if opts.custom_flags != 0 {
++                world::unsupported();
++            }
++            if opts.write || opts.append || opts.create || opts.create_new || opts.truncate {
++                world::write(path);
++            } else if !world::private(path) {
++                let file = run_path_with_cstr(path, &|path| File::open_c(path, opts));
++                match &file {
++                    Err(e) => world::observe(b'f', path, Err(e)),
++                    Ok(f) => f.record_input(path),
++                }
++                return file;
++            }
++        }
+         run_path_with_cstr(path, &|path| File::open_c(path, opts))
+     }
+ 
+@@ -1729,6 +1782,7 @@ impl DirBuilder {
+     }
+ 
+     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
++        world::write(p);
+         run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
+     }
+ 
+@@ -1873,6 +1927,34 @@ impl fmt::Debug for Mode {
+ }
+ 
+ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
++    let mut result = open_directory(path);
++    if world::current().is_some() {
++        match &mut result {
++            Err(e) => world::observe(b'd', path, Err(e)),
++            Ok(dir) => {
++                let mut entries: Vec<_> = dir.by_ref().collect();
++                entries.sort_unstable_by(|a, b| {
++                    a.as_ref().ok().map(DirEntry::file_name_os_str)
++                        .cmp(&b.as_ref().ok().map(DirEntry::file_name_os_str))
++                });
++                let mut names = Vec::new();
++                for entry in &entries {
++                    if let Ok(entry) = entry {
++                        names.extend_from_slice(entry.file_name_os_str().as_bytes());
++                        names.push(0);
++                    } else {
++                        world::unsupported();
++                    }
++                }
++                world::observe(b'd', path, Ok(&names));
++                dir.sorted = Some(entries.into_iter());
++            }
++        }
++    }
++    result
++}
++
++fn open_directory(path: &Path) -> io::Result<ReadDir> {
+     let ptr = run_path_with_cstr(path, &|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?;
+     if ptr.is_null() {
+         Err(Error::last_os_error())
+@@ -2098,6 +2180,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
+     Ok(())
+ }
+ 
++pub(super) fn record_attr(kind: u8, path: &Path, attr: Result<&FileAttr, &io::Error>) {
++    let mut bytes = [0; 12];
++    world::observe(kind, path, attr.map(|attr| {
++        bytes[..4].copy_from_slice(&(attr.perm().mode as u32).to_le_bytes());
++        bytes[4..].copy_from_slice(&attr.size().to_le_bytes());
++        &bytes[..]
++    }));
++}
++
+ pub fn stat(p: &CStr) -> io::Result<FileAttr> {
+     cfg_has_statx! {
+         if let Some(ret) = unsafe { try_statx(
+diff --git a/std/src/sys/mod.rs b/std/src/sys/mod.rs
+index 58c8dc43e12aeeb85cacb9368e90cf623b6a6ede..827b7aaa383e1b35546bf72a1f235770549677a8 100644
+--- a/std/src/sys/mod.rs
++++ b/std/src/sys/mod.rs
+@@ -28,6 +28,7 @@ pub mod sync;
+ pub mod thread;
+ pub mod thread_local;
+ pub mod time;
++pub(crate) mod world;
+ 
+ // FIXME(117276): remove this, move feature implementations into individual
+ //                submodules.
+diff --git a/std/src/sys/paths/unix.rs b/std/src/sys/paths/unix.rs
+index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..5712b0872667812df6a1432c51da1be5d01cabe5 100644
+--- a/std/src/sys/paths/unix.rs
++++ b/std/src/sys/paths/unix.rs
+@@ -20,6 +20,12 @@ pub fn getcwd() -> io::Result<PathBuf> {
+ 
+ #[cfg(not(target_os = "espidf"))]
+ pub fn getcwd() -> io::Result<PathBuf> {
++    let result = system_cwd();
++    crate::sys::world::cwd(&result);
++    result
++}
++
++fn system_cwd() -> io::Result<PathBuf> {
+     let mut buf = Vec::with_capacity(512);
+     loop {
+         unsafe {
+@@ -440,6 +446,7 @@ fn darwin_temp_dir() -> PathBuf {
+ }
+ 
+ pub fn temp_dir() -> PathBuf {
++    if let Some(dir) = crate::sys::world::temp_dir() { return dir; }
+     crate::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| {
+         cfg_select! {
+             target_vendor = "apple" => darwin_temp_dir(),
 diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
 index ab02c05ea49a957d0282087558d2b17c59c41b4b..ae5c7a7bdf0a68541cf76fa9f277980d353ea189 100644
 --- a/std/src/sys/process/unix/unix.rs
@@ -2042,11 +2427,338 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..ae5c7a7bdf0a68541cf76fa9f277980d
  
          if self.saw_nul() {
              return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");
+diff --git a/std/src/sys/random/apple.rs b/std/src/sys/random/apple.rs
+index 417198c9d850aceb7954a3d6e0b95dcee10b827e..250071935bbabcc144c090d75c99987d42af9a57 100644
+--- a/std/src/sys/random/apple.rs
++++ b/std/src/sys/random/apple.rs
+@@ -10,6 +10,7 @@
+ //! proven to be App Store-compatible.
+ 
+ pub fn fill_bytes(bytes: &mut [u8]) {
++    if let Some(x) = crate::sys::world::fill_bytes(bytes) { return x; }
+     let ret = unsafe { libc::CCRandomGenerateBytes(bytes.as_mut_ptr().cast(), bytes.len()) };
+     assert_eq!(ret, libc::kCCSuccess, "failed to generate random data");
+ }
+diff --git a/std/src/sys/random/linux.rs b/std/src/sys/random/linux.rs
+index 6a4e4f3e670db3bc2a13ab55502eaf0dfefc668f..b5f8c7844d7b0056fe1a139b441b00f3dd8e82d1 100644
+--- a/std/src/sys/random/linux.rs
++++ b/std/src/sys/random/linux.rs
+@@ -160,10 +160,12 @@ fn getrandom(mut bytes: &mut [u8], insecure: bool) {
+ }
+ 
+ pub fn fill_bytes(bytes: &mut [u8]) {
++    if let Some(x) = crate::sys::world::fill_bytes(bytes) { return x; }
+     getrandom(bytes, false);
+ }
+ 
+ pub fn hashmap_random_keys() -> (u64, u64) {
++    if let Some(x) = crate::sys::world::keys() { return x; }
+     let mut bytes = [0; 16];
+     getrandom(&mut bytes, true);
+     let k1 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+diff --git a/std/src/sys/random/mod.rs b/std/src/sys/random/mod.rs
+index bc3dd501730b79ec681fe9b7a8d90038bae8d8bc..03796887406c8aee38f07195f969c348f8cfc4a1 100644
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -121,6 +121,7 @@ cfg_select! {
+     target_os = "l4re",
+ )))]
+ pub fn hashmap_random_keys() -> (u64, u64) {
++    if let Some(x) = crate::sys::world::keys() { return x; }
+     let mut buf = [0; 16];
+     fill_bytes(&mut buf);
+     let k1 = u64::from_ne_bytes(buf[..8].try_into().unwrap());
+diff --git a/std/src/sys/thread/unix.rs b/std/src/sys/thread/unix.rs
+index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..6ecb9c6caaa0f4da391c1f5c3e5c2881101f3e68 100644
+--- a/std/src/sys/thread/unix.rs
++++ b/std/src/sys/thread/unix.rs
+@@ -551,6 +551,7 @@ pub fn set_name(name: &CStr) {
+ 
+ #[cfg(not(target_os = "espidf"))]
+ pub fn sleep(dur: Duration) {
++    if let Some(x) = crate::sys::world::sleep(dur) { return x; }
+     cfg_select! {
+         // Any unix that has clock_nanosleep
+         // If this list changes update the MIRI chock_nanosleep shim
+@@ -670,6 +671,7 @@ pub fn sleep(dur: Duration) {
+     target_os = "wasi",
+ ))]
+ pub fn sleep_until(deadline: crate::time::Instant) {
++    if let Some(x) = crate::sys::world::sleep_until(deadline) { return x; }
+     use crate::time::Instant;
+ 
+     let timespec = deadline.into_inner().into_timespec();
+@@ -779,6 +781,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
+ 
+ #[cfg(target_vendor = "apple")]
+ pub fn sleep_until(deadline: crate::time::Instant) {
++    if let Some(x) = crate::sys::world::sleep_until(deadline) { return x; }
+     unsafe extern "C" {
+         // This is defined in the public header mach/mach_time.h alongside
+         // `mach_absolute_time`, and like it has been available since the very
+diff --git a/std/src/sys/time/unix.rs b/std/src/sys/time/unix.rs
+index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb28469fa2 100644
+--- a/std/src/sys/time/unix.rs
++++ b/std/src/sys/time/unix.rs
+@@ -21,6 +21,9 @@ impl SystemTime {
+     }
+ 
+     pub fn now() -> SystemTime {
++        if let Some(dur) = crate::sys::world::now() {
++            return SystemTime { t: Timespec::zero().checked_add_duration(&dur).unwrap_or(Timespec::MAX) };
++        }
+         SystemTime { t: Timespec::now(libc::CLOCK_REALTIME) }
+     }
+ 
+@@ -70,6 +73,9 @@ impl Instant {
+     pub(crate) const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+ 
+     pub fn now() -> Instant {
++        if let Some(dur) = crate::sys::world::now() {
++            return Instant { t: Timespec::zero().checked_add_duration(&dur).unwrap_or(Timespec::MAX) };
++        }
+         // https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html
+         Instant { t: Timespec::now(Self::CLOCK_ID) }
+     }
+diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eacf71b97d71b9c29e1c658dbdb267ff7eab0431
+--- /dev/null
++++ b/std/src/sys/world.rs
+@@ -0,0 +1,206 @@
++//! Inputs of one test. Only the harness installs a world, after the compiler has
++//! ruled out effects that could observe the difference between its clock and the OS.
++use crate::cell::RefCell;
++use crate::ffi::{OsStr, OsString};
++use crate::hash::{DefaultHasher, Hash, Hasher};
++use crate::sync::{Arc, Mutex};
++use crate::time::{Duration, Instant};
++use crate::io;
++
++type Environment = Vec<(OsString, OsString)>;
++
++pub(crate) struct World {
++    files: Mutex<Files>,
++    seed: Mutex<u64>,
++    clock: Mutex<Duration>,
++    env: Mutex<Environment>,
++}
++
++thread_local! {
++    static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
++}
++
++pub(crate) fn current() -> Option<Arc<World>> {
++    // std can also be called by a TLS destructor after this slot is gone.
++    CURRENT.try_with(|slot| slot.borrow().clone()).ok().flatten()
++}
++
++pub(crate) fn enter(world: Option<Arc<World>>) {
++    CURRENT.with(|slot| slot.replace(world));
++}
++
++#[doc(hidden)]
++#[unstable(feature = "blaze_test_world", issue = "none")]
++pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
++    let previous = current();
++    enter(test.map(|(name, env, folder)| {
++        let mut hash = DefaultHasher::new();
++        name.hash(&mut hash);
++        Arc::new(World {
++            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
++            seed: Mutex::new(hash.finish()),
++            clock: Mutex::new(Duration::from_secs(1_767_225_600)), // 2026-01-01
++            env: Mutex::new(env.to_vec()),
++        })
++    }));
++    let world = previous?;
++    let mut files = world.files.lock().ok()?;
++    if files.made {
++        match crate::fs::remove_dir_all(&files.temp) {
++            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
++            _ => {}
++        }
++    }
++    files.log.take()
++}
++
++// SplitMix64. This stream is for repeatable tests only.
++fn next(seed: &mut u64) -> u64 {
++    *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
++    let x = (*seed ^ (*seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
++    let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
++    x ^ (x >> 31)
++}
++
++pub(crate) fn keys() -> Option<(u64, u64)> {
++    let world = current()?;
++    let mut seed = world.seed.lock().unwrap();
++    Some((next(&mut seed), next(&mut seed)))
++}
++
++pub(crate) fn fill_bytes(bytes: &mut [u8]) -> Option<()> {
++    let world = current()?;
++    let mut seed = world.seed.lock().unwrap();
++    for chunk in bytes.chunks_mut(8) {
++        chunk.copy_from_slice(&next(&mut seed).to_le_bytes()[..chunk.len()]);
++    }
++    Some(())
++}
++
++pub(crate) fn now() -> Option<Duration> {
++    let world = current()?;
++    let mut clock = world.clock.lock().unwrap();
++    let time = *clock;
++    *clock = time.saturating_add(Duration::from_micros(1));
++    Some(time)
++}
++
++pub(crate) fn sleep(dur: Duration) -> Option<()> {
++    let world = current()?;
++    let mut clock = world.clock.lock().unwrap();
++    *clock = clock.saturating_add(dur);
++    Some(())
++}
++
++#[cfg(any(target_os = "linux", target_vendor = "apple"))]
++pub(crate) fn sleep_until(deadline: Instant) -> Option<()> {
++    let world = current()?;
++    let mut clock = world.clock.lock().unwrap();
++    let time = deadline.into_inner().into_timespec();
++    if let Ok(dur) = time.sub_timespec(&crate::sys::time::UNIX_EPOCH.t) {
++        *clock = (*clock).max(dur);
++    }
++    Some(())
++}
++
++pub(crate) fn env() -> Option<Environment> {
++    Some(current()?.env.lock().unwrap().clone())
++}
++
++pub(crate) fn getenv(key: &OsStr) -> Option<Option<OsString>> {
++    let world = current()?;
++    let vars = world.env.lock().unwrap();
++    Some(vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
++}
++
++pub(crate) fn change(key: &OsStr, value: Option<&OsStr>) -> Option<io::Result<()>> {
++    let world = current()?;
++    let bytes = key.as_encoded_bytes();
++    if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0)
++        || value.is_some_and(|v| v.as_encoded_bytes().contains(&0))
++    {
++        return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
++    }
++    let mut vars = world.env.lock().unwrap();
++    vars.retain(|(k, _)| k != key);
++    if let Some(v) = value {
++        vars.push((key.to_owned(), v.to_owned()));
++    }
++    Some(Ok(()))
++}
++
++use crate::path::{Component, Path, PathBuf};
++
++struct Files {
++    temp: PathBuf,
++    made: bool,
++    log: Option<Vec<u8>>,
++}
++
++pub(crate) fn temp_dir() -> Option<PathBuf> {
++    let world = current()?;
++    let mut files = world.files.lock().unwrap();
++    if !files.made {
++        let dir = files.temp.clone();
++        drop(files);
++        // Do not hold the hook lock across a call back into sys::fs.
++        let ok = crate::fs::create_dir(&dir).is_ok();
++        files = world.files.lock().unwrap();
++        files.made = ok;
++        if !ok { files.log = None; }
++    }
++    Some(files.temp.clone())
++}
++
++// Linking and renaming from outside invalidate the whole observation.
++pub(crate) fn private(path: &Path) -> bool {
++    let Some(world) = current() else { return false };
++    let files = world.files.lock().unwrap();
++    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
++}
++
++pub(crate) fn unsupported() {
++    if let Some(world) = current() {
++        world.files.lock().unwrap().log = None;
++    }
++}
++
++pub(crate) fn write(path: &Path) {
++    if !private(path) { unsupported(); }
++}
++
++pub(crate) fn cwd(result: &io::Result<PathBuf>) {
++    match result {
++        Ok(dir) => observe(b'w', dir, Ok(&[])),
++        Err(_) => unsupported(),
++    }
++}
++
++// Frame raw bytes so names can contain newlines. Only digests survive learning.
++pub(crate) fn observe(kind: u8, path: &Path, result: Result<&[u8], &io::Error>) {
++    let Some(world) = current() else { return };
++    if private(path) { return; }
++    let absolute = if path.is_absolute() {
++        path.to_owned()
++    } else if let Ok(dir) = crate::env::current_dir() {
++        dir.join(path)
++    } else {
++        return unsupported();
++    };
++    let (missing, bytes) = match result {
++        Ok(bytes) => (0, bytes),
++        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => (1, &[][..]),
++        Err(_) => return unsupported(),
++    };
++    let mut files = world.files.lock().unwrap();
++    let Some(log) = files.log.as_mut() else { return };
++    log.extend_from_slice(&[kind, missing]);
++    for field in [path.as_os_str().as_encoded_bytes(), absolute.as_os_str().as_encoded_bytes(), bytes] {
++        if field.len() > (32 << 20) || log.len() > (64 << 20) {
++            files.log = None;
++            return;
++        }
++        log.extend_from_slice(&(field.len() as u32).to_le_bytes());
++        log.extend_from_slice(field);
++    }
++}
+diff --git a/std/src/thread/lifecycle.rs b/std/src/thread/lifecycle.rs
+index b435f7185f043528979652c1f55caa90d2b8bb86..57aa9af42ec02b466b7d9c220f6f02089b2f6fd8 100644
+--- a/std/src/thread/lifecycle.rs
++++ b/std/src/thread/lifecycle.rs
+@@ -63,7 +63,9 @@ where
+ 
+     // The entrypoint of the Rust thread, after platform-specific thread
+     // initialization is done.
++    let world = crate::sys::world::current();
+     let rust_start = move || {
++        if world.is_some() { crate::sys::world::enter(world); }
+         let f = f.into_inner();
+         let try_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+             crate::sys::backtrace::__rust_begin_short_backtrace(|| hooks.inherit_and_run());
 diff --git a/test/src/lib.rs b/test/src/lib.rs
-index eea136c450121d8a95f595ba52496129a796e6ba..5642400e02ac53513cf2c7c3224e0cbf1468c481 100644
+index eea136c450121d8a95f595ba52496129a796e6ba..888e3a3e4401df2f79257eed896ded1f269653ed 100644
 --- a/test/src/lib.rs
 +++ b/test/src/lib.rs
-@@ -72,6 +72,7 @@ mod term;
+@@ -25,6 +25,7 @@
+ #![feature(process_exitcode_internals)]
+ #![feature(panic_can_unwind)]
+ #![cfg_attr(test, feature(test))]
++#![feature(blaze_test_world)]
+ #![feature(thread_spawn_hook)]
+ #![allow(internal_features)]
+ #![warn(rustdoc::unescaped_backticks)]
+@@ -72,6 +73,7 @@ mod term;
  mod test_result;
  mod time;
  mod types;
@@ -2054,17 +2766,17 @@ index eea136c450121d8a95f595ba52496129a796e6ba..5642400e02ac53513cf2c7c3224e0cbf
  
  #[cfg(test)]
  mod tests;
-@@ -110,6 +111,9 @@ fn test_main_inner(args: &[String], tests: TestList<'_>, options: Option<Options
+@@ -110,6 +112,9 @@ fn test_main_inner(args: &[String], tests: TestList<'_>, options: Option<Options
      if let Some(options) = options {
          opts.options = options;
      }
 +    if let Some(log) = unchanged::log() {
-+        opts.logfile = Some(log);
++        if opts.logfile.is_none() { opts.logfile = Some(log); }
 +    }
      if opts.list {
          if let Err(e) = console::list_tests_console(&opts, tests) {
              eprintln!("error: io error when listing tests: {e:?}");
-@@ -175,6 +179,8 @@ pub fn test_main_env_args(tests: &[&TestDescAndFn]) -> ExitCode {
+@@ -175,6 +180,8 @@ pub fn test_main_env_args(tests: &[&TestDescAndFn]) -> ExitCode {
      // the entire test list (as that list could be big)!
      let args = env::args().collect::<Vec<_>>();
      // Tests are sorted by name at compile time by mk_tests_slice.
@@ -2073,12 +2785,22 @@ index eea136c450121d8a95f595ba52496129a796e6ba..5642400e02ac53513cf2c7c3224e0cbf
      let tests = TestList::new(tests, TestListOrder::Sorted);
      test_main_inner(&args, tests, None)
  }
+@@ -723,7 +730,9 @@ fn run_test_in_process(
+     }
+ 
+     let start = report_time.then(Instant::now);
++    let fixed = unchanged::enter(desc.name.as_slice());
+     let result = fold_err(catch_unwind(AssertUnwindSafe(|| runnable_test.run())));
++    if fixed { unchanged::finish(desc.name.as_slice()); }
+     let exec_time = start.map(|start| {
+         let duration = start.elapsed();
+         TestExecTime(duration)
 diff --git a/test/src/unchanged.rs b/test/src/unchanged.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..07feec62adc3b05e8ec2ba507d03d911613814c2
+index 0000000000000000000000000000000000000000..c39b7a06e4c40aea6492ec72fe8a060d7c641189
 --- /dev/null
 +++ b/test/src/unchanged.rs
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,62 @@
 +//! `blaze test` runs only the tests that can do something else than when they last passed. It names a folder in
 +//! `BLAZE_TESTS`: `leave` has a line for each test that needs no run, and `log` gets a line for each that ran.
 +
@@ -2100,6 +2822,12 @@ index 0000000000000000000000000000000000000000..07feec62adc3b05e8ec2ba507d03d911
 +        eprintln!("error: cannot read which tests are unchanged: {e}");
 +        process::exit(super::ERROR_EXIT_CODE.into())
 +    });
++    let fixed = fs::read_to_string(folder.join("fixed")).expect("cannot read fixed test names");
++    let mut vars: Vec<_> = env::vars_os()
++        .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_"))
++        .collect();
++    vars.sort();
++    INPUTS.set((fixed.lines().map(String::from).collect(), vars)).expect("called once");
 +    FOLDER.set(folder).expect("it is called once");
 +    let mut names: Vec<&str> = text.lines().collect();
 +    names.sort_unstable();
@@ -2109,4 +2837,29 @@ index 0000000000000000000000000000000000000000..07feec62adc3b05e8ec2ba507d03d911
 +/// Where the results go too.
 +pub(crate) fn log() -> Option<PathBuf> {
 +    Some(FOLDER.get()?.join("log"))
++}
++
++use std::ffi::OsString;
++
++// Snapshot before any test can change the process environment. The compiler
++// writes names in sorted order, including on filtered and forced runs.
++static INPUTS: OnceLock<(Vec<String>, Vec<(OsString, OsString)>)> = OnceLock::new();
++
++pub(crate) fn enter(name: &str) -> bool {
++    if let Some((fixed, vars)) = INPUTS.get() {
++        if fixed.binary_search_by(|s| s.as_str().cmp(name)).is_ok() {
++            let _ = std::blaze_test_world(Some((name, vars, FOLDER.get().unwrap().clone())));
++            return true;
++        }
++    }
++    false
++}
++
++pub(crate) fn finish(name: &str) {
++    if let Some(mut log) = std::blaze_test_world(None) {
++        let (fixed, _) = INPUTS.get().unwrap();
++        let index = fixed.binary_search_by(|s| s.as_str().cmp(name)).unwrap();
++        log.push(0); // Detect short writes.
++        let _ = fs::write(FOLDER.get().unwrap().join(format!("inputs-{index}")), log);
++    }
 +}

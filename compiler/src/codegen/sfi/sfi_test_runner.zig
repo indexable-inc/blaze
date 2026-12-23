@@ -8,7 +8,7 @@ const supported = sfi.supported;
 const now = @import("../../accel/platform.zig").now;
 
 pub const TestEntry = []const u32;
-pub const Outcome = enum { passed, failed, trapped, timeout };
+pub const Outcome = enum { passed, failed, trapped, fuel_exhausted };
 pub const BatchReport = struct {
     allocator: std.mem.Allocator,
     outcomes: []Outcome,
@@ -23,7 +23,7 @@ const siglongjmp = @import("../../fast/os_fast.zig").siglongjmp;
 extern fn blaze_batch_call(*Jump, usize, *sfi.SfiHostCtx, usize, u64, *u64) c_int;
 
 // Keep returns-twice semantics entirely outside Zig's optimizer. Save
-// entry, context, base, deadline and result pointer across sigsetjmp.
+// entry, context, base, fuel and result pointer across sigsetjmp.
 comptime {
     if (supported) asm (
         \\.text
@@ -76,13 +76,7 @@ fn fault(sig: p.SIG, info: *const p.siginfo_t, raw: ?*anyopaque) callconv(.c) vo
     }
 }
 
-fn ticks() u64 {
-    return asm volatile ("mrs %[v], cntvct_el0"
-        : [v] "=r" (-> u64),
-    );
-}
-
-fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32) !Outcome {
+fn execute(engine: *sfi.SfiEngine, words: TestEntry, fuel: u16) !Outcome {
     const len = try engine.prepareBatch(words);
     const guest = &engine.guest;
     const heap = guest.heap();
@@ -93,13 +87,9 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32) !Outcome {
     const slot: *volatile ?*Recovery = &current;
     slot.* = &frame;
     defer slot.* = null;
-    const hz = asm volatile ("mrs %[v], cntfrq_el0"
-        : [v] "=r" (-> u64),
-    );
-    const deadline = ticks() + hz * ms / 1000;
     var result: u64 = undefined;
-    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr), deadline, &result) != 0) return .trapped;
-    if (guest.ctx.fuel_exhausted != 0 or ticks() >= deadline) return .timeout;
+    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr), fuel, &result) != 0) return .trapped;
+    if (guest.ctx.fuel_exhausted != 0) return .fuel_exhausted;
     return if (result == 0) .passed else .failed;
 }
 
@@ -116,7 +106,7 @@ const Worker = struct {
     state: enum { idle, running, stop } = .idle,
     tests: []const TestEntry = undefined,
     outcomes: []Outcome = undefined,
-    ms: u32 = undefined,
+    fuel: u16 = undefined,
     failure: ?anyerror = null,
     index: usize,
 
@@ -153,7 +143,7 @@ const Worker = struct {
             }
             var i = self.index;
             while (i < self.tests.len) : (i += lanes) {
-                self.outcomes[i] = execute(&self.engine, self.tests[i], self.ms) catch |err| {
+                self.outcomes[i] = execute(&self.engine, self.tests[i], self.fuel) catch |err| {
                     self.failure = err;
                     break;
                 };
@@ -185,9 +175,10 @@ pub const SfiTestPool = struct {
         for (self.workers) |*w| w.stop();
         self.allocator.destroy(self.workers);
     }
-    pub fn runBatch(self: *SfiTestPool, tests: []const TestEntry, watchdog_ms: u32) !BatchReport {
+    /// One unit per taken backward branch or self-loop, per guest. A u16
+    /// bounds the number of straight-line runs through the 16K-word image.
+    pub fn runBatch(self: *SfiTestPool, tests: []const TestEntry, fuel: u16) !BatchReport {
         if (!supported) return error.UnsupportedPlatform;
-        if (watchdog_ms == 0) return error.InvalidWatchdog;
         if (busy.swap(true, .acq_rel)) return error.RunnerBusy;
         defer busy.store(false, .release);
         const begin = now();
@@ -200,7 +191,7 @@ pub const SfiTestPool = struct {
             sync(c.pthread_mutex_lock(&w.mutex));
             w.tests = tests;
             w.outcomes = outcomes;
-            w.ms = @min(5000, watchdog_ms);
+            w.fuel = fuel;
             w.failure = null;
             w.state = .running;
             sync(c.pthread_cond_signal(&w.ready));

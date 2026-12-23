@@ -406,17 +406,37 @@ pub const State = struct {
     }
 };
 
-// `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
+pub const EditRun = struct {
+    count: usize,
+    seed: u64,
+    verbose: bool,
+
+    pub fn init() !EditRun {
+        const t = std.testing;
+        var env = try t.environ.createMap(t.allocator);
+        defer env.deinit();
+        return parse(env.get("BLAZE_EDIT_FUEL"), env.get("BLAZE_SEED"));
+    }
+
+    fn parse(raw: ?[]const u8, seed: ?[]const u8) !EditRun {
+        const count = if (raw) |n| try std.fmt.parseUnsigned(usize, n, 10) else 160;
+        if (count == 0) return error.EmptyEditRun;
+        return .{ .count = count, .seed = if (seed) |n| try std.fmt.parseUnsigned(u64, n, 10) else 1, .verbose = raw != null };
+    }
+};
+
+test "rust.reuse deterministic edit fuel" {
+    const t = std.testing;
+    try t.expectEqual(EditRun{ .count = 160, .seed = 1, .verbose = false }, try EditRun.parse(null, null));
+    try t.expectEqual(EditRun{ .count = 1, .seed = 0, .verbose = true }, try EditRun.parse("1", "0"));
+    try t.expectError(error.EmptyEditRun, EditRun.parse("0", null));
+}
+
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
-    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `dev fast random` gives more.
-    var env = try t.environ.createMap(t.allocator);
-    defer env.deinit();
-    const given = env.get("BLAZE_SECONDS");
-    const budget = if (given) |n| try std.fmt.parseInt(u64, n, 10) else 4;
-    const start = std.Io.Clock.awake.now(t.io).nanoseconds;
-    const seed = if (env.get("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1;
-    var prng: std.Random.DefaultPrng = .init(seed);
+    const trial = try EditRun.init();
+    errdefer std.debug.print("BLAZE_EDIT_FUEL={d} BLAZE_SEED={d}\n", .{ trial.count, trial.seed });
+    var prng: std.Random.DefaultPrng = .init(trial.seed);
     const random = prng.random();
     var state: State = .{ .order = std.simd.iota(u8, pieces.len) };
     var held: std.heap.ArenaAllocator = .init(t.allocator);
@@ -425,7 +445,7 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
     // By kind of edit: how many, those that had names and an old graph, their bodies, those checked again, answers compared.
     var sums: [std.enums.values(Edit).len][5]usize = @splat(@splat(0));
     var n: usize = 0;
-    while (std.Io.Clock.awake.now(t.io).nanoseconds - start < budget * std.time.ns_per_s) : (n += 1) {
+    while (n < trial.count) : (n += 1) {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -454,7 +474,7 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
             state = last;
         }
     }
-    if (given != null) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
+    if (trial.verbose) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
 }
 
 fn readTwo(_: A, name: S) !S {
