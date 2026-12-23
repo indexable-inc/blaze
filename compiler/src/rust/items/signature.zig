@@ -65,7 +65,12 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
             var result = try function(q, d, &c, flags, call, f.params, f.ret, if (enabled) f.from else null);
             const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
             try constrained.check(q, d, .function, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
-            result.implicit = q.source(d).tree.hidden(f, try q.active(d, f.params));
+            const written = &q.source(d).tree;
+            const active = try q.active(d, f.params);
+            result.implicit = written.hidden(f, active);
+            result.measured = f.body != .none and (written.measure(f.ret) != null or for (active) |param| {
+                if (written.tag(param) == .param and written.measure(written.as(.param, param).ty) != null) break true;
+            } else false);
             return result;
         },
         .expr_closure => |f| {
