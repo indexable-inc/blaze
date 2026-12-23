@@ -118,11 +118,21 @@ the code, then by the tokens it takes. Do not judge it by the number of characte
 - **Obligations cannot be forgotten.** A value that must be closed, committed or freed is an
   error if it is dropped without that.
 - **One way to say each thing.** Two spellings mean the reader must learn whether they differ.
-- **Few features that combine.** Add a general one that removes several special cases. If a
+- **Few primitives that combine.** Add a general one that removes several special cases. If a
   library can do it, leave the compiler alone.
+- **The standard library gets no privilege.** Whatever it needs that a user's library cannot do is a
+  primitive we have not found yet. `println!` needs text whose holes are typed, and code as an argument.
+  With [those two](plan/design/without-macros.md) it is an ordinary function, and so is everyone's `sql(..)`.
+- **A ban is right when what replaces it is better.** If we keep an exception to our own ban, either
+  the ban is wrong or a primitive is missing. Find out which before you add the exception.
 
-*Rules out:* ambient globals, silent defaults, an inferred fact that no command can print, and
-shorter syntax that hides something the reader cannot ask for.
+A good primitive passes four tests. It replaces at least three things that look unrelated. It has one
+meaning that does not depend on where it stands. It combines with the others without a rule for each
+pair. A library can build on it something that its designer did not think of.
+
+*Rules out:* ambient globals, silent defaults, an inferred fact that no command can print,
+shorter syntax that hides something the reader cannot ask for, and names the compiler treats specially
+because they are in our library.
 
 ## 4. One standard library that people enjoy
 
