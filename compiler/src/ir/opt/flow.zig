@@ -166,7 +166,7 @@ const Walk = struct {
         if (v >= f.insts.len or f.insts.items(.op)[v] == .const_u64) return;
         const ty = f.insts.items(.ty)[v];
         if (ty != .u64 and ty != .i1) return;
-        const c = w.known(v) orelse return;
+        const c = w.s.known(v) orelse return;
         if (!cost.immediate(c)) return;
         const slot = try w.constants.getOrPut(w.plan.a, c);
         if (!slot.found_existing) {
@@ -185,24 +185,17 @@ const Walk = struct {
         _ = ready.apply();
     }
 
-    /// The one word that `id` is here. What was learned since a comparison ran may decide it now.
-    fn known(w: *const Walk, id: Id) ?u64 {
-        if (w.s.of(id).single()) |c| return c;
-        if (id >= w.f.insts.len or w.s.home[id] == w.s.block) return null;
-        const x = w.f.insts.get(id);
-        if (!x.op.isCompare()) return null;
-        return @intFromBool(w.s.decide(x.op, x.lhs, x.rhs) orelse return null);
-    }
-
-    /// The arm that a `select` has taken, wherever its condition is decided.
+    /// What `id` copies, and the arm that a `select` has taken, wherever its condition is decided.
     fn arm(w: *const Walk, id: Id) Id {
         var v = id;
         for (0..4) |_| {
             if (v >= w.f.insts.len) break;
             const x = w.f.insts.get(v);
-            if (x.op != .select) break;
-            const c = w.known(x.lhs) orelse break;
-            const to = if (c != 0) x.rhs else x.aux;
+            // A copy with a second word is a proof about this name of the value.
+            const to = if (x.op == .copy and x.rhs == NONE and x.aux == NONE) x.lhs else if (x.op == .select)
+                if ((w.s.known(x.lhs) orelse break) != 0) x.rhs else x.aux
+            else
+                break;
             if (to >= w.f.insts.len or w.f.insts.items(.ty)[to] != x.ty) break;
             v = to;
         }
@@ -259,7 +252,7 @@ const Walk = struct {
             const case = w.s.suppose();
             defer w.s.forget(case);
             try w.s.assume(x.lhs, truth, .operation);
-            if (w.s.of(v).single() == c) return v;
+            if (w.s.estimate(v, 3).single() == c) return v;
         }
         return null;
     }
@@ -271,12 +264,12 @@ const Walk = struct {
             const c = w.s.of(pair[1]).single() orelse continue;
             if (pair[0] >= f.insts.len or f.insts.items(.op)[pair[0]] != .select) continue;
             const v = f.insts.get(pair[0]);
-            if (w.s.of(v.lhs).umax > 1 or f.insts.items(.ty)[v.lhs] != x.ty) continue;
             const taken = w.s.arm(pair[0], .exact(c)) orelse continue;
             if (w.s.armOf(pair[0], taken).single() != c) continue;
-            if (taken == (x.op == .cmp_eq)) return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
+            const same = taken == (x.op == .cmp_eq);
+            if (same and w.s.of(v.lhs).umax <= 1 and f.insts.items(.ty)[v.lhs] == x.ty) return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
             const zero = try w.plan.emit(ssa.Inst.makeConst(.u64, 0));
-            _ = try w.plan.emit(.{ .op = .cmp_eq, .ty = x.ty, .lhs = v.lhs, .rhs = zero });
+            _ = try w.plan.emit(.{ .op = if (same) .cmp_ne else .cmp_eq, .ty = x.ty, .lhs = v.lhs, .rhs = zero });
             try w.plan.stage(id, .replace);
             w.changed = true;
             return;
@@ -322,7 +315,7 @@ const Walk = struct {
             if (!truth) std.mem.swap(Block, &x.rhs, &x.aux);
             w.set(id, x);
         }
-        const r: facts.Range = if (w.known(x.lhs)) |c| .exact(c) else w.s.of(x.lhs);
+        const r: facts.Range = if (w.s.known(x.lhs)) |c| .exact(c) else w.s.of(x.lhs);
         if (r.has(0) and r.umax != 0) return;
         const to = if (r.umax == 0) x.aux else x.rhs;
         w.set(id, .{ .op = .branch, .ty = .void, .lhs = x.lhs, .rhs = to, .aux = to });
