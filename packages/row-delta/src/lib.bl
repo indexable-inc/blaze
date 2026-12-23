@@ -1,0 +1,95 @@
+//! Feed the selected rows of a pinned snapshot to a signed relation.
+//! The caller decides which columns identify a row across revisions.
+#![feature(allocator_api)]
+
+#[derive(Debug)]
+pub type Error { Scan(blaze_rows::Error) | Query(blaze_delta::Error) }
+
+/// Apply the ordinary source planner first, including ordering and limits.
+/// A failed scan or allocation never publishes a partial answer.
+pub fn collect<S, P, T, A>(
+    move query: blaze_rows::Query<S, P>, move alloc: A,
+    move project: impl Fn(&S::Row) -> T,
+) -> Result<blaze_delta::Bag<T, A>, Error>
+where
+    S: blaze_rows::Source,
+    P: blaze_rows::query::Checks<S>,
+    T: Clone + Eq,
+    A: core::alloc::Allocator + Copy,
+{
+    let mut rows = blaze_delta::Bag::new(alloc);
+    let mut status = Ok(());
+    query.drive(|row| {
+        status = rows.add(project(&row), 1);
+        status.is_ok()
+    }).map_err(Error::Scan)?;
+    status.map_err(Error::Query)?;
+    Ok(move rows)
+}
+
+/// Pairs are (caller, callee). A cycle is retracted when its last exit
+/// disappears. The limit includes the final round with no new callers.
+pub fn callers<T: Copy + Eq, A: core::alloc::Allocator + Copy>(
+    move target: T, rounds: usize,
+) -> blaze_delta::Plan<(T, T), T, A, impl Fn(
+    &blaze_delta::Bag<(T, T), A>, &blaze_delta::Bag<(T, T), A>, Option<&blaze_delta::Bag<T, A>>,
+) -> Result<blaze_delta::Bag<T, A>, blaze_delta::Error>> {
+    blaze_delta::input::<(T, T), A>().fix(rounds, move |edges, reached: &blaze_delta::Reach<T, A>| {
+        let direct = edges.filter(|e| e.1 == target)?.map(|e| e.0)?;
+        direct.union(&edges.join(reached, |e, node| (e.1 == *node).then_some(e.0))?)
+    })
+}
+
+#[test]
+fn question_callers_retract_and_stop() {
+    type Call(from: u32, to: u32, active: bool)
+    let edges = [
+        Call { from: 2, to: 1, active: true },
+        Call { from: 1, to: 2, active: true },
+        Call { from: 2, to: 0, active: true },
+        Call { from: 3, to: 0, active: false },
+    ];
+    let a = blaze_own::testing::TestHeap;
+    let scan = blaze_rows::records::records(&edges).where(.active);
+    let Ok(rows) = collect(move scan, a, |e| (e.from, e.to)) else { panic!("scan failed"); };
+    let mut watch = callers(0, 4).keep(a);
+    let Ok(added) = watch.apply(rows.rows()) else { panic!("initial walk failed"); };
+    assert!(added.contains(&1) && added.contains(&2) && !added.contains(&3));
+    let exit = blaze_delta::Change { row: (2, 0), count: -1 };
+    let Ok(removed) = watch.apply(&[exit]) else { panic!("retraction failed"); };
+    let Ok(current) = added.union(&removed) else { panic!("sum failed"); };
+    assert!(current.rows().is_empty());
+    assert!(matches!(callers(0, 1).run(&rows), Err(blaze_delta::Error::RoundLimit)));
+}
+
+#[test]
+fn question_callers_agree_with_store_after_branch_change() {
+    let edges = [
+        blaze_code_store::Edge { dependency: 2, caller: 3 },
+        blaze_code_store::Edge { dependency: 1, caller: 2 },
+        blaze_code_store::Edge { dependency: 3, caller: 1 },
+        blaze_code_store::Edge { dependency: 1, caller: 2 },
+    ];
+    let a = blaze_own::testing::TestHeap;
+    let mut question = callers(1u128, 5).keep(a);
+    let mut previous = blaze_delta::Bag::new(a);
+    let mut answer = blaze_delta::Bag::new(a);
+    for n in [4usize, 1] {
+        let branch = blaze_code_store::Calls { head: [n as u8; 32], edges: &edges[..n] };
+        let scan = blaze_rows::records::records(branch.edges);
+        let Ok(snapshot) = collect(move scan, a, |e| (e.caller, e.dependency)) else { panic!("scan"); };
+        let Ok(batch) = snapshot.minus(&previous) else { panic!("difference"); };
+        let Ok(changed) = question.apply(batch.rows()) else { panic!("advance"); };
+        let Ok(current) = answer.union(&changed) else { panic!("answer"); };
+        let mut scratch = [0; 3];
+        let Ok(check) = branch.recheck(1, mut scratch) else { panic!("recheck"); };
+        for id in [1u128, 2, 3] {
+            assert_eq!(check.contains(&id), id == 1 || current.contains(&id));
+        }
+        if n == 4 {
+            assert!(matches!(branch.recheck(1, &mut [0; 2]), Err(blaze_code_store::Error::Scratch)));
+        }
+        answer = current;
+        previous = snapshot;
+    }
+}
