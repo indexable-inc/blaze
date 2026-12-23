@@ -68,8 +68,8 @@ const Document = struct {
         return p;
     }
 
-    fn pathPatches(d: Document, a: A) ![]const m.Dep {
-        var result: std.ArrayList(m.Dep) = .empty;
+    fn patchSources(d: Document, a: A) ![]const m.Patch {
+        var result: std.ArrayList(m.Patch) = .empty;
         for (d.tables) |t| {
             if (t.path.len == 0 or !eq(t.path[0], "patch")) continue;
             if (t.path.len >= 2 and !eq(t.path[1], "crates-io")) return error.UnsupportedPatchRegistry;
@@ -78,12 +78,14 @@ const Document = struct {
                 continue;
             }
             if (t.path.len != 3) return error.UnsupportedPatch;
-            const rel = t.get("path") orelse return error.UnsupportedPatchSource;
+            const git = t.get("git");
+            if (t.field("git") != null and t.field("path") != null) return error.UnsupportedPatchSource;
             try result.append(a, .{
-                .name = t.path[2],
                 .package = t.get("package") orelse t.path[2],
-                .req = t.get("version") orelse "*",
-                .path = try path.resolveAlloc(a, &.{ d.dir, rel }),
+                .source = if (git != null) .git else if (t.get("path")) |rel|
+                    .{ .path = try path.resolveAlloc(a, &.{ d.dir, rel }) }
+                else
+                    return error.UnsupportedPatchSource,
             });
         }
         return result.items;
@@ -100,7 +102,7 @@ pub fn within(base: S, dir: S) bool {
 
 pub const Workspace = struct {
     roots: []const m.Package,
-    patches: []const m.Dep,
+    patches: []const m.Patch,
     dir: S,
     profile: []const profile.Rule,
 };
@@ -118,10 +120,10 @@ pub fn single(a: A, io: Io, dir: S) !m.Package {
     return d.package(a, io, null);
 }
 
-pub fn patches(a: A, io: Io, dir: S) ![]const m.Dep {
+pub fn patches(a: A, io: Io, dir: S) ![]const m.Patch {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const root = (try d.workspace(a, io)) orelse d;
-    return root.pathPatches(a);
+    return root.patchSources(a);
 }
 
 /// What the manifest in `dir` says about the checks, whatever workspace is around it.
@@ -144,7 +146,7 @@ pub fn readSelected(a: A, io: Io, dir: S, selection: Selection) !Workspace {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const ws = try d.workspace(a, io);
     const root = ws orelse d;
-    return .{ .roots = try select(a, io, if (selection == .all) root else d, ws, selection), .patches = try root.pathPatches(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
+    return .{ .roots = try select(a, io, if (selection == .all) root else d, ws, selection), .patches = try root.patchSources(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
 }
 
 fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]const m.Package {
@@ -265,7 +267,7 @@ test "rust.package workspace selection, inheritance and patches" {
     try t.expectEqual(2, w.roots[0].resolver);
     try t.expectEqualStrings("1.2.3", w.roots[0].version);
     try t.expectEqual(1, w.patches.len);
-    try t.expectEqualStrings(w.roots[0].dir, w.patches[0].path.?);
+    try t.expectEqualStrings(w.roots[0].dir, w.patches[0].source.path);
     const child = try read(a, io, w.roots[0].dir);
     try t.expectEqualStrings(root, child.dir);
     try t.expectEqual(1, child.profile.len);

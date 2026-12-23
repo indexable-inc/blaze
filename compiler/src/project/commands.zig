@@ -599,6 +599,7 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 
 pub const BuildOptions = struct {
     limits: []const caps.Limit = &.{},
+    caps_default: ?u16 = null,
     rows: ?*Rows = null,
     /// This process builds more after this, as a session does. The next library needs the address of this one.
     stays: bool = false,
@@ -690,6 +691,7 @@ pub const RunOptions = struct {
         var write: std.ArrayList(S) = .empty;
         var net = false;
         var limits: std.ArrayList(caps.Limit) = .empty;
+        var caps_default: ?u16 = null;
         var inherit_stdin = false;
         var saved = false;
         var member: ?S = null;
@@ -700,6 +702,12 @@ pub const RunOptions = struct {
                 if (i == args.len or member != null or args[i].len == 0 or args[i][0] == '-') return null;
                 for (args[i]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
                 member = args[i];
+                continue;
+            }
+            if (std.mem.eql(u8, args[i], "--caps-default")) {
+                i += 1;
+                if (i == args.len or caps_default != null) return null;
+                caps_default = caps.parseList(args[i]) orelse return null;
                 continue;
             }
             if (std.mem.eql(u8, args[i], "--caps")) {
@@ -731,6 +739,7 @@ pub const RunOptions = struct {
         if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or member != null)) return null;
         var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
         opts.limits = limits.items;
+        opts.caps_default = caps_default;
         return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .stdin = inherit_stdin, .saved = saved };
     }
 
@@ -956,7 +965,9 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var built: Built = .{ .what = try std.fmt.allocPrint(a, "{s}{t} {} {} {} {s} {s}", .{ if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
-    const from: From = if (lib == null and o.output == null and o.limits.len == 0) .{ .built = &built } else .verdicts;
+    // A reused executable has no per-instance capability evidence.
+    const audit_caps = o.limits.len != 0 or o.caps_default != null;
+    const from: From = if (lib == null and o.output == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
@@ -1001,7 +1012,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
-        const policy: ?caps.Policy = if (o.limits.len == 0) null else .{ .limits = o.limits, .plan = &l.package.plan };
+        const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
         const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy) orelse {
             status = 2;
             continue;
@@ -2092,9 +2103,13 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     var out: Io.Writer.Allocating = .init(a);
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try run(t.io, .{ .build = .{ .dir = dir } }, &.{}, &out.writer));
-    const denied = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none" })).?;
+    const named_only = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none" })).?;
+    try t.expectEqual(2, try run(t.io, named_only, &.{}, &out.writer));
+    const unlisted = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none" })).?;
+    try t.expectEqual(2, try run(t.io, unlisted, &.{}, &out.writer));
+    const denied = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none", "--caps-default", "process" })).?;
     try t.expectEqual(2, try run(t.io, denied, &.{}, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "old-dep@1.0.0 exceeds its capability limit: process") != null);
-    const allowed = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=process" })).?;
+    const allowed = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none", "--caps", "old-dep=process" })).?;
     try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
 }
