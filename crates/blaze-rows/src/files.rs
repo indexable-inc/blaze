@@ -96,6 +96,7 @@ pub trait Disk {
     fn stat(&self, entry: &Entry<Self::Handle>) -> Result<u64, Error>;
 }
 
+#[derive(Clone, Copy)]
 pub struct RealDisk;
 
 impl Disk for RealDisk {
@@ -127,7 +128,7 @@ impl Disk for RealDisk {
     }
 }
 
-fn at(path: &Path, error: Error) -> Error {
+pub(crate) fn at(path: &Path, error: Error) -> Error {
     Error::new(error.kind(), path.display().to_string() + ": " + &error.to_string())
 }
 
@@ -140,7 +141,7 @@ pub fn walk(path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
 }
 
 pub struct Files<D> {
-    disk: D,
+    pub(crate) disk: D,
     root: PathBuf,
     recursive: bool,
 }
