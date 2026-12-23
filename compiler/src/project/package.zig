@@ -89,6 +89,10 @@ pub const Ready = struct {
         try roots.appendSlice(a, o.roots);
         if (o.roots.len == 0) {
             try roots.append(a, o.dir);
+            // A member may name a file of another member that it does not depend on: `#[path = "../other/x.rs"]` in a
+            // build script or a test, or `include_str!`. Cargo reads it, so the workspace's tree is where sources may
+            // lie, as the program of a build script may already read such a sibling (rust/host/modules.zig).
+            if (o.file == null) try roots.append(a, try std.Io.Dir.cwd().realPathFileAlloc(cache.io, try graph.workspaceDir(a, cache, o.dir), a));
             for (units) |u| {
                 const last = roots.items[roots.items.len - 1];
                 if (std.mem.eql(u8, last, u.package.dir)) continue;
@@ -254,6 +258,29 @@ test "rust.check test roots include only the libraries needed by harnesses and i
         binary = binary or u.target.kind == .bin;
     }
     try t.expect(library and binary);
+}
+
+test "rust.check a member may read a file of another member that it does not depend on" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "crates/a/src");
+    try tmp.dir.createDirPath(t.io, "crates/shared");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nresolver='2'\nmembers=['crates/a']\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/a/Cargo.toml", .data = "[package]\nname='a'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/a/build.rs", .data = "#[path = \"../shared/x.rs\"]\nmod x;\nfn main() { x::f(); }\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/a/src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/shared/x.rs", .data = "pub fn f() {}\n" });
+    const top = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const member = try tmp.dir.realPathFileAlloc(t.io, "crates/a", a);
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const ready = try Ready.of(a, &cache, null, .{ .dir = member, .backing = t.allocator, .goal = .targets });
+    for (ready.sources) |dir| {
+        if (std.mem.eql(u8, dir, top)) break;
+    } else return error.TestUnexpectedResult;
 }
 
 /// A binary can have its own definitions even in a package with a library.
