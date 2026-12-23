@@ -56,7 +56,7 @@ fn containsPath(parent: S, path: S, insensitive: bool) bool {
     return if (insensitive) std.ascii.startsWithIgnoreCase(path, parent) else std.mem.startsWith(u8, path, parent);
 }
 
-fn checkWrite(protected: S, path: S, insensitive: bool) !void {
+pub fn checkWrite(protected: S, path: S, insensitive: bool) !void {
     if (containsPath(protected, path, insensitive) or containsPath(path, protected, insensitive)) return error.ProtectedGrant;
 }
 

@@ -8,7 +8,7 @@ ASCII letters, digits, hyphens and underscores. Case matters.
 use blaze_channel::{Channel, Disk};
 
 fn send(root: std::path::PathBuf) -> std::io::Result<u64> {
-    let builds = Channel::<(String, bool)>::open(Disk::new(root, false), "builds")?;
+    let builds = Channel::open(Disk::new(root, false), "builds")?;
     builds.send(("server".to_string(), true))
 }
 
@@ -67,20 +67,32 @@ fn follow(builds: &Channel<Build>) -> std::io::Result<()> {
 }
 ```
 
-The codec covers integers, bool, String and tuples of one to three fields.
+The codec covers integers, bool, String, Vec, Option and tuples of one to
+three fields. Send a value or borrow it with `send(&row)` to keep using it.
+A string slice encodes directly as a String row.
 Keep the type name, field names, field types and order in `shape`. Opening a
 different shape reports both. A handwritten codec can lie about its shape.
 
 ## REPL
 
-Only `channel(name)` chooses a directory, `.blaze/channels` under the working
-directory. Eval embeds its prelude at compiler build time. After rebuilding,
-with that directory already created, the intended calls are
+The rows prelude uses `.blaze/channels` under the working directory. Eval
+embeds the crates at compiler build time. With a rebuilt compiler and that
+directory already created, try
 
 ```
-blaze eval --grant fs=rw:.blaze/channels 'channel::<u64>("jobs")?.send(42)?'
-blaze eval 'channel::<u64>("jobs")?.rows().run()?'
+blaze eval --grant fs=rw:.blaze/channels 'channel("jobs")?.send("build")?'
+blaze eval 'channels().where(.rows > 0)'
+blaze eval 'channel::<String>("jobs")?.rows().run()?'
 ```
+
+A separate read needs a type when the cell has no other clue. An annotation
+also works, as in `let jobs: Vec<String> = channel("jobs")?.rows().run()?;`.
+
+`channel_shape("jobs")?` returns the stored shape or `None` for an unknown
+name. From blaze-channel, call `channel_shape(&disk, "jobs")?`.
+`row_type(&shape)` returns the type spelling in `ty` and any struct definitions
+in `declarations`, or `None` for an unsupported shape. A struct still needs
+its Codec implementation.
 
 Creating a channel, sending and acknowledging need write access. Existing
 channels can be read with the default grant.

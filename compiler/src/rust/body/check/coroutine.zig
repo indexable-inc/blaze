@@ -32,7 +32,7 @@ pub fn function(c: anytype, opaque_def: Def, written: T) anyerror!void {
         .flags = .{},
         .abi = .empty,
     } });
-    const inputs = c.ts.items(c.ts.field(try fold.erase(c.ts, (try c.q.signature(owner)).sig), .sig, .tys));
+    const inputs = c.ts.items(c.ts.field(try fold.erase(c.ts, (try query.outline(c.q, owner)).sig), .sig, .tys));
     if (inputs.len != c.b.params.len + 1) return error.BodySignatureArity;
     const captures = try c.a.alloc(typed.Capture, c.b.params.len);
     // Function arguments enter the future by value, even when unused.

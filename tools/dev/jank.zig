@@ -1,6 +1,7 @@
 //! Advisory. Equal normalized bodies can have different types and invariants.
 const std = @import("std");
 const r = @import("run.zig");
+const rust = @import("jank_rust.zig");
 const functions = @import("jank_functions.zig");
 const fragments = @import("jank_blocks.zig");
 const near = @import("jank_near.zig");
@@ -8,10 +9,13 @@ const F = functions.Function;
 const S = []const u8;
 
 pub const usage =
-    \\dev jank [--all] [DIR...]     Zig review leads, first 10 per kind or all. Default: compiler/src and tools/dev.
+    \\dev jank [--all] [--rust] [--production] [--history] [DIR...]    First 10 per kind or all. Default: compiler/src and tools/dev.
+    \\                              --rust: Rust only, default crates. Directories: Zig and Rust separately. Skips caches and test_data.
+    \\                              --production: omit conventional test, fixture, example, benchmark and generated paths.
+    \\                              --history: files edited together in >=4 and >=50% of their small commits (last 250).
     \\                              Bodies of 40+ tokens, names normalized. Blocks: 60+ consecutive tokens, sampled by winnowing.
     \\                              Similar: >=70% Jaccard on >=32 distinct five-token windows with local names.
-    \\                              20+ branch points (switch counts once), max brace depth. Advisory, not equivalence.
+    \\                              Score >=20: decisions weighted by brace depth, flat chains. Peak is the deepest decision.
     \\
 ;
 
@@ -36,7 +40,8 @@ fn byLocation(x: F, y: F) bool {
     return std.mem.lessThan(u8, x.path, y.path);
 }
 
-fn byBranches(_: void, x: F, y: F) bool {
+fn byComplexity(_: void, x: F, y: F) bool {
+    if (x.complexity != y.complexity) return x.complexity > y.complexity;
     if (x.branches != y.branches) return x.branches > y.branches;
     if (x.depth != y.depth) return x.depth > y.depth;
     return byLocation(x, y);
@@ -74,8 +79,10 @@ fn report(d: *r.Dev, fs: []F, limit: usize) !void {
         sequences[i] = fs[g.first].tokens;
         if (g.count > 1) repeated += 1;
     }
-    const blocks = try fragments.blocks(d.a, sequences);
-    const pairs = try near.pairs(d.a, sequences);
+    const blocks = try fragments.blocks(std.heap.page_allocator, sequences);
+    defer std.heap.page_allocator.free(blocks);
+    const pairs = try near.pairs(std.heap.page_allocator, sequences);
+    defer std.heap.page_allocator.free(pairs);
     std.mem.sort(near.Pair, pairs, {}, bySimilarity);
     try d.say("{d} functions, {d} repeated groups, {d} similar pairs, {d} shared blocks (one representative per group)\n", .{ fs.len, repeated, pairs.len, blocks.len });
     for (reps[0..@min(limit, repeated)]) |g| {
@@ -100,40 +107,149 @@ fn report(d: *r.Dev, fs: []F, limit: usize) !void {
         }
         try d.say("\n", .{});
     }
-    std.mem.sort(F, fs, {}, byBranches);
+    std.mem.sort(F, fs, {}, byComplexity);
     for (fs[0..@min(limit, fs.len)]) |f| {
-        if (f.branches < 20) break;
-        try d.say("branches {d}, depth {d}", .{ f.branches, f.depth });
+        if (f.complexity < 20) break;
+        try d.say("complexity {d}, branches {d}, peak L{d}", .{ f.complexity, f.branches, f.peak_line });
         try location(d, f);
         try d.say("\n", .{});
     }
 }
 
-pub fn run(d: *r.Dev, args: []const S) !r.Exit {
-    const all = args.len != 0 and std.mem.eql(u8, args[0], "--all");
-    const dirs = args[@intFromBool(all)..];
-    var paths: std.ArrayList(S) = .empty;
-    const roots: []const S = if (dirs.len > 0) dirs else &.{ "compiler/src", "tools/dev" };
-    for (roots) |root| {
-        if (std.mem.startsWith(u8, root, "-")) return error.Usage;
-        var dir = try std.Io.Dir.cwd().openDir(d.io, try d.path(&.{ d.root, root }), .{ .iterate = true });
-        defer dir.close(d.io);
-        var walk = try dir.walk(d.a);
-        while (try walk.next(d.io)) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".zig"))
-                try paths.append(d.a, try d.path(&.{ root, entry.path }));
+fn scan(d: *r.Dev, paths: []const S, comptime is_rs: bool, limit: usize) !bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: std.ArrayList(F) = .empty;
+    var failed: usize = 0;
+    var count: usize = 0;
+    for (paths) |path| {
+        if (std.mem.endsWith(u8, path, ".rs") != is_rs) continue;
+        count += 1;
+        const text = try std.Io.Dir.cwd().readFileAllocOptions(d.io, try d.path(&.{ d.root, path }), std.heap.page_allocator, .unlimited, .of(u8), 0);
+        defer std.heap.page_allocator.free(text);
+        const start = fs.items.len;
+        const extractor = if (is_rs) rust else functions;
+        extractor.extract(a, path, text, &fs) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            fs.shrinkRetainingCapacity(start);
+            try d.note("jank: {s}: {t}\n", .{ path, err });
+            failed += 1;
+            continue;
+        };
+        for (fs.items[start..]) |*f| f.name = try a.dupe(u8, f.name);
+    }
+    if (count > 0) {
+        try d.say("{s}: {d}/{d} files, ", .{ if (is_rs) "Rust" else "Zig", count - failed, count });
+        try report(d, fs.items, limit);
+    }
+    return failed == 0;
+}
+
+fn skip(name: S) bool {
+    for ([_]S{ ".git", ".zig-cache", "zig-cache", "zig-out", "node_modules", "test_data" }) |dir|
+        if (r.eql(name, dir)) return true;
+    return false;
+}
+
+// Cargo target paths are configurable. Source modules can also be named target.
+fn cached(dir: std.Io.Dir, io: std.Io, path: S) !bool {
+    const signature = "Signature: 8a477f597d28d172789f06886806bc55";
+    var buf: [signature.len]u8 = undefined;
+    const prefix = dir.readFile(io, path, &buf) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return r.eql(prefix, signature);
+}
+
+test "jank skips marked caches and retains ordinary target modules" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const tag = "CACHEDIR.TAG";
+    try t.expect(!skip("target"));
+    try t.expect(!try cached(tmp.dir, t.io, tag));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = tag, .data = "other" });
+    try t.expect(!try cached(tmp.dir, t.io, tag));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = tag, .data = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo" });
+    try t.expect(try cached(tmp.dir, t.io, tag));
+}
+
+// Match whole components: keep names like test_runner and latest.
+fn production(path: S) bool {
+    var parts = std.mem.tokenizeAny(u8, path, "/\\");
+    while (parts.next()) |part| {
+        const name = std.fs.path.stem(part);
+        for ([_]S{ "test", "tests", "fixtures", "examples", "benches", "benchmarks", "generated" }) |word| {
+            if (r.eql(name, word)) return false;
+        }
+        for ([_]S{ "_test", "_tests", "_bench", "_generated", ".generated" }) |suffix| {
+            if (std.mem.endsWith(u8, name, suffix)) return false;
         }
     }
-    var fs: std.ArrayList(F) = .empty;
-    for (r.sorted(paths.items)) |path| {
-        const text = try std.Io.Dir.cwd().readFileAllocOptions(d.io, try d.path(&.{ d.root, path }), d.a, .unlimited, .of(u8), 0);
-        functions.extract(d.a, path, text, &fs) catch |err| {
-            try d.note("jank: {s}: {t}\n", .{ path, err });
-            return .fail;
-        };
+    return true;
+}
+
+test "production excludes supporting code by path without matching arbitrary substrings" {
+    for ([_]S{ "crates/a/tests/b.rs", "src/generated/nodes.rs", "src/a_tests.zig", "src\\fixtures\\x.rs", "a.generated.rs", "src/backend_tests/a.zig" }) |path|
+        try std.testing.expect(!production(path));
+    for ([_]S{ "src/test_runner.zig", "crates/latest/src/lib.rs", "src/target/ops.rs" }) |path|
+        try std.testing.expect(production(path));
+}
+
+pub fn run(d: *r.Dev, args: []const S) !r.Exit {
+    var limit: usize = 10;
+    var history = false;
+    var rust_only = false;
+    var production_only = false;
+    var roots: std.ArrayList(S) = .empty;
+    for (args) |arg| {
+        if (r.eql(arg, "--all")) {
+            limit = std.math.maxInt(usize);
+        } else if (r.eql(arg, "--history")) {
+            history = true;
+        } else if (r.eql(arg, "--rust")) {
+            rust_only = true;
+        } else if (r.eql(arg, "--production")) {
+            production_only = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.Usage;
+        } else try roots.append(d.a, arg);
     }
-    try report(d, fs.items, if (all) std.math.maxInt(usize) else 10);
-    return .ok;
+    if (roots.items.len == 0) try roots.appendSlice(d.a, if (rust_only) &.{"crates"} else &.{ "compiler/src", "tools/dev" });
+    var paths: std.ArrayList(S) = .empty;
+    for (roots.items) |root| {
+        var dir = try std.Io.Dir.cwd().openDir(d.io, try d.path(&.{ d.root, root }), .{ .iterate = true });
+        defer dir.close(d.io);
+        var walk = try dir.walkSelectively(d.a);
+        defer walk.deinit();
+        while (try walk.next(d.io)) |entry| {
+            if (entry.kind == .directory and !skip(entry.basename)) {
+                const tag = try d.path(&.{ entry.basename, "CACHEDIR.TAG" });
+                if (!try cached(entry.dir, d.io, tag)) try walk.enter(d.io, entry);
+            }
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.path, ".rs") and (rust_only or !std.mem.endsWith(u8, entry.path, ".zig"))) continue;
+            try paths.append(d.a, if (r.eql(root, ".")) try d.a.dupe(u8, entry.path) else try d.path(&.{ root, entry.path }));
+        }
+    }
+    var n: usize = 0;
+    for (r.sorted(paths.items)) |path| {
+        if (production_only and !production(path)) continue;
+        if (n > 0 and r.eql(paths.items[n - 1], path)) continue;
+        paths.items[n] = path;
+        n += 1;
+    }
+    const files = paths.items[0..n];
+    if (n == 0) {
+        try d.note("jank: no matching sources\n", .{});
+        return .fail;
+    }
+    if (history) try @import("jank_history.zig").report(d, files, limit);
+    const zig_ok = try scan(d, files, false, limit);
+    const rust_ok = try scan(d, files, true, limit);
+    return if (zig_ok and rust_ok) .ok else .fail;
 }
 
 test "rank repeated bodies by extra tokens, independent of walk order" {
@@ -153,6 +269,8 @@ test "rank repeated bodies by extra tokens, independent of walk order" {
 }
 
 test {
+    _ = rust;
+    _ = @import("jank_history.zig");
     _ = near;
     _ = fragments;
 }

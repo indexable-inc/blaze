@@ -39,7 +39,7 @@ const Built = struct {
         try t.expectEqual(0, found.status());
         const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), last.instances, .{ .pool = pool });
         defer kept.close();
-        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .scalar = .i32, .arity = 1 }}, .kept = try kept.keeper() };
+        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = try kept.keeper() };
         errdefer std.debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, &db, c, pool, &product, null);
         _ = try kept.finish(mem);

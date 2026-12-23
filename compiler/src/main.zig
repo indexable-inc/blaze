@@ -5,7 +5,9 @@ const commands = @import("project/commands.zig");
 const older = @import("cli/older.zig");
 const repl_cmd = @import("cli/repl_cmd.zig");
 const eval_cmd = @import("cli/eval_cmd.zig");
+const mcp_cmd = @import("cli/mcp_cmd.zig");
 const sig_cmd = @import("cli/sig_cmd.zig");
+const wasm_cmd = @import("cli/wasm_cmd.zig");
 const packages = @import("sources").packages;
 const Package = std.meta.Child(@TypeOf(packages));
 const Bytes = []const u8;
@@ -34,6 +36,11 @@ pub fn main(init: std.process.Init) !u8 {
 fn handOver(init: std.process.Init, argv: []const Bytes) !?[]const Bytes {
     const a = init.arena.allocator();
     if (eq(argv[0], "--new")) return if (argv.len == 1) diagnose("--new needs a command", .{}) else argv[1..];
+    // Even malformed native goal flags should get this compiler's usage.
+    if (eq(argv[0], "build") or eq(argv[0], "run")) {
+        for (argv[1..][0..beforeArguments(argv[1..])]) |word| if (eq(word, "--opt")) return null;
+    }
+    if (eq(argv[0], "build") and wasm_cmd.requested(argv[1..])) return null;
     const asked = eq(argv[0], "--old");
     const unknown = if (eq(argv[0], "run")) switch (try runRoute(a, argv[1..])) {
         .catalog => return null,
@@ -106,7 +113,10 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
+const opt_usage = " [--opt build|speed|size]";
+const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [--target TRIPLE] [-o PATH]";
+const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
+const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
@@ -123,13 +133,16 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 const protocol = @import("cli/session.zig");
 const help = protocol.help ++
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
-    "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
+    build_usage ++ "\n" ++
+    "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
     pkgs_usage ++ "\n" ++
     run_usage ++ "\n  LIST = none or a comma-separated subset of files,network,clock,environment,process,random\n" ++
     repl_cmd.usage ++ "\n" ++
     eval_cmd.usage ++ "\n" ++
+    mcp_cmd.usage ++ "\n" ++
     sig_cmd.usage ++ "\n" ++
-    "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\n" ++
+    test_usage ++ "\n" ++
+    wasm_cmd.usage ++ "\n" ++
     "blaze mono FILE -o OUT\n" ++
     "blaze know [PATH | WORDS]\n" ++
     "blaze gpu run|emit ...\n" ++
@@ -160,12 +173,14 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
 
     if (eq(cmd, "build")) {
-        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
+        if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
+        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: " ++ build_usage, .{});
         const status = try commands.buildRows(io, o, stderr, &rows);
         try rows.hint(stderr, json, ci);
         return status;
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
+    if (eq(cmd, "mcp")) return mcp_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);
     if (eq(cmd, "run")) {
@@ -181,7 +196,6 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         if (o.saved) o.loadGrants(a, io, name) catch |err| return diagnose("~/.blaze/grants.bl: {t} for {s}. Check blaze pkgs {s} or use explicit --grant flags.", .{ err, name, name });
         return commands.run(io, o, args[@min(end + 1, args.len)..], stderr);
     }
-
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
     if (eq(cmd, "self")) return @import("cli/self_cmd.zig").command(init, args, stdout);
@@ -189,10 +203,10 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(init.gpa, io, args, stdout);
-    for ([_]Bytes{ "mcp", "climb" }) |name| if (eq(cmd, name)) {
-        try stderr.print("blaze {s}: not supported by the new compiler yet\n", .{cmd});
+    if (eq(cmd, "climb")) {
+        try stderr.writeAll("blaze climb: not supported by the new compiler yet\n");
         return 2;
-    };
+    }
     if (eq(cmd, "--version") or eq(cmd, "-V") or eq(cmd, "version")) {
         try stdout.print("blaze {s}\n", .{@import("sources").version});
         return 0;
@@ -310,7 +324,7 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
     }
     if (eq(cmd, "test")) {
         const end = beforeArguments(args);
-        var o = try commands.TestOptions.parse(a, args[0..end]) orelse return usageError(stderr, "usage: blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
+        var o = try commands.TestOptions.parse(a, args[0..end]) orelse return usageError(stderr, "usage: " ++ test_usage, .{});
         o.build.stays = state != null;
         if (state != null) o.capture = stdout;
         const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);

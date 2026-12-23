@@ -31,9 +31,7 @@ impl Entity {
     /// Construct an entity handle from its 32-bit slot index and 32-bit generation.
     #[inline]
     pub const fn from_parts(slot: u32, generation: u32) -> Self {
-        let [s0, s1, s2, s3] = slot.to_le_bytes();
-        let [g0, g1, g2, g3] = generation.to_le_bytes();
-        Self(u64::from_le_bytes([s0, s1, s2, s3, g0, g1, g2, g3]))
+        Self(blaze_pool::raw::pack(slot, generation))
     }
 
     /// Reconstruct from a raw 64-bit value.
@@ -51,15 +49,13 @@ impl Entity {
     /// 32-bit slot index (low 32 bits).
     #[inline]
     pub const fn slot(self) -> u32 {
-        let [s0, s1, s2, s3, _, _, _, _] = self.0.to_le_bytes();
-        u32::from_le_bytes([s0, s1, s2, s3])
+        blaze_pool::raw::slot(self.0)
     }
 
     /// 32-bit generation counter (high 32 bits).
     #[inline]
     pub const fn generation(self) -> u32 {
-        let [_, _, _, _, g0, g1, g2, g3] = self.0.to_le_bytes();
-        u32::from_le_bytes([g0, g1, g2, g3])
+        blaze_pool::raw::stamp(self.0)
     }
 
     /// Whether this entity handle is [`Entity::NULL`].
