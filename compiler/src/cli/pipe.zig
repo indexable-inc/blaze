@@ -208,6 +208,7 @@ test "session compiles one entry twice and exports the first image after the sec
     try tmp.dir.createDirPath(t.io, "src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "name: \"example\"" });
     // A test program loads no standard library, so the package has what it needs of one.
+    // A parameter written as `fn() -> T` would be a callback of any type. The alias keeps it a pointer.
     const lang =
         \\#![feature(no_core, lang_items)] #![no_core]
         \\#[lang = "pointee_sized"] pub trait PointeeSized {}
@@ -215,7 +216,8 @@ test "session compiles one entry twice and exports the first image after the sec
         \\#[lang = "sized"] pub trait Sized: MetaSized {}
         \\#[lang = "copy"] pub trait Copy {}
         \\#[lang = "drop"] pub trait Drop {}
-        \\#[lang = "start"] fn begin<T>(move main: fn() -> T, move count: isize, move words: *const *const u8, move signal: u8) -> isize { 0 }
+        \\type Entry<T> = fn() -> T;
+        \\#[lang = "start"] fn begin<T>(move main: Entry<T>, move count: isize, move words: *const *const u8, move signal: u8) -> isize { 0 }
         \\pub type Option<T> { #[lang = "None"] None | #[lang = "Some"] Some(T) }
         \\use Option::*;
         \\
