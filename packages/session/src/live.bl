@@ -2,9 +2,6 @@
 #![feature(specialization, type_info, blaze_comptime, sized_hierarchy, allocator_api)]
 extern crate alloc;
 
-macro_rules! wire_types {
-    ($($item:item)*) => { $($item)* };
-}
 mod sample;
 pub use sample::*;
 mod describe;
