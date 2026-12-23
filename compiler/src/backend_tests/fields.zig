@@ -5,8 +5,8 @@ const std = @import("std");
 const testing = std.testing;
 const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
-const fixture = @import("fixture.zig");
-const fold = @import("../ir/opt/const_fold.zig").foldBinop;
+const fixture = @import("../codegen/tests/fixture.zig");
+const fold = ssa.meaning.binary;
 const Id = ssa.ValueId;
 
 const word_vars = 5;
@@ -329,7 +329,7 @@ fn check(seed: u64) !void {
         if (k == 0) _ = try opt.optimizeFunc(testing.allocator, &f);
         _ = try module.addFunction(testing.allocator, f);
     }
-    try opt.validateModule(testing.allocator, &module);
+    try ssa.validateModule(testing.allocator, &module);
     var code = try fixture.load(&module);
     defer code.deinit();
     for (0..4) |_| {
