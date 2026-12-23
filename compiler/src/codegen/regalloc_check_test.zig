@@ -500,3 +500,43 @@ test "two equal constants from earlier blocks keep a register each" {
         out.deinit(a);
     }
 }
+
+test "a dead phi cannot overwrite a live phi on the same edge" {
+    try checkDeadPhi(false);
+    try checkDeadPhi(true);
+}
+
+fn checkDeadPhi(backward_edge: bool) !void {
+    const a = testing.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "swap", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    // A backward edge forces the general scan even in this small function.
+    const first = try b.createBlock();
+    const second = try b.createBlock();
+    const right = if (backward_edge) second else first;
+    const merge = if (backward_edge) first else second;
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    try b.branch(try b.cmp(.cmp_ult, x, y), left, right);
+    for ([_]u32{ left, right }) |side| {
+        b.switchToBlock(side);
+        const live = try b.constU64(if (side == left) 7 else 8);
+        try b.writeVar(0, side, if (side == left) live else try b.constU64(9));
+        try b.writeVar(1, side, live);
+        try b.jump(merge);
+    }
+    b.switchToBlock(merge);
+    try b.sealBlock(merge);
+    _ = try b.readVar(0, merge);
+    try b.ret(try b.readVar(1, merge));
+    _ = try m.addFunction(a, try b.finish());
+    for ([_]x86.CodegenMode{ .native_windows, .native }) |mode| {
+        var out = try x86.compileModule(a, &m, mode);
+        out.deinit(a);
+    }
+}
