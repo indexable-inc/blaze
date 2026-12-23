@@ -181,6 +181,14 @@ const Printer = struct {
         }
     }
     fn visibility(p: Printer, d: Def, vis: tree.Index) !void {
+        const q = p.q;
+        if (q.db.crates[d.crate].options.edition == .blaze2027) {
+            if (q.parent(d)) |owner| {
+                const kind = q.kind(owner);
+                if (kind == .variant or kind == .trait or (kind == .impl and q.node(owner).item_impl.trait != .none)) return;
+            }
+            return p.w.writeAll("pub ");
+        }
         if (vis == .none) return;
         const start = @backingInt(p.q.source(d).tree.token(vis));
         try p.spelling(p.w, d, start, p.afterVisibility(d, vis, start));
@@ -372,7 +380,7 @@ const Printer = struct {
             .enum_ => q.node(p.d).item_enum.vis,
         };
         // Rust sees a public type with private fields even if the source spells pub on a field.
-        if (info.sealed) try p.w.writeAll("pub ") else try p.visibility(p.d, vis);
+        try p.visibility(p.d, vis);
         const start = p.w.buffered().len;
         try p.w.writeAll(switch (info.kind) {
             .struct_ => "struct ",

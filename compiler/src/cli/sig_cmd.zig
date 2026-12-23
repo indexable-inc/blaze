@@ -214,19 +214,19 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         },
         .{ .path = "Parser", .expected =
         \\src/parser.rs:1
-        \\rust   pub struct Parser<'a> { text: &'a str }
+        \\rust   pub struct Parser<'a> { pub text: &'a str }
         \\layout size 16, align 8
         \\variance 'a covariant
         \\
         },
         .{ .path = "Parser", .json = true, .expected =
-        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
+        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { pub text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
         \\
         },
         .{ .path = "total", .expected =
         \\src/parser.rs:5
         \\blaze  fn total(items: [u32], mut n: u32, move x: u32) -> u32 / {}
-        \\rust   fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
+        \\rust   pub fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
         \\
         },
     });
