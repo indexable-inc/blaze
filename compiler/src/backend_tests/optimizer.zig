@@ -629,3 +629,41 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
         try testing.expectEqual(n - (n + 2) / 3, equal(p, &other, n));
     }
 }
+
+fn buildChoice(a: std.mem.Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(a, "choice", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const zero = try b.constU64(0);
+    try b.branch(try b.cmp(.cmp_ne, x, zero), left, right);
+    b.switchToBlock(left);
+    try b.writeVar(0, left, try b.add(x, zero));
+    try b.jump(join);
+    b.switchToBlock(right);
+    try b.writeVar(0, right, try b.constU64(7));
+    try b.jump(join);
+    // Leave the join open so finish has to place the phi and remap both edges.
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    return b.finish();
+}
+
+fn optimizeChoice(a: std.mem.Allocator) !void {
+    var f = try buildChoice(a);
+    defer f.deinit(a);
+    try opt.validateFunc(a, &f, null);
+    try testing.expectEqual(2, f.phi_incomings.items.len);
+    const before = f.instCount();
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    try testing.expect(f.instCount() < before);
+}
+
+test "SSA construction, validation and optimization propagate every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, optimizeChoice, .{});
+}
