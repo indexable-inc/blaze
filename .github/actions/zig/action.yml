@@ -3,6 +3,11 @@ description: Put the pinned Zig on PATH, checked against its SHA-256.
 runs:
   using: composite
   steps:
+    # The download can take minutes. Its checksum is checked wherever it comes from.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/zig-download
+        key: zig-0.17.1-${{ runner.arch }}-${{ runner.os }}
     - shell: bash
       env:
         VERSION: 0.17.1
@@ -20,9 +25,11 @@ runs:
         esac
         cd "$RUNNER_TEMP"
         package=zig-$name-$VERSION
-        curl -fsSL --retry 5 --retry-all-errors -o "$package.$ext" "https://ziglang.org/download/$VERSION/$package.$ext"
+        mkdir -p zig-download
+        file=zig-download/$package.$ext
+        [ -f "$file" ] || curl -fsSL --retry 5 --retry-all-errors -o "$file" "https://ziglang.org/download/$VERSION/$package.$ext"
         if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
-        got=$($sum < "$package.$ext" | cut -d' ' -f1)
+        got=$($sum < "$file" | cut -d' ' -f1)
         [ "$got" = "$sha" ] || { echo "::error::$package.$ext has SHA-256 $got, expected $sha"; exit 1; }
-        if [ "$ext" = zip ]; then 7z x -y "$package.$ext" >/dev/null; else tar -xf "$package.$ext"; fi
+        if [ "$ext" = zip ]; then 7z x -y "$file" >/dev/null; else tar -xf "$file"; fi
         if command -v cygpath >/dev/null; then cygpath -w "$PWD/$package"; else echo "$PWD/$package"; fi >> "$GITHUB_PATH"
