@@ -371,3 +371,17 @@ test "rust.ext_effects the maker selects the end provider across moves and joins
     }, false);
     try audit.expect(.{ .drop_with = 4 });
 }
+
+test "rust.ext_effects a written lifetime chooses a provider before erasure" {
+    const setup = contexts ++
+        \\#[blaze::linear] struct Lease<'a>(&'a i32);
+        \\impl<'a> With<&Heap> for Lease<'a> { fn end(self, h: &Heap) { let Lease(_) = self; } }
+        \\fn lease<'a>(a: &'a Heap, b: &Heap) -> Lease<'a> { Lease(&a.0) }
+        \\
+    ;
+    try run(&.{
+        .{ null, setup ++ "fn f<'a>(v: Lease<'a>, a: &'a Heap, b: &Heap) {}", "0" },
+        .{ "wrong_provider", setup, "let a = Heap(0); let b = Heap(0); let v = lease(&a, &b); v.end(&b); 0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 1 });
+}

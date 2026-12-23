@@ -368,7 +368,8 @@ const ProviderFlow = struct {
             if (id.first == Identity.none) continue;
             if (maker.first != Identity.none and maker.first != id.first) continue;
             sources.add(id);
-            if (found == null or id.first.root == c.context.local) found = c;
+            // When an exclusive loan is still in scope, use that reborrow.
+            if (found == null or c.context.path.len != 0) found = c;
         }
         if (sources.second == Identity.none) {
             if (found) |c| {
@@ -390,21 +391,46 @@ const ProviderFlow = struct {
 pub fn brand(ts: ty.Types, q: anytype, def: Def) !?usize {
     if (def == Def.none or (q.kind(def) != .fn_ and q.kind(def) != .assoc_fn)) return null;
     const list = ts.items(ts.get((try q.signature(def)).sig).sig.tys);
-    const output = ts.get(list[list.len - 1].term());
+    return sourceOf(ts, list[0 .. list.len - 1], list[list.len - 1].term());
+}
+
+/// Compare the regions in the declaration. Substitution at the call site
+/// can give distinct parameters the same lifetime.
+fn sourceOf(ts: ty.Types, inputs: []const ty.Arg, value: Ty) ?usize {
+    const output = ts.get(value);
     if (output != .adt) return null;
     var selected: ?usize = null;
-    for (list[0 .. list.len - 1], 0..) |arg, i| {
+    for (inputs, 0..) |arg, i| {
         const input = ts.get(arg.term());
         if (input != .ref) continue;
         const region = input.ref.region;
         if (ts.tag(region) != .re_param and ts.tag(region) != .re_bound) continue;
         for (ts.items(output.adt.args)) |param| {
             if (param.sort != .region or param.term() != region) continue;
-            if (selected != null) return null;
+            if (selected != null and selected != i) return null;
             selected = i;
         }
     }
     return selected;
+}
+
+fn seedParameters(s: ProviderFlow, q: anytype) !void {
+    const d = s.b.owner;
+    if (d == Def.none or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn)) return;
+    const ts = s.plan.ts;
+    const list = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
+    const inputs = list[0 .. list.len - 1];
+    if (inputs.len != s.b.args) return;
+    for (inputs, 1..) |arg, i| {
+        const t = s.b.locals[i].ty;
+        if (!s.plan.facts.holds(t)) continue;
+        const provider = sourceOf(ts, inputs, arg.term()) orelse continue;
+        if (!s.fits(t, s.b.locals[provider + 1].ty, 0)) continue;
+        const place: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
+        var f = s.row.get(i);
+        f.maker = s.row.get(provider + 1).identity;
+        s.store(place, f, null);
+    }
 }
 
 fn isEnd(q: anytype, d: Def) !bool {
@@ -469,6 +495,7 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
     for (1..b.args + 1) |i| row.at(i).identity.first.root = @fromBackingInt(@as(u32, @intCast(i)));
     var paths: Paths = .{ .a = a };
     const s: ProviderFlow = .{ .b = b, .plan = plan, .row = &row, .paths = &paths };
+    try seedParameters(s, q);
     var promised: Identity = Identity.none;
     const output = b.locals[0].ty;
     if (plan.facts.holds(output)) {
