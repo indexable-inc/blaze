@@ -113,3 +113,18 @@ session. The session emitted one final commit and Git made intermediate
 commits. The fixture and timings do not establish that every package
 checks, that a durable fork costs 216 bytes, or that the 693 worktrees
 can be replaced.
+
+### What ran
+
+On the Mac the transaction revision test passed. With the sibling store,
+Git view and definition merge packages in an isolated copy, both session
+packages checked. Filtered tests passed for one-row rename and atomic
+landing, bound-word printing, nested forks and the thousand transactions.
+
+In a disposable Git export a file editor changed the argument of
+`host::play` in `packages/live-game/host/src/main.bl`. With that one
+definition explicitly selected, a driver fed the two file versions to
+`session::code` and verified landing, history and undo. Automatic matching
+of the saved file did not run. The compiler refused an I/O effect in
+formatting while building the Git delta driver and a state effect in
+duration construction while building the simulated disk round trip.
