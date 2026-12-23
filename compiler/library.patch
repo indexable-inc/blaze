@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..9358a157ca603bbc4f1f59a4fbdfd0f7442d83a1
+index 0000000000000000000000000000000000000000..8dd9e65639f69e90e37fd7203655de3820e58c3a
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+48417f34779b776175fbd7e542582ab092d1390d85a78305dda105bc5638705f
++855500dfdfbae745b7868a87b863c0a4fa198bfcff1f1177a420e67b285bf884
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -1974,6 +1974,39 @@ index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4b
 +    #[rustc_comptime]
 +    pub(super) fn blaze_fn_info<F>() -> super::FnInfo;
 +}
+diff --git a/core/src/str/pattern.rs b/core/src/str/pattern.rs
+index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b5954598e9a7a7 100644
+--- a/core/src/str/pattern.rs
++++ b/core/src/str/pattern.rs
+@@ -980,12 +980,18 @@ impl<'b> Pattern for &'b str {
+ 
+     /// Checks whether the pattern matches at the front of the haystack.
+     #[inline]
++    #[blaze::pure(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::noalloc(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::nopanic(trusted = "its slices and searches stay inside both strings")]
+     fn is_prefix_of(self, haystack: &str) -> bool {
+         haystack.as_bytes().starts_with(self.as_bytes())
+     }
+ 
+     /// Checks whether the pattern matches anywhere in the haystack
+     #[inline]
++    #[blaze::pure(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::noalloc(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::nopanic(trusted = "its slices and searches stay inside both strings")]
+     fn is_contained_in(self, haystack: &str) -> bool {
+         if self.is_empty() {
+             return true;
+@@ -1027,6 +1033,9 @@ impl<'b> Pattern for &'b str {
+ 
+     /// Checks whether the pattern matches at the back of the haystack.
+     #[inline]
++    #[blaze::pure(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::noalloc(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::nopanic(trusted = "its slices and searches stay inside both strings")]
+     fn is_suffix_of<'a>(self, haystack: &'a str) -> bool
+     where
+         Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/std/src/alloc.rs b/std/src/alloc.rs
 index 1878ea3e320441b1a8ae61010d57af616ad3ebb0..b00cd49c37a8dc351474ebfa7b48e3f469919076 100644
 --- a/std/src/alloc.rs

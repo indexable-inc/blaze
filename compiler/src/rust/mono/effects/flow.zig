@@ -16,10 +16,13 @@ fn globals(b: *const g.Body, r: g.Range) bool {
 /// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
+    const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse return false;
+    return shows(sink, value, try sink.whole(c.ty) orelse return false);
+}
+pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) bool {
     const ts = sink.ts();
-    const value = try sink.whole(g.operandType(ts, b.locals, b.projections, c.value) catch return false) orelse return false;
     const from = pointee(sink, value) orelse return false;
-    const to = pointee(sink, try sink.whole(c.ty) orelse return false) orelse return false;
+    const to = pointee(sink, made) orelse return false;
     if (to.writes and !from.writes) return false;
     return element(ts, from.ty) == element(ts, to.ty) or (plain(ts, from.ty) and plain(ts, to.ty));
 }
@@ -52,6 +55,7 @@ fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {
             .cast => |c| global(c.value) or switch (c.kind) {
                 .with_exposed_provenance => true,
                 .transmute, .ptr_to_ptr => !try harmless(sink, b, c),
+                .unsize => try sink.rebuilds(c.ty),
                 else => false,
             },
             inline .binary, .checked, .unchecked => |v| global(v.lhs) or global(v.rhs),
@@ -86,6 +90,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
         .assert => |c| {
             if (global(c.cond)) sink.seed(.state);
             sink.seed(.panic);
+            try sink.asserted(c.message);
         },
         .yield => |y| {
             if (global(y.value)) sink.seed(.state);

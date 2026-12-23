@@ -19,6 +19,7 @@ calling conventions and argument placement	crates/blaze-abi	blaze_abi
 cbor	crates/blaze-cbor	blaze_cbor
 cli parsing, man pages, and completions	crates/blaze-std	bstd::cli
 closure code as text	crates/blaze-rows	compiler/src/rust/mono/quote.zig
+code that is loaded and replaced	crates/blaze-live	blaze_live::Code
 codemod (syntax-aware rust rewrites)	crates/blaze-codemod	blaze_codemod
 control-flow analysis and basic-block layout	crates/blaze-cfg-layout	blaze_cfg_layout
 cpu LIR optimization and verified rewrites	crates/blaze-lir	blaze_lir::simplify
@@ -43,6 +44,7 @@ memchr	crates/blaze-memchr	blaze_memchr::memchr
 memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo
 native relocatable objects (ELF and Mach-O)	crates/blaze-native-object	blaze_native_object
 phf	crates/blaze-phf	blaze_phf::Phf
+pools and links	crates/blaze-pool	blaze_pool::Pool
 portable PGO profiles	crates/blaze-portable-pgo	blaze_portable_pgo
 query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
 radix sort	crates/blaze-radix	blaze_radix::Radix

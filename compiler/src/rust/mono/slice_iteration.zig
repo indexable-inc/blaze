@@ -105,11 +105,11 @@ const Map = struct { init: u32, step: u32, op: ssa.Op };
 pub fn match(f: *const F) Miss!Map {
     var c = Cursor{ .f = f };
     try c.block(0);
-    const tmp = try c.take(.stack_alloc, 16, 8, null);
-    const iter = try c.take(.stack_alloc, 16, 8, null);
     const base = try c.take(.param, null, null, 0);
     const len = try c.take(.param, null, null, 1);
     const byte = try c.take(.param, null, null, 2);
+    const tmp = try c.take(.stack_alloc, 16, 8, null);
+    const iter = try c.take(.stack_alloc, 16, 8, null);
     const mask = try c.take(.bit_and, byte, try c.literal(255), null);
     const out = try c.take(.reinterpret, tmp, null, null);
     const init = try c.call(&.{ out, base, len });

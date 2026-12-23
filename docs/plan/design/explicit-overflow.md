@@ -1,9 +1,41 @@
 ---
 status: plan
-summary: "blaze::implicit_overflow: integer + - * << >>, unary -, compound forms and value-losing casts must say what overflow means (checked_*, wrapping_*, saturating_*, overflowing_*, try_from) unless the reach prover shows they fit; one proof, the same in both profiles."
+summary: "In the Blaze edition + - * << >> and unary - give the right number or panic in every build, and are refused only where they always overflow or the function promised not to panic. blaze::implicit_overflow, a planned lint: integer + - * << >>, unary -, compound forms and value-losing casts must say what overflow means (checked_*, wrapping_*, saturating_*, overflowing_*, try_from) unless the reach prover shows they fit; one proof, the same in both profiles."
 date: 2026-11-12
 ---
 # Explicit overflow
+
+## In the Blaze edition
+
+Decided and built on 2026-12-23. Integer `+ - * << >>`, unary `-` and the compound forms give the
+right number or stop the program with a panic, in every build. They never wrap.
+
+```rust
+fn total(items: [u32]) -> u32 {
+    let mut sum = 0;
+    for i in 0..items.len() { sum += items[i]; }  // `sum` has a check; `i` needs none
+    sum
+}
+fn next(x: u32) -> u32 / {} { x % 8 + 1 }        // proved to fit: no check, no `panic`
+fn twice(x: u32) -> u32 / {} { x + x }           // refused: it may panic, and `{}` says it does not
+fn full() -> u8 { 255 + 1 }                      // refused: it always overflows
+```
+
+- Where the compiler proves from ranges or an earlier check that the result fits, it emits no
+  check, and the operation has no effect.
+- Everywhere else the operation has the effect `panic`. A function that promised not to panic
+  (`/ {..}` without `panic`, `#[blaze::nopanic]`, `pure fn`, and in `blaze-2026.11` every
+  function without a row) is refused. The error names the operation and what can replace it:
+  `checked_add`, `wrapping_add`, `saturating_add`, a wider type or a check of the operands.
+- Where no value fits, the operation is refused with or without a row.
+- `MIN / -1` and `MIN % -1` follow the same rule. A zero divisor and an index keep theirs.
+- `as` casts are not part of this rule. Rust editions follow the profile, as before.
+
+The prover sees a function's own operations. Library code that adds for its caller (`sum`, `pow`,
+`&a + b`) also panics on overflow, but its check always stays.
+
+The rest of this page is the plan for `blaze::implicit_overflow`, a lint for code in any edition
+that wants every operation proved or spelled out.
 
 ```rust
 fn total(a: u32, b: u32) -> u32 { a + b }                // refused: nothing bounds `a` or `b`

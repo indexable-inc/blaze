@@ -59,19 +59,17 @@ Drivers pass in the clock and write the bytes. Change this crate instead of prin
 holds: Cargo.toml has `std = "bstd"`
 Exempt crates are listed under `std-allow-rust`, which only shrinks.
 
-## The native compiler's std is not library/ but Rust's source with compiler/library.patch
-about: library, compiler/library.patch, compiler/src/store/pins.zig
+## Our std is Rust's source with compiler/library.patch
+about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
-An edit in `library/` changes only the older compiler. After a change to the patch: new `DIGEST` and `library_digest`,
+The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. After a change to the patch: new `DIGEST` and `library_digest`,
 then the SHA-256. `zig build release -- library library.patch OUT` prints each that is wrong, and `zig build quick`
 fails on a stale digest. docs/release.md.
 
-## Both of our stds can hand a test its randomness, clock and environment
-about: library/std/src/sys/provider, compiler/library.patch, compiler/src/rust/mono/footprint.zig
-holds: library/std/src/sys/provider/caps.rs has `pub trait HostHooks`
-`library/` (older compiler): `HostHooks` per thread at every file, network, clock and random call. Native compiler:
+## Our std can hand a test its randomness, clock and environment
+about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
+holds: compiler/library.patch has `src/sys/world.rs`
 `std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
-Look at the first before adding a seam to the second.
 
 ## A package program can run in a test world
 about: compiler/library.patch, compiler/src/project/passed.zig, compiler/src/project/answers.zig, compiler/src/rust/mono/footprint.zig
@@ -80,13 +78,6 @@ The harness snapshots the build's `CARGO_BIN_EXE_*` paths. In std, `sys/world/ch
 the parent's clock and private directory. A missing completion discards the pass. Question `p` checks the executable
 bytes and permissions. The child's `.passed` records whether `main` can observe anything else. Check that file and
 the harness's shared groups before assuming that every successful start can be skipped.
-
-## Editing library/ means regenerating its digest
-about: library
-holds: library/DIGEST
-holds: scripts/release/src/bin/library_archive.rs has `digest`
-Run `blaze run -q -p scripts-release --bin library_archive -- '{"command":"digest"}'`.
-A stale digest makes every fresh home fail at startup.
 
 ## Lean proofs are checked by lean_gate
 about: lean, docs/plan/proofs.md
@@ -205,3 +196,24 @@ x86-64 build. AArch64 and LLVM are right. Compare with `(max - add) / factor` be
 about: compiler/src/rust/names compiler/src/rust/items
 holds: compiler/src/rust/items/mod.zig has `.nothing = &.{`
 The build stops with "outlives a question: name it once in `keeps`". `.nothing` is for a field that no answer depends on.
+
+## Values that must be finished work in the native compiler
+about: compiler, docs/plan/design/linear.md, drop, close, transaction
+holds: compiler/src/rust/effect.zig has `drop_with`
+`#[blaze::linear]`: the value cannot be dropped, each path hands it on. `#[blaze::drop_with]`: ending it needs something
+handed in. So closing a file or a transaction can return an error. Forms, tests and limits: compiler/src/rust/extensions.md.
+docs/plan/design/linear.md describes the older compiler.
+
+## crates/ holds three things: bstd, the older compiler, and apps
+about: crates, library, apps, scripts
+holds: Cargo.toml has `"crates/harness/harness"`
+seen: 2026-12-23
+bstd reaches about 80 crates and the older compiler about 100 more. The rest are apps (harness, shell, UI, CAD) and tools.
+All are in one workspace.
+The plan is to delete the older compiler with `scripts/`, and to keep bstd.
+
+## A `zig build` with no CPU time for minutes hangs and does not wait
+about: compiler
+seen: 2026-12-23
+`zig build-exe --name configurer` stood still for 16 minutes with 0.1 s of CPU time, all threads in a lock.
+Compare elapsed and CPU time with `ps -o etime,time`. Stop your own process and start it again.

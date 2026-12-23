@@ -644,3 +644,11 @@ pub fn suffix(raw: []const u8, end: *usize) ?@FieldType(Res, "arbitrary_int") {
     }
     return null;
 }
+pub fn within(q: anytype, scope: Def, from: Def) !bool {
+    var at = from;
+    for (0..256) |_| {
+        if (at == scope) return true;
+        at = q.parent(at) orelse return false;
+    }
+    return error.VisibilityDepth;
+}

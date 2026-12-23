@@ -588,7 +588,14 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
 }
 
 /// Whether the body may name each item that it names.
-fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
+    const ts = c.ts;
+    const q = c.q;
+    const b = c.b;
+    const sealed = @import("../sealed.zig");
+    const real = comptime @import("../written.zig").known(@TypeOf(q));
+    var places: sealed.Places = .{};
+    if (real) if (try @import("../sealed_patterns.zig").check(c, t)) |fault| return fault;
     for (b.exprs, 0..) |n, i| {
         const r = t.resolution[i];
         const def = switch (n) {
@@ -600,12 +607,18 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 if (base != .adt or r != .field) return error.FieldVisibility;
                 const adt = try q.adt(base.adt.def);
                 if (adt.kind == .enum_) return error.VariantField;
-                break :blk adt.variants[0].fields[r.field];
+                const field = adt.variants[0].fields[r.field];
+                if (real and adt.sealed) if (try places.project(c, t, i, base.adt.def, field)) |fault| return fault;
+                break :blk field;
             },
             .struct_ => |x| {
                 if (r != .item) return error.StructVisibility;
                 if (q.kind(r.item.def) == .variant) continue;
                 const adt = try q.adt(r.item.def);
+                if (real and adt.sealed and try sealed.outside(c, r.item.def)) {
+                    if (!sealed.blaze(c)) return .{ .origin = b.expr_origins[i], .code = .private_member };
+                    return sealed.access(c, r.item.def, .none, .err, .write, b.expr_origins[i]);
+                }
                 for (adt.variants[0].fields) |field| {
                     // A union is made from one field. The others need no value, so nothing names them.
                     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
@@ -614,7 +627,13 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
-            .path => |p| if (p.rest.len != 0 and r == .item) blk: {
+            .path => |p| if (r == .item) blk: {
+                if (real and q.kind(r.item.def) == .constructor) {
+                    const owner = q.parent(r.item.def) orelse return error.ConstructorParent;
+                    if (q.kind(owner) == .struct_ and (try q.adt(owner)).sealed and try sealed.outside(c, owner))
+                        return sealed.access(c, owner, .none, .err, .write, b.expr_origins[i]);
+                }
+                if (p.rest.len == 0) continue;
                 // What a trait's impl gives a pattern (`compared` in `check/mod.zig`) is as visible as the trait, which found it.
                 if (comptime @hasDecl(@TypeOf(q.*), "impl")) if (q.kind(r.item.def) == .assoc_const) {
                     const owner = q.parent(r.item.def) orelse return error.MissingAssociatedOwner;
@@ -622,7 +641,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 };
                 break :blk r.item.def;
             } else continue,
-            else => continue,
+            .lit, .local, .unary, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .index, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => continue,
         };
         if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
     }
@@ -656,7 +675,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     // The attribute marks a body the const evaluator replaces.
     const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, .rustc_do_not_const_check) else false;
     if (!replaced) if (try constness(c, t, const_body)) |fault| return fault;
-    return privacy(ts, q, b, t);
+    return privacy(c, t);
 }
 
 test "rust.body call safety, constness and visibility use different facts" {

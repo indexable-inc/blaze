@@ -1,4 +1,4 @@
-# Real open-source projects, built and run by the released Rust compiler (tools/ci/ecosystem.json).
+# Real open-source projects, built and run by the released Blaze compiler (tools/ci/ecosystem.json).
 # Add a project with a pull request to that file.
 name: ecosystem
 

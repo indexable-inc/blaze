@@ -69,7 +69,7 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
         if (queue.q.lang(.blaze_variants) == u.ts.field(domain, .adt, .def)) {
             if (all.kind != .variants or try members.enumerable(u.ts, queue.q, all.container) != true) return error.MemberContainer;
-        } else if (try members.reflectable(u.ts, queue.q, all.container) != true) return error.PrivateMember;
+        } else if (try members.reflectable(u.ts, queue.q, all.container, h.owner) != true) return error.PrivateMember;
         if (hir.reflection(u.exprs.items[di]) != null) {
             // The domain is a query. No value of Fields or Variants is constructed.
             u.exprs.items[di] = .zero_sized;
@@ -527,7 +527,7 @@ const Unroller = struct {
 comptime {
     // A new column must be copied too, or named here as one that is not. The conditions of a contract are outside every
     // loop, and unrolling only adds rows.
-    const skipped = .{ "owner", "ty_nodes", "params", "value", "contracts", "unrolled", "edition", "foreign", "capabilities", "passes", "args", "closures", "opaque_defs", "faults", "fields" };
+    const skipped = .{ "owner", "ty_nodes", "params", "value", "contracts", "unrolled", "edition", "foreign", "capabilities", "passes", "args", "closures", "opaque_defs", "faults", "fields", "label_indices" };
     @setEvalBranchQuota(20000);
     const known = blk: {
         var names: []const []const u8 = &.{};

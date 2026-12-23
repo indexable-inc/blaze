@@ -1,5 +1,5 @@
-//! Record order is the internal symbol table. Calls and pointers index
-//! records, constants index local rodata. Global offsets retain producer ABI.
+//! Spliceable packs index records. Native callers use the current module
+//! for relocation. Constants index local rodata, globals retain producer ABI.
 //! Use scratch arenas. Registry borrows must not outlive the mapping.
 const std = @import("std");
 const general = @import("../fast/general.zig").general;
@@ -12,7 +12,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Hash = summary.FnValId;
 const Bytes = []const u8;
-const magic = "BZFN01";
+const Frame = @import("unwind_tables.zig").Frame;
+const magic = "BZFN02";
 const limit = 512 << 20;
 pub const Config = struct {
     dep_valid: Hash,
@@ -29,11 +30,21 @@ pub const Record = struct {
     entry: jit.FnEntry,
     rodata: Bytes = &.{},
     alignment: u32 = 16,
+    /// Native callers retain module FnIds bound by fn_valid, never pack indices.
+    native_frame: ?*const Frame = null,
     fn validate(rec: *const Record, c: Config, count: usize) !void {
         const e = &rec.entry;
         if (rec.path.len == 0 or rec.alignment == 0 or rec.alignment > 4096 or !std.math.isPowerOfTwo(rec.alignment)) return error.Corrupt;
         if (e.words.len == 0 or e.opt_tier != c.opt_tier or !std.mem.eql(u8, e.target_tag, c.target) or !std.mem.eql(u8, &e.compiled_key, &c.key(rec.path, rec.mono))) return error.Corrupt;
-        for (e.calls) |p| if (p.callee >= count) return error.Corrupt;
+        if (rec.native_frame) |frame| {
+            if (frame.base != 29 or frame.size > e.frame_size or frame.len < 2 or frame.len > frame.saved.len or e.calls.len == 0) return error.Corrupt;
+            for (frame.saved[0..frame.len]) |saved| {
+                if (saved.reg >= 32 or saved.below > frame.size or saved.below % 8 != 0) return error.Corrupt;
+            }
+            for (e.calls, 0..) |p, i| {
+                if (p.word_idx >= e.words.len or e.words[p.word_idx] != enc.NOP or (i != 0 and p.word_idx <= e.calls[i - 1].word_idx)) return error.Corrupt;
+            }
+        } else for (e.calls) |p| if (p.callee >= count) return error.Corrupt;
         for (e.pointers) |p| if (p.target_fn >= count) return error.Corrupt;
         for (e.constants) |p| if (p.rodata_offset >= rec.rodata.len) return error.Corrupt;
     }
@@ -73,7 +84,7 @@ pub const Store = struct {
     io: Io,
     dir: Io.Dir,
     pub fn save(s: Store, a: Allocator, c: Config, records: []const Record) !void {
-        if (records.len == 0 or c.opt_tier > 1 or c.target.len == 0) return error.InvalidPack;
+        if (records.len == 0 or c.opt_tier > 2 or c.target.len == 0) return error.InvalidPack;
         var buf = Io.Writer.Allocating.init(a);
         defer buf.deinit();
         const w = &buf.writer;
@@ -93,6 +104,15 @@ pub const Store = struct {
             try put(w, rec.alignment);
             try put(w, rec.rodata.len);
             try w.writeAll(rec.rodata);
+            if (rec.native_frame) |frame| {
+                try w.writeByte(frame.len);
+                try w.writeByte(frame.base);
+                try put(w, frame.size);
+                for (frame.saved[0..frame.len]) |saved| {
+                    try w.writeByte(saved.reg);
+                    try put(w, saved.below);
+                }
+            } else try w.writeByte(0);
             try w.splatByteAll(0, padding(w.end, c.target));
             try jit.writeFn(w, rec.entry);
             if (w.end > limit - 64) return error.ImageTooLarge;
@@ -115,7 +135,13 @@ pub const Store = struct {
         };
         var reader = Io.Reader.fixed(bytes);
         const r = &reader;
-        if (!std.mem.eql(u8, try r.take(magic.len), magic)) return error.Corrupt;
+        const version = try r.take(magic.len);
+        if (std.mem.eql(u8, version, "BZFN01")) {
+            map.destroy(s.io);
+            f.close(s.io);
+            return null;
+        }
+        if (!std.mem.eql(u8, version, magic)) return error.Corrupt;
         const tier = try r.takeByte();
         const tag = try r.take(try get(r));
         if (tier != c.opt_tier or !std.mem.eql(u8, tag, c.target)) {
@@ -132,9 +158,17 @@ pub const Store = struct {
             const mono = (try r.takeArray(32)).*;
             const alignment = try get(r);
             const data = try r.take(try get(r));
+            const len = try r.takeByte();
+            const frame: ?*const Frame = if (len == 0) null else blk: {
+                const value = try a.create(Frame);
+                value.* = .{ .base = try r.takeByte(), .size = try get(r), .len = len };
+                if (len > value.saved.len) return error.Corrupt;
+                for (value.saved[0..len]) |*slot_save| slot_save.* = .{ .reg = try r.takeByte(), .below = try get(r) };
+                break :blk value;
+            };
             _ = try r.take(padding(r.seek, tag));
             const e = try jit.readMappedFn(a, r);
-            v.* = .{ .index = @intCast(i), .record = .{ .path = path, .mono = mono, .alignment = alignment, .rodata = data, .entry = e } };
+            v.* = .{ .index = @intCast(i), .record = .{ .path = path, .mono = mono, .alignment = alignment, .rodata = data, .native_frame = frame, .entry = e } };
             try v.record.validate(c, count);
             const slot = pack.keys.getOrPutAssumeCapacity(e.compiled_key);
             if (slot.found_existing) return error.Corrupt;
@@ -170,6 +204,7 @@ pub const Pack = struct {
         var code: usize = 0;
         var alignment: usize = 4;
         for (p.rows) |*v| {
+            if (v.record.native_frame != null) return error.NeedsModule;
             const e = &v.record.entry;
             out.fn_byte_offsets.appendAssumeCapacity(@intCast(code));
             out.fn_frame_sizes.appendAssumeCapacity(e.frame_size);
@@ -237,7 +272,7 @@ pub const Build = struct {
     const Candidate = struct {
         shard: *Shard,
         facts: summary.FnSummary,
-        key: Hash,
+        mono: Hash,
     };
     store: Store,
     arena: Allocator,
@@ -276,7 +311,7 @@ pub const Build = struct {
         const slot = try b.shards.getOrPut(b.arena, dep);
         if (!slot.found_existing) {
             errdefer _ = b.shards.remove(dep);
-            const input = summary.depKey(dep, "native-leaves-v1", b.compiler, jit.target_tag, b.tier);
+            const input = summary.depKey(dep, if (@import("regalloc_check.zig").on) "verified-native-v2" else "native-v2", b.compiler, jit.target_tag, b.tier);
             const cfg = Config{ .dep_valid = summary.compiledKey(input, &.{}, b.cpu, b.tier, jit.target_tag), .opt_tier = b.tier };
             const s = try b.arena.create(Shard);
             s.* = .{ .config = cfg };
@@ -288,7 +323,7 @@ pub const Build = struct {
         try b.match(s, m, i);
     }
 
-    /// Group leaves by dependency before dispatch. Each worker owns a mapping,
+    /// Group functions by dependency before dispatch. Each worker owns a mapping,
     /// its decoding arena and disjoint function indices through the join.
     pub fn matchBatch(b: *Build, module: *const ssa.Module, jobs: u32) !void {
         std.debug.assert(b.lookup == .batched);
@@ -327,37 +362,75 @@ pub const Build = struct {
 
     fn match(b: *Build, s: *Shard, m: *const ssa.Module, i: usize) !void {
         const f = &m.functions.items[i];
-        if (f.name.len == 0 or f.insts.len == 0) return;
-        // A pack is shared by programs. A global's offset and a thread-local's number belong to one of them.
+        if (f.name.len == 0 or f.insts.len == 0 or f.machine != null or b.mode.isSfi()) return;
+        // These relocations or exception edges depend on the enclosing program.
         for (f.insts.items(.op)) |op| switch (op) {
-            .call, .call_indirect, .syscall, .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => return,
+            .unwind, .caught, .call_indirect, .syscall, .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => return,
             else => {},
         };
-        // The concrete SSA and physical signature subsume substitutions,
-        // including any workspace-specific specialization or inlining.
         const facts = summary.summarize(m, f, &.{});
-        const key = s.config.key(f.name, facts.fn_valid);
-        if (s.pack) |*pack| if (pack.keys.get(key)) |idx| {
-            const v: *const Verified = @ptrCast(&pack.rows[idx]);
-            const e = v.entry();
-            if (!std.mem.eql(u8, &e.summary.fn_valid, &facts.fn_valid) or !e.summary.flags.is_leaf or
-                e.calls.len + e.pointers.len + e.constants.len + e.global_patches.len + e.extern_patches.len + e.extern_syms.len != 0 or
-                e.summary.clobber_mask != summary.computeArm64ClobberMask(e.words)) return error.Corrupt;
-            b.hits[i] = v;
-            b.pending[i] = false;
-            return;
-        };
-        b.candidates[i] = .{ .shard = s, .facts = facts, .key = key };
+        b.candidates[i] = .{ .shard = s, .facts = facts, .mono = facts.fn_valid };
+        if (!facts.flags.is_leaf) return; // Caller masks are published after leaf emission.
+        const rec = try b.lookupCandidate(i, f.name) orelse return;
+        if (rec.native_frame != null or rec.entry.calls.len != 0 or
+            rec.entry.summary.clobber_mask != summary.computeArm64ClobberMask(rec.entry.words)) return error.Corrupt;
+        b.pending[i] = false;
     }
 
-    /// Called before worker arenas are released, only for patch-free leaves.
-    pub fn capture(b: *Build, i: usize, name: Bytes, words: []const u32, frame: u32, mask: u32) !void {
+    fn lookupCandidate(b: *Build, i: usize, name: Bytes) !?*const Record {
+        const c = &b.candidates[i].?;
+        const pack = if (c.shard.pack) |*p| p else return null;
+        const v = pack.lookup(name, c.mono) orelse return null;
+        const rec = &v.row().record;
+        const e = &rec.entry;
+        if (!std.mem.eql(u8, &e.summary.fn_valid, &c.facts.fn_valid) or e.summary.flags.is_leaf != c.facts.flags.is_leaf or
+            e.pointers.len + e.constants.len + e.global_patches.len + e.extern_patches.len + e.extern_syms.len != 0) return error.Corrupt;
+        b.hits[i] = v;
+        return rec;
+    }
+
+    /// Use exactly the masks available to allocation, including conservative
+    /// masks for recursive or concurrently emitted targets. Workers own disjoint indices.
+    pub fn caller(b: *Build, a: Allocator, m: *const ssa.Module, i: usize, masks: []const u32) !?*const Record {
+        const c = if (b.candidates[i]) |*candidate| candidate else return null;
+        if (c.facts.flags.is_leaf) return null;
+        const f = &m.functions.items[i];
+        const ops = f.insts.items(.op);
+        const hashes = try a.alloc(Hash, std.mem.countScalar(ssa.Op, ops, .call));
+        var n: usize = 0;
+        for (ops, f.insts.items(.aux)) |op, id| {
+            if (op != .call) continue;
+            if (id >= masks.len) return error.UnsupportedOp;
+            hashes[n] = summary.callContract(&m.functions.items[id], masks[id]);
+            n += 1;
+        }
+        c.mono = summary.compiledKey(c.facts.fn_valid, hashes, b.cpu, b.tier, jit.target_tag);
+        const rec = try b.lookupCandidate(i, f.name) orelse return null;
+        if (rec.native_frame == null or !sameCalls(f, rec.entry.calls)) return error.Corrupt;
+        return rec;
+    }
+
+    fn sameCalls(f: *const ssa.Function, calls: []const types.CallPatch) bool {
+        var n: usize = 0;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
+            if (op != .call) continue;
+            if (n == calls.len or calls[n].callee != id) return false;
+            n += 1;
+        }
+        return n == calls.len;
+    }
+
+    /// Called before the worker arenas are released.
+    pub fn capture(b: *Build, i: usize, f: *const ssa.Function, words: []const u32, frame: u32, mask: u32, calls: []const types.CallPatch, unwind: ?*const Frame) !void {
         const c = b.candidates[i] orelse return;
+        if (c.facts.flags.is_leaf != (unwind == null)) return;
+        if (unwind != null and !sameCalls(f, calls)) return;
         const s = c.shard;
-        if (words.len == 0 or (try s.seen.getOrPut(b.arena, c.key)).found_existing) return;
+        const key = s.config.key(f.name, c.mono);
+        if (words.len == 0 or (try s.seen.getOrPut(b.arena, key)).found_existing) return;
         var facts = c.facts;
         facts.clobber_mask = mask;
-        try s.records.append(b.arena, .{ .path = name, .mono = facts.fn_valid, .entry = .{ .compiled_key = c.key, .summary = facts, .words = words, .frame_size = frame, .opt_tier = b.tier } });
+        try s.records.append(b.arena, .{ .path = f.name, .mono = c.mono, .native_frame = unwind, .entry = .{ .compiled_key = key, .summary = facts, .words = words, .calls = calls, .frame_size = frame, .opt_tier = b.tier } });
     }
 
     pub fn publish(b: *Build) !void {
@@ -403,7 +476,7 @@ test "store.store_tests. BZFN batch keeps identical names in separate dependency
         for (0..2) |i| {
             try t.expectEqual(pass == 0, cache.pending[i]);
             if (pass == 0) {
-                try cache.capture(i, "same", &.{0xd65f03c0}, 0, 0);
+                try cache.capture(i, &m.functions.items[i], &.{0xd65f03c0}, 0, 0, &.{}, null);
             } else {
                 const hit = cache.hits[i] orelse return error.MissingHit;
                 try t.expectEqual(summary.summarize(&m, &m.functions.items[i], &.{}).fn_valid, hit.entry().summary.fn_valid);
