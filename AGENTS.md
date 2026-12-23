@@ -47,6 +47,7 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 - Use `blaze eval` or `blaze repl` for bulk edits and checks. `dev rules` rejects Python and shell files.
 - Treat the project as a [database](packages/session/code-is-data.md): ask it for items, uses and errors, and change code through it where a call exists.
 - Delegate independent work with its own checkout, files, invariants and check. Review each diff.
+- `manual-review` on an issue or PR means stop before closure or merge. Label related PRs too. Only a human maintainer clears the label.
 - Land with `dev land "Title" body.md`. The body says what changed, what ran on which system, and what did not run.
 
 ## Decide without asking
