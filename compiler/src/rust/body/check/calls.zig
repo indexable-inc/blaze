@@ -25,6 +25,10 @@ pub const Goal = struct {
     owes: bool = true,
     /// The goal in `Waits.slots` whose proof needs this one.
     of: ?u32 = null,
+
+    fn fault(g: Goal, c: anytype, code: typed.Code, left: T, right: T) anyerror {
+        return c.fault(g.at, code, left, right);
+    }
 };
 
 pub fn environment(c: anytype) !T {
@@ -549,8 +553,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
             if (c.ts.tag(g.pred) != .is_projection) {
                 // An impl asks for another value than the one there is.
-                if (failed != T.err and c.ts.tag(failed) == .is_projection) return c.fault(g.at, .projection_mismatch, failed, .err);
-                return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
+                if (failed != T.err and c.ts.tag(failed) == .is_projection) return g.fault(c, .projection_mismatch, failed, .err);
+                return g.fault(c, .unsatisfied_bound, g.pred, failed);
             }
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
@@ -559,7 +563,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             goal.regions = p.regions;
             const bound = try c.ts.make(.{ .is_trait = goal });
             const missing = (try s.prove(bound)).status == .no;
-            return if (missing) c.fault(g.at, .unsatisfied_bound, bound, failed) else c.fault(g.at, .projection_mismatch, g.pred, failed);
+            return if (missing) g.fault(c, .unsatisfied_bound, bound, failed) else g.fault(c, .projection_mismatch, g.pred, failed);
         },
         .overflow => return c.fault(g.at, .endless_goal, g.pred, .err),
         .ambiguous => {
@@ -637,7 +641,7 @@ fn expand(c: anytype, s: anytype) !void {
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
-        if (!try eq(&c.table, actual, wanted)) return if (c.ts.tag(g.pred) == .is_projection) c.fault(g.at, .projection_mismatch, g.pred, .err) else c.fault(g.at, .unsatisfied_bound, g.pred, .err);
+        if (!try eq(&c.table, actual, wanted)) return if (c.ts.tag(g.pred) == .is_projection) g.fault(c, .projection_mismatch, g.pred, .err) else g.fault(c, .unsatisfied_bound, g.pred, .err);
     }
 }
 
