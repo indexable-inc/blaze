@@ -1,6 +1,9 @@
 //! Copy a small state or immutable root handle. Copies must isolate writes.
 //! Query answers compare exactly, including order and missing rows.
 #![forbid(unsafe_code)]
+#![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 #![blaze::sans_io]
 
 pub trait State: Copy {
@@ -50,6 +53,7 @@ enum Step<S: State> {
     Saw(Read<S>),
     Failed(S::Key, Option<S::Value>),
     Write(S::Key, Option<S::Value>, Option<S::Value>),
+    Join(S::Key, Option<S::Value>, S::Value, pure fn(Option<S::Value>, S::Value) -> S::Value),
     Send(S::Mail),
     Save, Restore, Keep,
 }
@@ -112,6 +116,17 @@ impl<S: State, const N: usize> Tx<S,N> {
         self.push(Step::Send(mail))
     }
 
+    /// A blind join can move past a concurrent write. Reading the key
+    /// separately still creates a dependency on the exact observed value.
+    pub fn merge(&mut self, key: S::Key, delta: S::Value) -> Result<(), Error<S>>
+    where S::Value: converge::Merge {
+        let old = self.state.get(key);
+        let value = join(old, delta);
+        self.put(key, Some(value))?;
+        self.steps[self.len - 1] = Some(Step::Join(key, old, delta, join::<S::Value>));
+        Ok(())
+    }
+
     pub fn part(&mut self, f: Body<S,N>, input: S::Input) -> Result<(), Error<S>> {
         let saved = self.state;
         self.push(Step::Save)?;
@@ -131,22 +146,30 @@ impl<S: State, const N: usize> Tx<S,N> {
         if self.full { return Err(Error::TraceFull); }
         for i in 0..self.len {
             if !self.live[i] { continue; }
-            if let Some(Step::Write(k, _, _)) = self.steps[i] {
+            if let Some(Step::Write(k, _, _) | Step::Join(k, _, _, _)) = self.steps[i] {
                 let seen = (0..i).any(|j| self.live[j] &&
-                    matches!(self.steps[j], Some(Step::Write(key, _, _)) if key == k));
+                    matches!(self.steps[j], Some(Step::Write(key, _, _) | Step::Join(key, _, _, _)) if key == k));
                 if !seen { self.state.always(before, k).map_err(Error::Rejected)?; }
             }
         }
         Ok(())
     }
 
-    fn replay(&self, mut state: S) -> Result<S, Read<S>> {
+    fn replay(&mut self, mut state: S) -> Result<S, Read<S>> {
         let mut stack = [None; N];
         let mut depth = 0;
-        for event in self.steps[..self.len].iter().flatten() {
+        for event in self.steps[..self.len].iter_mut().flatten() {
             match *event {
                 Step::Saw(r) => if !r.holds(&state) { return Err(r); },
                 Step::Failed(k, old) => return Err(Read::Key(k, old)),
+                Step::Join(k, previous, delta, combine) => {
+                    let old = state.get(k);
+                    if previous.is_some() && old.is_none() { return Err(Read::Key(k, previous)); }
+                    if state.put(k, Some(combine(old, delta))).is_err() {
+                        return Err(Read::Key(k, previous));
+                    }
+                    *event = Step::Join(k, old, delta, combine);
+                }
                 Step::Write(k, old, new) => {
                     if state.get(k) != old || state.put(k, new).is_err() {
                         return Err(Read::Key(k, old));
@@ -165,6 +188,16 @@ impl<S: State, const N: usize> Tx<S,N> {
             }
         }
         Ok(state)
+    }
+}
+
+pure fn join<V: Copy + converge::Merge>(old: Option<V>, delta: V) -> V {
+    match old {
+        Some(mut value) => {
+            converge::Merge::merge(&mut value, &delta);
+            value
+        }
+        None => delta,
     }
 }
 
@@ -268,7 +301,7 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
             self.journal[index - 1].ok_or(Error::Missing)?.read()
         };
         for i in index + 1..self.len {
-            let later = self.journal[i].ok_or(Error::Missing)?;
+            let mut later = self.journal[i].ok_or(Error::Missing)?;
             let next = later.tx.replay(state).map_err(|_| Error::Dependent(i))?;
             let mut check = later.tx;
             check.state = next;
@@ -279,7 +312,7 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
         for i in (0..record.tx.len).rev() {
             if !record.tx.live[i] { continue; }
             match record.tx.steps[i] {
-                Some(Step::Write(k, old, _)) => tx.put(k, old)?,
+                Some(Step::Write(k, _, _) | Step::Join(k, _, _, _)) => tx.put(k, state.get(k))?,
                 Some(Step::Send(_)) => return Err(Error::Delivery),
                 Some(Step::Save | Step::Keep | Step::Restore | Step::Saw(_) | Step::Failed(_, _)) | None => {}
             }
@@ -349,7 +382,7 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
         let mut state = root;
         let mut runs = 0;
         for (i, dest) in scratch.iter_mut().enumerate() {
-            let old = self.journal[i].ok_or(Error::Missing)?;
+            let mut old = self.journal[i].ok_or(Error::Missing)?;
             let attempt = old.refresh(self.revision, state).and_then(|r| {
                 // A branch may already have sent this number. Replay must
                 // preserve both the payload and its slot, even before ack.
