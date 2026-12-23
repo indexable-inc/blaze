@@ -9,6 +9,7 @@ type Files<'a> = git::guarded::Scratch<'a, File<'a>>;
 
 #[derive(Debug)]
 pub enum Error {
+    Diff(diff::DiffError),
     Git(git::GitError),
     Object(Oid),
     Commit(u64, git_fetch::store::CommitWhy),
@@ -166,4 +167,160 @@ pub fn export_commit<'a>(db: &mut impl git::storage::ObjectStore<'a>, state: &mu
         return Err(Error::Object(original.tree));
     }
     put(db, git_fetch::Kind::Commit, &state.original)
+}
+
+/// A definition borrows the exact imported bytes. Whole files include links,
+/// submodule pointers and failed parses. The file sidecar keeps trivia outside
+/// definition ranges and the mode even for files with no definitions.
+#[derive(Clone, Copy)]
+pub struct Item<'a> {
+    pub path: &'a [u8],
+    pub name: Option<&'a [u8]>,
+    pub place: u64,
+    pub bytes: &'a [u8],
+    pub mode: u32,
+}
+
+type Items<'a, 'b> = git::guarded::Scratch<'a, Item<'b>>;
+
+pub fn items<'a, 'b>(files: &'b [File<'_>]) -> Result<Items<'a, 'b>, Error>
+    using alloc: own::Alloc<'a>
+{
+    let mut out = Items::new_in(alloc);
+    for file in files {
+        let path = file.path.as_slice();
+        let bytes: &[u8] = match &file.content {
+            Content::EmptyTree => b"",
+            Content::Gitlink(id) => &id.0,
+            Content::Bytes(data) => data.as_slice(),
+        };
+        let whole = Item { path, name: None, place: 0, bytes, mode: file.mode };
+        let before = out.len();
+        if matches!(file.mode, 0o100644 | 0o100755)
+            && (path.ends_with(b".bl") || path.ends_with(b".rs")) {
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                let extensions = if path.ends_with(b".bl") {
+                    syntax::Extensions::BLAZE_2027
+                } else {
+                    syntax::Extensions::NONE
+                };
+                let parsed = syntax::SourceFile::parse_shared_with(text, syntax::Edition::CURRENT, extensions);
+                if !parsed.has_parser_errors() {
+                    for node in parsed.syntax_node().children() {
+                        let range: core::ops::Range<usize> = node.text_range().into();
+                        let body = bytes.get(range.clone()).ok_or(Error::Path)?;
+                        let name = match node.children().find(|n| n.kind() == syntax::SyntaxKind::NAME) {
+                            Some(label) => {
+                                let span: core::ops::Range<usize> = label.text_range().into();
+                                bytes.get(span).ok_or(Error::Path)?
+                            }
+                            None => b"".as_slice(),
+                        };
+                        let place = u64::try_from(range.start).map_err(|_| Error::Scratch)?;
+                        out.try_push(Item { name: Some(name), place, bytes: body, ..whole })
+                            .map_err(|_| Error::Scratch)?;
+                    }
+                }
+            }
+        }
+        if before == out.len() {
+            out.try_push(whole).map_err(|_| Error::Scratch)?;
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    Name,
+    Content,
+    Guess,
+}
+
+/// Indices refer to the supplied ordered lists. The store resolves a previous
+/// index to its existing identity and allocates only when it is absent.
+#[derive(Clone, Copy)]
+pub struct Change {
+    pub previous: Option<usize>,
+    pub next: Option<usize>,
+    pub evidence: Option<Evidence>,
+}
+
+fn same_kind(a: Item<'_>, b: Item<'_>) -> bool {
+    a.name.is_some() == b.name.is_some() && a.mode >> 12 == b.mode >> 12
+}
+
+/// Reserve names across the whole batch before a move may take a match.
+/// Equal scores use source order. Never treat exhausted diff work as absence.
+pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
+    -> Result<git::guarded::Scratch<'a, Change>, Error> using alloc: own::Alloc<'a>
+{
+    let mut used = git::guarded::Scratch::new_in(alloc);
+    for _ in old {
+        used.try_push(false).map_err(|_| Error::Scratch)?;
+    }
+    let mut changes = git::guarded::Scratch::new_in(alloc);
+    for (i, _) in new.iter().enumerate() {
+        changes.try_push(Change { previous: None, next: Some(i), evidence: None })
+            .map_err(|_| Error::Scratch)?;
+    }
+    for pass in [Evidence::Name, Evidence::Content, Evidence::Guess] {
+        for (change, &after) in changes.iter_mut().zip(new) {
+            if change.previous.is_some() {
+                continue;
+            }
+            let mut high = 0.0;
+            for (j, &before) in old.iter().enumerate() {
+                if used[j] || !same_kind(before, after) {
+                    continue;
+                }
+                let score = match pass {
+                    Evidence::Name => {
+                        if before.path != after.path || before.name != after.name
+                            || after.name == Some(b"".as_slice()) {
+                            continue;
+                        }
+                        1.0
+                    }
+                    Evidence::Content => {
+                        if before.bytes != after.bytes {
+                            continue;
+                        }
+                        1.0
+                    }
+                    Evidence::Guess => {
+                        if !matches!(after.mode, 0o100644 | 0o100755) {
+                            continue;
+                        }
+                        diff::similarity(before.bytes, after.bytes, diff::DEFAULT_BUDGET, alloc)
+                            .map_err(Error::Diff)?
+                    }
+                };
+                if score >= 0.5 && score > high {
+                    high = score;
+                    change.previous = Some(j);
+                    change.evidence = Some(pass);
+                    if high == 1.0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(j) = change.previous {
+                used[j] = true;
+            }
+        }
+    }
+    for (j, &taken) in used.iter().enumerate() {
+        if !taken {
+            changes.try_push(Change { previous: Some(j), next: None, evidence: None })
+                .map_err(|_| Error::Scratch)?;
+        }
+    }
+    changes.retain_mut(|change| {
+        let (Some(i), Some(j)) = (change.previous, change.next) else { return true };
+        let a = old[i];
+        let b = new[j];
+        a.path != b.path || a.name != b.name || a.mode != b.mode || a.place != b.place || a.bytes != b.bytes
+    });
+    Ok(changes)
 }
