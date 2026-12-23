@@ -25,7 +25,7 @@ pub const Github = struct {
         const env = init.environ_map;
         if (!eq(env.get("GITHUB_REF_TYPE") orelse "", "tag")) return error.ReleaseNeedsTag;
         if (!eq(env.get("GH_HOST") orelse "github.com", "github.com")) return error.InvalidGithubHost;
-        if ((env.get("GH_TOKEN") orelse "").len == 0) return error.MissingGithubToken;
+        if (eq(env.get("GH_TOKEN") orelse "", "")) return error.MissingGithubToken;
         var g: Github = .{
             .a = init.arena.allocator(),
             .io = init.io,
