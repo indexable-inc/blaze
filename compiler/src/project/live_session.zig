@@ -30,6 +30,8 @@ pub const Fault = struct {
     related: ?u32 = null,
     related_offset: ?u32 = null,
     message: S,
+    code: ?S = null,
+    end: ?u32 = null,
 };
 
 pub const Ready = struct {
@@ -54,6 +56,7 @@ pub const Proposal = union(enum) { ready: Ready, faults: []const Fault };
 const State = struct {
     memory: Arena,
     cells: []const S,
+    numbers: []const u32 = &.{},
     transient: []const bool,
     record: cell.Record,
 };
@@ -67,6 +70,7 @@ pub const Session = struct {
     /// Optional repair budget and owned results for the next proposal only.
     rows: ?*@import("rows.zig").Rows = null,
     serial: u64 = 0,
+    next_number: ?u32 = null,
     current: ?State = null,
     // Match the host's retained parents. The first parent is the empty session.
     parents: [8]?State = @splat(null),
@@ -112,6 +116,10 @@ pub const Session = struct {
         return if (s.current) |state| state.cells.len else 0;
     }
 
+    pub fn number(s: *const Session, index: u32) u32 {
+        return s.current.?.numbers[index - 1];
+    }
+
     pub fn previous(s: *const Session, a: A) !S {
         const state = s.current orelse return "";
         return std.mem.join(a, "\n", state.cells);
@@ -127,6 +135,8 @@ pub const Session = struct {
     /// Ready metadata lives until abandoned or superseded by a commit. Faults
     /// last until the next proposal. No allocation is needed after execution.
     pub fn add(s: *Session, input: S) !Proposal {
+        const assigned = s.next_number;
+        s.next_number = null;
         const rows = s.rows;
         s.rows = null;
         if (s.pending != null) return error.CellPending;
@@ -134,13 +144,16 @@ pub const Session = struct {
         errdefer memory.deinit();
         const a = memory.allocator();
         const old = if (s.current) |state| state.cells.len else 0;
-        const number = std.math.cast(u32, old + 1) orelse return error.SessionTooLarge;
+        const index = std.math.cast(u32, old + 1) orelse return error.SessionTooLarge;
         if (input.len > 64 << 20) return error.SessionTooLarge;
-        const cells = try a.alloc(S, number);
-        const transient = try a.alloc(bool, number);
+        const cells = try a.alloc(S, index);
+        const numbers = try a.alloc(u32, index);
+        numbers[old] = assigned orelse index;
+        const transient = try a.alloc(bool, index);
         if (s.current) |state| {
             for (state.cells, cells[0..old]) |prev, *dest| dest.* = try a.dupe(u8, prev);
             @memcpy(transient[0..old], state.transient);
+            @memcpy(numbers[0..old], state.numbers);
         }
         cells[old] = try a.dupe(u8, input);
         transient[old] = false;
@@ -154,7 +167,7 @@ pub const Session = struct {
             defer scratch.deinit();
             const temp = scratch.allocator();
             const src = (if (s.cli)
-                source.generateCli(temp, cells, cli_prelude, transient)
+                source.body(temp, cells, cli_prelude, transient, true, numbers)
             else
                 source.generateWithTransient(temp, cells, prelude, transient)) catch |err| {
                 if (err == error.OutOfMemory) return err;
@@ -167,7 +180,7 @@ pub const Session = struct {
                     "Remove the file header or inner attributes from this cell."
                 else
                     @errorName(err);
-                faults[0] = .{ .cell = number, .message = why };
+                faults[0] = .{ .cell = index, .message = why };
                 s.refused = memory;
                 return .{ .faults = faults };
             };
@@ -190,7 +203,7 @@ pub const Session = struct {
                     const end = src.starts[old] + r.inserted + r.len;
                     if (errors[0].start) |at| {
                         if (at >= end and at < (std.mem.findPos(u8, src.text, end, "__blaze_end(") orelse end)) {
-                            cells[old] = try std.fmt.allocPrint(a, "{s}let r{d} = ::blaze_rows::Show::show({{ {s}\n}})?;", .{ input[0..r.split], number, input[r.split..] });
+                            cells[old] = try std.fmt.allocPrint(a, "{s}let r{d} = ::blaze_rows::Show::show({{ {s}\n}})?;", .{ input[0..r.split], numbers[old], input[r.split..] });
                             render = true;
                             continue;
                         }
@@ -198,11 +211,13 @@ pub const Session = struct {
                 }
                 const faults = try a.alloc(Fault, errors.len);
                 for (errors, faults) |e, *fault| {
-                    const here = locate(src, e.start, number);
-                    const other = if (here != number) number else locate(src, e.related, number);
+                    const here = locate(src, e.start, index);
+                    const other = if (here != index) index else locate(src, e.related, index);
                     fault.* = .{
                         .message = try a.dupe(u8, e.message),
                         .cell = here,
+                        .code = if (e.code) |name| try a.dupe(u8, name) else null,
+                        .end = if (e.end) |pos| src.offset(here - 1, pos) else null,
                         .offset = if (e.start) |pos| src.offset(here - 1, pos) else null,
                         .related = if (other != here) other else null,
                         .related_offset = if (e.related) |pos| src.offset(other - 1, pos) else null,
@@ -221,7 +236,7 @@ pub const Session = struct {
                 if (shown == null) return error.MissingResultBinding;
             };
             const type_name = if (plan.shown_type) |name| try a.dupe(u8, name) else null;
-            s.pending = .{ .memory = memory, .cells = cells, .transient = transient, .record = record };
+            s.pending = .{ .memory = memory, .cells = cells, .numbers = numbers, .transient = transient, .record = record };
             return .{ .ready = .{ .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
         }
     }

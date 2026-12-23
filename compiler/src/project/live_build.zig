@@ -32,6 +32,7 @@ fn embedded(a: A, path: S) !S {
 /// Byte offsets in the generated crate. The client knows which cells they belong to.
 pub const Fault = struct {
     message: S,
+    code: ?S = null,
     start: ?u32 = null,
     end: ?u32 = null,
     related: ?u32 = null,
@@ -60,6 +61,7 @@ fn diagnostics(a: A, root: *const names.Crate, result: check.Report) ![]const Fa
         if (open) try text.writer.writeAll(". Give the binding a type in this cell, for example `let mut v: Vec<i32> = Vec::new();`");
         var fault: Fault = .{
             .message = text.written(),
+            .code = if (f.codes.len != 0) try std.fmt.allocPrint(a, "E{d:0>4}", .{f.codes[0]}) else null,
             .open_type = open,
             .temporary = f.cause == .flow and f.cause.flow == .temporary,
         };
