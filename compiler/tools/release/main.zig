@@ -212,7 +212,7 @@ fn make(a: A, io: Io, dir: S, package: older.Package) !S {
     try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
     try put(a, io, at, "src/main.rs", switch (package) {
         .plain => "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
-        .writes => try std.fmt.allocPrint(a, "fn main() {{ std::fs::write({f}, \"x\").unwrap(); }}\n#[test]\nfn writes() {{ main() }}\n", .{std.json.fmt(try std.fs.path.join(a, &.{ dir, "written" }), .{})}),
+        .writes => "fn main() { let to = std::env::temp_dir().join(\"blaze-row-proof\"); std::fs::write(&to, \"x\").unwrap(); std::fs::remove_file(to).unwrap(); }\n#[test]\nfn writes() { main() }\n",
     });
     return at;
 }
@@ -300,7 +300,7 @@ fn rows(a: A, io: Io, blaze: S, given: S) !u8 {
             const ran = try execute(a, io, try std.mem.concat(a, S, &.{ &.{ program, which }, r.proof }), at);
             const passed = passes(ran);
             const new = std.mem.eql(u8, which, "--new");
-            print("{s} {s}: {s}\n", .{ which, r.command, if (passed) "passes" else "fails" });
+            print("{s} {s}: {s}\n", .{ which, r.command, if (passed != new) (if (new) "fails, so the row is needed" else "passes, so the row helps") else if (passed) "passes" else "fails" });
             if (passed != new) continue;
             bad = 1;
             print("{s}{s}\n", .{ ran.stdout, ran.stderr });

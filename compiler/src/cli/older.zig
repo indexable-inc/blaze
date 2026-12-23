@@ -11,7 +11,7 @@ pub const file = "blaze-old";
 pub const Package = enum {
     /// Prints a line, and has a test.
     plain,
-    /// Writes a file outside of its package, and so does its test.
+    /// Writes a file to the system's temporary directory, and so does its test. The older one confines tests too, but not from there.
     writes,
 };
 
@@ -31,7 +31,7 @@ pub const Row = struct {
 const absent = "there is no such command";
 pub const rows = [_]Row{
     .{ .command = "run", .why = "it confines the program to its own package, without a network", .proof = &.{"run"}, .package = .writes },
-    // On Linux the older one runs no test.
+    // On Linux the older one runs no test where a user may not make namespaces, as on Ubuntu, and this one does.
     .{ .command = "test", .systems = .macos, .why = "it confines the tests to their own package, without a network", .proof = &.{"test"}, .package = .writes },
     .{ .command = "ci", .why = absent, .proof = &.{"ci"} },
     .{ .command = "inspect", .why = absent, .proof = &.{ "inspect", "src/main.rs" } },
