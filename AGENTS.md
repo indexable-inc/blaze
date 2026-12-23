@@ -27,7 +27,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 - In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
 - `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
 - Mac `dev zig-fast` once, then `dev fast check DIR`, `dev fast test FILTER...`. Elsewhere or aarch64 codegen use `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Every PR tests macOS/Linux/Windows. Draft PR for missing platform. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
+- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Ordinary PRs test Linux x64. Platform changes, main and manual runs test all four systems. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
 
 ## Work
 

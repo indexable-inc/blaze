@@ -571,7 +571,7 @@ const Projection = struct {
         tags[n] = .eof;
         text[n] = .empty;
         origins[n] = v.origin(last);
-        return .{ .first = first, .forward = forward, .back = back[0 .. n + 1], .tokens_ = .{ .tags = tags[0 .. n + 1], .text = .{ .all = text[0 .. n + 1] }, .origin = .{ .loose = origins[0 .. n + 1] }, .edition = v.tokens.edition } };
+        return .{ .first = first, .forward = forward, .back = back[0 .. n + 1], .tokens_ = .{ .symbols = v.symbols, .tags = tags[0 .. n + 1], .text = .{ .all = text[0 .. n + 1] }, .origin = .{ .loose = origins[0 .. n + 1] }, .edition = v.tokens.edition } };
     }
 };
 

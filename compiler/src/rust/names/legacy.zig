@@ -43,9 +43,9 @@ pub fn of(c: *const Crate, callee: defs.Place, buf: *[16]u8) error{InvalidLegacy
     const tokens = h.view(at.buffer).tokens;
     var n: usize = 0;
     for (@backingInt(args.start)..@backingInt(args.end)) |i| {
-        if (tokens.tags[i] != .int_lit) continue;
+        if (tokens.tags[i] != .int_lit and tokens.tags[i] != .float_lit) continue;
         if (n == buf.len) return error.InvalidLegacyConsts;
-        buf[n] = std.fmt.parseInt(u8, h.text(tokens.text.at(i)), 10) catch return error.InvalidLegacyConsts;
+        buf[n] = @import("../syntax/scale.zig").unsigned(u8, h.text(tokens.text.at(i)), 10) catch return error.InvalidLegacyConsts;
         n += 1;
     }
     return .{ .target = target, .positions = buf[0..n] };

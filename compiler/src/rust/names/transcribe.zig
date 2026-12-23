@@ -310,8 +310,10 @@ const State = struct {
 
     fn level(s: *State, first: u32, end: u32) Error!u32 {
         if (first == end) return 0;
-        if (end - first != 1 or s.template.tokens.tags[first] != .int_lit) return error.InvalidMetavariableDepth;
-        return std.fmt.parseInt(u32, s.template.word(first), 10) catch error.InvalidMetavariableDepth;
+        if (end - first != 1) return error.InvalidMetavariableDepth;
+        const tag = s.template.tokens.tags[first];
+        if (tag != .int_lit and tag != .float_lit) return error.InvalidMetavariableDepth;
+        return @import("../syntax/scale.zig").unsigned(u32, s.template.word(first), 10) catch error.InvalidMetavariableDepth;
     }
 
     fn meta(s: *State, open: u32, close: u32, depth: usize) Error!void {

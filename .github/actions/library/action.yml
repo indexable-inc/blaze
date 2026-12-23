@@ -1,0 +1,13 @@
+name: library
+description: Name the source of the standard library in BLAZE_STD. It is the one that blaze ships, Rust's with compiler/library.patch.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: compiler
+      run: |
+        set -euo pipefail
+        zig build release -- library library.patch "$RUNNER_TEMP/native"
+        mkdir "$RUNNER_TEMP/library"
+        tar -xzf "$RUNNER_TEMP"/native/library-*.tar.gz -C "$RUNNER_TEMP/library"
+        echo "BLAZE_STD=$RUNNER_TEMP/library/library" >> "$GITHUB_ENV"

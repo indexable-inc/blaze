@@ -33,6 +33,8 @@ pub const May = struct {
     /// For a test: the package's programs. It may start these and itself, is told where they are, and starts in its
     /// package, all as with Cargo.
     test_of: ?[]const S = null,
+    /// The folder in which `passed.zig` talks with a harness.
+    told: ?S = null,
 };
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
@@ -40,6 +42,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     const cwd = Io.Dir.cwd();
     const real = try cwd.realPathFileAlloc(io, file, a);
     var env = try environment(a);
+    if (may.told) |f| try env.put(@import("passed.zig").variable, try cwd.realPathFileAlloc(io, f, a));
     const temp = try scratch(a, io, &env);
     defer cwd.deleteTree(io, temp) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ temp, err });
     try env.put("TMPDIR", temp);
@@ -48,6 +51,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     for (may.read) |p| try reads.append(a, try cwd.realPathFileAlloc(io, p, a));
     for (may.write) |p| try writes.append(a, try cwd.realPathFileAlloc(io, p, a));
     try writes.append(a, temp);
+    if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts: ?[]S = if (may.test_of) |given| try a.alloc(S, given.len) else null;
     if (starts) |all| for (may.test_of.?, all) |p, *to| {
@@ -70,7 +74,7 @@ pub fn environment(a: A) !std.process.Environ.Map {
 }
 
 /// A new folder that only this user can open.
-fn scratch(a: A, io: Io, env: *const std.process.Environ.Map) !S {
+pub fn scratch(a: A, io: Io, env: *const std.process.Environ.Map) !S {
     const base = env.get("TMPDIR") orelse "/tmp";
     var random: [8]u8 = undefined;
     io.random(&random);

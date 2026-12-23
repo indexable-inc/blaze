@@ -139,6 +139,9 @@ pub const Spot = struct {
     }
 };
 
+/// A test by the path that a filter knows. `how` is all that its attributes ask of the harness, but for places.
+pub const Case = struct { path: []const u8, how: []const u8, ignored: bool };
+
 pub const Crate = struct {
     pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
@@ -153,6 +156,8 @@ pub const Crate = struct {
     table: imports.Table,
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
+    /// It declares `blaze_code_of`, which reads the bodies of closures when instances are made.
+    quotes: bool = false,
     bytes: usize = 0,
     /// One of its files has no tree, so what else it seems to lack says nothing.
     lost: bool = false,
@@ -181,6 +186,8 @@ pub const Crate = struct {
     harness: Def = .none,
     /// What it runs, by path.
     tests: []const Def = &.{},
+    /// Beside `tests`.
+    cases: []const Case = &.{},
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,

@@ -41,6 +41,18 @@ chosen: [remote-cache.md](remote-cache.md)) and `version`. Their source is `crat
 the reason and is not handed to cargo. Each is a bug
 ([#84](https://github.com/indexable-inc/blaze/issues/84), [the plan](no-rustc.md)).
 
+## Evaluate an expression
+
+```sh
+blaze eval 'ls("src").where(.size > 10k).sort(-.size)'
+```
+
+`blaze eval` compiles the expression as the last expression of `main` with the
+`blaze-rows` prelude in scope. By default the sandbox allows reads from the
+working directory and denies writes and network access. The command prints
+the result. Here it prints a table of entries larger than 10,000 bytes,
+largest first.
+
 ## Plain `cargo build`
 
 Plain cargo does not build through blaze: `blaze` is the only way in.

@@ -99,7 +99,7 @@ pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
 }
 fn Builder(comptime Names: type) type {
     return struct {
-        const Scope = struct { owner: ids.Def, target: ?E = null, residual: ?E = null, indexed: bool = false };
+        const Scope = struct { owner: ids.Def, row: ?h.Local = null, target: ?E = null, residual: ?E = null, indexed: bool = false };
         /// Values that calls take their `using` parameters from.
         const Given = struct { parent: ?*const Given, values: []const h.Local, depth: u32 };
         const B = @This();
@@ -674,6 +674,7 @@ fn Builder(comptime Names: type) type {
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),
+                .expr_row => .{ .local = b.scope.row orelse return error.MissingBinding },
                 .expr_infer => return error.AssignmentPattern,
                 .expr_range => |x| try sugar.rangeExpr(b, x),
                 .expr_closure => |x| try sugar.closure(b, i, x),
