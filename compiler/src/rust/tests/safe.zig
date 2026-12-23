@@ -340,11 +340,11 @@ test "rust.ext_safe primitive conversions preserve bounds, unrelated calls do no
 
 /// `next` as `blaze-2027` writes it.
 const next2027 =
-    \\#[lang="Option"] enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) } use Option::*;
+    \\#[lang="Option"] type Option<T> { #[lang="None"] None | #[lang="Some"] Some(T) } use Option::*;
     \\#[lang="iterator"] trait Iterator { type Item; #[lang="next"] fn next(mut self) -> Option<Self::Item>; }
     \\trait IntoIterator { type I: Iterator; #[lang="into_iter"] fn into_iter(move self) -> Self::I; }
     \\impl<I: Iterator> IntoIterator for I { type I = I; fn into_iter(move self) -> I { self } }
-    \\#[lang="Range"] struct Range<T> { start: T, end: T }
+    \\#[lang="Range"] type Range<T>(start: T, end: T)
     \\impl Iterator for Range<usize> { type Item = usize; fn next(mut self) -> Option<usize> { None } }
 ;
 

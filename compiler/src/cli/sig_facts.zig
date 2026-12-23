@@ -125,16 +125,8 @@ pub fn layout(a: A, q: *Worker, d: Def) !S {
     var table: types.infer.Table = .init(scratch, ts, d.owner());
     table.erased = true;
     var memo: types.solve.Cache = .{};
-    const Solver = types.solve.Solver(*Worker);
-    var solver = Solver.init(q, &table, &memo, .no_args);
-    const Normal = struct {
-        fn run(context: *anyopaque, t: ty.Term) anyerror!ty.Term {
-            const s: *Solver = @ptrCast(@alignCast(context));
-            var out = t;
-            return if ((try s.normalize(&out)).status == .yes) out else error.GapUnnormalizedAlias;
-        }
-    };
-    var cache: @import("../rust/layout/mod.zig").Cache(*Worker) = .{ .arena = scratch, .types = ts, .items = q, .normalizer = .{ .context = &solver, .run = Normal.run } };
+    var solver = types.solve.Solver(*Worker).init(q, &table, &memo, .no_args);
+    var cache: @import("../rust/layout/mod.zig").Cache(*Worker) = .{ .arena = scratch, .types = ts, .items = q, .normalizer = .of(&solver) };
     const bare = try types.fold.erase(ts, try q.typeOf(d));
     const l = cache.get(bare) catch |err| switch (err) {
         error.GapNonMonomorphicLayout, error.GapUnnormalizedAlias, error.GapUnknownMetadata, error.GapArrayLength => return "",

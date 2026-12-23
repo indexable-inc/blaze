@@ -14,7 +14,6 @@ const ops = @import("ops.zig");
 const Join = @import("join.zig").Join;
 const pattern = @import("pattern.zig").pattern;
 const scrutinee = @import("pattern.zig").scrutinee;
-const scope = @import("scope.zig");
 const comptime_check = @import("comptime.zig");
 const Leaving = @import("leaving.zig").Leaving;
 const A = std.mem.Allocator;
@@ -211,7 +210,6 @@ pub fn Context(comptime Q: type) type {
         hidden: std.ArrayList(t.Opaque) = .empty,
         member_goals: std.ArrayList(t.MemberGoal) = .empty,
         lambda: @import("closure.zig").State = .{},
-        scopes: scope.State = .{},
         given: std.ArrayList(t.Given) = .empty,
         depth: u32 = 0,
         /// Set when only the errors that leave the body are asked for.
@@ -480,7 +478,6 @@ pub fn Context(comptime Q: type) type {
             child.failures = c.failures;
             child.nesting = c.nesting + 1;
             child.const_context = .const_;
-            child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
             child.output = expected orelse try c.fresh(.general);
             c.lend(child);
             child.waits.seen = c.table.journal.items.len;
@@ -508,7 +505,6 @@ pub fn Context(comptime Q: type) type {
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
             try @import("operator.zig").decide(c);
-            try scope.finish(c);
             // Keep the origin columns cold until a variable escapes writeback.
             // Nothing is chosen any more, and many expressions have the same type.
             var finished: IdMap(T, T) = .empty;
@@ -903,7 +899,6 @@ pub fn Context(comptime Q: type) type {
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
-            if (c.scopes.now) |frame| try c.scopes.at.put(c.a, e, frame);
             // An unbound result is the destination of the whole join.
             // Binding it to the first arm would prevent function reification.
             const hint = switch (c.b.exprs[@backingInt(e)]) {
@@ -1092,8 +1087,6 @@ pub fn Context(comptime Q: type) type {
                         },
                         .item => |d| try c.q.answer(d),
                     };
-                    if (x.with) |with| try scope.enter(c, e, with);
-                    defer if (x.with != null) scope.leave(c);
                     if (x.tail.unwrap()) |tail| return if (x.labelled) c.expr(tail, target) else c.part(tail, expected, target);
                     if (x.labelled) {
                         if (!diverges) try c.exitValue(e, .none, target.?);

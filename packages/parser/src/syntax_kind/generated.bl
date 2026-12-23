@@ -407,11 +407,12 @@ pub enum SyntaxKind {
     // others so every earlier kind keeps its discriminant.
     REGEX_STRING,
     REGEX_PAT,
-    // Track U55 ergonomics: Kotlin Elvis (`?:`), pipe (`|>`), contextual trait delegation (`by`),
+    // Track U55 ergonomics: Kotlin Elvis (`?:`), contextual trait delegation (`by`),
     // error-only cleanup (`errdefer`), and expression string interpolation (`f"..."`), appended
     // after the others so every earlier kind keeps its discriminant.
     QUESTION_COLON,
-    PIPE_GT,
+    #[doc(hidden)]
+    RESERVED, // Keep the following discriminants stable in stored trees.
     BY_KW,
     ERRDEFER_KW,
     ERRDEFER_EXPR,
@@ -453,7 +454,7 @@ use self::SyntaxKind::{
     NOSTACK_KW, NOT_NULL, NULL_KW, OFFSET_OF_EXPR, OFFSET_OF_KW, ON_KW, OPTIONS_KW, OR_PAT,
     OUTER_DOC_COMMENT, OUT_KW, OVERRIDE_KW, PARAM, PARAM_LIST, PARENTHESIZED_ARG_LIST, PAREN_EXPR,
     PAREN_PAT, PAREN_TYPE, PATH, PATH_EXPR, PATH_META, PATH_PAT, PATH_SEGMENT, PATH_TYPE,
-    PATTERN_TYPE, PATTERN_TYPE_KW, PERCENT, PERCENTEQ, PIN_KW, PIPE, PIPE2, PIPEEQ, PIPE_GT, PLUS,
+    PATTERN_TYPE, PATTERN_TYPE_KW, PERCENT, PERCENTEQ, PIN_KW, PIPE, PIPE2, PIPEEQ, PLUS,
     PLUSEQ, POUND, PREFIX_EXPR, PRESERVES_FLAGS_KW, PRIV_KW, PROOF_KW, PTR_TYPE, PUB_KW, PURE_KW,
     QUESTION, QUESTION_COLON, RANGE_EXPR, RANGE_PAT, RAW_KW, READONLY_KW, RECOMMENDS_KW,
     RECORD_EXPR, RECORD_EXPR_FIELD, RECORD_EXPR_FIELD_LIST, RECORD_FIELD, RECORD_FIELD_LIST,
@@ -472,13 +473,14 @@ use self::SyntaxKind::{
     USING_KW, USING_PARAM, VARIANT, VARIANT_LIST, VIRTUAL_KW, VISIBILITY, VISIBILITY_INNER,
     WHERE_CLAUSE, WHERE_KW, WHERE_PRED, WHILE_EXPR, WHILE_KW, WHITESPACE, WILDCARD_PAT,
     WITH_BINDING, WITH_EXPR, WITH_KW, WRAP_BINDER_KW, YEET_EXPR, YEET_KW, YIELD_EXPR, YIELD_KW,
-    __LAST,
+    RESERVED, __LAST,
 };
 impl SyntaxKind {
     pub const fn fixed_text(self) -> Option<&'static str> {
         match self {
             TOMBSTONE
             | EOF
+            | RESERVED
             | __LAST
             | BYTE
             | BYTE_STRING
@@ -747,7 +749,6 @@ impl SyntaxKind {
             SHLEQ => Some("<<="),
             SHREQ => Some(">>="),
             QUESTION_COLON => Some("?:"),
-            PIPE_GT => Some("|>"),
             SELF_TYPE_KW => Some("Self"),
             ABSTRACT_KW => Some("abstract"),
             AS_KW => Some("as"),
@@ -1044,7 +1045,6 @@ impl SyntaxKind {
                 | SHLEQ
                 | SHREQ
                 | QUESTION_COLON
-                | PIPE_GT
         )
     }
     pub fn is_literal(self) -> bool {

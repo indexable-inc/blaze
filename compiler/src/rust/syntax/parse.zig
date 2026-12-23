@@ -18,6 +18,12 @@ pub fn parse(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32) A.Er
 pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
     return run(a, tokens, .file, 0, true, null, null);
 }
+/// Read a file that may still declare data as Blaze did before 2027. For a tool that must take every version of a file.
+pub fn parseOlder(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
+    var changes: RecordChanges = .{ .typed = false };
+    defer changes.edits.deinit(a);
+    return run(a, tokens, .file, 0, true, &changes, null);
+}
 pub const RecordChanges = struct {
     typed: bool,
     edits: std.ArrayList(struct { token: u32, original: []const u8, text: []const u8 }) = .empty,
@@ -373,7 +379,7 @@ test "rust.syntax editions and unstable item and expression forms" {
         .{ .rust2021, "fn f(){ 'a: inline for g in all() { x.[g] = y.z.[{ g }].0; } inline for _ in b {} }" },
         .{ .rust2024, "fn f(){ if let A(x) | B(x) = y && let C(z) = x { g(z) } 'a: loop { break 'a; } }" },
         .{ .rust2024, "fn f(x: A) -> B using mut log: &L, n: N; fn g<T>() where T: X using a: A {} fn f(){ let y = with log = L(1), mut n = 2 { f(x) }; with(y); with[1]; }" },
-        .{ .blaze, "fn eat() using log:Log{} fn f()->i32{with log=l,W,a::V,{read(0)}} fn g(using:u8)->u8{with W{using}; using+with}" },
+        .{ .blaze, "fn eat() using log:Log{} fn f()->i32{with log=l,{read(0)}} fn g(using:u8)->u8{ using+with}" },
         .{ .rust2024, "fn f(){ let x: X<Y<T>>=z; let _ = &&x; let _ = |x||y| x+y; let _ = builtin # a(x); }" },
     };
     for (samples) |sample| {
