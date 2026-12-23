@@ -1,4 +1,4 @@
-//! The planted bugs of the controls (bstd skill): each turns one rule wrong while
+//! The planted bugs of the controls: each turns one rule wrong while
 //! set on this thread, so a control can watch its oracle catch it.
 
 use core::cell::Cell;

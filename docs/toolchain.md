@@ -29,7 +29,7 @@ only moves a complete directory into place. By default blaze keeps library sourc
 ## Moving the pin
 
 When changing nightlies, update the `rust-src` URL and checksum and reapply Blaze's additions to the
-new source. [Rebuild the patch](../.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline).
+new source. [Rebuild the patch](../compiler/src/store/pins.zig).
 Update both the patch's `DIGEST` and `library_digest` in the pins. From `compiler/`, run
 `zig build release -- library library.patch zig-out/native`. If the archive checksum changes,
 review the inputs, update `library.sha256` and rerun the command.

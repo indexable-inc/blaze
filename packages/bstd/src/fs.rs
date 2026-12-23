@@ -4,6 +4,7 @@
 //! [`ReadOnly`] or [`ReadWrite`]; the methods that change anything are on `Dir<ReadWrite>`
 //! and `File<ReadWrite>` only, and narrowing ([`Dir::subdir`], [`Dir::read_only`],
 //! [`File::read_only`]) never widens.
+//! Resolve names through the supplied directory. A validated relative name can still cross a symlink.
 //!
 //! **Durability is said at every call, and nothing syncs unasked.** Every call that changes a
 //! file or a name comes in three forms:
@@ -1717,6 +1718,7 @@ fn strip_absolute_home(home: &str) -> Option<&str> {
     None
 }
 
+// TODO: Resolve absolute paths through a directory handle and give the simulator a fixed root.
 /// A directory capability: `P` is its [`Rights`] (`ReadOnly` or `ReadWrite`) and `S` is its
 /// [`Scope`] ([`Subtree`] by default, or [`Flat`] for direct children only). Narrowing
 /// (`read_only`, `flat`, `subdir`, `quota`) is monotone and never widens.

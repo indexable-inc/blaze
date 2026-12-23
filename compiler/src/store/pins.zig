@@ -1,5 +1,15 @@
 //! What blaze builds with and does not hold itself. `release` (tools/release) puts each at `origin`, and
 //! project/inputs.zig fetches it from there.
+//!
+//! Rebuild library.patch offline after editing it or merging two changes. Clone the pinned
+//! library twice with cp -Rc on macOS as base and lib. Reverse the patch in base with
+//! git -C base apply -R "$checkout/compiler/library.patch". Edit only lib.
+//! Run git diff --no-index --no-ext-diff --full-index base lib (exit 1 means differences).
+//! Strip base/ and lib/ after a/ and b/ in the paths. Only additions may remain.
+//! Check that the first seven lines add DIGEST. Hash the rest with SHA-256, write the hex
+//! digest and a newline to lib/DIGEST, then repeat the diff. Check it with git apply --check
+//! in base. Replace library.patch and library_digest. Install lib as library under the new
+//! digest and pin library.sha256 with zig build release -- sum FOLDER/library.
 const S = []const u8;
 
 pub const origin = "https://blaze-releases.ix.dev/native/";

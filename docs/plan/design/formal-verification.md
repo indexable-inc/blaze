@@ -21,7 +21,7 @@ The pipeline and verification phases below are plans. Related designs cover the 
 - **How unsafe code is checked today**: [unsafe.md](unsafe.md), with the shared-memory rules in
   [end-state.md](end-state.md).
 - **Testing, including DST**: the
-  [bstd skill](../../../.agents/skills/bstd/SKILL.md).
+  [bstd guide](../../../packages/bstd/AGENTS.md).
 - **The store and incremental checks**: [bottom.md](bottom.md).
 
 ## Decisions (2026-11-04; the Verus tier retired 2026-11-10)

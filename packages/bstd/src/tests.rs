@@ -1,7 +1,17 @@
-//! bstd's deterministic simulation tests (skill `bstd`, dst-not-review): each draws a plan
-//! from a `blaze_sim` tape, runs bstd's real capabilities on [`Io`]'s simulation, and checks one invariant
+//! Each test draws a plan from a `blaze_sim` tape, runs bstd's real capabilities on
+//! [`Io`]'s simulation, and checks one invariant
 //! after every step. Each has a planted bug ([`Plant`]) its oracle must catch in one of
 //! [`CONTROL_SEEDS`] seeded plans, so a green run is not a blind oracle's.
+//! Use small capacities to force rollover. Replay failures with `BLAZE_SIM_TAPE` and keep
+//! the smallest failing case. Check these properties where the operation promises them.
+//!
+//! - Short writes, failed syncs and full disks never expose a partial atomic batch.
+//! - After a crash around rename or directory sync, every file in the recovered manifest is intact.
+//! - A crash between commit and cursor advance counts each input once.
+//! - Deletion preserves files that readers still pin.
+//! - Switching at each atomic operation loses no updates. Check persistence separately.
+//!
+//! Test modules
 //!
 //! - [`narrowing`]: what a narrowed directory reaches is beneath it, and a read-only one
 //!   changes nothing.

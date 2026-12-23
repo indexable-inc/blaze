@@ -64,7 +64,7 @@ error naming its file. The daemon passes the list to the kernel as `HARNESS_SKIL
 serves are one list, for claude, codex and cursor alike. A topic only some tasks need goes in a skill, not the note.
 
 The daemon finds the TypeScript kernel at `$HARNESS_ROOT/src/mcp.ts`, by default `packages/harness/mcp`
-in the checkout it was built from. UI work: the [harness skill](../../.agents/skills/harness/SKILL.md).
+in the checkout it was built from. For UI work, see [Harness instructions](AGENTS.md).
 
 For offscreen visual checks, `HARNESS_NATIVE_SHOT_CALLS=<file.json>` schedules live native world calls:
 `[{"at": 0.8, "call": {"op": "emotion", "device": "/private/tmp/shot/harnessd.sock", "session": 1,

@@ -1,7 +1,7 @@
 # What we know about this repository
 
 Before unfamiliar work, run `blaze know <path or words>`. It checks each matching claim
-and hides stale ones. `zig build test` fails until you correct or delete broken facts.
+and hides stale ones. Use `blaze know --check` to find them. Paths in `about:` and `holds:` start at the repository root.
 
 Record costly surprises that code alone cannot explain. Skip task histories.
 Choose a symbol or config line that changes with the claim. Use `seen: <date>`
@@ -30,9 +30,9 @@ Exempt crates are listed under `std-allow-rust`, which only shrinks.
 ## Our std is Rust's source with compiler/library.patch
 about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
-The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. After a change to the patch: new `DIGEST` and `library_digest`,
-then the SHA-256. `zig build release -- library library.patch OUT` prints each that is wrong, and `zig build quick`
-fails on a stale digest. docs/release.md.
+The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. See [how to rebuild the patch](src/store/pins.zig).
+`zig build release -- library library.patch OUT` reports stale digests and checksums, and `zig build quick`
+fails on a stale digest. See [releases](../docs/release.md).
 
 ## Our std can hand a test its randomness, clock and environment
 about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
@@ -65,8 +65,8 @@ holds: Cargo.toml has `std-vendored-upstream`
 Edits there are lost unless the bump script changes too.
 
 ## The homes checker requires a Cargo.toml even for Zig modules
-about: tools/homes.txt compiler
-holds: tools/dev/homes.zig has `Cargo.toml`
+about: compiler/tools/dev/homes.txt compiler
+holds: compiler/tools/dev/homes.zig has `Cargo.toml`
 For a compiler intrinsic list its consuming crate and put the Zig module path in the last column.
 
 ## Every done extension links to a named Zig test
@@ -85,7 +85,7 @@ Count new kinds of saved answers in `Table.bodies`, or no build writes them.
 ## Recorded answers of UI tests can be the old trait solver's
 about: compiler/src/ladder/reject.zig, compiler/src/rust/types/solve
 holds: compiler/src/ladder/reject.zig has `twice_as_deep`
-Use the corpus build from `tools/bin/dev rustc`. Older nightlies differ. The new solver goes twice
+Use the corpus build from `compiler/tools/bin/dev rustc`. Older nightlies differ. The new solver goes twice
 as deep and often only warns past the limit. `-Znext-solver=no` reproduces E0275. Add files
 the default solver accepts to `decided` in `reject.zig`.
 
@@ -116,8 +116,8 @@ about: compiler, docs/plan/design/linear.md, drop, close, transaction
 holds: compiler/src/rust/effect.zig has `drop_with`
 `#[blaze::linear]`: the value cannot be dropped, each path hands it on. `#[blaze::drop_with]`: ending it needs something
 handed in. Neither reports an error of a cleanup that runs by itself: only a call by hand can. The replacement for both is
-docs/plan/design/end-of-a-value.md. Forms, tests and limits: compiler/src/rust/extensions.md.
-docs/plan/design/linear.md describes the older compiler.
+[how a value ends](../docs/plan/design/end-of-a-value.md). See [forms, tests and limits](src/rust/extensions.md).
+The [linear plan](../docs/plan/design/linear.md) describes the older compiler.
 
 ## packages/ holds every package, and the older compiler is gone
 about: packages, crates, catalog, library, apps, scripts, examples
@@ -125,7 +125,7 @@ holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-What was `blaze-std` is `packages/bstd`. It is being split into packages: docs/plan/design/packages.md.
+What was `blaze-std` is `packages/bstd`. It is being split into packages. See [the package plan](../docs/plan/design/packages.md).
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler

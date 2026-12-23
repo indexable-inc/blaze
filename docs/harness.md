@@ -65,7 +65,7 @@ The labels `ci:windows`, `ci:macos`, `ci:linux` (or `ci:linux-arm64`, `ci:linux-
 run the full suite on those systems before the merge. Use one for a change that is likely to break a
 system you cannot test. Add `ci:archive` to build and smoke-test the release archives on every target without publishing them.
 
-A change of only Markdown, images or PDFs at the root or under `docs/` or `.agents/` runs nothing. On
+A change of only Markdown, images or PDFs at the root or under `docs/` runs nothing. On
 `main` that is judged from the last commit that passed, so a skipped commit is never missed. A list of
 files that is missing, incomplete or has 300 entries or more counts as code.
 

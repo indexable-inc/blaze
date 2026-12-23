@@ -142,7 +142,7 @@ why, not what was changed. Messages printed to the user say what happened and wh
 did about it in one line.
 
 When a build is slow, reruns what it should reuse, holds too much memory or a cycle will not
-settle, follow the profiling steps in the [compiler skill](../.agents/skills/compiler/SKILL.md).
+settle, follow the profiling steps in the [compiler guide](../compiler/AGENTS.md).
 
 ## What a change needs
 
@@ -181,7 +181,7 @@ A command that you type into a loop checks every exit code too, and says which s
 
 Use `packages/sim` for property tests and simulations. Never use proptest, quickcheck,
 arbitrary or bolero. Follow the
-[bstd skill](../.agents/skills/bstd/SKILL.md#simulation-tests) for fault injection,
+[bstd guide](../packages/bstd/AGENTS.md) for fault injection,
 replay and controls.
 
 An incremental-build bug gets a regression test ([harness.md](harness.md#adding-a-test)): a
