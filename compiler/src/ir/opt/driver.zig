@@ -462,6 +462,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     }
     try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
+    for (module.functions.items, 0..) |*f, i| {
+        if (try cfg.distributeDispatch(allocator, f)) changes[i] = true;
+    }
+    try Trace.capture(module, "dispatch");
     // Charge stack space to the final caller, after all inlining.
     for (module.functions.items) |*f| sroa.promoteLocal(f, module.functions.items);
     return total;
