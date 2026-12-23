@@ -875,7 +875,7 @@ impl Grant for crate::procs::hermetic::Hermetic {
     }
 }
 
-// Requests, behind runtime's `requests` feature.
+// Requests.
 impl Grant for crate::requests::Http {
     const KIND: Kind = Kind::Whole("http");
 

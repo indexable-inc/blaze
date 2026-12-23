@@ -25,13 +25,11 @@
 //!
 //! # `core` only
 //!
-//! With no feature on, this crate is `#![no_std]` with no `extern crate alloc`, nothing here
-//! names `Global`, and the expansion of [`record!`] names `::core` and this crate only, with no
+//! This crate is `#![no_std]`, and the expansion of [`record!`] names `::core` and this crate only, with no
 //! `unsafe` (the [`declared`] module says why that is sound): a `#![no_std]` crate that forbids
 //! `unsafe_code` declares, writes ([`Writer`]`<`[`Own`]`<A>>`, made by [`Writer::new`] with the
 //! allocator named, into `blaze_own::Vec<u8, A>`), persists ([`Persist`], [`to_bytes`]) and
-//! reads records. The `alloc` feature adds `alloc`'s `Vec<u8, A>` as a writer's buffer, still in
-//! a named allocator, for the crates not yet moved off it, and the deprecated item on the
+//! reads records. `alloc`'s `Vec<u8, A>` is a writer's buffer too, in a named allocator, for the crates not yet moved off it, and the deprecated item on the
 //! global heap that callers not yet ported use (`Aligned`).
 //!
 //! The core is sans-IO: it reaches no clock, environment or IO. `#![blaze::sans_io]` is on each

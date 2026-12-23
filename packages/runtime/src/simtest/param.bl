@@ -15,9 +15,8 @@
 //!   nothing ambient (rule 75). `Vec<u32, _>` is spelled with `_` for the allocator: the
 //!   [`test!(@body …)`](crate::test!) arm makes a fresh closure each start, whose `_` is inferred as
 //!   that start's `&Frame` (a `_` in a `fn` signature is E0121; in a closure's it is inferred).
-//!   `Vec<u32, &Frame>` written out is the same type. Behind runtime's feature `sim-draws`, which
-//!   a crate turns on in its `[dev-dependencies]`: a program that writes no test never
-//!   compiles the test engine, and under blaze's own build only what a test reaches is built.
+//!   `Vec<u32, &Frame>` written out is the same type. A program that writes no
+//!   test never compiles the test engine: only what a test reaches is built.
 //!
 //! Disjoint by coherence: a capability is a type DEFINED in runtime (all listed capabilities
 //! are; none is re-exported from another crate), so `Clock: AnyIn<_>` can only be written in

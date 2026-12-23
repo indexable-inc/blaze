@@ -5,8 +5,7 @@
 //! The half of the claim no run can show (that no code makes a native world WITHOUT a root) is
 //! the type's: `blaze_core::Os` has a private field and is neither `Clone`, `Copy` nor
 //! `Default`, so outside blaze-core's os.rs a `&Os` comes only from `Os::process()` (counted by
-//! the reach ratchet outside an entry's `fn main`) or `blaze_core::testing::os()` (the
-//! `testing` feature); `Io::native_in` and `blaze_core::native_in` take one. Once batch B1
+//! the reach ratchet outside an entry's `fn main`) or `blaze_core::testing::os()`; `Io::native_in` and `blaze_core::native_in` take one. Once batch B1
 //! deletes `Io::native` and `blaze_core::native`, these are the only ways to a native driver.
 
 use super::{path, root, write_synced};

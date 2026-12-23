@@ -1,3 +1,2 @@
-edition: "2024",
 call_grant: "grant::Grant",
 call_context: "Cx",

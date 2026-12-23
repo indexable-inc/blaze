@@ -110,10 +110,6 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             (Some(outer), false) => outer,
             _ => name,
         };
-        // `Http` is behind the `requests` feature: without it the flag has no accessor.
-        if false && name == "http" {
-            continue;
-        }
         let Some((handed, needed)) = asked(&io, name) else {
             return Err(format!("Offers has the flag {name}, and this test knows no accessor for it"));
         };

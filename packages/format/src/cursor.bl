@@ -46,8 +46,7 @@ pub trait Put {
     fn patch_u64(&mut self, at: usize, value: u64);
 }
 
-/// DEPRECATED (the `std` feature): [`Put`] for `std`'s `Vec<u8>` on the global heap.
-// Unit tests compare both sinks even when the library's std feature is off.
+/// DEPRECATED: [`Put`] for `std`'s `Vec<u8>` on the global heap.
 impl Put for std::vec::Vec<u8> {
     #[inline]
     fn put_u8(&mut self, value: u8) {

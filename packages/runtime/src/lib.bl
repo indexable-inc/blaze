@@ -164,7 +164,7 @@ pub mod pending;
 pub mod power;
 /// Other processes: `Procs`, from `Host`, narrowed to one.
 pub mod procs;
-/// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
+/// Making requests: `Http`, one type over a `Net`, the host or a handler.
 pub mod requests;
 /// Name lookup alone: `Resolver`, from a `Net`, with no connect.
 pub mod resolver;
@@ -245,13 +245,13 @@ pub mod test {
     pub use crate::simtest::param::{
         Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
     };
-    /// The drawn half (D109), with runtime's feature `sim-draws`.
+    /// The drawn half (D109).
     pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
     pub use blaze_sim::{Any, AnyIn};
 
     /// A native world over a test's directory, made with a test's root of real-OS authority
     /// (`blaze_core::testing::os()`): the one way a test makes a native world once batch B1
-    /// deletes `Io::native`. Behind the `testing` feature.
+    /// deletes `Io::native`.
     pub use crate::rt::testing_native::native;
 
     /// Capture a panic as a value with its output suppressed.

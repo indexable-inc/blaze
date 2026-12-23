@@ -682,11 +682,6 @@ pub enum Plant {
     LeftJoinKeepsNonNull,
 }
 
-/// Without the `plant` feature there is no bug to plant: `Option<Plant>` is always `None`.
-#[cfg(FALSE)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Plant {}
-
 /// [`infer`] with `plant` planted.
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -701,16 +696,7 @@ pub fn infer_planted<'s, A: Allocator + Copy>(
 
 /// Whether a `left join` makes its right side nullable: always, but with the planted bug.
 fn left_join_nullable(plant: Option<Plant>) -> bool {
-    {
-        plant != Some(Plant::LeftJoinKeepsNonNull)
-    }
-    #[cfg(FALSE)]
-    {
-        match plant {
-            None => true,
-            Some(never) => match never {},
-        }
-    }
+    plant != Some(Plant::LeftJoinKeepsNonNull)
 }
 
 fn run<'s, A: Allocator + Copy>(
