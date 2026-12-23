@@ -93,14 +93,14 @@ impl<'a> ArrayTheory<'a> {
 
     /// Introduce an uninterpreted base array `A_0 : bv<idx_width> -> bv<elem_width>`.
     pub fn fresh_array(&mut self, name: &str, idx_width: u8, elem_width: u8) -> ArrId {
-        let (Ok(base_id), Ok(node_id)) = (len32(self.bases.len()), len32(self.nodes.len())) else {
+        let (Ok(base_id), Ok(node_id)) = (len32(self.bases.0.len()), len32(self.nodes.len())) else {
             return Self::INVALID;
         };
         if node_id == u32::MAX || !(1..=64).contains(&idx_width) || !(1..=64).contains(&elem_width) {
             return Self::INVALID;
         }
         with alloc = self.alloc {
-            self.bases.get_mut().push(BaseArray {
+            self.bases.0.push(BaseArray {
                 name: guard(String::from_str(name), alloc),
                 elem_width,
                 reads: guard(Vec::new(), alloc),
@@ -194,7 +194,7 @@ impl<'a> ArrayTheory<'a> {
     }
 
     fn select_base(&mut self, bv: &mut BvBuilder<'_>, base_id: u32, query_idx: BvId) -> BvId {
-        let Some(base) = self.bases.get_mut().as_mut_slice().get_mut(idx(base_id)) else {
+        let Some(base) = self.bases.0.as_mut_slice().get_mut(idx(base_id)) else {
             return bv.invalid_term();
         };
         for &(prev_idx, prev_val) in base.reads.as_slice() {

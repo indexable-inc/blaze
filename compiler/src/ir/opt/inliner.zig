@@ -392,7 +392,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
     }
     const order = try CallOrder.init(scratch, module.functions.items, measured);
-    var budget = @max(call_graph.growth_limit, order.size / 2);
+    var budget = @max(call_graph.growth_limit * 4, order.size * 2);
     if (work) |w| budget = w.program_remaining orelse budget;
     if (last_use.len != 0) {
         for (order.ids, 0..) |i, rank| {
@@ -451,7 +451,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 .callee = &module.functions.items[target],
                 .site = i,
                 .uses = order.uses[target],
-                .limit = max_insts,
+                .limit = if (eligible.get(target)) max_insts else max_graph_insts,
                 .available = available,
                 .raw = raw,
                 .room = 8192 - insts.len - added,
@@ -746,7 +746,7 @@ fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
 const operands = @import("remap.zig").operands;
 const Graph = call_graph.Graph;
 
-const max_graph_insts = 420;
+const max_graph_insts = 768;
 
 pub const Call = struct {
     caller: *const ssa.Function,
@@ -953,8 +953,8 @@ fn returnsStackSlot(f: *const ssa.Function) bool {
 /// The longest body that a call may bring in, whatever the call saves.
 fn bodyLimit(f: *const ssa.Function) usize {
     return switch (f.attrs.inlining) {
-        .always => 640,
-        .hint => 480,
+        .always => 1024,
+        .hint => 896,
         .auto, .never => max_graph_insts,
     };
 }

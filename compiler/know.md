@@ -113,7 +113,7 @@ holds: project.bl has `name: "blaze"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-`packages/runtime` owns `Io` and tasks. `packages/entry` grants capabilities at startup. Name each package you use directly.
+`packages/runtime` owns `Io` and tasks. `packages/grant` defines capabilities a program can request and `packages/entry` starts it. `packages/sim-test` runs simulation tests. Name each package you use directly.
 
 ## A `zig build` with no CPU time for minutes can be waiting for another build's cache lock
 about: compiler

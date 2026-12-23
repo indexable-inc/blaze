@@ -227,7 +227,7 @@ impl<A: Allocator> RecordIn<A> {
     }
 
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
-    /// caller outside the crate (blaze-std simtest/drawn.rs) moves to `values_in`.
+    /// caller outside the crate (packages/sim-test/src/simtest/drawn.bl) moves to `values_in`.
     #[blaze::nonblocking]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();

@@ -162,6 +162,7 @@ fn indexedBase(
 
 fn matchEmbeddedAt(f: *const ssa.Function, loop: loops.Counted) ?EmbeddedKernel {
     if (loop.acc_ty != .u64) return null;
+    if (loop.aux_iv != none) return null;
     const next = f.insts.get(loop.update);
     if (next.op != .add or next.ty != .u64 or (next.lhs == loop.acc) == (next.rhs == loop.acc)) return null;
     const ops = f.insts.items(.op);

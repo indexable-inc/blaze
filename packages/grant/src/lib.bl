@@ -1,0 +1,16 @@
+//! What a program can request and the run spec that grants it.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(allocator_ext, register_tool)]
+#![register_tool(blaze)]
+
+pub mod grant;
+pub mod spec;
+
+#[cfg(test)]
+mod tests {
+    mod input;
+    mod spec;
+}

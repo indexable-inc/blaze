@@ -5,7 +5,7 @@ const ssa = @import("../ssa/mod.zig");
 const l1 = @import("../../l1_frontier.zig");
 const A = std.mem.Allocator;
 
-pub const max_calls = 8;
+pub const max_calls = 16;
 
 /// Why a call stays a call.
 pub const Refusal = enum {

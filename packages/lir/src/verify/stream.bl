@@ -78,6 +78,7 @@ pub struct StreamVerifier<A: Allocator + Copy> {
 // A single allocator owns every column for the lifetime of the stream, including
 // when a refused stream is abandoned before finish.
 impl<A: Allocator + Copy> Drop for StreamVerifier<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc.handle() {
             self.tys.clear_and_free();

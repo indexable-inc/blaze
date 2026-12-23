@@ -1883,7 +1883,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let (fidelity, holes) = if let Some(fp) = o.fidelity {
             let err_budget = Length::nm(d.error_bound.as_nm().checked_add(m.vertex_bound.as_nm())
                 .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
-            let padded = Length::nm(err_budget.as_nm().checked_add(Length::mm(1.0).as_nm())
+            let padded = Length::nm(err_budget.as_nm().checked_add(<Length>::mm(1.0).as_nm())
                 .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
             if tol <= Length::ZERO || i128::from(tol.as_nm()) * 5 > i128::from(i64::MAX) * 2 {
                 return Err(ModelError::Mesh(blaze_cad_mesh::MeshError::OutOfRange));

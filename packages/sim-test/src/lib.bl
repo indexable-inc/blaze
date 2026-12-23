@@ -1,0 +1,54 @@
+//! Run tests with the grants they request under reproducible seeds and faults.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(allocator_ext, macro_attr, register_tool)]
+#![register_tool(blaze)]
+
+extern crate alloc;
+
+mod simtest;
+#[cfg(test)]
+mod tests {
+    mod simtest;
+    mod test_grants;
+}
+
+/// Testing. `#[blaze_sim_test::test]` (the attribute, [`test!`]) is the default test of a runtime program:
+/// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
+/// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
+/// seed and the line that replays it ([`test::granted`]; packages/sim-test/sim-test.md).
+/// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
+/// completions, failures, crashes), allocation counting
+/// (`test::Counting`, `test::measure`).
+/// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
+/// (packages/sim/sim.md), not re-exported here: it is blaze's own tests' engine.
+pub mod test {
+    pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
+    pub use blaze_core::sim::{
+        Faults, Journal, KILLED, Program, Ran, Sim, SimAbove,
+        seeds::{Broke, Counts, Ended, Failed, Fault, Given, Passed, Plan, Replay, Run, Seeds},
+    };
+
+    pub use blaze_runtime::rt::BUDGET;
+    /// `#[blaze_sim_test::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
+    /// the test entry, and its one-block report.
+    pub use crate::simtest::granted::{
+        ALL_FAULTS, Broken, Endpoint, File, Files, MOST_GRANTS, Planned, Setup, SetupError, Test, Var, bit, granted,
+        one_seed, reach, report, simulated, spec_of,
+    };
+    /// What makes each parameter of a `#[blaze_sim_test::test]` (D109): a capability or a drawn value.
+    pub use crate::simtest::param::{
+        Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
+    };
+    /// The drawn half (D109).
+    pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
+    pub use blaze_sim::{Any, AnyIn};
+}
+
+/// Names for the code in `test!`, so that its caller does not have to depend on them.
+#[doc(hidden)]
+pub mod expansion {
+    pub use blaze_grant;
+}

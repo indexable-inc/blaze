@@ -63,6 +63,7 @@ impl<A: Allocator + Clone> ManyScratch<A> {
 }
 
 impl<A: Allocator + Clone> Drop for ManyScratch<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // The cursor buffer owns the allocator used for both buffers.
         let erased = Erased::new(self.cursors.allocator());
