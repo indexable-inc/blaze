@@ -1,6 +1,7 @@
 //! refused: Shares::split: A + B == N, each at least 1
 // Two parts split into parts that do not add up to two.
-use bstd::{cell::Token, own::Shares};
+use blaze_cell::Token;
+use blaze_reach::Shares;
 
 pub fn run() {
     Token::scope(|token| {

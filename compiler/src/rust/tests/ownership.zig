@@ -61,7 +61,7 @@ fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
 }
 
 test "rust.ownership an upstream generic copies a caller-defined type during instance flow" {
-    // A linear type in the dependency enables instance checks, as in bstd.
+    // A linear type in the dependency enables instance checks, as in blaze_runtime.
     const library = base ++
         \\#[blaze::linear] pub struct Token(pub i32);
         \\pub fn copied<T: Duplicable>(value: &T) -> T { *value }

@@ -1,6 +1,6 @@
 //! `main`'s parameters as grants (crate::grant) and the run spec (crate::spec), on the
 //! simulated world: programs of several signatures run through [`launch_in`] with the body
-//! `#[bstd::main]` makes (the `@launch_body` arm of [`crate::main!`]), each refusal with its own words, and the
+//! `#[blaze_runtime::main]` makes (the `@launch_body` arm of [`crate::main!`]), each refusal with its own words, and the
 //! spec's round trip to equal bytes and an equal digest.
 
 use std::{cell::Cell, string::String as StdString};
@@ -67,7 +67,7 @@ fn with_fixture(seed: u64) -> Io {
     io
 }
 
-/// The manifests `#[bstd::main]` would make for the programs below.
+/// The manifests `#[blaze_runtime::main]` would make for the programs below.
 static CAT: Manifest = Manifest::new(&[Param::of::<Out>("out"), Param::of::<Dir<ReadOnly>>("data")]);
 static STREAMS: Manifest = Manifest::new(&[
     Param::of::<Out>("out"), Param::of::<Out>("err"), Param::of::<Args>("args"), Param::of::<Clock>("clock"),
@@ -288,7 +288,7 @@ fn each_refusal_says_its_own_fix_and_starts_nothing() {
 
     // A spec that grants nothing.
     let said = refused(Some(&delivered(&bare())));
-    assert!(said.starts_with("bstd: `main` was not started: 1 grant is missing or wrong\n"), "{said}");
+    assert!(said.starts_with("runtime: `main` was not started: 1 grant is missing or wrong\n"), "{said}");
     assert!(!said.contains("started with no run spec"), "{said}");
 
     // A grant of the wrong kind.
@@ -301,7 +301,7 @@ fn each_refusal_says_its_own_fix_and_starts_nothing() {
     let mut spec = bare();
     spec.put_grant(granted("cache", dir_scope("cache", true)));
     let said = refused(Some(&delivered(&spec)));
-    assert!(said.starts_with("bstd: `main` was not started: 2 grants are missing or wrong\n"), "{said}");
+    assert!(said.starts_with("runtime: `main` was not started: 2 grants are missing or wrong\n"), "{said}");
     assert!(said.contains("cache (dir): granted, and `main` has no parameter `cache`; remove its `--grant cache=..`"), "{said}");
     assert!(said.contains("data (Dir<ReadOnly>): no grant"), "{said}");
 
@@ -383,7 +383,7 @@ fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
     const NAMES: [&str; 4] = ["data", "api", "vars", "io"];
     for _ in 0..tape.below(5, "grants") {
         let scope = match tape.below(6, "scope") {
-            // A folder is a bstd path (relative, plain): the reader refuses any other.
+            // A folder is a runtime path (relative, plain): the reader refuses any other.
             0 => {
                 let Some(path) = tape.pick(&["fixtures", "a/b_2", "data.d"], "path") else { panic!("empty path list") };
                 dir_scope(path, tape.coin("write"))

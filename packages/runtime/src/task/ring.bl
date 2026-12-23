@@ -68,7 +68,7 @@ pub(crate) struct RingFull {
 
 impl fmt::Display for RingFull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::task::ring: a task ended into a batch ring past its capacity {} (the batch refuses a spawn past it; rule bounded-progress)", self.capacity)
+        write!(f, "blaze_runtime::task::ring: a task ended into a batch ring past its capacity {} (the batch refuses a spawn past it; rule bounded-progress)", self.capacity)
     }
 }
 

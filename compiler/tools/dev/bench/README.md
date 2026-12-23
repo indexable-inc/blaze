@@ -14,7 +14,7 @@ dev pkgbench "$BLOOD_TREE/pkg" >coverage.tsv
 dev pkgbench --strict "$BLOOD_TREE/pkg" "$BLOOD" "$BLAZE" >results.tsv 2>run.log
 ```
 
-Inventory stages the drivers from `packages/` (override with `BSTD_CRATES`) without compiling.
+Inventory stages the drivers from `packages/` (override with `BLAZE_PACKAGES`) without compiling.
 A fixture covers just its input and operation. Color compares six- and eight-digit CSS hex,
 including an invalid digit. Both sides sum packed big-endian RGBA values, counting rejection
 as zero. The Rust driver uses the parser from term-api and the decoder from hex.

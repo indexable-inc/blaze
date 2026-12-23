@@ -35,9 +35,9 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
     let sm = &machines[0];
     assert_eq!(sm.fn_name, "load_and_write");
     assert_eq!(sm.machine_name, "LoadAndWriteMachine");
-    assert!(sm.bstd_driver_code.contains("fs: &bstd::fs::Dir<bstd::fs::ReadWrite>"));
-    assert!(sm.bstd_driver_code.contains("bstd::fs::write_atomic(cx, fs, &p, data.as_bytes())"));
-    assert!(!sm.bstd_driver_code.contains("publish_unsynced"));
+    assert!(sm.runtime_driver_code.contains("fs: &blaze_runtime::fs::Dir<blaze_runtime::fs::ReadWrite>"));
+    assert!(sm.runtime_driver_code.contains("blaze_runtime::fs::write_atomic(cx, fs, &p, data.as_bytes())"));
+    assert!(!sm.runtime_driver_code.contains("publish_unsynced"));
     assert_eq!(sm.state_count, 5, "Start + 3 suspend waits + Done");
 
     // Verify exact minimal liveness:
@@ -62,10 +62,10 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
     let saved2 = sm.liveness.saved_at_suspend.get(&2).expect("suspend 2");
     assert_eq!(saved2, &vec!["rendered".to_owned()], "only `rendered` is live at suspend 2");
 
-    // Re-parse emitted sans-IO machine, bstd driver, and sim test with `syntax` -> 0 parse errors!
+    // Re-parse emitted sans-IO machine, runtime driver, and sim test with `syntax` -> 0 parse errors!
     for (label, code) in [
         ("sans_io_code", &sm.sans_io_code),
-        ("bstd_driver_code", &sm.bstd_driver_code),
+        ("runtime_driver_code", &sm.runtime_driver_code),
         ("sim_test_code", &sm.sim_test_code),
     ] {
         let parsed = SourceFile::parse(code, Edition::CURRENT);
@@ -225,7 +225,7 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
     assert!(conv.files.contains_key("crates/demo-derive/src/comptime_migration.rs"));
     let machines = &conv.files["crates/demo-bot/src/sans_io_machines.rs"];
     assert!(machines.contains("#![no_std]\n#![forbid(unsafe_code)]"), "{machines}");
-    assert!(machines.contains("bstd::cap::Vec<u8>"), "{machines}");
+    assert!(machines.contains("blaze_own::cap::Vec<u8>"), "{machines}");
     assert!(!machines.contains("extern crate alloc;"), "{machines}");
     assert!(machines.contains("phase: T0,"), "{machines}");
     assert!(machines.contains("pub core__: BotCore<"), "{machines}");
@@ -234,7 +234,7 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
     assert_eq!(machines.matches("OnCore_2(").count(), 2);
     assert!(!machines.contains("pub sock: TcpStream"), "{machines}");
     let bot = &conv.files["crates/demo-bot/src/lib.rs"];
-    assert!(bot.contains("bstd::digest::blake3(b)"), "{bot}");
+    assert!(bot.contains("blaze_ids::b3::hash(b)"), "{bot}");
     assert!(!bot.contains(".as_bytes()"), "{bot}");
 }
 
@@ -261,7 +261,7 @@ fn colocated_inserts_preserve_input_order() {
 
 #[test]
 fn package_editions_are_local_and_repeatable() {
-    let convert = |text: &str| rewrite_manifest(text, &[], &[], false, None, &[], &[], None, heap());
+    let convert = |text: &str| rewrite_manifest(text, &[], &[], &BTreeMap::new(), None, heap());
     let workspace = "[workspace.package]\nedition = '2024'\n";
     assert_eq!(convert(workspace), workspace);
     for edition in ["", "edition = '2021'", "edition.workspace = true", "edition = { workspace = true }",
@@ -289,9 +289,9 @@ pub fn bytes(n: u32) -> Vec<u8> {
     assert!(result.files["Cargo.toml"].contains("edition = \"blaze-2026.11\""));
     let code = &result.files["src/lib.rs"];
     assert!(code.contains("#![no_std]\n#![forbid(unsafe_code)]"), "{code}");
-    assert!(code.contains("-> bstd::cap::Vec<u8>"), "{code}");
+    assert!(code.contains("-> blaze_own::cap::Vec<u8>"), "{code}");
     assert!(code.contains("with alloc = alloc"), "{code}");
-    assert!(code.contains("bstd::cap::Vec::with_capacity(bstd::int::Cast::<u32, usize>::widen(n))"), "{code}");
+    assert!(code.contains("blaze_own::cap::Vec::with_capacity(blaze_int::Cast::<u32, usize>::widen(n))"), "{code}");
     assert!(!code.contains(" as ") && !code.contains("allow("), "{code}");
     assert!(SourceFile::parse(code, Edition::CURRENT).errors_with_bodies().is_empty(), "{code}");
 }
@@ -301,8 +301,8 @@ fn vector_parameters_and_results_share_the_element_lifetime() {
     let src = "fn echo(items: Vec<String>) -> Vec<String> { items }";
     let strategy = AllocStrategy::ExplicitAllocHandle;
     let (once, _, remaining) = rewrite_rust_source(src, &[], strategy);
-    let ty = "bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>";
-    let signature = format!("fn echo<'a>(items: {ty}, alloc: bstd::mem::Alloc<'a>) -> {ty}");
+    let ty = "blaze_own::cap::Vec<blaze_own::String<blaze_own::Alloc<'a>>>";
+    let signature = format!("fn echo<'a>(items: {ty}, alloc: blaze_own::Alloc<'a>) -> {ty}");
     assert!(!remaining && once.contains(&signature), "{once}");
     assert_eq!(rewrite_rust_source(&once, &[], strategy).0, once);
 }
@@ -313,12 +313,12 @@ fn byte_fields_and_repeated_elements_do_not_store_a_grant() {
     let mut out = String::new();
     let stats = crate::rewrite::rewrite_struct_alloc_fields_into(src, &mut out);
     assert_eq!(stats.structs_changed, 1);
-    assert_eq!(out, "pub struct Buffer { bytes: bstd::cap::Vec<u8> } impl Buffer {}");
+    assert_eq!(out, "pub struct Buffer { bytes: blaze_own::cap::Vec<u8> } impl Buffer {}");
 
     let strategy = AllocStrategy::ExplicitAllocHandle;
     let (once, _, remaining) = rewrite_rust_source("fn bytes() -> Vec<u8> { vec![7; 3] }", &[], strategy);
     assert!(!remaining, "{once}");
-    assert!(once.contains("bstd::cap::Vec::from_elem(7, 3)"), "{once}");
+    assert!(once.contains("blaze_own::cap::Vec::from_elem(7, 3)"), "{once}");
     assert_eq!(once.matches("with alloc = alloc").count(), 1);
     assert_eq!(rewrite_rust_source(&once, &[], strategy).0, once);
 }
@@ -343,27 +343,27 @@ fn unsupported_conversions_preserve_the_snapshot() {
 #[test]
 fn byte_reader_lifts_into_a_capability_vector() {
     let source = r#"pub fn load() -> Result<Vec<u8>, String> { std::fs::read("f") }"#;
-    let machines = with alloc = heap() { crate::compile_file_functions_opts(source, None, None, crate::SmAllocMode::BstdExplicitAlloc) }
+    let machines = with alloc = heap() { crate::compile_file_functions_opts(source, None, None, crate::SmAllocMode::ExplicitAlloc) }
         .expect("byte reader lifts");
     let machine = machines.first().expect("load");
-    assert!(machine.sans_io_code.contains("bstd::cap::Vec<u8>"));
-    assert!(machine.bstd_driver_code.contains("bstd::cap::Vec::try_from_slice(b.as_slice())"));
-    assert!(machine.sim_test_code.contains("bstd::cap::Vec::new()"));
+    assert!(machine.sans_io_code.contains("blaze_own::cap::Vec<u8>"));
+    assert!(machine.runtime_driver_code.contains("blaze_own::cap::Vec::try_from_slice(b.as_slice())"));
+    assert!(machine.sim_test_code.contains("blaze_own::cap::Vec::new()"));
 }
 
 #[test]
 fn manifest_additions_converge_on_the_first_pass() {
     let src = "[package]\nname = 'sample'\n";
-    let features = ["requests".to_owned(), "requests".to_owned()];
+    let dependencies = BTreeMap::from([("blaze-runtime".to_owned(), ["requests".to_owned()].into())]);
     let convert = |text: &str| {
-        rewrite_manifest(text, &[], &[], true, None, &features, &[], None, heap())
+        rewrite_manifest(text, &[], &[], &dependencies, None, heap())
     };
     let out = convert(src);
     assert!(out.contains("features = [\"requests\"]"), "{out}");
     assert_eq!(convert(&out), out);
 
     // A comment parses as TOML but can never establish the requested table.
-    let invalid = rewrite_manifest(src, &[], &[], false, None, &[], &[], Some("# placeholder"), heap());
+    let invalid = rewrite_manifest(src, &[], &[], &BTreeMap::new(), Some("# placeholder"), heap());
     assert_eq!(invalid, src);
 }
 
@@ -380,14 +380,14 @@ sample = "unchanged"
 "#;
     let bin = "[[bin]]\nname = \"demo\"\n";
     let src = format!("{package}[dependencies] # keep this comment\nrsa = \"1\"\n{bin}");
-    let out = rewrite_manifest(&src, &[], &[], true, None, &[], &[], None, heap());
+    let out = rewrite_manifest(&src, &[], &[], &BTreeMap::from([("blaze-own".to_owned(), Default::default())]), None, heap());
     let expected = package.replacen("[package]\n", "[package]\nedition = \"blaze-2026.11\"\n", 1);
     assert!(out.starts_with(expected.as_str()), "{out}");
     assert!(out.contains("# keep this comment"), "{out}");
     assert!(out.ends_with(bin), "{out}");
     let added = blaze_toml::Document::with_parsed(&out, blaze_toml::Limits::CARGO, heap(), |doc| {
         doc.root().get("dependencies").is_some_and(|deps| {
-            deps.get("bstd").is_some() && deps.get("rsa").is_some()
+            deps.get("blaze-own").is_some() && deps.get("rsa").is_some()
         })
     }).expect("rewritten manifest parses");
     assert!(added, "{out}");
@@ -409,10 +409,11 @@ rsa = "0.9"
         manifest,
         &["serde_json".to_owned(), "toml".to_owned()],
         &[],
-        true,
-        Some("/path/to/packages/bstd"),
-        &["requests".to_owned()],
-        &["blaze-json".to_owned(), "blaze-toml".to_owned()],
+        &BTreeMap::from([
+            ("blaze-runtime".to_owned(), ["requests".to_owned()].into()),
+            ("blaze-json".to_owned(), Default::default()),
+            ("blaze-toml".to_owned(), Default::default()),
+        ]),
         None,
         heap(),
     );
@@ -420,7 +421,7 @@ rsa = "0.9"
     assert!(!updated.contains("\ntoml ="), "toml removed:\n{updated}");
     assert!(updated.contains("blaze-toml = { workspace = true }"), "blaze-toml added:\n{updated}");
     assert!(updated.contains("rsa = \"0.9\""), "kept dep preserved:\n{updated}");
-    assert!(updated.contains("bstd = { package = \"blaze-std\""), "bstd added:\n{updated}");
+    assert!(updated.contains("blaze-runtime = { workspace = true"), "runtime added:\n{updated}");
     assert!(updated.contains("features = [\"requests\"]"), "feature added:\n{updated}");
 
     let rs = r#"
@@ -428,7 +429,7 @@ use std::mem::swap;
 use std::collections::HashMap;
 use blake3::hash;
 
-fn f(alloc: bstd::mem::Alloc<'_>) {
+fn f(alloc: blaze_own::Alloc<'_>) {
     let mut m: HashMap<u32, u32> = HashMap::new();
     let v = Vec::new();
     let _ = (m, v, hash(b"hi"), swap::<u32>);
@@ -436,17 +437,17 @@ fn f(alloc: bstd::mem::Alloc<'_>) {
 "#;
     let (rewritten, count, rem_std) = rewrite_rust_source(
         rs,
-        &[("blake3::hash", "bstd::digest::blake3")],
+        &[("blake3::hash", "blaze_ids::b3::hash")],
         AllocStrategy::ExplicitAllocHandle,
     );
     assert!(count >= 4, "expected >=4 AST edits, got {count}:\n{rewritten}");
     assert!(!rem_std);
     assert!(rewritten.contains("use core::mem::swap;"));
-    assert!(rewritten.contains("use bstd::map::HashMap;"));
-    assert!(rewritten.contains("bstd::digest::blake3"));
-    assert!(rewritten.contains("bstd::cap::Vec::new()"));
-    assert!(rewritten.contains("bstd::map::MapOpts"));
-    assert!(rewritten.contains("m: bstd::map::Map<u32, u32, bstd::hash::FixedState, bstd::mem::Alloc<'_>>"), "{rewritten}");
+    assert!(rewritten.contains("use blaze_hash::HashMap;"));
+    assert!(rewritten.contains("blaze_ids::b3::hash"));
+    assert!(rewritten.contains("blaze_own::cap::Vec::new()"));
+    assert!(rewritten.contains("blaze_hash::MapOpts"));
+    assert!(rewritten.contains("m: blaze_hash::Map<u32, u32, blaze_hash::FixedState, blaze_own::Alloc<'_>>"), "{rewritten}");
 
     let parsed = SourceFile::parse(&rewritten, Edition::CURRENT);
     assert!(parsed.errors().is_empty(), "rewritten rust had parse errors: {:?}", parsed.errors());
@@ -545,7 +546,7 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
 }
 
 #[test]
-fn bstd_explicit_alloc_machine_and_grouped_use_and_capability_threading() {
+fn runtime_explicit_alloc_machine_and_grouped_use_and_capability_threading() {
     let src = r#"
 use std::{collections::HashMap, mem::swap, time::Instant};
 
@@ -560,25 +561,25 @@ pub fn record_metric(label: &str) -> u64 {
 "#;
     let (rewritten, count, rem_std) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
     assert!(count >= 5, "expected grouped use + alloc + clock edits, got {count}:\n{rewritten}");
-    assert!(!rem_std, "all std imports should have been split into core + bstd:\n{rewritten}");
+    assert!(!rem_std, "all std imports should have been split into core + Blaze packages:\n{rewritten}");
     assert!(rewritten.contains("use core::mem::swap;"), "core leaf split:\n{rewritten}");
     assert!(
-        rewritten.contains("use bstd::{map::HashMap, clock::Instant};"),
-        "bstd leaves grouped:\n{rewritten}"
+        rewritten.contains("use blaze_hash::HashMap;") && rewritten.contains("use blaze_runtime::clock::Instant;"),
+        "imports split by package:\n{rewritten}"
     );
-    assert!(rewritten.contains("alloc: bstd::mem::Alloc<'_>"), "alloc param threaded:\n{rewritten}");
-    assert!(rewritten.contains("clock: &bstd::clock::Clock"), "clock capability threaded:\n{rewritten}");
+    assert!(rewritten.contains("alloc: blaze_own::Alloc<'_>"), "alloc param threaded:\n{rewritten}");
+    assert!(rewritten.contains("clock: &blaze_runtime::clock::Clock"), "clock capability threaded:\n{rewritten}");
     assert!(rewritten.contains("clock.now()"), "Instant::now rewritten to clock.now():\n{rewritten}");
     assert!(rewritten.contains("clock.now().since_start().saturating_sub(now.since_start())"), "{rewritten}");
-    assert!(rewritten.contains("bstd::mem::format_in!(alloc,"), "format! rewritten to format_in!:\n{rewritten}");
+    assert!(rewritten.contains("blaze_own::format_in!(alloc,"), "format! rewritten to format_in!:\n{rewritten}");
     assert!(
-        rewritten.contains("bstd::cap::Vec::with_capacity(8)"),
+        rewritten.contains("blaze_own::cap::Vec::with_capacity(8)"),
         "Vec::with_capacity rewritten:\n{rewritten}"
     );
     let parsed = SourceFile::parse(&rewritten, Edition::CURRENT);
     assert!(parsed.errors().is_empty(), "rewritten file parse errors: {:?}\n{rewritten}", parsed.errors());
 
-    // Verify `SmAllocMode::BstdExplicitAlloc` emits `Machine<'a>`, explicit `bstd::mem::Alloc<'a>`,
+    // Verify `SmAllocMode::ExplicitAlloc` emits `Machine<'a>`, explicit `blaze_own::Alloc<'a>`,
     // and parses cleanly with 0 syntax errors!
     let io_src = r#"
 use std::{env, fs};
@@ -591,22 +592,22 @@ pub fn sync_item(key: &str) -> Result<String, String> {
 }
 "#;
     let machines = with alloc = heap() {
-        crate::compile_file_functions_opts(io_src, None, None, crate::SmAllocMode::BstdExplicitAlloc)
+        crate::compile_file_functions_opts(io_src, None, None, crate::SmAllocMode::ExplicitAlloc)
     }
-    .expect("the bstd-alloc reader lifts");
+    .expect("the explicit-alloc reader lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
-    assert!(sm.sans_io_code.contains("alloc: bstd::mem::Alloc<'a>"), "machine holds explicit Alloc:\n{}", sm.sans_io_code);
-    assert!(sm.sans_io_code.contains("bstd::mem::String<bstd::mem::Alloc<'a>>"), "uses bstd String:\n{}", sm.sans_io_code);
-    assert!(sm.sans_io_code.contains("bstd::mem::format_in!(alloc,"), "uses format_in!:\n{}", sm.sans_io_code);
-    assert!(sm.bstd_driver_code.contains("alloc: bstd::mem::Alloc<'a>"), "driver threads explicit Alloc:\n{}", sm.bstd_driver_code);
-    assert!(sm.bstd_driver_code.contains("fs: &bstd::fs::Dir<bstd::fs::ReadOnly>"), "driver narrows Dir<ReadOnly>:\n{}", sm.bstd_driver_code);
-    assert!(sm.bstd_driver_code.contains("env: &bstd::env::Env"), "driver takes Env capability:\n{}", sm.bstd_driver_code);
+    assert!(sm.sans_io_code.contains("alloc: blaze_own::Alloc<'a>"), "machine holds explicit Alloc:\n{}", sm.sans_io_code);
+    assert!(sm.sans_io_code.contains("blaze_own::String<blaze_own::Alloc<'a>>"), "uses blaze_own String:\n{}", sm.sans_io_code);
+    assert!(sm.sans_io_code.contains("blaze_own::format_in!(alloc,"), "uses format_in!:\n{}", sm.sans_io_code);
+    assert!(sm.runtime_driver_code.contains("alloc: blaze_own::Alloc<'a>"), "driver threads explicit Alloc:\n{}", sm.runtime_driver_code);
+    assert!(sm.runtime_driver_code.contains("fs: &blaze_runtime::fs::Dir<blaze_runtime::fs::ReadOnly>"), "driver narrows Dir<ReadOnly>:\n{}", sm.runtime_driver_code);
+    assert!(sm.runtime_driver_code.contains("env: &blaze_runtime::env::Env"), "driver takes Env capability:\n{}", sm.runtime_driver_code);
 
     for (lbl, code) in [
-        ("bstd_sans_io", &sm.sans_io_code),
-        ("bstd_driver", &sm.bstd_driver_code),
-        ("bstd_sim_test", &sm.sim_test_code),
+        ("runtime_sans_io", &sm.sans_io_code),
+        ("runtime_driver", &sm.runtime_driver_code),
+        ("runtime_sim_test", &sm.sim_test_code),
     ] {
         let p = SourceFile::parse(code, Edition::CURRENT);
         assert!(p.errors().is_empty(), "{lbl} parse errors: {:?}\n{code}", p.errors());
@@ -865,21 +866,21 @@ fn smoke_root_boundary() {
     let fmt_rs = converted.files.get("crates/demo/src/format.rs").expect("format.rs");
     let lib_rs = converted.files.get("crates/demo/src/lib.rs").expect("lib.rs");
 
-    // 1. Leaf function gets `'a`, `alloc: bstd::mem::Alloc<'a>`, and explicit-alloc `String` return type.
+    // 1. Leaf function gets `'a`, `alloc: blaze_own::Alloc<'a>`, and explicit-alloc `String` return type.
     assert!(
-        fmt_rs.contains("pub fn format_label<'a>(id: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::mem::String<bstd::mem::Alloc<'a>>"),
+        fmt_rs.contains("pub fn format_label<'a>(id: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"),
         "format_label signature:\n{fmt_rs}"
     );
     // 2. Same-file caller `make_boxed` gets explicit `Box<String>` return type AND forwards `alloc` to `format_label(id, alloc)`.
     assert!(
-        fmt_rs.contains("pub fn make_boxed<'a>(id: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::boxed::Box<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>>"),
+        fmt_rs.contains("pub fn make_boxed<'a>(id: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::Box<blaze_own::String<blaze_own::Alloc<'a>>, blaze_own::Alloc<'a>>"),
         "make_boxed signature:\n{fmt_rs}"
     );
     assert!(fmt_rs.contains("format_label(id, alloc)"), "format_label call forwarded:\n{fmt_rs}");
 
     // 3. Cross-file caller `build_labels` gets explicit `Vec<String>` return type AND forwards `alloc` to `format::format_label(i, alloc)`.
     assert!(
-        lib_rs.contains("pub fn build_labels<'a>(n: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>"),
+        lib_rs.contains("pub fn build_labels<'a>(n: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::cap::Vec<blaze_own::String<blaze_own::Alloc<'a>>>"),
         "build_labels signature:\n{lib_rs}"
     );
     assert!(lib_rs.contains("format::format_label(i, alloc)"), "cross-file call forwarded:\n{lib_rs}");
@@ -887,26 +888,26 @@ fn smoke_root_boundary() {
     // 4. Transitive caller `timed_build` gets BOTH `alloc` (from `build_labels`) and `clock` (from `Instant::now()`),
     //    rewrites its tuple return type, and forwards `alloc` to `build_labels(n, alloc)`.
     assert!(
-        lib_rs.contains("pub fn timed_build<'a>(n: u32, alloc: bstd::mem::Alloc<'a>, clock: &bstd::clock::Clock) -> (u64, bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>)"),
+        lib_rs.contains("pub fn timed_build<'a>(n: u32, alloc: blaze_own::Alloc<'a>, clock: &blaze_runtime::clock::Clock) -> (u64, blaze_own::cap::Vec<blaze_own::String<blaze_own::Alloc<'a>>>)"),
         "timed_build signature:\n{lib_rs}"
     );
     assert!(lib_rs.contains("build_labels(n, alloc)"), "transitive call forwarded:\n{lib_rs}");
     assert!(lib_rs.contains("clock.now()"), "clock.now rewritten:\n{lib_rs}");
-    assert!(lib_rs.contains("bstd::int::Cast::<u32, usize>::widen(n)"), "{lib_rs}");
-    assert!(lib_rs.contains("bstd::int::Cast::<u128, u64>::truncate("), "{lib_rs}");
+    assert!(lib_rs.contains("blaze_int::Cast::<u32, usize>::widen(n)"), "{lib_rs}");
+    assert!(lib_rs.contains("blaze_int::Cast::<u128, u64>::truncate("), "{lib_rs}");
     assert!(!lib_rs.contains(" as "), "{lib_rs}");
 
-    // 5. `env::var("APP_TAG")` rewritten to `env.get(&bstd::var!("APP_TAG"))` + threads `env: &bstd::env::Env`.
-    assert!(lib_rs.contains("env.get(&bstd::var!(\"APP_TAG\"))"), "env.get rewritten:\n{lib_rs}");
-    assert!(lib_rs.contains("env: &bstd::env::Env"), "env param threaded:\n{lib_rs}");
+    // 5. `env::var("APP_TAG")` rewritten to `env.get(&blaze_runtime::var!("APP_TAG"))` + threads `env: &blaze_runtime::env::Env`.
+    assert!(lib_rs.contains("env.get(&blaze_runtime::var!(\"APP_TAG\"))"), "env.get rewritten:\n{lib_rs}");
+    assert!(lib_rs.contains("env: &blaze_runtime::env::Env"), "env param threaded:\n{lib_rs}");
 
-    // 6. Root `#[test]` boundary passes `bstd::mem::Alloc::global()` instead of adding a parameter.
+    // 6. Root `#[test]` boundary passes `blaze_own::Alloc::global()` instead of adding a parameter.
     assert!(
         lib_rs.contains("fn smoke_root_boundary()"),
         "test fn signature kept:\n{lib_rs}"
     );
     assert!(
-        lib_rs.contains("format::format_label(7, bstd::mem::Alloc::global())"),
+        lib_rs.contains("format::format_label(7, blaze_own::Alloc::global())"),
         "test root passes Alloc::global():\n{lib_rs}"
     );
 
@@ -1000,25 +1001,25 @@ pub fn make_qualified(n: u32) -> String {
     let app_rs = converted.files.get("crates/app/src/lib.rs").expect("app/src/lib.rs");
 
     assert!(
-        core_rs.contains("pub fn make_id<'a>(n: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::mem::String<bstd::mem::Alloc<'a>>"),
+        core_rs.contains("pub fn make_id<'a>(n: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"),
         "core-fmt::make_id rewritten:\n{core_rs}"
     );
     assert!(!app_rs.contains("CollectIn"), "{app_rs}");
     assert!(app_rs.contains("pub struct Cache<'a>"), "Cache parameterized:\n{app_rs}");
     assert!(
-        app_rs.contains("pub items: bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>"),
+        app_rs.contains("pub items: blaze_own::cap::Vec<blaze_own::String<blaze_own::Alloc<'a>>>"),
         "Cache.items field rewritten:\n{app_rs}"
     );
     assert!(
-        app_rs.contains("pub counts: bstd::map::Map<bstd::mem::String<bstd::mem::Alloc<'a>>, u32, bstd::hash::FixedState, bstd::mem::Alloc<'a>>"),
+        app_rs.contains("pub counts: blaze_hash::Map<blaze_own::String<blaze_own::Alloc<'a>>, u32, blaze_hash::FixedState, blaze_own::Alloc<'a>>"),
         "Cache.counts field rewritten:\n{app_rs}"
     );
     assert!(app_rs.contains("impl<'a> Cache<'a>"), "impl<'a> Cache<'a> updated:\n{app_rs}");
     assert!(app_rs.contains("pub struct FfiHeader {"), "#[repr(C)] FfiHeader untouched:\n{app_rs}");
     assert!(app_rs.contains("make_id(i, alloc)"), "imported cross-crate call forwarded:\n{app_rs}");
-    assert!(app_rs.contains(".fold(bstd::cap::Vec::new()"), "{app_rs}");
+    assert!(app_rs.contains(".fold(blaze_own::cap::Vec::new()"), "{app_rs}");
     assert!(
-        app_rs.contains("pub fn make_qualified<'a>(n: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::mem::String<bstd::mem::Alloc<'a>>"),
+        app_rs.contains("pub fn make_qualified<'a>(n: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"),
         "cross-crate caller signature propagated:\n{app_rs}"
     );
     assert!(app_rs.contains("core_fmt::make_id(n, alloc)"), "qualified cross-crate call forwarded:\n{app_rs}");
@@ -1082,10 +1083,10 @@ edition = "2024"
     assert!(nt_rs.contains("ByteLen"), "ByteLen re-exported:\n{nt_rs}");
     assert!(nt_rs.contains("Alignment"), "Alignment re-exported:\n{nt_rs}");
     assert!(nt_rs.contains("Port"), "Port re-exported:\n{nt_rs}");
-    assert!(nt_rs.contains("bstd::id::id!"), "u32 peer_id -> bstd::id::id!:\n{nt_rs}");
+    assert!(nt_rs.contains("blaze_kit::id!"), "u32 peer_id -> blaze_kit::id!:\n{nt_rs}");
     assert!(nt_rs.contains("pub struct PeerId;"), "PeerId declared:\n{nt_rs}");
     assert!(nt_rs.contains("opaque pub struct SessionId(u64);"), "u64 session_id -> opaque newtype:\n{nt_rs}");
-    assert!(nt_rs.contains("bstd::newtype::newtype! {"), "{nt_rs}");
+    assert!(nt_rs.contains("blaze_newtype::newtype! {"), "{nt_rs}");
     let p = SourceFile::parse(nt_rs, Edition::CURRENT);
     assert!(p.errors().is_empty(), "newtypes.rs parse errors: {:?}\n{nt_rs}", p.errors());
 }
@@ -1123,18 +1124,14 @@ macro_rules! hash { () => { blake3::hash(b"data") } }
 }
 
 #[test]
-fn manifest_features_and_paths_round_trip_without_reinterpreting_text() {
-    let src = "[dependencies.bstd]\nworkspace = true\nfeatures = [\"old\"] # keep\n[dependencies]\n";
-    let out = rewrite_manifest(src, &[], &[], true, None, &["new".to_owned()], &["extra".to_owned()], None, heap());
+fn manifest_features_round_trip_without_reinterpreting_text() {
+    let src = "[dependencies.blaze-runtime]\nworkspace = true\nfeatures = [\"old\"] # keep\n[dependencies]\n";
+    let out = rewrite_manifest(src, &[], &[], &BTreeMap::from([
+        ("blaze-runtime".to_owned(), ["new".to_owned()].into()),
+        ("extra".to_owned(), Default::default()),
+    ]), None, heap());
     assert!(out.contains("features = [\"new\", \"old\"] # keep"), "{out}");
     assert!(out.contains("[dependencies]\nextra ="), "{out}");
-
-    let path = "C:\\source\\\"quoted\"\n[package]";
-    let out = rewrite_manifest("[dependencies]", &[], &[], true, Some(path), &[], &[], None, heap());
-    let decoded = blaze_toml::Document::with_parsed(&out, blaze_toml::Limits::CARGO, heap(), |doc| {
-        doc.root().get("dependencies")?.get("bstd")?.get("path")?.as_str().map(str::to_owned)
-    }).expect("escaped manifest");
-    assert_eq!(decoded.as_deref(), Some(path));
 }
 
 #[test]
@@ -1169,7 +1166,7 @@ fn return_type_edits_ignore_foreign_paths_and_const_token_trees() {
     assert_eq!(rewrite_return_type_with_alloc("other::Vec<u8>", "'a"), None);
     let input = "(Vec<u8,>, Wrap<{ f(1, 2) }>, items!(String, Vec<u8>))";
     let output = rewrite_return_type_with_alloc(input, "'a").expect("standard Vec");
-    assert!(output.contains("bstd::cap::Vec<u8,>"), "{output}");
+    assert!(output.contains("blaze_own::cap::Vec<u8,>"), "{output}");
     assert!(output.ends_with("Wrap<{ f(1, 2) }>, items!(String, Vec<u8>))"), "{output}");
 }
 
@@ -1196,9 +1193,9 @@ fn path_replacement_does_not_expand_its_own_output() {
 
 #[test]
 fn vector_collection_preserves_existing_grouped_imports() {
-    let src = "use bstd::vec::{CollectIn as _};\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
+    let src = "use blaze_own::{CollectIn as _};\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
     let (once, _, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
-    assert!(once.contains(".fold(bstd::cap::Vec::new()"), "{once}");
+    assert!(once.contains(".fold(blaze_own::cap::Vec::new()"), "{once}");
     assert_eq!(once.matches("CollectIn").count(), 1, "{once}");
     let (twice, _, _) = rewrite_rust_source(&once, &[], AllocStrategy::ExplicitAllocHandle);
     assert_eq!(twice, once);
@@ -1206,10 +1203,10 @@ fn vector_collection_preserves_existing_grouped_imports() {
 
 #[test]
 fn conditional_collect_import_does_not_cover_unconditional_call() {
-    let src = "#[cfg(test)]\nuse bstd::vec::CollectIn as _;\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
+    let src = "#[cfg(test)]\nuse blaze_own::CollectIn as _;\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
     let (once, _, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
-    assert!(once.starts_with("#[cfg(test)]\nuse bstd::vec::CollectIn as _;"), "{once}");
-    assert!(once.contains(".fold(bstd::cap::Vec::new()"), "{once}");
+    assert!(once.starts_with("#[cfg(test)]\nuse blaze_own::CollectIn as _;"), "{once}");
+    assert!(once.contains(".fold(blaze_own::cap::Vec::new()"), "{once}");
     let (twice, _, _) = rewrite_rust_source(&once, &[], AllocStrategy::ExplicitAllocHandle);
     assert_eq!(twice, once);
 }
@@ -1278,9 +1275,9 @@ fn vector_storage_has_no_allocator_lifetime() {
     let src = "fn out() -> Vec<u8> { vec![1] }";
     let (code, _, remaining) = rewrite_rust_source(src, &[], AllocStrategy::CxFrameScratch);
     assert!(!remaining, "{code}");
-    assert!(code.contains("fn out(cx: &bstd::Cx) -> bstd::cap::Vec<u8>"), "{code}");
-    assert!(code.contains("with alloc = bstd::mem::Alloc::of(cx.frame())"), "{code}");
-    assert!(code.contains("[1].into_iter().fold(bstd::cap::Vec::new()"), "{code}");
+    assert!(code.contains("fn out(cx: &blaze_runtime::Cx) -> blaze_own::cap::Vec<u8>"), "{code}");
+    assert!(code.contains("with alloc = blaze_own::Alloc::of(cx.frame())"), "{code}");
+    assert!(code.contains("[1].into_iter().fold(blaze_own::cap::Vec::new()"), "{code}");
     assert_eq!(rewrite_rust_source(&code, &[], AllocStrategy::CxFrameScratch).0, code);
 }
 
@@ -1329,7 +1326,7 @@ pub fn inspect(b: &[u8]) {
     let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
     let code = &out.files["src/lib.rs"];
     assert!(code.contains("blake3::hash(b).to_hex()"), "{code}");
-    assert!(code.contains("let _ = bstd::digest::blake3(b);"), "{code}");
+    assert!(code.contains("let _ = blaze_ids::b3::hash(b);"), "{code}");
     assert!(code.contains("memchr::Memchr::new(0, b)"), "{code}");
     assert!(!out.files["Cargo.toml"].contains("blaze-memchr"));
     assert_eq!(out.total_external_edges_after, 2);
@@ -1444,9 +1441,9 @@ fn save(root: &std::path::Path) {
         ("macro-rules", 2, "comptime fn"),
         ("derive", 3, "#[blaze::reflect]"),
         ("derive", 4, "#[blaze::reflect]"),
-        ("legacy-vector", 5, "bstd::cap::Vec"),
-        ("safe-join", 7, "bstd::path::RelPath"),
-        ("atomic-write", 8, "bstd::fs::write_atomic"),
+        ("legacy-vector", 5, "blaze_own::cap::Vec"),
+        ("safe-join", 7, "blaze_runtime::path::RelPath"),
+        ("atomic-write", 8, "blaze_runtime::fs::write_atomic"),
     ];
     assert_eq!(krate.advisories.len(), expected.len(), "{:?}", krate.advisories);
     assert_eq!(rows.len(), expected.len(), "{json}");
@@ -1481,17 +1478,17 @@ type B = FrameVec<u8>;
 type C = RegionVec<u8>;
 type D = Vec<(u8, u16), Alloc<'static>,>;
 type E = blaze_own::Vec<Result<u8, Error>, A>;
-type F = bstd::mem::Vec<u8, /* keep */ A>;
+type F = blaze_own::Vec<u8, /* keep */ A>;
 type Plain = Vec<Result<u8, Error>,>;
 type Other = foreign::Vec<u8, A>;
 type Many = Vec<u8, A, B>;
-type Modern = bstd::cap::Vec<u8>;
+type Modern = blaze_own::cap::Vec<u8>;
 type Branded<'id> = blaze_own::cap::BrandedVec<'id, u8>;
 "#);
     let sites = &analysis.crates.first().expect("idioms crate").advisories;
     assert!(sites.iter().all(|site| site.rule == "legacy-vector"));
     assert_eq!(sites.iter().map(|site| site.line).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
-    assert!(sites.iter().all(|site| !site.detail.contains("bstd::cap::BrandedVec")));
+    assert!(sites.iter().all(|site| !site.detail.contains("blaze_own::cap::BrandedVec")));
 }
 
 #[test]
@@ -1531,8 +1528,8 @@ fn other(handle: Handle) {
     foreign::PathBuf::from("base").join("part");
     foreign::fs::write("file", b"");
     let writer = std::fs::write;
-    bstd::fs::write_atomic(cx, dir, path, data);
-    bstd::path::RelPath::parse("part")?.join_under(root);
+    blaze_runtime::fs::write_atomic(cx, dir, path, data);
+    blaze_runtime::path::RelPath::parse("part")?.join_under(root);
 }
 "##;
     let analysis = analyze_idioms(src);
@@ -1596,15 +1593,15 @@ fn f(root: &Path) {
 fn vector_factories_move_the_handle_to_growth_and_keep_the_element() {
     let strategy = AllocStrategy::ExplicitAllocHandle;
     for (factory, expected) in [
-        ("new_in(alloc)", "bstd::cap::Vec::new()"),
-        ("with_capacity_in(n, alloc)", "with alloc = alloc { bstd::cap::Vec::with_capacity(n) }"),
+        ("new_in(alloc)", "blaze_own::cap::Vec::new()"),
+        ("with_capacity_in(n, alloc)", "with alloc = alloc { blaze_own::cap::Vec::with_capacity(n) }"),
     ] {
         let src = format!(
             "fn make<'a>(n: usize, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(&'a str, u32), blaze_own::Alloc<'a>> {{ blaze_own::Vec::{factory} }}"
         );
         let (code, edits, remaining) = rewrite_rust_source(&src, &[], strategy);
         assert!(!remaining && edits == 2, "{code}");
-        assert!(code.contains("-> bstd::cap::Vec<(&'a str, u32)>"), "{code}");
+        assert!(code.contains("-> blaze_own::cap::Vec<(&'a str, u32)>"), "{code}");
         assert!(code.contains(expected), "{code}");
         assert_eq!(rewrite_rust_source(&code, &[], strategy).0, code);
         let mut snapshot = WorkspaceSnapshot::default();
@@ -1613,7 +1610,7 @@ fn vector_factories_move_the_handle_to_growth_and_keep_the_element() {
         let analysis = analyze_workspace(&snapshot, heap());
         let result = convert_workspace(&snapshot, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
         let manifest = result.files.get("Cargo.toml").expect("converted manifest");
-        assert!(manifest.contains("blaze-2026.11") && manifest.contains("bstd"), "{manifest}");
+        assert!(manifest.contains("blaze-2026.11") && manifest.contains("blaze-own"), "{manifest}");
         assert!(result.files.get("src/lib.rs").is_some_and(|text| text.contains(&code)));
     }
 }

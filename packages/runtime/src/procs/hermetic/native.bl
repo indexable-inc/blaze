@@ -1,5 +1,5 @@
 //! The one native [`Port`] of [`Level::Inputs`](super::Level::Inputs): a child started through
-//! bstd's [`Spawner`] (blaze-core's one linked start), its pipes read by deadline, its group
+//! runtime's [`Spawner`] (blaze-core's one linked start), its pipes read by deadline, its group
 //! killed through blaze-sys. What differs per OS is only how the child is confined at its
 //! start ([`Confiner`]) and whether its use can be read while it runs:
 //!

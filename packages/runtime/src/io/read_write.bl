@@ -1,4 +1,4 @@
-//! Bytes read and written in order over bstd's streams: std's `io::{Read, Write, BufRead}`,
+//! Bytes read and written in order over runtime's streams: std's `io::{Read, Write, BufRead}`,
 //! as two traits and one buffered reader, every wait under the caller's [`Cx`] (its deadline,
 //! its cancellation, its span), every buffer the caller's.
 //!
@@ -16,7 +16,7 @@
 //!   read appends to ([`BufReader::read_until`]) is the caller's [`Bytes`], in the caller's
 //!   frame, and a line longer than the caller's bound is a refusal ([`BufError::TooLong`]),
 //!   never an unbounded read.
-//! - **A file has no cursor of its own.** bstd's [`File`] reads and writes at positions; a
+//! - **A file has no cursor of its own.** runtime's [`File`] reads and writes at positions; a
 //!   stream over one says where it starts ([`FileCursor`]) or that it appends, and how durably
 //!   ([`FileAppend`]'s [`Unsynced`]: the device is never waited for through these traits;
 //!   [`File::flush`] is that wait, called by name).
@@ -204,7 +204,7 @@ impl Window<'_> {
     /// The first `n` held bytes taken. More than are held is the caller's bug, named.
     fn consume(&mut self, n: usize) {
         let held = self.end - self.start;
-        assert!(n <= held, "bstd::io BufReader::consume of {n} bytes, and {held} are held: a caller's bug");
+        assert!(n <= held, "blaze_runtime::io BufReader::consume of {n} bytes, and {held} are held: a caller's bug");
         self.start += n;
         if self.start == self.end {
             self.start = 0;
@@ -226,7 +226,7 @@ impl Window<'_> {
     /// `n` bytes were read into [`Window::room`].
     fn filled(&mut self, n: usize) {
         let room = self.buf.len() - self.end;
-        assert!(n <= room, "bstd::io BufReader: a read of {n} bytes into {room} of room: a source's bug");
+        assert!(n <= room, "blaze_runtime::io BufReader: a read of {n} bytes into {room} of room: a source's bug");
         self.end += n;
     }
 }
@@ -247,7 +247,7 @@ pub struct EmptyBuffer;
 
 impl Show for EmptyBuffer {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::io BufReader::try_new: an empty buffer, which no read can go into");
+        out.str("blaze_runtime::io BufReader::try_new: an empty buffer, which no read can go into");
     }
 }
 
@@ -273,7 +273,7 @@ pub enum BufError<E> {
 
 impl<E: Show> Show for BufError<E> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::io BufReader::read_until: ");
+        out.str("blaze_runtime::io BufReader::read_until: ");
         match self {
             BufError::Read(error) => {
                 out.show(error);
@@ -438,7 +438,7 @@ mod tests {
             let Ok(mut reader) = BufReader::try_new(BufReaderOpts { inner: FileCursor::at(&file, 0), buf: &mut lent[..size] }) else {
                 panic!("a lent buffer of {size} bytes");
             };
-            let mut lines = Bytes::new_in(cx.frame(), "bstd::io read_write test lines");
+            let mut lines = Bytes::new_in(cx.frame(), "blaze_runtime::io read_write test lines");
             let mut each = std::vec::Vec::new();
             loop {
                 let before = lines.len();
@@ -470,7 +470,7 @@ mod tests {
         let Ok(mut reader) = BufReader::try_new(BufReaderOpts { inner: FileCursor::at(&file, 0), buf: &mut lent }) else {
             panic!("a lent buffer");
         };
-        let mut into = Bytes::new_in(cx.frame(), "bstd::io read_write test bound");
+        let mut into = Bytes::new_in(cx.frame(), "blaze_runtime::io read_write test bound");
         assert!(matches!(
             reader.read_until(&cx, Until { byte: b'\n', most: 5 }, &mut into),
             Err(BufError::TooLong { most: 5 })
@@ -496,7 +496,7 @@ mod tests {
         if file.close(&cx, Durable::No).is_err() {
             panic!("the file closes");
         }
-        let mut read = Bytes::new_in(cx.frame(), "bstd::io read_write test append");
+        let mut read = Bytes::new_in(cx.frame(), "blaze_runtime::io read_write test append");
         assert!(dir.read_all(&cx, &at, &mut read).is_ok());
         assert_eq!(read.as_slice(), b"one two");
     }

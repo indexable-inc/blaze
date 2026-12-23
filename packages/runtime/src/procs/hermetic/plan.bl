@@ -174,7 +174,7 @@ impl Plan {
             // Checked UTF-8 when pushed. Never a stand-in spelling: a wrong one would widen the
             // sandbox.
             let path = core::str::from_utf8(&self.text[at..end])
-                .expect("blaze-std hermetic plan: a rule's text was checked UTF-8 when pushed");
+                .expect("blaze-runtime hermetic plan: a rule's text was checked UTF-8 when pushed");
             Rule { path, subtree, access, why }
         })
     }

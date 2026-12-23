@@ -140,7 +140,7 @@ impl<H> Deque<H> {
             (true, Some(job)) => Steal::Taken(job),
             // A claimed slot always holds a pushed task: the push wrote it before the `bottom`
             // this thief read. A null here would be the deque's own bug.
-            (true, None) => unreachable!("bstd::task::deque: a claimed slot held no task"),
+            (true, None) => unreachable!("blaze_runtime::task::deque: a claimed slot held no task"),
             (false, _) => Steal::Lost,
         }
     }
@@ -162,7 +162,7 @@ impl<H> Deque<H> {
             match self.steal() {
                 Steal::Taken(job) => {
                     if let Err(job) = into.push(job) {
-                        unreachable!("bstd::task::deque: a push into room counted before failed ({job:p})")
+                        unreachable!("blaze_runtime::task::deque: a push into room counted before failed ({job:p})")
                     }
                 }
                 Steal::Empty | Steal::Lost => break,

@@ -2,7 +2,7 @@
 //! control, live/historical snapshot inspection, bottleneck analysis, and timeline annotation.
 //!
 //! Pure `#![no_std]`, zero-`unsafe`, sans-IO: works over Unix sockets, TCP, pipes, or simulated
-//! `bstd::io` byte streams. Snapshot CBOR encoding ([`encode_snapshot_in`]/[`decode_snapshot_in`])
+//! `blaze_runtime::io` byte streams. Snapshot CBOR encoding ([`encode_snapshot_in`]/[`decode_snapshot_in`])
 //! is shared between live RPC responses and persisted `.blaze/profiles/<id>.cbor` files (rule 30).
 
 use core::{alloc::Allocator, fmt};

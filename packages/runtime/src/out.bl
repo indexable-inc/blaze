@@ -189,9 +189,9 @@ impl fmt::Display for OutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let stream = self.stream.name();
         match &self.why {
-            OutWhy::Stopped(stopped) => write!(f, "bstd::out write to {stream}: {stopped}"),
-            OutWhy::Host(said) => write!(f, "bstd::out write to {stream}: the host refused: {said}"),
-            OutWhy::Sink(said) => write!(f, "bstd::out write to {stream}: {said}"),
+            OutWhy::Stopped(stopped) => write!(f, "blaze_runtime::out write to {stream}: {stopped}"),
+            OutWhy::Host(said) => write!(f, "blaze_runtime::out write to {stream}: the host refused: {said}"),
+            OutWhy::Sink(said) => write!(f, "blaze_runtime::out write to {stream}: {said}"),
         }
     }
 }
@@ -352,7 +352,7 @@ impl Out {
 
     /// `bytes` appended to the stream's buffer under `cx`; `end` when they are the last of a
     /// call, which on a terminal writes the buffer. A write the append makes is recorded as
-    /// the span `bstd.out.write` inside `cx`'s, and only then (an append records nothing).
+    /// the span `runtime.out.write` inside `cx`'s, and only then (an append records nothing).
     /// Written plainly (no closure, no `?` over a conversion): it is on every hello's path.
     fn hand(&self, cx: &Cx, bytes: &[u8], end: bool) -> Result<(), OutError> {
         match &self.target {

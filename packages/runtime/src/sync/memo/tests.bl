@@ -147,7 +147,7 @@ mod plain {
     /// The same race with a compute that is not pure: the two values differ, and the memo
     /// panics naming itself. Its control is the test above (equal values: no panic).
     #[test]
-    #[should_panic(expected = "bstd::sync::Memo test.core: two computations of one key gave different values")]
+    #[should_panic(expected = "blaze_runtime::sync::Memo test.core: two computations of one key gave different values")]
     fn a_racing_loser_that_disagrees_panics_naming_the_memo() {
         let core = test_core::<u64>(Agree::By(PartialEq::eq));
         let _ = core.get_or_try_compute_planted(
