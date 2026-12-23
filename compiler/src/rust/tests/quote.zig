@@ -75,6 +75,7 @@ test "rust.code blaze_code_of numbers calls in text order and joins opaque effec
         \\    if !same(code(&|x: i32| id(recur(x)) == id(x)), r#"(code 2 1 (eq (call 0 "entry::id" () (call 1 "entry::recur" (diverge unbounded) (arg 0))) (call 2 "entry::id" () (arg 0))))"#) { return 1; }
         \\    if !same(code(&|x: i32| { let y = 1 / x; recur(y) }), r#"(code 2 1 (opaque "statements" (panic diverge unbounded)))"#) { return 2; }
         \\    if !same(code(&|p: fn() -> i32| p()), r#"(code 2 1 (opaque "indirect call" (panic alloc block diverge io suspend positions unbounded state)))"#) { return 3; }
+        \\    if !same(code(&|x: i32| recur(x) == { let y = 1 / x; y }), r#"(code 2 1 (eq (call 0 "entry::recur" (diverge unbounded) (arg 0)) (opaque "statements" (panic))))"#) { return 4; }
         \\    37
         \\}
     , 37);
