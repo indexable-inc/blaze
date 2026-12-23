@@ -338,7 +338,7 @@ const ProviderFlow = struct {
     }
 };
 
-fn brand(ts: ty.Types, q: anytype, def: Def) !?usize {
+pub fn brand(ts: ty.Types, q: anytype, def: Def) !?usize {
     if (def == Def.none or (q.kind(def) != .fn_ and q.kind(def) != .assoc_fn)) return null;
     const list = ts.items(ts.get((try q.signature(def)).sig).sig.tys);
     const output = ts.get(list[list.len - 1].term());

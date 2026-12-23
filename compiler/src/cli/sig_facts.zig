@@ -58,6 +58,41 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
     return if (sep.len == 0) null else out.written();
 }
 
+/// A declaration can have no body. Ask for the contextual impl under its
+/// declared bounds, before any call has erased the distinction between inputs.
+pub fn provider(a: A, q: *Worker, d: Def, sig: ty.Term) !?usize {
+    const tr = q.lang(.drop_with) orelse return null;
+    const list = q.types.items(q.types.get(sig).sig.tys);
+    const result = list[list.len - 1].term();
+    if (q.types.tag(result) != .adt) return null;
+    const query = @import("../rust/types/query.zig");
+    var impls = q.implsOf(d.owner(), tr, query.SelfKey.of(q.types, result));
+    if (impls.next() == null) return null;
+    var arena: std.heap.ArenaAllocator = .init(q.query_scratch orelse a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var local: ty.Types.Local = undefined;
+    try local.init(scratch);
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    const predicates = try q.predicates(d);
+    const env = try scratch.alloc(ty.Arg, predicates.len);
+    for (env, predicates) |*arg, pred| arg.* = .of(.ty, try types.fold.eraseFree(ts, pred));
+    var table: types.infer.Table = .init(scratch, ts, d.owner());
+    table.erased = true;
+    var cache: types.solve.Cache = .{};
+    var solver = types.solve.Solver(*Worker).init(q, &table, &cache, try ts.list(env));
+    const value = try types.fold.erase(ts, result);
+    var found: ?usize = null;
+    for (list[0 .. list.len - 1], 0..) |arg, i| {
+        const input = try types.fold.erase(ts, arg.term());
+        const args = try ts.list(&.{ .of(.ty, value), .of(.ty, input) });
+        if (try solver.selectImpl(tr, args) == null) continue;
+        if (found != null) return @import("../rust/flow/teardown.zig").brand(ts, q, d);
+        found = i;
+    }
+    return found;
+}
+
 pub fn effects(a: A, q: *Worker, d: Def) !S {
     const f = q.node(d).item_fn;
     if (f.body == .none) {
