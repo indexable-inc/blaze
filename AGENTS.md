@@ -25,7 +25,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Comment only why, invariants and traps.
 - Before you write docs, instructions, tool output or a report, read the [writing skill](.agents/skills/writing/SKILL.md).
 - Judge a language, API or tool design by the model that writes and reads it, in replies too. Typing comfort, looks and editor completion are no argument. [What counts, in order](docs/philosophy.md#10-design-the-language-for-models).
-- Write plain prose for people only where people read: README, [user guides](docs/README.md), diagnostics, issues, PRs, replies.
+- Write plain prose for people only where people read: README, user guides in docs/, diagnostics, issues, PRs, replies.
 
 ## Never
 
