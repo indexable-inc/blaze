@@ -1675,3 +1675,52 @@ pub mod testing {
 
 mod print;
 pub use print::{Bytes, Grouped, Large, LocksReport, Ns, REPORT_LOCKS};
+
+/// Measure a synchronous call on this thread. Nested calls are inclusive.
+/// Keep the value even when a counter pair cannot be compared.
+pub fn measure<V>(body: impl FnOnce() -> V) -> (V, Result<Used, Unpaired>) {
+    let before = Meter::now();
+    let value = body();
+    (value, before.used())
+}
+
+impl Used {
+    /// Count all instrumented system calls, including those outside providers.
+    pub fn total_calls(&self) -> Result<u64, Overflow> {
+        Self::sum("system calls", Group::Calls, &self.cells.calls)
+    }
+}
+
+/// A session view. Keep the original counters for queries by kind.
+pub struct Usage(pub Result<Used, Unpaired>);
+
+impl fmt::Debug for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let used = match &self.0 {
+            Ok(used) => used,
+            Err(why) => return write!(f, "unavailable ({why})"),
+        };
+        if let Some(field) = used.overflowed {
+            return write!(f, "overflow at {field}");
+        }
+        match used.system.instructions {
+            Reading::Got(n) => writeln!(f, "instructions {n}")?,
+            Reading::Unavailable(why) => writeln!(f, "instructions unavailable ({})", why.says())?,
+        }
+        match used.allocations() {
+            Ok(n) => writeln!(f, "allocations {n}")?,
+            Err(error) => writeln!(f, "allocations {error}")?,
+        }
+        writeln!(f, "allocated bytes {}", used.count(Count::HeapBytes))?;
+        match used.total_calls() {
+            Ok(n) => write!(f, "system calls {n}"),
+            Err(error) => write!(f, "system calls {error}"),
+        }
+    }
+}

@@ -98,6 +98,7 @@ pub mod own;
 )]
 pub mod guest;
 pub mod replay;
+pub use replay::run;
 /// The native backend's reads of its host's facts.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;

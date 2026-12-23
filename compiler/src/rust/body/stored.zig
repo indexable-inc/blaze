@@ -345,7 +345,8 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
 /// The faults of a body for which `errors` was refused, which are why its check ended with `err`.
 fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror) A.Error!?[]const typed.Fault {
     if (err != error.Reported or q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return null;
-    if ((error_set.hole(q, d) catch return null) == null) return null;
+    const hole = error_set.hole(q, d) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+    if (hole == null) return null;
     const found = leave(a, ts, q, d, solved) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
     return switch (found) {
         .faults => |faults| faults,
