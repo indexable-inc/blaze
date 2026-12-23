@@ -105,7 +105,7 @@ async fn cli() -> Result<()> {
     match args.first().map(String::as_str) {
         None => open_app(None),
         Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => {
-            let (cols, rows) = crossterm::terminal::size().unwrap_or((140, 45));
+            let (cols, rows) = client::terminal_size().unwrap_or((140, 45));
             let cwd = std::env::current_dir()?.display().to_string();
             let r = client::Ctl::connect(a)
                 .await?

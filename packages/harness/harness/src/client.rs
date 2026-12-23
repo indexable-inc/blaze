@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 
 pub const DETACH: u8 = 0x1d; // Ctrl-]
 
+mod tty;
+
 /// Request/response connection to the daemon. Its messages are held in `a`.
 pub struct Ctl {
     stream: UnixStream,
@@ -223,9 +225,24 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
     Err(Error::msg(format!("harnessd did not start; see {}", paths::log().display())))
 }
 
-fn term_size() -> (u16, u16) {
-    crossterm::terminal::size().unwrap_or((120, 40))
+pub fn terminal_size() -> Result<(u16, u16)> {
+    use ratatui::backend::{Backend, CrosstermBackend};
+    let size = CrosstermBackend::new(std::io::stdout()).size()?;
+    Ok((size.width, size.height))
 }
+
+fn term_size() -> (u16, u16) {
+    terminal_size().unwrap_or((120, 40))
+}
+
+fn switch_screen(mut out: impl Write, command: &[u8]) -> Result<()> {
+    out.write_all(command)?;
+    out.flush()?;
+    Ok(())
+}
+
+const ENTER: &[u8] = b"\x1b[?1049h";
+const LEAVE: &[u8] = b"\x1b[?1049l";
 
 /// Terminal modes a session may have switched on; undone when we leave it.
 const RESET_MODES: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[>4;0m";
@@ -289,9 +306,11 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     let winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let mut ui = Ui { ctl, keys, winch, cwd };
 
-    crossterm::terminal::enable_raw_mode()?;
+    let terminal = tty::controlling_terminal()?;
+    let fd = terminal.as_ref().map_or(blaze_sys::Fd::new(0), |tty| tty.fd());
+    let saved = tty::enter(fd)?;
     let mut result = async {
-        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+        switch_screen(std::io::stdout(), ENTER)?;
         let mut status = String::new();
         loop {
             if let Some(id) = target.take() {
@@ -302,7 +321,7 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
                 }
                 let mut out = std::io::stdout();
                 out.write_all(RESET_MODES)?;
-                crossterm::execute!(out, crossterm::terminal::EnterAlternateScreen)?;
+                switch_screen(out, ENTER)?;
             }
             match tree(&mut ui, &mut status).await? {
                 Some(id) => target = Some(id),
@@ -314,9 +333,9 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     let mut out = std::io::stdout();
     // Attempt every restoration even if entering the alternate screen failed.
     for (action, restored) in [
-        ("reset terminal modes", out.write_all(RESET_MODES)),
-        ("leave alternate screen", crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen)),
-        ("disable raw mode", crossterm::terminal::disable_raw_mode()),
+        ("reset terminal modes", out.write_all(RESET_MODES).map_err(Error::from)),
+        ("leave alternate screen", switch_screen(out, LEAVE)),
+        ("disable raw mode", blaze_sys::tty::set_termios(fd, &saved).map_err(Error::from)),
     ] {
         if let Err(e) = restored {
             result = Err(match result {
