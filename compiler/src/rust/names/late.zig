@@ -46,7 +46,7 @@ const Region = struct {
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
 /// Lowering must enter the same children that resolution creates.
-pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+pub fn functionTarget(c: *const Crate, callee: Place) ?ids.Def {
     const t = c.ast(callee.buffer);
     var n = callee.node;
     while (t.tag(n) == .expr_paren) n = t.as(.expr_paren, n).value;
@@ -56,6 +56,11 @@ pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
     const target = resolved.res.def;
     const kind = c.column(target, .kind);
     if (kind != .fn_ and kind != .assoc_fn) return null;
+    return target;
+}
+
+pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+    const target = functionTarget(c, callee) orelse return null;
     const p = c.column(target, .place);
     const tr = c.home(target).ast(p.buffer);
     if (tr.tag(p.node) != .item_fn or !tr.as(.item_fn, p.node).flags.code_params) return null;

@@ -498,26 +498,29 @@ fn Builder(comptime Names: type) type {
             }
             return .{ .start = start, .len = @intCast(nodes.len) };
         }
+        const Member = struct {
+            name: []const u8,
+            child: u32,
+            written: usize,
+
+            fn before(_: void, left: @This(), right: @This()) bool {
+                return std.mem.lessThan(u8, left.name, right.name);
+            }
+        };
         // Children are indexed in layout order. A second row gives their
         // positions in source order so evaluating a literal preserves effects.
         fn namedTuple(b: *B, comptime T: type, nodes: []const I, context: if (T == P) Pattern else void) Error!h.Range(T) {
-            const Entry = struct {
-                name: []const u8,
-                child: u32,
-                written: usize,
-
-                fn before(_: void, left: @This(), right: @This()) bool {
-                    return std.mem.lessThan(u8, left.name, right.name);
-                }
-            };
-            const entries = try b.a.alloc(Entry, nodes.len);
+            const entries = try b.a.alloc(Member, nodes.len);
             defer b.a.free(entries);
             for (nodes, entries, 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
                 const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
                 entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };
             }
-            std.mem.sort(Entry, entries, {}, Entry.before);
+            return b.layoutTuple(T, entries);
+        }
+        fn layoutTuple(b: *B, comptime T: type, entries: []Member) Error!h.Range(T) {
+            std.mem.sort(Member, entries, {}, Member.before);
             const len: u32 = @intCast(entries.len);
             const start = try reserve(u32, b.a, &b.words, len);
             const order = if (T == E) try reserve(u32, b.a, &b.words, len) else 0;
