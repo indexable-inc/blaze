@@ -1968,6 +1968,23 @@ pub const Queue = struct {
         }
     }
 
+    pub fn libraryMethod(queue: *Queue, index: u32, comptime item: @import("../types/query.zig").LangItem) !bool {
+        const q = queue.q;
+        const method = q.lang(item) orelse return false;
+        const owner = queue.out.owners[index];
+        if (owner.isMade() or owner.crate != method.crate or q.kind(owner) != .assoc_fn) return false;
+        // Lang items supplied by a program or any of its dependencies can have
+        // unrelated semantics. Only the bottom standard library image is trusted.
+        var library = q.db.base orelse return false;
+        while (library.base) |below| library = below;
+        if (library.langs.get(item) != method) return false;
+        const parent = q.parent(owner) orelse return false;
+        if (q.kind(parent) != .impl) return false;
+        const impl = try q.impl(parent);
+        const tr = impl.trait orelse return false;
+        return tr.def == q.parent(method) and impl.provides(q, method) == owner;
+    }
+
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         try self.sections.place(self, null);
         var i: usize = 0;
@@ -2025,7 +2042,8 @@ pub const Queue = struct {
             const lowered = try self.lower(j, self.a);
             self.out.module.functions.items[j] = lowered;
         }
-        for (self.out.module.functions.items, owners) |*f, d| {
+        for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
+            try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
@@ -2280,6 +2298,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
 test {
     _ = @import("sections.zig");
     _ = @import("vectors.zig");
+    _ = @import("range_iteration.zig");
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");
     _ = @import("effects/mod.zig");
