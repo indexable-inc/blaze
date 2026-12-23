@@ -23,18 +23,48 @@ pub const Found = struct { library: ?Library, digest: [32]u8 };
 
 /// The names of the libraries that `args` ask about, as `answer` reads them.
 pub fn asks(a: A, args: []const S) ![]const S {
-    var words: std.ArrayList(S) = .empty;
-    for (args) |arg| if (!std.mem.startsWith(u8, arg, "-")) {
-        var parts = std.mem.tokenizeAny(u8, arg, " ,\t\n");
-        while (parts.next()) |part| try words.append(a, part);
-    };
+    const words = try wordsOf(a, args);
     var names: std.ArrayList(S) = .empty;
     var i: usize = 0;
-    while (i < words.items.len) : (i += 1) {
-        try names.append(a, words.items[i]);
-        if (i + 2 < words.items.len and std.mem.findAny(u8, words.items[i + 1], "<>=") == 0) i += 2;
+    while (i < words.len) : (i += 1) {
+        try names.append(a, words[i]);
+        if (i + 2 < words.len and std.mem.findAny(u8, words[i + 1], "<>=") == 0) i += 2;
     }
     return names.items;
+}
+
+/// pkg-config's options that take a value, which comes after `=` or as the next argument, with the comparison that each
+/// version bound makes.
+const valued = [_]struct { S, S }{ .{ "--atleast-version", ">=" }, .{ "--exact-version", "=" }, .{ "--max-version", "<=" }, .{ "--atleast-pkgconfig-version", "" }, .{ "--variable", "" }, .{ "--define-variable", "" } };
+
+const Valued = struct { name: S, op: S, value: S, len: usize };
+
+/// The option at `args[i]` that takes a value, and how many arguments it spans.
+fn valuedAt(args: []const S, i: usize) ?Valued {
+    for (valued) |v| {
+        const name, const op = v;
+        if (std.mem.eql(u8, args[i], name)) return if (i + 1 < args.len) .{ .name = name, .op = op, .value = args[i + 1], .len = 2 } else null;
+        if (std.mem.startsWith(u8, args[i], name) and args[i].len > name.len and args[i][name.len] == '=')
+            return .{ .name = name, .op = op, .value = args[i][name.len + 1 ..], .len = 1 };
+    }
+    return null;
+}
+
+/// The words that name libraries and bound their versions, without the values of options: in
+/// `--atleast-version 2.9.4 libxml-2.0`, `2.9.4` is no library.
+fn wordsOf(a: A, args: []const S) ![]const S {
+    var words: std.ArrayList(S) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (valuedAt(args, i)) |v| {
+            i += v.len - 1;
+        } else if (!std.mem.startsWith(u8, args[i], "-")) {
+            // `glib-2.0 >= 2.66` comes as one argument or as three.
+            var parts = std.mem.tokenizeAny(u8, args[i], " ,\t\n");
+            while (parts.next()) |part| try words.append(a, part);
+        }
+    }
+    return words.items;
 }
 
 /// `NAME.pc` in the first of `dirs` that has it, with what its `Requires` add.
@@ -157,15 +187,23 @@ pub fn answer(a: A, have: []const Library, args: []const S) !Answer {
     var cflags = false;
     var libs = false;
     var exists = false;
-    var least: S = "";
+    // `--atleast-version`, `--exact-version` or `--max-version`, which bounds each library named.
+    var bound: ?Valued = null;
     // A switch that a library here would have to answer.
     var odd: ?S = null;
-    var words: std.ArrayList(S) = .empty;
-    for (args) |arg| {
-        if (!std.mem.startsWith(u8, arg, "-")) {
-            // `glib-2.0 >= 2.66` comes as one argument or as three.
-            var parts = std.mem.tokenizeAny(u8, arg, " ,\t\n");
-            while (parts.next()) |part| try words.append(a, part);
+    var at: usize = 0;
+    while (at < args.len) : (at += 1) {
+        const arg = args[at];
+        if (valuedAt(args, at)) |v| {
+            at += v.len - 1;
+            if (v.op.len == 0) {
+                odd = v.name;
+            } else {
+                bound = v;
+                exists = true;
+            }
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            continue;
         } else if (std.mem.eql(u8, arg, "--modversion")) {
             modversion = true;
         } else if (std.mem.eql(u8, arg, "--cflags")) {
@@ -174,24 +212,22 @@ pub fn answer(a: A, have: []const Library, args: []const S) !Answer {
             libs = true;
         } else if (std.mem.eql(u8, arg, "--exists")) {
             exists = true;
-        } else if (std.mem.startsWith(u8, arg, "--atleast-version=")) {
-            least = arg["--atleast-version=".len..];
-            exists = true;
         } else {
             for ([_]S{ "--print-errors", "--short-errors", "--silence-errors", "--static", "--print-system-libs", "--print-system-cflags" }) |known| {
                 if (std.mem.eql(u8, arg, known)) break;
             } else odd = arg;
         }
     }
+    const words = try wordsOf(a, args);
     var wants: std.ArrayList(Want) = .empty;
     var i: usize = 0;
-    while (i < words.items.len) {
-        const compares = i + 2 < words.items.len and std.mem.findAny(u8, words.items[i + 1], "<>=") == 0;
+    while (i < words.len) {
+        const compares = i + 2 < words.len and std.mem.findAny(u8, words[i + 1], "<>=") == 0;
         if (compares) {
-            try wants.append(a, .{ .name = words.items[i], .op = words.items[i + 1], .version = words.items[i + 2] });
+            try wants.append(a, .{ .name = words[i], .op = words[i + 1], .version = words[i + 2] });
             i += 3;
         } else {
-            try wants.append(a, if (least.len != 0) .{ .name = words.items[i], .op = ">=", .version = least } else .{ .name = words.items[i] });
+            try wants.append(a, if (bound) |b| .{ .name = words[i], .op = b.op, .version = b.value } else .{ .name = words[i] });
             i += 1;
         }
     }
@@ -255,10 +291,22 @@ test "rust.host pkg-config knows the tool set's libraries and names what is miss
         .{ &.{ "--exists", "glib-2.0", ">=", "2.66" }, .{ .stdout = "" } },
         .{ &.{ "--libs", "glib-2.0 >= 2.70", "gio-2.0" }, .{ .missing = "glib-2.0 >= 2.70, gio-2.0" } },
         .{ &.{ "--atleast-version=3", "glib-2.0" }, .{ .missing = "glib-2.0 >= 3" } },
+        // The value of an option can also be the next argument, which names no library.
+        .{ &.{ "--atleast-version", "2.9.4", "glib-2.0" }, .{ .stdout = "" } },
+        .{ &.{ "--atleast-version", "3", "glib-2.0" }, .{ .missing = "glib-2.0 >= 3" } },
+        .{ &.{ "--exact-version", "2.66.1", "glib-2.0" }, .{ .stdout = "" } },
+        .{ &.{ "--max-version=2.60", "glib-2.0" }, .{ .missing = "glib-2.0 <= 2.60" } },
+        .{ &.{ "--variable", "prefix", "glib-2.0" }, .{ .unknown = "--variable" } },
+        .{ &.{"--atleast-version"}, .{ .unknown = "--atleast-version" } },
         .{ &.{"--version"}, .{ .unknown = "--version" } },
         .{ &.{ "--libs-only-L", "glib-2.0" }, .{ .unknown = "--libs-only-L" } },
         .{ &.{ "--variable=prefix", "gio-2.0" }, .{ .missing = "gio-2.0" } },
     }) |case| try std.testing.expectEqualDeep(case[1], try answer(a, &have, case[0]));
+    // What the driver looks up is what `answer` reads.
+    for ([_]struct { []const S, []const S }{
+        .{ &.{ "--atleast-version", "2.9.4", "libxml-2.0" }, &.{"libxml-2.0"} },
+        .{ &.{ "--libs", "glib-2.0 >= 2.9", "gio-2.0", "--max-version=3" }, &.{ "glib-2.0", "gio-2.0" } },
+    }) |case| try std.testing.expectEqualDeep(case[1], try asks(a, case[0]));
 }
 
 test "rust.host pkg-config reads this machine's .pc files and records what they said" {
