@@ -1250,27 +1250,30 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         }
         return true;
     };
-    for ([_][]const u8{ "psllw", "pslld", "psllq", "psrlw", "psrld", "psrlq", "psraw", "psrad", "pslldq", "psrldq" }, 0..) |x, i| if (eql(u8, bare, x)) {
+    // Immediate opcode and ModRM digit, then the optional vector-count opcode.
+    const Shift = struct { []const u8, u8, u4, ?u8 };
+    for ([_]Shift{
+        .{ "psllw", 0x71, 6, 0xf1 },  .{ "pslld", 0x72, 6, 0xf2 }, .{ "psllq", 0x73, 6, 0xf3 },
+        .{ "psrlw", 0x71, 2, 0xd1 },  .{ "psrld", 0x72, 2, 0xd2 }, .{ "psrlq", 0x73, 2, 0xd3 },
+        .{ "psraw", 0x71, 4, 0xe1 },  .{ "psrad", 0x72, 4, 0xe2 }, .{ "pslldq", 0x73, 7, null },
+        .{ "psrldq", 0x73, 3, null },
+    }) |shift| if (eql(u8, bare, shift[0])) {
+        _, const immediate, const digit, const variable = shift;
         // With VEX the result is a register of its own.
         try need(v.len == @as(usize, if (vex) 3 else 2) and isReg(v[0], .vector) and (vex or v[0].reg.size == 16));
         const long = v[0].reg.size == 32;
         const from = v[v.len - 2];
         const by = v[v.len - 1];
         try need(isReg(from, .vector) and from.reg.size == v[0].reg.size);
-        const element = ([_]u8{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 3 })[i];
-        const digit: u4 = ([_]u4{ 6, 6, 6, 2, 2, 2, 4, 4, 7, 3 })[i];
         if (by == .imm) {
-            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, 0x70 + element }, .reg = digit, .rm = from, .imm = .{ .value = by.imm, .size = 1 }, .vex = if (vex) .{ .v = v[0].reg.n, .long = long } else null });
+            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, immediate }, .reg = digit, .rm = from, .imm = .{ .value = by.imm, .size = 1 }, .vex = if (vex) .{ .v = v[0].reg.n, .long = long } else null });
         } else {
             // The count has 16 bytes whatever the result has.
-            try need(i < 8 and (by == .mem or (isReg(by, .vector) and by.reg.size == 16)));
+            const opcode = variable orelse return error.InvalidOperands;
+            try need(by == .mem or (isReg(by, .vector) and by.reg.size == 16));
             try sized(by, 16);
-            const base: u8 = switch (digit) {
-                6 => 0xf0,
-                2 => 0xd0,
-                else => 0xe0,
-            };
-            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, base + element }, .reg = v[0].reg.n, .rm = by, .vex = if (vex) .{ .v = from.reg.n, .long = long } else null });
+
+            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, opcode }, .reg = v[0].reg.n, .rm = by, .vex = if (vex) .{ .v = from.reg.n, .long = long } else null });
         }
         return true;
     };
