@@ -978,8 +978,8 @@ fn Pass(comptime Q: type) type {
                 s.origin = block.origin;
                 s.cleanup = block.cleanup;
                 const exit: Exit = .{ .target = d.target, .unwind = d.unwind };
-                const entry = try s.aggregate(d.place, t, exit);
-                s.blocks.items[i].terminator = .{ .goto = entry };
+                const jump: g.Terminator = .{ .goto = try s.aggregate(d.place, t, exit) };
+                s.blocks.items[i].terminator = jump;
             }
         }
 
