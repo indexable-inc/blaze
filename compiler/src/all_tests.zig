@@ -111,6 +111,7 @@ comptime {
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/mem2reg.zig");
     _ = @import("ir/opt/range.zig");
+    _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rewrite.zig");

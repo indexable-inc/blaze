@@ -127,13 +127,22 @@ pub const EscapeScan = struct {
     slots: l1.DenseBitset,
     ops: []const ssa.Op,
     base: []const ValueId,
+    ignore_ret: bool = false,
 
     pub fn direct(f: *Function, slots: l1.DenseBitset) void {
+        directWith(f, slots, false);
+    }
+
+    pub fn directExceptRet(f: *Function, slots: l1.DenseBitset) void {
+        directWith(f, slots, true);
+    }
+
+    fn directWith(f: *Function, slots: l1.DenseBitset, ignore_ret: bool) void {
         const ops = f.insts.items(.op);
         for (ops, 0..) |op, i| if (op == .stack_alloc) {
             slots.set(i);
         };
-        const proof = EscapeScan{ .slots = slots, .ops = ops, .base = f.insts.items(.lhs), .f = f };
+        const proof = EscapeScan{ .slots = slots, .ops = ops, .base = f.insts.items(.lhs), .f = f, .ignore_ret = ignore_ret };
         proof.scan();
     }
 
@@ -170,7 +179,10 @@ pub const EscapeScan = struct {
                     self.use(b);
                     self.use(c);
                 },
-                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy, .atomic_load, .sfi_load8, .sfi_load64 => {
+                .ret => {
+                    if (!self.ignore_ret and a != NONE) self.use(a);
+                },
+                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy, .atomic_load, .sfi_load8, .sfi_load64 => {
                     if (a != NONE) self.use(a);
                 },
                 .v128, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .sfi_store8, .sfi_store64 => {

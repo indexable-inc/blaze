@@ -348,3 +348,124 @@ test "native IPRA keeps the result of a call to a function that never returns" {
     var code = try compileModule(a, &module, .native, .native());
     code.deinit(a);
 }
+
+test "native regalloc hoists non-immediate loop constants into GP registers and keeps immediates remat" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "hoist", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const seed = try b.param(1);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const step = try b.constU64(0x4000000);
+    const mix = try b.constU64(0xa282_ead8_f0f0_f0f1);
+    try b.writeVar(0, entry, n);
+    try b.writeVar(1, entry, seed);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const acc1 = try b.add(acc, step);
+    const acc2 = try b.bitXor(acc1, mix);
+    const next = try b.sub(i, one);
+    try b.writeVar(0, loop, next);
+    try b.writeVar(1, loop, acc2);
+    try b.branch(try b.cmp(.cmp_ne, next, zero), loop, exit);
+    b.switchToBlock(exit);
+    try b.ret(acc2);
+    const func = try b.finish();
+    _ = try module.addFunction(a, func);
+    const f = &module.functions.items[0];
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = try regalloc.allocate(arena.allocator(), f, .native, &.{});
+    var seen_hoisted: usize = 0;
+    for (f.insts.items(.op), alloc.locs, 0..) |op, loc, idx| {
+        if (op != .const_u64) continue;
+        const val = f.constValueAt(@intCast(idx));
+        if (val == 0 or val == 1) {
+            try std.testing.expectEqual(.remat, loc.tag);
+        } else {
+            try std.testing.expectEqual(.reg, loc.tag);
+            seen_hoisted += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen_hoisted);
+
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    const words = image.words.items[0..image.code_words];
+    // Find the loop's backward branch; no MOVK may appear inside the loop body.
+    var back_pc: usize = 0;
+    var target_pc: usize = 0;
+    for (words, 0..) |w, pc| {
+        const delta: i32 = if (w >> 26 == 0b000101)
+            (@as(i32, @bitCast(w)) << 6) >> 6
+        else if (w & 0x7e00_0000 == 0x3400_0000 or w >> 24 == 0x54)
+            (@as(i32, @bitCast(w)) << 8) >> 13
+        else
+            continue;
+        if (delta < 0) {
+            back_pc = pc;
+            target_pc = @intCast(@as(i64, @intCast(pc)) + delta);
+            break;
+        }
+    }
+    try std.testing.expect(back_pc > target_pc);
+    for (words[target_pc..back_pc]) |w| {
+        try std.testing.expect(w & 0xff80_0000 != 0xf280_0000);
+    }
+}
+
+test "native regalloc evicts hoisted loop constants back to remat under pressure and never spills them" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    const params: [26]ssa.IrType = @splat(.u64);
+    var b = try ssa.SsaBuilder.init(a, "evict_const", &params, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    var vals: [26]ssa.ValueId = undefined;
+    for (&vals, 0..) |*v, idx| v.* = try b.param(@intCast(idx));
+    const c1 = try b.constU64(0x1234_5678_9abc_def1);
+    const c2 = try b.constU64(0xfedc_ba98_7654_3211);
+    const c3 = try b.constU64(0x3fff_ffff_d300_0001);
+    try b.writeVar(0, entry, vals[0]);
+    try b.writeVar(1, entry, vals[1]);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const cnt = try b.readVar(0, loop);
+    var acc = try b.readVar(1, loop);
+    for (vals[2..]) |v| acc = try b.add(acc, v);
+    acc = try b.bitXor(acc, c1);
+    acc = try b.add(acc, c2);
+    acc = try b.bitXor(acc, c3);
+    const next = try b.sub(cnt, try b.constU64(1));
+    try b.writeVar(0, loop, next);
+    try b.writeVar(1, loop, acc);
+    try b.branch(next, loop, exit);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    const func = try b.finish();
+    _ = try module.addFunction(a, func);
+    const f = &module.functions.items[0];
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = try regalloc.allocate(arena.allocator(), f, .native, &.{});
+    for (f.insts.items(.op), alloc.locs) |op, loc| {
+        if (op == .const_u64) try std.testing.expect(loc.tag != .spill);
+    }
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+}

@@ -208,15 +208,22 @@ pub const LoopWrites = struct {
     defs: [8]Access = undefined,
     len: usize = 0,
 
-    pub fn collect(f: *const ssa.Function, members: []const u32) ?LoopWrites {
+    pub fn collect(f: *const ssa.Function, members: []const u32, module: ?*const ssa.Module) ?LoopWrites {
         var writes = LoopWrites{};
         const ops = f.insts.items(.op);
+        const auxs = f.insts.items(.aux);
         for (members) |b| {
             const blk = f.blocks.items[b];
             for (blk.inst_start + 1..blk.inst_end - 1) |i| {
                 const op = ops[i];
-                if (op == .memchr) return null;
+                if (op == .memchr) continue;
                 if (!op.isSideEffecting()) continue;
+                if (op == .call) {
+                    const mod = module orelse return null;
+                    const target = auxs[i];
+                    if (target < mod.callee_attrs.len and (mod.callee_attrs[target].readonly or mod.callee_attrs[target].noreturn_)) continue;
+                    return null;
+                }
                 if (!op.isStore()) return null;
                 const store = f.insts.get(i);
                 const addr = Access.init(f, store.lhs, store.aux, op.accessWidth());
