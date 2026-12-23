@@ -240,6 +240,61 @@ pub fn Scalar(comptime release: bool) type {
             if (release) _ = try self.intern(i, .{ .op = @backingInt(inst.op), .ty = @backingInt(ty), .lhs = inst.lhs, .rhs = inst.rhs, .aux = NONE });
         }
 
+        /// A load's SSA id is its epoch. Never match two loads by address.
+        /// A dominating branch contributes only on a single-entry successor.
+        pub fn guarded(self: *const Self, i: ValueId, block: u32, parents: []const u32) !bool {
+            const root = @import("root");
+            if (@hasDecl(root, "keep_bounds") and root.keep_bounds) return false;
+            const f = self.func;
+            const cmp = f.insts.get(i);
+            const positive = cmp.op == .cmp_ult;
+            const x = self.canonical[if (positive) cmp.lhs else cmp.rhs];
+            const y = self.canonical[if (positive) cmp.rhs else cmp.lhs];
+            if (x >= f.insts.len or y >= f.insts.len or f.insts.items(.ty)[x] != .u64 or f.insts.items(.ty)[y] != .u64) return false;
+            const value = f.insts.get(x);
+            const modulo = value.op == .urem and value.rhs == y;
+            const Edge = struct { a: u32, b: u32, strict: bool };
+            var edges: [16]Edge = undefined;
+            var n: usize = 0;
+            var child = block;
+            for (0..8) |_| {
+                if (child == 0 or parents[child] == NONE) break;
+                const parent = parents[child];
+                defer child = parent;
+                const preds = f.predsOf(child);
+                if (preds.len != 1 or preds[0] != parent) continue;
+                const branch = f.terminator(parent);
+                if (branch.op != .branch or branch.rhs == branch.aux or branch.lhs >= f.insts.len) continue;
+                const yes = branch.rhs == child;
+                if (!yes and branch.aux != child) continue;
+                const guard = f.insts.get(branch.lhs);
+                if (guard.op == .cmp_eq or guard.op == .cmp_ne) {
+                    if ((guard.op == .cmp_eq) == yes) {
+                        edges[n] = .{ .a = guard.lhs, .b = guard.rhs, .strict = false };
+                        n += 1;
+                        edges[n] = .{ .a = guard.rhs, .b = guard.lhs, .strict = false };
+                        n += 1;
+                    } else if (modulo and guard.lhs == y and self.is_const.get(guard.rhs) and self.const_val[guard.rhs] == 0) {
+                        try self.constant(i, cmp.ty, @intFromBool(positive));
+                        return true;
+                    }
+                } else if (guard.op == .cmp_ult or guard.op == .cmp_ule) {
+                    edges[n] = .{ .a = if (yes) guard.lhs else guard.rhs, .b = if (yes) guard.rhs else guard.lhs, .strict = (guard.op == .cmp_ult) == yes };
+                    n += 1;
+                }
+            }
+            for (edges[0..n]) |first| {
+                if (first.a != x) continue;
+                if (first.b == y and first.strict) break;
+                for (edges[0..n]) |second| {
+                    if (second.a == first.b and second.b == y and (first.strict or second.strict)) break;
+                } else continue;
+                break;
+            } else return false;
+            try self.constant(i, cmp.ty, @intFromBool(positive));
+            return true;
+        }
+
         pub fn binary(self: *const Self, i: ValueId, op: Op, ty: IrType) !void {
             const func = self.func;
             const orig_n = func.insts.len;
@@ -503,4 +558,71 @@ test "a remainder plus an offset fits only up to the last slot" {
         try std.testing.expectEqual(if (len == 11) Op.const_u64 else Op.cmp_ult, result.op);
         if (len == 11) try std.testing.expectEqual(@as(u64, 1), result.constVal());
     }
+}
+
+/// Execute the acyclic integer subset used by the generated guard programs.
+fn runGuards(f: *const Function, args: [3]u64) u64 {
+    var values: [64]u64 = undefined;
+    std.debug.assert(f.insts.len <= values.len);
+    var block: u32 = 0;
+    for (0..f.blocks.items.len) |_| {
+        const info = f.blocks.items[block];
+        for (info.inst_start + 1..info.inst_end) |i| {
+            const x = f.insts.get(i);
+            if (x.op == .branch) {
+                block = if (values[x.lhs] != 0) x.rhs else x.aux;
+                break;
+            }
+            if (x.op == .ret) return values[x.lhs];
+            values[i] = if (x.op == .param) args[x.aux] else if (x.op == .const_u64) x.constVal() else foldBinop(x.op, values[x.lhs], values[x.rhs]).?;
+        }
+    }
+    unreachable; // Every path in these graphs ends in a return.
+}
+
+test "random slot programs agree with the original checks across changing lengths" {
+    const a = std.testing.allocator;
+    var seed: u64 = 0xb17d_2027;
+    var folded: usize = 0;
+    for (0..64) |_| {
+        seed = seed *% 6364136223846793005 +% 1;
+        var b = try ssa.SsaBuilder.init(a, "guards", &.{ .u64, .u64, .u64 }, .i1);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const change = try b.createBlock();
+        const read = try b.createBlock();
+        const miss = try b.createBlock();
+        const i = try b.param(0);
+        const old = try b.param(1);
+        const new = try b.param(2);
+        const modulo = seed & 1 != 0;
+        const condition = if (modulo) try b.cmp(.cmp_ne, old, try b.constU64(0)) else try b.cmp(.cmp_ult, i, old);
+        try b.branch(condition, change, miss);
+        b.switchToBlock(change);
+        const grow = seed & 2 != 0;
+        const relation: Op = if (seed & 4 != 0) .cmp_eq else .cmp_ule;
+        try b.branch(try b.cmp(relation, if (grow) old else new, if (grow) new else old), read, miss);
+        b.switchToBlock(read);
+        const current = if (seed & 8 != 0) new else old;
+        const slot = if (modulo) try b.urem(i, old) else i;
+        try b.ret(try b.cmp(.cmp_ult, slot, current));
+        b.switchToBlock(miss);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        const inputs = [_]u64{ 0, 1, 2, 3, seed, std.math.maxInt(u64) };
+        var cases: [216]struct { args: [3]u64, result: u64 } = undefined;
+        var n: usize = 0;
+        for (inputs) |x| for (inputs) |y| for (inputs) |z| {
+            cases[n] = .{ .args = .{ x, y, z }, .result = runGuards(&f, .{ x, y, z }) };
+            n += 1;
+        };
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const stats = try @import("pass.zig").optimizePass(.release, a, &f, arena.allocator(), null, false);
+        folded += stats.folded;
+        try @import("validate.zig").validateFunc(a, &f, null);
+        for (cases) |case| try std.testing.expectEqual(case.result, runGuards(&f, case.args));
+    }
+    try std.testing.expect(folded != 0);
 }

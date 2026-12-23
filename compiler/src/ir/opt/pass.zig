@@ -208,7 +208,10 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .fcmp_ne,
                 .fcmp_lt,
                 .fcmp_le,
-                => try scalar.binary(i, op, ty),
+                => {
+                    if (release and (op == .cmp_ult or op == .cmp_ule) and try scalar.guarded(i, block, dom.idom)) continue;
+                    try scalar.binary(i, op, ty);
+                },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
                 inline .select, .gep => |o| try scalar.ternary(i, o, ty),
                 .load8, .load16, .load32, .load64 => scalar.address(i, &rhss[i]),
