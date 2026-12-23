@@ -801,6 +801,26 @@ fn Builder(comptime Names: type) type {
             const body = try @import("assert.zig").body(b, arg, target);
             return b.push(arg, try sugar.store(b, .{ .def = def, .params = &.{}, .ret = .none, .body = body, .by_move = false, .kind = .closure }));
         }
+        fn structure(b: *B, i: I, x: @FieldType(t.Node, "expr_struct")) Error!h.Node {
+            const constructor = if (b.choices) |choices| choices.constructors.contains(b.placeOf(i)) else false;
+            if (x.path == .none and !constructor) {
+                if (x.base != .none) return try b.recordUpdate(i, x);
+                return .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}, .none) };
+            }
+            const enabled = try b.active(x.fields);
+            const start = try reserve(h.FieldInit, b.a, &b.fields, @intCast(enabled.len));
+            for (enabled, start..) |n, j| {
+                const f = b.tree().as(.expr_struct_field, n);
+                const v = try b.expr(f.value);
+                b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
+            }
+            const target_path = if (x.path == .none) try b.pathStore(.{ .base = .expected, .args = &.{}, .rest = &.{} }) else try b.named(x.path);
+            return .{ .struct_ = .{
+                .path = target_path,
+                .fields = .{ .start = start, .len = @intCast(enabled.len) },
+                .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.path == .none or x.rest == .yes) .rest else .none,
+            } };
+        }
         fn callArguments(b: *B, i: I, x: @FieldType(t.Node, "expr_call"), callee: E) Error!h.Range(E) {
             const mode = b.callMode(i, callee);
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
@@ -1105,26 +1125,7 @@ fn Builder(comptime Names: type) type {
                 .expr_tuple => |x| .{ .tuple = try b.sequence(E, x.elems, null) },
                 .expr_array => |x| .{ .array = try b.sequence(E, x.elems, null) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
-                .expr_struct => |x| blk: {
-                    const constructor = if (b.choices) |choices| choices.constructors.contains(b.placeOf(i)) else false;
-                    if (x.path == .none and !constructor) {
-                        if (x.base != .none) break :blk try b.recordUpdate(i, x);
-                        break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}, .none) };
-                    }
-                    const enabled = try b.active(x.fields);
-                    const start = try reserve(h.FieldInit, b.a, &b.fields, @intCast(enabled.len));
-                    for (enabled, start..) |n, j| {
-                        const f = tr.as(.expr_struct_field, n);
-                        const v = try b.expr(f.value);
-                        b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
-                    }
-                    const target_path = if (x.path == .none) try b.pathStore(.{ .base = .expected, .args = &.{}, .rest = &.{} }) else try b.named(x.path);
-                    break :blk .{ .struct_ = .{
-                        .path = target_path,
-                        .fields = .{ .start = start, .len = @intCast(enabled.len) },
-                        .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.path == .none or x.rest == .yes) .rest else .none,
-                    } };
-                },
+                .expr_struct => |x| try b.structure(i, x),
                 .expr_yeet => return error.YeetExpression,
                 .expr_with => |x| return b.with(i, x),
                 .expr_for => |x| if (x.kind == .@"inline") return @import("comptime.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
