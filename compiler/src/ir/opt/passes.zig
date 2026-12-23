@@ -6,8 +6,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const Pass = enum {
-    // Before there is a function: the checks of older editions that the front end proves away.
-    older_checks,
     // One function.
     loop_kernels,
     vector_maps,

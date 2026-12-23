@@ -38,7 +38,8 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 }
 
 /// Whether an optimized build takes out the checks of an older edition that cannot fail. Nothing is refused there: what
-/// is not proved keeps its check, and what the proof does not know leaves the graph as it was.
+/// is not proved keeps its check, and what the proof does not know leaves the graph as it was. No option of a build
+/// turns it off, because the library keeps these graphs: a compiler built with `-Dkeep-bounds` keeps the subscripts.
 ///
 /// What the proof takes from the source, and why it holds in an edition with fewer rules:
 /// - A condition on the way, or a check that stays before it. The code tests it.
@@ -54,8 +55,7 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 /// What it cannot follow it does not name: a raw pointer, a union, a cell. A write through one ends what was known of
 /// every place whose address was taken.
 fn spares(q: anytype, owner: ids.Def) bool {
-    if (!follows(q, owner)) return false;
-    return !q.db.crates.inReuseKey()[owner.crate].options.cfg.overflow() and @import("../../../ir/opt.zig").passes.runs(.older_checks);
+    return follows(q, owner) and !q.db.crates.inReuseKey()[owner.crate].options.cfg.overflow();
 }
 
 pub const Observations = range.Observations;
