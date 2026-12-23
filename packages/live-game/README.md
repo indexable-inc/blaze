@@ -19,11 +19,11 @@ The interactive entry calls `host::play(1)`. To choose another seed, pass it to 
 Do not use `blaze run` for the live host: it confines the game, which then cannot start the compiler.
 The game looks for `rules` beside the folder that it was built in, so it can start anywhere.
 
-Use an ANSI terminal at least 80 columns by 17 rows. Only [terminal.rs](host/src/terminal.rs) uses unsafe code. It calls
+Use an ANSI terminal at least 80 columns by 17 rows. Only [terminal.rs](host/src/terminal.bl) uses unsafe code. It calls
 libc to save and change the terminal settings. The guard restores them on quit, I/O errors and panic unwinding. A forced
 kill or abort can bypass cleanup.
 
-Edit the constants in [rules/src/lib.rs](rules/src/lib.rs) and save. Try `WIND = 1` to bend the paths of stars already
+Edit the constants in [rules/src/lib.bl](rules/src/lib.bl) and save. Try `WIND = 1` to bend the paths of stars already
 falling, `SPAWN_EVERY = 1` to double the rain, or `STAR = b'+'` to redraw every star. The frame after the save waits for
 the build. Successful builds advance the generation while the score, scoop and falling objects carry over. Restart for
 changes to the shared data types: the game says which field changed.

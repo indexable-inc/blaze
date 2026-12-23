@@ -46,7 +46,7 @@ holds: compiler/library.patch has `src/sys/world.rs`
 
 ## LIR passes that emit blocks out of order must patch forward operands
 about: packages/lir/src/simplify
-holds: packages/lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
+holds: packages/lir/src/simplify/dce.bl has `copy_remapped_with_fixups`
 `val_map[old]` can still be empty. Use that function; never leave a zero operand.
 
 ## Replace a macOS binary by deleting it first

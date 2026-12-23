@@ -12,12 +12,12 @@ repository.workspace = true
 
 [lib]
 name = "bgit"
-path = "src/lib.rs"
+path = "src/lib.bl"
 doctest = false
 
 [[bin]]
 name = "bgit"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 blaze-base64.workspace = true

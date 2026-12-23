@@ -10,7 +10,7 @@ repository.workspace = true
 
 [[bin]]
 name = "harness"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 blaze-own.workspace = true

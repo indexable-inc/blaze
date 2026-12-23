@@ -20,7 +20,7 @@ fn embedded(a: A, path: S) !S {
         if (std.mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
             for (@field(sources, name)) |file| {
                 if (!std.mem.eql(u8, relative, file.name)) continue;
-                if (std.mem.eql(u8, name, "rows") and std.mem.eql(u8, relative, "lib.rs"))
+                if (std.mem.eql(u8, name, "rows") and std.mem.eql(u8, relative, "lib.bl"))
                     return std.mem.concat(a, u8, &.{ file.text, "\npub mod project;\n" });
                 return file.text;
             }
@@ -182,7 +182,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
                 .libraries = try front.preludes(imports),
                 .deps = imports,
                 .name = "blaze_" ++ name,
-                .file = "blaze-" ++ name ++ (if (sampling) "/src/live.rs" else "/src/lib.rs"),
+                .file = "blaze-" ++ name ++ (if (sampling) "/src/live.bl" else "/src/lib.bl"),
                 .read = embedded,
                 .edition = if (sampling) .blaze2027 else .rust2024,
                 .cfg = config,
