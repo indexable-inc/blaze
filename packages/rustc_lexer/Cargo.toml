@@ -25,4 +25,4 @@ memchr = { package = "blaze-memchr", path = "../memchr" }
 blaze-unicode.workspace = true
 
 [dev-dependencies]
-test-utils.workspace = true
+blaze-snapshot.workspace = true

@@ -1,4 +1,4 @@
-//! Address in-memory rows by branded IDs. Use db for persistent SQL tables.
+//! Project layout-free rows. Use typed-table for slices and db for persistent SQL.
 //!
 //! Layout-free logical [`Table<T>`] and branded [`RowId<T>`] (`bstd::cap::Table` / `bstd::table::Table`).
 //!

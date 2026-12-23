@@ -107,8 +107,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "smallvec",
         rust_ident: "smallvec",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_kit::InlineVec",
-        summary: "Inline-first vectors with explicit allocator live in `blaze_kit::InlineVec`.",
+        target: "blaze_inline_vec::InlineVec",
+        summary: "Inline-first vectors with explicit allocator live in `blaze_inline_vec::InlineVec`.",
         // SmallVec<[T; N]> needs its type arguments rebuilt, not just a rename.
         path_rewrites: &[],
     },

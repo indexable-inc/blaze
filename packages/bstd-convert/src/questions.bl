@@ -530,14 +530,14 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "newtype:promote_primitives".to_owned(),
             category: QuestionCategory::Newtype,
             prompt: format!(
-                "Found {} bare-primitive domain parameters/fields (`offset`/`len`, `*_id`, `port`, `*_ms`, `align`). Generate `src/newtypes.rs` with explicit `blaze_newtype::newtype!` (affine `Offset`/`Len`, `blaze_kit::id!`, Kotlin-style `delegate`, zero blanket `Deref`)?",
+                "Found {} bare-primitive domain parameters/fields (`offset`/`len`, `*_id`, `port`, `*_ms`, `align`). Generate `src/newtypes.rs` with explicit `blaze_newtype::newtype!` (affine `Offset`/`Len`, `blaze_typed_table::id!`, Kotlin-style `delegate`, zero blanket `Deref`)?",
                 analysis.total_newtype_candidates
             ),
             affected: sample,
             options: vec![
                 QuestionOption {
                     key: "emit_newtypes_module".to_owned(),
-                    label: "Generate `src/newtypes.rs` using `blaze_newtype::newtype!` & `blaze_kit::id!` (Recommended)".to_owned(),
+                    label: "Generate `src/newtypes.rs` using `blaze_newtype::newtype!` & `blaze_typed_table::id!` (Recommended)".to_owned(),
                     impact: "Prevents `Offset + Offset` and `Offset`/`Len` mixups at compile time; composes cleanly with order-independent typed bundles.".to_owned(),
                     recommended: true,
                 },

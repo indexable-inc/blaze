@@ -83,7 +83,6 @@ blaze-storage.workspace = true
 blaze-strx.workspace = true
 blaze-template.workspace = true
 blaze-terminal.workspace = true
-blaze-test_kit = { workspace = true, optional = true }
 blaze-time.workspace = true
 blaze-uuid.workspace = true
 blaze-vfs.workspace = true
@@ -114,9 +113,9 @@ blaze-json.workspace = true
 blaze-cbor.workspace = true
 blaze-own.workspace = true
 blaze-pool.workspace = true
-# `id::Table`, `bits::ChunkedBitSet`, `vec::InlineVec` and the rest of the forms (D120). blaze-kit
-# sits on blaze-own, blaze-hash, blaze-int and blaze-leb128 alone, none of which depends on bstd.
-blaze-kit.workspace = true
+blaze-typed-table.workspace = true
+blaze-id-set.workspace = true
+blaze-inline-vec.workspace = true
 blaze-text.workspace = true
 blaze-phf.workspace = true
 blaze-radix.workspace = true
@@ -204,7 +203,7 @@ cad-print = ["cad", "dep:blaze-cad-print"]
 cad-cloth = ["cad", "dep:blaze-cad-cloth"]
 # `bstd::test::native`: a test's native world, from a test's root of real-OS authority
 # (`blaze_core::testing::os()`); a crate's dev-dependencies turn it on, never its build.
-testing = ["blaze-runtime/testing", "blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
+testing = ["blaze-runtime/testing", "blaze-core/testing", "blaze-own/testing"]
 # Explicit Bun-mode bridge for ordinary `std` Rust crates (`edition = "2021"`/`"2024"`):
 # exposes `bstd::bridge::StdHeap` (`impl core::alloc::Allocator` over `std::alloc::Global`)
 # and slice/buffer adapters so `std` projects can adopt audited `bstd::*` batteries
@@ -217,7 +216,6 @@ video = ["dep:blaze-video-encoder"]
 
 [dev-dependencies]
 blaze-runtime = { workspace = true, features = ["testing", "sim-draws"] }
-blaze-test_kit.workspace = true
 # The facade exposes these under cfg(test) even with defaults disabled.
 blaze-algebra.workspace = true
 blaze-units.workspace = true

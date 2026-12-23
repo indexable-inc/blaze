@@ -53,7 +53,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         analysis.total_c_interop_crates
     ));
     append_line(&mut out, format_args!(
-        "- **Bare-primitive domain sites (recommended for `blaze_newtype::newtype!` / `blaze_kit::id!`)**: {}\n",
+        "- **Bare-primitive domain sites (recommended for `blaze_newtype::newtype!` / `blaze_typed_table::id!`)**: {}\n",
         analysis.total_newtype_candidates
     ));
 

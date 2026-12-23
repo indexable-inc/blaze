@@ -298,6 +298,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-benchmark"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+]
+
+[[package]]
 name = "blaze-bitflags"
 version = "0.0.0"
 dependencies = [
@@ -585,12 +592,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-collection-check"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-column-codec"
+version = "0.0.0"
+dependencies = [
+ "blaze-benchmark",
+ "blaze-collection-check",
+ "blaze-hash",
+ "blaze-int",
+ "blaze-leb128",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-typed-table",
+]
+
+[[package]]
 name = "blaze-columns"
 version = "0.0.0"
 dependencies = [
+ "blaze-column-codec",
  "blaze-deflate",
  "blaze-int",
- "blaze-kit",
  "blaze-leb128",
  "blaze-own",
  "blaze-sim",
@@ -860,6 +890,13 @@ name = "blaze-fixed"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-fixture-range"
+version = "0.0.0"
+dependencies = [
+ "blaze-text-size",
+]
+
+[[package]]
 name = "blaze-flat"
 version = "0.0.0"
 dependencies = [
@@ -877,6 +914,7 @@ dependencies = [
  "blaze-manifest",
  "blaze-own",
  "blaze-semver",
+ "blaze-snapshot",
  "blaze-sys",
  "blaze-toml",
  "blaze-trace",
@@ -886,7 +924,6 @@ dependencies = [
  "parser",
  "rustc_lexer",
  "syntax",
- "test-utils",
 ]
 
 [[package]]
@@ -1122,6 +1159,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-id-set"
+version = "0.0.0"
+dependencies = [
+ "blaze-benchmark",
+ "blaze-collection-check",
+ "blaze-inline-vec",
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-typed-table",
+]
+
+[[package]]
 name = "blaze-ids"
 version = "0.0.0"
 dependencies = [
@@ -1150,6 +1200,17 @@ dependencies = [
  "blaze-deflate",
  "blaze-int",
  "blaze-mem",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-inline-vec"
+version = "0.0.0"
+dependencies = [
+ "blaze-benchmark",
+ "blaze-collection-check",
+ "blaze-int",
  "blaze-own",
  "blaze-sim",
 ]
@@ -1204,17 +1265,6 @@ dependencies = [
 [[package]]
 name = "blaze-keyof"
 version = "0.0.0"
-
-[[package]]
-name = "blaze-kit"
-version = "0.0.0"
-dependencies = [
- "blaze-hash",
- "blaze-int",
- "blaze-leb128",
- "blaze-own",
- "blaze-sim",
-]
 
 [[package]]
 name = "blaze-kv"
@@ -1426,7 +1476,7 @@ version = "0.0.0"
 name = "blaze-newtype"
 version = "0.0.0"
 dependencies = [
- "blaze-kit",
+ "blaze-int",
 ]
 
 [[package]]
@@ -1762,7 +1812,7 @@ dependencies = [
  "blaze-sim",
  "blaze-spin",
  "blaze-sys",
- "blaze-test_kit",
+ "blaze-test-collections",
  "blaze-text",
  "blaze-time",
  "blaze-url",
@@ -1970,6 +2020,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-snapshot"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-sim",
+ "blaze-workspace-root",
+]
+
+[[package]]
 name = "blaze-sniff"
 version = "0.0.0"
 dependencies = [
@@ -2053,6 +2112,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-static-search"
+version = "0.0.0"
+dependencies = [
+ "blaze-benchmark",
+ "blaze-collection-check",
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-typed-table",
+]
+
+[[package]]
 name = "blaze-std"
 version = "0.0.0"
 dependencies = [
@@ -2112,14 +2183,15 @@ dependencies = [
  "blaze-hex",
  "blaze-http",
  "blaze-hw",
+ "blaze-id-set",
  "blaze-ids",
  "blaze-image",
+ "blaze-inline-vec",
  "blaze-int",
  "blaze-iter",
  "blaze-json",
  "blaze-jwt",
  "blaze-keyof",
- "blaze-kit",
  "blaze-kv",
  "blaze-locale",
  "blaze-logical_table",
@@ -2166,10 +2238,10 @@ dependencies = [
  "blaze-tar",
  "blaze-template",
  "blaze-terminal",
- "blaze-test_kit",
  "blaze-text",
  "blaze-time",
  "blaze-toml",
+ "blaze-typed-table",
  "blaze-unicode",
  "blaze-units",
  "blaze-url",
@@ -2286,7 +2358,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-test_kit"
+name = "blaze-test-collections"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
@@ -2321,6 +2393,18 @@ dependencies = [
  "blaze-core",
  "blaze-own",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-timer-wheel"
+version = "0.0.0"
+dependencies = [
+ "blaze-benchmark",
+ "blaze-collection-check",
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-typed-table",
 ]
 
 [[package]]
@@ -2360,6 +2444,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-typed-table"
+version = "0.0.0"
+dependencies = [
+ "blaze-benchmark",
+ "blaze-collection-check",
+ "blaze-int",
+ "blaze-newtype",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-ui"
 version = "0.0.0"
 dependencies = [
@@ -2374,6 +2470,18 @@ name = "blaze-unicode"
 version = "0.0.0"
 dependencies = [
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-union-find"
+version = "0.0.0"
+dependencies = [
+ "blaze-benchmark",
+ "blaze-collection-check",
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-typed-table",
 ]
 
 [[package]]
@@ -2474,6 +2582,10 @@ dependencies = [
 
 [[package]]
 name = "blaze-wire"
+version = "0.0.0"
+
+[[package]]
+name = "blaze-workspace-root"
 version = "0.0.0"
 
 [[package]]
@@ -4763,11 +4875,11 @@ dependencies = [
  "blaze-mem",
  "blaze-phf",
  "blaze-sim",
+ "blaze-snapshot",
  "blaze-trace",
  "edition",
  "parser",
  "rustc_lexer",
- "test-utils",
 ]
 
 [[package]]
@@ -5279,8 +5391,8 @@ name = "rustc_lexer"
 version = "0.0.0"
 dependencies = [
  "blaze-memchr",
+ "blaze-snapshot",
  "blaze-unicode",
- "test-utils",
 ]
 
 [[package]]
@@ -5606,19 +5718,22 @@ name = "syntax"
 version = "0.0.0"
 dependencies = [
  "blaze-alloc-count",
+ "blaze-benchmark",
  "blaze-bytes",
+ "blaze-fixture-range",
  "blaze-hash",
  "blaze-ids",
  "blaze-mem",
  "blaze-own",
  "blaze-phf",
+ "blaze-snapshot",
  "blaze-std",
  "blaze-trace",
+ "blaze-workspace-root",
  "parser",
  "rustc_apfloat",
  "rustc_lexer",
  "syntax-tree",
- "test-utils",
 ]
 
 [[package]]
@@ -5719,15 +5834,6 @@ dependencies = [
  "wezterm-dynamic",
  "wezterm-input-types",
  "winapi",
-]
-
-[[package]]
-name = "test-utils"
-version = "0.0.0"
-dependencies = [
- "blaze-core",
- "blaze-sim",
- "blaze-text-size",
 ]
 
 [[package]]

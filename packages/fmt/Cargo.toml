@@ -49,7 +49,7 @@ syntax.workspace = true
 blaze-sys.workspace = true
 
 [dev-dependencies]
-test-utils.workspace = true
+blaze-snapshot.workspace = true
 # parse/lower/tests.rs: `lowered.txt`'s per-file hash, 64-bit FNV-1a of the `Debug` text.
 blaze-hash.workspace = true
 # `testing::heap()`: the tests' allocator (emitter tests, tests/format.bl), in place of `Global`.

@@ -199,9 +199,6 @@ pub use blaze_template as template;
 pub use blaze_runtime::term;
 #[doc(hidden)]
 pub use blaze_assert::{test_asserts, __bstd_test_assert_eq, __bstd_test_assert_ne};
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub use blaze_test_kit as test_kit;
 pub use blaze_time as time;
 pub use blaze_runtime::trace;
 
@@ -234,7 +231,7 @@ pub mod text {
 }
 
 pub mod vec {
-    pub use blaze_kit::InlineVec;
+    pub use blaze_inline_vec::InlineVec;
     pub use blaze_own::{Appender, CollectIn, FixedVec, Full, Pack, Packed, Refused, SharedSegs, Vec};
 }
 
@@ -270,7 +267,7 @@ pub mod soa {
 }
 
 pub mod bits {
-    pub use blaze_kit::{ChunkedBitSet, SparseSet};
+    pub use blaze_id_set::{ChunkedBitSet, SparseSet};
 }
 
 pub mod paths {
@@ -350,8 +347,8 @@ pub mod id {
     pub use blaze_ids::{
         ContentId, Domain, Fingerprint, Hasher as ContentHasher, Idx, Interner, Sharded, index_key,
     };
-    pub use blaze_kit::table::{Branded, Ix};
-    pub use blaze_kit::{Id, NonMax, Table, TableMap, TableSet, id};
+    pub use blaze_typed_table::table::{Branded, Ix};
+    pub use blaze_typed_table::{Id, NonMax, Table, TableMap, TableSet, id};
 }
 
 pub use blaze_newtype as newtype;
