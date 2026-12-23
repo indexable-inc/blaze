@@ -76,7 +76,13 @@ fn scanStringBlocks(s: []const u8, start: usize) usize {
     var i = start;
     while (s.len - i >= 64) {
         const bytes: @Vector(64, u8) = s[i..][0..64].*;
-        const quotes: u64 = @bitCast(bytes == @as(@TypeOf(bytes), @splat('"')));
+        const quote_lanes = bytes == @as(@TypeOf(bytes), @splat('"'));
+        // Without a quote only a trailing backslash can affect the next block.
+        if (bytes[63] != '\\' and !@reduce(.Or, quote_lanes)) {
+            i += 64;
+            continue;
+        }
+        const quotes: u64 = @bitCast(quote_lanes);
         const slashes: u64 = @bitCast(bytes == @as(@TypeOf(bytes), @splat('\\')));
         var carry = false;
         const quote_mask = quotes & ~pmull_lexer.escaped(slashes, &carry);
@@ -87,6 +93,25 @@ fn scanStringBlocks(s: []const u8, start: usize) usize {
         if (i < s.len) i += @intFromBool(carry);
     }
     return scan(false, .string, s, i);
+}
+
+test "string blocks preserve escape parity across boundaries and short tails" {
+    const scanner = @import("lex_scan.zig").Scanner(.parser);
+    for (0..64) |offset| {
+        for (0..130) |slashes| {
+            var src: [17 + 63 + 129 + 65]u8 = @splat('a');
+            src[0] = '"';
+            const start = 17 + offset;
+            const end = start + slashes;
+            @memset(src[start..end], '\\');
+            src[end] = '"';
+            src[end + 64] = '"';
+            for ([_]usize{ end, end + 1, end + 65 }) |len| {
+                const s = src[0..len];
+                try std.testing.expectEqual(scanner.nextToken(false, s), scanner.nextToken(true, s));
+            }
+        }
+    }
 }
 
 pub inline fn scan(comptime fast: bool, comptime m: Mode, s: []const u8, start: usize) usize {
