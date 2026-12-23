@@ -1,6 +1,7 @@
 //! One project answer. The caller owns both the input and the backing storage.
 use super::{Error, Query, Render, Source, Write, io};
-use super::code::{Code, Id, Value};
+use crate::query::Checks;
+use core::cell::Cell;
 use core::str;
 
 pub struct Row<'a> {
@@ -46,7 +47,7 @@ pub struct Project<'a, R> {
     storage: &'a mut [u8],
 }
 
-type Rows<'a> = Result<Query<'a, Answer<'a>>, Error>;
+type Rows<'a> = Result<Query<Answer<'a>>, Error>;
 
 impl<'a, R: io::Read> Project<'a, R> {
     pub fn new(input: R, storage: &'a mut [u8]) -> Self {
@@ -86,33 +87,38 @@ impl<'a, R: io::Read> Project<'a, R> {
 impl<'a> Source for Answer<'a> {
     type Row = Row<'a>;
 
-    // The host has already run the command. Query checks every predicate locally.
-    fn accept(&mut self, _: &Code, _: Id, _: &dyn Fn(Id) -> Option<Value>) -> bool {
-        false
-    }
+    type Entry = ();
+    type Size = ();
+    fn size(_: &Self::Row) {}
 
     fn explain(&self) -> String {
         "project".into()
     }
 
-    fn rows(self) -> impl Iterator<Item = Result<Self::Row, Error>> {
+    fn scan(
+        self,
+        tests: &impl Checks<Self>,
+        _: &Cell<Option<()>>,
+        mut emit: impl FnMut(Self::Row) -> bool,
+    ) -> Result<(), Error> {
         let mut bytes = self.0;
-        core::iter::from_fn(move || {
-            if bytes.is_empty() {
-                return None;
+        while !bytes.is_empty() {
+            let row = decode(&mut bytes)?;
+            if tests.row(&row) && !emit(row) {
+                break;
             }
-            let row = decode(&mut bytes);
-            if row.is_err() {
-                bytes = &[];
-            }
-            Some(row)
-        })
+        }
+        Ok(())
     }
 }
 
 impl Render for Row<'_> {
     fn render(self, out: &mut dyn Write) -> Result<(), Error> {
-        write!(out, "{} {}:{} {} {}", self.crate_name, self.file, self.line, self.code, self.message)
+        write!(
+            out,
+            "{} {}:{} {} {}",
+            self.crate_name, self.file, self.line, self.code, self.message
+        )
     }
 }
 
@@ -124,7 +130,12 @@ mod tests {
     fn filters_a_project_answer_and_rejects_truncation() {
         let input = b"\x2b\0\0\0\x05\0\0\0check\0\0\0\0\x01\0\0\0a\x01\0\0\0b\x07\0\0\0\x05\0\0\0E0507\x03\0\0\0bad";
         let mut buf = [0; 43];
-        let rows = Project::new(&input[..], &mut buf).check().unwrap().r#where(|row| row.code == "E0507").run().unwrap();
+        let rows = Project::new(&input[..], &mut buf)
+            .check()
+            .unwrap()
+            .r#where(|row| row.code == "E0507")
+            .run()
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line, 7);
         assert!(Project::new(&input[..10], &mut buf).check().is_err());
