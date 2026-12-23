@@ -826,9 +826,9 @@ test "rust.reuse changing an omitted record default checks its caller again" {
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
         \\fn omitted() -> i32 { choose() }
         \\fn unrelated() {}
-        \\fn choose(opts: { value: i32 =
+        \\fn choose(opts: (value: i32 =
     ;
-    const end = " }) -> i32 { opts.value }";
+    const end = ")) -> i32 { opts.value }";
     const first = try Run.in(a, .blaze, prefix ++ "1" ++ end, &.{}, .flow);
     try std.testing.expectEqual(0, first.status);
     const again = try Run.in(a, .blaze, prefix ++ "2" ++ end, try first.left(a, &.{}), .flow);
@@ -841,9 +841,9 @@ test "rust.ext_named an unused default must be constant and have the declared ty
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = prelude ++ "fn runtime() -> bool { true } fn choose(opts: { hide: bool = ";
+    const src = prelude ++ "fn runtime() -> bool { true } fn choose(opts: (hide: bool = ";
     for ([_]S{ "1i32", "runtime()" }) |bad| {
-        const program_text = try std.mem.concat(a, u8, &.{ src, bad, " }) {}" });
+        const program_text = try std.mem.concat(a, u8, &.{ src, bad, ")) {}" });
         const result = try Run.in(a, .blaze, program_text, null, .flow);
         try std.testing.expectEqual(1, result.status);
     }
