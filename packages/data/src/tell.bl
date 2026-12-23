@@ -1,5 +1,4 @@
-//! [`Tell`]: a value said piece by piece to a [`Sink`], with nothing built in between. A document
-//! told to a JSON writer is JSON text. The same document told to a [`Build`] is a [`Value`].
+//! A [`Build`] as the [`Sink`] of a value told: a document told to it is a [`Value`].
 
 #![blaze::limit(io)]
 
@@ -7,32 +6,9 @@ use core::{alloc::Allocator, convert::Infallible};
 
 use blaze_own::String;
 use blaze_text::Show;
+use blaze_typed::Sink;
 
 use crate::{Build, Int, Value};
-
-/// Takes a value in pieces. A value is one scalar, or [`start_list`](Sink::start_list), values
-/// and [`end`](Sink::end), or [`start_map`](Sink::start_map), keys with a value after each, and
-/// `end`. A length is a hint for room and may be 0.
-pub trait Sink {
-    type Error;
-
-    fn null(&mut self) -> Result<(), Self::Error>;
-    fn bool(&mut self, value: bool) -> Result<(), Self::Error>;
-    fn int(&mut self, value: Int) -> Result<(), Self::Error>;
-    fn float(&mut self, value: f64) -> Result<(), Self::Error>;
-    fn text(&mut self, value: &str) -> Result<(), Self::Error>;
-    /// The text that `value` shows, for a kind that the sink's format has no form for: a date.
-    fn shown(&mut self, value: &(impl Show + ?Sized)) -> Result<(), Self::Error>;
-    fn start_list(&mut self, len: usize) -> Result<(), Self::Error>;
-    fn start_map(&mut self, len: usize) -> Result<(), Self::Error>;
-    fn key(&mut self, key: &str) -> Result<(), Self::Error>;
-    fn end(&mut self) -> Result<(), Self::Error>;
-}
-
-/// A value that can say itself.
-pub trait Tell {
-    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error>;
-}
 
 /// Makes the value told. A key said twice keeps its first place and takes the last value.
 impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
@@ -48,8 +24,13 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
         Ok(())
     }
 
-    fn int(&mut self, value: Int) -> Result<(), Infallible> {
-        self.value(Value::Int(value));
+    fn int(&mut self, value: i64) -> Result<(), Infallible> {
+        self.value(Value::Int(Int::from_i64(value)));
+        Ok(())
+    }
+
+    fn uint(&mut self, value: u64) -> Result<(), Infallible> {
+        self.value(Value::Int(Int::from_u64(value)));
         Ok(())
     }
 
@@ -64,7 +45,7 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
         Ok(())
     }
 
-    fn shown(&mut self, value: &(impl Show + ?Sized)) -> Result<(), Infallible> {
+    fn shown<T: Show + ?Sized>(&mut self, value: &T) -> Result<(), Infallible> {
         let mut text = String::new_in(self.alloc().clone());
         value.show(&mut text);
         self.value(Value::Text(text));
@@ -84,6 +65,13 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
     fn key(&mut self, key: &str) -> Result<(), Infallible> {
         let key = String::from_str_in(key, self.alloc().clone());
         self.key_last_wins(key);
+        Ok(())
+    }
+
+    fn key_shown<T: Show + ?Sized>(&mut self, key: &T) -> Result<(), Infallible> {
+        let mut text = String::new_in(self.alloc().clone());
+        key.show(&mut text);
+        self.key_last_wins(text);
         Ok(())
     }
 

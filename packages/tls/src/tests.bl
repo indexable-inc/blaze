@@ -2391,3 +2391,17 @@ fn quic_v1_retry_integrity_input_bounds() {
     assert!(compute_quic_retry_integrity_tag(&odcid, &packet[..packet.len() - 1]).is_some());
     assert_eq!(compute_quic_retry_integrity_tag(&odcid, &packet), None);
 }
+
+#[test]
+fn chacha20_poly1305_is_preferred_ahead_of_software_aes_gcm() {
+    for policy in [
+        TlsPolicy::PostQuantumRequired,
+        TlsPolicy::HybridPostQuantumPreferred,
+        TlsPolicy::ClassicalOnly,
+    ] {
+        let suites = crate::handshake::cipher_suites_for_policy(policy);
+        assert_eq!(suites.first(), Some(&CipherSuite::TlsChacha20Poly1305Sha256));
+        assert_eq!(suites.get(1), Some(&CipherSuite::TlsAes256GcmSha384));
+        assert_eq!(crate::server::server_suites_for_policy(policy), suites);
+    }
+}

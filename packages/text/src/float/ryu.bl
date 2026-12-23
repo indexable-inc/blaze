@@ -106,7 +106,7 @@ fn mul_shift(m: u64, mul: u128, j: i32) -> u64 {
     (((b0 >> 64) + b2) >> u32::from_ne_bytes((j - 64).to_ne_bytes())).truncate_to::<u64>()
 }
 
-fn table_index(i: i32) -> usize {
+pub(crate) fn table_index(i: i32) -> usize {
     idx(u32::from_ne_bytes(i.to_ne_bytes()))
 }
 
