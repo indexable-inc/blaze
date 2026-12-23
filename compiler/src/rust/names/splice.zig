@@ -6,7 +6,8 @@
 //! The new tokens and nodes go behind those of its file, so each place of the crate stays what it was. Closures
 //! and other definitions without a name have no more than their order, so the new ones take the old ones' numbers in
 //! that order. What is left over is gone, and what is more goes behind all others. The items in a body are all gone, and
-//! those of the new one are new: only the body can name them, and nothing that the index of impls has may be one.
+//! those of the new one are new: only the body can name them. Whoever has an index of impls renews it, for an impl in a
+//! body counts everywhere.
 //! All else is `error.NotSpliced`, and the crate, which can be half changed then, must not be used again.
 const std = @import("std");
 const ids = @import("../ids.zig");
@@ -17,6 +18,7 @@ const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const known = @import("../symbols.zig").known;
 const Attrs = @import("attrs.zig").Attrs;
+const gates = @import("gates.zig");
 const Crate = @import("crate.zig").Crate;
 const Text = @import("text.zig").Text;
 const Scratch = @import("../scratch.zig").Scratch;
@@ -43,24 +45,31 @@ pub const Splice = struct {
 
     /// The definition that this one of the new body is, or null for `Crate.add` to make one.
     pub fn next(s: *Splice, c: *Crate, r: defs.Row, m: Attrs) !?Def {
-        // What an attribute says of a definition is elsewhere too.
-        for (m.places) |at| if (c.ast(at.buffer).tag(at.node) != .doc) return error.NotSpliced;
+        for (m.places) |at| if (!plain(c, at)) return error.NotSpliced;
         const inside = r.parent.index >= s.fresh;
         switch (r.kind) {
             .closure, .anon_const, .opaque_type, .param_impl => {},
-            // A block with items.
-            .module => return if (r.name == .empty) null else error.NotSpliced,
+            // A block with items has no name.
+            .module => return if (inside or r.name == .empty) null else error.NotSpliced,
             .use, .static, .const_, .macro => return if (inside) null else error.NotSpliced,
+            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .assoc_type, .assoc_const => return if (inside) null else error.NotSpliced,
+            // Of two impls the later one is at fault, and a new function has no place among the others.
+            .impl => return if (inside and !s.whole) null else error.NotSpliced,
             .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else error.NotSpliced,
-            .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .assoc_type, .assoc_const, .field, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+            // The crate has lists of these, or names them outside.
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+        }
+        // A row that is taken keeps the attributes that it had. Those behind a new one are new too, for the order.
+        if (m.places.len != 0) {
+            s.first = s.nested.len;
+            return null;
         }
         while (s.first < s.nested.len and s.taken.isSet(s.first)) s.first += 1;
         for (s.nested[s.first..], s.first..) |d, i| {
-            if (s.taken.isSet(i)) continue;
+            if (s.taken.isSet(i) or c.attrs(d).len != 0) continue;
             const old = c.row(d);
             if (old.kind != r.kind or old.parent != r.parent or old.name != r.name) continue;
             // Only the body sees these, so `vis` is no more than the block around it, which can be a new one.
-            if (c.written.get(d.index) != null) return error.NotSpliced;
             s.taken.set(i);
             c.rows.set(d.index, r);
             try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
@@ -70,10 +79,24 @@ pub const Splice = struct {
     }
 };
 
-/// A function that stands in a file itself, and its braces there.
+/// Whether all that an attribute says of a definition is asked of the definition. Others also stand in a list of the
+/// crate, which only a new crate gets.
+fn plain(c: *const Crate, at: Place) bool {
+    const t = c.ast(at.buffer);
+    if (t.tag(at.node) == .doc) return true;
+    if (t.tag(at.node) != .attr) return false;
+    const path = t.as(.path, t.as(.attr, at.node).path);
+    if (path.segments.len != 1 or path.global != .no) return false;
+    const word = c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(path.segments)[0])));
+    inline for (.{ "allow", "warn", "deny", "forbid", "expect", "cfg", "doc", "inline", "cold", "must_use", "repr", "non_exhaustive" }) |name| if (word == known(name)) return true;
+    return false;
+}
+
+/// A function that stands in a file itself, and its braces there. Or an item without a definition, which its attributes
+/// left out: nobody reads what is in its braces, but it has to parse.
 const Body = struct { def: Def, node: tree.Index, open: u32, close: u32 };
 
-/// Those that are in no other one, by their place.
+/// By their place.
 fn bodies(a: A, c: *const Crate, b: ids.Buffer) ![]const Body {
     var out: std.ArrayList(Body) = .empty;
     const t = c.ast(b);
@@ -94,17 +117,32 @@ fn bodies(a: A, c: *const Crate, b: ids.Buffer) ![]const Body {
         if (v.tokens.tags[open] != .l_brace) continue;
         try out.append(a, .{ .def = d, .node = n, .open = open, .close = v.mate(open) });
     }
+    for (c.left.items) |p| if (p.buffer == b) {
+        var open = @backingInt(t.token(p.node));
+        switch (t.get(p.node)) {
+            .item_fn => |x| if (x.body == .none or t.tag(x.body) != .block) continue else {
+                open = @backingInt(t.token(x.body));
+            },
+            .item_mod => |x| if (x.inline_ != .inline_) continue,
+            .item_impl, .item_trait => {},
+            else => continue,
+        }
+        while (v.tokens.tags[open] != .l_brace) open += 1;
+        try out.append(a, .{ .def = .none, .node = p.node, .open = open, .close = v.mate(open) });
+    };
     std.mem.sort(Body, out.items, {}, struct {
         fn before(_: void, x: Body, y: Body) bool {
             return x.open < y.open;
         }
     }.before);
-    var kept: usize = 0;
-    for (out.items) |x| if (kept == 0 or x.open > out.items[kept - 1].close) {
-        out.items[kept] = x;
-        kept += 1;
-    };
-    return out.items[0..kept];
+    return out.items;
+}
+
+/// Those that are in no other one of the list.
+fn outer(a: A, list: []const Body) ![]const Body {
+    var out: std.ArrayList(Body) = .empty;
+    for (list) |x| if (out.items.len == 0 or x.open > out.items[out.items.len - 1].close) try out.append(a, x);
+    return out.items;
 }
 
 fn isDoc(tag: syntax.Tag) bool {
@@ -227,7 +265,7 @@ pub fn prepare(backing: A, c: *Crate, raw: *const std.StringHashMapUnmanaged(voi
         text.fixed = at.from != .file or text.bytes == null or (text.placed orelse return error.CrateFromImage).load(.monotonic) or raw.contains(text.file);
         if (text.fixed) continue;
         _ = arena.reset(.retain_capacity);
-        text.docs = docs(&at.tokens, text.bytes.?, try bodies(arena.allocator(), c, e.key_ptr.*));
+        text.docs = docs(&at.tokens, text.bytes.?, try outer(arena.allocator(), try bodies(arena.allocator(), c, e.key_ptr.*)));
     }
 }
 
@@ -239,9 +277,11 @@ const Edit = struct { of: Body, from: u32, to: u32, new: ?struct { slot: Slot, n
 /// What a buffer of the crate comes from now.
 pub const File = struct { buffer: ids.Buffer, src: Str };
 
-/// `program` are its crates, `written` is what stood in them, and `keep` lives as long as they are used.
-pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate, written: Written, changed: []const File) !Out {
-    if (c.lost) return error.NotSpliced;
+/// `program` are its crates, `written` is what stood in them, `macros` answers the calls of procedural macros, and `keep`
+/// lives as long as they are used.
+pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate, written: Written, macros: ?@import("proc.zig").Expander, changed: []const File) !Out {
+    // Where a macro remembers calls, those behind an edited one can get another answer.
+    if (c.lost or c.remembered) return error.NotSpliced;
     const top = scratch.mark();
     defer scratch.rewind(top);
     const a = scratch.allocator();
@@ -255,10 +295,16 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, .unspelled);
         const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
         var now: std.ArrayList(Body) = .empty;
-        const list = try bodies(a, c, file.buffer);
+        const all = try bodies(a, c, file.buffer);
+        const list = try outer(a, all);
         const now_text: Text = try .of(keep, text.file, file.src);
-        const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, try slots(a, c, file.buffer), &now));
+        const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, all, try slots(a, c, file.buffer), &now));
         if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return error.NotSpliced;
+        for (edits) |x| if (x.new == null and x.of.def == Def.none) {
+            const again = try @import("../syntax/parse.zig").parseFull(a, &new.tokens);
+            if (again.tree.errors.items.len != 0) return error.NotSpliced;
+            break;
+        };
         for (edits) |x| if (x.new) |f| {
             if (written.has(f.name)) return error.NotSpliced;
             try names.put(a, f.name, {});
@@ -275,9 +321,10 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     c.reader = .items;
     c.options.read = unread;
     c.options.queue = null;
-    c.options.expander = null;
+    c.options.expander = macros;
     c.options.lane = null;
     defer {
+        c.options.expander = null;
         c.work = undefined;
         c.table.a = undefined;
         c.table.noting = false;
@@ -286,6 +333,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     }
     const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
     const fresh = c.rows.len;
+    const read_before: gates.From = try .now(a, c);
     var functions: std.ArrayList(Def) = .empty;
     var nested: std.ArrayList(Def) = .empty;
     var added: std.ArrayList(Def) = .empty;
@@ -318,7 +366,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     for (changed, works) |file, w| {
         var start = w.start;
         for (w.edits) |x| {
-            if (x.new == null) {
+            if (x.new == null and x.of.def != Def.none) {
                 const old_ones = try replace(keep, a, c, file.buffer, x.of, start, file.src, &added);
                 for (old_ones.nested, 0..) |of, i| try (if (old_ones.taken.isSet(i)) &nested else &gone).append(keep, of);
                 try functions.append(keep, x.of.def);
@@ -337,10 +385,11 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         const kept = &c.buffers.items[@backingInt(file.buffer)].tokens;
         kept.* = try kept.keep(keep);
     }
+    if (c.options.libraries.len != 0) try gates.checkFrom(a, c, read_before);
     // A name that is nowhere is a fault as in a new crate. What leaves the crate open says so there.
     const faults = c.issues.items[before.faults..];
     for (faults) |f| if (f.code.state() != .wrong) return error.NotSpliced;
-    if (c.raw.items.len != 0 or c.lost or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
+    if (c.raw.items.len != 0 or c.lost or c.remembered or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
         return error.NotSpliced;
     return .{ .functions = functions.items, .nested = nested.items, .added = added.items, .gone = gone.items, .around = around.items };
 }
@@ -367,7 +416,7 @@ fn unread(_: A, _: Str) anyerror!Str {
 }
 
 /// Walks both files at once, over the bodies too. `now` gets those of the new file, and the new functions.
-fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, places: []const Slot, now: *std.ArrayList(Body)) ![]const Edit {
+fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, all: []const Body, places: []const Slot, now: *std.ArrayList(Body)) ![]const Edit {
     var out: std.ArrayList(Edit) = .empty;
     var i: u32 = 0;
     var j: u32 = 0;
@@ -409,7 +458,7 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, place
             const equal = close - j == x.close - i and for (i..x.close + 1, j..) |p, q| {
                 if (!if (apart and p == x.close) try alike(old, new, src, @intCast(p), @intCast(q)) else try same(old, new, src, @intCast(p), @intCast(q))) break false;
             } else true;
-            if (!equal) try out.append(a, .{ .of = x, .from = j, .to = close });
+            if (!equal) try out.appendSlice(a, try inner(a, old, new, src, x, j, all) orelse &.{.{ .of = x, .from = j, .to = close }});
             try now.append(a, .{ .def = x.def, .node = x.node, .open = j, .close = close });
             i = x.close;
             j = close;
@@ -419,6 +468,35 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, place
     }
     if (j != new.tokens.tags.len) return error.NotSpliced;
     return out.items;
+}
+
+/// The edited functions that the body `x`, which is at `from` now, declares, if nothing else in it changed. So the body
+/// itself can declare what an edited one cannot.
+fn inner(a: A, old: tt.View, new: tt.View, src: Str, x: Body, from: u32, all: []const Body) !?[]const Edit {
+    var out: std.ArrayList(Edit) = .empty;
+    var i = x.open + 1;
+    var j = from + 1;
+    var next = for (all, 0..) |f, k| {
+        if (f.open > x.open) break k;
+    } else return null;
+    while (i < x.close) : ({
+        i += 1;
+        j += 1;
+    }) {
+        while (next < all.len and all[next].open < i) next += 1;
+        const opens = next < all.len and all[next].open == i;
+        if (j >= new.mate(from) or !if (opens) try alike(old, new, src, i, j) else try same(old, new, src, i, j)) return null;
+        if (!opens) continue;
+        const f = all[next];
+        const close = new.mate(j);
+        const equal = close - j == f.close - i and for (i..f.close, j..) |p, q| {
+            if (!try same(old, new, src, @intCast(p), @intCast(q))) break false;
+        } else true;
+        if (!equal) try out.appendSlice(a, try inner(a, old, new, src, f, j, all) orelse &.{.{ .of = f, .from = j, .to = close }});
+        i = f.close;
+        j = close;
+    }
+    return if (j == new.mate(from) and out.items.len != 0) out.items else null;
 }
 
 /// `edits`, and the bodies around each `line!()` that says something else in the new file, with the tokens they had.
@@ -453,6 +531,13 @@ fn renumbered(a: A, c: *const Crate, b: ids.Buffer, new: tt.View, text: Text, li
             return x.of.open < y.of.open;
         }
     }.before);
+    // An edit in a body that says another line now is a part of it.
+    var kept: usize = 0;
+    for (out.items) |x| if (kept == 0 or x.of.open >= out.items[kept - 1].of.close) {
+        out.items[kept] = x;
+        kept += 1;
+    };
+    out.shrinkRetainingCapacity(kept);
     return out.items;
 }
 
@@ -641,10 +726,9 @@ fn within(a: A, c: *const Crate, d: Def, inside: bool, out: *std.ArrayList(Def))
             .closure, .anon_const, .opaque_type, .param_impl => try out.append(a, x),
             // The declaration was read before, but for one in the body.
             .param_type, .param_const, .param_lifetime => if (inside) try out.append(a, x),
-            .module => if (row.name == .empty) try out.append(a, x) else return error.NotSpliced,
-            .use, .static, .const_, .fn_, .macro => try out.append(a, x),
-            // The index has the impls, and what a type is for is in its attributes.
-            .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .assoc_type, .assoc_fn, .assoc_const, .field, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+            .module, .use, .static, .const_, .fn_, .macro => try out.append(a, x),
+            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .assoc_fn, .assoc_const => try out.append(a, x),
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
         }
         try within(a, c, x, inside or row.kind == .module, out);
     }

@@ -64,6 +64,8 @@ fn settle(w: *Walk) anyerror!void {
             try @import("builtin.zig").attributes(c, w);
             const items = w.replaced.items;
             w.replaced = .empty;
+            // The crate has a list of these.
+            if (items.len != 0 and c.splice != null) return error.NotSpliced;
             for (items) |x| try replaced.run(c, w, x);
         }
         if (w.calls.items.len == 0) {
@@ -72,7 +74,6 @@ fn settle(w: *Walk) anyerror!void {
             try @import("builtin/harness.zig").main(c, w);
             continue;
         }
-        if (c.splice != null) return error.NotSpliced;
         try w.batch();
     }
     for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
@@ -363,7 +364,10 @@ const Walk = struct {
         }
         var verdict: Verdict = .now;
         var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) orelse switch (verdict) {
-            .now => return c.inactive.put(c.a, p, {}),
+            .now => {
+                if (c.options.again) try c.left.append(c.a, p);
+                return c.inactive.put(c.a, p, {});
+            },
             .wait => |g| {
                 try w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
                 c.current.end += 1;
