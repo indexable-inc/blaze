@@ -3,7 +3,7 @@ status: plan
 summary: "A REPL session is one function that grows at its end, in one process that stays: every value lives on, a cell happens entirely or not at all, and each result has a name. What the front end, the host process and the compiler each do."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/rust/live_session.zig, compiler/src/rust/mono/cell.zig, compiler/src/rust/tests/live_session.zig, compiler/src/project/live_host.zig, compiler/src/project/live_client.zig]
+built: [compiler/src/project/live_session.zig, compiler/src/rust/mono/cell.zig, compiler/src/project/live_session_test.zig, compiler/src/project/live_host.zig, compiler/src/project/live_client.zig]
 ---
 # A session that stays alive
 
@@ -41,7 +41,7 @@ and the cell with the new type is refused.
 
 ## Today
 
-The [compiler API](../../../compiler/src/rust/live_session.zig) takes Rust 2024 statements and an optional final
+The [compiler API](../../../compiler/src/project/live_session.zig) takes Rust 2024 statements and an optional final
 expression. It checks the whole function on each call to `Session.add`. After checking, the
 [compiler](../../../compiler/src/rust/mono/cell.zig) removes earlier statements and the drops at session exit
 before it selects functions to compile. Slot addresses stay fixed. A conditional move leaves a flag in a slot
@@ -59,7 +59,7 @@ and gets no slot. New functions and local types get a new scope. Replacing an im
 a fresh type for later constructions. Existing values retain their original type. Field migration is still planned.
 
 The library writer targets Apple silicon on macOS. Compilation and the
-[entry tests](../../../compiler/src/rust/tests/live_session.zig) are pending. The command line still uses replay.
+[entry tests](../../../compiler/src/project/live_session_test.zig) are pending. The command line still uses replay.
 
 ## A cell happens entirely or not at all
 

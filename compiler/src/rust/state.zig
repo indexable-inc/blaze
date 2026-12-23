@@ -247,7 +247,6 @@ pub const Gap = error{
     GapMethodDispatch,
     GapMissingDestructor,
     GapMissingDestructorImpl,
-    GapModuleTarget,
     GapMutableLiteralPromotion,
     GapMutableMemberLoop,
     GapMutableWitnessPlace,
