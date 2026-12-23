@@ -37,6 +37,9 @@ pub const Writer = struct {
     // Rust places float bits in word-sized argument slots. The Wasm ABI
     // exposes the source type, including the 32-bit width of an f32.
     pub fn reinterpret(self: *Writer, from: ssa.IrType, to: ssa.IrType) !void {
+        // Rust reifies function items into word slots. Table indices and
+        // pointers already have that representation until checked narrowing.
+        if (try valueType(from) == try valueType(to)) return;
         if (from == .f32 and (to == .u32 or to == .u64)) {
             try self.byte(0xbc);
             if (to == .u64) try self.byte(0xad);
@@ -533,7 +536,8 @@ test "wasm function pointers share a private table across globals and virtual ca
     var b = try ssa.SsaBuilder.init(a, "invoke", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    const first = try b.callIndirect(try b.fnPtr(1), .u64, &.{try b.constU64(39)});
+    const reified = try b.reinterpret(try b.fnPtr(1), .u64);
+    const first = try b.callIndirect(reified, .u64, &.{try b.constU64(39)});
     const second = try b.callIndirect(try b.load64(try b.globalAddr(pointer), 0), .u64, &.{first});
     const entry = try b.strPtr(methods, 4);
     const shift = try b.constU64(32);

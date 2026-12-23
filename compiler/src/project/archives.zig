@@ -162,7 +162,7 @@ test "project.archives a bare name is found in the libraries that a program load
         const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
-        var image = try @import("../rust/mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        var image = try @import("../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
         const machine = &image.aarch64_macos;
         machine.libraries = case[0];
         const missing = try absent(a, machine.extern_syms.items, case[0]);
