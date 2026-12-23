@@ -1,7 +1,7 @@
 //! LEB128, the one implementation: what DWARF, `.eh_frame`, LSDAs, Mach-O's dyld opcodes and
 //! export tries, the wasm binary format and blaze's own cold columns write numbers as. Moved
 //! out of blaze-format (`leb`) so a leaf crate (blaze-code, blaze-export, blaze-kit, the git
-//! crates) can take it without blaze-format; `tools/homes.txt` names this crate the home.
+//! crates) can take it without blaze-format; `compiler/tools/dev/homes.txt` names this crate the home.
 //!
 //! A value is 7 bits a byte, least significant first, the top bit of every byte but the last
 //! set. Signed values are two's complement, the last byte's bit 6 their sign.

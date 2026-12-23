@@ -1,5 +1,5 @@
 //! Open-source IntelliJ New UI file icons (`packages/harness/harness-native-render/icons/files/`)
-//! and the two-tone macOS blue folder icon (`site/static/logos/folder.svg`), parsed directly
+//! and the two-tone macOS blue folder icon (`packages/site-web/static/logos/folder.svg`), parsed directly
 //! from SVG and rasterized on demand at native Retina resolution into an RGBA8 Metal icon atlas.
 //!
 //! Two halves: the SVG reader ([`parse_svg`], [`icon_name_for_file`]) is sans-IO logic on

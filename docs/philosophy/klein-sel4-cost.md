@@ -18,7 +18,7 @@ small change that broke central invariants took a year. The paper also lists wha
 compiler, the assembly, the hardware and the boot code.
 
 Blaze wants [proofs beside the code](../plan/design/formal-verification.md) and a gate that names
-every [theorem and what it rests on](../../tools/lean/theorems.json).
+every [theorem and what it rests on](../../packages/proofs/theorems.json).
 
 The kernel was designed around the proof, and deep changes stayed costly. Blaze changes every day,
 so it proves small state machines and leaves the rest to types, model checking and tests. It bets

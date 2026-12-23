@@ -1,7 +1,7 @@
 //! Pure safe `#![no_std]` client state machine over `blaze-ecs` (`World`, `Parent` hierarchy,
 //! `using alloc: Alloc<'a>`).
 //!
-//! Emits minimal JSON DOM patch arrays so `site/static/blaze_shim.js` stays under ~110 lines
+//! Emits minimal JSON DOM patch arrays so `packages/site-web/static/blaze_shim.js` stays under ~110 lines
 //! with zero business logic, zero TS, and zero frameworks.
 
 #![forbid(unsafe_code)]
@@ -17,7 +17,7 @@ const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
 const INSTALL_WIN: &str = "irm https://ix.dev/blaze/install.ps1 | iex";
 const SCALE_MS: u64 = 22_810;
 
-/// Event opcodes sent across the WASM C-ABI boundary from `site/static/blaze_shim.js`.
+/// Event opcodes sent across the WASM C-ABI boundary from `packages/site-web/static/blaze_shim.js`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
     SelectOs = 1,

@@ -9,7 +9,7 @@ built: [tools/lean/Blaze/Mir]
 
 ## Today
 
-The [Lean model](../../../tools/lean/Blaze/Mir) states properties of
+The [Lean model](../../../packages/proofs/Blaze/Mir) states properties of
 its own definitions. Applying a theorem to a program requires a checked
 connection to that program. A proof about a frozen model alone cannot
 establish that the implementation still matches it.
@@ -55,7 +55,7 @@ code generation and linking remain trusted until separately checked.
   Include rename before data reaches disk, partial flush failures and
   dirty mapped pages. Replay simulated traces against a real kernel to
   catch mistakes shared by proof and simulator.
-- For derivatives, generate executable and [Lean rules](../../../tools/lean/analysis)
+- For derivatives, generate executable and [Lean rules](../../../packages/proofs/analysis)
   together and compare against dual-number evaluation. Test minimum
   signed exponents where subtracting one can wrap. A theorem over the
   reals leaves floating-point rounding, graph rewrites and lowering open.

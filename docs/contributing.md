@@ -23,7 +23,6 @@ the [simulation guide](../.agents/skills/bstd/SKILL.md#simulation-tests).
 - In `compiler/`, run `zig build check` and `zig build test -Dfilter=TOPIC`. Before submitting,
   run `zig build quick`. Run `zig build test` for the full suite.
 - For a package, run `blaze check .` from the root and `blaze test DIR` for the changed package.
-  Compare failures with [known failures](../tools/harness/known-failures.toml). Remove a row
   when its test passes. A new row needs an owner and a cause.
 - For docs, follow the [writing guide](../.agents/skills/writing/SKILL.md).
 

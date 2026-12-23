@@ -1,5 +1,5 @@
 //! A workspace's `Cargo.toml`s and its `Cargo.lock` read sans-IO, over text on blaze-own, as the
-//! pinned nightly's cargo (`tools/pins/toolchain`) reads them, so that blaze knows a workspace without
+//! pinned nightly's cargo (`packages/pins/data/toolchain`) reads them, so that blaze knows a workspace without
 //! running cargo: its packages, targets, dependencies, features and profiles, and the locked
 //! graph.
 //!

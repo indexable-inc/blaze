@@ -4,7 +4,7 @@ const darwin = @import("builtin").os.tag.isDarwin();
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
 /// Source nests deep and each stage recurses over it, see rust/nesting.zig. Only touched pages cost memory.
-/// build.zig and tools/dev/fast.zig give a program's first thread the same.
+/// build.zig and compiler/tools/dev/fast.zig give a program's first thread the same.
 pub const stack_bytes = 256 * 1024 * 1024;
 pub const DEFAULT_ARENA_BYTES: usize = 4 * 1024 * 1024;
 

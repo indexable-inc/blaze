@@ -1,6 +1,6 @@
 //! Pure Blaze HTML renderer for `/` (`index.html`) and `/charter` (`charter.html`).
 //!
-//! Replaces `site/gen/home.ts` and `site/gen/film.ts` cleanly using `SiteWorld` (`blaze-ecs`)
+//! Replaces `packages/site-web/gen/home.ts` and `packages/site-web/gen/film.ts` cleanly using `SiteWorld` (`blaze-ecs`)
 //! and typed HTML builders.
 
 use blaze_own::text::format_into;

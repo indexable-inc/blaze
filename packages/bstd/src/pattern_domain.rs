@@ -61,7 +61,7 @@ impl core::error::Error for DomainParseError {}
 /// First-class extensible domain pattern trait powering Blaze's refinement subtyping
 /// (`T is Domain(A) <: T is Domain(B)`), dead/shadowed arm detection, and exhaustive `match`.
 ///
-/// # Canonical Trait Laws (enforced by `blaze-verify::laws` & `tools/lean/BlazeLir/LawfulTraits.lean`)
+/// # Canonical Trait Laws (enforced by `blaze-verify::laws` & `packages/proofs/BlazeLir/LawfulTraits.lean`)
 /// 1. **`subset_sound`:** `is_subset(a, b) && matches(a, x) ==> matches(b, x)` for all `a, b, x`.
 /// 2. **`exhaustive_sound`:**
 ///    - `missing_witness(u, covered).is_none() && matches(u, x) ==> exists i. matches(covered[i], x)`
