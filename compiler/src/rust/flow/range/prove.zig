@@ -47,6 +47,12 @@ const Step = struct {
         }
     };
 };
+pub const Observations = struct {
+    const Origin = @FieldType(g.BlockInfo, "origin");
+    const Interval = struct { at: Origin, lo: i128, hi: i128 };
+    ranges: std.ArrayList(Interval) = .empty,
+};
+
 const State = struct { cells: []Id, facts: terms.Facts };
 
 pub fn primRange(p: ty.Prim) ?struct { lo: i130, hi: i130 } {
@@ -988,7 +994,8 @@ fn operation(message: @FieldType(@FieldType(g.Terminator, "assert"), "message"))
 
 /// `strict` tells which sources follow the rules of the blaze edition. With
 /// `panics` the function may panic, so what is not proved keeps its check.
-pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool) !Result {
+pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool, observations: ?*Observations) !Result {
+    _ = observations;
     for (b.blocks) |block| {
         if (block.terminator == .assert) break;
     } else return .{ .body = b.* };

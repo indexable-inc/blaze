@@ -20,8 +20,10 @@ pub fn proves(q: anytype, owner: ids.Def, edition: ids.Edition) bool {
     return edition.isBlaze() and (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn);
 }
 
+pub const Observations = range.Observations;
+
 /// The graph without the checks that cannot fail, or the first that may.
-pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body) !range.Result {
+pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body, observations: ?*Observations) !range.Result {
     if (comptime !written.known(@TypeOf(q))) return .{ .body = b.* };
     if (!proves(q, owner, edition)) return .{ .body = b.* };
     const Source = struct {
@@ -32,5 +34,5 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         }
     };
     const contract = try effects.contract(q, owner, false);
-    return range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
+    return range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations);
 }
