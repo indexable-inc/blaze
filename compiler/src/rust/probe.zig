@@ -11,7 +11,7 @@ const flow = @import("flow/mod.zig");
 const check = @import("check.zig");
 const data = @import("items/data.zig");
 const tree = @import("syntax/tree.zig");
-const system = @import("../fast/system_libraries.zig");
+const system_libraries = @import("../fast/system_libraries.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const release = @import("names/cfg.zig").release ++ "-nightly";
@@ -112,7 +112,7 @@ const Options = struct {
     assembles: bool = true,
     flags: std.ArrayList(S) = .empty,
     /// The rows of the libraries that a program is linked with.
-    linked: std.ArrayList(*const system.Library) = .empty,
+    linked: std.ArrayList(*const system_libraries.Library) = .empty,
     /// One that this target does not have.
     absent: ?S = null,
 };
@@ -155,7 +155,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             if (arg.len == 2) i += 1;
             if (i == args.len) return error.MissingProbeOptionValue;
             const value = if (arg.len == 2) args[i] else arg[2..];
-            const l = system.linked(std.mem.cutPrefix(u8, value, "dylib=") orelse value) orelse return error.UnansweredProbeLibrary;
+            const l = system_libraries.linked(std.mem.cutPrefix(u8, value, "dylib=") orelse value) orelse return error.UnansweredProbeLibrary;
             // The rows are of Linux, and no confined script sees what somebody installed on another system.
             if (std.mem.endsWith(u8, ctx.target, "-linux-gnu")) try opts.linked.append(a, l) else opts.absent = l.link;
             continue;
