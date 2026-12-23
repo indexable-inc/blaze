@@ -45,6 +45,27 @@ const Region = struct {
 };
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
+/// Lowering must enter the same children that resolution creates.
+pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+    const t = c.ast(callee.buffer);
+    var n = callee.node;
+    while (t.tag(n) == .expr_paren) n = t.as(.expr_paren, n).value;
+    if (t.tag(n) != .expr_path) return null;
+    const resolved = c.path(.{ .buffer = callee.buffer, .node = t.as(.expr_path, n).path }) orelse return null;
+    if (resolved.unresolved != 0 or resolved.res != .def) return null;
+    const target = resolved.res.def;
+    const kind = c.column(target, .kind);
+    if (kind != .fn_ and kind != .assoc_fn) return null;
+    const p = c.column(target, .place);
+    const tr = c.home(target).ast(p.buffer);
+    if (tr.tag(p.node) != .item_fn or !tr.as(.item_fn, p.node).flags.code_params) return null;
+    return target;
+}
+
+pub fn quotes(c: *const Crate, target: ids.Def, i: usize) bool {
+    return @import("modes.zig").codeParam(c.home(target), c.column(target, .place), i);
+}
+
 pub const Walk = struct {
     a: A,
     c: *Crate,
@@ -61,6 +82,7 @@ pub const Walk = struct {
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
     barrier: u32 = 0,
+    code_barrier: ?u32 = null,
     /// How many constants inside the body are around this place.
     constants: u32 = 0,
     /// In the type of a constant parameter, which names no other parameter.
@@ -598,6 +620,17 @@ pub const Walk = struct {
     fn many(w: *Walk, list: tree.List) anyerror!void {
         for (0..list.len) |i| try w.visit(w.ast().list(list)[i]);
     }
+    fn codeArgument(w: *Walk, arg: Index) anyerror!void {
+        const outer = w.enclosing;
+        defer w.enclosing = outer;
+        w.enclosing = try w.nested(arg, .closure);
+        const saved = w.code_barrier;
+        defer w.code_barrier = saved;
+        w.barrier += 1;
+        defer w.barrier -= 1;
+        w.code_barrier = w.barrier;
+        try w.visit(arg);
+    }
     fn visit(w: *Walk, n: Index) anyerror!void {
         try w.walk(n, false);
     }
@@ -616,6 +649,8 @@ pub const Walk = struct {
         const depth = w.depth;
         defer w.depth = depth;
         const node = t.get(n);
+        if (w.code_barrier == w.barrier and (node == .expr_try or node == .expr_return or node == .expr_break or node == .expr_continue))
+            return w.c.fault(w.at, .syntax, "move ?, return, break or continue before the call and pass the resulting value to the code parameter");
         const outer = w.enclosing;
         defer w.enclosing = outer;
         const barrier = w.barrier;
@@ -902,6 +937,15 @@ pub const Walk = struct {
             },
             .expr_call => |p| {
                 try w.visit(p.callee);
+                if (codeTarget(w.c, .{ .buffer = w.at.buffer, .node = p.callee })) |target| {
+                    var pos: usize = 0;
+                    for (0..p.args.len) |i| {
+                        const arg = w.ast().list(p.args)[i];
+                        if (quotes(w.c, target, pos)) try w.codeArgument(arg) else try w.visit(arg);
+                        if (w.c.active(.{ .buffer = w.at.buffer, .node = arg })) pos += 1;
+                    }
+                    return;
+                }
                 var buf: [16]u8 = undefined;
                 const legacy = try @import("legacy.zig").of(w.c, .{ .buffer = w.at.buffer, .node = p.callee }, &buf) orelse return w.many(p.args);
                 for (0..p.args.len) |i| {
@@ -1208,7 +1252,12 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
         }
     };
     const Case = struct { source: Str, edition: ids.Edition = .blaze2027, fault: ?d.Code = null, missing: ?Str = null };
+    const run = "fn run(code test: fn() -> bool) -> bool { test() } ";
     for ([_]Case{
+        .{ .source = run ++ "fn f() { run(return true); }", .fault = .syntax },
+        .{ .source = run ++ "fn f() { loop { run(break); } }", .fault = .syntax },
+        .{ .source = run ++ "fn f(v: bool) { run(v?); }", .fault = .syntax },
+        .{ .source = run ++ "fn f() { run((|| return true)()); }" },
         .{ .source = "struct S(u8); fn f(x: S) { if x is S(n) && n > 0 && n < 9 { n; } while x is S(m) && m > 0 { m; } match x { _ if x is S(k) && k > 0 => k, _ => 0 }; }" },
         .{ .source = "fn f(x: u8) { let b = x is n; n; }", .fault = .unresolved_path, .missing = "n" },
         .{ .source = "fn f(x: u8) { if x is n {} else { n; } }", .fault = .unresolved_path, .missing = "n" },

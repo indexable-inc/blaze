@@ -668,6 +668,29 @@ fn Builder(comptime Names: type) type {
                 try b.capabilities.append(b.a, .{ .call = e, .value = try b.push(i, .{ .local = l }), .scope = s.depth });
             return e;
         }
+        fn codeClosure(b: *B, arg: I) Error!E {
+            const def = try b.child(arg);
+            const saved = b.enter(def);
+            defer b.scope = saved;
+            const body = try b.expr(arg);
+            return b.push(arg, try sugar.store(b, .{ .def = def, .params = &.{}, .ret = .none, .body = body, .by_move = false, .kind = .closure }));
+        }
+        fn callArguments(b: *B, i: I, x: @FieldType(t.Node, "expr_call"), callee: E) Error!h.Range(E) {
+            const mode = b.callMode(i, callee);
+            if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
+                const late = @import("../../names/late.zig");
+                if (late.codeTarget(b.names, b.placeOf(x.callee))) |target| {
+                    const nodes = try b.active(x.args);
+                    const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
+                    for (nodes, 0..) |arg, pos| {
+                        const value = if (late.quotes(b.names, target, pos)) try b.codeClosure(arg) else try b.passed(arg, mode, false);
+                        b.words.items[start + pos] = @backingInt(value);
+                    }
+                    return .{ .start = start, .len = @intCast(nodes.len) };
+                }
+            }
+            return b.sequence(E, x.args, mode);
+        }
         /// `f(v, 0)` where the callee's crate says that the 0 is `f::<0>(v)`.
         fn legacyCall(b: *B, i: I, x: @FieldType(t.Node, "expr_call")) Error!?E {
             var buf: [16]u8 = undefined;
@@ -760,7 +783,7 @@ fn Builder(comptime Names: type) type {
                 .expr_call => |x| {
                     if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
                     const callee = try b.expr(x.callee);
-                    return b.call(i, .{ .call = .{ .callee = callee, .args = try b.sequence(E, x.args, b.callMode(i, callee)) } });
+                    return b.call(i, .{ .call = .{ .callee = callee, .args = try b.callArguments(i, x, callee) } });
                 },
                 .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, b.implicitMode(i)) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },

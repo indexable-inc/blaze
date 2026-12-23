@@ -52,6 +52,21 @@ fn use(b: *const h.Body, e: h.Expr, through: bool) !h.Local {
     return value.local;
 }
 
+test "rust.body only a code argument becomes a zero parameter closure" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const b = try fixture(arena.allocator(), .blaze2027,
+        \\fn run(tag: u8, code test: fn() -> bool) -> bool { test() }
+        \\fn example(n: u8) { run(n, n > 1) }
+    );
+    const args = b.list(tail(&b).call.args);
+    const n = try use(&b, args[0], false);
+    const code = node(&b, args[1]).closure;
+    try t.expectEqual(0, code.params.len);
+    try t.expect(!code.by_move);
+    try t.expectEqual(n, try use(&b, node(&b, code.body).binary.lhs, false));
+}
+
 test "rust.body modes through names in assignment, borrow, macro, format and closure" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
