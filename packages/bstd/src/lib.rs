@@ -170,7 +170,7 @@ extern crate alloc;
 
 pub mod actors;
 pub mod alloc_stacks;
-pub mod archive;
+pub use blaze_archive as archive;
 pub mod args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
 pub mod ansi;
@@ -180,7 +180,7 @@ pub mod audio;
 pub mod autodiff;
 /// Zero-alloc `const fn` multi-pattern automaton compiler (equivalence-class Glushkov `ByteDfa`
 /// and Tarjan-Yao comb-compressed Aho-Corasick `TokenDfa`, L1-resident).
-pub mod automaton;
+pub use blaze_automaton as automaton;
 /// Driving other applications: `Automation`, narrowed to one.
 pub mod automation;
 /// An object store beneath a directory: `Blobs`, bytes under the BLAKE3 of what they are.
@@ -205,15 +205,11 @@ pub mod cache;
 /// printing (`cad-print`), garment cloth physics (`cad-cloth`), PBR rendering, and GLB/STL/SVG export.
 #[cfg(feature = "cad")]
 pub mod cad;
-#[expect(
-    unsafe_code,
-    reason = "a token cell's two views of its value and its `Sync`, each with its SAFETY"
-)]
-pub mod cell;
+pub use blaze_cell as cell;
 /// Declarative sans-IO CLI argument parser, subcommand router, and ANSI-styled `--help` formatter.
 pub mod cli;
 /// IPv4/IPv6 CIDR subnet arithmetic, SSRF global-routability classifiers, and binary-trie LPM (`PrefixMap`).
-pub mod cidr;
+pub use blaze_cidr as cidr;
 pub mod clock;
 /// Turning data into instructions: `Code`, executable memory and native modules.
 pub mod code;
@@ -222,12 +218,12 @@ pub mod cookie;
 /// Zero-cost CPU ISA capability proofs (`Neon`) and safe register SIMD primitives.
 pub mod cpu;
 /// Strict, bounded, zero-dependency RFC 4180 CSV / TSV reader and writer.
-pub mod csv;
+pub use blaze_csv as csv;
 /// Authenticated encryption (ChaCha20-Poly1305 RFC 8439), key derivation (HKDF-SHA256 RFC 5869,
 /// PBKDF2-HMAC-SHA256 RFC 2898), and strict Ed25519 verification (`blaze-ed25519`).
 pub mod crypto;
 /// Standard 5-field cron schedule parser and next-occurrence iterator over [`time::DateTime`].
-pub mod cron;
+pub use blaze_cron as cron;
 pub mod cx;
 /// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
 /// `Clipboard`, `Notify`.
@@ -240,11 +236,11 @@ pub mod digest;
 /// The simulated disk's ledger: what file calls paid, and which names a crash may undo.
 pub mod disk;
 /// Sans-IO RFC 1035/3596/2782 DNS wire message encoder and loop-safe decoder.
-pub mod dns;
+pub use blaze_dns as dns;
 /// Strict, bounded, sans-IO `.env` file parser, variable interpolator, and formatter.
-pub mod dotenv;
+pub use blaze_dotenv as dotenv;
 pub mod entry;
-pub mod enum_int;
+pub use blaze_enum_int as enum_int;
 pub mod env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
 /// `ignored(err, why)`, the one counted sink.
@@ -267,7 +263,7 @@ pub use assert::assert;
 pub use blaze_text::{Parts, Text};
 pub use out::{eprint, panic, print, todo, unreachable};
 /// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
-pub mod frame;
+pub use blaze_frame as frame;
 pub mod fs;
 /// Zero-cost Iris/Coq-proved branded token cells (`GhostToken`, `GhostCell`; `blaze-own`).
 pub use blaze_own::ghost;
@@ -298,10 +294,10 @@ pub mod input;
 pub mod io;
 /// Exact-length lockstep slice iterators (`try_zip_exact`, `zip_exact`, `ZipExact`, `LengthMismatch`):
 /// single upfront length check, zero per-element bounds checks, zero silent truncation.
-pub mod iter;
+pub use blaze_iter as iter;
 /// RFC 7519 JWT and RFC 7515 JWS (`HS256` & `EdDSA`) signing and verification with explicit clock.
 pub mod jwt;
-pub mod keyof;
+pub use blaze_keyof as keyof;
 /// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.
 pub mod keys;
 /// A key-value store beneath a directory: `Kv`, by typed `Key`.
@@ -310,7 +306,7 @@ pub mod kv;
 /// beneath a directory.
 pub mod local;
 /// The locale: time zone, language and formats, as plain data.
-pub mod locale;
+pub use blaze_locale as locale;
 /// Bounded LZ4 Raw Block and LZ4 Frame v1.6.4 compression and decompression (`XXH32` checksums).
 pub mod lz4;
 /// Sans-IO state-machine and one-shot algebraic effect ABI (`Machine`, `Request`, `Waiting`,
@@ -324,7 +320,7 @@ pub mod memo;
 /// `OwnedMarker` / `StableBacking` traits, and movable `Pin`-free `SelfCell` / `RelPtr` helpers.
 pub mod module_region;
 /// Typed names: a key's, a device's, a module's, an application's.
-pub mod name;
+pub use blaze_name as name;
 pub mod namespace;
 mod narrow;
 pub mod net;
@@ -334,7 +330,7 @@ pub mod network;
 pub mod opener;
 /// Scoped behavioral ordering & hashing strategies (`OrdStrategy`, `EqStrategy`, `HashStrategy`,
 /// `NaturalOrd`, `ReverseOrd`, `AsciiCaseInsensitiveOrd`, `WeightedOrd`, `StrategyMap`, `StrategySet`).
-pub mod order;
+pub use blaze_order as order;
 /// RFC 4226 HOTP, RFC 6238 TOTP (`otpauth://`), RFC 4648 & Crockford Base32, and RFC 7468 PEM armor.
 pub mod otp;
 pub use crate::otp::{base32, pem};
@@ -355,13 +351,13 @@ pub use blaze_own::pod;
               impls of the `unsafe` property traits, and `Shares`' one pointer, each with its SAFETY"
 )]
 pub mod own;
-pub mod ownership;
+pub use blaze_ownership as ownership;
 pub mod path;
 // `main`'s parameters as grants, and the run spec that grants them.
 pub mod grant;
 pub mod spec;
 // The hosted world: the wire, the program's side, the host's.
-pub mod wire;
+pub use blaze_wire as wire;
 #[expect(
     unsafe_code,
     reason = "copies into and out of the host's exchange and calls through its table, each with its SAFETY"
@@ -401,11 +397,11 @@ pub mod program;
 pub mod quic;
 /// RFC 3986 percent-encoding, WHATWG `application/x-www-form-urlencoded` query strings, and sans-IO
 /// RFC 7578 `multipart/form-data` parsing and formatting.
-pub mod query;
+pub use blaze_query as query;
 /// Linear-time Thompson NFA / PikeVM regular expression engine with bounded step budgets.
 pub use blaze_regex as regex;
 /// Sans-IO explicit-clock rate limiters (`Gcra`, `TokenBucket`), `CircuitBreaker`, and jittered `Backoff`.
-pub mod rate;
+pub use blaze_rate as rate;
 /// Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
 pub mod replay_trace;
 /// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
@@ -423,7 +419,7 @@ pub(crate) mod rt;
 /// Whom TLS trusts: `Roots`, a set of trust anchors.
 pub mod roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
-pub mod router;
+pub use blaze_router as router;
 /// Checked numbers, relative source spans, slice operations, deterministic map traversal,
 /// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
 pub mod safety;
@@ -443,7 +439,7 @@ pub mod streams;
 /// Everyday text transformations: case conversions, Unicode `slugify_in`, `natural_cmp`, `dedent_in`/`indent_in`, and ANSI/CJK `truncate_width_in`.
 pub mod strx;
 /// Sans-IO W3C Server-Sent Events (SSE) streaming parser and event formatter.
-pub mod sse;
+pub use blaze_sse as sse;
 pub mod sync;
 mod logical_table;
 mod soa_reflect;
@@ -455,7 +451,7 @@ pub mod task;
 // exit (D178): spans, distributions, effects by kind, the pool, the longest chain.
 pub mod telemetry;
 /// Bounded, iterative (zero-recursion) Mustache-style template engine over `blaze_data::Value`.
-pub mod template;
+pub use blaze_template as template;
 /// The terminal as a device: `Term`, its size, raw mode, styled text and keys.
 pub mod term;
 /// What `bstd::test::assert_eq!` / `assert_ne!` expand to call (both sides printed by
@@ -467,14 +463,14 @@ pub mod test_asserts;
 #[doc(hidden)]
 pub mod test_kit;
 /// Civil calendar dates, Unix epoch conversions, strict RFC 3339 parsing/formatting, and human durations.
-pub mod time;
+pub use blaze_time as time;
 pub mod trace;
 /// The rustc debug build's check that a must-finish value was finished, not dropped.
 pub(crate) mod unfinished;
 #[cfg(feature = "video")]
 pub mod video;
 /// Addresses as types: `Scheme`, `Origin`, `Url`.
-pub mod url;
+pub use blaze_url as url;
 /// Who is running: `User`, its name, ids and home directory.
 pub mod user;
 /// RFC 9562 UUIDs (v4 random, v7 Unix-millisecond time-ordered, deterministic v8 via BLAKE3)
@@ -484,17 +480,17 @@ pub mod uuid;
 /// `OsFs`, `ReadOnlyFs`, `SubtreeFs`, `OverlayFs`, `MemFs`).
 pub mod vfs;
 /// Typed filesystem watch request facade (`WatchDirReq`, `NextChangeReq`, `UnwatchReq`, `WatchHandle`).
-pub mod watch;
+pub use blaze_watch as watch;
 /// The program's windows: `Window`, a surface's size and its events.
 pub mod window;
 /// Sans-IO RFC 6455 WebSocket handshake (`accept_key`) and frame encoder/decoder.
-pub mod ws;
+pub use blaze_ws as ws;
 /// Bounded, iterative, XXE-proof XML 1.0 pull parser and canonical writer.
 pub mod xml;
 /// Strict, bounded, non-recursive YAML 1.2 Core Schema parser and emitter over `blaze_data::Value`.
-pub mod yaml;
+pub use blaze_yaml as yaml;
 /// Bounded, traversal-safe Store/Deflate ZIP archive reader and writer over [`compress`] and [`digest::Crc32`].
-pub mod zip;
+pub use blaze_zip as zip;
 /// Pure `#![no_std]` RFC 8878 Zstandard compression and decompression (`XXH64` checksums).
 pub use blaze_zstd as zstd;
 /// Pure `#![no_std]` bzip2 decoding: a sans-IO, bounded streaming decoder (decode only).
@@ -787,7 +783,7 @@ pub mod id {
 
 /// Explicit zero-cost newtypes, affine spaces (`ByteOffset` vs `ByteLen` + `ByteSpan`,
 /// `TextOffset` vs `TextLen` + `TextSpan`), [`newtype::Alignment`], [`newtype::Port`] and `newtype!`.
-pub mod newtype;
+pub use blaze_newtype as newtype;
 
 /// Nodes with checked, removable links and insertion-order traversal.
 pub use blaze_pool as pool;

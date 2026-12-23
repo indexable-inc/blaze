@@ -45,7 +45,7 @@ fn makes(s: anytype, e: h.Expr) usize {
 pub fn named(s: anytype, e: h.Expr) bool {
     const i = @backingInt(e);
     return switch (s.h.exprs[i]) {
-        .local, .field, .downcast, .index => true,
+        .local, .field, .member, .downcast, .index => true,
         .path => s.t.resolution[i] == .local or static(s, e) != null,
         .unary => |v| v.op == .deref,
         else => false,

@@ -85,7 +85,7 @@ Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 ## In GitHub Actions
 
 ```yaml
-- uses: indexable-inc/blaze@main
+- uses: indexable-inc/setup-blaze@v1
 - run: blaze test
 ```
 

@@ -8,7 +8,7 @@ const ROCK: u8 = b'@';
 const REWARD: i64 = 5;
 
 #[blaze::module]
-pub fn step(world: &mut World, input: Input) / {alloc, panic, diverge, unbounded} {
+pub fn step(world: &mut World, input: Input) {
     simulate(mut world, input);
 }
 
@@ -24,7 +24,7 @@ fn simulate(world: &mut World, input: Input) {
 
 fn advance(w: &mut World, input: Input) {
     let dx = SPEED.saturating_mul(input.steer as i32);
-    w.ship = w.ship.saturating_add(dx).clamp(1, WIDTH as i32 - 2);
+    w.ship = w.ship.saturating_add(dx).max(1).min(WIDTH as i32 - 2);
     for i in 0..SLOTS {
         if w.life[i] > 0 {
             w.life[i] = w.life[i].saturating_sub(1);

@@ -331,7 +331,9 @@ blaze-bstd-convert = { path = "packages/bstd-convert" }
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
 blaze-algebra = { path = "packages/algebra" }
 blaze-alloc-count = { path = "packages/alloc-count" }
+blaze-archive = { path = "packages/archive" }
 blaze-arrow-ipc = { path = "packages/arrow-ipc" }
+blaze-automaton = { path = "packages/automaton" }
 blaze-base64 = { path = "packages/base64" }
 blaze-bitflags = { path = "packages/bitflags" }
 blaze-blake3 = { path = "packages/blake3" }
@@ -347,22 +349,30 @@ blaze-cad-picture = { path = "packages/cad-picture" }
 blaze-cad-poly = { path = "packages/cad-poly" }
 blaze-cad-print = { path = "packages/cad-print" }
 blaze-cbor = { path = "packages/cbor" }
+blaze-cell = { path = "packages/cell" }
 blaze-cert = { path = "packages/cert" }
 blaze-check = { path = "packages/check" }
+blaze-cidr = { path = "packages/cidr" }
 blaze-cli-spec = { path = "packages/cli-spec" }
 blaze-columns = { path = "packages/columns" }
 blaze-comptime = { path = "packages/comptime", features = ["protocol"] }
 blaze-cond = { path = "packages/cond" }
 blaze-core = { path = "packages/core" }
+blaze-cron = { path = "packages/cron" }
+blaze-csv = { path = "packages/csv" }
 blaze-data = { path = "packages/data" }
 blaze-db = { path = "packages/db" }
 blaze-deflate = { path = "packages/deflate" }
+blaze-dns = { path = "packages/dns" }
+blaze-dotenv = { path = "packages/dotenv" }
 blaze-ecs = { path = "packages/ecs" }
 blaze-ecs-explorer = { path = "packages/ecs-explorer" }
 blaze-ed25519 = { path = "packages/ed25519" }
+blaze-enum_int = { path = "packages/enum_int" }
 blaze-fixed = { path = "packages/fixed" }
 blaze-format = { path = "packages/format" }
 blaze-format-core = { path = "packages/format-core" }
+blaze-frame = { path = "packages/frame" }
 blaze-frost = { path = "packages/frost" }
 blaze-git = { path = "packages/git" }
 blaze-git-fetch = { path = "packages/git-fetch", features = ["fetch"] }
@@ -377,12 +387,15 @@ blaze-http = { path = "packages/http", default-features = false }
 blaze-hw-probe = { path = "packages/hw-probe" }
 blaze-ids = { path = "packages/ids", features = ["data", "roots", "radix", "rng", "meter"] }
 blaze-int = { path = "packages/int" }
+blaze-iter = { path = "packages/iter" }
 blaze-js = { path = "packages/js" }
 blaze-json = { path = "packages/json" }
+blaze-keyof = { path = "packages/keyof" }
 blaze-kit = { path = "packages/kit" }
 blaze-leb128 = { path = "packages/leb128" }
 blaze-lex = { path = "packages/lex" }
 blaze-lir = { path = "packages/lir" }
+blaze-locale = { path = "packages/locale" }
 blaze-lock = { path = "packages/lock" }
 blaze-machine = { path = "packages/machine" }
 blaze-manifest = { path = "packages/manifest" }
@@ -390,7 +403,11 @@ blaze-math = { path = "packages/math" }
 blaze-mem = { path = "packages/mem" }
 blaze-memchr = { path = "packages/memchr" }
 blaze-meter = { path = "packages/meter" }
+blaze-name = { path = "packages/name" }
+blaze-newtype = { path = "packages/newtype" }
+blaze-order = { path = "packages/order" }
 blaze-own = { path = "packages/own" }
+blaze-ownership = { path = "packages/ownership" }
 blaze-paths = { path = "packages/paths" }
 blaze-pbr = { path = "packages/pbr" }
 blaze-phf = { path = "packages/phf", version = "0.0.0" }
@@ -398,14 +415,17 @@ blaze-pins = { path = "packages/pins" }
 blaze-pool = { path = "packages/pool" }
 blaze-portable-pgo = { path = "packages/portable-pgo" }
 blaze-pqc = { path = "packages/pqc" }
+blaze-query = { path = "packages/query" }
 blaze-queue = { path = "packages/queue" }
 blaze-quic = { path = "packages/quic" }
 blaze-radix = { path = "packages/radix" }
+blaze-rate = { path = "packages/rate" }
 blaze-reclaim = { path = "packages/reclaim" }
 blaze-regex = { path = "packages/regex" }
 blaze-report = { path = "packages/report" }
 blaze-rng = { path = "packages/rng" }
 blaze-roots = { path = "packages/roots" }
+blaze-router = { path = "packages/router" }
 blaze-script = { path = "packages/script" }
 blaze-search = { path = "packages/search" }
 blaze-semver = { path = "packages/semver", features = ["data"] }
@@ -419,13 +439,16 @@ blaze-solve = { path = "packages/solve" }
 blaze-sort = { path = "packages/sort" }
 blaze-spin = { path = "packages/spin" }
 blaze-sql = { path = "packages/sql" }
+blaze-sse = { path = "packages/sse" }
 blaze-std = { path = "packages/bstd" }
 blaze-swiss = { path = "packages/swiss" }
 blaze-sys = { path = "packages/sys" }
 blaze-tab = { path = "packages/tab" }
 blaze-tar = { path = "packages/tar" }
+blaze-template = { path = "packages/template" }
 blaze-text = { path = "packages/text" }
 blaze-text-size = { path = "packages/text-size" }
+blaze-time = { path = "packages/time" }
 blaze-tls = { path = "packages/tls" }
 blaze-toml = { path = "packages/toml", features = ["data"] }
 blaze-trace = { path = "packages/trace" }
@@ -433,6 +456,11 @@ blaze-tts = { path = "packages/tts" }
 blaze-unicode = { path = "packages/unicode" }
 blaze-units = { path = "packages/units" }
 blaze-url = { path = "packages/url" }
+blaze-watch = { path = "packages/watch" }
+blaze-wire = { path = "packages/wire" }
+blaze-ws = { path = "packages/ws" }
+blaze-yaml = { path = "packages/yaml" }
+blaze-zip = { path = "packages/zip" }
 blaze-zstd = { path = "packages/zstd" }
 edition = { path = "packages/edition", version = "0.0.0" }
 foldhash = "0.2.0"

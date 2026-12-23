@@ -207,7 +207,7 @@ test "rust.sig 2027 qualifies a type found in a sibling module" {
     try packageGoldens("blaze-2027", ownership_traits ++ "mod parser; fn consume(move x: Token) {}", "pub struct Token;", &.{.{ .path = "consume", .expected =
         \\src/lib.rs:1
         \\blaze  fn consume(move x: crate::parser::Token) / {}
-        \\rust   fn consume(x: crate::parser::Token)
+        \\rust   pub fn consume(x: crate::parser::Token)
         \\
     }});
 }
@@ -277,7 +277,7 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         .{ .path = "Buffer", .expected =
         \\src/parser.rs:6
         \\blaze  sealed struct Buffer { len: u32 }
-        \\rust   pub struct Buffer { len: u32 }
+        \\rust   pub struct Buffer { len: u32 } // crate::parser::Buffer
         \\layout size 4, align 4
         \\
         },
