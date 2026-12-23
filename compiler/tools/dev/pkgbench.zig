@@ -162,13 +162,18 @@ fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Progr
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
-    try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
     if (c == .vt) {
-        const ui = try d.makeDir(try d.path(&.{ deps, "ui" }));
-        try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, "ui", "tokens" }), ui } });
+        // The full terminal depends on a newer zstd interface than Blood 0.0.19.
+        // Extract both sides' predicates verbatim from their package sources.
+        const vt = try d.makeDir(try d.path(&.{ deps, "vt" }));
+        const glyph = try d.read(try d.path(&.{ pkg, "vt", "protocol", "glyph.blood" }));
+        const predicate = try section(glyph, "pub fn glyph_is_pua(", "\n}\n", .through);
+        try d.write(try d.path(&.{ vt, "package.blood" }), "Package { name: \"vt\", src: \".\" }\n");
+        try d.write(try d.path(&.{ vt, "glyph.blood" }), try std.mem.concat(d.a, u8, &.{ "namespace vt\n", predicate }));
+    } else {
+        try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
     }
-    const members: S = if (c == .vt) "\"pkg/vt\", \"pkg/ui/tokens\"" else "\"pkg/*\"";
-    try d.write(try d.path(&.{ work, "workspace.blood" }), try d.fmt("Workspace {{ members: [\"app\", {s}] }}\n", .{members}));
+    try d.write(try d.path(&.{ work, "workspace.blood" }), "Workspace { members: [\"app\", \"pkg/*\"] }\n");
     // The time package declares filesystem access for its zone loader, even for UTC.
     const caps: S = if (c == .time) "caps: [.Fs, .Stdio], " else "";
     const dep: S = if (c == .time) ", caps: [.Fs]" else "";
@@ -253,10 +258,10 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
         },
         .image => return withFunction(d, crates, "deflate/src/tables.rs", "pub(crate) const fn reverse(", source),
         .regex => return withFunction(d, crates, "regex/src/nfa.rs", "#[inline]\nfn is_word_byte(", source),
-        .snappy => return withFunction(d, crates, "bstd/src/snappy.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
+        .snappy => return withFunction(d, crates, "snappy/src/lib.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
         .vt => return withFunction(d, crates, "vt/src/kitty/glyph/glossary.rs", "pub fn is_private_use(", source),
         .lz4 => {
-            const digest = try d.read(try d.path(&.{ crates, "bstd/src/digest.rs" }));
+            const digest = try d.read(try d.path(&.{ crates, "digest/src/lib.rs" }));
             const xxh = try section(digest, "const XXH32_P1:", "pub use blaze_zstd::xxh64", .before);
             return std.mem.concat(d.a, u8, &.{ xxh, source });
         },
