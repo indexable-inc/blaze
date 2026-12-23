@@ -38,6 +38,10 @@ compiler know all three.
   with the function it was given. Only a function behind a pointer has to say its row in its type.
 - **Whether a call waits.** Every function is called the same way. That it can block is an effect to ask
   for or forbid, not a second kind of function.
+  A Blaze caller writes `let n = socket.read(buf)?;` even when Rust declares the method
+  `async fn read`. The call waits for the output. A Rust caller sees a Blaze function as an
+  ordinary blocking function. Calling it on an executor worker can hold that worker until it returns.
+  See [waiting and cancellation](/compiler/design/effects.md#waiting-and-cancellation).
 - **What a derive writes.** One generic function over the fields of a type replaces the macro.
 
 ## Numbers
