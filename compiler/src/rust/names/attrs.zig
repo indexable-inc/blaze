@@ -85,11 +85,7 @@ pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
     return out;
 }
 
-pub const Given = struct {
-    recipe: ids.Symbol,
-    duplicate: bool = false,
-    rhs: bool = false,
-};
+pub const Given = enum { duplicate, compare, marker, format, hash_fields };
 
 pub const Attrs = struct {
     given: ?Given = null,
@@ -365,19 +361,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.fault(at, .invalid_attribute, "#[blaze::given] requires a trait");
             if (out.given != null) return c.fault(at, .duplicate, "#[blaze::given]");
             const args = tags[start..end];
-            if (args.len < 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[args.len - 1] != .r_paren)
+            if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
                 return c.fault(at, .invalid_attribute, "expected #[blaze::given(recipe)]");
-            var given: Given = .{ .recipe = try c.intern(v.word(start + 1)) };
-            var i = start + 2;
-            while (i < end - 1) : (i += 2) {
-                if (tags[i] != .comma or !tt.ident(tags[i + 1]))
-                    return c.fault(at, .invalid_attribute, "expected a comma and a given trait option");
-                const option = v.word(i + 1);
-                const flag = if (eq(option, "duplicate")) &given.duplicate else if (eq(option, "rhs")) &given.rhs else return c.fault(at, .invalid_attribute, "expected duplicate or rhs");
-                if (flag.*) return c.fault(at, .duplicate, option);
-                flag.* = true;
-            }
-            out.given = given;
+            out.given = std.meta.stringToEnum(Given, v.word(start + 1)) orelse
+                return c.fault(at, .invalid_attribute, "unknown given trait recipe");
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
         if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {

@@ -51,8 +51,8 @@ test "rust.ext_types given recipes come from traits in either edition" {
     defer arena.deinit();
     for ([_]@import("../ids.zig").Edition{ .rust2021, .blaze2027 }) |edition| {
         const c = try collect(arena.allocator(),
-            \\#[blaze::given(Visit)] trait Inspect {}
-            \\#[blaze::given(Pair, duplicate, rhs)] trait Combine<Rhs> {}
+            \\#[blaze::given(format)] trait Inspect {}
+            \\#[blaze::given(compare)] trait Combine<Rhs> {}
         , edition);
         try std.testing.expectEqual(0, c.faults().len);
         var seen: usize = 0;
@@ -60,9 +60,7 @@ test "rust.ext_types given recipes come from traits in either edition" {
             if (c.column(d, .kind) != .trait) continue;
             const recipe = c.metadata.items[d.index].given.?;
             const pair = c.column(d, .name) == try c.intern("Combine");
-            try std.testing.expectEqualStrings(if (pair) "Pair" else "Visit", c.text(recipe.recipe));
-            try std.testing.expectEqual(pair, recipe.duplicate);
-            try std.testing.expectEqual(pair, recipe.rhs);
+            try std.testing.expect(if (pair) recipe == .compare else recipe == .format);
             seen += 1;
         }
         try std.testing.expectEqual(2, seen);
@@ -73,10 +71,11 @@ test "rust.ext_types given attributes reject malformed arguments and wrong targe
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     for ([_][]const u8{
-        "#[blaze::given(Visit)] struct S;",
+        "#[blaze::given(marker)] struct S;",
+        "#[blaze::given(Visit)] trait Inspect {}",
         "#[blaze::given()] trait Inspect {}",
-        "#[blaze::given(Visit, other)] trait Inspect {}",
-        "#[blaze::given(Visit rhs)] trait Inspect {}",
+        "#[blaze::given(duplicate, other)] trait Inspect {}",
+        "#[blaze::given(compare rhs)] trait Inspect {}",
         "#[blaze::no()] struct S;",
         "#[blaze::no(Clone, Debug)] struct S;",
         "#[blaze::no(Debug)] union U { x: u8 }",

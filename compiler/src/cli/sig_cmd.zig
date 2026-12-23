@@ -366,15 +366,15 @@ test "rust.sig selects a workspace binary alongside its library and reads a stan
 test "rust.sig 2027 explains written, blanket and field impls and asks for the same rhs" {
     try packageGoldens("blaze-2027",
         \\#![no_core]
-        \\#[blaze::given(Debug)] trait Show {}
-        \\#[blaze::given(PartialEq, rhs)] trait Compare<R> {}
-        \\#[blaze::given(Hash)] trait Key {}
+        \\#[blaze::given(format)] trait Show {}
+        \\#[blaze::given(compare)] trait Compare<R> {}
+        \\#[blaze::given(hash_fields)] trait Key {}
         \\#[blaze::no(Show)]
         \\pub struct Secret(u8);
         \\impl Show for Secret {}
         \\impl Compare<Secret> for Secret {}
         \\impl<T: Show> Key for T {}
-        \\#[blaze::given(Eq)] trait Label {}
+        \\#[blaze::given(marker)] trait Label {}
         \\impl Label for u8 {}
     , "", &.{
         .{ .path = "Secret", .expected =
@@ -390,7 +390,7 @@ test "rust.sig 2027 explains written, blanket and field impls and asks for the s
 test "rust.sig 2021 keeps the Rust declaration" {
     try packageGoldens("2021",
         \\#![no_core]
-        \\#[blaze::given(Debug)] trait Show {}
+        \\#[blaze::given(format)] trait Show {}
         \\pub struct Secret(u8);
         \\impl Show for Secret {}
     , "", &.{

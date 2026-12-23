@@ -147,26 +147,26 @@ index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c398810413
 +    /* compiler built-in */
 +}
 diff --git a/core/src/clone.rs b/core/src/clone.rs
-index 61528873a38c7e87c50e4b481ea1e12f22090df6..96e966764f2b6cf4d7621d2e7140cb185e779bf2 100644
+index 61528873a38c7e87c50e4b481ea1e12f22090df6..19e7af1277ccd42b1cfd57ecfaa5a4c7f7019d79 100644
 --- a/core/src/clone.rs
 +++ b/core/src/clone.rs
 @@ -191,6 +191,7 @@
  #[rustc_diagnostic_item = "Clone"]
  #[rustc_trivial_field_reads]
  #[rustc_const_unstable(feature = "const_clone", issue = "142757")]
-+#[blaze::given(Clone, duplicate)]
++#[blaze::given(duplicate)]
  pub const trait Clone: Sized {
      /// Returns a duplicate of the value.
      ///
 diff --git a/core/src/cmp.rs b/core/src/cmp.rs
-index 83a2925678e19b991f5ea149e03e2b723d42707f..94a503576bdd227d84cfd712ea2c04e6c36acf7e 100644
+index 83a2925678e19b991f5ea149e03e2b723d42707f..6374cda04a496394e720c7c11b563936c2c980cc 100644
 --- a/core/src/cmp.rs
 +++ b/core/src/cmp.rs
 @@ -250,6 +250,7 @@
  )]
  #[rustc_diagnostic_item = "PartialEq"]
  #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
-+#[blaze::given(PartialEq, rhs)]
++#[blaze::given(compare)]
  pub const trait PartialEq<Rhs: PointeeSized = Self>: PointeeSized {
      /// Equality operator `==`.
      ///
@@ -174,31 +174,31 @@ index 83a2925678e19b991f5ea149e03e2b723d42707f..94a503576bdd227d84cfd712ea2c04e6
  #[stable(feature = "rust1", since = "1.0.0")]
  #[rustc_diagnostic_item = "Eq"]
  #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
-+#[blaze::given(Eq)]
++#[blaze::given(marker)]
  pub const trait Eq: [const] PartialEq<Self> + PointeeSized {
      // This method was used solely by `#[derive(Eq)]` to assert that every component of a
      // type implements `Eq` itself.
 diff --git a/core/src/fmt/mod.rs b/core/src/fmt/mod.rs
-index a9af7e00b1d5ff47c59220bab2039c573779c7a4..dbfaf656192c8228d7acdb52a675b980c8305691 100644
+index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b095020f964 100644
 --- a/core/src/fmt/mod.rs
 +++ b/core/src/fmt/mod.rs
 @@ -1050,6 +1050,7 @@
  #[doc(alias = "{:?}")]
  #[rustc_diagnostic_item = "Debug"]
  #[rustc_trivial_field_reads]
-+#[blaze::given(Debug)]
++#[blaze::given(format)]
  pub trait Debug: PointeeSized {
      #[doc = include_str!("fmt_trait_method_doc.md")]
      ///
 diff --git a/core/src/hash/mod.rs b/core/src/hash/mod.rs
-index dbec6035e521754a917c25ccd55ec61bfc3361ab..9b55b217a38d1c4dcbafdf15c731198daaa549d4 100644
+index dbec6035e521754a917c25ccd55ec61bfc3361ab..205a1e65ee562989b48396723a20c149f5841ade 100644
 --- a/core/src/hash/mod.rs
 +++ b/core/src/hash/mod.rs
 @@ -182,6 +182,7 @@
  /// [impl]: ../../std/primitive.str.html#impl-Hash-for-str
  #[stable(feature = "rust1", since = "1.0.0")]
  #[rustc_diagnostic_item = "Hash"]
-+#[blaze::given(Hash)]
++#[blaze::given(hash_fields)]
  pub trait Hash: marker::PointeeSized {
      /// Feeds this value into the given [`Hasher`].
      ///

@@ -48,7 +48,7 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
     for (defs.items) |tr| {
         const given = q.db.crates[tr.crate].metadata.items[tr.index].given.?;
         const g = try q.generics(tr);
-        const args: []const ty.Arg = if (given.rhs) &.{ self, self } else &.{self};
+        const args: []const ty.Arg = if (given == .compare) &.{ self, self } else &.{self};
         if (g.count() != args.len) return error.InvalidTraitArity;
         for (g.own) |param| if (param.sort != .ty) return error.InvalidTraitArity;
         var table: types.infer.Table = .init(scratch, ts, d.owner());
