@@ -195,105 +195,80 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var commands = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
-        if (std.mem.startsWith(u8, arg, "--rung=")) {
-            explicit_rung = true;
-            opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
-        } else if (std.mem.eql(u8, arg, "--score")) {
-            score = true;
-        } else if (std.mem.startsWith(u8, arg, "--ledger=")) {
-            output = arg["--ledger=".len..];
-        } else if (std.mem.eql(u8, arg, "--compare-part")) {
-            compare = true;
-            compare_part = true;
-        } else if (std.mem.eql(u8, arg, "--same")) {
-            same = true;
-        } else if (std.mem.eql(u8, arg, "--compare")) {
-            compare = true;
-        } else if (std.mem.eql(u8, arg, "--plan")) {
-            plan = true;
-        } else if (std.mem.eql(u8, arg, "--blockers")) {
-            blockers = true;
-        } else if (std.mem.eql(u8, arg, "--slow")) {
-            slow = true;
-        } else if (std.mem.startsWith(u8, arg, "--since=")) {
-            since = arg["--since=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--forms=")) {
-            opts.forms = arg["--forms=".len..];
-        } else if (std.mem.eql(u8, arg, "--sample")) {
-            sample = true;
-        } else if (std.mem.startsWith(u8, arg, "--from=")) {
-            opts.from = arg["--from=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--limit=")) {
-            limit = try std.fmt.parseInt(u32, arg["--limit=".len..], 10);
-        } else if (std.mem.startsWith(u8, arg, "--second=")) {
-            second_file = arg["--second=".len..];
-            // Several processes add to it at once, which only `O_APPEND` keeps whole.
-            if (@import("builtin").os.tag == .windows) return error.SecondFileNeedsAppend;
-            const fd = std.c.open(try a.dupeSentinel(u8, second_file.?, 0), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
-            if (fd < 0) return error.SecondFile;
-            @import("../rust/flow/check/loans.zig").second = fd;
-        } else if (std.mem.startsWith(u8, arg, "--part=")) {
-            part = arg["--part=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--stage=")) {
-            part_stage = std.meta.stringToEnum(@import("names.zig").Stage, arg["--stage=".len..]) orelse return error.UnknownRung;
-        } else if (std.mem.eql(u8, arg, "--rows")) {
-            rows = true;
-        } else if (std.mem.eql(u8, arg, "--commands")) {
-            commands = true;
-        } else if (std.mem.startsWith(u8, arg, "--crates=")) {
-            crates = arg["--crates=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--ranks=")) {
-            ranks = try @import("score.zig").Ranks.parse(arg["--ranks=".len..]);
-        } else if (std.mem.eql(u8, arg, "--all")) {
-            all = true;
-        } else if (std.mem.eql(u8, arg, "--fetch")) {
-            fetch = true;
-        } else if (std.mem.eql(u8, arg, "--scripts")) {
-            build_scripts = true;
-        } else if (std.mem.startsWith(u8, arg, "--systems=")) {
-            systems = arg["--systems=".len..];
-        } else if (std.mem.eql(u8, arg, "--ready")) {
-            ready = true;
-        } else if (std.mem.eql(u8, arg, "--without-outputs")) {
-            without_outputs = true;
-        } else if (std.mem.eql(u8, arg, "--no-macros")) {
-            programs = .scripts;
-        } else if (std.mem.eql(u8, arg, "--only-macros")) {
-            programs = .macros;
-        } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
-            opts.names_root = arg["--names-root=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--only=")) {
-            opts.only = arg["--only=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--target=")) {
-            opts.target = arg["--target=".len..];
-            _ = try @import("../rust/package/cfg.zig").flags(opts.target, .target);
-        } else if (std.mem.eql(u8, arg, "--twice")) {
-            opts.twice = true;
-        } else if (std.mem.startsWith(u8, arg, "--stored=")) {
-            opts.stored = arg["--stored=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--bodies=")) {
-            opts.bodies = arg["--bodies=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--together=")) {
-            opts.together = arg["--together=".len..];
-        } else if (std.mem.eql(u8, arg, "--unite")) {
-            unite = true;
-        } else if (std.mem.startsWith(u8, arg, "--corpus=")) {
-            opts.corpus = arg["--corpus=".len..];
-        } else if (std.mem.eql(u8, arg, "--oracle")) {
-            opts.oracle = true;
-        } else if (std.mem.eql(u8, arg, "--unlocked")) {
-            opts.unlocked = true;
-        } else if (std.mem.startsWith(u8, arg, "--top=")) {
-            top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
-        } else if (std.mem.eql(u8, arg, "--failures")) {
-            opts.failures = true;
-        } else if (std.mem.eql(u8, arg, "--all-files")) {
-            opts.all_files = true;
-        } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
-            opts.jobs = try std.fmt.parseInt(u32, arg["--jobs=".len..], 10);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            return error.UnknownFlag;
-        } else try roots.append(a, arg);
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            try roots.append(a, arg);
+            continue;
+        }
+        if (std.mem.indexOfScalar(u8, arg, '=')) |at| {
+            const value = arg[at + 1 ..];
+            const Option = enum { @"--rung", @"--ledger", @"--since", @"--forms", @"--from", @"--limit", @"--second", @"--part", @"--stage", @"--crates", @"--ranks", @"--systems", @"--names-root", @"--only", @"--target", @"--stored", @"--bodies", @"--together", @"--corpus", @"--top", @"--jobs" };
+            switch (std.meta.stringToEnum(Option, arg[0..at]) orelse return error.UnknownFlag) {
+                .@"--rung" => {
+                    explicit_rung = true;
+                    opts.rung = std.meta.stringToEnum(Rung, value) orelse return error.UnknownRung;
+                },
+                .@"--ledger" => output = value,
+                .@"--since" => since = value,
+                .@"--forms" => opts.forms = value,
+                .@"--from" => opts.from = value,
+                .@"--limit" => limit = try std.fmt.parseInt(u32, value, 10),
+                .@"--second" => {
+                    second_file = value;
+                    // Several processes add to it at once, which only `O_APPEND` keeps whole.
+                    if (@import("builtin").os.tag == .windows) return error.SecondFileNeedsAppend;
+                    const fd = std.c.open(try a.dupeSentinel(u8, second_file.?, 0), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+                    if (fd < 0) return error.SecondFile;
+                    @import("../rust/flow/check/loans.zig").second = fd;
+                },
+                .@"--part" => part = value,
+                .@"--stage" => part_stage = std.meta.stringToEnum(@import("names.zig").Stage, value) orelse return error.UnknownRung,
+                .@"--crates" => crates = value,
+                .@"--ranks" => ranks = try @import("score.zig").Ranks.parse(value),
+                .@"--systems" => systems = value,
+                .@"--names-root" => opts.names_root = value,
+                .@"--only" => opts.only = value,
+                .@"--target" => {
+                    opts.target = value;
+                    _ = try @import("../rust/package/cfg.zig").flags(opts.target, .target);
+                },
+                .@"--stored" => opts.stored = value,
+                .@"--bodies" => opts.bodies = value,
+                .@"--together" => opts.together = value,
+                .@"--corpus" => opts.corpus = value,
+                .@"--top" => top = try std.fmt.parseInt(usize, value, 10),
+                .@"--jobs" => opts.jobs = try std.fmt.parseInt(u32, value, 10),
+            }
+        } else {
+            const Flag = enum { @"--score", @"--compare-part", @"--same", @"--compare", @"--plan", @"--blockers", @"--slow", @"--sample", @"--rows", @"--commands", @"--all", @"--fetch", @"--scripts", @"--ready", @"--without-outputs", @"--no-macros", @"--only-macros", @"--twice", @"--unite", @"--oracle", @"--unlocked", @"--failures", @"--all-files" };
+            switch (std.meta.stringToEnum(Flag, arg) orelse return error.UnknownFlag) {
+                .@"--score" => score = true,
+                .@"--compare-part" => {
+                    compare = true;
+                    compare_part = true;
+                },
+                .@"--same" => same = true,
+                .@"--compare" => compare = true,
+                .@"--plan" => plan = true,
+                .@"--blockers" => blockers = true,
+                .@"--slow" => slow = true,
+                .@"--sample" => sample = true,
+                .@"--rows" => rows = true,
+                .@"--commands" => commands = true,
+                .@"--all" => all = true,
+                .@"--fetch" => fetch = true,
+                .@"--scripts" => build_scripts = true,
+                .@"--ready" => ready = true,
+                .@"--without-outputs" => without_outputs = true,
+                .@"--no-macros" => programs = .scripts,
+                .@"--only-macros" => programs = .macros,
+                .@"--twice" => opts.twice = true,
+                .@"--unite" => unite = true,
+                .@"--oracle" => opts.oracle = true,
+                .@"--unlocked" => opts.unlocked = true,
+                .@"--failures" => opts.failures = true,
+                .@"--all-files" => opts.all_files = true,
+            }
+        }
     }
     opts.top = top orelse opts.top;
     if (opts.stored != null and (score or opts.rung != .code)) return error.StoredNeedsRungCode;
