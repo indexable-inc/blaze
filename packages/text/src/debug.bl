@@ -497,22 +497,26 @@ fn refuse_enum(id: TypeId, name: &'static str) -> ! {
     if !fieldless || count == 0 {
         panic!("{}", join(&[why, name, cannot, "`impl blaze_text::DebugForm for ", short_name(name), " { .. }`"]));
     }
-    // `blaze_text::debug_variants!(Name { A, B, C });`
-    let Some(variant_pieces) = count.checked_mul(2) else { panic!("enum too large") };
-    let Some(room) = variant_pieces.checked_add(6) else { panic!("enum too large") };
+    let Some(variant_pieces) = count.checked_mul(5) else { panic!("enum too large") };
+    let Some(room) = variant_pieces.checked_add(7) else { panic!("enum too large") };
     let mut pieces = Table::new(room);
     pieces.push(why);
     pieces.push(name);
     pieces.push(cannot);
-    pieces.push("`blaze_text::debug_variants!(");
+    pieces.push("`impl blaze_text::DebugForm for ");
     pieces.push(short_name(name));
+    pieces.push(" { fn debug_form(&self, out: &mut dyn blaze_text::Put) { out.put_str(match self { ");
     let mut i = 0;
     while i < count {
-        pieces.push(if i == 0 { " { " } else { ", " });
-        pieces.push(id.variant(i).name());
+        let variant = id.variant(i).name();
+        pieces.push("Self::");
+        pieces.push(variant);
+        pieces.push(" => \"");
+        pieces.push(variant);
+        pieces.push("\", ");
         i += 1;
     }
-    pieces.push(" });`");
+    pieces.push("}); } }`");
     panic!("{}", join(pieces.keep()))
 }
 
@@ -1153,23 +1157,6 @@ impl<T: ?Sized> DebugForm for PhantomData<T> {
     fn debug_form(&self, out: &mut dyn Put) {
         out.str("PhantomData<").str(core::any::type_name::<T>()).put_byte(b'>');
     }
-}
-
-/// A fieldless enum's debug form from its variant list, in one line:
-/// `blaze_text::debug_variants!(Color { Red, Green, Blue });`. It is an exhaustive `match`, so
-/// a variant left out or misnamed does not build, and set discriminants (`Red = 1`) cannot
-/// make it name the wrong one. The build's refusal of an enum prints this line for it.
-#[macro_export]
-macro_rules! debug_variants {
-    ($ty:ty { $($variant:ident),+ $(,)? }) => {
-        impl $crate::DebugForm for $ty {
-            fn debug_form(&self, out: &mut dyn $crate::Put) {
-                $crate::Put::put_str(out, match self {
-                    $(Self::$variant => ::core::stringify!($variant),)+
-                });
-            }
-        }
-    };
 }
 
 impl DebugForm for core::cmp::Ordering {
