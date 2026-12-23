@@ -16,6 +16,7 @@ const methods = @import("methods.zig");
 const unused = @import("unused.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
+pub const runnable = @import("entry.zig").check;
 const Member = overlap.Member;
 const Members = overlap.Members;
 const propagate = overlap.propagate;
@@ -202,14 +203,15 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     if (tr.polarity == .negative) {
         if (unsafe_) return q.fail(d, "E0198");
         if (i.items.len != 0) return q.fail(d, "E0749");
-        return;
+        return if (trait.flags.auto) @import("whole.zig").check(q, d, i);
     }
     // To copy an unsafe field is a promise about it.
     const promises = trait.flags.unsafe_ or (q.langOf(tr.def) == .copy and q.types.tag(i.self) == .adt and (try q.adt(q.types.field(i.self, .adt, .def))).flags.unsafe_fields);
-    if (unsafe_ and !promises) {
-        for (q.children(d)) |child| {
-            if (hasAttribute(q, child, .may_dangle)) break;
-        } else return q.fail(d, "E0199");
+    if (!promises) {
+        const dangling = for (q.children(d)) |child| {
+            if (hasAttribute(q, child, .may_dangle)) break true;
+        } else false;
+        if (unsafe_ != dangling) return q.fail(d, if (unsafe_) "E0199" else "E0569");
     }
     if (!unsafe_ and promises) return q.fail(d, "E0200");
     const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
@@ -220,7 +222,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     var searched = false;
     for (trait.items) |decl| {
         const member = members.get(Member.key(q, decl)) orelse {
-            if (required(q, decl) and !q.node(d).item_impl.flags.is_default) {
+            if ((required(q, decl) or try @import("data.zig").hiddenDefault(q, decl, d)) and !q.node(d).item_impl.flags.is_default) {
                 if (!searched and !witness.named(q, d)) {
                     try overlap.inheritedMembers(q, d, i, &inherited);
                     searched = true;
@@ -248,7 +250,14 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     });
     if (q.langOf(tr.def)) |item| switch (item) {
         .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
-        .copy => try @import("copy.zig").check(q, d, i),
+        .drop, .async_drop => {
+            try @import("whole.zig").check(q, d, i);
+            if (item == .drop) try @import("fieldwise.zig").check(q, d, i, .drop);
+        },
+        inline .copy, .const_param_ty => |x| try @import("fieldwise.zig").check(q, d, i, switch (x) {
+            .copy => .copy,
+            else => .const_param_ty,
+        }),
         else => {},
     };
 }
@@ -294,7 +303,6 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         .fn_ => @import("entry.zig").handler(q, d) catch |err| return propagate(q, d, err),
         // A block without functions names a convention as well.
         .foreign_mod => _ = try @import("signature.zig").convention(q, d, true, q.node(d).item_foreign_mod.abi),
-        .module => if (d.index == 0) try @import("entry.zig").check(q, d),
         else => {},
     }
     try @import("wf.zig").check(q, d);

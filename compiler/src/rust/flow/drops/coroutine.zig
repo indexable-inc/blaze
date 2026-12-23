@@ -14,7 +14,10 @@ const A = std.mem.Allocator;
 const List = std.ArrayList;
 const T = ty.Ty;
 const Def = @import("../../ids.zig").Def;
-const state_ty = T.prim(.u32);
+/// The smallest integer that holds each state, as in rustc: programs assert the size of a future.
+fn stateType(states: u32) T {
+    return .prim(if (states <= 1 << 8) .u8 else if (states <= 1 << 16) .u16 else .u32);
+}
 /// What a coroutine captured, in its own body.
 const captured = 1;
 /// States that no suspension owns.
@@ -56,6 +59,7 @@ const Machine = struct {
     b: *const g.Body,
     homes: []const Home,
     state: g.Place,
+    state_ty: T,
     /// To the frame, from the first argument.
     path: []const g.Projection,
     /// For an index that lives in the frame, the local that a projection can name.
@@ -163,7 +167,7 @@ const Machine = struct {
     }
 
     fn set(s: *Machine, n: u32, o: Origin) !void {
-        try s.write(s.state, try s.number(state_ty, n), o);
+        try s.write(s.state, try s.number(s.state_ty, n), o);
     }
 
     /// Leaves a resumption with one variant of its answer.
@@ -313,7 +317,7 @@ const Machine = struct {
     fn enter(s: *Machine, base: u32, o: Origin) !void {
         const trap = try s.finish(try index(s.statements.items.len), .unreachable_, o, false);
         const r: g.Range = .{ .start = base, .len = (try index(s.targets.items.len)) - base };
-        s.blocks.items[0] = .{ .origin = o, .statements = .{}, .terminator = .{ .switch_int = .{ .value = .{ .copy = s.state }, .ty = state_ty, .targets = r, .otherwise = trap } } };
+        s.blocks.items[0] = .{ .origin = o, .statements = .{}, .terminator = .{ .switch_int = .{ .value = .{ .copy = s.state }, .ty = s.state_ty, .targets = r, .otherwise = trap } } };
     }
 };
 
@@ -367,7 +371,7 @@ pub fn machine(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: Answer, ow
     // A borrow of the context itself would outlive the call that passed it.
     if (answer.context != null and kept.isSet(b.args)) return error.GapCoroutineContext;
     var fields: List(ty.Arg) = .empty;
-    try fields.appendSlice(a, &.{ .of(.ty, state_ty), .of(.ty, b.locals[captured].ty) });
+    try fields.appendSlice(a, &.{ .of(.ty, stateType(states)), .of(.ty, b.locals[captured].ty) });
     for (b.locals, 0..) |info, i| if (i != captured and kept.isSet(i)) try fields.append(a, .of(.ty, info.ty));
     const shape: g.Frame = .{ .fields = try ts.list(fields.items), .states = states, .entry = .resume_ };
     return .{
@@ -380,9 +384,9 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: ?Answer, shape: 
     const o = b.blocks[0].origin;
     const homes = try a.alloc(Home, b.locals.len);
     const indices = try a.alloc(g.Local, b.locals.len);
-    var s = Machine{ .a = a, .ts = ts, .b = b, .homes = homes, .state = undefined, .path = if (answer) |x| x.path else &.{.deref}, .indices = indices, .answer = answer, .origin = o };
+    var s = Machine{ .a = a, .ts = ts, .b = b, .homes = homes, .state = undefined, .state_ty = stateType(shape.states), .path = if (answer) |x| x.path else &.{.deref}, .indices = indices, .answer = answer, .origin = o };
     try s.operands.appendSlice(a, b.operands);
-    s.state = try s.field(0, state_ty);
+    s.state = try s.field(0, s.state_ty);
     try s.locals.append(a, .{ .ty = if (answer) |x| x.ty else .unit, .mutable = true, .origin = o });
     const by = if (answer) |x| x.receiver else try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = .mut, .ty = self } });
     try s.locals.append(a, .{ .ty = by, .mutable = false, .origin = o });

@@ -194,7 +194,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         const target = c.ts.get(y.fn_ptr.sig).sig;
         var actual = c.ts.get(cl.signature.sig).sig;
         actual.flags.is_unsafe = target.flags.is_unsafe;
-        if ((cl.signature.regions == 0 and y.fn_ptr.regions != 0) or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
+        // A binder whose lifetimes the signature does not name asks nothing: `|| {}` is a `for<'a> fn()`.
+        if ((cl.signature.regions == 0 and c.ts.flags(y.fn_ptr.sig).outer != 0) or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }
@@ -483,7 +484,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .use_temp => |child| return c.part(child, expected, try c.demand(expected)),
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, try c.demand(expected)),
-        .become_ => return error.TailCall,
+        .become_ => return if (c.inFunction()) error.TailCall else c.fault(e, .return_outside_function, .err, .err),
         .pin_mut => |child| {
             const d = c.q.lang(.pin) orelse return error.MissingPin;
             if ((try c.q.generics(d)).count() != 1) return error.PinParameters;
@@ -596,7 +597,7 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     }
     if (c.q.lang(.drop)) |tr| {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-        var it = c.q.implsOf(tr, .{ .def = d });
+        var it = c.q.implsOf(c.table.home, tr, .{ .def = d });
         while (it.next()) |imp| {
             const rule = try c.q.impl(imp);
             const self = c.ts.get(rule.self);
@@ -810,7 +811,7 @@ test "rust.body object unsizing requires both size and trait evidence" {
         env: ?T = .no_args,
         b: *const @import("../hir.zig").Body = undefined,
         pending: std.ArrayList(calls.Goal) = .empty,
-    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts), .cache = &cache };
+    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts, null), .cache = &cache };
     var solver = solve.Solver(*world.World).init(&q, &ctx.table, &cache, .no_args);
     const target = try q.parse("dI");
     for ([_][]const u8{ "i", "b" }, 0..) |src, i| {

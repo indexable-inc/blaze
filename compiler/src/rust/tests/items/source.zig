@@ -20,6 +20,8 @@ test "rust.items overlap relies only on impls that no other crate may add" {
             .{ .source = "trait B {} struct W; impl dep::I for W { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl B for W {}" },
             .{ .source = "trait B {} struct W; impl<T> B for T where <T as dep::I>::O:B, T:dep::I {} impl B for W {}" },
             .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
+            .{ .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}" },
+            .{ .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=T; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}", .fault = "E0119" },
         };
         threadlocal var source: []const u8 = "";
         fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {

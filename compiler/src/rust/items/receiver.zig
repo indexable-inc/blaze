@@ -6,7 +6,6 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const infer = @import("../types/infer.zig");
 const solve = @import("../types/solve/root.zig");
-const hasFeature = @import("data.zig").hasFeature;
 const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
@@ -20,10 +19,10 @@ pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, d: Def
     const own = if (q.kind(owner) == .impl) (try q.impl(owner)).self else q.types.items(try q.identity(owner))[0].term();
     const from = q.types.items(q.types.field(s.sig, .sig, .tys))[0].term();
     if (from == own or q.types.tag(from) == .ref and q.types.field(from, .ref, .ty) == own) return null;
-    var w: Walk(@TypeOf(q)) = .{ .q = q, .a = a, .ts = ts, .env = env, .first = (try q.generics(d)).start };
+    var w: Walk(@TypeOf(q)) = .{ .q = q, .a = a, .ts = ts, .env = env, .crate = d.owner(), .first = (try q.generics(d)).start };
     const to = try w.bare(own);
     const start = try w.bare(from);
-    const steps: Steps = if (hasFeature(q, root, "arbitrary_self_types_pointers")) .raw else if (hasFeature(q, root, "arbitrary_self_types")) .any else .listed;
+    const steps: Steps = if (try q.enables(root, "arbitrary_self_types_pointers")) .raw else if (try q.enables(root, "arbitrary_self_types")) .any else .listed;
     const code = try w.reaches(start, to, steps) orelse {
         if (!try w.differs(from, own, to)) return null;
         // Two lifetimes that outlive each other are one.
@@ -42,6 +41,7 @@ fn Walk(comptime Q: type) type {
         a: std.mem.Allocator,
         ts: ty.Types,
         env: Term,
+        crate: @import("../ids.zig").Crate,
         /// The method's own parameters start here.
         first: usize,
 
@@ -88,14 +88,14 @@ fn Walk(comptime Q: type) type {
         }
 
         fn holds(w: *W, tr: Def, t: Term) anyerror!bool {
-            return @import("wf.zig").implemented(w.q, w.a, w.ts, w.env, tr, t);
+            return @import("wf.zig").implemented(w.q, w.a, w.ts, w.crate, w.env, tr, t);
         }
 
         /// `t` without lifetimes and with the values of its associated types.
         fn bare(w: *W, t: Term) anyerror!Term {
             var out = try fold.eraseFree(w.ts, try fold.erase(w.ts, t));
             if (!w.ts.flags(out).has_alias) return out;
-            var table: infer.Table = .init(w.a, w.ts);
+            var table: infer.Table = .init(w.a, w.ts, w.crate);
             table.erased = true;
             var solver = solve.Solver(Q).init(w.q, &table, try w.q.memory(), w.env);
             return if ((try solver.normalize(&out)).status == .yes) out else error.GapReceiverAlias;

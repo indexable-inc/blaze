@@ -80,6 +80,18 @@ fn finish(c: anytype) error{Reported}!void {
     if (c.refused) return error.Reported;
 }
 
+/// The first of `preds`, which speak of the parameters of type `d`, that `d` does not grant.
+pub fn owes(q: anytype, ts: ty.Types, d: Def, preds: []const ty.Pred) !?Reason {
+    var c: Checker(@TypeOf(q)) = .{ .q = q, .a = ts.allocator(), .ts = ts, .owner = d, .at = d };
+    defer c.facts.deinit(ts.allocator());
+    for (preds) |p| {
+        const x = try outlives.read(ts, p);
+        if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
+        if (try c.holds(x.subject, x.bound, "E0367")) |r| return r;
+    }
+    return null;
+}
+
 fn Checker(comptime Q: type) type {
     return struct {
         const Self = @This();
@@ -359,6 +371,10 @@ fn Checker(comptime Q: type) type {
                     else => break,
                 }
                 for (try c.q.predicates(d)) |p| try c.learn(p);
+                switch (c.q.kind(d)) {
+                    .struct_, .enum_, .union_ => for (try c.q.inferredOutlives(d)) |p| try c.learn(p),
+                    else => {},
+                }
                 if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;

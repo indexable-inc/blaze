@@ -127,7 +127,7 @@ test "rust.items incomplete headers preserve unrelated impl buckets" {
     try t.expectEqual(c.first(.impl), db.index.unplaced.items[0]);
     const key = @import("../types/query.zig").SelfKey{ .def = c.named("D") };
     try t.expectEqual(1, q.inherentImpls(key).len);
-    var it = q.implsOf(c.named("Tr"), key);
+    var it = q.implsOf(null, c.named("Tr"), key);
     _ = try q.impl(it.next().?);
     try t.expectError(error.Cycle, q.impl(it.next().?));
     try t.expect(it.next() == null);

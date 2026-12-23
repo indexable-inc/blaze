@@ -52,7 +52,7 @@ pub fn clauses(c: anytype, of: Def) !T {
             }
             try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, pred)));
         }
-        if (alone(c.q, d)) break;
+        if (try alone(c.q, d)) break;
         const parent = c.q.parent(d) orelse break;
         switch (c.q.kind(parent)) {
             .trait => {
@@ -79,12 +79,12 @@ pub fn clauses(c: anytype, of: Def) !T {
 
 /// A constant inside a type names no parameter, so it does not get the bounds around it either. One in a where clause
 /// would need its own value to know them.
-fn alone(q: anytype, d: Def) bool {
+fn alone(q: anytype, d: Def) !bool {
     if (comptime !@hasField(@TypeOf(q.*), "db")) return false;
     if (q.kind(d) != .anon_const) return false;
     return switch (q.column(d, .const_context)) {
-        .argument, .array_length, .parameter => !@import("../../items/data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, "generic_const_exprs"),
-        .repeat_count, .condition, .inline_body => false,
+        .argument, .array_length, .parameter => !try q.enables(d, "generic_const_exprs"),
+        .repeat_count, .condition, .inline_body, .block => false,
     };
 }
 
@@ -194,7 +194,13 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
             o.at = @fromBackingInt(@intCast(i));
         };
     };
-    return result;
+    // Who only names a function, as in `f.clone()`, owes nothing for what a call would return.
+    var kept: usize = 0;
+    for (result) |o| if (o.need != .result or c.b.exprs[@backingInt(o.at)] != .path) {
+        result[kept] = o;
+        kept += 1;
+    };
+    return result[0..kept];
 }
 
 /// Goals that inference has not decided, indexed by the variables that can
@@ -226,8 +232,8 @@ pub const Waits = struct {
     rooted: usize = 0,
 
     const end = std.math.maxInt(u32);
-    /// `ignores`: its proof ignored a lifetime.
-    const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false };
+    /// `ignores`: its proof ignored a lifetime. `settled`: nothing that the body still learns can decide it.
+    const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false, settled: bool = false };
 
     pub fn deinit(w: *Waits, a: std.mem.Allocator) void {
         inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.readers, &w.restless, &w.first, &w.shared }) |list| list.deinit(a);
@@ -400,9 +406,13 @@ pub const Waits = struct {
     }
 
     fn stall(w: *Waits, c: anytype, i: u32, reader: bool) !void {
-        w.slots.items[i].state = .waiting;
+        const slot = &w.slots.items[i];
+        slot.state = .waiting;
+        const pred = try c.table.resolve(slot.goal.pred);
+        // An expansion would only split it into goals that say as little: twice as many each time, without end.
+        slot.settled = !reader and !pred.isLocal() and c.ts.tag(pred) == .is_trait;
+        if (slot.settled) return;
         try w.stalled.append(c.a, i);
-        const pred = try c.table.resolve(w.slots.items[i].goal.pred);
         var watch: Watch = .{ .w = w, .table = &c.table, .slot = i, .bodies = reader };
         defer watch.seen.deinit(c.a);
         _ = try watch.visit(pred);
@@ -1136,6 +1146,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
 
 /// Record the steps from the receiver to the method that was found.
 fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !T {
+    try assoc.destructor(c, e, p.candidate.parent);
     const base = chain[chain.len - 1];
     const kind = c.ts.get(base);
     const array: ?T = if (chain.len > 1 and c.ts.tag(chain[chain.len - 2]) == .array) chain[chain.len - 2] else null;
@@ -1252,7 +1263,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
                 return it.remaining;
             }
         };
-        pub fn implsOf(_: *Self, d: Def, _: query.SelfKey) Iter {
+        pub fn implsOf(_: *Self, _: ?ids.Crate, d: Def, _: query.SelfKey) Iter {
             return .{ .remaining = if (d == tr) rule else null };
         }
     };
@@ -1325,7 +1336,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     b.fields = &.{};
     b.expr_origins = &.{.{ .place = .{ .node = .none, .buffer = @fromBackingInt(0) }, .token = @fromBackingInt(0) }};
     var cache: solver.Cache = .{};
-    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts), .input = receiver };
+    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts, null), .input = receiver };
     defer c.table.deinit();
     defer c.pending.deinit(a);
     defer c.waits.deinit(a);

@@ -7,7 +7,7 @@ export PATH="$(git rev-parse --show-toplevel)/tools/bin:$PATH"
 export BLAZE_TEST_JOBS=2
 zig build check -j2
 zig build test -j2 -Dfilter=rust.flow
-python3 src/rust/flow/oracle.py
+BLAZE_ORACLE=1 zig build test -j2 -Dfilter=rust.flow
 zig build test -j2 -Dfilter=rust.flow.speed -Doptimize=ReleaseFast
 zig build ladder -j2 -- "$fixture" --rung=flow --jobs=1
 ```
@@ -15,7 +15,7 @@ zig build ladder -j2 -- "$fixture" --rung=flow --jobs=1
 Use one small crate for `$fixture`. During coordinated rounds read the shared
 flow score for library and corpus results.
 
-The oracle reads literal fixture rows from `tests/flow.zig`. It checks parameterized
+`BLAZE_ORACLE=1`, on a Mac with the pinned toolchain, gives each fixture to rustc too, after our own check. It checks parameterized
 functions and visitor impls as libraries and runs the zero-argument functions with expected
 results. It checks receiver reservations against two scalar method calls,
 runs a destructor fixture on normal and panic exits, and compares the order

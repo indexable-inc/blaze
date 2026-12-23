@@ -12,7 +12,7 @@ pub fn write(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
     return term(w, ts, q, t, 0);
 }
 
-/// The same with the path of each item from its crate, as `type_name` prints it.
+/// The same with the path of each item from its crate.
 pub fn writePaths(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
     return term(w, ts, Paths(@TypeOf(q)){ .q = q }, t, 0);
 }
@@ -47,12 +47,26 @@ fn full(comptime Q: type) bool {
 
 fn item(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
     if (comptime full(@TypeOf(q))) if (q.parent(d)) |up| {
+        // A block that has items of its own. No path goes through it.
+        if (q.kind(d) == .module and q.text(q.name(d)).len == 0) return item(w, q, up);
         try item(w, q, up);
         try w.writeAll("::");
     };
     const word = q.text(q.name(d));
     if (comptime full(@TypeOf(q))) if (word.len == 0) return w.print("{{{{{t}}}}}", .{q.kind(d)});
     try w.writeAll(word);
+}
+
+/// Named by the item that it stands in. A number of the definition depends on what else was there before, and
+/// a place moves with every line above, but the text of a refusal is kept for as long as its body is.
+fn unnamed(w: W, q: anytype, kind: ty.Tag, d: Def) std.Io.Writer.Error!void {
+    var at = d;
+    while (q.parent(at)) |up| {
+        at = up;
+        const word = q.text(q.name(at));
+        if (word.len != 0) return w.print("{{{t} in {s}}}", .{ kind, word });
+    }
+    try w.print("{{{t}}}", .{kind});
 }
 
 fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error!void {
@@ -105,7 +119,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeAll(" -> ");
             try term(w, ts, q, all[all.len - 1].term(), n);
         },
-        inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q))) try item(w, q, x.def) else try w.print("{{{t}#{d}}}", .{ k, x.def.index }),
+        inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q))) try item(w, q, x.def) else try unnamed(w, q, k, x.def),
         .dynamic => |x| {
             try w.writeAll("dyn ");
             try binder(w, x.regions);

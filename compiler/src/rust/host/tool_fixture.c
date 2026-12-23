@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int say(const char *name, int failed) {
@@ -46,7 +47,77 @@ static int common(const char *what, const char *path) {
     if (!strcmp(what, "read")) return say(what, open(path, O_RDONLY) < 0);
     if (!strcmp(what, "forks")) for (int i = 0; i < 40; i++) if (!fork()) return pause();
     if (!strcmp(what, "forks")) return pause();
+    // Each leaves its group and its session.
+    if (!strcmp(what, "swarm")) { for (int i = 0; i < 40; i++) if (!fork()) { setsid(); return pause(); } return pause(); }
+    if (!strcmp(what, "leave")) {
+        struct stat made;
+        // All of them end with the script, so it waits for the one that got away.
+        if (fork()) { while (stat(path, &made) || !made.st_size) usleep(1000); return 0; }
+        setsid();
+        if (fork()) return 0;
+        FILE *f = fopen(path, "w");
+        if (!f || fprintf(f, "%d\n", getpid()) < 0 || fclose(f)) return 1;
+        return pause();
+    }
+    // Each stays below the limit that the system holds one process to.
+    if (!strcmp(what, "burn")) {
+        for (int i = 0; i < 4; i++) if (!fork()) { setsid(); while (clock() < CLOCKS_PER_SEC * 7 / 10) {} return 0; }
+        while (wait(NULL) > 0) {}
+        return 0;
+    }
+    if (!strcmp(what, "grow")) {
+        for (int i = 0; i < 4; i++) if (!fork()) {
+            setsid();
+            volatile char *room = malloc(100 << 20);
+            for (size_t at = 0; room && at < 100 << 20; at += 4096) room[at] = 1;
+            return pause();
+        }
+        return pause();
+    }
     return 9;
+}
+
+// A script of the shell, started as a program: the system would start /bin/sh for it.
+static int configure(void) {
+    int f = open("configure", O_WRONLY | O_CREAT, 0755);
+    return write(f, "#! /bin/sh\necho ran $*\n", 22) != 22 || close(f);
+}
+static int direct(void) {
+    say("spawn", start("./configure", (char *[]){"./configure", "a", "b", NULL}));
+    return execvp("./configure", (char *[]){"./configure", "c", NULL});
+}
+static int copy(const char *from, const char *to) {
+    char bytes[1 << 16];
+    int in = open(from, O_RDONLY), made = open(to, O_WRONLY | O_CREAT | O_EXCL, 0755);
+    if (in < 0 || made < 0) return -1;
+    for (ssize_t n; (n = read(in, bytes, sizeof(bytes)));) if (n < 0 || write(made, bytes, n) != n) return -1;
+    return close(in) | close(made);
+}
+// A program below OUT_DIR.
+static int child(const char *what, const char *image, const char *out) {
+    char p[4200], to[4200];
+    snprintf(p, sizeof(p), "%s/p", out);
+    snprintf(to, sizeof(to), "%s/pid", out);
+    if (!strcmp(what, "symlink")) return say(what, symlink("/bin/ls", p) ? errno = 0, 1 : start(p, (char *[]){p, NULL}) < 0);
+    if (!strcmp(what, "hardlink")) return say(what, link(getenv("ZIG"), p));
+    if (!strcmp(what, "script")) {
+        int f = open(p, O_WRONLY | O_CREAT, 0755);
+        if (write(f, "#!/bin/zsh\nexit 0\n", 18) != 18 || close(f)) return 1;
+        return say(what, start(p, (char *[]){p, NULL}) < 0);
+    }
+    if (!strcmp(what, "dots")) {
+        snprintf(p, sizeof(p), "%s/../worker", out);
+        return say(what, start(p, (char *[]){p, NULL}) < 0);
+    }
+    // The test put them there: the script itself might be refused the mode.
+    if (!strcmp(what, "setuid") || !strcmp(what, "setgid") || !strcmp(what, "plain")) {
+        snprintf(p, sizeof(p), "%s/%s", out, what);
+        return say(what, start(p, (char *[]){p, "nothing", NULL}) < 0);
+    }
+    if (copy(image, p)) return 1;
+    if (!strcmp(what, "become")) return execv(p, (char *[]){p, "write", to, NULL}), say(what, 1);
+    const int own = !strcmp(what, "leave") || !strcmp(what, "write-out");
+    return start(p, (char *[]){p, own && *what == 'w' ? "write" : (char *)what, own ? to : !strcmp(what, "exec") ? "/bin/ls" : getenv("SECRET"), NULL});
 }
 
 int main(int argc, char **argv) {
@@ -55,6 +126,7 @@ int main(int argc, char **argv) {
     const char *what = getenv("CASE"), *out = getenv("OUT_DIR"), *tools = getenv("BLAZE_TOOLS");
     char a[4200], b[4200];
     snprintf(a, sizeof(a), "%s/t.o", out);
+    if (!strncmp(what, "child-", 6)) return child(what + 6, argv[0], out);
     if (!strcmp(what, "build")) {
         snprintf(b, sizeof(b), "%s/libt.a", out);
         // A diagnostic is an answer, not a refusal.
@@ -62,6 +134,20 @@ int main(int argc, char **argv) {
         if (cc((char *[]){"cc", "-O2", "-g", "-c", "t.c", "-o", a, NULL})) return 1;
         return cc((char *[]){"ar", "cq", b, a, NULL});
     }
+    if (!strcmp(what, "base-refuses")) return cc((char *[]){"sh", "-c", "if ls -l; then :; fi; echo went on", NULL});
+    // What configure scripts do: a probe that compiles, runs and is read back, then a header, then make.
+    if (!strcmp(what, "base")) return chdir(out) || configure() || cc((char *[]){"sh", "-c",
+        "PATH=$0; export PATH\n"
+        "cc -V 2>/dev/null; echo \"unknown $?\"\n"
+        "cat >conftest.c <<_EOF\n#include <stdio.h>\nint main(void) { FILE *f = fopen(\"conftest.out\", \"w\"); return fprintf(f, \"%d\", (int)sizeof(void *)) < 0 || fclose(f); }\n_EOF\n"
+        "if { cc -o conftest conftest.c; } 2>conftest.err && ./conftest; then echo 'compiler works'; else cat conftest.err; exit 1; fi\n"
+        "size=`cat conftest.out`; echo \"size $size\"\n"
+        "echo '#undef SIZE' | sed \"s/^#undef \\(SIZE\\)/#define \\1 $size/\" >config.h\n"
+        "rm -f conftest*\n"
+        "echo 'SIZE' | cat config.h - >e.c; cc -E e.c | tail -1; cc -MM -MT e.o -o e.d e.c; cat e.d; cc --version </dev/null >/dev/null; read x || echo 'no input'\n"
+        "printf 'all: f.o ; @echo made $(basename $<)\\nf.o: f.c ; @$(CC) -c $< -o $@\\nf.c: ; @echo \"int f;\" > $@\\n' >Makefile\n"
+        "make CC=cc\n", getenv("PATH"), NULL}) || direct();
+    if (!strcmp(what, "sdk")) return cc((char *[]){"cc", "-c", "sdk.c", "-o", a, NULL});
     if (!strcmp(what, "flag")) return cc((char *[]){"cc", "-fplugin=x.so", "-c", "t.c", "-o", a, NULL});
     if (!strcmp(what, "outside")) return cc((char *[]){"cc", "-c", "t.c", "-o", "t.o", NULL});
     // Assembly with debug information goes through a temporary file.

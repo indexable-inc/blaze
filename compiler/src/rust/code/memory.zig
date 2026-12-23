@@ -7,6 +7,7 @@ pub const Error = A.Error || error{
     AllocationTooLarge,
     ConstantCycle,
     ForeignStaticInConstant,
+    MutableStaticInConstant,
     TooManyAllocations,
     InvalidAlignment,
     InvalidScalarWidth,
@@ -20,16 +21,22 @@ pub const Error = A.Error || error{
     PartialPointer,
     OverlappingCopy,
     ReadOnly,
+    WriteThroughShared,
+    InvalidHeapLayout,
+    NotOnTheHeap,
+    NotMadeGlobal,
 };
 
 pub const Pointer = struct {
     /// Zero denotes an integer address without provenance, including null.
     id: u32 = 0,
     offset: u64 = 0,
+    /// It comes from a shared reference to a value without interior mutability, so nothing may write through it.
+    shared: bool = false,
 
     /// Any address: only an access asks whether it is inside the allocation.
     pub fn wrapping(p: Pointer, delta: i64) Pointer {
-        return .{ .id = p.id, .offset = p.offset +% @as(u64, @bitCast(delta)) };
+        return .{ .id = p.id, .offset = p.offset +% @as(u64, @bitCast(delta)), .shared = p.shared };
     }
 };
 
@@ -41,6 +48,8 @@ const Allocation = struct {
     below: u32,
     state: enum { live, resting, dead } = .live,
     frozen: bool = false,
+    /// The program asked for it, and it outlives the evaluation only when the program makes it global.
+    heap: enum { no, own, global } = .no,
     /// Why it has an address and no value: a static still being evaluated, or one that another image holds.
     closed: ?Error = null,
 };
@@ -49,10 +58,10 @@ const Allocation = struct {
 // Reading a pointer assembled from permuted bytes must still fail.
 const plain: u32 = 0;
 const uninitialized = std.math.maxInt(u32);
-const max_id = (uninitialized >> 3) - 1;
+const max_id = (uninitialized >> 4) - 1;
 
-fn pointerTag(id: u32, index: usize) u32 {
-    return if (id == 0) plain else (id << 3) | @as(u32, @intCast(index));
+fn pointerTag(p: Pointer, index: usize) u32 {
+    return if (p.id == 0) plain else (p.id << 4) | (@as(u32, @intFromBool(p.shared)) << 3) | @as(u32, @intCast(index));
 }
 
 fn checkAlignment(alignment: u32) Error!void {
@@ -65,11 +74,16 @@ pub const Memory = struct {
     tags: std.ArrayList(u32) = .empty,
     /// The last allocation whose bytes are kept, or zero.
     top: u32 = 0,
+    /// Places that only the running statement needs.
+    temporaries: std.ArrayList(Pointer) = .empty,
+    /// Where a number is built whose own local has no place.
+    desk: Pointer = .{},
 
     pub fn deinit(self: *Memory, a: A) void {
         self.allocations.deinit(a);
         self.bytes.deinit(a);
         self.tags.deinit(a);
+        self.temporaries.deinit(a);
         self.* = undefined;
     }
 
@@ -99,6 +113,24 @@ pub const Memory = struct {
         const info = self.allocations.items[p.id - 1];
         if (info.state != .live) return error.DanglingPointer;
         return info;
+    }
+
+    pub fn temporary(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
+        try self.temporaries.ensureUnusedCapacity(a, 1);
+        const p = try self.alloc(a, size, alignment);
+        self.temporaries.appendAssumeCapacity(p);
+        return p;
+    }
+    /// The statement is over.
+    pub fn sweep(self: *Memory) Error!void {
+        while (self.temporaries.pop()) |p| try self.free(p);
+    }
+
+    /// Room for any number, without a value. The next call takes it away. One at the bottom, made by the first
+    /// call, keeps nothing above it from going.
+    pub fn number(self: *Memory, a: A) Error!Pointer {
+        if (self.desk.id == 0) self.desk = try self.alloc(a, 16, 16) else @memset(self.tags.items[self.allocations.items[self.desk.id - 1].start..][0..16], uninitialized);
+        return self.desk;
     }
 
     pub fn free(self: *Memory, p: Pointer) Error!void {
@@ -135,10 +167,37 @@ pub const Memory = struct {
         }
     }
 
+    pub fn heap(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
+        const p = try self.alloc(a, size, alignment);
+        self.allocations.items[p.id - 1].heap = .own;
+        return p;
+    }
+    pub fn origin(self: *const Memory, id: u32) Error!@FieldType(Allocation, "heap") {
+        return (try self.allocation(.{ .id = id })).heap;
+    }
+    pub fn unheap(self: *Memory, p: Pointer, size: u64, alignment: u32) Error!void {
+        const info = try self.allocation(p);
+        if (p.offset != 0 or info.heap != .own) return error.NotOnTheHeap;
+        if (info.size != size or info.alignment != alignment) return error.InvalidHeapLayout;
+        try self.free(p);
+    }
+    /// Nothing writes to it from here on, and the constant may keep it.
+    pub fn publish(self: *Memory, p: Pointer) Error!void {
+        const info = try self.allocation(p);
+        if (p.offset != 0 or info.heap != .own) return error.NotOnTheHeap;
+        self.allocations.items[p.id - 1].heap = .global;
+        self.allocations.items[p.id - 1].frozen = true;
+    }
+
     pub fn freeze(self: *Memory, p: Pointer) Error!void {
         _ = try self.allocation(p);
         if (p.offset != 0) return error.NotAllocationBase;
         self.allocations.items[p.id - 1].frozen = true;
+    }
+
+    /// Whether some pointer may still write there.
+    pub fn writable(self: *const Memory, p: Pointer) bool {
+        return !p.shared and p.id != 0 and p.id <= self.allocations.items.len and !self.allocations.items[p.id - 1].frozen;
     }
 
     /// Both ends of an in-bounds offset may point one byte past the allocation.
@@ -146,7 +205,7 @@ pub const Memory = struct {
         const info = try self.allocation(p);
         const end = @as(i128, p.offset) + delta;
         if (p.offset > info.size or end < 0 or end > info.size) return error.OutOfBounds;
-        return .{ .id = p.id, .offset = @intCast(end) };
+        return .{ .id = p.id, .offset = @intCast(end), .shared = p.shared };
     }
 
     fn access(self: *const Memory, p: Pointer, size: u64, alignment: u32, writing: bool) Error!usize {
@@ -154,7 +213,10 @@ pub const Memory = struct {
         const info = try self.allocation(p);
         if (p.offset > info.size or size > info.size - p.offset) return error.OutOfBounds;
         if (info.alignment < alignment or p.offset % alignment != 0) return error.Misaligned;
-        if (writing and info.frozen and size != 0) return error.ReadOnly;
+        if (writing and size != 0) {
+            if (info.frozen) return error.ReadOnly;
+            if (p.shared) return error.WriteThroughShared;
+        }
         if (size != 0) if (info.closed) |why| return why;
         return info.start + @as(usize, @intCast(p.offset));
     }
@@ -206,23 +268,31 @@ pub const Memory = struct {
         return std.mem.readInt(u128, &encoded, .little);
     }
 
+    /// A number is read whole: a pointer in it, or a byte without a value, is a fault even if nobody uses the result.
+    pub fn numeric(self: *const Memory, p: Pointer, size: u64, alignment: u32) Error!void {
+        const pos = try self.access(p, size, alignment, false);
+        for (self.tags.items[pos..][0..@intCast(size)]) |tag| if (tag != plain) return if (tag == uninitialized) error.Uninitialized else error.PointerAsInteger;
+    }
+
     pub fn writePointer(self: *Memory, p: Pointer, alignment: u32, value: Pointer) Error!void {
         const pos = try self.access(p, 8, alignment, true);
         // A raw pointer can be dangling. Only dereferencing checks liveness.
         if (value.id > self.allocations.items.len) return error.UnknownAllocation;
         std.mem.writeInt(u64, self.bytes.items[pos..][0..8], value.offset, .little);
-        for (self.tags.items[pos..][0..8], 0..) |*tag, i| tag.* = pointerTag(value.id, i);
+        for (self.tags.items[pos..][0..8], 0..) |*tag, i| tag.* = pointerTag(value, i);
     }
 
     pub fn readPointer(self: *const Memory, p: Pointer, alignment: u32) Error!Pointer {
         const pos = try self.access(p, 8, alignment, false);
-        const id = self.tags.items[pos] >> 3;
+        const first = self.tags.items[pos];
+        const made: Pointer = .{ .id = first >> 4, .shared = first & 8 != 0 };
         for (self.tags.items[pos..][0..8], 0..) |tag, i| {
             if (tag == uninitialized) return error.Uninitialized;
-            if (tag != pointerTag(id, i)) return error.PartialPointer;
+            if (tag != pointerTag(made, i)) return error.PartialPointer;
         }
         return .{
-            .id = id,
+            .id = made.id,
+            .shared = made.shared,
             .offset = std.mem.readInt(u64, self.bytes.items[pos..][0..8], .little),
         };
     }

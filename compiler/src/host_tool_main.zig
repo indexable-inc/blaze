@@ -1,4 +1,5 @@
-//! What a confined build script starts as `rustc`, `cc`, `c++`, `ar` or `ranlib`. It
+//! What a confined build script starts. As `sh`, `make`, `sed` and the other names of `base/names.zig` it is that
+//! program (`base/`). As `rustc`, `cc`, `c++`, `ar` or `ranlib` it
 //! compiles nothing: it hands its command line, and the sources that a `rustc`
 //! command names, to the driver, waits for the
 //! answer and repeats it. See src/rust/host/tool_broker.zig.
@@ -7,13 +8,32 @@ const Io = std.Io;
 const S = []const u8;
 const Request = @import("rust/host/native_tool.zig").Request;
 const File = @import("rust/host/probes.zig").File;
+const programs = @import("base/programs.zig");
+const shell = @import("base/sh.zig");
+const tool = @import("base/tool.zig");
 
 pub fn main(init: std.process.Init) !void {
+    try base(init);
     ask(init) catch |err| {
         // Its own fault is no answer either.
         std.debug.print("tool request: {t}\n", .{err});
         while (true) try Io.sleep(init.io, .fromSeconds(60), .awake);
     };
+}
+
+/// Returns when the name is not one of the base set.
+fn base(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    const kind = programs.find(std.fs.path.basename(args[0])) orelse return;
+    const words = try a.alloc(S, args.len);
+    for (words, args) |*to, word| to.* = word;
+    words[0] = std.fs.path.basename(args[0]);
+    var env: tool.Env = .empty;
+    for (init.environ_map.keys(), init.environ_map.values()) |name, value| try env.put(a, name, value);
+    // The shell runs every program of the set in itself. `"$0" "$@"` is the program with its own words.
+    const line = if (kind == .shell) words else try std.mem.concat(a, S, &.{ &.{ "sh", "-c", "\"$0\" \"$@\"" }, words });
+    std.process.exit(shell.run(a, line, &env, @import("base/refuse.zig").now));
 }
 
 fn ask(init: std.process.Init) !void {

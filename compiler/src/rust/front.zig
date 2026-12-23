@@ -16,9 +16,12 @@ const Crate = names.Crate;
 const Read = @import("names/modules.zig").Read;
 const Lane = @import("scratch.zig").Lane;
 
+/// Of the source that `pinned` is, by its own `DIGEST`. `release library` makes it.
+const library_digest = @import("../store/pins.zig").library_digest;
+
 pub fn pinned(a: A) !Str {
     const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
-    return std.fs.path.join(a, &.{ home, ".blaze", "library", "5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6", "library" });
+    return std.fs.path.join(a, &.{ home, ".blaze", "library", library_digest, "library" });
 }
 
 /// The library's own record of the Rust commit it is. Panics name its files under it, as rustc's do.
@@ -39,7 +42,7 @@ pub fn mainUnits(a: A, units: []const graph.Unit, dir: []const u8) ![]const usiz
     for (units, 0..) |u, i| if (!u.harness and std.mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
         .lib, .proc_macro => return a.dupe(usize, &.{i}),
         .bin => try programs.append(a, i),
-        .build => {},
+        .build, .@"test" => {},
     };
     if (programs.items.len == 0) return error.NoTargets;
     return programs.items;
@@ -116,6 +119,17 @@ pub const ScriptFacts = struct {
 /// What a crate is built from, as a digest.
 pub const Key = [16]u8;
 
+/// The names of a crate, and the features that it uses without asking for them. `o` has a lane.
+fn checked(a: A, o: names.Options) !Crate {
+    var c = try names.build(a, o);
+    // What stands on no library is one itself: `core`, or a test's file with lang items of its own.
+    if (o.libraries.len == 0) return c;
+    const lane = o.lane.?;
+    defer lane.work.reset(0);
+    try @import("names/gates.zig").check(lane.work.allocator(), &c);
+    return c;
+}
+
 /// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global`, `Shared` and `queries`. This file
 /// names none of it, so that an edit there does not touch the names of the library.
 pub fn Front(comptime Above: type) type {
@@ -131,6 +145,8 @@ pub fn Front(comptime Above: type) type {
         common: ?Above.Shared = null,
         base: ?*Above.Database = null,
         lane: Lane,
+        /// The system that the library is for, and so every crate here. Empty in tests that have no library.
+        triple: Str = "",
 
         pub fn init(a: A, libraries: []const *const Crate) !Self {
             const symbols = if (libraries.len != 0) libraries[0].symbols else blk: {
@@ -175,7 +191,7 @@ pub fn Front(comptime Above: type) type {
             const c = try s.a.create(Crate);
             var o = options;
             o.lane = &s.lane;
-            c.* = try names.build(s.a, o);
+            c.* = try checked(s.a, o);
             try s.crates.append(s.a, c);
             return c;
         }
@@ -246,6 +262,10 @@ pub const Plan = struct {
     scoring: bool = false,
     reviewed: []const ScriptFacts = &.{},
     printed: ?names.Printed = null,
+    /// By unit: the source that stands here for a macro crate of another system. See `half`.
+    faces: []const ?Str = &.{},
+    /// Whether a later check wants to put an edited body into the crates; see `names/splice.zig`.
+    again: bool = false,
 
     /// Builds the `roots` and all that they depend on.
     pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
@@ -275,6 +295,52 @@ pub const Plan = struct {
     pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, images: []const ?@import("host/mod.zig").Image) !void {
         if (p.cursor != 0) return error.HostPlanAlreadyStarted;
         p.scripts = try cache.execute(a, p.units, p.needed, images);
+    }
+
+    /// Whether some crates are for another system than `triple`.
+    pub fn mixed(p: *const Plan, triple: Str) bool {
+        for (p.units, p.needed) |u, needed| if (needed and !std.mem.eql(u8, u.triple, triple)) return true;
+        return false;
+    }
+
+    /// The part for `triple`. A lang item, an impl and a layout are those of one system, so a session has one, and
+    /// the crates that only build scripts and macros use are in another. All that crosses is a macro crate, which
+    /// stands here as `faces` has it: without its dependencies. Units keep their numbers.
+    pub fn half(p: *const Plan, a: A, triple: Str, faces: []const ?Str) !Plan {
+        if (p.cursor != 0 or p.faces.len != 0) return error.PlanAlreadyStarted;
+        const units = try a.dupe(Unit, p.units);
+        var out = p.*;
+        out.units = units;
+        out.needed = try a.alloc(bool, units.len);
+        @memset(out.needed, false);
+        out.built = try a.dupe(?*const Crate, p.built);
+        out.ns = try a.dupe(u64, p.ns);
+        out.instructions = try a.dupe(u64, p.instructions);
+        out.faces = faces;
+        for (p.units, p.needed, 0..) |u, needed, i| {
+            if (!needed or !std.mem.eql(u8, u.triple, triple)) continue;
+            out.needed[i] = true;
+            for (u.dependencies) |dep| {
+                const other = &units[dep.unit];
+                if (std.mem.eql(u8, other.triple, triple)) continue;
+                if (other.target.kind != .proc_macro) return error.UnitOfAnotherSystem;
+                if (dep.unit >= faces.len or faces[dep.unit] == null) return error.MacroCrateWithoutFace;
+                other.triple = triple;
+                other.dependencies = &.{};
+                out.needed[dep.unit] = true;
+            }
+        }
+        return out;
+    }
+
+    /// The macro crates that a unit for `triple` uses and that are for another system.
+    pub fn crossing(p: *const Plan, a: A, triple: Str) ![]const usize {
+        var out: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
+        for (p.units, p.needed) |u, needed| {
+            if (!needed or !std.mem.eql(u8, u.triple, triple)) continue;
+            for (u.dependencies) |dep| if (!std.mem.eql(u8, p.units[dep.unit].triple, triple)) try out.put(a, dep.unit, {});
+        }
+        return out.keys();
     }
 
     pub fn missingOutput(p: *const Plan, index: usize) bool {
@@ -353,7 +419,7 @@ pub const Plan = struct {
         o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
         o.lane = &s.lane;
         const c = try a.create(Crate);
-        c.* = try names.build(a, o);
+        c.* = try checked(a, o);
         // It is the plan's.
         c.options.expander = null;
         c.options.lane = null;
@@ -419,7 +485,7 @@ pub const Plan = struct {
                 o.lane = lane;
                 o.queue = &x.queue;
                 const c = try x.session.a.create(Crate);
-                c.* = try names.build(x.session.a, o);
+                c.* = try checked(x.session.a, o);
                 x.plan.built[unit] = c;
                 x.plan.ns[unit] = now() - start;
                 x.session.crates.items[id] = c;
@@ -473,6 +539,17 @@ pub const Plan = struct {
     /// Reads only what `index` depends on, so any thread can ask once those are built.
     fn options(p: *Plan, s: anytype, index: usize, id: usize, read: Read) !names.Options {
         var u = p.units[index];
+        if (s.triple.len != 0 and !std.mem.eql(u8, s.triple, u.triple)) return error.UnitOfAnotherSystem;
+        if (index < p.faces.len) if (p.faces[index]) |source| return .{
+            .id = @fromBackingInt(@as(u32, @intCast(id))),
+            .symbols = s.symbols,
+            .file = u.root,
+            .source = source,
+            .printed = p.printed,
+            .read = read,
+            .edition = u.edition,
+            .name = u.crate_name,
+        };
         var given: ?@import("host/mod.zig").Output = null;
         if (u.build_script) |script| {
             if (script >= index or p.units[script].target.kind != .build) return error.InvalidBuildOrder;
@@ -517,11 +594,13 @@ pub const Plan = struct {
         return .{
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
+            .again = p.again,
             .libraries = try s.preludes(deps.items),
             .file = u.root,
             .printed = p.printed,
             .read = read,
             .edition = u.edition,
+            .program = u.target.kind != .lib and u.target.kind != .proc_macro and !u.harness,
             .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},
@@ -531,7 +610,7 @@ pub const Plan = struct {
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,
             .harness = u.harness,
-            .program = (u.target.kind == .bin or u.target.kind == .build) and !u.harness,
+            .published = u.package.checksum != null,
         };
     }
 };

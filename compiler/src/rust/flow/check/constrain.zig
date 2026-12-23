@@ -93,6 +93,15 @@ const Demand = struct { def: Def, args: T, thorough: u32 };
 /// `thorough` asks more of the same goal.
 const Goal = struct { pred: T, thorough: u32 };
 const Position = struct { node: Node, way: Way };
+/// What names one function in a call: its type without lifetimes, and what else decides the constraints of naming it.
+/// Everything that only the body decides, such as its bounds, is the same for all calls in it.
+const Callee = struct { t: T, hidden: u32, how: u32 };
+const Span = struct { start: usize, len: usize };
+/// The constraints of one call's function, as places in the lists. Nodes from `base` on are its own: the same
+/// constraints with others in their place are those of the next call.
+const Record = struct { base: Node, nodes: Node, rigid: Span, hard: Span, returned: Span, sig: ty.List };
+/// Each replay is compared with the walk that it saves. In all tests, and in a program that asks for it.
+const compares = @import("builtin").is_test or @hasDecl(@import("root"), "compare_replays");
 /// A region of the value behind an opaque type. It has to be one of the lifetimes that
 /// the type captures, or `'static`: the caller sees no others.
 pub const Choice = struct { node: Node, from: []const Node };
@@ -159,6 +168,8 @@ pub fn Constraints(comptime Q: type) type {
         projections: IdMap(T, T) = .empty,
         /// Those whose value is being looked for, without lifetimes.
         sought: IdMap(T, void) = .empty,
+        /// How often one of those stood for itself. What was made meanwhile is no answer to keep.
+        interim: usize = 0,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
         meanings: IdMap(T, T) = .empty,
@@ -166,6 +177,9 @@ pub fn Constraints(comptime Q: type) type {
         goals: IdMap(Goal, void) = .empty,
         /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
         demanded: IdMap(Demand, void) = .empty,
+        /// Null after one call that made nodes which stand for any lifetime. A goal without lifetimes of the body
+        /// makes those once for all calls, so the next call says which are its own.
+        records: IdMap(Callee, ?Record) = .empty,
         sealed: bool = false,
         autos: [2]IdMap(T, bool) = @splat(.empty),
         /// Structs whose fields `implied` has read.
@@ -456,6 +470,7 @@ pub fn Constraints(comptime Q: type) type {
                 if (w.depth == 128) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
+                const interim = s.interim;
                 switch (s.ts.get(t)) {
                     .re_erased => return switch (w.erased) {
                         .fresh => s.fresh(),
@@ -487,7 +502,7 @@ pub fn Constraints(comptime Q: type) type {
                         else => unreachable,
                     };
                 } else if (k == .alias and s.ts.flags(out).outer == 0) out = try s.project(out);
-                try s.landed.put(s.a, out, {});
+                if (s.interim == interim) try s.landed.put(s.a, out, {});
                 return out;
             }
         };
@@ -554,9 +569,7 @@ pub fn Constraints(comptime Q: type) type {
                         else => unreachable,
                     };
                     var w: Erase = .{ .s = s };
-                    const bare = try fold.mapChildren(s.ts, t, &w);
-                    // Body types erase what a function pointer binds.
-                    break :blk if (k == .fn_ptr) try fold.erase(s.ts, bare) else bare;
+                    break :blk try fold.mapChildren(s.ts, t, &w);
                 },
             };
             try s.erasures.put(s.a, t, out);
@@ -1147,11 +1160,12 @@ pub fn Constraints(comptime Q: type) type {
             if (slot.found_existing) return slot.value_ptr.*;
             // Finding such a value can ask for this bound.
             slot.value_ptr.* = row.erased;
+            const interim = s.interim;
             const out = try s.erase(switch (s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh)))) {
                 inline .is_trait, .is_projection => |v| v.args,
                 else => unreachable,
             });
-            try s.meanings.put(s.a, row.pred, out);
+            if (s.interim == interim) try s.meanings.put(s.a, row.pred, out) else _ = s.meanings.remove(row.pred);
             return out;
         }
         /// A projection has one value, so several bounds that give it one all name that one.
@@ -1594,19 +1608,23 @@ pub fn Constraints(comptime Q: type) type {
 
         /// The value of a projection, or itself when nothing more is known.
         fn project(s: *S, t: T) anyerror!T {
-            const slot = try s.projections.getOrPut(s.a, t);
-            if (slot.found_existing) return slot.value_ptr.*;
-            slot.value_ptr.* = t;
+            if (s.projections.get(t)) |known| return known;
             try s.spend();
             // The impl can take the value from this projection again, through `where F: FnMut(A) -> R`
             // and a bound that says `R` is the projection. It stands for itself, and each round gives
             // it new lifetimes: the ones that it came with are what the body says.
             const bare = try s.erase(t);
-            if ((try s.sought.getOrPut(s.a, bare)).found_existing) return t;
+            if ((try s.sought.getOrPut(s.a, bare)).found_existing) {
+                s.interim += 1;
+                return t;
+            }
             defer _ = s.sought.remove(bare);
+            const interim = s.interim;
             const found = try s.value(t);
             const out = if (found != t and try s.erase(found) == bare) t else found;
-            try s.projections.put(s.a, t, out);
+            // Nothing else is sought, so only this one stood for itself.
+            if (s.sought.count() == 1) s.interim = interim;
+            if (s.interim == interim) try s.projections.put(s.a, t, out);
             const alias = s.ts.get(t).alias;
             // Types keep it as itself where a bound such as `Self: Sub` hides the impl. All that they
             // compared with it is compared here as `out`, with its lifetimes.
@@ -1754,9 +1772,10 @@ pub fn Constraints(comptime Q: type) type {
         fn call(s: *S, callee: g.Operand, ops: []const g.Operand, dest: g.Place) !void {
             const args = try s.a.alloc(T, ops.len);
             for (args, ops) |*t, op| t.* = try s.operand(op);
+            const into = try s.place(dest);
+            if (s.plain(callee)) |key| return s.apply(try s.replayed(key, callee), args, into);
             var t = try s.operand(callee);
             var given: []const T = args;
-            const into = try s.place(dest);
             if (s.ts.get(t) == .fn_def and s.q.kind(s.ts.get(t).fn_def.def) == .closure) {
                 // The closure itself comes first, and the rest can be one tuple.
                 if (args.len == 0) return error.GapClosureCall;
@@ -1774,6 +1793,118 @@ pub fn Constraints(comptime Q: type) type {
             const sig = try s.callable(t, .called, .some, 0) orelse return error.GapRegionCallee;
             try s.apply(sig, given, into);
         }
+        /// Null where the constraints of naming this function are not those of another call.
+        fn plain(s: *S, op: g.Operand) ?Callee {
+            if (op != .constant or op.constant.value != .zero_sized or op.constant.written.len != 0 or s.sought.count() != 0) return null;
+            const t = op.constant.ty;
+            if (s.ts.tag(t) != .fn_def or s.q.kind(s.ts.get(t).fn_def.def) == .closure) return null;
+            const how: packed struct(u32) { returned: bool, guess: bool, outlives_only: bool, _: u29 = 0 } = .{ .returned = s.out == .returned, .guess = s.guess, .outlives_only = s.outlives_only };
+            return .{ .t = t, .hidden = @intCast(s.hidden_types.count()), .how = @bitCast(how) };
+        }
+        /// The signature of a function for one call. The first call that leaves nothing but nodes and edges is recorded.
+        fn replayed(s: *S, key: Callee, op: g.Operand) !Sig {
+            const known = s.records.get(key);
+            if (known != null and known.? != null) {
+                const r = known.?.?;
+                const base = s.nodes;
+                if (compares) try s.compare(r, op) else {
+                    if (r.nodes > (1 << 22) - base) return error.GapRegionCount;
+                    s.nodes += r.nodes;
+                    try s.replay(r, base, &s.rigid, &s.hard, &s.returned);
+                }
+                var w: Moved = .{ .s = s, .from = r.base, .len = r.nodes, .to = base };
+                const items = s.ts.items(try w.visit(r.sig));
+                return .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
+            }
+            const mark = s.marked();
+            const starts = .{ s.nodes, s.rigid.items.len, s.hard.items.len, s.returned.items.len };
+            const sig = try s.callable(try s.operand(op), .called, .some, 0) orelse return error.GapRegionCallee;
+            if (!std.meta.eql(mark, s.marked())) return sig;
+            for (s.rigid.items[starts[1]..]) |r| if (r.thread or r.args != null or r.subject != null) return sig;
+            if (known == null and s.rigid.items.len != starts[1]) {
+                try s.records.put(s.a, key, null);
+                return sig;
+            }
+            const terms = try s.a.alloc(Arg, sig.inputs.len + 1);
+            @memcpy(terms[0..sig.inputs.len], sig.inputs);
+            terms[sig.inputs.len] = .of(.ty, sig.output);
+            try s.records.put(s.a, key, .{
+                .base = starts[0],
+                .nodes = s.nodes - starts[0],
+                .rigid = .{ .start = starts[1], .len = s.rigid.items.len - starts[1] },
+                .hard = .{ .start = starts[2], .len = s.hard.items.len - starts[2] },
+                .returned = .{ .start = starts[3], .len = s.returned.items.len - starts[3] },
+                .sig = try s.ts.list(terms),
+            });
+            return sig;
+        }
+        /// What a call can leave besides nodes, edges and answers that are the same whenever they are asked for.
+        fn marked(s: *const S) [7]usize {
+            return .{ s.due.items.len, s.known.items.len, s.choices.items.len, s.hidden_types.count(), s.promised.count(), s.interim, @intFromBool(s.vague) };
+        }
+        fn replay(s: *S, r: Record, base: Node, rigid: *std.ArrayList(Rigid), hard: *std.ArrayList(Edge), returned: *std.ArrayList(Edge)) !void {
+            const w: Moved = .{ .s = s, .from = r.base, .len = r.nodes, .to = base };
+            try rigid.ensureUnusedCapacity(s.a, r.rigid.len);
+            for (s.rigid.items[r.rigid.start..][0..r.rigid.len]) |x| {
+                var own_rigid = x;
+                own_rigid.node = w.node(x.node);
+                rigid.appendAssumeCapacity(own_rigid);
+            }
+            for ([_]Span{ r.hard, r.returned }, [_]*std.ArrayList(Edge){ &s.hard, &s.returned }, [_]*std.ArrayList(Edge){ hard, returned }) |span, from, to| {
+                try to.ensureUnusedCapacity(s.a, span.len);
+                for (from.items[span.start..][0..span.len]) |e|
+                    to.appendAssumeCapacity(.{ .from = w.node(e.from), .to = w.node(e.to), .guess = e.guess, .at = s.at });
+            }
+        }
+        /// Walks, and expects the constraints of the record. An edge between nodes that both calls share can be there
+        /// from the first one only, and so can a node without an edge.
+        fn compare(s: *S, r: Record, op: g.Operand) !void {
+            const base = s.nodes;
+            var rigid: std.ArrayList(Rigid) = .empty;
+            var hard: std.ArrayList(Edge) = .empty;
+            var returned: std.ArrayList(Edge) = .empty;
+            try s.replay(r, base, &rigid, &hard, &returned);
+            const mark = s.marked();
+            const starts = .{ s.rigid.items.len, s.hard.items.len, s.returned.items.len };
+            const sig = try s.callable(try s.operand(op), .called, .some, 0) orelse return error.GapRegionCallee;
+            var w: Moved = .{ .s = s, .from = r.base, .len = r.nodes, .to = base };
+            const items = s.ts.items(try w.visit(r.sig));
+            var same = s.nodes - base <= r.nodes and std.meta.eql(mark, s.marked()) and items.len - 1 == sig.inputs.len and items[items.len - 1].term() == sig.output;
+            if (same) for (items[0 .. items.len - 1], sig.inputs) |x, y| {
+                same = same and x.term() == y.term();
+            };
+            same = same and rigid.items.len == s.rigid.items.len - starts[0];
+            if (same) for (rigid.items, s.rigid.items[starts[0]..]) |x, y| {
+                same = same and std.meta.eql(x, y);
+            };
+            for ([_][]const Edge{ hard.items, returned.items }, [_][]const Edge{ s.hard.items[starts[1]..], s.returned.items[starts[2]..] }) |want, have| {
+                for (have) |e| same = same and holds(want, e);
+                for (want) |e| same = same and (e.from < base and e.to < base or holds(have, e));
+            }
+            if (!same) return error.ReplayDiffers;
+        }
+        fn holds(list: []const Edge, e: Edge) bool {
+            for (list) |x| if (x.from == e.from and x.to == e.to and x.guess == e.guess) return true;
+            return false;
+        }
+        /// Puts the nodes of one call in the place of another's.
+        const Moved = struct {
+            s: *S,
+            from: Node,
+            len: Node,
+            to: Node,
+            fn node(w: Moved, n: Node) Node {
+                return if (n >= w.from and n - w.from < w.len) n - w.from + w.to else n;
+            }
+            pub fn visit(w: *Moved, t: T) anyerror!T {
+                const s = w.s;
+                if (!s.ts.flags(t).has_infer) return t;
+                if (s.ts.tag(t) == .re_infer) return s.term(w.node(s.ts.get(t).re_infer.id));
+                const out = try fold.mapChildren(s.ts, t, w);
+                if (out != t and s.landed.contains(t)) try s.landed.put(s.a, out, {});
+                return out;
+            }
+        };
         fn apply(s: *S, sig: Sig, args: []const T, into: T) !void {
             // C variadic arguments have no declared type.
             if (args.len < sig.inputs.len) return error.GapCallArguments;
@@ -2635,10 +2766,12 @@ pub fn Constraints(comptime Q: type) type {
 
         fn walk(s: *S) !void {
             const sizes = s.q.lang(.sized);
-            for (s.locals) |t| {
+            var owed: IdMap(T, void) = .empty;
+            for (s.locals, s.b.locals) |t, l| {
                 try s.sized(t, 0);
-                // Its well-formedness gives the lifetimes that the projections in its fields ask for.
-                if (s.paid != null) if (sizes) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
+                // Its well-formedness gives the lifetimes that the projections in its fields ask for. What is paid
+                // names no lifetime, so two locals of one type pay the same.
+                if (s.paid != null and !(try owed.getOrPut(s.a, l.ty)).found_existing) if (sizes) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
             }
             for (s.b.blocks) |block| {
                 const r = block.statements;

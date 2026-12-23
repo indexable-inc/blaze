@@ -31,7 +31,7 @@ pub fn parse(keep: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition
     };
     const made = try @import("../syntax/parse.zig").parseFull(scratch.allocator(), &view.tokens);
     if (made.tree.errors.items.len != 0) return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse made.tree.errors.items[0]);
-    try spell(scratch.allocator(), &made.tree, &view.tokens, symbols, src);
+    try spell(scratch.allocator(), &made.tree, &view.tokens, symbols, src, 0, 0);
     view.tokens = try view.tokens.keep(keep);
     return .{ .view = view, .src = src, .tree = try made.tree.exact(keep, @import("attrs.zig").conditional(&made.tree, view)), .node = made.node };
 }
@@ -44,18 +44,20 @@ fn lose(keep: A, tokens: *const Tokens, symbols: *tt.Symbols, src: Str, why: tre
 }
 
 /// Gives doc comments that a macro reads their text. The others have a node, and `proc.zig` finds theirs in the file.
-fn spell(scratch: A, t: *const tree.Tree, tokens: *Tokens, symbols: *tt.Symbols, src: Str) !void {
+/// Only of tokens and nodes that are not before the given ones.
+pub fn spell(scratch: A, t: *const tree.Tree, tokens: *Tokens, symbols: *tt.Symbols, src: Str, token: u32, first: usize) !void {
     var left: std.ArrayList(u32) = .empty;
-    for (tokens.tags, 0..) |tag, i| if (tag == .doc_outer or tag == .doc_inner) try left.append(scratch, @intCast(i));
+    for (tokens.tags[token..], token..) |tag, i| if (tag == .doc_outer or tag == .doc_inner) try left.append(scratch, @intCast(i));
     if (left.items.len == 0) return;
     var marked: std.DynamicBitSetUnmanaged = try .initEmpty(scratch, tokens.tags.len);
-    for (0..t.len()) |n| {
+    for (first..t.len()) |n| {
         const node: tree.Index = @fromBackingInt(@as(u32, @intCast(n)));
         if (t.tag(node) == .doc) marked.set(@backingInt(t.token(node)));
     }
     const text = @constCast(tokens.text.all);
+    const source = @import("../syntax/source.zig");
     for (left.items) |i| {
-        if (!marked.isSet(i)) text[i] = try symbols.intern(@import("../syntax/source.zig").comment(src, tokens.starts.?.at(i)));
+        if (!marked.isSet(i)) text[i] = try source.intern(scratch, symbols, source.comment(src, tokens.starts.?.at(i)));
     }
 }
 

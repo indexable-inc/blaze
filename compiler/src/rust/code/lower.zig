@@ -2,6 +2,7 @@
 //! an integer of odd width is extended to its storage by its sign. Signed
 //! operations sign extend at the use, including casts.
 pub const constants = @import("constants.zig");
+pub const validity = @import("validity.zig");
 pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const enums = @import("enums.zig");

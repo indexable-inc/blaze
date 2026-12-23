@@ -14,24 +14,36 @@ const Line = struct {
     file: S,
     spot: ?names.Spot,
 
-    fn before(_: void, x: Line, y: Line) bool {
-        switch (std.mem.order(u8, x.file, y.file)) {
-            .lt => return true,
-            .gt => return false,
-            .eq => {},
-        }
-        const a = if (x.spot) |s| s.offset else 0;
-        const b = if (y.spot) |s| s.offset else 0;
-        if (a != b) return a < b;
-        const left = @backingInt(std.meta.activeTag(x.fault.cause));
-        const right = @backingInt(std.meta.activeTag(y.fault.cause));
-        if (left != right) return left < right;
-        return std.mem.lessThan(u8, x.fault.reason, y.fault.reason);
+    /// Which cause it is, and where.
+    fn order(x: Line, y: Line) std.math.Order {
+        const file = std.mem.order(u8, x.file, y.file);
+        if (file != .eq) return file;
+        const place = std.math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
+        if (place != .eq) return place;
+        const cause = std.math.order(@backingInt(std.meta.activeTag(x.fault.cause)), @backingInt(std.meta.activeTag(y.fault.cause)));
+        return if (cause != .eq) cause else std.mem.order(u8, x.fault.reason, y.fault.reason);
     }
 
-    /// The same source can be built twice, as a dependency and for a build script.
+    /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
+    fn before(_: void, x: Line, y: Line) bool {
+        const first = x.order(y);
+        if (first != .eq) return first == .lt;
+        for ([_][2]S{ .{ x.fault.left, y.fault.left }, .{ x.fault.right, y.fault.right } }) |two| {
+            // The shortest type says it best.
+            if (two[0].len != two[1].len) return two[0].len < two[1].len;
+            const text = std.mem.order(u8, two[0], two[1]);
+            if (text != .eq) return text == .lt;
+        }
+        const codes = std.mem.order(u16, x.fault.codes, y.fault.codes);
+        if (codes != .eq) return codes == .lt;
+        const a = x.spot orelse return false;
+        const b = y.spot orelse return false;
+        return if (a.len != b.len) a.len < b.len else !a.expanded and b.expanded;
+    }
+
+    /// The same source can be built twice, as a dependency and for a build script, and a macro can make one fault often.
     fn same(x: Line, y: Line) bool {
-        return !before({}, x, y) and !before({}, y, x);
+        return x.order(y) == .eq;
     }
 };
 
@@ -88,6 +100,25 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
     } else if (r.status() != 0) {
         try w.print("`{s}` is not checked in full: {d} of {d} bodies were, and {d} place{s} above stopped the rest", .{ name, r.checked, r.bodies, open.len, if (open.len == 1) "" else "s" });
         if (cut != 0) try w.print(" ({d} definitions use something that was refused)", .{cut});
+        try w.writeByte('\n');
+    }
+}
+
+/// The same faults, `file:line: cause` each, for programs.
+pub fn flat(a: A, w: *Io.Writer, dir: S, r: check.Report) !void {
+    var all: std.ArrayList(Line) = .empty;
+    for (r.faults) |*f| {
+        if (f.cause == .cut) continue;
+        const spot = if (f.at) |at| try at.crate.find(at.place, at.token) else null;
+        const file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "";
+        try all.append(a, .{ .fault = f, .spot = spot, .file = try paths.shown(a, dir, file) });
+    }
+    for (try sorted(all.items)) |line| {
+        try w.print("{s}:{d}: ", .{ line.file, if (line.spot) |s| s.line() else 1 });
+        if (line.fault.certain) try sentence(w, line.fault.*) else {
+            try w.writeAll("not checked: ");
+            try skip(w, line.fault.*);
+        }
         try w.writeByte('\n');
     }
 }
@@ -189,7 +220,6 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .no_module => return w.print("`{s}` is no module, and only a module can see an item", .{f.reason}),
             .dependent_parameter => return w.print("the type of a constant parameter cannot name `{s}`, another parameter", .{f.reason}),
             .module_arguments => return w.print("`{s}` is a module here, which takes no generic arguments", .{f.reason}),
-            .outer_return => return w.writeAll("a `return` outside a function: a constant ends with its value"),
             .parameter_pattern => return w.writeAll("a function without a body only names its parameters: write `name` or `_` here"),
             .dotted_range => return w.writeAll("since edition 2021 a range pattern is written with `..=`"),
             .needless_visibility => return w.writeAll("nothing decides who sees this but the item that it belongs to: remove the `pub`"),
@@ -281,11 +311,13 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .unsized_move => return w.print("a value of type `{s}` cannot be moved: its size is not known", .{l}),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
+                .return_outside_function => return w.writeAll("this needs a function or a closure to leave, and a constant, a static, a length and a discriminant are neither"),
                 .unordered_range => return w.writeAll("only numbers and characters have a range pattern"),
                 .moved_capture => return w.writeAll("this closure can be called more than once, so it cannot move out what it captured"),
                 .fixed_borrow => return w.writeAll("this cannot be borrowed as `&mut`: what it is reached through gives only shared access"),
                 .fixed_assignment => return w.writeAll("this cannot be assigned: what it is reached through gives only shared access"),
                 .invalid_place, .invalid_changed_place => return w.writeAll("this cannot be assigned to"),
+                .named_destructor => return w.writeAll("a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`"),
                 .needs_unsafe => return w.writeAll("this needs an `unsafe` block"),
                 .wildcard_enum_arm => return w.writeAll("name every variant of the enum: in the blaze edition `_` does not stand for them"),
                 .write_the_type => return w.writeAll("write the type here: the blaze edition does not guess it"),
@@ -296,7 +328,6 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .not_a_witness => return w.writeAll("`with` needs an impl here"),
                 .missing_capability => return w.writeAll("no value in scope has the type of the `using` parameter"),
                 .ambiguous_capability => return w.writeAll("several values in scope have the type of the `using` parameter"),
-                .explicit_destructor => return w.writeAll("a destructor cannot be called by name: pass the value to `drop`, or let it go out of scope"),
                 .not_const => return w.writeAll("a constant cannot call a function that is not `const`"),
                 .thread_local_in_constant => return w.writeAll("a constant cannot use a `#[thread_local]` static: each thread has its own"),
                 .member_escapes => return w.writeAll("a type of an `inline for` member is used outside the loop"),
@@ -309,6 +340,9 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .bound => "what this holds while it is suspended does not meet a bound",
             .uninitialized => "this is used before it has a value on every path",
             .moved => "this value was moved before",
+            .constant_drop => "the destructor of this value cannot run while compiling",
+            .kept_cell => "a constant cannot keep a reference to a temporary that can change behind it; name the value in a `static` of its own",
+            .kept_mut => "a constant cannot keep a `&mut` to a temporary",
             .immutable => "this is assigned twice, or borrowed as `&mut`, but it is not `mut`",
             .double_mut => "this is already borrowed as `&mut`",
             .conflict => "this borrow conflicts with one that is still in use",
@@ -331,6 +365,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .sizes_differ => "these two types do not always have the same size, so one cannot be read as the other",
             .unaligned => "this field of a packed type may lie at an address that its type does not allow, so no reference to it can exist; copy the value, or take its address with `&raw const`",
             .endless => "this future holds itself, so it has no size; box the call, as in `Box::pin(f()).await`",
+            .unending => "a value of this type owns ever larger types without end, so no code can drop it",
             .destroyed => "the destructor of what holds this could still use it, so it cannot stay borrowed",
             .thread_borrow => "a reference to a thread-local variable outlives the function that made it",
             .arithmetic_may_overflow => "this arithmetic may overflow",
@@ -378,6 +413,7 @@ fn rule(code: u16) S {
         200 => "this trait is `unsafe`, so its impl must be too",
         201 => "this impl defines the same item twice",
         204 => "this type cannot be `Copy`: one of its fields is not",
+        367 => "this destructor can run while compiling, but a field's cannot",
         207 => "this parameter does not appear in the trait, the type or a bound of the impl",
         210 => "this impl of a foreign trait needs a type of this crate before its parameters",
         220 => "there is no associated type with this name",
@@ -451,5 +487,18 @@ test "project. a bound that does not hold is told with the one that it comes dow
         var w: Io.Writer = .fixed(&buffer);
         try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = row[0], .right = row[1] });
         try std.testing.expectEqualStrings(row[2], w.buffered());
+    }
+}
+
+test "project. of one fault that a macro makes several times the same one is shown in every order" {
+    const types = [_]S{ "&Map<(T1, T2)>", "&Map<(T1,)>", "&Map<(T1, T2, T3)>", "&Map<(T0,)>" };
+    var faults: [types.len]check.Fault = undefined;
+    for (&faults, types) |*f, left| f.* = .{ .cause = .{ .typed = .no_method }, .state = .wrong, .reason = "no_method", .at = null, .left = left };
+    for (0..types.len) |turn| {
+        var lines: [types.len]Line = undefined;
+        for (&lines, 0..) |*line, i| line.* = .{ .fault = &faults[(i + turn) % types.len], .file = "a.rs", .spot = null };
+        const shown = try sorted(&lines);
+        try std.testing.expectEqual(1, shown.len);
+        try std.testing.expectEqualStrings("&Map<(T0,)>", shown[0].fault.left);
     }
 }

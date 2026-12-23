@@ -180,7 +180,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
             switch ((try s.prove(try between(c, tr, current, idx))).status) {
                 .yes => break,
                 .ambiguous => {
-                    var candidates = c.q.implsOf(tr, .of(c.ts, current));
+                    var candidates = c.q.implsOf(c.table.home, tr, .of(c.ts, current));
                     if (k != .adt or candidates.next() != null) break;
                     for (c.ts.items(s.env)) |arg| {
                         const pred = c.ts.get(arg.term());

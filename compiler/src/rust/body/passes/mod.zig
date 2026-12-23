@@ -478,8 +478,10 @@ fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
     if (n != .call) return false;
     const callee = c.ts.get(adjusted(t, n.call.callee));
     if (callee != .fn_def) return false;
-    const shows = c.q.lang(.panic_display) orelse return false;
-    if (callee.fn_def.def != shows) return false;
+    switch (c.q.langOf(callee.fn_def.def) orelse return false) {
+        .panic_display, .begin_panic => {},
+        else => return false,
+    }
     const shown = c.ts.get(c.ts.items(callee.fn_def.args)[0].term());
     return shown != .ref or shown.ref.ty != ty.Term.prim(.str);
 }
@@ -585,16 +587,6 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     return null;
 }
 
-/// Whether `d` is the destructor of a type, which runs once, when the value goes. Only the trait's own default calls one.
-fn destructor(q: anytype, owner: ids.Def, d: ids.Def) !bool {
-    if (comptime !@hasDecl(@TypeOf(q.*), "lang")) return false;
-    const drop = q.lang(.drop) orelse return false;
-    if (q.kind(d) != .assoc_fn or q.parent(owner) == drop) return false;
-    const holder = q.parent(d) orelse return false;
-    if (q.kind(holder) != .impl) return holder == drop;
-    return if ((try q.impl(holder)).trait) |tr| tr.def == drop else false;
-}
-
 /// Whether the body may name each item that it names.
 fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
     for (b.exprs, 0..) |n, i| {
@@ -620,14 +612,16 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
-            .path => |p| if (r != .item) continue else if (p.rest.len != 0) r.item.def else {
-                // Names saw to the rest.
-                if (try destructor(q, b.owner, r.item.def)) return .{ .origin = b.expr_origins[i], .code = .explicit_destructor };
-                continue;
-            },
+            .path => |p| if (p.rest.len != 0 and r == .item) blk: {
+                // What a trait's impl gives a pattern (`compared` in `check/mod.zig`) is as visible as the trait, which found it.
+                if (comptime @hasDecl(@TypeOf(q.*), "impl")) if (q.kind(r.item.def) == .assoc_const) {
+                    const owner = q.parent(r.item.def) orelse return error.MissingAssociatedOwner;
+                    if (q.kind(owner) == .impl and (try q.impl(owner)).trait != null) continue;
+                };
+                break :blk r.item.def;
+            } else continue,
             else => continue,
         };
-        if (try destructor(q, b.owner, def)) return .{ .origin = b.expr_origins[i], .code = .explicit_destructor };
         if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
     }
     return null;

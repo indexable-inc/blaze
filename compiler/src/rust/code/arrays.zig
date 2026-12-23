@@ -324,8 +324,8 @@ pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Ope
     if (!counts(index.t)) return error.PointerTypeMismatch;
     const word: u64 = @truncate(index.bits);
     const n: i128 = if (index.t == ty.Ty.prim(.isize)) @as(i64, @bitCast(word)) else word;
-    const delta = std.math.cast(i64, n * (try frame.shape(elem)).size) orelse return error.PointerOffsetOverflow;
-    const to = if (inside and delta != 0) try frame.mem.offset(base, delta) else base.wrapping(delta);
+    const bytes = n * (try frame.shape(elem)).size;
+    const to = if (inside and bytes != 0) try frame.mem.offset(base, std.math.cast(i64, bytes) orelse return error.OutOfBounds) else base.wrapping(@truncate(bytes));
     try frame.mem.writePointer(dst.address, dst.by(8), to);
 }
 
@@ -354,7 +354,7 @@ pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const n = try frame.operand(op.count);
     const elem = try copyType(frame.ts, frame.table, src.t, dst.t, n.t);
     const info = try frame.shape(elem);
-    const bytes = try std.math.mul(u64, info.size, @intCast(n.bits));
+    const bytes = std.math.mul(u64, info.size, @intCast(n.bits)) catch return error.OutOfBounds;
     try frame.charge(bytes);
     try frame.mem.copy(to, from, bytes, info.alignment, true);
 }

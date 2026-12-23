@@ -118,7 +118,7 @@ fn Compare(comptime Q: type) type {
             const a = q.query_scratch orelse q.types.allocator();
             try local.init(a);
             defer local.deinit();
-            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
+            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local }, c.member.owner());
             defer table.deinit();
             var cache: types.solve.Cache = .{};
             const env = try c.assumed(a, table.ts, subst);
@@ -183,7 +183,7 @@ fn Compare(comptime Q: type) type {
             var local: ty.Types.Local = undefined;
             try local.init(a);
             defer local.deinit();
-            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
+            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local }, c.member.owner());
             defer table.deinit();
             var cache: types.solve.Cache = .{};
             var solver = types.solve.Solver(Q).init(q, &table, &cache, try table.ts.list(env));
@@ -223,7 +223,7 @@ fn Compare(comptime Q: type) type {
             var local: ty.Types.Local = undefined;
             try local.init(a);
             defer local.deinit();
-            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
+            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local }, owner.owner());
             defer table.deinit();
             var cache: types.solve.Cache = .{};
             var env: std.ArrayList(ty.Arg) = .empty;

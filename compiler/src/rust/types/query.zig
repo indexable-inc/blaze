@@ -24,7 +24,7 @@
 //!   adt(def) Error!*const Adt
 //!   trait(def) Error!*const Trait
 //!   impl(def) Error!*const Impl
-//!   implsOf(trait, SelfKey) ImplIterator       next() ?Def, every impl that may match, blanket ones included
+//!   implsOf(?Crate, trait, SelfKey) ImplIterator  next() ?Def, every impl that may match and that the crate sees, blanket ones included
 //!   inherentImpls(SelfKey) []const Def
 //!   inherentItems(SelfKey, Symbol) []const Def
 //!   traitsWithMember(Symbol) []const Def       to rule out a method name early
@@ -150,6 +150,15 @@ pub const Callable = struct {
     /// A closure in the body being checked can wait for a type to know what it captures, and so its kind.
     pub const Known = enum { signature, kind, all };
 };
+/// What the value of a constant holds, whatever others of its type do: `None` holds nothing.
+pub const Keeps = struct {
+    /// It owes a drop.
+    drop: bool = true,
+    /// It owes one that cannot run while compiling.
+    stuck: bool = true,
+    /// A shared reference can write to it.
+    cell: bool = true,
+};
 pub const Coroutine = struct {
     kind: Kind,
     resume_ty: ty.Term,
@@ -171,7 +180,7 @@ pub const Adt = struct {
     /// A struct or union has exactly one.
     variants: []const Variant,
     repr: Repr,
-    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, non_exhaustive: bool = false, unsafe_fields: bool = false, _: u1 = 0 } = .{},
+    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, maybe_dangling: bool = false, non_exhaustive: bool = false, unsafe_fields: bool = false } = .{},
 
     pub const Variant = struct {
         def: Def,
@@ -306,6 +315,7 @@ pub const LangItem = enum {
     offset_of,
     pointee_trait,
     drop,
+    async_drop,
     drop_glue,
     drop_with,
     manually_drop,
@@ -313,6 +323,7 @@ pub const LangItem = enum {
     owned_box,
     unsafe_cell,
     maybe_uninit,
+    maybe_dangling,
     coerce_unsized,
     dispatch_from_dyn,
     structural_peq,
@@ -407,6 +418,7 @@ pub const LangItem = enum {
     panic,
     panic_fmt,
     panic_display,
+    begin_panic,
     panic_nounwind,
     panic_bounds_check,
     panic_misaligned_pointer_dereference,

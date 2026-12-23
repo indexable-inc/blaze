@@ -35,6 +35,10 @@ test "rust.body inferred receivers and operands wait for the goals that decide t
         .{ "fn f()->bool{let o=none();let n=get(&o)==get(&o);put(&o,L{a:0});n}", null },
         .{ "fn f(){let o=none();let _=get(&o)+get(&o);put(&o,true);}", .unsatisfied_bound },
         .{ "fn f()->bool{let o=none();let n=M+get(&o);put(&o,L{a:0});n}", null },
+        // One impl fits a pair, so the literal beside `x` is a `u8` and not the default.
+        .{ "impl<A:Eq,B:Eq> Eq for (A,B){fn eq(&self,r:&(A,B))->bool{true} fn ne(&self,r:&(A,B))->bool{true}} impl Eq for i32{fn eq(&self,r:&i32)->bool{true} fn ne(&self,r:&i32)->bool{true}} fn f(x:u8)->bool{let n=1;(x,n)==(1,1)}", null },
+        // No number is a pointer, so `m` is a method of `W` itself.
+        .{ "fn f()->u8{W(1).m()} struct W<T>(T); impl<T> W<T>{fn m(&self)->u8{0}} impl<T:D> D for W<T>{type T=T::T;} impl<T:?S> D for &T{type T=T;}", null },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
@@ -64,13 +68,13 @@ test "rust.body a type that only diverges is `!`, in every edition" {
 test "rust.body a destructor is not called by name" {
     const defs = " #[lang=\"sized\"] trait Sized{} #[lang=\"drop\"] trait Drop{fn drop(&mut self){Drop::pin(self)} fn pin(&mut self){}} struct S; impl Drop for S{fn drop(&mut self){}} trait U:Drop{fn m(&mut self);} struct W(S); impl W{fn drop(&mut self){}}";
     inline for ([_]struct { []const u8, ?typed.Code }{
-        .{ "fn f(mut s:S){s.drop()}", .explicit_destructor },
-        .{ "fn f(mut s:S){Drop::drop(&mut s)}", .explicit_destructor },
-        .{ "fn f(mut s:S){S::drop(&mut s)}", .explicit_destructor },
-        .{ "fn f(){let g=<S as Drop>::drop;}", .explicit_destructor },
-        .{ "fn f(x:&mut dyn U){x.drop()}", .explicit_destructor },
-        .{ "fn f<T:U>(x:&mut T){T::drop(x)}", .explicit_destructor },
-        .{ "impl Drop for W{fn drop(&mut self){self.0.drop()}}", .explicit_destructor },
+        .{ "fn f(mut s:S){s.drop()}", .named_destructor },
+        .{ "fn f(mut s:S){Drop::drop(&mut s)}", .named_destructor },
+        .{ "fn f(mut s:S){S::drop(&mut s)}", .named_destructor },
+        .{ "fn f(){let g=<S as Drop>::drop;}", .named_destructor },
+        .{ "fn f(x:&mut dyn U){x.drop()}", .named_destructor },
+        .{ "fn f<T:U>(x:&mut T){T::drop(x)}", .named_destructor },
+        .{ "impl Drop for W{fn drop(&mut self){self.0.drop()}}", .named_destructor },
         .{ "fn f(mut s:W){s.drop()}", null },
         .{ "trait Q{fn drop(&mut self);} fn f<T:Q>(s:&mut T){s.drop()}", null },
     }) |row| {

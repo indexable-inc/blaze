@@ -6,6 +6,7 @@ const Sparse = @import("../../store/sparse.zig").Sparse;
 const tree = @import("../syntax/tree.zig");
 const tokens = @import("../syntax/tokens.zig");
 const Def = ids.Def;
+const Map = @import("../map.zig").Map;
 
 /// One parsed buffer: a file, or the output of one macro call.
 pub const Source = struct {
@@ -74,6 +75,8 @@ pub const ConstContext = union(enum) {
     condition,
     inline_body,
     parameter: Def,
+    /// Not a constant but a block with items: the closure, the constant or the item right around it.
+    block: Def,
 };
 
 /// One row per definition, in source order; a parent comes before its children.
@@ -170,8 +173,6 @@ pub const Code = enum {
     module_arguments,
     /// E0449: the item is as visible as the enum, the trait or the types that it belongs to.
     needless_visibility,
-    /// E0572: no function, closure or future is around the `return`, or a constant is in between.
-    outer_return,
     /// E0130, E0561, E0642: a parameter of a function without a body has at most a name.
     parameter_pattern,
     /// E0783: `...` in a pattern, which editions before 2021 have.
@@ -213,7 +214,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .outer_return, .parameter_pattern, .dotted_range, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
         };
     }
 };
@@ -303,6 +304,10 @@ pub const Places = struct {
     buffers: std.ArrayList([]Slot) = .empty,
     results: std.ArrayList(Partial) = .empty,
     settled: ?Settled = null,
+    /// What came after `settle`: of the body that an edit put into a crate that was done.
+    later: Map(Place, Later) = .empty,
+
+    const Later = struct { owner: ?Def = null, result: ?Partial = null };
 
     const Settled = struct {
         /// The first group of each buffer, and the number of all.
@@ -349,7 +354,8 @@ pub const Places = struct {
     };
 
     pub fn addBuffer(self: *Places, a: A, n: usize) !void {
-        std.debug.assert(self.settled == null);
+        // An expansion in a body that an edit put in: `later` has its places.
+        if (self.settled != null) return;
         const rows = try a.alloc(Slot, n);
         @memset(rows, .{});
         try self.buffers.append(a, rows);
@@ -377,12 +383,19 @@ pub const Places = struct {
     }
 
     pub fn get(self: *const Places, p: Place) ?Def {
-        if (self.settled) |*s| return s.owners.get(s.at(p) orelse return null);
+        if (self.settled) |*s| {
+            if (s.at(p)) |i| if (s.owners.get(i)) |d| return d;
+            return if (self.later.count() == 0) null else (self.later.get(p) orelse return null).owner;
+        }
         const d = (self.slot(p) orelse return null).owner;
         return if (d == Def.none) null else d;
     }
 
     pub fn put(self: *Places, a: A, p: Place, n: usize, d: Def) !void {
+        if (self.settled != null) {
+            if (self.get(p) == d) return;
+            return self.add(a, p, "owner", d);
+        }
         (try self.ensure(a, p, n)).owner = d;
     }
 
@@ -392,12 +405,27 @@ pub const Places = struct {
     }
 
     pub fn path(self: *const Places, p: Place) ?Partial {
-        if (self.settled) |*s| return if (s.results.get(s.at(p) orelse return null)) |x| x.get(p.buffer, s.large) else null;
+        if (self.settled) |*s| {
+            if (s.at(p)) |i| if (s.results.get(i)) |x| return x.get(p.buffer, s.large);
+            return if (self.later.count() == 0) null else (self.later.get(p) orelse return null).result;
+        }
         const id = (self.slot(p) orelse return null).result;
         return if (id == 0) null else self.results.items[id - 1];
     }
 
+    /// What was there when the crate was done stays: a walk of an edited function meets its declaration again.
+    fn add(self: *Places, a: A, p: Place, comptime what: []const u8, x: anytype) !void {
+        if (self.settled.?.at(p)) |i| if (@field(self.settled.?, what ++ "s").get(i) != null) return error.SettledTwice;
+        const e = try self.later.getOrPutValue(a, p, .{});
+        @field(e.value_ptr, what) = x;
+    }
+
     pub fn record(self: *Places, a: A, p: Place, n: usize, r: Partial) !?Partial {
+        if (self.settled != null) {
+            const old = self.path(p);
+            if (old == null or !std.meta.eql(old.?, r)) try self.add(a, p, "result", r);
+            return old;
+        }
         const cell = try self.ensure(a, p, n);
         if (cell.result != 0) {
             const old = self.results.items[cell.result - 1];

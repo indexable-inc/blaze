@@ -1,5 +1,6 @@
 //! One immutable item database and interner per cache. Storage lives in the caller's arena.
 const std = @import("std");
+const reads = @import("../types/reads.zig");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
@@ -7,6 +8,7 @@ const items_api = @import("../types/query.zig");
 const Adt = items_api.Adt;
 const layout = @import("mod.zig");
 const Layout = layout.Layout;
+const Arena = @import("../../fast/arena.zig");
 const shapes = layout.shapes;
 const Metadata = @FieldType(Layout, "metadata");
 
@@ -31,7 +33,7 @@ pub const Normalizer = struct {
 fn integer(n: anytype) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
 }
-fn signedInteger(n: anytype) !i128 {
+pub fn signedInteger(n: anytype) !i128 {
     const shift: u7 = switch (n.ty) {
         ty.Ty.prim(.i8) => 120,
         ty.Ty.prim(.i16) => 112,
@@ -49,9 +51,10 @@ pub fn Cache(comptime Q: type) type {
         types: ty.Types,
         items: Q,
         answers: IdMap(ty.Ty, shapes.Id) = .empty,
+        origins: struct { answers: reads.Origins(ty.Ty) = .{}, tails: reads.Origins(ty.Ty) = .{} } = .{},
         shapes: shapes.Shapes = .{},
         /// What a layout is computed from. It lasts until the outermost question has its answer.
-        scratch: ?std.heap.ArenaAllocator = null,
+        scratch: ?Arena = null,
         tails: IdMap(ty.Ty, ?Metadata) = .empty,
         substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
@@ -68,16 +71,23 @@ pub fn Cache(comptime Q: type) type {
         }
         fn leave(self: *Self) void {
             self.depth -= 1;
-            if (self.depth == 0) _ = self.scratch.?.reset(.retain_capacity);
+            if (self.depth == 0) self.scratch.?.reset(Arena.scratch_kept);
         }
 
         /// The answer stays where it is as long as the cache's memory.
         pub fn get(self: *Self, t: ty.Ty) anyerror!*const Layout {
             if (self.types.tag(t) == .prim) return layout.known(self.types.get(t).prim);
             if (self.depth >= 256) return error.GapLayoutDepth;
+            const r = reads.from(self.items);
             const entry = try self.answers.getOrPut(self.arena, t);
-            if (entry.found_existing) return if (entry.value_ptr.* == .pending) error.RecursiveLayout else self.shapes.at(entry.value_ptr.*);
+            if (entry.found_existing) {
+                if (entry.value_ptr.* == .pending) return error.RecursiveLayout;
+                self.origins.answers.met(r, t);
+                return self.shapes.at(entry.value_ptr.*);
+            }
             entry.value_ptr.* = .pending;
+            if (r) |x| x.open();
+            defer self.origins.answers.close(r, t);
             errdefer _ = self.answers.remove(t);
             const a = self.enter();
             defer self.leave();
@@ -123,7 +133,8 @@ pub fn Cache(comptime Q: type) type {
                         if (elem.sort != .ty) return error.InvalidTupleField;
                         field.* = (try self.get(elem.term())).*;
                     }
-                    return layout.record(scratch, fields, .{});
+                    // rustc keeps the last field of every tuple last, sized or not. Programs transmute tuples.
+                    return layout.unsizable(scratch, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(scratch, a.def, a.args),
                 .closure, .coroutine_closure => {
@@ -146,7 +157,7 @@ pub fn Cache(comptime Q: type) type {
                         field.uninhabited = false;
                     }
                     var out = try layout.record(scratch, fields, .{});
-                    out.niche = .{ .offset = out.offsets[0], .width = 4, .start = 0, .end = own.states - 1 };
+                    out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = own.states - 1 };
                     return out;
                 },
                 .alias => return error.GapUnnormalizedAlias,
@@ -305,9 +316,16 @@ pub fn Cache(comptime Q: type) type {
         // Only follow the tail. Asking for the full pointee layout breaks recursive lists.
         pub fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
             if (self.depth >= 256) return error.GapLayoutDepth;
+            const r = reads.from(self.items);
             const entry = try self.tails.getOrPut(self.arena, t);
-            if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;
+            if (entry.found_existing) {
+                const known = entry.value_ptr.* orelse return error.RecursiveLayout;
+                self.origins.tails.met(r, t);
+                return known;
+            }
             entry.value_ptr.* = null;
+            if (r) |x| x.open();
+            defer self.origins.tails.close(r, t);
             errdefer _ = self.tails.remove(t);
             self.depth += 1;
             defer self.depth -= 1;
@@ -366,7 +384,7 @@ pub fn Cache(comptime Q: type) type {
             const out = try self.arena.alloc(ty.Ty, list.len);
             for (list, out) |capture, *slot| {
                 if (capture.sort != .ty) return error.InvalidCaptureType;
-                slot.* = try @import("../types/fold.zig").eraseAll(self.types, try self.normal(capture.term()));
+                slot.* = try @import("../types/fold.zig").forCode(self.types, try self.normal(capture.term()));
             }
             return out;
         }

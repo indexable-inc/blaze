@@ -1,0 +1,75 @@
+# Builds the archives of a release and tests what is in them. It publishes nothing: release.yaml does.
+name: archive
+
+on:
+  pull_request:
+    paths: ['compiler/tools/release/**', 'compiler/src/cli/older.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, triple: aarch64-apple-darwin, target: aarch64-macos }
+          - { os: ubuntu-24.04-arm, triple: aarch64-unknown-linux-gnu, target: aarch64-linux-gnu.2.34 }
+          - { os: ubuntu-24.04, triple: x86_64-unknown-linux-gnu, target: x86_64-linux-gnu.2.34 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ inputs.version || '0.0.0' }}
+      TRIPLE: ${{ matrix.triple }}
+    defaults:
+      run:
+        working-directory: compiler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+      - name: Build
+        # For a named target Zig has headers of its own, which lack a part of the macOS SDK that the script tools need.
+        run: |
+          sdk=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            zig libc > "$RUNNER_TEMP/libc.txt"
+            sdk=(--libc "$RUNNER_TEMP/libc.txt")
+          fi
+          zig build user -Dversion="$VERSION" -Dtarget=${{ matrix.target }} -p "$RUNNER_TEMP/built" ${sdk[@]+"${sdk[@]}"}
+          zig build release -- archive "$VERSION" "$TRIPLE" "$RUNNER_TEMP/built/bin" "$RUNNER_TEMP/out"
+      # A published blaze fetches these two. Here they may not be published yet; install.yml tests the fetch.
+      - name: Put the library and Zig where blaze looks
+        run: |
+          zig build release -- library library.patch "$RUNNER_TEMP/native"
+          into="$HOME/.blaze/library/$(sed -n 's/.*library_digest = "\(.*\)";/\1/p' src/store/pins.zig)"
+          mkdir -p "$into" "$HOME/.blaze/zig"
+          tar -xzf "$RUNNER_TEMP"/native/library-*.tar.gz -C "$into"
+          ln -s "$(dirname "$(command -v zig)")" "$HOME/.blaze/zig/$(zig version)"
+      - name: Use it as a new user does
+        run: |
+          mkdir "$RUNNER_TEMP/installed"
+          tar -xzf "$RUNNER_TEMP/out/blaze-v$VERSION-$TRIPLE.tar.gz" -C "$RUNNER_TEMP/installed" --strip-components 1
+          mkdir "$HOME/.blaze/bin"
+          if [ -d "$RUNNER_TEMP/installed/toolchain" ]; then mv "$RUNNER_TEMP/installed/toolchain" "$HOME/.blaze/"; fi
+          mv "$RUNNER_TEMP"/installed/* "$HOME/.blaze/bin/"
+          zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
+      - name: No command goes to the older compiler without need
+        if: always() && matrix.triple != 'x86_64-unknown-linux-gnu'
+        # Ubuntu lets no user make the namespaces that the older compiler's `ci` tests in. Other systems do.
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0; fi
+          zig build release -- rows "$HOME/.blaze/bin/blaze" "$RUNNER_TEMP/rows"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blaze-${{ matrix.triple }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          compression-level: 0

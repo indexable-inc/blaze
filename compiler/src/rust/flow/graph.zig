@@ -233,6 +233,7 @@ pub const Body = struct {
     locals: []const LocalInfo,
     blocks: []const BlockInfo,
     statements: []const Statement,
+    /// Empty in a stored body: only the checks of flow read them.
     statement_origins: []const Origin,
     projections: []const Projection,
     operands: []const Operand,
@@ -251,11 +252,33 @@ pub const Body = struct {
     frame: ?Frame = null,
     /// Of `const { .. }`: its value has its type with `'static` everywhere, and not for all lifetimes.
     eternal: bool = false,
-    /// What the columns ask of the arguments. Null where nothing stores the body.
-    questions: ?*const @import("questions.zig").Questions = null,
+    /// Of a constant. See `check/constant.zig`.
+    keeps: @import("../types/query.zig").Keeps = .{},
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];
+    }
+};
+
+/// What others ask a kept body without opening it. A program holds one for each function, so it names its fields alone.
+pub const Head = struct {
+    phase: Phase,
+    owner: Def,
+    args: u32,
+    spread: bool,
+    eternal: bool,
+    owing: u32,
+    /// Down to the last argument: the signature.
+    locals: []const LocalInfo,
+    asms: []const Asm,
+    frame: ?Frame,
+    keeps: @import("../types/query.zig").Keeps,
+
+    pub fn of(b: *const Body) Head {
+        var out: Head = undefined;
+        inline for (comptime std.meta.fieldNames(Head)) |name| @field(out, name) = @field(b, name);
+        out.locals = b.locals[0..@min(b.locals.len, b.args + 1)];
+        return out;
     }
 };
 

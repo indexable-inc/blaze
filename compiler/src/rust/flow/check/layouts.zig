@@ -74,7 +74,7 @@ fn Layouts(comptime Q: type) type {
             const s = try a.create(S);
             s.ts = ts;
             s.q = q;
-            s.table = .init(a, ts);
+            s.table = .init(a, ts, owner.owner());
             s.table.erased = true;
             var ignored: @import("../build/facts.zig").Facts = .{};
             s.solver = .init(q, &s.table, cache, try @import("../build/facts.zig").copyBounds(&ignored, a, ts, q, owner));
@@ -115,8 +115,8 @@ fn Layouts(comptime Q: type) type {
         };
 
         fn same(s: *S, from: T, into: T) !bool {
-            const x = try normal(s, try types.fold.eraseAll(s.ts, from));
-            const y = try normal(s, try types.fold.eraseAll(s.ts, into));
+            const x = try normal(s, try types.fold.forCode(s.ts, from));
+            const y = try normal(s, try types.fold.forCode(s.ts, into));
             if (x == y) return true;
             const n = try s.size(x);
             const m = try s.size(y);

@@ -5,6 +5,7 @@ const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const query = @import("../types/query.zig");
+const Asked = @import("../types/asked.zig").Asked;
 const Context = @import("context.zig").Context;
 const Said = @import("context.zig").Said;
 const lower = @import("lower.zig");
@@ -211,6 +212,10 @@ pub fn suspended(q: anytype, owner: Def) Error![]const query.Held {
 
 pub fn held(q: anytype, d: Def) Error!ty.List {
     const found = try record(q, d, try q.suspended(try maker(q, d)));
+    try Asked.note(q.db, switch (found.types) {
+        .known => |list| .{ .what = .held, .def = d, .outcome = .value, .value = list },
+        .refused => .{ .what = .held, .def = d, .outcome = .fault },
+    });
     return switch (found.types) {
         .known => |list| list,
         .refused => |r| q.repeat(d, r),

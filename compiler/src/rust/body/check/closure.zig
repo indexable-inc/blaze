@@ -127,6 +127,14 @@ pub const Scope = struct {
     }
 };
 
+/// How many references `whole` starts with.
+fn references(c: anytype, whole: T) usize {
+    var at = c.table.shallow(whole);
+    var n: usize = 0;
+    while (c.ts.tag(at) == .ref) : (n += 1) at = c.table.shallow(c.ts.field(at, .ref, .ty));
+    return n;
+}
+
 fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, out: *t.Closure, around: ?*std.ArrayList(Use)) anyerror!void {
     if (s.uses.items.len != 0) try c.lambda.mentioned.put(c.a, x.def, {});
     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)]);
@@ -152,6 +160,8 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         var raw = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
         var called = false;
+        // Before 2021 a closure captures each variable that it names, also where nothing reads it.
+        if (!precise and use.nested == null) try places.record(c, id, out, .shared, x.by_move);
         if (use.nested) |inner| {
             // Constructing the inner closure consumes its final captures,
             // regardless of how often its body uses the same place.
@@ -227,11 +237,18 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const last = s.chain.items[use.start];
         var borrow = changes.borrows.get(last);
         var follows: usize = if (changes.derefs.get(last)) |d| d.n else 0;
-        // A cast from a reference to a pointer lends what the reference points at.
+        if (changes.derefs.get(last)) |d| if (!d.open) {
+            called = true;
+        };
+        // A cast from a reference lends what the reference points at. `lateCasts` writes the steps, and has not run yet.
         if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
                 .ptr => |to| if (as.value == last) {
                     follows = 1;
+                    borrow = to.mutability;
+                },
+                .ref => |to| if (as.value == last) {
+                    follows = 1 + (references(c, base) -| references(c, c.expr_ty[@backingInt(parent)]));
                     borrow = to.mutability;
                 },
                 else => {},
@@ -653,16 +670,22 @@ fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     const cl = try c.lambda.get(c.ts.field(b.self, .closure, .def));
     if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
     const sig = c.ts.items(c.ts.field(cl.signature.sig, .sig, .tys));
-    const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
+    var input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
     // Regions are erased here, so generality is a fact of the closure.
     if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return solve.no(pred);
     const args = try s.normalize(&b.input);
     if (args.status != .yes) return args;
+    // A variable of the closure's signature can stand for a type that names a projection, as the goal can.
+    const own = try s.normalize(&input);
+    if (own.status != .yes) return own;
     if (!try eq(&c.table, b.input, input)) return solve.no(pred);
     if (b.output) |*v| {
         const out = try s.normalize(v);
         if (out.status != .yes) return out;
-        if (!try eq(&c.table, v.*, sig[sig.len - 1].term())) return solve.no(pred);
+        var result = sig[sig.len - 1].term();
+        const made = try s.normalize(&result);
+        if (made.status != .yes) return made;
+        if (!try eq(&c.table, v.*, result)) return solve.no(pred);
     }
     return if (cl.known == .signature and b.kind != .fn_once) solve.ambiguous else solve.yes;
 }
@@ -878,7 +901,7 @@ fn ends(c: anytype, raw: T) !bool {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return false;
     const v = c.ts.get(c.table.shallow(raw));
     if (v != .adt) return false;
-    var impls = c.q.implsOf(c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
+    var impls = c.q.implsOf(c.table.home, c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
     return impls.next() != null;
 }
 

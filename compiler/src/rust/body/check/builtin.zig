@@ -81,6 +81,9 @@ fn operand(c: anytype, reg: anytype, e: h.Expr, use: enum { input, place }) !reg
     const own = c.expr_ty[@backingInt(e)];
     const v = try registers.value(c, if (use == .input) try passed(c, own) else own);
     try registers.takes(c.q.text(reg.name), reg.explicit, v);
+    if (registers.feature(c.q.text(reg.name), reg.explicit, v)) |x| {
+        if (!@import("../../items/processor.zig").has(c.q, c.b.owner, x)) return error.AssemblyTargetFeature;
+    }
     return v;
 }
 
@@ -151,7 +154,7 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
             .adt => |a| {
                 const adt = try c.q.adt(a.def);
                 if (adt.kind == .enum_) {
-                    if (!@import("../../items/data.zig").hasFeature(c.q, root, "offset_of_enum")) return c.fault(e, .other, value, .err);
+                    if (!try c.q.enables(root, "offset_of_enum")) return c.fault(e, .other, value, .err);
                     step.variant = for (adt.variants, 0..) |v, i| {
                         if (c.q.name(v.def) == names[at]) break @intCast(i);
                     } else return c.fault(e, .other, value, .err);
@@ -177,7 +180,7 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
         try c.offsets.append(c.a, step);
         // A slice's alignment is known, so its place is too.
         const slice = c.ts.tag(value) == .slice or value == T.prim(.str);
-        if (slice and @import("../../items/data.zig").hasFeature(c.q, root, "offset_of_slice")) continue;
+        if (slice and try c.q.enables(root, "offset_of_slice")) continue;
         const tr = c.q.lang(.sized) orelse continue;
         try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, value)}), .polarity = .positive, .constness = .not } }) });
     }

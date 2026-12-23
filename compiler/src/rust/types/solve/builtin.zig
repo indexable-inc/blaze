@@ -149,8 +149,8 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
     if (!flags.auto) return null;
     // An impl for `F<u32>` says that the fields of an `F<_>` do not decide, whatever stands there.
     const key: query.SelfKey = .of(s.ts, t);
-    var impls = s.q.implsOf(tr, key);
-    if (key != .any) while (impls.next()) |id| if (s.sees(id)) return check(false, goal);
+    var impls = s.q.implsOf(s.table.home, tr, key);
+    if (key != .any and impls.next() != null) return check(false, goal);
     // What a field without a promise of its own is for is not known here.
     if (flags.unsafe_ and k == .adt and (try s.q.adt(k.adt.def)).flags.unsafe_fields) return check(false, goal);
     if (lang == .freeze) switch (k) {

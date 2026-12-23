@@ -204,3 +204,44 @@ test "rust.flow jumps out of n live values share their way down" {
     }
     for (0..2) |i| try std.testing.expectEqual(sizes[1][i] - sizes[0][i], sizes[2][i] - sizes[1][i]);
 }
+
+// Nothing runs these: the audit of their drops is the test.
+test "rust.flow the audit owes nothing for a reference or for a variant that a match ruled out" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum R<T,E>{Ok(T),Err(E)} fn any<T>()->T{loop{}} ";
+    const many = comptime blk: {
+        var text: []const u8 = "enum A<T>{";
+        for (0..32) |i| text = text ++ std.fmt.comptimePrint("V{d}(u8),", .{i});
+        break :blk text;
+    };
+    const go = " fn go<T>(a:A<T>)->R<T,u8>{match a {A::S(s)=>R::Ok(s),A::V3(o)=>R::Err(o),_=>R::Err(1)}} fn f()->i32{if false {go::<D>(any());} 1}";
+    inline for (.{
+        "struct N<'a>(D,&'a mut D); fn eat(_:D){} fn go(n:N,d:D){eat(n.0); *n.1=d;} fn f()->i32{if false {go(any(),any());} 1}",
+        many ++ "S(T)}" ++ go,
+        many ++ "S(T),W(T)}" ++ go,
+        "enum A<T>{B(T),V3(u8),S(T)}" ++ go,
+    }) |row| rows.check(@import("../programs.zig").expectSourceIn(.rust2024, traits ++ row, 1));
+    try rows.end();
+}
+
+// The digits are the destructors in the order that rustc runs them: 7 and 8 are those of types with a lifetime.
+test "rust.flow a value with a lifetime is dropped once, also after a match took its enum apart" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} struct S<'a>(D,&'a i32); impl Drop for S<'_>{fn drop(&mut self){unsafe{*self.0.0=*self.0.0*10+7;}}} struct R<'a>{s:O<S<'a>>,l:*mut i32} impl<'a> Drop for R<'a>{fn drop(&mut self){unsafe{*self.l=*self.l*10+8;}}} enum O<T>{Some(T),None} enum E<T,U>{Ok(T),Err(U)} fn some<'a>(l:*mut i32,k:&'a i32)->O<S<'a>>{O::Some(S(D(l,1),k))} fn up<T>(o:O<T>)->T{match o{O::Some(v)=>v,O::None=>loop{}}} fn ok<T,U>(e:E<T,U>)->O<T>{match e{E::Ok(v)=>O::Some(v),E::Err(_)=>O::None}} ";
+    inline for (.{
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let r=R{s:some(l,&k),l}; if c {let _x=up(O::Some(r)); unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 6871, 58716 },
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let e=if c {E::Ok(R{s:some(l,&k),l})} else {E::Err(some(l,&k))}; let _o=ok(e); unsafe{*l=*l*10+6;}}", 716, 6871 },
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let mut r=R{s:some(l,&k),l}; if c {r.s=O::None;} unsafe{*l=*l*10+6;}}", 6871, 7168 },
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let mut o=O::None; let mut n=0; loop{match o{O::None=>{o=O::Some(R{s:some(l,&k),l}); if c {if n==0 {n=1; o=O::None;}}} O::Some(_)=>break}} unsafe{*l=*l*10+6;}}", 6871, 8716871 },
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let mut o=O::None; let p=&mut o as *mut O<R<'_>>; if let O::None=o {if c {let r=&mut o; *r=O::Some(R{s:some(l,&k),l});}} let _=p; unsafe{*l=*l*10+6;}}", 6, 6871 },
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let o=if c {some(l,&k)} else {O::None}; if let O::Some(ref s)=o {unsafe{*l=*l*10+*s.1;}} unsafe{*l=*l*10+6;}}", 6, 3671 },
+        .{ "fn half<T,U>(e:E<T,U>,c:bool)->O<U>{match e{E::Ok(_)=>O::None,E::Err(u)=>if c {O::Some(u)} else {O::None}}} fn go(l:*mut i32,c:bool){let k=3; let _a=half(E::<S<'_>,_>::Err(R{s:some(l,&k),l}),c); let _b=half(E::<_,D>::Ok(S(D(l,2),&k)),c); unsafe{*l=*l*10+6;}}", 871726, 726871 },
+        .{ "fn two<'a>(e:E<(S<'a>,D),D>)->O<D>{match e{E::Ok((_,d))=>O::Some(d),E::Err(d)=>O::Some(d)}} fn go(l:*mut i32,c:bool){let k=3; let _a=two(if c {E::Ok((S(D(l,1),&k),D(l,2)))} else {E::Err(D(l,4))}); unsafe{*l=*l*10+6;}}", 64, 7162 },
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let r=R{s:some(l,&k),l}; let g=move ||{let _x=&r; 5}; if c {let _h=O::Some(g); unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 6871, 58716 },
+        .{ "fn go(l:*mut i32,c:bool){let k=3; let o=O::Some(R{s:some(l,&k),l}); let g=move ||{match o{O::Some(r)=>{let _r=r; unsafe{*l=*l*10+5;}} O::None=>{}}}; if c {g();} unsafe{*l=*l*10+6;}}", 6871, 58716 },
+        .{ "struct W<'a>(O<S<'a>>,*mut i32); impl Drop for W<'_>{fn drop(&mut self){let l=self.1; let g=|s:&S<'_>|{unsafe{*l=*l*10+*s.1;}}; match self.0{O::Some(ref s)=>g(s),O::None=>{}}}} fn go(l:*mut i32,c:bool){let k=3; let w=W(if c {some(l,&k)} else {O::None},l); let _z=ok(E::<_,D>::Ok(w)); unsafe{*l=*l*10+6;}}", 6, 6371 },
+    }) |row| {
+        inline for (.{ "false", "true" }, .{ row[1], row[2] }) |c, expected| rows.check(@import("../programs.zig").expectSourceIn(.rust2024, traits ++ row[0] ++ " fn f()->i32{let mut n=0; go(&mut n," ++ c ++ "); n}", expected));
+    }
+    try rows.end();
+}

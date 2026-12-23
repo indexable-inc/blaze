@@ -322,7 +322,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         .ty => |node| blk: {
             var root = c.b.owner;
             while (c.q.parent(root)) |up| root = up;
-            if (c.b.pats[@backingInt(p)] != .path and !@import("../../items/data.zig").hasFeature(c.q, root, "more_qualified_paths")) return report(c, p, .other, t, .err);
+            if (c.b.pats[@backingInt(p)] != .path and !try c.q.enables(root, "more_qualified_paths")) return report(c, p, .other, t, .err);
             const self = try calls.known(c, try c.written(node, .{ .pat = p }));
             if (c.ts.tag(self) != .adt) return error.PatternKind;
             fixed = self;

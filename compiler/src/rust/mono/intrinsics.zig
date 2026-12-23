@@ -75,6 +75,8 @@ pub const Rule = union(enum) {
     unaligned_volatile_store,
     /// Fills or copies a counted range.
     transfer: machine_ops.transfer.Spec,
+    /// Only while a constant is evaluated. A program that runs calls the library's body.
+    heap: machine_ops.heap.Op,
     /// The type argument decides whether `min` and `max` are signed.
     atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
@@ -164,6 +166,9 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "abort_immediate", .abort },
     .{ @import("../flow/questions.zig").chooser, .select_eval },
     .{ "caller_location", .caller_location },
+    .{ "const_allocate", Rule{ .heap = .allocate } },
+    .{ "const_deallocate", Rule{ .heap = .deallocate } },
+    .{ "const_make_global", Rule{ .heap = .make_global } },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
     .{ "raw_eq", .raw_equal },
@@ -243,6 +248,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_insert", Rule{ .vector = .insert } },
     .{ "simd_insert_dyn", Rule{ .vector = .insert } },
     .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_select_bitmask", Rule{ .vector = .select_bits } },
     .{ "simd_masked_load", Rule{ .vector = .{ .memory = .masked_load } } },
     .{ "simd_masked_store", Rule{ .vector = .{ .memory = .masked_store } } },
     .{ "simd_gather", Rule{ .vector = .{ .memory = .gather } } },
@@ -285,15 +291,15 @@ pub fn find(q: anytype, d: Def) !?Rule {
     return error.GapIntrinsic;
 }
 
-/// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
+/// The back end's own operation for this item, if a rewrite does not cover it for a call in the body of `caller`.
+pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_ops.Binding {
     const ts = queue.ts;
     const op: machine_ops.Op = switch (rule) {
         .atomic => |kind| {
             try available(queue, kind, key);
             return .{ .atomic = try ordered(ts, kind, key) };
         },
-        .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
+        .vector => |v| return if (try vectors.native(queue, v, key, caller)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .catch_panic => if (queue.panic == .unwind) blk: {
             try queue.personality(0);
@@ -308,6 +314,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .unaligned_volatile_load => .unaligned_volatile_load,
         .unaligned_volatile_store => .unaligned_volatile_store,
         .transfer => |spec| return .{ .transfer = spec },
+        .heap => |op| return .{ .heap = op },
         .value_fact => |fact| switch (try queue.layout.metadata(ts.items(ts.get(key).fn_def.args)[0].term())) {
             .none => return null,
             .length, .vtable => if (fact == .size) .value_size else .value_alignment,
@@ -320,10 +327,11 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
     return .{ .simple = op };
 }
 
-/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
+/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes. The library's function of
+/// that name swaps them on every such target, and its caller promises that the processor can.
 fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
     const callee = queue.ts.get(key).fn_def;
-    if (kind == .fence or kind == .compiler_fence or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
+    if (kind == .fence or kind == .compiler_fence or kind == .compare_exchange or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
     for (queue.q.db.crates[callee.def.crate].options.cfg.values) |v| {
         if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
     }
@@ -364,6 +372,7 @@ fn argument(ts: ty.Types, op: g.Operand) !u32 {
     return ts.get(op.constant.value.term).ct_int.w0;
 }
 
+/// For messages. `type_name.zig` has the text that a program sees.
 pub fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
@@ -386,11 +395,10 @@ pub const Rewrite = struct {
     started: bool = false,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
-    origins: std.ArrayList(@import("../body/hir.zig").Origin) = .empty,
     projections: std.ArrayList(g.Projection) = .empty,
     operands: std.ArrayList(g.Operand) = .empty,
 
-    const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "origins", "statement_origins" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
+    const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
 
     pub fn start(r: *Rewrite) !void {
         if (r.started) return;
@@ -442,13 +450,10 @@ pub const Rewrite = struct {
         if (old.start + old.len != r.statements.items.len) {
             const at: u32 = @intCast(r.statements.items.len);
             try r.statements.ensureUnusedCapacity(r.a, old.len + 1);
-            try r.origins.ensureUnusedCapacity(r.a, old.len + 1);
             r.statements.appendSliceAssumeCapacity(r.statements.items[old.start..][0..old.len]);
-            r.origins.appendSliceAssumeCapacity(r.origins.items[old.start..][0..old.len]);
             block.statements.start = at;
         }
         try r.statements.append(r.a, st);
-        try r.origins.append(r.a, block.origin);
         block.statements.len += 1;
     }
 
@@ -492,7 +497,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
@@ -502,7 +507,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier, .vendor => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .atomic, .barrier, .vendor => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -554,10 +559,12 @@ pub const Rewrite = struct {
                 // Two types that differ only in their impls would pass a downcast.
                 if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
                 const wide: T = .prim(.u128);
+                // It hashes names and the order of impls, which nothing records.
+                if (queue.q.reads) |x| x.touch(.faulty);
                 const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
-            .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
+            .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
             .box_write => blk: {
                 const t = generics[0].term();
@@ -690,8 +697,9 @@ pub const Rewrite = struct {
         block.terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = key, .value = .zero_sized } }, .args = .{ .start = first, .len = 1 }, .dest = never, .target = null, .unwind = c.unwind } };
     }
 
+    /// Nothing follows a call whose result is of a type without values.
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
-        block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
+        block.terminator = if (c.target) |t| .{ .goto = t } else .unreachable_;
     }
 
     fn fieldOffset(r: *Rewrite, queue: anytype, t: T, args: []const g.Operand) !u64 {

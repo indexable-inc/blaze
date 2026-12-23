@@ -5,16 +5,7 @@ is for isolated declarations.
 
 ```sh
 zig build ladder -- "$library/core" --rung=items --failures
-python3 src/ladder/items_oracle.py "$library" "$scratch"
-zig build ladder -- --rung=items --oracle "$scratch"
 ```
-
-Use an empty scratch directory. The script generates rustdoc JSON from the
-installed rust-src and selects declarations present verbatim in the supplied
-library. It wraps renamed declarations in one trait and compares input and
-output shapes, constness and safety. It excludes external binders and aliases.
-The rate covers the query table, item answers and index on the generated
-declarations. It does not measure name resolution, parsing or whole-library speed.
 
 ## Real roots
 

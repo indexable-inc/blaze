@@ -2,7 +2,12 @@
 const std = @import("std");
 
 /// Interned text. The interner is append-only and shared by the session.
-pub const Symbol = enum(u32) { empty = 0, _ };
+pub const Symbol = enum(u32) {
+    empty = 0,
+    _,
+    /// For `squeeze`: the numbers are large.
+    pub const scattered = {};
+};
 
 pub const Crate = enum(u32) {
     /// Owns the functions that the compiler makes itself. No crate gets this number, however many there are.

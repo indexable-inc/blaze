@@ -28,7 +28,8 @@ const squeeze = @import("../../fast/squeeze.zig");
 const portable = @import("../types/portable.zig");
 const Def = ids.Def;
 const Closure = @import("../items/signature.zig").Closure;
-const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
+const CrateDatabase = @import("../items/mod.zig").CrateDatabase;
+const Worker = CrateDatabase.Worker;
 const Solved = @import("../types/solve/root.zig").Cache;
 const lower = @import("lower/mod.zig").lower;
 const checkCached = @import("check/mod.zig").checkCached;
@@ -43,10 +44,32 @@ pub const Checked = union(enum) {
 
     /// `ty_nodes` and `capabilities` are empty: only the check reads them.
     pub const Body = struct { h: hir.Body, t: typed.Typed };
+    /// Everyone who opens a stored body. Whoever is new here has to say in `owing` which bodies it reads, and an open by
+    /// a reader that a body does not expect fails whether its bytes are still there or not.
+    pub const Reader = enum { judge, graph, graph_in_const, closures, suspended, instances, file };
+    pub const Readers = struct {
+        bits: Bits,
+
+        pub const Bits = @Int(.unsigned, std.mem.alignForward(usize, std.enums.values(Reader).len, 8));
+        pub const all: Bits = std.math.maxInt(Bits);
+        pub fn of(who: std.enums.EnumFieldStruct(Reader, bool, null)) Readers {
+            var bits: Bits = 0;
+            inline for (comptime std.enums.values(Reader)) |r| if (@field(who, @tagName(r))) {
+                bits |= bit(r);
+            };
+            return .{ .bits = bits };
+        }
+        fn bit(r: Reader) Bits {
+            return @as(Bits, 1) << @backingInt(r);
+        }
+    };
     /// A body as it waits for its readers. Flow reads it once or twice in a run, so it is kept squeezed, with
     /// what others ask without opening it.
     pub const Kept = struct {
+        /// Empty once every reader has been here.
         bytes: []const u8,
+        /// The readers still to come. Only `Database.passing` has bodies that not all may read.
+        owed: std.atomic.Value(Readers.Bits) = .init(Readers.all),
         /// The file that has `bytes`, with numbers of its own. No image has one.
         from: ?*portable.Record = null,
         /// Of `hir.Body`.
@@ -54,25 +77,51 @@ pub const Checked = union(enum) {
         /// Whether the type of a part names a projection, which only the arguments decide.
         projects: bool,
         opaque_defs: []const typed.Opaque,
+        /// Whether items can ask about closures in it.
+        closures: bool,
         /// The types that the check gave the anonymous constants inside. Whoever maps the body gives them again.
         expects: []const Expect = &.{},
         /// The opaque types that its expressions name. See `flow/endless.zig`.
         hides: []const Def,
 
         pub const Expect = struct { def: Def, ty: ty.Ty };
-        pub const unsaved = .{"from"};
-        /// The body in the memory of `a`.
-        pub fn open(k: *const Kept, a: A) portable.Record.Error!Body {
+        pub const unsaved = .{ "from", "owed" };
+        /// The body in the memory of `a`, for `reader`, who calls `leave` after its last look.
+        pub fn open(k: *const Kept, a: A, reader: Reader) (portable.Record.Error || error{GapPassedBody})!Body {
+            if (k.owed.load(.acquire) & Readers.bit(reader) == 0) return error.GapPassedBody;
             if (k.from) |record| return record.one(a, Body, k.bytes);
             var r: squeeze.Reader = .{ .by = {}, .bytes = k.bytes };
             return r.one(a, Body);
         }
 
-        const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, expects: []const Expect, hides: []const Def };
+        /// `reader` does not open it again. The last one frees it.
+        pub fn leave(kept: *const Kept, db: *const CrateDatabase, reader: Reader) void {
+            const passing = db.passing orelse return;
+            if (passing.until == .file or kept.from != null) return;
+            // A stored answer is read by many and changed only here.
+            const k: *Kept = @constCast(kept);
+            const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
+            if (before == Readers.bit(reader)) k.free(passing.until.readers.a);
+        }
+
+        fn free(k: *Kept, a: A) void {
+            a.free(k.bytes);
+            k.bytes = &.{};
+        }
+
+        /// What a reader that looks once needs.
+        pub fn take(k: *const Kept, a: A, db: *const CrateDatabase, reader: Reader) (portable.Record.Error || error{GapPassedBody})!Body {
+            defer k.leave(db, reader);
+            return k.open(a, reader);
+        }
+
+        /// What the bytes in a file or an image hold.
+        pub const squeezed = [_]type{ Front, Body };
+        const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
-            const body = try k.open(scratch);
+            const body = try k.open(scratch, .file);
             var front = w.bytes(scratch);
-            try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .expects = k.expects, .hides = k.hides });
+            try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides });
             var rest = w.bytes(scratch);
             try rest.one(Body, &body);
             try w.row(item, .checked, &.{ front.bytes.items, rest.bytes.items });
@@ -82,7 +131,17 @@ pub const Checked = union(enum) {
         pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
             const found = r.find(item, .checked) orelse return null;
             const front = try r.one(a, Front, found.front);
-            return .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .expects = front.expects, .hides = front.hides };
+            const out: Kept = .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
+            if (squeeze.marked) {
+                // Opened once, so that later nobody finds that it cannot be read.
+                var arena = std.heap.ArenaAllocator.init(r.ts.allocator());
+                defer arena.deinit();
+                _ = out.open(arena.allocator(), .file) catch |err| switch (err) {
+                    error.GapPassedBody => unreachable,
+                    else => |e| return e,
+                };
+            }
+            return out;
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
@@ -148,7 +207,7 @@ pub const Room = struct {
         };
         if (room.depth == 0) {
             _ = room.arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-            // Emptying the interner writes its whole directory, so it happens rarely.
+            // Its memory grows in chunks, and the bodies after this one find most of its terms there.
             if (room.local.next_chunk.load(.monotonic) > 64) {
                 const backing = room.local.allocator();
                 room.local.deinit();
@@ -180,7 +239,7 @@ pub fn release(q: *Worker) void {
 }
 
 /// Releases the workers that programs above `db` used. None of these programs runs any more.
-pub fn dismiss(db: *@import("../items/mod.zig").CrateDatabase) void {
+pub fn dismiss(db: *CrateDatabase) void {
     for (db.idle.items) |w| release(w);
     db.idle = .empty;
     if (db.above) |above| above.dismiss(db);
@@ -189,7 +248,7 @@ pub fn dismiss(db: *@import("../items/mod.zig").CrateDatabase) void {
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     // Who keeps what a check read has to run it.
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (Checked.Kept.read(record, q.a, d.index) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err)) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .checked)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
         for (found.expects) |x| try q.expectOf(d, x.def, x.ty);
         const out = try q.a.create(Checked);
         out.* = .{ .body = found };
@@ -216,9 +275,13 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, room.arena.allocator(), ts, b);
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d) else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
+                if (q.db.passing) |passing| switch (passing.until) {
+                    .readers => |r| kept.owed = .init(owing(q, d, b, r.judged[d.crate]).bits),
+                    .file => {},
+                };
                 kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
                 out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
@@ -234,6 +297,41 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
     return .{ .kind = .checked, .body = out, .final = final };
+}
+
+/// Whether constants run another graph of `d` than the program does: with the overflow checks that its own code has not.
+pub fn twice(q: *Worker, d: Def) bool {
+    return (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !@import("written.zig").overflows(q, d);
+}
+
+/// Who will read the body `b` of `d`, in a program that keeps bodies for its readers only.
+fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
+    return .of(.{
+        .judge = judged,
+        .graph = true,
+        // The first graph takes this back where one serves both: whether it does is not asked for each body.
+        .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
+        .closures = b.t.closures.len != 0,
+        .suspended = for (b.t.closures) |cl| {
+            if (cl.coroutine != null or cl.task.len != 0) break true;
+        } else false,
+        .instances = b.h.unrolled != 0 or q.db.obligations,
+        .file = false,
+    });
+}
+
+/// Reads the body at `row` from its file from now on, or keeps it in memory that stays. `bytes` are those of the file.
+pub fn settle(a: A, db: *CrateDatabase, row: usize, record: ?*portable.Record, bytes: ?[]const u8) A.Error!void {
+    const kept = held(db, row) orelse return;
+    kept.from = if (bytes != null) record.? else null;
+    kept.bytes = bytes orelse try a.dupe(u8, kept.bytes);
+}
+
+/// The body at `row` if no file has it.
+fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
+    const answer = db.memo.found(.checked, row) orelse return null;
+    const known: *Checked = @ptrCast(@alignCast(@constCast(answer.body)));
+    return if (known.* == .body and known.body.from == null) &known.body else null;
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
@@ -252,7 +350,7 @@ fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {
     return q.a.dupe(u8, out.written());
 }
 
-fn pack(a: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
+fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
     var kept = b;
     kept.h.ty_nodes = &.{};
     kept.h.capabilities = &.{};
@@ -264,7 +362,7 @@ fn pack(a: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
     } else false;
     var w: squeeze.Writer = .{ .by = {}, .a = scratch };
     try w.one(Checked.Body, &kept);
-    return .{ .bytes = try a.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
+    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
 
 /// The constants inside `d` that have a type from their use, in the order of the source.
@@ -413,9 +511,10 @@ fn taken(q: *Worker, captures: []const typed.Capture) !ty.List {
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     const kept = try sound(q, owner);
+    if (!kept.closures) return &.{};
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
-    const body = kept.open(arena.allocator()) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(owner, err);
+    const body = kept.take(arena.allocator(), q.db, .closures) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(owner, err);
     var out: std.ArrayList(Closure) = try .initCapacity(q.a, body.t.closures.len);
     for (body.t.closures) |cl| {
         const task = if (cl.task.len != 0) cl.task[0] else cl;
