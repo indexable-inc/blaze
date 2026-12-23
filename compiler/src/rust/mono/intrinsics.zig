@@ -145,6 +145,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "assert_zero_valid", Rule{ .valid = .zero } },
     .{ "assert_mem_uninitialized_valid", Rule{ .valid = .one } },
     .{ "type_id", .type_id },
+    .{ "blaze_type_name_of", Rule{ .reflection = .diagnostic_name } },
     .{ "type_id_variants", Rule{ .reflection = .variants } },
     .{ "type_id_variant_name", Rule{ .reflection = .variant_name } },
     .{ "type_id_fields", Rule{ .reflection = .fields } },

@@ -512,7 +512,7 @@ pub const Queue = struct {
             const q = p.queue;
             const info = @import("type_info.zig");
             const arity: usize = switch (op) {
-                .info, .size, .signed, .variants, .actual, .field_name, .offset, .element, .pointee, .generics, .function => 1,
+                .info, .size, .signed, .variants, .actual, .field_name, .offset, .element, .pointee, .generics, .function, .diagnostic_name => 1,
                 .vtable, .variant_name, .fields => 2,
                 .field_id => 3,
             };
@@ -522,6 +522,7 @@ pub const Queue = struct {
             switch (op) {
                 .variants, .fields, .variant_name, .field_id, .actual, .field_name, .offset => try info.member(q, active, dst, t, op, args_[1..]),
                 .element, .pointee => try info.indirect(q, active, dst, t, op == .element),
+                .diagnostic_name => try info.diagnosticName(q, active, dst, t),
                 .generics => try info.generics(q, active, dst, t),
                 .function => try info.function(q, active, dst, t),
                 .info => try info.write(q, active, dst, t),

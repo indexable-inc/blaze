@@ -160,6 +160,12 @@ fn string(frame: *Frame, dst: Slot, text: []const u8) !void {
     try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, dst.by(8), text.len);
 }
 
+pub fn diagnosticName(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
+    var text: std.Io.Writer.Allocating = .init(queue.scratch);
+    @import("../types/show.zig").write(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
+    try string(frame, dst, text.written());
+}
+
 fn coordinate(ts: ty.Types, arg: ty.Arg) !u32 {
     if (arg.sort != .const_) return error.InvalidIntrinsic;
     const k = ts.get(arg.term());
@@ -218,7 +224,7 @@ pub fn member(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term, op: Reflecti
             };
             try identity(queue, frame, dst, actual);
         },
-        .variants, .variant_name, .fields, .info, .size, .signed, .vtable, .element, .pointee, .generics, .function => unreachable,
+        .variants, .variant_name, .fields, .info, .size, .signed, .vtable, .element, .pointee, .generics, .function, .diagnostic_name => unreachable,
     }
 }
 

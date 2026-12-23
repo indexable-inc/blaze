@@ -502,6 +502,7 @@ test "rust.code reflected vtables require an impl independent of erased lifetime
 
 const reflected_fields = reflective ++
     \\#[lang="field_representing_type"] struct Field<T,const V:u32,const I:u32>(T);
+    \\#[rustc_intrinsic] const fn blaze_type_name_of(t:Id)->&'static str;
     \\#[rustc_intrinsic] const fn type_id_variants(t:Id)->usize;
     \\#[rustc_intrinsic] const fn type_id_variant_name(t:Id,v:usize)->&'static str;
     \\#[rustc_intrinsic] const fn type_id_fields(t:Id,v:usize)->usize;
@@ -524,6 +525,8 @@ test "rust.code reflected fields preserve identity, declaration order and padded
         \\    if bits(key())!=id::<Field<Row<u32>,0,1>>() { return 4; }
         \\    if bits(field_representing_type_actual_type_id(key()))!=id::<u32>() { return 5; }
         \\    if field_representing_type_offset(key())!=4 { return 6; }
+        \\    let name:Text=unsafe{transmute(blaze_type_name_of(type_id::<Row<u32>>()))};
+        \\    if name.len!=8 || unsafe{(*name.at)[0]!=b'R'} { return 8; }
         \\    let a:Text=unsafe{transmute(field_representing_type_name(key()))};
         \\    let b:Text=unsafe{transmute(type_id_variant_name(type_id::<Big>(),1))};
         \\    let c:Text=unsafe{transmute(field_representing_type_name(type_id_field_representing_type(type_id::<Big>(),1,0)))};
