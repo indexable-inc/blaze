@@ -391,3 +391,45 @@ test "eval tries two imports together, never runs trials and keeps the original 
     try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "b  use crate::n::x  then") != null);
     try t.expectEqual(2, driver.executions);
 }
+
+test "cell checks stop at four rounds or sixteen trials even if more edits appear" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Repeated = struct {
+        checks: usize = 0,
+        trials: usize = 0,
+        width: usize,
+        fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
+            self.checks += 1;
+            try w.writeAll(if (self.checks == 1) "error: original\n" else "error: later\n");
+            const source = try std.mem.concat(alloc, u8, &.{ prefix, expr, suffix });
+            for (0..self.width) |_| {
+                if (!try rows.reserveTrial("src/main.rs")) break;
+                self.trials += 1;
+                try rows.add(.{ .fixes = &.{.{
+                    .producer = .wrap,
+                    .kind = .sure,
+                    .outcome = .then,
+                    .first = "later",
+                    .name = "Some(..)",
+                    .edits = &.{.{ .file = "src/main.rs", .original = source, .start = prefix.len, .end = prefix.len + expr.len, .text = try std.mem.concat(alloc, u8, &.{ "Some(", expr, ")" }) }},
+                }} });
+            }
+            return 1;
+        }
+        fn run(_: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, _: S, _: u8) !Result {
+            return error.TestUnexpectedResult;
+        }
+    };
+    for ([_]usize{ 1, 20 }, [_]usize{ 5, 2 }) |width, checks| {
+        var driver: Repeated = .{ .width = width };
+        var record: behavior.Record = .{};
+        const result = try respond(&driver, a, t.io, .{ .text = "x", .options = .{ .build = .{} } }, &record, .{ .text = "x", .did = &.{} });
+        try t.expectEqual(1, result.status);
+        try t.expectEqual(checks, driver.checks);
+        if (width == 20) try t.expectEqual(16, driver.trials + driver.checks - 1);
+        try t.expect(std.mem.startsWith(u8, result.diagnostics_text, "error: original\ntried:"));
+        try t.expectEqual(0, result.did.len);
+    }
+}
