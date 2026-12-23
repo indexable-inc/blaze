@@ -138,8 +138,8 @@ pub const Unwind = union(enum) { resume_, unreachable_, terminate, cleanup: Bloc
 /// The binding that ends a linear value where its scope does. Only in `built`.
 pub const Teardown = union(enum) {
     ambiguous,
-    rejected: *const @import("fault.zig").Fault,
-    choices: []const EndCall,
+    rejected: u32,
+    choices: Range,
     /// `callee(move place, context)`, borrowing `context` when `by` says how.
     call: EndCall,
 };
@@ -249,6 +249,9 @@ pub const Body = struct {
     locals: []const LocalInfo,
     session: []const SessionLocal = &.{},
     blocks: []const BlockInfo,
+    /// Only the built graph needs the possible calls and deferred faults.
+    end_calls: []const EndCall = &.{},
+    end_faults: []const @import("fault.zig").Fault = &.{},
     statements: []const Statement,
     /// Empty in a stored body: only the checks of flow read them.
     statement_origins: []const Origin,

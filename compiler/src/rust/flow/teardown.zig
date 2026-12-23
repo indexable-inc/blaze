@@ -119,24 +119,24 @@ fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part
 /// Named bindings that live longer than `l` and provide a context.
 /// No binding leaves the drop out, so a value still owed is refused as before.
 fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
-    var out: std.ArrayList(g.EndCall) = .empty;
+    const start = s.end_calls.items.len;
     const args = s.h.params.len + @intFromBool(s.env != null);
     for (1..args + 1) |i| {
         const c: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         // Parameters end in reverse order, but one without a destructor stays readable.
         if (c == l or (i > @backingInt(l) and s.drops(c))) continue;
-        if (try candidate(s, value, c, &out)) return .ambiguous;
+        if (try candidate(s, value, c, &s.end_calls)) return .ambiguous;
     }
     for (s.active.items) |c| {
         if (c == l) break;
         if (@backingInt(c) <= args) continue;
-        if (try candidate(s, value, c, &out)) return .ambiguous;
+        if (try candidate(s, value, c, &s.end_calls)) return .ambiguous;
     }
-    return switch (out.items.len) {
-        0 => if (s.facts.linear.ends.contains(value)) .{ .choices = &.{} } else null,
-        1 => .{ .call = out.items[0] },
-        else => .{ .choices = out.items },
-    };
+    const len = s.end_calls.items.len - start;
+    if (len == 0 and !s.facts.linear.ends.contains(value)) return null;
+    if (len == 1) return .{ .call = s.end_calls.pop().? };
+    if (s.end_calls.items.len > std.math.maxInt(u32)) return error.GapBodySize;
+    return .{ .choices = .{ .start = @intCast(start), .len = @intCast(len) } };
 }
 
 fn candidate(s: anytype, value: Ty, c: g.Local, out: *std.ArrayList(g.EndCall)) !bool {
@@ -225,6 +225,7 @@ const ProviderFlow = struct {
     plan: *const Plan,
     row: *Rows,
     paths: *Paths,
+    faults: *std.ArrayList(Fault),
 
     fn edge(s: ProviderFlow, work: *order.Work, seen: []bool, target: usize) !void {
         if (!seen[target]) {
@@ -382,8 +383,7 @@ const ProviderFlow = struct {
                 return;
             }
         }
-        const fault = try a.create(Fault);
-        fault.* = s.issue(if (sources.second != Identity.none) .linear_context else if (maker.first == Identity.none) .linear_drop else .provider_gone, block.*, sources);
+        var fault = s.issue(if (sources.second != Identity.none) .linear_context else if (maker.first == Identity.none) .linear_drop else .provider_gone, block.*, sources);
         if (maker.first == Identity.none and sources.second != Identity.none) {
             var listed: IdMap(Identity, void) = .empty;
             var providers: std.ArrayList(@import("fault.zig").Provider) = .empty;
@@ -397,7 +397,9 @@ const ProviderFlow = struct {
             }
             fault.providers = providers.items;
         }
-        drop.with = .{ .rejected = fault };
+        const index = std.math.cast(u32, s.faults.items.len) orelse return error.GapBodySize;
+        try s.faults.append(a, fault);
+        drop.with = .{ .rejected = index };
     }
 };
 
@@ -506,8 +508,9 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
     var row = try Rows.init(a, rpo.blocks.len, width);
     defer row.deinit();
     for (1..b.args + 1) |i| row.at(i).identity.first.root = @fromBackingInt(@as(u32, @intCast(i)));
+    var faults: std.ArrayList(Fault) = .empty;
     var paths: Paths = .{ .a = a };
-    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = &row, .paths = &paths };
+    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = &row, .paths = &paths, .faults = &faults };
     try seedParameters(s, q);
     var promised: Identity = Identity.none;
     const output = b.locals[0].ty;
@@ -544,7 +547,7 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
             }
             if (check) {
                 if (term == .drop) if (term.drop.with) |with| switch (with) {
-                    .choices => |calls| try s.choose(a, block, calls),
+                    .choices => |r| try s.choose(a, block, b.end_calls[r.start..][0..r.len]),
                     .call => |c| try s.choose(a, block, &.{c}),
                     .ambiguous, .rejected => {},
                 };
@@ -575,6 +578,7 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
             }
         }
     }
+    b.end_faults = faults.items;
     return null;
 }
 
@@ -582,6 +586,8 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
 pub fn settle(a: A, b: *const g.Body, plan: @import("linear.zig").Plan) !g.Body {
     const reached = plan.reached;
     var out = b.*;
+    out.end_calls = &.{};
+    out.end_faults = &.{};
     if (reached.len == 0) return out;
     const blocks = try a.dupe(g.BlockInfo, b.blocks);
     for (blocks, reached, plan.glue) |*block, live, glue| {

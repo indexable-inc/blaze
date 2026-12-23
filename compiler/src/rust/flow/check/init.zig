@@ -512,7 +512,7 @@ const Analysis = struct {
                 if (v.with) |with| if (owed != null) switch (with) {
                     // Also where it unwinds: with no context chosen, the value would silently leak there.
                     .rejected => |f| if (self.fault == null) {
-                        self.fault = f.*;
+                        self.fault = self.body.end_faults[f];
                     },
                     .ambiguous, .choices => if (self.fault == null) {
                         self.fault = .{ .origin = self.origin, .code = .linear_context };
