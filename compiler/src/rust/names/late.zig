@@ -300,7 +300,7 @@ pub const Walk = struct {
                 first = e.res;
             }
         }
-        var r = try w.c.resolvePath(w.owner, w.at, w.c.start(w.at), ns, first);
+        var r = try w.c.resolvePath(w.owner, w.at, w.c.start(w.at), ns, first, true);
         // A module shadows a primitive as a prefix, never as a bare type.
         if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.column(r.res.def, .kind) == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
@@ -495,7 +495,7 @@ pub const Walk = struct {
     }
 
     fn argument(w: *Walk, n: Index) anyerror!void {
-        if (d.constPath(w.c, w.owner, .{ .buffer = w.at.buffer, .node = n })) |i| return w.path(i, .values);
+        if (try d.constPath(w.c, w.owner, .{ .buffer = w.at.buffer, .node = n })) |i| return w.path(i, .values);
         try w.visit(n);
     }
     fn enabled(w: *Walk, p: Place, l: tree.List) !bool {

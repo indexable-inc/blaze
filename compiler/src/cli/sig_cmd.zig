@@ -76,11 +76,14 @@ const Request = struct {
     out: *W,
 
     pub fn write(r: Request, a: A, dir: S, roots: []const *const Crate, q: *Worker, err: *W) !u8 {
-        const found = try @import("sig_lookup.zig").find(a, q, roots, r.o.path, err);
+        const lookup = @import("sig_lookup.zig");
+        var paths: lookup.Paths = .empty;
+        const found = try lookup.find(a, q, roots, r.o.path, err, &paths);
         if (found.len == 0) return 1;
         const records = try a.alloc(Record, found.len);
         for (found, records) |d, *rec| {
             rec.* = try output.describe(a, dir, q, d);
+            if (paths.get(d)) |path| rec.rust = try std.fmt.allocPrint(a, "{s} // {s}", .{ rec.rust, path });
             if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = if (rec.effects == null) rec.source orelse rec.rust else rec.rust });
         }
         if (r.rows != null) return 0;
@@ -182,8 +185,10 @@ test "rust.sig 2024 distinguishes trait declarations and implementations and nam
     });
 }
 
+const ownership_traits = "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} ";
+
 test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
-    try packageGoldens("blaze-2026.11", "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} mod parser;",
+    try packageGoldens("blaze-2026.11", ownership_traits ++ "mod parser;",
         \\struct Token;
         \\fn pass(x: Token) -> Token { x }
     , &.{.{ .path = "pass", .expected =
@@ -194,8 +199,17 @@ test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
     }});
 }
 
+test "rust.sig 2027 qualifies a type found in a sibling module" {
+    try packageGoldens("blaze-2027", ownership_traits ++ "mod parser; fn consume(move x: Token) {}", "pub struct Token;", &.{.{ .path = "consume", .expected =
+        \\src/lib.rs:1
+        \\blaze  fn consume(move x: crate::parser::Token) / {}
+        \\rust   fn consume(x: crate::parser::Token)
+        \\
+    }});
+}
+
 test "rust.sig shows the errors that a body says in place of the hole" {
-    try packageGoldens("blaze-2026.11", "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} #[lang=\"error_union\"] struct ErrorUnion<M>(M); #[lang=\"error_union_from\"] trait Fits<T> { type Path; } #[lang=\"error_union_widen\"] fn widen<X, Y: Fits<X>>(x: X) -> Y { loop {} } enum Result<T, E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } mod parser;",
+    try packageGoldens("blaze-2026.11", ownership_traits ++ "#[lang=\"error_union\"] struct ErrorUnion<M>(M); #[lang=\"error_union_from\"] trait Fits<T> { type Path; } #[lang=\"error_union_widen\"] fn widen<X, Y: Fits<X>>(x: X) -> Y { loop {} } enum Result<T, E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } mod parser;",
         \\use super::Result; use super::Result::*;
         \\pub struct Low; pub struct High;
         \\pub fn one(n: bool) -> Result<u8, _> { if n { Err(High) } else { Ok(1) } }
@@ -247,13 +261,13 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         },
         .{ .path = "Parser", .expected =
         \\src/parser.rs:1
-        \\rust   pub struct Parser<'a> { pub text: &'a str }
+        \\rust   pub struct Parser<'a> { pub text: &'a str } // crate::parser::Parser
         \\layout size 16, align 8
         \\variance 'a covariant
         \\
         },
         .{ .path = "Parser", .json = true, .expected =
-        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { pub text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
+        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { pub text: &'a str } // crate::parser::Parser","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
         \\
         },
         .{ .path = "total", .expected =

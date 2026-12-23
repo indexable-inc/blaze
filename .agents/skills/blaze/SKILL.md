@@ -6,6 +6,7 @@ description: Start any Blaze task here. Select a toolchain, focus checks, isolat
 # Start here
 
 Releases use the native compiler in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)). Check [remaining Rust dependencies](../../../docs/plan/design/one-compiler.md) before changing the older compiler or its library.
+Write no `use` lines in new `blaze-2027` code: [names are found](../../../docs/plan/design/found-names.md). Qualify a name that several items have.
 A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
 - [compiler](../compiler/SKILL.md) — semantics, cache, ladder scores, profiling, hangs, hot code

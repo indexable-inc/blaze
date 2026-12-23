@@ -170,7 +170,13 @@ pub fn integerName(word: []const u8) ?Res {
     return .{ .arbitrary_int = .{ .signed = word[0] == 'i', .bits = @intCast(bits) } };
 }
 
-pub const Fault = struct { place: Place, token: tree.Token, code: Code, text: []const u8 };
+pub const Fault = struct {
+    place: Place,
+    token: tree.Token,
+    code: Code,
+    text: []const u8,
+    choices: ?enum { type_name, value, prefix, macro } = null,
+};
 pub const Code = enum {
     syntax,
     unresolved_import,
@@ -259,7 +265,7 @@ pub const Code = enum {
 pub const interface = {};
 
 // A single identifier parses as a type even when it names a const parameter.
-pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
+pub fn constPath(c: anytype, owner: Def, p: Place) std.mem.Allocator.Error!?tree.Index {
     const t = c.ast(p.buffer);
     if (p.node == .none or t.tag(p.node) != .ty_path) return null;
     const i = t.as(.ty_path, p.node).path;
@@ -268,7 +274,15 @@ pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
     if (path.qself != .none or path.global != .no or path.segments.len != 1) return null;
     const name = c.symbol(p, t.token(t.list(path.segments)[0]));
     if (c.candidate(owner, name, .types) != null) return null;
-    const value = c.candidate(owner, name, .values) orelse return null;
+    const value = c.candidate(owner, name, .values) orelse {
+        if (c.options.edition != .blaze2027) return null;
+        const module = c.scope(owner);
+        if ((try c.candidates(module, name, .types, false, c.work)).len != 0) return null;
+        for (try c.candidates(module, name, .values, false, c.work)) |hit| {
+            if (c.column(hit.def, .kind) == .const_) return i;
+        }
+        return null;
+    };
     if (value != .def) return null;
     const kind = c.column(value.def, .kind);
     return if (kind == .param_const or kind == .const_ or kind == .assoc_const) i else null;

@@ -70,7 +70,7 @@ const Module = struct {
 };
 const Prim = @import("defs.zig").Prim;
 pub const Binding = struct {
-    fn res(b: Binding) defs.Res {
+    pub fn res(b: Binding) defs.Res {
         if (b.primitive) |p| return .{ .prim = p };
         return .{ .def = b.def };
     }
@@ -297,7 +297,7 @@ pub const Table = struct {
         return entry.value_ptr;
     }
 
-    fn winner(t: *const Table, key: Key) ?Binding {
+    pub fn winner(t: *const Table, key: Key) ?Binding {
         if (t.settled) |s| if (s.get(key)) |b| return b;
         return t.winners.items[t.slots.get(key) orelse return null];
     }
@@ -413,7 +413,7 @@ pub const Table = struct {
         return t.open_items or d == Def.none or d.owner() == t.root.owner() or !t.home(d).sealed_ctors.contains(d);
     }
 
-    fn visible(t: *const Table, vis: Vis, from: Def) bool {
+    pub fn visible(t: *const Table, vis: Vis, from: Def) bool {
         if (vis == .public) return true;
         var cur = from;
         while (cur != Def.none) {
@@ -580,6 +580,17 @@ pub const Table = struct {
             .root, .root_or_extern => scope = t.root,
             .@"extern" => scope = .none,
         }
+        return t.tail(q, scope, i, lexical);
+    }
+
+    pub fn afterFirst(t: *const Table, scope: Def, first: Def, ns: Ns, path: []const Symbol) A.Error!Answer {
+        return t.tail(.{ .scope = scope, .ns = ns, .path = path, .start = .scope }, first, 1, false);
+    }
+
+    fn tail(t: *const Table, q: Search, start_scope: Def, consumed: usize, lexical: bool) A.Error!Answer {
+        const first = q.path[0];
+        var i = consumed;
+        var scope = start_scope;
         var found: Binding = .{ .def = scope, .vis = .public };
         while (i < q.path.len) : (i += 1) {
             const ns = if (i + 1 == q.path.len) q.ns else Ns.types;

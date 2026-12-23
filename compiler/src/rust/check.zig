@@ -308,7 +308,7 @@ const Lane = struct {
                         .place = l.q.db.crates[f.implied_by.crate].column(f.implied_by, .place),
                     },
                     .left = f.left,
-                    .right = f.right,
+                    .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
                     .wrapper = f.wrapper,
                 });
             },
@@ -499,7 +499,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             try out.append(a, .{
                 .cause = .{ .names = f.code },
                 .state = f.code.state(),
-                .codes = nameCodes(f.code),
+                .codes = if (f.choices) |choices| switch (choices) {
+                    .type_name => &.{412},
+                    .value => &.{425},
+                    .prefix => &.{433},
+                    .macro => &.{},
+                } else nameCodes(f.code),
+                .right = if (f.choices != null) f.text else "",
                 .reason = if (f.text.len != 0) f.text else @tagName(f.code),
                 .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
                 .certain = state.whole and f.code.state() == .wrong,

@@ -756,7 +756,7 @@ pub fn Database(comptime Names: type) type {
                 if (k != .any) q.sought(.keyed(tr, .any));
                 var it = q.db.index.implsOf(tr, k);
                 it.reads = q.reads;
-                it.from = q.viewer(home);
+                it.from = q.traitViewer(home, tr);
                 return it;
             }
             /// Whether `d` stands after `other`, both impls of `tr`. Two buckets can hold them, and no bucket says how
@@ -775,7 +775,7 @@ pub fn Database(comptime Names: type) type {
                 q.sought(.keyed(tr, .any));
                 var it = q.db.index.blanketImpls(tr);
                 it.reads = q.reads;
-                it.from = q.viewer(home);
+                it.from = q.traitViewer(home, tr);
                 return it;
             }
             pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
@@ -796,6 +796,20 @@ pub fn Database(comptime Names: type) type {
             /// A const trait keeps this method out of constants, whatever an impl does.
             pub fn keptFromConstants(q: *Q, d: Def) bool {
                 return @import("data.zig").hasAttribute(q, d, .rustc_non_const_trait_method);
+            }
+            fn traitViewer(q: *Q, home: ?ids.Crate, tr: Def) ?idx.Viewer {
+                if (comptime @hasDecl(Names, "seesForTrait")) {
+                    const c = q.db.crates[@backingInt(home orelse return null)];
+                    if (c.options.edition == .blaze2027 and tr != Def.none and !c.sees(tr.owner())) {
+                        const One = struct {
+                            fn sees(crate: *const anyopaque, other: ids.Crate) bool {
+                                return @as(*const Names, @ptrCast(@alignCast(crate))).seesForTrait(other);
+                            }
+                        };
+                        return .{ .crate = c, .sees = &One.sees };
+                    }
+                }
+                return q.viewer(home);
             }
             fn viewer(q: *Q, home: ?ids.Crate) ?idx.Viewer {
                 if (comptime !@hasDecl(Names, "sees")) return null;
