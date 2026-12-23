@@ -556,6 +556,13 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(<&'a &'b u8 as P>::O); trait P{type O;} impl<T> P for T{type O=T;}", 0 },
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(for<'x> fn(&'x &'b u8,&'a &'b u8));", 0 },
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'static dyn P<&'a &'b u8>); trait P<X>{}", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'a (dyn P+'b)); trait P{}", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'a dyn P<'b>); trait P<'x>{}", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'a fn(&'b u8));", 0 },
+        // An object lasts as long as its trait asks.
+        .{ "fn f<'a>(_:&'a (dyn Lst+'a),y:&'a u8)->&'static u8 {y} trait Lst:'static{}", 0 },
+        .{ "fn f<'a>(x:&'a (dyn Lst+'a))->&'a (dyn Lst+'a) {h(x)} fn h<'a>(x:&'a (dyn Lst+'a))->&'a (dyn Lst+'a){x} trait Lst:'static{}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {h(x);} fn h<'a>(x:&'a u8)->&'a (dyn Lst+'a){loop{}} trait Lst{}", 0 },
         // A projection outlives what a signature, its declaration or its arguments say.
         .{ "fn f<'a,T:P>(x:&'a T)->&'a T::O {x.get()} trait P{type O; fn get(&self)->&Self::O;}", 0 },
         .{ "fn f<'a,T:P>(x:&'a T::O)->&'a T::O {g(x)} trait P{type O;} fn g<U>(x:&U)->&U {x}", 0 },
@@ -568,6 +575,9 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f<T>() {let _:O<Hd<'static,T>>=O::N;} struct Hd<'a,T>(Md<'a,T>); struct Md<'a,T>(&'a T); enum O<T>{N,Y(T)}", 310 },
         // A lifetime that a fn pointer binds bounds no lifetime of the type that holds it.
         .{ .refused, "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(for<'x> fn(&'x &'b u8,&'a u8));", 1 },
+        .{ .refused, "fn f<'a,'b>(_:V<'a,'b>,y:&'a u8)->&'b u8 {y} struct V<'a,'b>(&'a (dyn P+'b)); trait P{}", 1 },
+        .{ .refused, "fn f<'a>(_:&'a (dyn Lst+'a),y:&'a u8)->&'static u8 {y} trait Lst{}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8) {h(x);} fn h<'a>(x:&'a u8)->&'a (dyn Lst+'a){loop{}} trait Lst:'static{}", 1 },
         .{ .refused, "fn f<'c>(x:&'c u8) {let _:O<Hd<'static,&'c u8>>=O::N;} struct Hd<'a,T>(Md<'a,T>); struct Md<'a,T>(&'a T); enum O<T>{N,Y(T)}", 1 },
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
         .{ .refused, "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; let [ref mut b,_]=*x; *a=2; b.1=1; b.1}", 499 },

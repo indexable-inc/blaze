@@ -140,6 +140,19 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for W<'a>{fn m(x:&'a u8)->W<'a>{W(x)}}", "E0478" },
         .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a &'i u8{fn m(x:&'a u8)->&'a &'i u8{loop{}}}", null },
         .{ "trait T{fn m<'a,'b>(z:&'a &'b u8,x:&'b u8);} impl T for u8{fn m<'a>(z:&'a &'a u8,x:&'a u8){}}", null },
+        // A reference to an object or a fn pointer proves its lifetime of all that their own binders do not hide.
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a (dyn Qt+'i){fn m(x:&'a u8)->Self{loop{}}} trait Qt{} trait Q1<X:?Sized>{}", null },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a dyn Q1<&'i u8>{fn m(x:&'a u8)->Self{loop{}}} trait Qt{} trait Q1<X:?Sized>{}", null },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a dyn Q1<dyn Qt+'i>{fn m(x:&'a u8)->Self{loop{}}} trait Qt{} trait Q1<X:?Sized>{}", null },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a fn(&'i u8){fn m(x:&'a u8)->Self{loop{}}} trait Qt{} trait Q1<X:?Sized>{}", null },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a dyn for<'x> Q1<&'x &'i u8>{fn m(x:&'a u8)->Self{loop{}}} trait Qt{} trait Q1<X:?Sized>{}", null },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'i (dyn Qt+'a){fn m(x:&'a u8)->Self{loop{}}} trait Qt{} trait Q1<X:?Sized>{}", "E0478" },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a for<'x> fn(<W<'i> as Mk<'x>>::V){fn m(x:&'a u8)->Self{loop{}}} impl<'a,'b> Mk<'a> for W<'b>{type V=u8;} trait Qt{} trait Q1<X:?Sized>{}", "E0478" },
+        .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn Qt+'a{fn e(&self,o:&dyn Qt){}} trait Qt{}", null },
+        .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn Qt+'a{fn e(&self,o:&(dyn Qt+'static)){}} trait Qt{}", "E0478" },
+        // An object lasts as long as its trait asks: `dyn S+'a` proves `'a: 'static`.
+        .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn S+'a{fn e(&self,o:&dyn S){}} trait S:'static{}", null },
+        .{ "trait E<R:?Sized=Self>{fn e(&self,o:&R);} impl<'a> E for dyn D+'a{fn e(&self,o:&dyn D){}} trait S:'static{} trait D:S{}", null },
         .{ "trait T<X>{fn m(x:X);} impl<'a,'b> T<&'a &'b u8> for W<'b>{fn m(x:&'a &'a u8){}}", null },
         .{ "trait T{fn m(f:fn(&'static u8));} impl T for u8{fn m(f:for<'a> fn(&'a u8)){}}", "E0478" },
         .{ "trait T{fn m(f:for<'a> fn(&'a u8));} impl T for u8{fn m(f:fn(&'static u8)){}}", null },
@@ -640,6 +653,31 @@ test "rust.items the values of an enum's variants fit its tag and differ" {
         .{ "#[repr(i128)] enum E{A=9223372036854775807,B}", null },
         .{ "#[repr(u128)] enum E{A=0xffffffff_ffffffff_ffffffff_ffffffff,B}", "E0370" },
     });
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items a type written in an item has an end" {
+    const pre = " trait N{type X;} trait I<T:?Sized>{} trait D{type V<T:D>;} impl<T> D for T{type V<U:D>=U::V<U>;} struct P<T:?Sized>(*const T); ";
+    inline for (.{
+        .{ "struct S{f:<u8 as D>::V<u8>}", "E0275" },
+        .{ "struct S{f:P<<u8 as D>::V<u8>>}", "E0275" },
+        .{ "enum S{A(<u8 as D>::V<u8>)}", "E0275" },
+        .{ "fn f(x:<u8 as D>::V<u8>){}", "E0275" },
+        .{ "trait T{fn f(x:&<u8 as D>::V<u8>);}", "E0275" },
+        .{ "impl P<<u8 as D>::V<u8>>{fn g(){}}", "E0275" },
+        .{ "fn f<T:I<<u8 as D>::V<u8>>>(){}", "E0275" },
+        .{ "struct S<T>{f:P<<T as D>::V<T>>}", "E0275" },
+        .{ "fn f<T:N<X=<T as N>::X>>(){}", "E0275" },
+        .{ "struct S<T:N<X=<T as N>::X>>(T);", "E0275" },
+        .{ "trait Q:N<X=<Self as N>::X>{}", "E0275" },
+        .{ "fn f<T:N<X=P<<T as N>::X>>>(){}", "E0275" },
+        .{ "impl<T:N<X=<T as N>::X>> P<T>{}", "E0275" },
+        .{ "fn f<T:N>() where T::X:N<X=<T::X as N>::X>{}", "E0275" },
+        .{ "type Al=<u8 as D>::V<u8>;", null },
+        .{ "struct S<T:N>{f:T::X}", null },
+        .{ "fn f<A:N<X=B::X>,B:N>(){}", null },
+        .{ "fn f<T:N>() where T::X:N<X=<T as N>::X>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
 }
 
 // Every row was run through the pinned rustc.
