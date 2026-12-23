@@ -170,7 +170,19 @@ const Reader = struct {
                 nodes = sw.ast.cases;
                 for (nodes) |branch| {
                     const values = tree.fullSwitchCase(branch).?.ast.values;
-                    if (values.len > 1 or (values.len == 1 and tree.nodeTag(values[0]) == .switch_range)) ordered = true;
+                    if (values.len == 0) continue;
+                    if (values.len > 1) {
+                        ordered = true;
+                        continue;
+                    }
+                    // Named constants can alias each other. Only distinct
+                    // tags or canonical decimal literals establish disjointness.
+                    const value = values[0];
+                    const tag = tree.nodeTag(value);
+                    if (tag == .enum_literal) continue;
+                    const literal = tree.tokenSlice(tree.nodeMainToken(value));
+                    if (tag != .number_literal or std.mem.findNone(u8, literal, "0123456789") != null or
+                        (literal.len > 1 and literal[0] == '0')) ordered = true;
                 }
             } else if (tree.fullArrayInit(&buf, node)) |arr| {
                 nodes = arr.ast.elements;
@@ -246,6 +258,7 @@ test "merge Zig recurses through switch cases in a function" {
     const end = " else => 3, }; }";
     try check(start ++ end, start ++ " 1 => 1," ++ end, start ++ " 2 => 2," ++ end, start ++ " 1 => 1, 2 => 2," ++ end);
     try check(start ++ end, start ++ " 1...4 => 1," ++ end, start ++ " 3 => 2," ++ end, null);
+    try check(start ++ end, start ++ " 0x1 => 1," ++ end, start ++ " 1 => 2," ++ end, null);
 }
 
 test "merge Zig rejects concurrent additions with implied layout or order" {
