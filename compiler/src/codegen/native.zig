@@ -318,6 +318,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
     if (view.entries != null and view.rodata.items.len > tables)
         try view.pieces.append(a, .{ .at = @intCast(tables), .len = @intCast(view.rodata.items.len - tables), .alignment = 8, .global = false });
     try reach.run(a, &view, .all);
+    try @import("forward.zig").run(a, &view);
     return view;
 }
 test "rust.mono optimization goals keep the stored program intact" {

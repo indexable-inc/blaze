@@ -307,6 +307,57 @@ pub fn For(comptime Config: type) type {
             break :blk bits;
         };
 
+        /// The register in which the machine gives a value or wants it: parameters and results arrive in one of the
+        /// calling convention, arguments and returned values leave in one. A value that lives there needs no move.
+        /// These are wishes, so nothing depends on them and a float or a wide argument has none.
+        const Wishes = struct {
+            of: []u8,
+
+            const nothing = 0xff;
+            /// x0, and rax.
+            const result = 0;
+
+            fn init(scratch: Allocator, func: *const Function) !Wishes {
+                const w: Wishes = .{ .of = try scratch.alloc(u8, func.insts.len) };
+                @memset(w.of, nothing);
+                const tys = func.insts.items(.ty);
+                for (func.insts.items(.op), 0..) |op, i| switch (op) {
+                    .thread_addr => w.of[i] = result,
+                    .ret => w.set(func.insts.items(.lhs)[i], tys, result),
+                    .call, .call_indirect => {
+                        for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
+                            if (k == arg_regs.len or !whole(tys[arg])) break;
+                            w.set(arg, tys, arg_regs[k]);
+                        }
+                        if (whole(tys[i])) w.of[i] = result;
+                    },
+                    else => {},
+                };
+                // Last, since a parameter that is an argument as well may already be where it has to go.
+                var next: usize = 0;
+                for (func.insts.items(.op), 0..) |op, i| {
+                    if (op != .param or func.insts.items(.aux)[i] != next) continue;
+                    if (next == arg_regs.len or !whole(tys[i])) break;
+                    w.of[i] = arg_regs[next];
+                    next += 1;
+                }
+                return w;
+            }
+
+            fn whole(ty: ssa.IrType) bool {
+                return ty.isIntOrPtr();
+            }
+
+            fn set(w: Wishes, v: ValueId, tys: []const ssa.IrType, r: u8) void {
+                if (v < w.of.len and whole(tys[v])) w.of[v] = r;
+            }
+
+            /// The bit in `native_order`, or 0.
+            fn bit(w: Wishes, v: usize) u32 {
+                return if (w.of[v] == nothing) 0 else preference[w.of[v]];
+            }
+        };
+
         fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
             if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
             const masks = callee_clobbers orelse return 0xffff;
@@ -409,6 +460,7 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
+            const wishes = try Wishes.init(scratch, func);
             var free: u32 = (1 << native_order.len) - 1;
             var saved: u32 = 0;
             var cursor: usize = 0;
@@ -426,29 +478,31 @@ pub fn For(comptime Config: type) type {
                         if (call.pos >= uses.ends[i]) break;
                         allowed &= ~call.killed;
                     }
-                    var available = free & allowed;
-                    // A copy reads before writing. Transfer ownership of the
-                    // dying register, cancelling the old pending expiration.
+                    const available = free & allowed;
+                    var best: u32 = 0;
                     if (op == .copy and lhs[i] < i and uses.ends[lhs[i]] == i and locs[lhs[i]].tag == .reg) {
-                        const partner = preference[locs[lhs[i]].val];
-                        if (allowed & partner != 0) {
-                            available = partner;
-                            free |= partner;
-                            expire[i] &= ~partner;
-                        }
-                    }
-                    if (available == 0) return null;
+                        best = allowed & preference[locs[lhs[i]].val];
+                    } else if (available == 0) return null;
                     // All loop depths are zero, so prefer the first free incoming.
                     if (op == .phi) for (func.phiArgsOf(i)) |inc| {
                         const loc = locs[inc.value];
                         if (loc.tag != .reg) continue;
-                        const partner = preference[loc.val];
-                        if (available & partner != 0) {
-                            available = partner;
-                            break;
-                        }
+                        best = available & preference[loc.val];
+                        if (best != 0) break;
                     };
-                    const chosen_bit = available & (0 -% available);
+                    if (best == 0) {
+                        const wish = allowed & wishes.bit(i);
+                        if (free & wish != 0 or (readsFirst(op) and expire[i] & wish != 0)) best = wish;
+                    }
+                    if (best == 0) best = available;
+                    if (best == 0) return null;
+                    // It reads before it writes. Transfer ownership of the
+                    // dying register, cancelling the old pending expiration.
+                    if (free & best == 0) {
+                        free |= best;
+                        expire[i] &= ~best;
+                    }
+                    const chosen_bit = best & (0 -% best);
                     free ^= chosen_bit;
                     const r = native_order[@ctz(chosen_bit)];
                     saved |= @as(u32, 1) << r;
@@ -551,6 +605,11 @@ pub fn For(comptime Config: type) type {
                 .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .copy => true,
                 else => false,
             };
+        }
+
+        /// Whether the result may go where an operand dies. A call has moved its arguments away before it makes its result.
+        fn readsFirst(op: Op) bool {
+            return op == .call or op == .call_indirect or canReuseDeadOperand(op);
         }
 
         fn instUsesValue(func: *const Function, idx: u32, v: ValueId) bool {
@@ -675,6 +734,7 @@ pub fn For(comptime Config: type) type {
             const native_regs: []const u5 = Config.NATIVE_CALLER_REGS;
             const caller_pool: []const u5 = if (mode == .native) native_regs else Config.CALLER_REGS;
 
+            const wishes: ?Wishes = if (mode == .native) try .init(scratch, func) else null;
             var active_vreg: [Config.MAX_REGS]ValueId = @splat(NONE);
             var pinned_coalesced: u32 = 0;
             const hoist_cost: []const u32 = if (comptime Config.REMAT_CONSTANTS)
@@ -739,6 +799,10 @@ pub fn For(comptime Config: type) type {
                             }
                         }
                     }
+                    if (chosen == null) if (wishes) |w| {
+                        const start = if (cur_start == i and readsFirst(ops[i])) i + 1 else cur_start;
+                        if (w.bit(i) != 0) chosen = freePartner(.{ .tag = .reg, .val = w.of[i] }, start, &reg_free_at, eligible, &.{});
+                    };
                     for ([_][]const u5{ eligible, callee_pool }) |pool| {
                         if (chosen != null) break;
                         for (pool) |r| {
@@ -975,6 +1039,38 @@ test "regalloc copy transfers a dying source and retains ownership until last us
     try std.testing.expectEqualDeep(scan.locs, fast.locs);
     try std.testing.expectEqualDeep(scan.locs[source], scan.locs[dest]);
     try std.testing.expect(scan.locs[dest].val != scan.locs[dest + 1].val);
+}
+
+test "regalloc leaves a value where the calling convention has it or wants it" {
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "wishes", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const second = try b.load64(x, 8);
+    const first = try b.sub(y, x);
+    const answer = try b.call(0, .u64, &.{ first, second });
+    try b.ret(try b.add(answer, answer));
+    const func = try b.finish();
+    const scan = try arm.referenceAllocate(a, &func, .native, &.{});
+    const fast = (try arm.tryForward(a, &func, &.{})).?;
+    try std.testing.expectEqualDeep(scan.locs, fast.locs);
+    const ops = func.insts.items(.op);
+    const at = struct {
+        fn at(locs: anytype, list: []const Op, op: Op) u32 {
+            return locs[std.mem.findScalar(Op, list, op).?].val;
+        }
+    }.at;
+    const param = std.mem.findScalar(Op, ops, .param).?;
+    try std.testing.expectEqual(0, scan.locs[param].val);
+    try std.testing.expectEqual(1, scan.locs[param + 1].val);
+    // `y` still is where the second argument goes, and `x` dies in the subtraction.
+    try std.testing.expect(at(scan.locs, ops, .load64) > 1);
+    for ([_]Op{ .sub, .call, .add }) |op| try std.testing.expectEqual(0, at(scan.locs, ops, op));
 }
 
 test "regalloc spills a cold parameter before a longer live loop condition" {
