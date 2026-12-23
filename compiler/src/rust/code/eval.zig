@@ -57,12 +57,10 @@ const Shape = struct {
     }
 };
 
-/// Calls and jumps back that one evaluation may make. A block costs nothing by itself, since a run
-/// without either ends. rustc counts blocks that call or jump back (`rustc_mir_transform/src/ctfe_limit.rs`), and its lint
-/// `long_running_const_eval` denies a constant at the same count (`LINT_TERMINATOR_LIMIT` in
-/// `rustc_const_eval/src/const_eval/machine.rs`). There a crate may allow the lint, and a dependency's
-/// lints are capped, so rustc then goes on without end: the hard stop is our own choice, and so is the
-/// price of moving bytes.
+/// Like rustc's long_running_const_eval lint we count calls and backwards jumps.
+/// We must stop even when the lint would be capped. Charge each call-free jump and each
+/// batch of eight calls sharing frame storage (e.g. two slice splits per byte
+/// copied during integer conversions). Byte traffic has its own charge.
 pub const limit: u64 = 2_000_000;
 
 /// What frames ask again and again. A program whose bodies stay has one for all its evaluations, so that each body
@@ -231,6 +229,11 @@ pub const Frame = struct {
     /// The block that runs.
     at: graph.Block = .entry,
     elements: std.ArrayList(u128) = .empty,
+    // Siblings cannot overlap. Reuse the storage, never the allocation identities.
+    next_rooms: std.ArrayList(Room) = .empty,
+    next_registers: std.ArrayList(numbers.Register) = .empty,
+    calls: u3 = 0,
+    called_since_jump: bool = false,
 
     const Array = struct {
         elem: ty.Ty,
@@ -941,19 +944,23 @@ pub const Frame = struct {
     fn enter(self: *Frame, callee: *const graph.Body, about: *Locals, fuel: *u64, depth: u8) !Frame {
         // The same as `recursion_limit` of rustc.
         if (depth >= 127) return error.EvalDepthLimit;
-        try self.step(1);
+        if (self.calls == 0) try self.step(1);
+        self.calls +%= 1;
+        self.called_since_jump = true;
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;
-        const rooms = try self.a.alloc(Room, about.numbers.places);
-        errdefer self.a.free(rooms);
+        try self.next_rooms.resize(self.a, about.numbers.places);
+        const rooms = self.next_rooms.items;
         @memset(rooms, .{});
-        const registers = try self.a.dupe(numbers.Register, about.registers);
+        try self.next_registers.resize(self.a, about.registers.len);
+        const registers = self.next_registers.items;
+        @memcpy(registers, about.registers);
         return .{ .a = self.a, .ts = self.ts, .body = callee, .rooms = rooms, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source, .caller = self };
     }
     fn release(self: *Frame) void {
         self.elements.deinit(self.a);
-        self.a.free(self.registers);
-        self.a.free(self.rooms);
+        self.next_registers.deinit(self.a);
+        self.next_rooms.deinit(self.a);
     }
     /// The end of a frame that this one called.
     fn leave(self: *Frame, rooms: []const Room) !void {
@@ -1082,7 +1089,11 @@ pub const Frame = struct {
                 },
             };
             try self.mem.sweep();
-            if (@backingInt(next) <= @backingInt(own.tail)) try self.step(1);
+            if (@backingInt(next) <= @backingInt(own.tail)) {
+                // Every cycle pays through either a call or the jump itself.
+                if (!self.called_since_jump) try self.step(1);
+                self.called_since_jump = false;
+            }
             current = next;
         }
     }
@@ -1204,7 +1215,7 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     const registers = try a.dupe(numbers.Register, about.registers);
     defer a.free(registers);
     var frame: Frame = .{ .a = a, .ts = ts, .body = body, .rooms = rooms, .registers = registers, .about = about, .fuel = &remaining, .known = known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
-    defer frame.elements.deinit(a);
+    defer frame.release();
 
     for (about.whole) |i| try frame.live(i);
     for (args, 1..) |value, i| {
