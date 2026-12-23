@@ -991,16 +991,18 @@ pub const ending = base ++
     \\}
 ++ endingSupport;
 
+pub const provided = base ++
+    \\impl<T:PointeeSized> Duplicable for *mut T {}
+    \\#[lang="end"] pub trait End: Sized {
+    \\    #[lang="end_error"] type Error = !;
+    \\    type With = ();
+    \\    #[lang="end_fn"] fn end(self, cx:Self::With)->Result<(),Self::Error>;
+    \\    #[lang="abandon"] fn abandon(self, cx:Self::With);
+    \\}
+++ endingSupport;
+
 test "rust.ownership End takes a provider on both success and failure" {
-    const library = base ++
-        \\impl<T:PointeeSized> Duplicable for *mut T {}
-        \\#[lang="end"] pub trait End: Sized {
-        \\    #[lang="end_error"] type Error = !;
-        \\    type With = ();
-        \\    #[lang="end_fn"] fn end(self, cx:Self::With)->Result<(),Self::Error>;
-        \\    #[lang="abandon"] fn abandon(self, cx:Self::With);
-        \\}
-    ++ endingSupport;
+    const library = provided;
     const source = imports ++
         \\type Ticket(i32)
         \\impl End for Ticket {
