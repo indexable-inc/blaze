@@ -58,111 +58,48 @@ fn pow2MaskPeriod(mask: u64) ?u64 {
     return @as(u64, 1) << bits;
 }
 
-fn usesVal(f: *const F, i: u32, v: Id) bool {
-    const op = f.insts.items(.op)[i];
-    return switch (op.operands()) {
-        .none => false,
-        .lhs => f.insts.items(.lhs)[i] == v,
-        .pair => f.insts.items(.lhs)[i] == v or f.insts.items(.rhs)[i] == v,
-        .triple => f.insts.items(.lhs)[i] == v or f.insts.items(.rhs)[i] == v or (op == .select and f.insts.items(.aux)[i] == v),
-        .arguments, .indirect => (op == .call_indirect and f.insts.items(.aux)[i] == v) or
-            std.mem.findScalar(Id, f.callArgsOf(i), v) != null,
-    };
-}
+const Control = struct { guard: Id, step: Id };
 
-/// Computes the period of a derived expression `val` of `iv` by checking all its users inside `members`.
-fn derivedPeriod(f: *const F, members: []const u32, val: Id, scale_shift: u6) ?u64 {
+// Only an untransformed induction variable may introduce another level.
+// Check every use, including phi edges and operands stored outside the instruction.
+fn loopPeriod(f: *const F, members: []const u32, val: Id, control: ?Control, shift: u6) ?u64 {
     var period: u64 = 1;
-    var any_use = false;
-    const blocks = f.blocks.items;
-    const ops = f.insts.items(.op);
     for (members) |b| {
-        const blk = blocks[b];
-        for (blk.inst_start + 1..blk.inst_end) |uid_usize| {
-            const uid: u32 = @intCast(uid_usize);
-            if (!usesVal(f, uid, val)) continue;
-            any_use = true;
-            const u = f.insts.get(uid);
-            const p: u64 = switch (u.op) {
-                .bit_and => blk: {
-                    const other = if (u.lhs == val) u.rhs else u.lhs;
-                    const mask = literal(f, other) orelse return null;
-                    const base_p = pow2MaskPeriod(mask) orelse return null;
-                    const shifted: u128 = @as(u128, base_p) << scale_shift;
-                    if (shifted > max_period) return null;
-                    break :blk @intCast(shifted);
-                },
-                .urem => blk: {
-                    if (u.lhs != val or scale_shift != 0) return null;
-                    const d = literal(f, u.rhs) orelse return null;
-                    if (d == 0 or d > max_period) return null;
-                    break :blk d;
-                },
-                else => return null,
-            };
-            period = lcmBounded(period, p) orelse return null;
-        }
-        // Also reject if any phi in members directly consumes the unmasked derived value.
-        var pid = blk.inst_start + 1;
-        while (pid < blk.inst_end and ops[pid] == .phi) : (pid += 1) {
-            for (f.phiArgsOf(pid)) |inc| {
-                if (inc.value == val) return null;
+        const blk = f.blocks.items[b];
+        for (blk.inst_start + 1..blk.inst_end) |i| {
+            const uid: Id = @intCast(i);
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (control) |c| {
+                    if (use.value == c.step and uid != val) return null;
+                    if (uid == c.guard or uid == c.step) continue;
+                }
+                if (use.value != val) continue;
+                const u = f.insts.get(uid);
+                const other = if (u.lhs == val) u.rhs else u.lhs;
+                const p: u64 = switch (u.op) {
+                    .bit_and => (pow2MaskPeriod(literal(f, other) orelse return null) orelse return null) << shift,
+                    .urem => blk: {
+                        if (u.ty != .u64 or u.lhs != val or shift != 0) return null;
+                        const d = literal(f, u.rhs) orelse return null;
+                        // Wrapping a product mod 2^64 preserves only divisors of 2^64.
+                        if (control == null and !std.math.isPowerOfTwo(d)) return null;
+                        break :blk d;
+                    },
+                    .lsr, .mul => blk: {
+                        if (control == null or u.ty != .u64) return null;
+                        const k = literal(f, other) orelse return null;
+                        if (u.op == .lsr and (u.lhs != val or k >= 24)) return null;
+                        break :blk loopPeriod(f, members, uid, null, if (u.op == .lsr) @intCast(k) else 0) orelse return null;
+                    },
+                    else => return null,
+                };
+                period = lcmBounded(period, p) orelse return null;
+                break;
             }
         }
     }
-    return if (any_use) period else 1;
-}
-
-/// Verifies that every non-control use of `iv` in `members` is periodic and
-/// returns the exact combined period `P = lcm(P_k)`.
-fn loopPeriod(f: *const F, members: []const u32, iv: Id, guard: Id, step: Id) ?u64 {
-    var period: u64 = 1;
-    var any_use = false;
-    const blocks = f.blocks.items;
-    const ops = f.insts.items(.op);
-    for (members) |b| {
-        const blk = blocks[b];
-        for (blk.inst_start + 1..blk.inst_end) |uid_usize| {
-            const uid: u32 = @intCast(uid_usize);
-            if (uid == guard or uid == step) continue;
-            if (!usesVal(f, uid, iv)) continue;
-            any_use = true;
-            const u = f.insts.get(uid);
-            const p: u64 = switch (u.op) {
-                .bit_and => blk: {
-                    const other = if (u.lhs == iv) u.rhs else u.lhs;
-                    const mask = literal(f, other) orelse return null;
-                    break :blk pow2MaskPeriod(mask) orelse return null;
-                },
-                .urem => blk: {
-                    if (u.lhs != iv) return null;
-                    const d = literal(f, u.rhs) orelse return null;
-                    if (d == 0 or d > max_period) return null;
-                    break :blk d;
-                },
-                .lsr => blk: {
-                    if (u.lhs != iv) return null;
-                    const s = literal(f, u.rhs) orelse return null;
-                    if (s >= 24) return null;
-                    break :blk derivedPeriod(f, members, uid, @intCast(s)) orelse return null;
-                },
-                .mul => blk: {
-                    const other = if (u.lhs == iv) u.rhs else u.lhs;
-                    if (literal(f, other) == null) return null;
-                    break :blk derivedPeriod(f, members, uid, 0) orelse return null;
-                },
-                else => return null,
-            };
-            period = lcmBounded(period, p) orelse return null;
-        }
-        var pid = blk.inst_start + 1;
-        while (pid < blk.inst_end and ops[pid] == .phi) : (pid += 1) {
-            for (f.phiArgsOf(pid)) |inc| {
-                if (inc.value == iv) return null;
-            }
-        }
-    }
-    return if (any_use) period else 1;
+    return period;
 }
 
 /// Checks whether accumulator `acc` is strictly linear-additive inside `members`
@@ -205,18 +142,10 @@ fn isLinearAdditive(f: *const F, members: []const u32, inside: l1.DenseBitset, a
                     }
                     continue;
                 }
-                const uses_t = switch (op.operands()) {
-                    .none => false,
-                    .lhs => taint.get(lhss[id]),
-                    .pair => taint.get(lhss[id]) or taint.get(rhss[id]),
-                    .triple => taint.get(lhss[id]) or taint.get(rhss[id]) or (op == .select and taint.get(auxs[id])),
-                    .arguments, .indirect => blk: {
-                        if (op == .call_indirect and taint.get(auxs[id])) break :blk true;
-                        for (f.callArgsOf(id)) |arg| if (taint.get(arg)) break :blk true;
-                        break :blk false;
-                    },
-                };
-                if (!uses_t) continue;
+                var inputs = f.operands(id);
+                while (inputs.next()) |use| {
+                    if (taint.get(use.value)) break;
+                } else continue;
                 switch (op) {
                     .copy => if (tys[id] != .u64) return false,
                     .add => {
@@ -358,20 +287,8 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
         }
     }
 
-    // Check iv is not used outside members.
-    for (blocks, 0..) |blk, b| {
-        if (inside.get(b)) continue;
-        for (blk.inst_start + 1..blk.inst_end) |i| {
-            if (usesVal(f, @intCast(i), l.iv)) return null;
-        }
-        var pid = blk.inst_start + 1;
-        while (pid < blk.inst_end and ops[pid] == .phi) : (pid += 1) {
-            for (f.phiArgsOf(pid)) |inc| if (inc.value == l.iv) return null;
-        }
-    }
-
     // Check period of all uses of iv inside the loop.
-    const period = loopPeriod(f, members, l.iv, guard, l.next) orelse return null;
+    const period = loopPeriod(f, members, l.iv, .{ .guard = guard, .step = l.next }, 0) orelse return null;
     if (period == 0) return null;
     if (literal(f, l.bound)) |n_const| {
         if (n_const < 2 * period) return null;
@@ -406,53 +323,24 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     // Verify no loop-body instructions have external side effects.
     if (!bodyIsReadOnly(f, members, inside, h, l.exit, callees)) return null;
 
-    // Verify no loop-defined value is used outside members unless it is an acc.phi
-    // used strictly in blocks dominated by l.exit.
+    // Only completed accumulators may cross the exit. Reuse the taint
+    // storage to index loop definitions once rather than rescan each block.
+    taint.clearAll();
+    for (members) |b| {
+        const blk = blocks[b];
+        for (blk.inst_start + 1..blk.inst_end) |i| taint.set(i);
+    }
     for (blocks, 0..) |blk, b| {
         if (inside.get(b)) continue;
-        const dom_by_exit = tree.rpo_num[b] != NONE and tree.dominates(l.exit, @intCast(b));
         for (blk.inst_start + 1..blk.inst_end) |i| {
-            const op = ops[i];
-            const check_id = struct {
-                fn ok(v: Id, f_in: *const F, mems: []const u32, acc_list: []const AccInfo, allow_acc: bool) bool {
-                    for (acc_list) |ai| if (v == ai.phi) return allow_acc;
-                    for (mems) |mb| {
-                        const mblk = f_in.blocks.items[mb];
-                        if (v >= mblk.inst_start and v < mblk.inst_end) return false;
-                    }
-                    return true;
-                }
-            }.ok;
-            switch (op.operands()) {
-                .none => {},
-                .lhs => if (!check_id(f.insts.items(.lhs)[i], f, members, accs[0..acc_count], dom_by_exit)) return null,
-                .pair => if (!check_id(f.insts.items(.lhs)[i], f, members, accs[0..acc_count], dom_by_exit) or
-                    !check_id(f.insts.items(.rhs)[i], f, members, accs[0..acc_count], dom_by_exit)) return null,
-                .triple => if (!check_id(f.insts.items(.lhs)[i], f, members, accs[0..acc_count], dom_by_exit) or
-                    !check_id(f.insts.items(.rhs)[i], f, members, accs[0..acc_count], dom_by_exit) or
-                    (op == .select and !check_id(f.insts.items(.aux)[i], f, members, accs[0..acc_count], dom_by_exit))) return null,
-                .arguments, .indirect => {
-                    if (op == .call_indirect and !check_id(f.insts.items(.aux)[i], f, members, accs[0..acc_count], dom_by_exit)) return null;
-                    for (f.callArgsOf(i)) |arg| if (!check_id(arg, f, members, accs[0..acc_count], dom_by_exit)) return null;
-                },
-            }
-        }
-        var pid2 = blk.inst_start + 1;
-        while (pid2 < blk.inst_end and ops[pid2] == .phi) : (pid2 += 1) {
-            for (f.phiArgsOf(pid2)) |inc| {
-                const inc_dom = tree.rpo_num[inc.block] != NONE and tree.dominates(l.exit, inc.block);
-                var is_acc = false;
-                for (accs[0..acc_count]) |ai| if (inc.value == ai.phi) {
-                    is_acc = true;
-                };
-                if (is_acc) {
-                    if (!inc_dom) return null;
-                } else {
-                    for (members) |mb| {
-                        const mblk = blocks[mb];
-                        if (inc.value >= mblk.inst_start and inc.value < mblk.inst_end) return null;
-                    }
-                }
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (!taint.get(use.value)) continue;
+                const site = use.block orelse @as(u32, @intCast(b));
+                if (tree.rpo_num[site] == NONE or !tree.dominates(l.exit, site)) return null;
+                for (accs[0..acc_count]) |acc| {
+                    if (use.value == acc.phi) break;
+                } else return null;
             }
         }
     }
@@ -472,43 +360,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
 }
 
 fn rewriteOutsideUses(f: *F, tree: *const dom.DomInfo, exit: u32, old_v: Id, new_v: Id, skip_until: u32) void {
-    const blocks = f.blocks.items;
-    const ops = f.insts.items(.op);
-    for (blocks, 0..) |blk, b| {
-        if (tree.rpo_num[b] == NONE or !tree.dominates(exit, @intCast(b))) continue;
-        const start = if (b == exit) skip_until else blk.inst_start + 1;
-        for (start..blk.inst_end) |i| {
-            const op = ops[i];
-            switch (op.operands()) {
-                .none => {},
-                .lhs => if (f.insts.items(.lhs)[i] == old_v) {
-                    f.insts.items(.lhs)[i] = new_v;
-                },
-                .pair => {
-                    if (f.insts.items(.lhs)[i] == old_v) f.insts.items(.lhs)[i] = new_v;
-                    if (f.insts.items(.rhs)[i] == old_v) f.insts.items(.rhs)[i] = new_v;
-                },
-                .triple => {
-                    if (f.insts.items(.lhs)[i] == old_v) f.insts.items(.lhs)[i] = new_v;
-                    if (f.insts.items(.rhs)[i] == old_v) f.insts.items(.rhs)[i] = new_v;
-                    if (op == .select and f.insts.items(.aux)[i] == old_v) f.insts.items(.aux)[i] = new_v;
-                },
-                .arguments, .indirect => {
-                    if (op == .call_indirect and f.insts.items(.aux)[i] == old_v) f.insts.items(.aux)[i] = new_v;
-                    const s = f.insts.items(.lhs)[i];
-                    const c = f.insts.items(.rhs)[i];
-                    for (f.call_args.items[s .. s + c]) |*arg| if (arg.* == old_v) {
-                        arg.* = new_v;
-                    };
-                },
-            }
-        }
-    }
-    for (f.phi_incomings.items) |*inc| {
-        if (inc.value == old_v and tree.rpo_num[inc.block] != NONE and tree.dominates(exit, inc.block)) {
-            inc.value = new_v;
-        }
-    }
+    _ = @import("range.zig").dominatedUses(f, tree, exit, old_v, new_v, skip_until);
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
@@ -711,6 +563,30 @@ test "periodic collapses dynamic bound with remainder snapshot" {
     try @import("validate.zig").validateFunc(a, &f, null);
     try t.expect(try run(a, &f, a));
     try @import("validate.zig").validateFunc(a, &f, null);
+}
+
+test "periodic derived values require all users to survive wrapping" {
+    const a = std.testing.allocator;
+    const Case = enum { shifted, product, remainder, extra_use };
+    for ([_]Case{ .shifted, .product, .remainder, .extra_use }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "derived", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        const i = try b.param(0);
+        const x = if (case == .shifted) try b.lsr(i, try b.constU64(3)) else try b.mul(i, try b.constU64(1 << 63));
+        // (i * 2^63) % 3 alternates 0 and 2, so three steps cannot repeat.
+        const low = if (case == .remainder) try b.urem(x, try b.constU64(3)) else try b.bitAnd(x, try b.constU64(7));
+        try b.ret(if (case == .extra_use) try b.add(low, x) else low);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const expected: ?u64 = switch (case) {
+            .shifted => 64,
+            .product => 8,
+            .remainder, .extra_use => null,
+        };
+        try std.testing.expectEqual(expected, loopPeriod(&f, &.{entry}, i, .{ .guard = NONE, .step = NONE }, 0));
+    }
 }
 
 test "periodic rejects non-linear accumulator updates" {

@@ -150,57 +150,6 @@ fn impliedCmp(f: *const F, cond: Id, truth: bool, cmp: Id) ?u64 {
     return @intFromBool(if (flip) !r else r);
 }
 
-fn replaceInInst(f: *F, inst_id: u32, old_v: Id, new_v: Id) bool {
-    const op = f.insts.items(.op)[inst_id];
-    var changed = false;
-    switch (op.operands()) {
-        .none => {},
-        .lhs => if (f.insts.items(.lhs)[inst_id] == old_v) {
-            f.insts.items(.lhs)[inst_id] = new_v;
-            changed = true;
-        },
-        .pair => {
-            if (f.insts.items(.lhs)[inst_id] == old_v) {
-                f.insts.items(.lhs)[inst_id] = new_v;
-                changed = true;
-            }
-            if (f.insts.items(.rhs)[inst_id] == old_v) {
-                f.insts.items(.rhs)[inst_id] = new_v;
-                changed = true;
-            }
-        },
-        .triple => {
-            if (f.insts.items(.lhs)[inst_id] == old_v) {
-                f.insts.items(.lhs)[inst_id] = new_v;
-                changed = true;
-            }
-            if (f.insts.items(.rhs)[inst_id] == old_v) {
-                f.insts.items(.rhs)[inst_id] = new_v;
-                changed = true;
-            }
-            if (op == .select and f.insts.items(.aux)[inst_id] == old_v) {
-                f.insts.items(.aux)[inst_id] = new_v;
-                changed = true;
-            }
-        },
-        .arguments, .indirect => {
-            if (op == .call_indirect and f.insts.items(.aux)[inst_id] == old_v) {
-                f.insts.items(.aux)[inst_id] = new_v;
-                changed = true;
-            }
-            const start = f.insts.items(.lhs)[inst_id];
-            const argc = f.insts.items(.rhs)[inst_id];
-            for (f.call_args.items[start .. start + argc]) |*arg| {
-                if (arg.* == old_v) {
-                    arg.* = new_v;
-                    changed = true;
-                }
-            }
-        },
-    }
-    return changed;
-}
-
 fn firstNonPhi(f: *const F, block: u32) u32 {
     const blk = f.blocks.items[block];
     var i = blk.inst_start + 1;
@@ -314,62 +263,34 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
     return changed;
 }
 
-fn hasDominatedUse(f: *const F, tree: *const dom.DomInfo, root: u32, target: Id) bool {
-    const blocks = f.blocks.items;
-    const ops = f.insts.items(.op);
-    const lhss = f.insts.items(.lhs);
-    const rhss = f.insts.items(.rhs);
-    const auxs = f.insts.items(.aux);
-    for (tree.rpo_order) |b| {
-        const blk = blocks[b];
-        if (tree.dominates(root, b)) {
-            for (blk.inst_start + 1..blk.inst_end) |i| {
-                const op = ops[i];
-                switch (op.operands()) {
-                    .none => {},
-                    .lhs => if (lhss[i] == target) return true,
-                    .pair => if (lhss[i] == target or rhss[i] == target) return true,
-                    .triple => if (lhss[i] == target or rhss[i] == target or (op == .select and auxs[i] == target)) return true,
-                    .arguments, .indirect => {
-                        if (op == .call_indirect and auxs[i] == target) return true;
-                        for (f.callArgsOf(i)) |arg| if (arg == target) return true;
-                    },
-                }
-            }
-        }
-        // Check phi incomings coming from any block dominated by root.
-        var i = blk.inst_start + 1;
-        while (i < blk.inst_end and ops[i] == .phi) : (i += 1) {
-            for (f.phiArgsOf(i)) |inc| {
-                if (inc.value == target and tree.rpo_num[inc.block] != NONE and tree.dominates(root, inc.block)) return true;
-            }
-        }
-    }
-    return false;
+fn hasDominatedUse(f: *F, tree: *const dom.DomInfo, root: u32, target: Id) bool {
+    return dominatedUses(f, tree, root, target, null, 0);
 }
 
 fn rewriteDominatedUses(f: *F, tree: *const dom.DomInfo, root: u32, old_v: Id, new_v: Id) bool {
-    if (old_v == new_v) return false;
+    return dominatedUses(f, tree, root, old_v, new_v, 0);
+}
+
+/// Phi uses belong to their incoming edge. Skip replacement definitions
+/// inserted at the start of the root, since they still need the old value.
+pub fn dominatedUses(f: *F, tree: *const dom.DomInfo, root: u32, old_v: Id, replacement: ?Id, skip_until: Id) bool {
+    if (replacement == old_v) return false;
     var changed = false;
-    const blocks = f.blocks.items;
-    const ops = f.insts.items(.op);
     for (tree.rpo_order) |b| {
-        const blk = blocks[b];
-        if (tree.dominates(root, b)) {
-            for (blk.inst_start + 1..blk.inst_end) |i| {
-                if (i == new_v) continue;
-                if (replaceInInst(f, @intCast(i), old_v, new_v)) changed = true;
-            }
-        }
-        var i = blk.inst_start + 1;
-        while (i < blk.inst_end and ops[i] == .phi) : (i += 1) {
-            const pstart = f.insts.items(.lhs)[i];
-            const pcount = f.insts.items(.rhs)[i];
-            for (f.phi_incomings.items[pstart .. pstart + pcount]) |*inc| {
-                if (inc.value == old_v and tree.rpo_num[inc.block] != NONE and tree.dominates(root, inc.block)) {
-                    inc.value = new_v;
-                    changed = true;
+        const blk = f.blocks.items[b];
+        const start = if (b == root) @max(blk.inst_start + 1, skip_until) else blk.inst_start + 1;
+        const dominated = tree.dominates(root, b);
+        for (start..blk.inst_end) |i| {
+            if (!dominated and f.insts.items(.op)[i] != .phi) break;
+            if (replacement == @as(Id, @intCast(i))) continue;
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (use.value != old_v) continue;
+                if (use.block) |pred| {
+                    if (tree.rpo_num[pred] == NONE or !tree.dominates(root, pred)) continue;
                 }
+                use.set(f, i, replacement orelse return true);
+                changed = true;
             }
         }
     }
