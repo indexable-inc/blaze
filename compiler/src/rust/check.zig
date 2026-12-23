@@ -604,8 +604,9 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     return report;
 }
 
-/// Item queries write rustc's code in the reason.
+/// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
+    if (std.meta.stringToEnum(typed_tree.Code, reason)) |code| return typedCodes(a, code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = std.fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
@@ -645,6 +646,18 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
         .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
+}
+
+test "rust.check a fault of an item has a number, also when it comes from a body" {
+    const t = std.testing;
+    for ([_]struct { S, []const u16 }{
+        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "return_outside_function", &.{572} },
+        .{ "GapOpenInstance", &.{} }, .{ "other", &.{} },         .{ "E02045", &.{} },
+    }) |case| {
+        const got = try numbered(t.allocator, case[0]);
+        defer t.allocator.free(got);
+        try t.expectEqualSlices(u16, case[1], got);
+    }
 }
 
 test "rust.check a check pauses only where a crate ends" {
