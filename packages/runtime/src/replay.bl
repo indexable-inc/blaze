@@ -82,13 +82,7 @@ impl Recording {
             self.failed = None;
             self.asked = None;
         }
-        let mut boundary = Boundary { provider: None, recording: self, next: 0 };
-        let value = body(&mut boundary);
-        let mut recording = boundary.recording;
-        if recording.failed.is_none() && boundary.next != recording.events.len() {
-            recording.failed = Some(Stop::Different { at: boundary.next });
-        }
-        Run { value: recording.failed.map_or(Ok(value), Err), recording }
+        Boundary { provider: None, recording: self, next: 0 }.run(body)
     }
 }
 
@@ -113,13 +107,19 @@ pub fn record<T, V>(alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>
         asked: None,
         incomplete: false,
     };
-    let mut boundary = Boundary { provider: Some(provider), recording, next: 0 };
-    let value = body(&mut boundary);
-    let recording = boundary.recording;
-    Run { value: recording.failed.map_or(Ok(value), Err), recording }
+    Boundary { provider: Some(provider), recording, next: 0 }.run(body)
 }
 
 impl<T> Boundary<T> {
+    fn run<V>(mut self, body: impl FnOnce(&mut Self) -> V) -> Run<V> {
+        let value = body(&mut self);
+        let mut recording = self.recording;
+        if recording.failed.is_none() && self.next != recording.events.len() {
+            recording.failed = Some(Stop::Different { at: self.next });
+        }
+        Run { value: recording.failed.map_or(Ok(value), Err), recording }
+    }
+
     pub fn intercept<Q, R, E>(
         &mut self,
         method: &'static str,
@@ -131,12 +131,25 @@ impl<T> Boundary<T> {
         R: Copy + Send + Sync + 'static,
         E: Copy + Send + Sync + From<Stop> + 'static,
     {
+        self.answer(method, question, ask).map_err(E::from)?
+    }
+
+    fn answer<Q, R>(
+        &mut self,
+        method: &'static str,
+        question: Q,
+        ask: impl FnOnce(&mut T, Q) -> R,
+    ) -> Result<R, Stop>
+    where
+        Q: Copy + Eq + Debug + Send + Sync + 'static,
+        R: Copy + Send + Sync + 'static,
+    {
         let () = const { assert!(none::<Q, AnySecret>()) };
-        let () = const { assert!(none::<Result<R, E>, AnySecret>()) };
+        let () = const { assert!(none::<R, AnySecret>()) };
         let () = const { assert!(none::<Q, AnyCapability>()) };
-        let () = const { assert!(none::<Result<R, E>, AnyCapability>()) };
+        let () = const { assert!(none::<R, AnyCapability>()) };
         let log = &mut self.recording;
-        if let Some(stop) = log.failed { return Err(stop.into()) }
+        if let Some(stop) = log.failed { return Err(stop) }
         let alloc = *log.events.allocator();
         let at = self.next;
         if let Some(provider) = self.provider.as_mut() {
@@ -144,19 +157,19 @@ impl<T> Boundary<T> {
             if let Ok(row) = Box::try_new_in(Answer { question, result }, alloc) {
                 if log.events.try_push(Event { method, data: row }).is_ok() {
                     self.next += 1;
-                    return result;
+                    return Ok(result);
                 }
             }
             log.incomplete = true;
             log.failed = Some(Stop::Storage { at });
-            return Err(Stop::Storage { at }.into());
+            return Err(Stop::Storage { at });
         }
         if let Some(event) = log.at(at) {
             if event.method == method {
-                if let Some((expected, answer)) = event.values::<Q, Result<R, E>>() {
+                if let Some((expected, answer)) = event.values::<Q, R>() {
                     if *expected == question {
                         self.next += 1;
-                        return *answer;
+                        return Ok(*answer);
                     }
                 }
             }
@@ -169,7 +182,7 @@ impl<T> Boundary<T> {
             Err(_) => Stop::Storage { at },
         };
         log.failed = Some(stop);
-        Err(stop.into())
+        Err(stop)
     }
 }
 
