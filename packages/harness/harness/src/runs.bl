@@ -581,7 +581,7 @@ fn start(
     index(&id, a);
     crate::daemon::changed();
     let id2 = id.clone();
-    blaze_tasks::spawn(async move {
+    blaze_tasks::task::call(move || {
         let status = loop {
             {
                 let mut group = guard.live.pid.lock();
@@ -598,16 +598,17 @@ fn start(
                     }
                 }
             }
-            blaze_tasks::time::sleep(Duration::from_millis(20)).await;
+            if blaze_tasks::scope::wait(blaze_tasks::time::sleep(Duration::from_millis(20))).is_err() { return }
         };
         // Stage tees finish when their stage does; a stray background process holding stderr
         // shouldn't keep the run open forever.
-        match blaze_tasks::time::timeout(Duration::from_secs(2), &mut capture).await {
+        let Ok(outcome) = blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_secs(2), &mut capture)) else { return };
+        match outcome {
             Ok(Ok(())) => {}
             Ok(Err(e)) => eprintln!("capture run {id2} stderr: {e}"),
             Err(_) => {
                 drop(draining);
-                if let Err(e) = capture.await {
+                if let Ok(Err(e)) = blaze_tasks::scope::wait(capture) {
                     eprintln!("capture run {id2} stderr during cancellation: {e}");
                 }
             }
@@ -633,12 +634,10 @@ fn start(
         }
         drop(guard);
         let id3 = id2.clone();
-        if let Err(e) = blaze_tasks::task::spawn_blocking(move || {
+        if let Ok(Err(e)) = blaze_tasks::scope::wait(blaze_tasks::task::spawn_blocking(move || {
             index(&id3, a);
             archive::compact_bg(id3, a);
-        })
-        .await
-        {
+        })) {
             eprintln!("index and compact run {id2}: {e}");
         }
         crate::daemon::changed();
@@ -1062,8 +1061,8 @@ fn kill(id: &str, a: H) -> Result<Value> {
     }
     let mut done = l.done.clone();
     let live = Arc::downgrade(&l);
-    blaze_tasks::spawn(async move {
-        if blaze_tasks::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)).await.is_err() {
+    blaze_tasks::task::call(move || {
+        if let Ok(Err(_)) = blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d))) {
             let Some(l) = live.upgrade() else { return };
             if let Err(e) = signal_group(&l, blaze_sys::posix::signal::SIGKILL) {
                 eprintln!("kill run group: {e}");
@@ -1073,18 +1072,18 @@ fn kill(id: &str, a: H) -> Result<Value> {
     Ok(value!(in a; { "ok": true, "running": true }))
 }
 
-async fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
+fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
     run_dir(id)?;
     let live = store().live.lock().get(id).cloned();
     if let Some(l) = live {
         let mut done = l.done.clone();
         let fut = done.wait_for(|d| *d);
         let completed = match timeout_ms {
-            Some(t) => match blaze_tasks::time::timeout(Duration::from_millis(t), fut).await {
+            Some(t) => match blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_millis(t), fut))? {
                 Ok(completed) => completed,
                 Err(_) => return status(id, false, a),
             },
-            None => fut.await,
+            None => blaze_tasks::scope::wait(fut)?,
         };
         drop(completed.with_context(|| format!("waiting for run {id} to finish"))?);
     }
@@ -1145,7 +1144,8 @@ pub fn run_kill(id: &str, a: H) -> Result<Value> {
 /// `run_wait`: block until the run ends (or `timeout_ms` passes), then its status. Call inside the runtime's blocking
 /// pool.
 pub fn run_wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
-    blaze_tasks::runtime::Handle::try_current().context("run wait requires a task runtime")?.block_on(wait(id, timeout_ms, a))
+    blaze_tasks::runtime::Handle::try_current().context("run wait requires a task runtime")?;
+    wait(id, timeout_ms, a)
 }
 
 /// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`

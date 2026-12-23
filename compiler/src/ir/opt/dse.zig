@@ -70,8 +70,9 @@ const Window = struct {
 };
 
 /// Reuse the pass's EscapeScan proof. Only direct, unescaped slots qualify
-/// at return. A call, fence or non-scalar read closes the window.
-pub fn run(f: *Function, forwarding_local: Bits) bool {
+/// at return. Only a total, pure call can neither observe the pending
+/// store nor prevent the later overwrite from executing.
+pub fn run(f: *Function, forwarding_local: Bits, facts: []const ssa.Attributes) bool {
     var window: Window = .{};
     const ops = f.insts.items(.op);
     for (f.blocks.items) |block| {
@@ -86,6 +87,9 @@ pub fn run(f: *Function, forwarding_local: Bits) bool {
                         window.discard(f, w.id);
                 },
                 .memchr, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem => window.len = 0,
+                .call => if (!ssa.Attributes.movable(facts, f, i)) {
+                    window.len = 0;
+                },
                 else => if (ops[i].isSideEffecting()) {
                     window.len = 0;
                 },
@@ -112,7 +116,7 @@ test "DSE forwards across disjoint writes and kills fully covered stores" {
     try b.ret(v);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(run(&f, empty));
+    try std.testing.expect(run(&f, empty, &.{}));
     const ops = f.insts.items(.op);
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .nop));
     try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .copy));
@@ -140,9 +144,13 @@ test "DSE respects pointer aliasing, partial overlap, observers, fences and call
         try b.ret(result);
         var f = try b.finish();
         defer f.deinit(a);
-        try std.testing.expect(!run(&f, empty));
+        try std.testing.expect(!run(&f, empty, &.{}));
         f.param_noalias_mask = 1;
-        try std.testing.expectEqual(case == 0 or case == 2, run(&f, empty));
+        try std.testing.expectEqual(case == 0 or case == 2, run(&f, empty, &.{}));
+        if (case == 4) {
+            try std.testing.expect(!run(&f, empty, &.{.{ .pure = true, .nounwind = true }}));
+            try std.testing.expect(run(&f, empty, &.{.{ .pure = true, .nounwind = true, .removable = true }}));
+        }
     }
 }
 
@@ -165,7 +173,7 @@ test "DSE removes only private return stores and truncates narrow constants" {
     defer slots.deinit(a);
     const ops = f.insts.items(.op);
     slots.set(std.mem.findScalar(ssa.Op, ops, .stack_alloc).?);
-    try std.testing.expect(run(&f, slots));
+    try std.testing.expect(run(&f, slots, &.{}));
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .store64));
     try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .store32));
     try std.testing.expectEqual(0xabcd0123, f.constValueAt(f.insts.items(.lhs)[ops.len - 1]));
@@ -222,6 +230,6 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
     defer f.deinit(a);
     var expected: [25]Oracle = undefined;
     for (&expected, 0..) |*out, k| out.* = try Oracle.evaluate(&f, k);
-    try std.testing.expect(run(&f, empty));
+    try std.testing.expect(run(&f, empty, &.{}));
     for (expected, 0..) |out, k| try std.testing.expectEqualDeep(out, try Oracle.evaluate(&f, k));
 }
