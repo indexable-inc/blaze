@@ -236,7 +236,9 @@ fn locate(src: source.Source, pos: ?u32, current: u32) u32 {
 
 // Report is host-owned. It grants exactly capacity writable bytes for this
 // call. End formatting on the first short write, even inside a collection.
-const common =
+/// `block` opens an unsafe block that uses a raw pointer. Blaze 2027 names that hazard, and Rust has no word for it.
+fn common(comptime block: S) S {
+    return
     \\#[repr(C)]
     \\pub struct __BlazeReport { ptr: *mut u8, capacity: usize, len: usize }
     \\impl std::fmt::Write for __BlazeReport {
@@ -244,15 +246,18 @@ const common =
     \\        let mut n = s.len().min(self.capacity - self.len);
     \\        while !s.is_char_boundary(n) { n -= 1; }
     \\        if n != 0 {
-    \\            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), n); }
-    \\            self.len += n;
-    \\        }
-    \\        if n == s.len() { Ok(()) } else { Err(std::fmt::Error) }
-    \\    }
-    \\}
-    \\fn __blaze_begin() {}
-;
-const prelude = common ++ "\n" ++
+    \\
+    ++ "            " ++ block ++
+        \\ { std::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), n); }
+        \\            self.len += n;
+        \\        }
+        \\        if n == s.len() { Ok(()) } else { Err(std::fmt::Error) }
+        \\    }
+        \\}
+        \\fn __blaze_begin() {}
+    ;
+}
+const prelude = common("unsafe") ++ "\n" ++
     \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
     \\    use std::fmt::Write;
     \\    let _ = write!(unsafe { &mut *report }, "{:?}", value);
@@ -268,18 +273,18 @@ const prelude = common ++ "\n" ++
 
 // Only the generated tail sets complete. An explicit return cannot commit
 // a prefix whose remaining locals have already been dropped.
-const cli_prelude = common ++ "\n" ++
+const cli_prelude = common("unsafe(ptr)") ++ "\n" ++
     \\use blaze_rows::prelude::*;
     \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
     \\    use std::fmt::Write;
-    \\    let out = unsafe { &mut *report };
+    \\    let out = unsafe(ptr) { &mut *report };
     \\    if writeln!(out, "{:?}", value).is_err() { out.len = out.capacity + 1; }
     \\}
     \\fn __blaze_end(mut complete: bool) -> Result<(), blaze_rows::Error> {
     \\    complete = true;
     \\    Ok(())
     \\}
-    \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
+    \\pub unsafe(ptr) extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
     \\    let mut complete = false;
     \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, &mut complete))) {
     \\        Ok(Ok(())) => if complete { 0 } else { 1 },
