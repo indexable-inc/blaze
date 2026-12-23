@@ -177,10 +177,20 @@ const Set = struct {
         var cx: Context = .{ .named = true };
         // Resolve the written domain before erasing the binder name. The
         // predicate keeps only the container and the trait's free arguments.
-        if (field.path.unwrap()) |path| {
-            const r = try paths.resolved(q, d, path, "unresolved binder domain");
+        if (field.written) |bind| {
+            const r = try paths.resolved(q, d, bind.path, "unresolved binder domain");
             if (r.unresolved != 0 or r.res != .def or q.lang(.blaze_field) != r.res.def)
                 return q.gap(d, "non-finite binder domain");
+            // The field protocol supplies one projected type. Its spelling
+            // belongs to the declaration, even when the domain is imported.
+            const name = q.source(d).tokens.text.at(@backingInt(bind.projection));
+            var found = false;
+            for (q.children(r.res.def)) |item| {
+                if (q.kind(item) != .assoc_type) continue;
+                if (found or q.name(item) != name) return q.fail(d, "invalid field projection");
+                found = true;
+            }
+            if (!found) return q.fail(d, "missing field projection");
         }
         const container = try lower.lower(q, d, &cx, field.container);
         var one: Set = .{};

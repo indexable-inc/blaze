@@ -19,10 +19,10 @@ test "rust.reuse field obligations determine impl overlap" {
     defer arena.deinit();
     const a = arena.allocator();
     const prefix = prelude ++
-        \\#[lang="blaze_field"] trait Member<Base> { type Type; }
+        \\#[lang="blaze_field"] trait Member<Base> { type Value; }
         \\trait Mark {} impl Mark for i32 {}
         \\trait Pick {} struct Wrap<T>(T);
-        \\impl<T> Pick for Wrap<T> where for<K: Member<T>> K::Type: Mark {}
+        \\impl<T> Pick for Wrap<T> where for<K: Member<T>> K::Value: Mark {}
         \\impl Pick for Wrap<Row> {}
         \\struct Row { pub x: i32,
     ;
@@ -38,9 +38,9 @@ test "rust.reuse adding a field invalidates a caller's finite proof" {
     const a = arena.allocator();
     const prefix = prelude ++
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
-        \\#[lang="blaze_field"] trait Member<Base> { type Type; }
+        \\#[lang="blaze_field"] trait Member<Base> { type Value; }
         \\trait Mark {} impl Mark for i32 {}
-        \\fn need<T>() where for<K: Member<T>> K::Type: Mark {}
+        \\fn need<T>() where for<K: Member<T>> K::Value: Mark {}
         \\fn call() { need::<Row>(); }
         \\fn apart() {}
         \\struct Row { pub ok: i32,
