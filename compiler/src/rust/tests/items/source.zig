@@ -7,7 +7,14 @@ test "rust.items overlap relies only on impls that no other crate may add" {
     const Session = @import("../../session.zig").Session;
     const Input = struct {
         const Case = struct { source: []const u8, fault: ?[]const u8 = null };
+        const conversion = "trait Sem { type T; } struct Ended<T>(T); struct Unmade<S: Sem>(S); ";
+        const wrapped = conversion ++ "impl<S: Sem, E: dep::Into<Ended<S::T>>> dep::From<E> for Unmade<S> {}";
         const cases = [_]Case{
+            // #4928: no value of S::T permits the reverse conversion unless an impl supplies it.
+            .{ .source = wrapped },
+            .{ .source = wrapped ++ " impl<S: Sem> dep::From<Unmade<S>> for Ended<S::T> {}", .fault = "E0119" },
+            // A downstream crate can own the unwrapped S::T and implement the conversion.
+            .{ .source = conversion ++ "impl<S: Sem, E: dep::Into<S::T>> dep::From<E> for Unmade<S> {}", .fault = "E0119" },
             .{ .source = "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {}" },
             .{ .source = "trait B {} struct W<T>(T); impl<T:dep::A> B for T {} impl<U> B for W<U> {}" },
             .{ .source = "trait B {} impl<T:dep::A+dep::F> B for T {} impl B for u8 {}" },
@@ -32,7 +39,8 @@ test "rust.items overlap relies only on impls that no other crate may add" {
         };
         threadlocal var source: []const u8 = "";
         fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; } pub struct V; impl I for V { type O=u8; } pub trait E<K> {} impl<Q:A,K> E<K> for Q {}";
+            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; } pub struct V; impl I for V { type O=u8; } pub trait E<K> {} impl<Q:A,K> E<K> for Q {}" ++
+                " pub trait From<T> {} impl<T> From<T> for T {} pub trait Into<T> {} impl<T,U:From<T>> Into<U> for T {}";
             return source;
         }
     };
@@ -136,7 +144,7 @@ test "rust.items modes parameter and result signatures" {
     const p = "struct P { text:&str } ";
     for ([_][2][]const u8{
         .{ "fn f(a:X,mut b:X,move c:X,move mut d:X){}", "fn(&X,&mut X,X,X)" },
-        .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,fn(X))" },
+        .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:unsafe fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,unsafe fn(X))" },
         .{ "fn f(a:Number, mut b:u8, c:(X,X)){}", "fn(&u32,&mut u8,&(X,X))" },
         .{ "fn f(a:str,b:[u8],c:dyn Tr){}", "fn(&str,&[u8],&dyn Tr)" },
         .{ "extern \"C\" fn f(x:X){}", "extern \"C\" fn(X)" },

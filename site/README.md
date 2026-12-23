@@ -24,7 +24,7 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
 
 ## Build
 
-The native compiler cannot emit WebAssembly yet. The site workflow uses the standalone
+Native WebAssembly exports require a single source file. To build the site package, the workflow uses the standalone
 ARM64 release `0.20261202.0`. With that release on PATH, run both commands from the repository root.
 
 ```sh

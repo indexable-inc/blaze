@@ -164,6 +164,28 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     try write(a, io, out, comptime pins.library.file(), packed_);
 }
 
+/// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
+fn librarySum(a: A, io: Io, from: S) !void {
+    // The archive says which files are executable, and Windows keeps no such bit.
+    if (@import("builtin").os.tag == .windows) return error.NoExecutableBit;
+    var files: Files = .empty;
+    var dir = try cwd().openDir(io, from, .{ .iterate = true });
+    defer dir.close(io);
+    const digest = std.mem.trim(u8, try dir.readFileAlloc(io, "DIGEST", a, .limited(256)), " \n");
+    if (!std.mem.eql(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    var it = try dir.walk(a);
+    defer it.deinit();
+    while (try it.next(io)) |e| switch (e.kind) {
+        .directory => {},
+        .file => {
+            const mode = (try e.dir.statFile(io, e.basename, .{})).permissions.toMode();
+            try files.put(a, try a.dupe(u8, e.path), .{ .bytes = try e.dir.readFileAlloc(io, e.basename, a, .unlimited), .executable = mode & 0o100 != 0 });
+        },
+        else => return error.LinkInLibrary,
+    };
+    print("{s}\n", .{sha256(try pack(a, &files, "library"))});
+}
+
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     var files: Files = .empty;
     for ([_]S{ "LICENSE-APACHE", "LICENSE-MIT", "README.md" }) |name| {
@@ -182,15 +204,64 @@ fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     try write(a, io, out, try std.fmt.allocPrint(a, "{s}.tar.gz", .{folder}), try pack(a, &files, folder));
 }
 
+fn put(a: A, io: Io, to: S, name: S, text: S) !void {
+    try cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ to, name }), .data = text });
+}
+
+/// The cc-rs tool requests without a registry dependency. A local header must survive -MD and invalidate the archive.
+fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
+    const at = try std.fs.path.join(a, &.{ dir, "native" });
+    try cwd().deleteTree(io, at);
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
+    try put(a, io, at, "Cargo.toml", "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    try put(a, io, at, "src/main.rs",
+        \\extern "C" { fn answer() -> i32; }
+        \\fn main() { println!("native={}", unsafe { answer() }); }
+    );
+    try put(a, io, at, "src/answer.c",
+        \\extern int value(void);
+        \\int answer(void) { return value() + 1; }
+    );
+    try put(a, io, at, "src/value.cpp",
+        \\#include <type_traits>
+        \\#include "../value.h"
+        \\static_assert(std::is_integral<decltype(VALUE)>::value, "integer");
+        \\extern "C" int value() { return VALUE; }
+    );
+    try put(a, io, at, "build.rs",
+        \\use std::process::Command;
+        \\fn main() {
+        \\    let out = std::env::var("OUT_DIR").unwrap();
+        \\    let mut cc = Command::new("cc");
+        \\    if cfg!(target_arch = "x86_64") { cc.args(["-m64", "-march=x86-64"]); }
+        \\    assert!(cc.args(["-c", "src/answer.c", "-o"]).arg(format!("{out}/answer.o")).status().unwrap().success());
+        \\    assert!(Command::new("c++").args(["-MD", "-MF"]).arg(format!("{out}/value.d"))
+        \\        .args(["-c", "src/value.cpp", "-o"]).arg(format!("{out}/value.o")).status().unwrap().success());
+        \\    let deps = std::fs::read_to_string(format!("{out}/value.d")).unwrap();
+        \\    assert!(deps.contains("value.h") && !deps.contains("type_traits"));
+        \\    assert!(Command::new("ar").arg("crs").arg(format!("{out}/libanswer.a"))
+        \\        .arg(format!("{out}/answer.o")).arg(format!("{out}/value.o")).status().unwrap().success());
+        \\    println!("cargo:rustc-link-search=native={out}");
+        \\    println!("cargo:rustc-link-lib=static=answer");
+        \\    println!("cargo:rerun-if-changed=value.h");
+        \\}
+    );
+    for ([_]S{ "41", "42" }, [_]S{ "native=42\n", "native=43\n" }) |value, expected| {
+        try put(a, io, at, "value.h", try std.mem.concat(a, u8, &.{ "#define VALUE ", value, "\n" }));
+        const ran = try execute(a, io, &.{ program, "run" }, at);
+        if (!passes(ran) or !std.mem.eql(u8, expected, ran.stdout)) {
+            print("native: expected {s}got {any}\n{s}{s}\n", .{ expected, ran.term, tail(ran.stdout), tail(ran.stderr) });
+            return 1;
+        }
+    }
+    print("native: C and C++ with a changed header pass\n", .{});
+    return 0;
+}
+
 fn make(a: A, io: Io, dir: S) !S {
     const at = try std.fs.path.join(a, &.{ dir, "hello" });
     try cwd().deleteTree(io, at);
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
-    const put = struct {
-        fn f(alloc: A, i: Io, to: S, name: S, text: S) !void {
-            try cwd().writeFile(i, .{ .sub_path = try std.fs.path.join(alloc, &.{ to, name }), .data = text });
-        }
-    }.f;
     try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
     try put(a, io, at, "src/main.rs", "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n");
     return at;
@@ -292,6 +363,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         return 1;
     }
     var bad: u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) try installedElf(a, io, program, dir) else 0;
+    if (builtin.os.tag == .linux) bad |= try installedNative(a, io, program, dir);
     var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
     var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
     const root = try cwd().openDir(io, dir, .{});
@@ -330,6 +402,8 @@ pub fn main(init: std.process.Init) !u8 {
     const rest = args[@min(2, args.len)..];
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
+    } else if (std.mem.eql(u8, command, "sum") and rest.len == 1) {
+        try librarySum(a, io, rest[0]);
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
@@ -337,7 +411,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
     } else {
-        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
+        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
         return 2;
     }
     return 0;
