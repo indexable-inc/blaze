@@ -1,0 +1,13 @@
+[package]
+name = "blaze-machine-config"
+version.workspace = true
+edition = "blaze-2027"
+publish = false
+
+[dependencies]
+blaze-fixed.workspace = true
+blaze-own.workspace = true
+blaze-tar.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
