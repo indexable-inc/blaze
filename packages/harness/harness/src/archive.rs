@@ -6,70 +6,48 @@
 //! Lines follow one rule shared with the REPL's live reader (src/sql.ts): split on '\n' (dropped),
 //! a trailing piece without '\n' is a line when non-empty, bytes decoded as lossy UTF-8.
 use crate::db;
-use crate::proto::H;
+use crate::proto::{H, Str};
 use crate::err::{Context, Error, Result};
-use parquet::basic::{Compression, ZstdLevel};
-use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
-use parquet::file::properties::WriterProperties;
-use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::parser::parse_message_type;
-use std::io::{BufRead, Read};
-use std::sync::Arc;
+use blaze_parquet::{Column, Type, Writer};
+use std::io::{BufRead, Read, Write};
 
-const SCHEMA: &str = "message line {
-  required binary object (UTF8);
-  required binary stream (UTF8);
-  required int64 line_no;
-  optional int64 ts_ms;
-  required binary text (UTF8);
-}";
+const SCHEMA: &[(&str, Type)] = &[
+    ("object", Type::Utf8), ("stream", Type::Utf8), ("line_no", Type::Integer),
+    ("ts_ms", Type::OptionalInteger), ("text", Type::Utf8),
+];
 
 const GROUP_ROWS: usize = 128 * 1024;
 
 struct Rows {
     text_bytes: usize,
-    object: Vec<ByteArray>,
-    stream: Vec<ByteArray>,
+    object: blaze_own::Vec<Str, H>,
+    stream: blaze_own::Vec<Str, H>,
     line_no: blaze_own::Vec<i64, H>,
     ts_ms: blaze_own::Vec<Option<i64>, H>,
-    text: Vec<ByteArray>,
+    text: blaze_own::Vec<Str, H>,
 }
 
 impl Rows {
     fn new(a: H) -> Self {
         Self {
-            text_bytes: 0, object: Vec::new(), stream: Vec::new(), text: Vec::new(),
+            text_bytes: 0, object: blaze_own::Vec::new_in(a), stream: blaze_own::Vec::new_in(a), text: blaze_own::Vec::new_in(a),
             line_no: blaze_own::Vec::new_in(a), ts_ms: blaze_own::Vec::new_in(a),
         }
     }
 }
 
-fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result<()> {
+fn flush(w: &mut Writer<'_, H>, file: &mut std::fs::File, rows: &mut Rows) -> Result<()> {
     if rows.line_no.is_empty() {
         return Ok(());
     }
-    let n = rows.line_no.len();
-    let mut rg = w.next_row_group()?;
-    let mut i = 0;
-    while let Some(mut col) = rg.next_column()? {
-        match i {
-            0 => { col.typed::<ByteArrayType>().write_batch(&rows.object, None, None)?; }
-            1 => { col.typed::<ByteArrayType>().write_batch(&rows.stream, None, None)?; }
-            2 => { col.typed::<Int64Type>().write_batch(&rows.line_no, None, None)?; }
-            3 => {
-                let vals: Vec<i64> = rows.ts_ms.iter().flatten().copied().collect();
-                let defs: Vec<i16> = rows.ts_ms.iter().map(|t| i16::from(t.is_some())).collect();
-                if defs.len() != n {
-                    return Err(Error::msg(format!("archive: expected {n} timestamps, got {}", defs.len())));
-                }
-                col.typed::<Int64Type>().write_batch(&vals, Some(&defs), None)?;
-            }
-            _ => { col.typed::<ByteArrayType>().write_batch(&rows.text, None, None)?; }
-        }
-        col.close()?;
-        i += 1;
-    }
-    rg.close()?;
+    let bytes = w.group(&[
+        Column::Utf8(rows.object.as_slice()),
+        Column::Utf8(rows.stream.as_slice()),
+        Column::Integer(rows.line_no.as_slice()),
+        Column::OptionalInteger(rows.ts_ms.as_slice()),
+        Column::Utf8(rows.text.as_slice()),
+    ])?;
+    file.write_all(bytes.as_slice())?;
     *rows = Rows::new(*rows.line_no.allocator());
     Ok(())
 }
@@ -83,8 +61,8 @@ pub fn compact(root: &str, a: H) -> Result<()> {
     let out = db::archive_path(root);
     std::fs::create_dir_all(out.parent().context("archive path has no parent")?)?;
     let tmp = out.with_extension("tmp");
-    let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?)).build();
-    let mut w = SerializedFileWriter::new(std::fs::File::create(&tmp)?, Arc::new(parse_message_type(SCHEMA)?), Arc::new(props))?;
+    let mut file = std::fs::File::create(&tmp)?;
+    let mut w = Writer::new_in("line", SCHEMA, a)?;
     let mut rows = Rows::new(a);
     for (object, stream, path) in &streams {
         let f = std::fs::File::open(path).with_context(|| format!("open stream {}", path.display()))?;
@@ -114,20 +92,21 @@ pub fn compact(root: &str, a: H) -> Result<()> {
                 buf.pop();
             }
             n = n.checked_add(1).context("archive line number overflow")?;
-            rows.object.push(ByteArray::from(object.as_str()));
-            rows.stream.push(ByteArray::from(stream.as_str()));
+            rows.object.try_push(Str::try_from_str_in(object.as_str(), a)?).map_err(|e| e.why)?;
+            rows.stream.try_push(Str::try_from_str_in(stream.as_str(), a)?).map_err(|e| e.why)?;
             rows.line_no.try_push(n).map_err(|e| e.why)?;
             rows.ts_ms.try_push(ts).map_err(|e| e.why)?;
             let text = String::from_utf8_lossy(&buf);
             rows.text_bytes += text.len();
-            rows.text.push(ByteArray::from(text.as_bytes().to_vec()));
+            rows.text.try_push(Str::try_from_str_in(&text, a)?).map_err(|e| e.why)?;
             if rows.line_no.len() >= GROUP_ROWS || rows.text_bytes >= limit {
-                flush(&mut w, &mut rows)?;
+                flush(&mut w, &mut file, &mut rows)?;
             }
         }
     }
-    flush(&mut w, &mut rows)?;
-    w.close()?;
+    flush(&mut w, &mut file, &mut rows)?;
+    file.write_all(w.finish()?.as_slice())?;
+    drop(file);
     // The rename makes the file visible to readers; until the index says compacted they skip it.
     std::fs::rename(&tmp, &out)?;
     db::set_compacted(root, &out, crate::runs::now_ms()).with_context(|| format!("index archive for {root}"))
