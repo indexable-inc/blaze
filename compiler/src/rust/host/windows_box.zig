@@ -45,7 +45,7 @@ pub fn run(a: A, io: Io, box: Box) !u32 {
     defer container.deinit();
     const sid = container.sid;
     var given: Grants = .{ .a = scratch, .io = io, .sid = &sid };
-    // The program may have ended the run with an error, but its names go in any case.
+    // `back` says itself what failed, and the first error is the one to return.
     errdefer given.back() catch {};
     try given.give(box.program, .read);
     for (box.read) |p| try given.give(p, .read);
@@ -195,7 +195,12 @@ const Grants = struct {
     }
 
     fn back(g: *Grants) !void {
-        while (g.roots.pop()) |path| try g.visit(path, null);
+        var bad = false;
+        // One that fails says so itself, and the others still go.
+        while (g.roots.pop()) |path| g.visit(path, null) catch {
+            bad = true;
+        };
+        if (bad) return error.ConfinementFailed;
     }
 
     /// Null takes back.
