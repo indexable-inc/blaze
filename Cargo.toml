@@ -55,6 +55,7 @@ exclude = [
     "packages/rows",
     "packages/channel",
     "packages/tasks",
+    "packages/memo/row",
     # Holds no manifest itself. Its crates are named above.
     "packages/harness",
     # No manifest: apps of several crates, proofs in Lean, the website's files.
