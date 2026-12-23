@@ -200,6 +200,26 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
 const CallOrder = struct {
     ids: []const u32 = &.{},
 
+    fn hotter(funcs: []const ssa.Function, lhs: u32, rhs: u32) bool {
+        const l = funcs[lhs].profile_count;
+        const r = funcs[rhs].profile_count;
+        return if (l == r) lhs < rhs else l > r;
+    }
+
+    fn init(a: Allocator, funcs: []const ssa.Function, measured: usize) !CallOrder {
+        if (measured == 0) return .{};
+        const ids = try a.alloc(u32, funcs.len);
+        var head: usize = 0;
+        var tail = measured;
+        for (funcs, 0..) |*f, id| {
+            const next = if (f.profile_count > 0) &head else &tail;
+            ids[next.*] = @intCast(id);
+            next.* += 1;
+        }
+        std.mem.sortUnstable(u32, ids[0..measured], funcs, hotter);
+        return .{ .ids = ids };
+    }
+
     fn at(order: CallOrder, rank: usize) usize {
         return if (order.ids.len == 0) rank else order.ids[rank];
     }
@@ -219,7 +239,9 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     // Classify eligible straight-line pure/leaf callees (`bb0 -> jump* -> ret`, no branches/loops/calls).
     var eligible = try l1.DenseBitset.init(scratch, n_fns);
     defer eligible.deinit(scratch);
+    var measured: usize = 0;
     for (module.functions.items, 0..) |*f, fi| {
+        if (specialize) measured += @intFromBool(f.profile_count != 0);
         if (f.attrs.inlining == .never) continue;
         const limit = switch (f.attrs.inlining) {
             .always => std.math.maxInt(usize),
@@ -304,7 +326,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
 
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
-    const order = CallOrder{};
+    const order = try CallOrder.init(scratch, module.functions.items, measured);
     const graphs = try scratch.alloc(?Graph, n_fns);
     var silent: ?l1.DenseBitset = null;
     for (0..n_fns) |rank| {
@@ -535,6 +557,19 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
 const operands = @import("remap.zig").operands;
 const Graph = struct { call: u32 = NONE };
 
+const max_graph_insts = 260;
+
+// Inclusive samples bound the share of sampled caller time spent in this
+// callee. Scale growth only with evidence on both sides of a direct call.
+fn fitsProfile(caller: *const ssa.Function, callee: *const ssa.Function) bool {
+    if (callee.attrs.inlining == .always) return true;
+    if (caller.attrs.cold or callee.attrs.cold) return false;
+    if (callee.attrs.inlining == .hint or callee.profile_count == 0 or callee.profile_count >= caller.profile_count) return true;
+    // Replacing a call by one operation costs no additional instruction.
+    const growth = callee.insts.len -| (@as(usize, callee.param_count) + 3);
+    return @as(u128, growth) * caller.profile_count <= @as(u128, max_graph_insts) * callee.profile_count;
+}
+
 fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
     const caller = &funcs[id];
     const target = caller.insts.items(.aux)[site];
@@ -544,6 +579,7 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
     if (caller.unwinds(site)) return false;
     if (leaves.get(target)) {
         const f = &funcs[target];
+        if (!fitsProfile(caller, f)) return false;
         const ty = caller.insts.items(.ty)[site];
         if (!f.ret_type.isPair()) return !ty.isPair();
         const args = caller.callArgsOf(site);
@@ -552,7 +588,7 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
         return true;
     }
     const graph = graphs[target] orelse return false;
-    return graph.call != id;
+    return graph.call != id and fitsProfile(caller, &funcs[target]);
 }
 
 /// Removes the landing pad of each direct call whose callee has a body without calls: only a call
@@ -596,7 +632,7 @@ fn localStack(f: *ssa.Function) bool {
 
 fn classify(f: *ssa.Function, id: usize) ?Graph {
     const blocks = f.blocks.items;
-    if (blocks.len < 2 or blocks.len > 12 or f.insts.len > 260 or blocks[0].inst_start != 0) return null;
+    if (blocks.len < 2 or blocks.len > 12 or f.insts.len > max_graph_insts or blocks[0].inst_start != 0) return null;
     var graph = Graph{};
     var stack = false;
     for (f.insts.items(.op), 0..) |op, i| switch (op) {
@@ -826,4 +862,32 @@ test "inliner admits a two-word conditional update with a zero result" {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(pairLeaf(&f));
+}
+
+test "native samples limit automatic inline growth but preserve explicit and unmeasured calls" {
+    const t = std.testing;
+    for ([_]u64{ 0, 1, 800, std.math.maxInt(u64) }) |count| {
+        const a = t.allocator;
+        var m: Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "scale", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(try b.mul(try b.add(x, x), x));
+        const target = try m.addFunction(a, try b.finish());
+        m.functions.items[target].profile_count = count;
+        var c = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        defer c.deinit();
+        c.switchToBlock(try c.createBlock());
+        try c.ret(try c.call(target, .u64, &.{try c.param(0)}));
+        const caller = try m.addFunction(a, try c.finish());
+        m.functions.items[caller].profile_count = 1000;
+        try t.expectEqual(@as(u32, @intFromBool(count != 1)), try inlineSmallFunctions(a, &m, 155));
+        if (count == 1) {
+            m.functions.items[target].attrs.inlining = .always;
+            try t.expectEqual(1, try inlineSmallFunctions(a, &m, 155));
+        }
+        try @import("validate.zig").validateModule(a, &m);
+    }
 }
