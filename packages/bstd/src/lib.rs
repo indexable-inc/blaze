@@ -357,10 +357,10 @@ pub use blaze_own::pod;
 pub mod own;
 pub mod ownership;
 pub mod path;
-// `main`'s parameters as grants, and the run spec that grants them (run.md).
+// `main`'s parameters as grants, and the run spec that grants them.
 pub mod grant;
 pub mod spec;
-// The hosted world (run.md, "The hosted world"): the wire, the program's side, the host's.
+// The hosted world: the wire, the program's side, the host's.
 pub mod wire;
 #[expect(
     unsafe_code,
@@ -372,7 +372,7 @@ pub mod guest;
     reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
 )]
 pub mod hosting;
-// The `dry` and `ask` layers and the `fake` providers, at the host's seam (run.md).
+// The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
 /// Enum metadata for generated reflection code.
 pub mod comptime;

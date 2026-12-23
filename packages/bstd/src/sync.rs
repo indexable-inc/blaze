@@ -71,7 +71,7 @@ mod once_tests;
 mod published;
 mod publication;
 // A value per key computed by a pure function outside every lock, the first publish kept,
-// read lock-free in place (D179's CLAIMED, each value PUBLISHED; shared-memo.md).
+// read lock-free in place.
 #[expect(unsafe_code, reason = "`Memo`'s published entry and table pointers and its `Send`/`Sync`/`Immutable` impls, with their SAFETY")]
 mod memo;
 
