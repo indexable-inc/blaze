@@ -142,19 +142,20 @@ fn buildBlaze(b: *std.Build) void {
     lists.addDirectoryArg(b.path("src"));
     lists.has_side_effects = true;
     check.dependOn(&lists.step);
-    // Everything a change needs before landing, in one parallel run.
-    const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
-    gate.dependOn(&b.addRunArtifact(converter_tests).step);
-    gate.dependOn(&layers.step);
-    gate.dependOn(&lists.step);
-    gate.dependOn(dev_tests);
-    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
+    // main runs the tests after the merge, so a change waits only for this.
+    const quick = b.step("quick", "What a pull request must pass: format, layers and type checks for every system, no compiler test");
+    quick.dependOn(check);
+    quick.dependOn(&b.addRunArtifact(converter_tests).step);
+    quick.dependOn(dev_tests);
+    const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
+    gate.dependOn(quick);
+    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
     };
-    for (systems) |query| confining(b, gate, sources, b.resolveTargetQuery(query), optimize);
+    for (systems) |query| confining(b, quick, sources, b.resolveTargetQuery(query), optimize);
     for (systems) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
         const foreign = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{root})),
@@ -167,7 +168,7 @@ fn buildBlaze(b: *std.Build) void {
             b.addExecutable(.{ .name = "blaze", .root_module = foreign })
         else
             b.addTest(.{ .name = root, .root_module = foreign });
-        gate.dependOn(&compile.step);
+        quick.dependOn(&compile.step);
     };
     inline for (.{
         .{ "test", "all_tests", "Run compiler correctness tests" },

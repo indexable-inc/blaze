@@ -1,6 +1,7 @@
 //! Types of `inline for` and `x.[f]`, once for all members.
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
+const typed = @import("../typed.zig");
 const hir = @import("../hir.zig");
 const members = @import("../../types/members.zig");
 const calls = @import("calls.zig");
@@ -169,18 +170,19 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
     return error.FieldDerefDepth;
 }
 
-/// Points a failure at the loop and the member that caused it.
-pub fn blame(c: anytype) void {
-    const f = if (c.failure) |*f| f else return;
-    const who = c.table.loops.culprit orelse return;
+/// `fault`, pointed at the loop and the member that caused it.
+pub fn blamed(c: anytype, fault: typed.Fault) typed.Fault {
+    var f = fault;
+    const who = c.table.loops.culprit orelse return f;
     switch (f.code) {
         .unsatisfied_bound, .undecided_bound, .call_inputs, .call_arity, .closure_kind, .no_method, .invalid_operand, .assigned_operand, .unary_operand, .not_indexable, .not_dereferencable, .projection_mismatch => {},
-        else => return,
+        else => return f,
     }
     f.origin = who.loop;
     f.name = who.field;
     f.member = true;
     f.b = who.ty;
+    return f;
 }
 
 // The token denotes the match bindings, not a first-class reference to the

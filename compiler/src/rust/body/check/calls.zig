@@ -469,7 +469,12 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
         for (0..96) |_| {
             var i: usize = 0;
-            while (i < w.ready.items.len) : (i += 1) try settle(c, &s, w.ready.items[i]);
+            while (i < w.ready.items.len) : (i += 1) settle(c, &s, w.ready.items[i]) catch |err| {
+                if (!c.tolerates(err)) return err;
+                const slot = &w.slots.items[w.ready.items[i]];
+                if (slot.state != .done) w.live -= 1;
+                slot.state = .done;
+            };
             w.ready.clearRetainingCapacity();
             try w.refill(c);
             if (w.ready.items.len != 0) continue;
@@ -794,6 +799,7 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     };
     const passed = c.b.list(args);
     const values = passed[0..inputs.len];
+    const before = if (comptime @hasField(@TypeOf(c.*), "failures")) c.failures.items.len;
     var has_closures = false;
     for (values, inputs, hints) |a, param, hint| {
         if (comptime @hasField(@TypeOf(c.b.*), "exprs")) {
@@ -824,12 +830,32 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         };
         if (!promoted) return c.fault(a, .unpromoted_variadic, t, .err);
     }
+    if (comptime @hasField(@TypeOf(c.*), "failures")) try several(c, e, values, before);
     try given.fill(c, e, all[all.len - 1 - hidden .. all.len - 1]);
     return out;
 }
 
+/// As in rustc, more than one argument of the wrong type is one error, of the call.
+fn several(c: anytype, e: Expr, values: []const Expr, before: usize) !void {
+    const found = c.failures.items[before..];
+    if (found.len < 2) return;
+    var wrong: std.ArrayList(usize) = .empty;
+    for (found, before..) |f, i| if (f.code == .mismatched_types) for (values) |v| {
+        if (std.meta.eql(f.origin, c.b.expr_origins[@backingInt(v)])) break try wrong.append(c.a, i);
+    };
+    if (wrong.items.len < 2) return;
+    c.failures.items[wrong.items[0]].origin = c.b.expr_origins[@backingInt(e)];
+    c.failures.orderedRemoveMany(wrong.items[1..]);
+}
+
+/// A call of something whose type is not known because of an earlier fault. The arguments have faults of their own.
+fn callUnknown(c: anytype, args: hir.Range(Expr)) anyerror!T {
+    for (c.b.list(args)) |a| _ = try c.expr(a, null);
+    return .err;
+}
+
 fn argument(c: anytype, e: Expr, a: Expr, param: T, hint: T) !void {
-    const handled = if (comptime @hasField(@TypeOf(c.*), "keeps")) try @import("passing.zig").apply(c, e, a, param, hint) else false;
+    const handled = if (comptime @hasField(@TypeOf(c.*), "keeps")) @import("passing.zig").apply(c, e, a, param, hint) catch |err| if (c.tolerates(err)) true else return err else false;
     if (!handled) try passArgument(c, a, param, hint);
     // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.
     if (comptime @hasField(@TypeOf(c.*), "changes")) {
@@ -900,6 +926,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     for (0..recursion.of(c.q) + 1) |_| {
         callee = try known(c, callee);
         switch (c.ts.get(callee)) {
+            .err => return callUnknown(c, x.args),
             .ref => |r| {
                 callee = c.table.shallow(r.ty);
                 try c.adjust(x.callee, .{ .deref = null }, callee);
@@ -1039,7 +1066,9 @@ const reference = @import("ops.zig").reference;
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentItems")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-    const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)));
+    const receiver = try known(c, try c.expr(x.receiver, null));
+    if (receiver == T.err) return callUnknown(c, x.args);
+    const sig = try select(c, e, x, receiver);
     return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
 }
 
@@ -1340,6 +1369,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         pub fn adjust(c: *@This(), _: Expr, k: typed.Kind, _: T) !void {
             c.adjusted[c.n] = k;
             c.n += 1;
+        }
+        pub fn tolerates(_: *const @This(), _: anyerror) bool {
+            return false;
         }
         pub fn fault(_: *@This(), _: Expr, _: typed.Code, _: T, _: T) error{Reported} {
             return error.Reported;

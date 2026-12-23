@@ -23,6 +23,7 @@ const glue = @import("glue.zig");
 const ends = @import("../code/dispatch.zig");
 const layouts = @import("../layout/mod.zig");
 const bodies = @import("../body/stored.zig");
+pub const Forms = @import("forms.zig").Forms;
 const names = @import("../names/crate.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const work = @import("../../fast/work_pool.zig");
@@ -197,10 +198,14 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
-    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
+    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, null);
+}
+
+fn leftOf(q: *DB.Worker, d: Def, args: T, bounds: T) A.Error!Answer {
+    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, bounds);
 }
 
 /// What a body is instantiated with: one argument for each generic of its owner. Only these two
@@ -279,7 +284,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -342,6 +347,8 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
+    /// Of the question that `constant` answers now.
+    bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
     /// the constants of all types, so a body is made and decoded once and not for each.
     called: code.evaluator.Bodies = .empty,
@@ -360,6 +367,8 @@ pub const Queue = struct {
     compare: bool = false,
     /// `Coverage.digests` while `measure` runs.
     digests: ?*Digests = null,
+    /// Where `Coverage.forms` asks: what the instances made for it have, those that a lane makes too.
+    forms: ?*Forms = null,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
     asks: ?*record.Asks = null,
     /// In a lane: the instance depends on what only a program knows.
@@ -383,33 +392,47 @@ pub const Queue = struct {
     /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
     pub fn evaluator(q: *DB.Worker) !*Queue {
         if (q.evaluator) |queue| return @ptrCast(@alignCast(queue));
-        const a = q.a;
+        const backing = q.query_scratch orelse q.a;
+        const memory = try backing.create([2]std.heap.ArenaAllocator);
+        memory.* = .{ .init(backing), .init(backing) };
+        errdefer {
+            for (memory) |*arena| arena.deinit();
+            backing.destroy(memory);
+        }
+        // An answer has only terms that all threads know and symbols, so nothing of this outlives the worker.
+        const a = memory[0].allocator();
         const queue = try a.create(Queue);
         const out = try a.create(Product);
         out.* = .{};
         const local = try a.create(tys.Types.Local);
         try local.init(a);
-        const arena = try a.create(std.heap.ArenaAllocator);
-        arena.* = .init(q.query_scratch orelse a);
+        const arena = &memory[1];
         queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
         if (q.reads != null) for ([_]*types.solve.Cache{ &queue.solve_cache, &queue.proof_cache }) |cache| {
             cache.sources = try .create(a, .small);
         };
         queue.attach();
-        q.evaluator_scratch = arena;
+        q.evaluator_memory = memory;
         return queue;
     }
 
     /// The value of a constant that a type names. `args` hold no regions and no inference variables.
-    pub fn constant(self: *Queue, def: Def, args: T) A.Error!Answer {
+    /// `bounds` are those of the body whose parameters `args` can name. Null where they are no body's.
+    pub fn constant(self: *Queue, def: Def, args: T, bounds: ?T) A.Error!Answer {
         const key: Item = .{ .def = def, .args = args };
         const r = self.q.reads;
-        if (self.answers.get(key)) |known| {
+        // Only a value is the same for each body that asks.
+        if (self.answers.get(key)) |known| if (bounds == null or known == .value) {
             self.origins.answers.met(r, key);
             return known;
-        }
+        };
+        const outer = self.bounds;
+        self.bounds = bounds;
+        defer self.bounds = outer;
         if (r) |x| x.open();
-        defer self.origins.answers.close(r, key);
+        var kept = false;
+        // What is not kept leaves the origin of what is, for one who asked without bounds.
+        defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
         const fault = self.out.fault;
         const step = self.out.step;
         const at = self.out.constant;
@@ -431,7 +454,10 @@ pub const Queue = struct {
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
             _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         };
-        if (answer != .cycle) try self.answers.put(self.a, key, answer);
+        if (answer != .cycle and (bounds == null or answer == .value)) {
+            try self.answers.put(self.a, key, answer);
+            kept = true;
+        }
         return answer;
     }
 
@@ -676,10 +702,17 @@ pub const Queue = struct {
             var infer = types.infer.Table.codegen(self.scratch, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
-            const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+            const item: Item = if (self.ts.flags(key.args).has_param) open: {
+                solver.env = self.bounds orelse return error.GapOpenInstance;
+                const from = solver.provider(key.def, key.args) catch |err| return if (err == error.AmbiguousImpl or err == error.SolverOverflow) error.GapOpenInstance else err;
+                const found = from orelse return error.GapOpenInstance;
+                break :open .{ .def = found.def, .args = try fold.forCode(self.ts, found.args) };
+            } else closed: {
+                const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+                break :closed .{ .def = found.def, .args = if (found.def == key.def) key.args else try self.concrete(found.args, T.no_args) };
+            };
             // The trait's own default stays under this key.
-            if (found.def != key.def) {
-                const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
+            if (item.def != key.def) {
                 try self.evaluate(item);
                 const value = self.pool.items.get(item).?;
                 return self.pool.item(key, value.t, value.image);
@@ -1157,7 +1190,8 @@ pub const Queue = struct {
         const found = bodies.checked(q, d) catch |err| return self.refused(.bodies, if (err == error.Cycle) error.BodyNeedsItself else err);
         switch (found.*) {
             .body => |*b| return b,
-            .fault => |f| {
+            .faults => |fs| {
+                const f = fs[0];
                 self.out.fault = if (f.left.len == 0) @tagName(f.code) else try std.mem.concat(self.a, u8, &.{ @tagName(f.code), " ", f.left });
                 if (f.member) self.out.member = q.db.crates[d.crate].symbols.get(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
@@ -1424,6 +1458,7 @@ pub const Queue = struct {
     fn tryLower(self: *Queue, i: usize, a: A) !void {
         const f = try self.lower(i, a);
         if (self.digests) |all| self.workOf(i).digest = try all.of(a, &f);
+        if (self.forms) |all| try all.note(a, self.ts, &self.records, self.workOf(i).body, &f);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -1805,6 +1840,7 @@ pub const Queue = struct {
         const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
         self.digests = coverage.digests;
+        self.forms = coverage.forms;
         defer if (coverage.digests) |all| {
             all.data = digest.data(&self.out.module);
         };
@@ -1960,6 +1996,8 @@ pub const Coverage = struct {
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Gets the digest of each instance's code, in the order in which they are demanded, and then that of the data.
     digests: ?*Digests = null,
+    /// Gets the forms of the instances that are made here. One that another crate made says nothing.
+    forms: ?*Forms = null,
     /// What the instances of each function took, failed or not.
     spent: IdMap(Def, Spent) = .empty,
 

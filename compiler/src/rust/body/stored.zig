@@ -38,8 +38,8 @@ const Str = []const u8;
 
 pub const Checked = union(enum) {
     body: Kept,
-    /// The program is wrong here, or uses something the checker has no support for.
-    fault: Fault,
+    /// The program is wrong here, or uses something the checker has no support for. Never empty, the first found first.
+    faults: []const Fault,
     refused: Refused,
 
     /// `ty_nodes` and `capabilities` are empty: only the check reads them.
@@ -190,6 +190,8 @@ pub fn checked(q: *Worker, d: Def) query.Error!*const Checked {
 /// Memory that a worker's checks share. A check can need the value of a constant, whose body is
 /// checked meanwhile, so it is emptied only between outermost checks.
 pub const Room = struct {
+    /// Of `solved` and of the room itself: tables of megabytes for each worker, which are not worth keeping.
+    tables: std.heap.ArenaAllocator,
     solved: Solved,
     arena: std.heap.ArenaAllocator,
     local: ty.Types.Local,
@@ -198,11 +200,15 @@ pub const Room = struct {
     pub fn enter(q: *Worker) A.Error!*Room {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
-            const room = try q.a.create(Room);
-            room.solved = .{ .wide = try .create(q.a), .sources = if (q.reads != null) try .create(q.a, .wide) else null };
+            var tables: std.heap.ArenaAllocator = .init(backing);
+            errdefer tables.deinit();
+            const room = try tables.allocator().create(Room);
+            room.solved = .{ .wide = try .create(tables.allocator()), .sources = if (q.reads != null) try .create(tables.allocator(), .wide) else null };
             room.arena = .init(backing);
             room.depth = 0;
             try room.local.init(backing);
+            // Nothing takes from it after this.
+            room.tables = tables;
             q.checker = room;
             break :new room;
         };
@@ -213,8 +219,10 @@ pub const Room = struct {
                 const backing = room.local.allocator();
                 room.local.deinit();
                 room.local.init(backing) catch |err| {
+                    var tables = room.tables;
                     room.arena.deinit();
                     q.checker = null;
+                    tables.deinit();
                     return err;
                 };
             }
@@ -224,19 +232,23 @@ pub const Room = struct {
     }
 };
 
-/// Frees what the worker's checks and the constants in its types used. Results stay.
+/// Frees what the checks and the constants in types used, of the worker and of those below that it borrowed. Results stay.
 pub fn release(q: *Worker) void {
+    if (q.lent) |w| release(w);
     q.giveBack();
-    if (q.evaluator_scratch) |arena| {
-        arena.deinit();
-        q.evaluator_scratch = null;
+    if (q.evaluator_memory) |memory| {
+        for (memory) |*arena| arena.deinit();
+        (q.query_scratch orelse q.a).destroy(memory);
+        q.evaluator_memory = null;
         q.evaluator = null;
     }
     const room: *Room = @ptrCast(@alignCast(q.checker orelse return));
     std.debug.assert(room.depth == 0);
+    var tables = room.tables;
     room.arena.deinit();
     room.local.deinit();
     q.checker = null;
+    tables.deinit();
 }
 
 /// Releases the workers that programs above `db` used. None of these programs runs any more.
@@ -287,8 +299,9 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
-            const f = b.t.faults[0];
-            out.* = .{ .fault = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member } };
+            const faults = try q.a.alloc(Checked.Fault, b.t.faults.len);
+            for (faults, b.t.faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member };
+            out.* = .{ .faults = faults };
             final = q.cycles == cycles;
         }
     } else |err| {
@@ -497,7 +510,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
-        .fault => |f| q.report(owner, f.code.state(), @tagName(f.code)),
+        .faults => |fs| q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
         .refused => |r| r.answer(q, owner),
     };
 }
@@ -537,7 +550,7 @@ pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
 pub fn opaques(q: *Worker, d: Def) query.Error![]const Def {
     return switch ((try checked(q, d)).*) {
         .body => |*kept| kept.hides,
-        .fault, .refused => &.{},
+        .faults, .refused => &.{},
     };
 }
 
@@ -576,7 +589,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
-        .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
+        .faults => |fs| return q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
         .refused => |r| return r.answer(q, owner),
     }
     return error.GapOpaqueDefinition;

@@ -278,7 +278,7 @@ const Encoder = struct {
         const why = try p.path(item.def);
         if (kind != .const_ and kind != .assoc_const) return p.refuse(why);
         const args = try p.queue.normalized(item.args, p.args);
-        switch (try p.queue.constant(item.def, args)) {
+        switch (try p.queue.constant(item.def, args, null)) {
             .value => |v| try p.scalar(v, why),
             .cycle, .open, .fault => try p.refuse(why),
         }

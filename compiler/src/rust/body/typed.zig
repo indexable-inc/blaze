@@ -33,7 +33,8 @@ pub const Resolution = union(enum) {
     builtin,
     local: hir.Local,
     /// A function, method, const, constructor, static: with all arguments.
-    item: struct { def: Def, args: ty.List },
+    /// `left`: a trait's constant in a pattern, whose impl leaves it to the trait.
+    item: struct { def: Def, args: ty.List, left: bool = false },
     field: u32,
     variant: u32,
     /// A const parameter.
@@ -235,6 +236,8 @@ pub const Code = enum(u16) {
     /// A pattern names a constant whose value depends on a parameter.
     open_constant = 158,
     thin_to_wide = 607,
+    /// `*const dyn T as *const (dyn T + Send)`.
+    added_auto_trait = 804,
     invalid_operand = 369,
     assigned_operand = 368,
     integer_out_of_range = 10001,
@@ -279,10 +282,18 @@ pub const Code = enum(u16) {
     opaque_parameters = 3,
     other = 1,
 
+    /// Whether a fault with this code can have no type to show.
+    pub fn typeless(code: Code) bool {
+        return switch (code) {
+            .argument_count, .closure_argument_count, .variadic_argument_count, .call_arity, .wrong_generic_count, .write_the_type, .not_a_witness, .invalid_place, .invalid_changed_place, .return_outside_function, .named_destructor, .literal_panic => true,
+            else => false,
+        };
+    }
+
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .endless_goal, .endless_deref, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .closure_in_itself, .missing_else, .missing_return_value, .return_outside_function, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .unmarked_change, .unmarked_keep, .needless_change, .not_const, .member_escapes, .no_object, .opaque_parameters, .literal_panic, .open_constant, .other, .thread_local_in_constant => .wrong,
+            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .endless_goal, .endless_deref, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .closure_in_itself, .missing_else, .missing_return_value, .return_outside_function, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .added_auto_trait, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .unmarked_change, .unmarked_keep, .needless_change, .not_const, .member_escapes, .no_object, .opaque_parameters, .literal_panic, .open_constant, .other, .thread_local_in_constant => .wrong,
         };
     }
 };

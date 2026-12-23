@@ -21,6 +21,15 @@ pub fn existential(s: anytype, t: Term, p: Term, regions: u32) anyerror!Term {
     };
 }
 
+/// An object type without its auto traits, which add nothing to its table, or `no_args` when it has no others.
+pub fn table(a: A, ts: ty.Types, v: @FieldType(ty.Kind, "dynamic")) !Term {
+    var list: std.ArrayList(ty.Arg) = .empty;
+    defer list.deinit(a);
+    for (ts.items(v.preds)) |p| if (ts.tag(p.term()) != .exists_auto) try list.append(a, p);
+    if (list.items.len == 0) return .no_args;
+    return ts.make(.{ .dynamic = .{ .regions = v.regions, .preds = try ts.list(list.items), .region = v.region } });
+}
+
 fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
     const d = s.ts.get(t).dynamic;
     for (s.ts.items(d.preds)) |p| try set.put(s.table.a, try existential(s, t, p.term(), d.regions), {});

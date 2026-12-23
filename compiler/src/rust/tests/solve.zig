@@ -2160,6 +2160,21 @@ test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     try t.end();
 }
 
+test "rust.body a raw pointer to one object becomes a pointer to another with the same method table" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} auto trait Sn{} auto trait Sy{} trait Q{} trait R:Sn{} trait G<T>{} trait U:Q{} struct W<T:?Z>(T); #[lang=\"unsize\"] trait Un<T:?Z>{}" };
+    t.row("fn f(x:*mut (dyn Sn))->*const (dyn Sy){x as _}", null);
+    t.row("fn f(x:*mut (dyn Q+Sn))->*mut W<dyn Q>{x as _}", null);
+    t.row("fn f(x:*mut (dyn Q+Sn))->*mut W<dyn Sn>{x as _}", .invalid_cast);
+    t.row("fn f(x:*mut dyn Q)->*mut (dyn Q+Sn){x as _}", .added_auto_trait);
+    t.row("fn f(x:*mut dyn Q)->*mut W<dyn Q+Sn>{x as _}", .added_auto_trait);
+    t.row("fn f(x:*mut dyn R)->*mut (dyn R+Sn){x as _}", null);
+    t.row("fn f(x:*mut dyn Q)->*mut dyn R{x as _}", .invalid_cast);
+    t.row("fn f(x:*const dyn G<u8>)->*const dyn G<u16>{x as _}", .invalid_cast);
+    t.row("fn f(x:*const dyn U)->*const W<dyn Q>{x as _}", .invalid_cast);
+    t.row("fn f(x:*const (dyn Sn+Sy))->*const dyn Q{x as _}", .invalid_cast);
+    try t.end();
+}
+
 test "rust.body a deref follows a type whose field is solved late, and an enum has no field" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct S{d:u8} enum E{A{d:u16},B(S)} impl D for E{type Target=S; fn deref(&self)->&S{loop{}}} enum F{A{d:u16}}" };
     t.row("fn f(e:E)->u8{e.d}", null);
