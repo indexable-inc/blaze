@@ -409,8 +409,8 @@ pub const Pool = struct {
             while (locals.next()) |e| threads[e.value_ptr.number].def = e.key_ptr.*;
             const block = pool.module.threads;
             const first = pool.thread_images.items.len;
-            for (threads[first..], pool.native_threads.items, first..) |*s, image, i| {
-                s.* = .{ .at = block.at + block.offsets[i], .len = @intCast(image.bytes.len), .global = true, .kind = .thread, .thread_writable = true, .alignment = image.alignment };
+            for (threads[first..], pool.native_threads.items, first..) |*s, start, i| {
+                s.* = .{ .at = block.at + block.offsets[i], .len = @intCast(start.bytes.len), .global = true, .kind = .thread, .thread_writable = true, .alignment = start.alignment };
             }
         }
         var out: std.ArrayList(Span) = .empty;

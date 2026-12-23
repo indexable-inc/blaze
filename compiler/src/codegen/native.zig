@@ -40,7 +40,10 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     defer arena.deinit();
     const scratch = arena.allocator();
     var source = input.*;
+    var out: std.Io.Writer.Allocating = undefined;
     if (ex) |log| {
+        out = .init(a);
+        try @import("explain_module.zig").write(scratch, &out.writer, log, input, target);
         source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
         for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
     }
@@ -70,7 +73,10 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     if (ex) |log| {
         try explain.Trace.capture(&module, "native");
         switch (image) {
-            inline else => |machine| try explain.write(a, log, &module, @tagName(goal), target.triple(), machine),
+            inline else => |machine| {
+                try @import("explain_module.zig").check(scratch, input, machine);
+                try explain.write(a, &out, log, &module, @tagName(goal), target.triple(), machine);
+            },
         }
     }
     return image;
@@ -368,12 +374,12 @@ test "explain preserves executable bytes for every goal and selects symbols" {
         var log = Explanation{ .symbols = &.{"step"}, .filter = "tep" };
         const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
         try t.expectEqualSlices(u8, try plain.link(a, 0, "step"), try traced.link(a, 0, "step"));
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
         try t.expectEqualStrings("step", row.object.get("function").?.string);
-        try @import("../ir/explain_test.zig").check(a, log.bytes, goal != .build);
+        try @import("../ir/explain_test.zig").check(a, log.functions(), goal != .build);
         log.filter = "absent";
         _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
-        try t.expectEqual(0, log.bytes.len);
+        try t.expectEqual(0, log.functions().len);
     }
 }
 
@@ -401,14 +407,14 @@ test "explain filtered caller includes the leaf before inlining and follows join
     var hits: usize = 0;
     for (std.enums.values(executable.Target)) |target| {
         const opts: saved.Options = .{ .name = "caller", .goal = .size };
-        var log = Explanation{ .symbols = &.{ "twice", "caller" }, .filter = "caller" };
+        var log = Explanation{ .entry = 1, .symbols = &.{ "twice", "caller" }, .filter = "caller" };
         const plain = try build(a, t.io, null, target, &m, &hits, opts);
         const traced = try buildExplained(a, t.io, null, target, &m, &hits, opts, &log);
         try t.expectEqualSlices(u8, try plain.link(a, 1, "caller"), try traced.link(a, 1, "caller"));
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
         try t.expectEqual(1, row.object.get("inlines").?.array.items.len);
         try t.expect(row.object.get("words").?.array.items.len != 0);
-        if (target == .aarch64_macos) try @import("../ir/explain_test.zig").check(a, log.bytes, false);
+        if (target == .aarch64_macos) try @import("../ir/explain_test.zig").check(a, log.functions(), false);
     }
 }
 
@@ -435,9 +441,9 @@ test "explain unwind removal includes a call-free entry graph under filtering" {
     try caller.trap();
     _ = try m.addFunction(a, try caller.finish());
     var hits: usize = 0;
-    var log = Explanation{ .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
+    var log = Explanation{ .entry = 1, .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
     _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "caller", .goal = .speed }, &log);
-    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
     try @import("../ir/explain_test.zig").checkUnwind(row);
 }
 
@@ -458,7 +464,7 @@ test "explain includes vector stack homes in the allocation input" {
     for (std.enums.values(executable.Target)) |target| {
         var log = Explanation{ .symbols = &.{"vector"} };
         _ = try buildExplained(a, t.io, null, target, &m, &hits, .{ .name = "vector", .goal = .build }, &log);
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
         try t.expect(row.object.contains("lowered"));
         try t.expect(row.object.get("homes").?.object.get("ranges").?.array.items.len != 0);
     }

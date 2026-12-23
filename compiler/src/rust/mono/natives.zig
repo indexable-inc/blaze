@@ -322,6 +322,34 @@ pub const Natives = struct {
         return pointers.items;
     }
 
+    /// Symbols can overlap or lack sizes. The section is the allocation.
+    pub fn describe(n: *const Natives, log: *@import("../../ir/explain.zig").Explanation) !void {
+        var spans: std.ArrayList(@import("../../ir/explain.zig").Explanation.Span) = .empty;
+        for (n.loaded.items) |x| for (x.object.sections, x.homes) |s, home| {
+            if (home != .global) continue;
+            try spans.append(n.a, .{
+                .at = home.global,
+                .len = @intCast(s.size),
+                .alignment = @max(8, s.alignment),
+                .global = true,
+                .kind = if (s.kind == .constant) .data else .shared,
+                .def = s.name,
+            });
+        };
+        for (n.defined.keys(), n.defined.values()) |name, d| if (d == .common) {
+            const c = d.common;
+            try spans.append(n.a, .{
+                .at = c.at,
+                .len = @intCast(c.size),
+                .alignment = @max(8, c.alignment),
+                .global = true,
+                .kind = .shared,
+                .def = name,
+            });
+        };
+        log.spans = spans.items;
+    }
+
     fn zeros(_: *Natives, queue: anytype, size: u64, alignment: u32) !u32 {
         const module = &queue.out.module;
         const at = try module.addGlobal(queue.a, &.{}, @max(8, alignment));
