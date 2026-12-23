@@ -616,23 +616,29 @@ fn Walk(comptime Q: type) type {
             return if (n.whole and w.ts.tag(w.nodes.items[n.id].ty) == .ref) w.get(n.id) else null;
         }
 
-        fn returned(w: *W, d: ids.Def, to: u32) !void {
-            if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return;
-            if (d.crate != w.b.owner.crate or d == w.b.owner or d.isMade() or w.q.kind(d) != .fn_ or !w.integer(w.nodes.items[to].ty)) return;
+        const Bound = @import("../../body/contracts.zig").Bound;
+
+        fn postconditions(w: *W, d: ids.Def, dest: g.Place) ![]const Bound {
+            if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return &.{};
+            if (d.crate != w.b.owner.crate or d == w.b.owner or d.isMade() or w.q.kind(d) != .fn_) return &.{};
             const attrs = w.q.attrs(d);
             const clauses = &w.q.db.crates.inReuseKey()[d.crate].builtins.attributes.contracts;
-            if (clauses.count() == 0) return;
+            if (clauses.count() == 0) return &.{};
             for (attrs) |at| {
                 const clause = clauses.get(at) orelse continue;
                 if (clause.native and clause.ensures) break;
-            } else return;
+            } else return &.{};
+            const node_ = try w.node(dest, false);
+            if (!node_.whole or !w.integer(w.nodes.items[node_.id].ty)) return &.{};
             w.q.read(d, .body);
-            const answer = try @import("../contracts.zig").ask(w.q, d);
-            if (answer.bounds.len == 0) return;
+            return (try @import("../contracts.zig").ask(w.q, d)).bounds;
+        }
+
+        fn returned(w: *W, bounds: []const Bound, to: u32) !void {
             const r = w.typeRange(w.nodes.items[to].ty);
             var lo = r.lo;
             var hi = r.hi;
-            for (answer.bounds) |bound| {
+            for (bounds) |bound| {
                 const n: i130 = bound.number;
                 switch (bound.op) {
                     .lt => hi = @min(hi, n - 1),
@@ -652,6 +658,7 @@ fn Walk(comptime Q: type) type {
         fn call(w: *W, c: @FieldType(g.Terminator, "call")) !void {
             var result: ?Id = null;
             const args = w.b.operands[c.args.start..][0..c.args.len];
+            var bounds: []const Bound = &.{};
             var pure = false;
             if (w.callee(c.callee)) |f| {
                 if (w.stepCall(c.callee) and args.len == 1 and args[0] != .constant) {
@@ -690,11 +697,12 @@ fn Walk(comptime Q: type) type {
                     result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(p), .lo = 0, .hi = primRange(.usize).?.hi });
                     pure = true;
                 }
+                if (result == null and f.args.len == 0) bounds = try w.postconditions(f.def, c.dest);
             }
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;
             const id = result orelse {
-                if (w.callee(c.callee)) |f| if (f.args.len == 0) try w.returned(f.def, to);
+                if (bounds.len != 0) try w.returned(bounds, to);
                 return;
             };
             w.set(to, id);
