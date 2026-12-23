@@ -27,8 +27,12 @@ const Pair = struct {
         const a = arena.allocator();
         var session = try rust.session.Session.init(a, &.{});
         var product: rust.mono.Product = .{};
+        const dep_src = try std.mem.concat(a, u8, &.{ lang, pair.dep });
+        const dep = rust.compile.add(&session, dep_src, &product, pair.from, &.{}) catch |err| {
+            std.debug.print("dependency {t} {?s}\n{s}\n", .{ pair.from, product.fault, dep_src });
+            return err;
+        };
         errdefer std.debug.print("{t} -> {t} {s} {?s}\n", .{ pair.from, pair.to, src, product.fault });
-        const dep = try rust.compile.add(&session, try std.mem.concat(a, u8, &.{ lang, pair.dep }), &product, pair.from, &.{});
         const root = try rust.compile.add(&session, src, &product, pair.to, &.{.{ .name = "dep", .crate = dep }});
         var db = try session.queries(1);
         const report = try rust.check.program(a, t.allocator, &db, &.{ .{ .crate = dep }, .{ .crate = root } }, .{}, null, .types, null);
@@ -47,7 +51,7 @@ const Pair = struct {
 const open =
     \\mod inner {
     \\    pub(crate) struct User { pub(self) age: usize }
-    \\    impl User { const AGE: usize = 3; fn age(&self) -> usize { self.age } }
+    \\    impl User { const AGE: usize = 3; fn age(self) -> usize { self.age } }
     \\    const ZERO: usize = 0;
     \\}
     \\pub use inner::User as Export;
