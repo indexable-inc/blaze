@@ -81,3 +81,48 @@ test "rust.ext_effects bounds assertions include the panic handler's foreign cal
     try std.testing.expectError(error.EffectViolation, rust.compile.single(a, src, null, &out));
     try std.testing.expectEqualStrings("Forbidden effect alloc in get -> <bounds> -> failed -> exit", out.fault.?);
 }
+
+test "rust.ext_effects trust stops just the promised effects at the caller boundary" {
+    for ([_][]const u8{ "nopanic", "nonblocking", "noalloc", "pure" }) |mark| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const src = try std.mem.concat(a, u8, &.{ header, leaf, "#[blaze::", mark, "(trusted = \"vtable contract\")] fn safe()->i32 {bridge()} #[blaze::", mark, "] ", entry, "{safe()}" });
+        try rust.compile.single(a, src, null, &out);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out: mono.Product = .{};
+    const src = header ++ leaf ++ "#[blaze::nopanic(trusted = \"vtable contract\")] fn safe()->i32 {bridge()} #[blaze::noalloc] " ++ entry ++ "{safe()}";
+    try std.testing.expectError(error.EffectViolation, rust.compile.single(arena.allocator(), src, null, &out));
+    try std.testing.expectEqualStrings("Forbidden effect alloc in main -> safe -> bridge -> leaf", out.fault.?);
+}
+
+test "rust.ext_effects trust requires one nonempty reason" {
+    for ([_][]const u8{ "", "trusted", "trusted = 1", "trusted = \"\"", "trusted = r\"\"", "trusted = \"x\", foo", "other = \"x\"" }) |args| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ header, "#[blaze::nopanic(", args, ")] ", entry, "{3}" });
+        var out: mono.Product = .{};
+        try std.testing.expectError(error.GapEffectArguments, rust.compile.single(a, src, null, &out));
+    }
+}
+
+test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
+    const row = @import("../effect.zig");
+    const graph = @import("../mono/effects/graph.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 0 calls both 1 and 2. 1 and 2 call each other and 3.
+    const starts = [_]usize{ 0, 2, 4, 6, 6 };
+    const edges = [_]u32{ 1, 2, 2, 3, 1, 3 };
+    const panic = row.bit(.panic);
+    const alloc = row.bit(.alloc);
+    var local = [_]row.Row{ 0, 0, 0, panic | alloc };
+    const rows = try graph.settleMasked(row.Row, a, &starts, &edges, &local, row.cycle, &.{ 0, panic, 0, 0 });
+    try std.testing.expectEqualSlices(row.Row, &.{ panic | alloc | row.cycle, alloc | row.cycle, panic | alloc | row.cycle, panic | alloc }, rows);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, try graph.witness(a, &starts, &edges, &local, rows, 0, panic));
+}

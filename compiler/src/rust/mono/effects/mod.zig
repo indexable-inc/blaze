@@ -58,9 +58,10 @@ const Sink = struct {
 };
 
 /// What the declaration of a function says, the same for each of its instances.
-const Declaration = struct { allowed: row.Row, seeds: row.Row = 0 };
+const Declaration = struct { allowed: row.Row, trusted: row.Row, seeds: row.Row = 0 };
 pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
-    var out: Declaration = .{ .allowed = try items.declared(q, d, foreign) };
+    const contract = try items.contract(q, d, foreign);
+    var out: Declaration = .{ .allowed = contract.allowed, .trusted = contract.trusted };
     if (q.langOf(d)) |lang| switch (lang) {
         .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl => out.seeds |= row.bit(.panic),
         else => {},
@@ -84,6 +85,8 @@ pub fn check(queue: anytype) !void {
     // Foreign functions follow the jobs.
     const n = jobs.len + queue.foreign.items.len;
     const allowed = try a.alloc(row.Row, n);
+    const trusted = try a.alloc(row.Row, n);
+    @memset(trusted, 0);
     const local = try a.alloc(row.Row, n);
     const starts = try a.alloc(usize, n + 1);
     const names = try a.alloc([]const u8, n);
@@ -103,6 +106,7 @@ pub fn check(queue: anytype) !void {
             const said = try declarations.getOrPut(a, d);
             if (!said.found_existing) said.value_ptr.* = try declaration(queue.q, d, made.external != null);
             allowed[i] = said.value_ptr.allowed;
+            trusted[i] = said.value_ptr.trusted;
             sink.bits |= said.value_ptr.seeds;
         }
         if (made.forward) |to| {
@@ -135,14 +139,14 @@ pub fn check(queue: anytype) !void {
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;
-    const rows = try graph.settle(row.Row, a, starts, sink.edges.items, local, row.cycle);
+    const rows = try graph.settleMasked(row.Row, a, starts, sink.edges.items, local, row.cycle, trusted);
     queue.out.effects = rows[0..jobs.len];
     for (rows, allowed, 0..) |actual, limit, i| {
         const forbidden = actual & ~limit;
         if (forbidden == 0) continue;
         queue.out.at = queue.ts.get(jobs[i].key).fn_def.def;
-        const path = try graph.witness(a, starts, sink.edges.items, local, @intCast(i), forbidden);
-        const effect: row.Effect = @fromBackingInt(@intCast(@ctz(local[path[path.len - 1]] & forbidden)));
+        const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
+        const path = try graph.witness(a, starts, sink.edges.items, local, rows, @intCast(i), row.bit(effect));
         var msg: std.ArrayList(u8) = .empty;
         try msg.print(queue.a, "Forbidden effect {s} in {s}", .{ row.word(effect), names[i] });
         for (path[1..]) |v| try msg.print(queue.a, " -> {s}", .{names[v]});
