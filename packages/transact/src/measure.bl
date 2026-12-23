@@ -33,7 +33,6 @@ impl crate::State for Counters {
     fn query(self, move _: ()) {}
 }
 
-pub type Slot = Option<crate::Record<Counters, 4>>;
 
 pub enum Failure {
     Transaction(crate::Error<Counters>),
@@ -67,18 +66,18 @@ impl From<crate::Error<Counters>> for Failure {
     }
 }
 
-pure fn increment(tx: &mut crate::Tx<Counters, 4>, move key: usize) -> Result<(), crate::Error<Counters>> {
+pure fn increment(tx: &mut crate::Tx<'_,Counters>, move key: usize) -> Result<(), crate::Error<Counters>> {
     let old = tx.get(key)?.ok_or(crate::Error::Rejected(Invalid::Key))?;
     let next = old.checked_add(1).ok_or(crate::Error::Rejected(Invalid::Overflow))?;
     tx.put(key, Some(next))
 }
 
 fn rate<const W: usize>(
-    log: &mut [Slot; 1000],
+    arena: own::Arena<'_>,
     shared_key: bool,
     now_ns: &mut impl FnMut() -> u64,
 ) -> Result<Rate, Failure> {
-    let mut main = crate::Name::new(1, Counters([0; 100]), mut log);
+    let mut main = crate::Name::new(1, Counters([0; 100]), arena);
     let mut pending = [None; W];
     let start = now_ns();
     for _ in 0..(1000 / W) {
@@ -114,21 +113,19 @@ fn verify(state: Counters, expected: u32) -> Result<(), Failure> {
 /// even keys, so exactly half the child's transactions need a second run.
 /// Reuses caller-owned storage for each of the seven measurements.
 pub fn run(
-    log: &mut [Slot; 1000],
-    child: &mut [Slot; 100],
-    scratch: &mut [Slot; 100],
+    arena: own::Arena<'_>,
     mut now_ns: impl FnMut() -> u64,
 ) -> Result<Report, Failure> {
     let rates = [
-        rate::<1>(mut log, false, &mut now_ns)?,
-        rate::<10>(mut log, false, &mut now_ns)?,
-        rate::<100>(mut log, false, &mut now_ns)?,
-        rate::<1>(mut log, true, &mut now_ns)?,
-        rate::<10>(mut log, true, &mut now_ns)?,
-        rate::<100>(mut log, true, &mut now_ns)?,
+        rate::<1>(arena, false, &mut now_ns)?,
+        rate::<10>(arena, false, &mut now_ns)?,
+        rate::<100>(arena, false, &mut now_ns)?,
+        rate::<1>(arena, true, &mut now_ns)?,
+        rate::<10>(arena, true, &mut now_ns)?,
+        rate::<100>(arena, true, &mut now_ns)?,
     ];
-    let mut main = crate::Name::new(1, Counters([0; 100]), mut log);
-    let mut branch = main.branch(2, mut child);
+    let mut main = crate::Name::new(1, Counters([0; 100]), arena);
+    let mut branch = main.branch(2);
     for key in 0..100 {
         let _ = branch.land(increment, key)?;
     }
@@ -136,7 +133,7 @@ pub fn run(
         let _ = main.land(increment, (i % 50) * 2)?;
     }
     let start = now_ns();
-    let reruns = branch.follow(&main, mut scratch)?;
+    let reruns = branch.follow(&main)?;
     let follow_ns = elapsed(start, now_ns())?;
     verify(branch.read(), 1100)?;
     Ok(Report { rates, follow_ns, reruns })

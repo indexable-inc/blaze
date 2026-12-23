@@ -14,17 +14,15 @@ pub struct Root<S: crate::State> {
     cursor: (usize, usize),
 }
 
-pub enum Write<S: crate::State, const N: usize> {
-    Row(usize, crate::Record<S,N>),
+pub enum Write<'a,S: crate::State + 'a> {
+    Row(usize, crate::Record<'a,S>),
     Sync,
     Publish(Root<S>),
 }
 
-impl<S: crate::State, const N: usize> crate::Name<'_,S,N> {
-    pub fn checkpoint<E>(self, mut write: impl FnMut(Write<S,N>) -> Result<(), E>) -> Result<(), E> {
-        for (i, row) in self.log().iter().enumerate() {
-            if let Some(record) = row { write(Write::Row(i, record))?; }
-        }
+impl<'a,S: crate::State + 'a> crate::Name<'a,S> {
+    pub fn checkpoint<E>(self, mut write: impl FnMut(Write<'a,S>) -> Result<(), E>) -> Result<(), E> {
+        for (i, row) in self.log().iter() { write(Write::Row(i, row))?; }
         write(Write::Sync)?;
         write(Write::Publish(Root { id: self.id, initial: self.initial,
             revision: self.revision, len: self.len, parent: self.parent, cursor: self.cursor }))
@@ -33,16 +31,18 @@ impl<S: crate::State, const N: usize> crate::Name<'_,S,N> {
 
 impl<S: crate::State> Root<S> {
     /// Supply the published generation, copied into fresh working storage.
-    pub fn open<'a, const N: usize>(self, rows: &'a mut [Option<crate::Record<S,N>>])
-        -> Result<crate::Name<'a,S,N>, crate::Error<S>>
+    pub fn open<'a>(self, rows: &[Option<crate::Record<'a,S>>], arena: own::Arena<'a>)
+        -> Result<crate::Name<'a,S>, crate::Error<S>> where S: 'a
     {
         let mut head = self.initial;
-        for row in rows.get(..self.len).ok_or(crate::Error::Missing)? {
+        let mut journal = crate::Map::new(arena);
+        for (i,row) in rows.get(..self.len).ok_or(crate::Error::Missing)?.iter().enumerate() {
             let record = row.ok_or(crate::Error::Missing)?;
             if record.owner != self.id { return Err(crate::Error::WrongName); }
+            journal.insert(i, record).map_err(crate::Error::Allocation)?;
             head = record.read();
         }
         Ok(crate::Name { id: self.id, initial: self.initial, head, revision: self.revision,
-            journal: rows, len: self.len, parent: self.parent, blocked: None, cursor: self.cursor })
+            journal, len: self.len, parent: self.parent, blocked: None, cursor: self.cursor })
     }
 }

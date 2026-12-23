@@ -34,7 +34,7 @@ impl<'a, R, K: Eq + Copy, V: Copy, I, A, const M: usize> Rows<'a,R,K,V,I,A,M> {
     }
 }
 
-impl<'a, R: Copy, K: Copy + Eq + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Copy + Eq,
+impl<'a, R: Copy, K: Copy + Ord + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Copy + Eq,
     const M: usize> crate::State for Rows<'a,R,K,V,I,A,M>
 {
     type Key = K;

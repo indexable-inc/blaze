@@ -1,18 +1,18 @@
 type Table = crate::examples::Table;
-type Work = crate::examples::Work;
+type Work<'a> = crate::examples::Work<'a>;
 type Input = crate::examples::Input;
 type Error = crate::examples::Failure;
 type Problem = crate::examples::Problem;
 type Question = crate::examples::Question;
-type Name<'a> = crate::Name<'a,Table,32>;
+type Name<'a> = crate::Name<'a,Table>;
 
 fn empty() -> Table { Table::new([None; 8]) }
 
-pure fn set(tx: &mut Work, move (k, _, v): Input) -> Result<(), Error> {
+pure fn set(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
     tx.put(k, Some(v))
 }
 
-pure fn reserve(tx: &mut Work, move (k, _, v): Input) -> Result<(), Error> {
+pure fn reserve(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
     if tx.query(Question::Equal(v))?.iter().any(Option::is_some) {
         return Err(Error::Rejected(Problem::Taken));
     }
@@ -21,8 +21,8 @@ pure fn reserve(tx: &mut Work, move (k, _, v): Input) -> Result<(), Error> {
 
 #[test]
 fn a_name_taken_twice_at_once() {
-    let mut log = [None; 3];
-    let mut main = Name::new(1, empty(), &mut log);
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
     let first = main.preview(reserve, (1, 0, 4)).unwrap();
     assert!(main.log().is_empty());
     assert!(main.land(reserve, (2, 0, 4)).is_ok());
@@ -32,22 +32,22 @@ fn a_name_taken_twice_at_once() {
 
 #[test]
 fn no_caller_is_an_answer() {
-    let mut log = [None; 4];
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
     let mut table = Table::new([Some(1), None, None, None, None, None, None, None]);
     table.calls[5] = Some(0);
-    let mut main = Name::new(1, table, &mut log);
+    let mut main = Name::new(1, table, arena.arena());
     let p = main.preview(crate::examples::move_function, (0, 0, 2)).unwrap();
     assert!(main.land(set, (6, 0, 3)).is_ok());
     let i = main.commit(p).unwrap();
-    assert!(!main.log()[i].unwrap().retried());
+    assert!(!main.log().get(i).unwrap().retried());
     let q = main.preview(crate::examples::move_function, (0, 0, 7)).unwrap();
     assert!(main.land(set, (5, 0, 2)).is_ok());
     let j = main.commit(q).unwrap();
-    assert!(main.log()[j].unwrap().retried());
+    assert!(main.log().get(j).unwrap().retried());
     assert_eq!(main.read().rows()[5], Some(7));
 }
 
-pure fn sort(tx: &mut Work, move _: Input) -> Result<(), Error> {
+pure fn sort(tx: &mut Work<'_>, move _: Input) -> Result<(), Error> {
     let mut rows = tx.range(Question::Interval(0, 4))?;
     rows[..4].sort_unstable();
     for (i, v) in rows[..4].iter().enumerate() { tx.put(i, *v)?; }
@@ -56,8 +56,8 @@ pure fn sort(tx: &mut Work, move _: Input) -> Result<(), Error> {
 
 #[test]
 fn a_list_sorted_while_the_other_adds() {
-    let mut log = [None; 3];
-    let mut main = Name::new(1, empty(), &mut log);
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
     main.land(set, (0, 0, 3)).unwrap();
     let sorted = main.preview(sort, (0, 0, 0)).unwrap();
     main.land(set, (1, 0, 2)).unwrap();
@@ -65,7 +65,7 @@ fn a_list_sorted_while_the_other_adds() {
     assert_eq!(main.read().rows()[..4], [None, None, Some(2), Some(3)]);
 }
 
-pure fn move_folder(tx: &mut Work, move (child, parent, _): Input) -> Result<(), Error> {
+pure fn move_folder(tx: &mut Work<'_>, move (child, parent, _): Input) -> Result<(), Error> {
     let mut at = parent;
     for _ in 0..=8 {
         if at == child { return Err(Error::Rejected(Problem::Cycle)); }
@@ -80,16 +80,14 @@ pure fn move_folder(tx: &mut Work, move (child, parent, _): Input) -> Result<(),
 
 #[test]
 fn moving_a_folder_into_itself_from_two_sides() {
-    let mut log = [None; 3];
-    let mut local = [None; 2];
-    let mut main = Name::new(1, empty(), &mut log);
-    let mut branch = main.branch(2, &mut local);
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
+    let mut branch = main.branch(2);
     branch.land(move_folder, (0, 1, 0)).unwrap();
     let reader = branch.read();
     main.land(set, (4, 0, 3)).unwrap();
     main.land(move_folder, (1, 0, 0)).unwrap();
-    let mut scratch = [None; 2];
-    assert!(matches!(branch.follow(&main, &mut scratch), Err(Error::Rejected(Problem::Cycle))));
+    assert!(matches!(branch.follow(&main), Err(Error::Rejected(Problem::Cycle))));
     let blocked = branch.blocked().unwrap();
     assert_eq!(blocked.transaction, 0);
     assert_eq!(blocked.change, Some((1, 0, 0)));
@@ -99,17 +97,17 @@ fn moving_a_folder_into_itself_from_two_sides() {
     assert_eq!(branch.read().rows()[1], None);
     branch.pin();
     main.land(set, (6, 0, 8)).unwrap();
-    assert_eq!(branch.follow(&main, &mut scratch).unwrap(), 0);
+    assert_eq!(branch.follow(&main).unwrap(), 0);
     assert_eq!(branch.read().rows()[6], None);
 }
 
-pure fn attempt(tx: &mut Work, move input: Input) -> Result<(), Error> {
+pure fn attempt(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
     tx.send((0, 1))?;
     set(mut tx, input)?;
     crate::examples::take(mut tx, (1, 0, 5))
 }
 
-pure fn fallback(tx: &mut Work, move input: Input) -> Result<(), Error> {
+pure fn fallback(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
     match tx.part(attempt, input) {
         Err(Error::Rejected(Problem::Taken)) => tx.put(2, Some(9)),
         Ok(()) => Ok(()),
@@ -119,8 +117,8 @@ pure fn fallback(tx: &mut Work, move input: Input) -> Result<(), Error> {
 
 #[test]
 fn failed_part_keeps_reads_but_discards_mail_and_writes() {
-    let mut log = [None; 6];
-    let mut main = Name::new(1, empty(), &mut log);
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut main = Name::new(1, empty(), arena.arena());
     main.land(set, (1, 0, 3)).unwrap();
     let p = main.preview(fallback, (0, 0, 4)).unwrap();
     assert_eq!(p.read().rows()[0], None);
@@ -143,8 +141,8 @@ fn bank() -> Table {
 fn each_concurrent_history_has_a_serial_witness() {
     for seed in 0..128 {
         let tape = sim::Tape::seeded(seed);
-        let mut log = [None; 16];
-        let mut main = Name::new(1, bank(), &mut log);
+        let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+        let mut main = Name::new(1, bank(), arena.arena());
         let mut model = [10u16; 8];
         let mut pending = [None; 4];
         for round in 0..4 {
@@ -178,13 +176,14 @@ fn each_concurrent_history_has_a_serial_witness() {
 }
 
 #[derive(Clone, Copy)]
-struct Disk {
+struct Disk<'a> {
     root: Option<crate::recovery::Root<Table>>,
-    rows: [crate::examples::Slot; 2],
+    rows: [crate::examples::Slot<'a>; 2],
+    arena: own::Arena<'a>,
 }
 
-impl Disk {
-    fn write(mut self, main: &Name<'_>, limit: usize) -> Result<(), ()> {
+impl<'a> Disk<'a> {
+    fn write(mut self, main: &Name<'a>, limit: usize) -> Result<(), ()> {
         let mut remaining = limit; let mut staged = [None; 2];
         let mut synced = false;
         main.checkpoint(&mut |write| {
@@ -203,16 +202,16 @@ impl Disk {
         })
     }
 
-    fn open(mut self) -> Name<'_> {
-        self.root.unwrap().open(&mut self.rows).unwrap()
+    fn open(self) -> Name<'a> {
+        self.root.unwrap().open(&self.rows, self.arena).unwrap()
     }
 }
 
 #[test]
 fn stop_at_each_write_and_between_delivery_and_ack() {
-    let mut disk = Disk { root: None, rows: [None; 2] };
-    let mut log = [None; 2];
-    let mut main = Name::new(1, bank(), &mut log);
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut disk = Disk { root: None, rows: [None; 2], arena: arena.arena() };
+    let mut main = Name::new(1, bank(), arena.arena());
     disk.write(&main, 2).unwrap();
     main.land(crate::examples::transfer, (0, 1, 7)).unwrap();
     for cut in 0..=3 {
@@ -261,20 +260,20 @@ impl crate::State for Register {
     fn query(self, move _: ()) {}
 }
 
-pure fn publish(tx: &mut crate::Tx<Register,1>, move value: u8) -> Result<(), crate::Error<Register>> {
+pure fn publish(tx: &mut crate::Tx<'_,Register>, move value: u8) -> Result<(), crate::Error<Register>> {
     let stamp = converge::Stamp { tick: u64::from(value), replica: 1 };
     tx.merge((), converge::Latest { stamp, value })
 }
 
 #[test]
 fn blind_joins_pass_and_the_loser_remains_in_history() {
-    let mut log = [None; 3];
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
     let start = converge::Latest { stamp: converge::Stamp { tick: 1, replica: 1 }, value: 1 };
-    let mut main = crate::Name::new(1, Register(Some(start)), &mut log);
+    let mut main = crate::Name::new(1, Register(Some(start)), arena.arena());
     let slow = main.preview(publish, 2).unwrap();
     main.land(publish, 3).unwrap();
     let index = main.commit(slow).unwrap();
-    let record = main.log()[index].unwrap();
+    let record = main.log().get(index).unwrap();
     assert!(!record.retried());
     assert_eq!(record.input(), 2);
     assert_eq!(record.read().0.unwrap().value, 3);
@@ -285,23 +284,20 @@ fn blind_joins_pass_and_the_loser_remains_in_history() {
 
 #[test]
 fn nested_branches_reuse_unchanged_answers() {
-    let mut log = [None; 3];
-    let mut a = [None; 2];
-    let mut b = [None; 2];
-    let mut scratch = [None; 2];
-    let mut root = Name::new(1, empty(), &mut log);
-    let mut parent = root.branch(2, &mut a);
-    let mut child = parent.branch(3, &mut b);
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let mut root = Name::new(1, empty(), arena.arena());
+    let mut parent = root.branch(2);
+    let mut child = parent.branch(3);
     parent.land(set, (0, 0, 1)).unwrap();
     child.land(reserve, (1, 0, 2)).unwrap();
     root.land(set, (7, 0, 5)).unwrap();
-    assert_eq!(parent.follow(&root, &mut scratch).unwrap(), 0);
-    assert_eq!(child.follow(&parent, &mut scratch).unwrap(), 0);
+    assert_eq!(parent.follow(&root).unwrap(), 0);
+    assert_eq!(child.follow(&parent).unwrap(), 0);
     let view = child.read();
     assert_eq!(view.rows()[7], Some(5));
     assert_eq!(view.rows()[0], Some(1));
     assert_eq!(view.rows()[1], Some(2));
-    assert!(child.log()[0].unwrap().changes().eq([(1, Some(2))]));
+    assert!(child.log().get(0).unwrap().changes().eq([(1, Some(2))]));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -311,7 +307,7 @@ type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool, 2>;
 
 pure fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
 
-pure fn rename(tx: &mut crate::Tx<Snapshot<'static>,4>, move (id, owner): (u64,u16))
+pure fn rename(tx: &mut crate::Tx<'_,Snapshot<'static>>, move (id, owner): (u64,u16))
     -> Result<(), crate::Error<Snapshot<'static>>>
 {
     tx.put(id, None)?;
@@ -321,8 +317,8 @@ pure fn rename(tx: &mut crate::Tx<Snapshot<'static>,4>, move (id, owner): (u64,u
 #[test]
 fn overlay_exposes_a_single_final_row_to_the_store() {
     let base = Snapshot::new(&[Item { id: 2, package: Some(4) }], item);
-    let mut rows = [None; 1];
-    let main = crate::Name::new(1, base, &mut rows);
+    let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let main = crate::Name::new(1, base, arena.arena());
     let p = main.preview(rename, (2, 9)).unwrap();
     assert!(p.changes().eq([(2, Some(9))]));
     assert!(p.read().visible().eq([(2, 9)]));
