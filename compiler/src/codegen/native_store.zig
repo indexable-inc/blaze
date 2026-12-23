@@ -33,7 +33,27 @@ pub const Frame = struct {
     }
 };
 
+/// Capture before relocation so moving a callee does not change its callers.
+pub const Inventory = struct {
+    pub const Function = struct { digest: S, name: S = "", size_bytes: u64 };
+    a: A,
+    functions: []Function = &.{},
+
+    fn collect(inv: *Inventory, results: anytype) A.Error!void {
+        inv.functions = try inv.a.alloc(Function, results.len);
+        for (results, inv.functions) |*result, *row| {
+            // Both backends have already checked every frame.
+            const code = result.save(result.frame catch unreachable);
+            const bytes = if (@hasField(@TypeOf(code), "words")) std.mem.sliceAsBytes(code.words) else code.bytes;
+            var hash = Hash.init(.{});
+            add(&hash, code);
+            row.* = .{ .digest = try inv.a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)), .size_bytes = bytes.len };
+        }
+    }
+};
+
 pub const Store = struct {
+    inventory: ?*Inventory = null,
     pack: pack.Store,
     pub fn open(a: A, io: Io, home: S, options: Options, target: @import("executable.zig").Target, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module) !Store {
         return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, null) };
@@ -68,6 +88,7 @@ pub const Store = struct {
 
     /// After all checks and before addresses are written into the patches.
     pub fn capture(s: *Store, results: anytype) A.Error!void {
+        if (s.inventory) |inv| try inv.collect(results);
         return s.pack.publish(results, saveCode);
     }
 

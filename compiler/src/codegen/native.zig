@@ -15,17 +15,23 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, in
 }
 
 pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
+    return measured(a, io, home, target, input, hits, options, null);
+}
+
+pub const Inventory = saved.Inventory;
+
+pub fn measured(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, inventory: ?*Inventory) !Image {
     hits.* = 0;
     const dir = home orelse return emit(a, target, input, options.goal);
     var session: Session = .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options };
-    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits });
+    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits, .inventory = inventory });
 }
 
 pub fn emit(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal) !Image {
     return generate(a, target, input, goal, null);
 }
 
-const Cache = struct { session: *Session, hits: *usize };
+const Cache = struct { session: *Session, hits: *usize, inventory: ?*Inventory };
 
 fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal, cache: ?Cache) !Image {
     defer @import("regalloc_check.zig").reportTime();
@@ -39,6 +45,7 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
     const store = if (saved_store) |*s| s else null;
+    if (cache) |c| saved_store.?.inventory = c.inventory;
     timer.lap("native open");
     defer timer.report("native generate");
     defer if (cache) |c| {
@@ -92,6 +99,7 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         first: bool = true,
         hits: usize,
     };
+    var previous: ?[]const Inventory.Function = null;
     for ([_]Case{
         .{ .hits = 0 },
         .{ .hits = 1, .first = false, .name = "other" },
@@ -123,7 +131,15 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         const view = try inlineSingle(a, &m);
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
-        const actual = (try compile(a, t.io, home, .aarch64_macos, &m, &hits)).aarch64_macos;
+        var inv: Inventory = .{ .a = a };
+        const actual = (try measured(a, t.io, home, .aarch64_macos, &m, &hits, .{ .name = "module" }, &inv)).aarch64_macos;
+        if (case.first and !case.hint and !case.cold) {
+            if (previous) |before| {
+                try t.expect(!std.mem.eql(u8, before[0].digest, inv.functions[0].digest));
+                try t.expectEqualStrings(before[1].digest, inv.functions[1].digest);
+            }
+            previous = inv.functions;
+        }
         try t.expectEqual(case.hits, hits);
         try t.expectEqualStrings(case.name, m.functions.items[id].name);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
