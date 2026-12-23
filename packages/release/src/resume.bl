@@ -4,25 +4,25 @@
 //! leaves the same range pending. Only verified() may feed the store.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Request {
-    Offline,
-    Range { digest: crate::Digest, offset: usize, remaining: usize },
-    Ready,
+pub type Request {
+    Offline |
+    Range(digest: crate::Digest, offset: usize, remaining: usize) |
+    Ready
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    InvalidLength,
-    WrongRange,
-    WrongDigest,
+pub type Error {
+    InvalidLength |
+    WrongRange |
+    WrongDigest
 }
 
-sealed struct Download<'a> {
+sealed type Download<'a>(
     digest: crate::Digest,
     bytes: &'a mut [u8],
     received: usize,
     corrupt: bool,
-}
+)
 
 impl<'a> Download<'a> {
     /// The caller bounds the size before allocating. The size and digest

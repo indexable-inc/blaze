@@ -2,36 +2,36 @@
 //! Route verified store completions by job. A cancelled job may reply
 //! late. Its cancellation includes the transfer but keeps partial bytes.
 
-sealed struct Import {
+sealed type Import(
     table: crate::Digest,
     ready: bool,
-}
+)
 
 #[derive(Clone, Copy)]
-pub struct Function {
+pub type Function(
     pub source: crate::Digest,
     /// Computed locally from definition, compiler, machine and options.
     pub input: crate::Digest,
+)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Permission {
+    Attested(crate::trust::Verified) |
+    Explicit(input: crate::Digest, output: crate::Digest)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Permission {
-    Attested(crate::trust::Verified),
-    Explicit { input: crate::Digest, output: crate::Digest },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    FetchSignatures(crate::Digest),
-    FetchSource(crate::Digest),
-    FetchNative { output: crate::Digest, delay_ms: u32 },
-    Build { source: crate::Digest, input: crate::Digest },
+pub type Action {
+    FetchSignatures(crate::Digest) |
+    FetchSource(crate::Digest) |
+    FetchNative(output: crate::Digest, delay_ms: u32) |
+    Build(source: crate::Digest, input: crate::Digest) |
     /// Cancel the other job, including any timer and in-flight transfer.
-    Ready { output: crate::Digest, assumption: Option<Permission> },
-    Failed,
-    Reproduced,
-    Alarm { expected: crate::Digest, actual: crate::Digest },
-    Wait,
+    Ready(output: crate::Digest, assumption: Option<Permission>) |
+    Failed |
+    Reproduced |
+    Alarm(expected: crate::Digest, actual: crate::Digest) |
+    Wait
 }
 
 impl Import {
@@ -77,30 +77,30 @@ impl Import {
 }
 
 #[derive(Clone, Copy)]
-pub enum Event {
-    DelayElapsed,
-    NativeReady(crate::Digest),
-    NativeFailed,
-    Built(crate::Digest),
-    BuildFailed,
-    Idle,
-    AuditBuilt(crate::Digest),
-    AuditFailed,
+pub type Event {
+    DelayElapsed |
+    NativeReady(crate::Digest) |
+    NativeFailed |
+    Built(crate::Digest) |
+    BuildFailed |
+    Idle |
+    AuditBuilt(crate::Digest) |
+    AuditFailed
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Local { Delayed, Running, Failed }
+type Local { Delayed | Running | Failed }
 
 #[derive(Clone, Copy)]
-enum Audit { None, Pending(crate::Digest), Running(crate::Digest) }
+type Audit { None | Pending(crate::Digest) | Running(crate::Digest) }
 
-sealed struct Race {
+sealed type Race(
     function: Function,
     remote: Option<(crate::Digest, Permission)>,
     local: Local,
     audit: Audit,
     done: bool,
-}
+)
 
 impl Race {
     fn build(self) -> Action {

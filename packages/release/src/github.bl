@@ -4,13 +4,13 @@
 type Cursor<'a> = blaze_tls::x509::DerCursor<'a>;
 type Error = crate::trust::Error;
 
-pub struct Policy<'a> {
+pub type Policy<'a>(
     pub issuer: &'a [u8],
     pub repository: &'a str,
     pub workflow: &'a str,
     pub commit: &'a str,
     pub reference: &'a str,
-}
+)
 
 fn identity(tbs: &[u8], policy: &Policy<'_>) -> Result<bool, blaze_tls::X509Error> {
     let (mut cert, _) = Cursor::new(tbs).read_sequence()?;
@@ -52,10 +52,10 @@ fn identity(tbs: &[u8], policy: &Policy<'_>) -> Result<bool, blaze_tls::X509Erro
     Ok(claims == 63)
 }
 
-sealed struct Snapshot {
+sealed type Snapshot(
     root: crate::Digest,
     signer: crate::Digest,
-}
+)
 
 impl Policy<'_> {
     /// A decoded DSSE envelope for the release root. For historical

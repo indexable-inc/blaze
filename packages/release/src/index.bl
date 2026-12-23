@@ -15,12 +15,12 @@ pub fn machine(root: &crate::Digest, bytes: &[u8], target: &str)
 }
 
 #[derive(Clone, Copy)]
-pub struct Index {
+pub type Index(
     pub signatures: crate::Digest,
     pub definitions: crate::Digest,
     pub native: crate::Digest,
     pub programs: crate::Digest,
-}
+)
 
 impl Index {
     pub fn open(id: &crate::Digest, bytes: &[u8]) -> Result<Self, blaze_store::Error> {

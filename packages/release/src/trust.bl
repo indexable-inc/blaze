@@ -4,28 +4,28 @@
 //! Our cryptography packages have not been independently reviewed.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Verified {
+pub type Verified(
     pub(crate) input: crate::Digest,
     pub(crate) output: crate::Digest,
     pub(crate) signer: crate::Digest,
-}
+)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    TooLarge,
-    Signature,
-    Certificate,
-    Statement,
-    Workflow,
-    Subject,
+pub type Error {
+    TooLarge |
+    Signature |
+    Certificate |
+    Statement |
+    Workflow |
+    Subject
 }
 
 /// The trusted policy names the repository URL and workflow path exactly.
-pub struct Pin<'a> {
+pub type Pin<'a>(
     pub key: &'a [u8; 65],
     pub repository: &'a str,
     pub workflow: &'a str,
-}
+)
 
 // DSSE pre-authentication encoding. Fix the media type in the signed
 // message so a signature for any other payload type cannot be replayed.
