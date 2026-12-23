@@ -55,9 +55,9 @@ const Run = struct {
         var s = try rustSession.init(mem, &.{});
         const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = edition, .cfg = .{ .flags = &.{"test"} } });
-        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition, @splat(7), visitor);
+        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition, @splat(7), request, visitor);
     }
-    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition, key: reuse.Key, comptime visitor: anytype) !Run {
+    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition, key: reuse.Key, request: ?world.fact.Request, comptime visitor: anytype) !Run {
         const c = roots[roots.len - 1].crate;
         // What a harness would run.
         const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
@@ -65,8 +65,6 @@ const Run = struct {
         @constCast(c).tests = tests;
         var db = try s.queries(1);
         var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read, .request = request };
-        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
-        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
         var past: reuse.Past = .{ .key = key, .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
         const found = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
@@ -1205,7 +1203,7 @@ const Project = struct {
         }
         var roots: [3]check.Root = undefined;
         for (&roots) |*root| root.* = .{ .crate = (try plan.next(s, read)).? };
-        return Run.finish(a, mem, s, &roots, before, .blaze, keys[1] ++ keys[2], null);
+        return Run.finish(a, mem, s, &roots, before, .blaze, keys[1] ++ keys[2], null, null);
     }
 };
 
