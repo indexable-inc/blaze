@@ -422,6 +422,8 @@ const Comparison = struct {
             .load16,
             .load32,
             .load64,
+            .load128,
+            .store128,
             .store8,
             .store16,
             .store32,

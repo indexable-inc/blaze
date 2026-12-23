@@ -56,7 +56,7 @@ fn temporary(c: *C) !V {
 pub fn copy(c: *C, dest: V, src: V, size: u64) !void {
     const whole: u32 = @intCast(size & ~@as(u64, 15));
     var i: u32 = 0;
-    while (i < whole) : (i += 16) _ = try c.b.vector(.vload128, try at(c, src, i), ssa.NONE, try at(c, dest, i));
+    while (i < whole) : (i += 16) try c.b.store128(dest, try c.b.load128(.u8x16, src, i), i);
     if (whole != size) try @import("arrays.zig").copyBytes(c, try at(c, dest, whole), try at(c, src, whole), size - whole);
 }
 
@@ -81,14 +81,14 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     };
     if (args.len != arity) return error.CallArity;
     if (op.kind == .splat) {
-        const v = try repeated(c, try floats.bits(b, try c.operand(args[0]), .u64), op.lane);
+        const v = try b.v128(.vsplat64, try repeated(c, try floats.bits(b, try c.operand(args[0]), .u64), op.lane), ssa.NONE);
         const base = try dest.address(c);
         var i: u32 = 0;
-        while (i < op.size) : (i += 16) _ = try b.vector(.vsplat64, v, ssa.NONE, try at(c, base, i));
+        while (i < op.size) : (i += 16) try b.store128(base, v, i);
         return;
     }
     const x = try address(c, args[0]);
-    if (op.kind == .direct and !op.kind.direct.vectorResult()) return dest.put(c, try b.vector(op.kind.direct, x, ssa.NONE, ssa.NONE));
+    if (op.kind == .direct and !op.kind.direct.vectorResult()) return dest.put(c, try b.v128(op.kind.direct, try b.load128(.u8x16, x, 0), ssa.NONE));
     if (op.kind == .sqrt) {
         const base = try dest.address(c);
         // A root rounded to a single and then to a half is the root rounded once.
@@ -124,9 +124,9 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
                     try b.store64(base, try b.load64(sum, 0), i);
                     break;
                 }
-                _ = try b.vector(.vload128, try at(c, z, i), ssa.NONE, sum);
+                try b.store128(sum, try b.load128(.f64x2, z, i), 0);
                 _ = try b.vector(.vmla_f64x2, try at(c, x, i), try at(c, y, i), sum);
-                _ = try b.vector(.vload128, sum, ssa.NONE, try at(c, base, i));
+                try b.store128(base, try b.load128(.f64x2, sum, 0), i);
             }
         },
         .shuffle => |len| return shuffle(c, op, len, base, x, y, try .of(c.pool orelse return error.GapConstantPool, args[2], op.size / op.lane, 2 * len)),
@@ -134,29 +134,23 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
         .direct => |d| {
             var i: u32 = 0;
             while (i < op.size) : (i += 16) {
-                const lhs = try at(c, x, i);
-                const rhs = try at(c, y, i);
-                const out = try at(c, base, i);
-                if (d.packet()) |t| {
-                    const left = try b.load128(t, lhs);
-                    const right = try b.load128(t, rhs);
-                    _ = try b.vector(.vstore128, try b.binary128(d, left, right), out, ssa.NONE);
-                } else _ = try b.vector(d, lhs, rhs, out);
+                const t = d.valueType();
+                const left = try b.load128(t, x, i);
+                try b.store128(base, try b.v128(d, left, if (d.binary()) try b.load128(t, y, i) else ssa.NONE), i);
             }
         },
         .compare => |k| {
-            const flip = if (k.bias) try b.vector(.vsplat64, try repeated(c, try b.constU64(@as(u64, 1) << @intCast(8 * op.lane - 1)), op.lane), ssa.NONE, try temporary(c)) else ssa.NONE;
-            const ones = if (k.invert) try b.vector(.vsplat64, try b.constU64(std.math.maxInt(u64)), ssa.NONE, try temporary(c)) else ssa.NONE;
+            const flip = if (k.bias) try b.v128(.vsplat64, try repeated(c, try b.constU64(@as(u64, 1) << @intCast(8 * op.lane - 1)), op.lane), ssa.NONE) else ssa.NONE;
+            const ones = if (k.invert) try b.v128(.vsplat64, try b.constU64(std.math.maxInt(u64)), ssa.NONE) else ssa.NONE;
             var i: u32 = 0;
             while (i < op.size) : (i += 16) {
-                var in = [2]V{ try at(c, if (k.swap) y else x, i), try at(c, if (k.swap) x else y, i) };
+                const t = k.op.valueType();
+                var in = [2]V{ try b.load128(t, if (k.swap) y else x, i), try b.load128(t, if (k.swap) x else y, i) };
                 if (k.bias) for (&in) |*v| {
-                    v.* = try b.vector(.vxor128, v.*, flip, try temporary(c));
+                    v.* = try b.v128(.vxor128, v.*, flip);
                 };
-                const out = try at(c, base, i);
-                if (!k.invert) {
-                    _ = try b.vector(k.op, in[0], in[1], out);
-                } else _ = try b.vector(.vxor128, try b.vector(k.op, in[0], in[1], try temporary(c)), ones, out);
+                const found = try b.v128(k.op, in[0], in[1]);
+                try b.store128(base, if (k.invert) try b.v128(.vxor128, found, ones) else found, i);
             }
         },
     }
@@ -183,7 +177,9 @@ fn interleave(op: Op, len: u32, idx: lanes.Indices) ?struct { op: VectorOp, x: b
 fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !void {
     const b = c.b;
     if (interleave(op, len, idx)) |z| {
-        _ = try b.vector(z.op, if (z.x) x else y, if (z.y) x else y, dest);
+        const t = z.op.valueType();
+        const first = try b.load128(t, if (z.x) x else y, 0);
+        try b.store128(dest, try b.v128(z.op, first, try b.load128(t, if (z.y) x else y, 0)), 0);
         return;
     }
     const count = op.size / op.lane;

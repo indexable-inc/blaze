@@ -156,7 +156,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
             const ty = tys[i];
             defer if (!release and ops[i] == .const_u64) scalar.shareConst(i, ty, &dev_consts);
             switch (op) {
-                .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .trap, .jump, .unwind, .ret => try stores.flush(),
+                .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .trap, .jump, .unwind, .ret => try stores.flush(),
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => {
                     try stores.flush();
                     stores.clear();
@@ -191,6 +191,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .v128 => {
                     lhss[i] = canonical[lhss[i]];
                     rhss[i] = canonical[rhss[i]];
+                    if (scalar.vector(i)) continue;
                     if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
                 },
                 .copy => scalar.copy(i),
@@ -231,8 +232,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
                 inline .select, .gep => |o| try scalar.ternary(i, o, ty),
-                .load8, .load16, .load32, .load64 => scalar.address(i, &rhss[i]),
-                .store8, .store16, .store32, .store64 => {
+                .load8, .load16, .load32, .load64, .load128 => scalar.address(i, &rhss[i]),
+                .store8, .store16, .store32, .store64, .store128 => {
                     scalar.address(i, &auxs[i]);
                     rhss[i] = canonical[rhss[i]];
                 },

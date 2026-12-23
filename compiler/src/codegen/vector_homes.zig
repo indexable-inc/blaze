@@ -1,0 +1,543 @@
+//! Vector values on the way to machine code. The scalar allocator gives out words, so every vector gets a
+//! home of 16 bytes on the stack, and each operation on values becomes one on homes. `registers` then
+//! puts the homes that only vector operations touch in vector registers, over the whole function.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../ir/ssa/mod.zig");
+const Bits = @import("../l1_frontier.zig").DenseBitset;
+const Function = ssa.Function;
+const Id = ssa.ValueId;
+const NONE = ssa.NONE;
+
+const Builder = struct {
+    a: Allocator,
+    source: *const Function,
+    out: Function,
+    /// From the values of the source, and from those that `fresh` made, to the values of `out`.
+    map: std.ArrayList(Id) = .empty,
+
+    fn emit(b: *Builder, x: ssa.Inst) !void {
+        try b.out.insts.append(b.a, x);
+    }
+
+    /// Emits a value of our own. Its name is one that operands may use before the final numbering.
+    fn fresh(b: *Builder, x: ssa.Inst) !Id {
+        try b.map.append(b.a, @intCast(b.out.insts.len));
+        try b.emit(x);
+        return @intCast(b.map.items.len - 1);
+    }
+
+    fn vector(b: *Builder, op: ssa.VectorOp, ty: ssa.IrType, args: []const Id) !void {
+        const start: u32 = @intCast(b.out.call_args.items.len);
+        try b.out.call_args.appendSlice(b.a, args);
+        try b.emit(.{ .op = .vector, .ty = ty, .lhs = start, .rhs = @intCast(args.len), .aux = op.encode() });
+    }
+
+    fn home(b: *Builder, id: Id) !void {
+        b.map.items[id] = @intCast(b.out.insts.len);
+        try b.emit(slot);
+    }
+
+    fn address(b: *Builder, base: Id, offset: u32) !Id {
+        if (offset == 0) return base;
+        const by = try b.fresh(ssa.Inst.makeConst(.u64, offset));
+        return b.fresh(.{ .op = .add, .ty = .ptr, .lhs = base, .rhs = by });
+    }
+
+    const slot: ssa.Inst = .{ .op = .stack_alloc, .ty = .ptr, .lhs = 16, .rhs = 16 };
+};
+
+/// A home preserves all lanes across calls and freezes a load even if its source is overwritten.
+pub fn lower(a: Allocator, source: *const Function) !?Function {
+    const ops = source.insts.items(.op);
+    const tys = source.insts.items(.ty);
+    var count: usize = 0;
+    for (tys, ops) |t, op| count += @intFromBool(t.isVector() or op == .store128 or op == .v128);
+    if (count == 0) return null;
+    if (source.insts.len + 8 * count >= NONE or source.call_args.items.len + 4 * count >= NONE) return error.UnsupportedOp;
+    @import("../ir/opt/validate.zig").validateFunc(a, source, null) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.UnsupportedOp,
+    };
+    var b: Builder = .{ .a = a, .source = source, .out = source.emptyBody() };
+    errdefer b.out.deinit(a);
+    defer b.map.deinit(a);
+    const out = &b.out;
+    try out.blocks.appendSlice(a, source.blocks.items);
+    try out.block_preds.appendSlice(a, source.block_preds.items);
+    try out.phi_incomings.appendSlice(a, source.phi_incomings.items);
+    try b.map.resize(a, source.insts.len);
+    try out.insts.ensureTotalCapacity(a, source.insts.len + 4 * count);
+
+    // Every edge writes the phi's second home, and the block copies it when all its phis are there.
+    // So a phi may read another phi of its block, and an edge needs no block of its own.
+    const incoming = try a.alloc(Id, source.insts.len);
+    defer a.free(incoming);
+    var phis = false;
+    var i: u32 = 0;
+    while (i < source.insts.len) : (i += 1) if (ops[i] == .phi and tys[i].isVector()) {
+        phis = true;
+        break;
+    };
+
+    for (source.blocks.items, out.blocks.items, 0..) |block, *to, n| {
+        to.inst_start = @intCast(out.insts.len);
+        var moves: u32 = block.inst_end - 1;
+        const last = ops[moves];
+        if (last == .unwind or (last == .branch and moves - 1 == source.insts.items(.lhs)[moves] and ops[moves - 1].isCompare())) moves -= 1;
+        const body = for (block.inst_start + 1..block.inst_end) |k| {
+            if (ops[k] != (if (n == 0) ssa.Op.param else ssa.Op.phi)) break k;
+        } else unreachable; // A terminator is neither.
+        for (block.inst_start..block.inst_end) |at| {
+            const id: Id = @intCast(at);
+            var x = source.insts.get(at);
+            if (phis and at == body) {
+                if (n == 0) for (ops, tys, 0..) |op, t, p| if (op == .phi and t.isVector()) {
+                    try b.home(@intCast(p));
+                    incoming[p] = try b.fresh(Builder.slot);
+                };
+                for (block.inst_start + 1..body) |p| {
+                    if (ops[p] == .phi and tys[p].isVector()) try b.vector(.vload128, .void, &.{ incoming[p], @intCast(p) });
+                }
+            }
+            if (phis and at == moves) {
+                const targets: [2]u32 = switch (last) {
+                    .jump, .unwind => .{ source.insts.items(.aux)[block.inst_end - 1], NONE },
+                    .branch => .{ source.insts.items(.rhs)[block.inst_end - 1], source.insts.items(.aux)[block.inst_end - 1] },
+                    else => .{ NONE, NONE },
+                };
+                for (targets, 0..) |target, k| {
+                    if (target == NONE or (k == 1 and target == targets[0])) continue;
+                    var p = source.blocks.items[target].inst_start + 1;
+                    while (ops[p] == .phi) : (p += 1) {
+                        if (!tys[p].isVector()) continue;
+                        for (source.phiArgsOf(p)) |inc| if (inc.block == n) {
+                            try b.vector(.vload128, .void, &.{ inc.value, incoming[p] });
+                            break;
+                        };
+                    }
+                }
+            }
+            if (x.op == .phi and x.ty.isVector()) continue;
+            if (x.op == .store128) {
+                try b.vector(.vstore128, .void, &.{ x.rhs, try b.address(x.lhs, x.aux) });
+                continue;
+            }
+            if (x.op == .v128) {
+                const op = ssa.VectorOp.decode(x.aux) orelse return error.UnsupportedOp;
+                if (x.ty.isVector()) try b.home(id);
+                var args: [3]Id = .{ x.lhs, x.rhs, NONE };
+                const inputs = op.arity() - @intFromBool(op.vectorResult());
+                if (op.vectorResult()) args[inputs] = id else b.map.items[id] = @intCast(out.insts.len);
+                try b.vector(op, op.resultType(), args[0..op.arity()]);
+                continue;
+            }
+            if (x.ty.isVector()) {
+                const from = switch (x.op) {
+                    .load128 => try b.address(x.lhs, x.rhs),
+                    .copy => x.lhs,
+                    else => return error.UnsupportedOp,
+                };
+                try b.home(id);
+                try b.vector(.vload128, .void, &.{ from, id });
+                continue;
+            }
+            if (x.op.operands() == .arguments or x.op.operands() == .indirect) {
+                const start: u32 = @intCast(out.call_args.items.len);
+                try out.call_args.appendSlice(a, source.callArgsOf(id));
+                x.lhs = start;
+            }
+            b.map.items[id] = @intCast(out.insts.len);
+            try b.emit(x);
+        }
+        to.inst_end = @intCast(out.insts.len);
+    }
+    @import("../ir/opt/remap.zig").values(out, b.map.items);
+    return b.out;
+}
+
+pub const first_register = 16;
+const pool = 16;
+
+/// How an instruction uses its operand `j`, where that is a vector in memory that may be a register too.
+const Access = enum { none, read, write, update };
+
+fn access(op: ssa.VectorOp, j: usize, count: usize) Access {
+    if (op == .cas128) return .none;
+    if (op.vectorResult() and j + 1 == count) return if (op == .vmla_u32x4 or op == .vmla_f64x2) .update else .write;
+    if (op == .vstore128 and j == 1) return .write;
+    return if (op.scalarInput(j)) .none else .read;
+}
+
+/// Positions of a home that hold its value: an instruction reads at `2 * i` and writes at `2 * i + 1`.
+const Span = struct { from: u32, to: u32, next: u32 };
+
+const Home = struct {
+    slot: Id,
+    uses: u32 = 0,
+    block: u32 = NONE,
+    global: bool = false,
+    written: bool = false,
+    spans: u32 = NONE,
+    length: u32 = 0,
+    weight: u64 = 0,
+    /// The home that a copy joined this one to, or itself.
+    parent: u32,
+    register: u5 = 0,
+};
+
+const Copy = struct { from: u32, to: u32, weight: u64 };
+
+const State = struct {
+    a: Allocator,
+    f: *const Function,
+    homes: std.ArrayList(Home) = .empty,
+    spans: std.ArrayList(Span) = .empty,
+    copies: std.ArrayList(Copy) = .empty,
+
+    fn root(s: *State, k: u32) u32 {
+        var at = k;
+        while (s.homes.items[at].parent != at) {
+            const up = s.homes.items[at].parent;
+            s.homes.items[at].parent = s.homes.items[up].parent;
+            at = up;
+        }
+        return at;
+    }
+
+    fn add(s: *State, k: u32, from: u32, to: u32) !void {
+        const h = &s.homes.items[k];
+        try s.spans.append(s.a, .{ .from = from, .to = to, .next = h.spans });
+        h.spans = @intCast(s.spans.items.len - 1);
+        h.length += to - from + 1;
+    }
+};
+
+fn fill(line: []usize, from: u32, to: u32) void {
+    var at = from;
+    while (at <= to) {
+        const end = @min(to, at | 63);
+        line[at / 64] |= mask(at, end);
+        at = end + 1;
+    }
+}
+
+fn free(line: []const usize, from: u32, to: u32) bool {
+    var at = from;
+    while (at <= to) {
+        const end = @min(to, at | 63);
+        if (line[at / 64] & mask(at, end) != 0) return false;
+        at = end + 1;
+    }
+    return true;
+}
+
+fn mask(from: u32, to: u32) usize {
+    return (~@as(usize, 0) >> @intCast(63 - (to - from))) << @intCast(from & 63);
+}
+
+/// The vector register of each home, or 0 where it stays in memory. A home qualifies when nothing but vector
+/// operations uses its address. Two homes share a register when no instruction needs both, and a copy
+/// between two such homes joins them, so a value that goes round a loop stays where it is.
+pub fn registers(scratch: Allocator, f: *const Function, counts: []const u32) ![]const u5 {
+    const ops = f.insts.items(.op);
+    const aux = f.insts.items(.aux);
+    if (std.mem.findScalar(ssa.Op, ops, .vector) == null) return &.{};
+    var s: State = .{ .a = scratch, .f = f };
+    const index = try scratch.alloc(u32, ops.len);
+    @memset(index, NONE);
+    for (f.blocks.items, 0..) |block, n| for (block.inst_start..block.inst_end) |i| {
+        if (ops[i] == .syscall and ssa.VectorOp.decode(aux[i]) != null) return &.{};
+        if (ops[i] != .vector) continue;
+        const op = ssa.VectorOp.decode(aux[i]) orelse return &.{};
+        const args = f.callArgsOf(@intCast(i));
+        if (args.len != op.arity()) return &.{};
+        for (args, 0..) |v, j| {
+            const how = access(op, j, args.len);
+            if (how == .none or ops[v] != .stack_alloc or f.insts.items(.lhs)[v] != 16) continue;
+            if (index[v] == NONE) {
+                index[v] = @intCast(s.homes.items.len);
+                try s.homes.append(scratch, .{ .slot = v, .parent = index[v], .block = @intCast(n), .global = how != .write });
+            }
+            const h = &s.homes.items[index[v]];
+            h.global = h.global or h.block != n;
+            h.written = h.written or how != .read;
+            h.uses += 1;
+        }
+    };
+    const homes = s.homes.items;
+    var globals: u32 = 0;
+    // A home with another use is no candidate. The others that live across blocks get a bit each.
+    const bit = try scratch.alloc(u32, homes.len);
+    var candidates = false;
+    for (homes, bit) |*h, *k| {
+        k.* = NONE;
+        if (counts[h.slot] != h.uses or !h.written) {
+            index[h.slot] = NONE;
+            continue;
+        }
+        candidates = true;
+        if (!h.global) continue;
+        k.* = globals;
+        globals += 1;
+    }
+    if (!candidates) return &.{};
+    const blocks = f.blocks.items;
+    const live_in = try scratch.alloc(Bits, blocks.len);
+    const live_out = try scratch.alloc(Bits, blocks.len);
+    const bounded = @as(u64, globals) * blocks.len <= 1 << 24;
+    if (!bounded) for (homes, bit) |h, *k| if (k.* != NONE) {
+        index[h.slot] = NONE;
+        k.* = NONE;
+    };
+    if (bounded and globals != 0) {
+        try liveness(&s, index, bit, globals, live_in, live_out);
+        // A path that reads it before any write finds what the frame held, not what a register did.
+        for (homes, bit) |h, k| if (k != NONE and live_in[0].get(k)) {
+            index[h.slot] = NONE;
+        };
+    }
+
+    const depth = try scratch.alloc(u32, blocks.len);
+    try @import("../ir/opt/dom.zig").loopDepths(scratch, f, try scratch.alloc(ssa.BlockId, blocks.len), depth);
+    const words = 2 * ops.len / 64 + 1;
+    const lines = try scratch.alloc(usize, pool * words);
+    @memset(lines, 0);
+    // The position up to which a home is needed, while a block is read from its end.
+    const until = try scratch.alloc(u32, homes.len);
+    @memset(until, NONE);
+    for (blocks, 0..) |block, n| {
+        const weight = @as(u64, 1) << @intCast(3 * @min(depth[n], 12));
+        if (bounded and globals != 0) for (homes, bit, until) |h, k, *u| {
+            if (k != NONE and index[h.slot] != NONE and live_out[n].get(k)) u.* = 2 * block.inst_end - 1;
+        };
+        var i = block.inst_end;
+        while (i > block.inst_start) {
+            i -= 1;
+            switch (ops[i]) {
+                .call, .call_indirect, .syscall, .thread_addr => for (0..pool) |r| fill(lines[r * words ..][0..words], 2 * i + 1, 2 * i + 1),
+                .vector => {
+                    const op = ssa.VectorOp.decode(aux[i]).?;
+                    const args = f.callArgsOf(i);
+                    for (args, 0..) |v, j| {
+                        const k = index[v];
+                        const how = access(op, j, args.len);
+                        if (k == NONE or how == .none or how == .read) continue;
+                        homes[k].weight += weight;
+                        try s.add(k, 2 * i + 1, if (until[k] == NONE) 2 * i + 1 else until[k]);
+                        until[k] = NONE;
+                    }
+                    for (args, 0..) |v, j| {
+                        const k = index[v];
+                        const how = access(op, j, args.len);
+                        if (k == NONE or how == .none or how == .write) continue;
+                        homes[k].weight += weight;
+                        if (until[k] == NONE) until[k] = 2 * i;
+                    }
+                    if ((op == .vload128 or op == .vstore128) and index[args[0]] != NONE and index[args[1]] != NONE)
+                        try s.copies.append(scratch, .{ .from = index[args[0]], .to = index[args[1]], .weight = weight });
+                },
+                else => {},
+            }
+        }
+        // What is still needed came in with the block.
+        if (bounded and globals != 0) for (bit, until, 0..) |k, *u, h| {
+            if (k == NONE or u.* == NONE) continue;
+            try s.add(@intCast(h), 2 * block.inst_start, u.*);
+            u.* = NONE;
+        };
+    }
+    try join(&s, words);
+    const regs = try scratch.alloc(u5, ops.len);
+    @memset(regs, 0);
+    colour(&s, lines, words, index);
+    for (homes) |h| if (index[h.slot] != NONE) {
+        regs[h.slot] = homes[s.root(index[h.slot])].register;
+    };
+    return regs;
+}
+
+fn liveness(s: *State, index: []const u32, bit: []const u32, count: u32, live_in: []Bits, live_out: []Bits) !void {
+    const f = s.f;
+    const blocks = f.blocks.items;
+    const defined = try s.a.alloc(Bits, blocks.len);
+    for (live_in, live_out, defined) |*in, *out, *def| {
+        in.* = try Bits.init(s.a, count);
+        out.* = try Bits.init(s.a, count);
+        def.* = try Bits.init(s.a, count);
+    }
+    for (blocks, 0..) |block, n| for (block.inst_start..block.inst_end) |i| {
+        if (f.insts.items(.op)[i] != .vector) continue;
+        const op = ssa.VectorOp.decode(f.insts.items(.aux)[i]).?;
+        const args = f.callArgsOf(@intCast(i));
+        for ([_]bool{ false, true }) |writes| for (args, 0..) |v, j| {
+            if (index[v] == NONE or bit[index[v]] == NONE) continue;
+            const k = bit[index[v]];
+            switch (access(op, j, args.len)) {
+                .none => {},
+                .read, .update => if (!writes and !defined[n].get(k)) live_in[n].set(k),
+                .write => if (writes and !live_in[n].get(k)) defined[n].set(k),
+            }
+        };
+    };
+    // Each home's reads walk back to its writes, so a block is entered at most once for a home.
+    var work: std.ArrayList(u32) = .empty;
+    for (0..count) |k| {
+        for (blocks, 0..) |_, n| if (live_in[n].get(k)) try work.append(s.a, @intCast(n));
+        while (work.pop()) |n| for (f.predsOf(n)) |p| {
+            live_out[p].set(k);
+            if (live_in[p].get(k) or defined[p].get(k)) continue;
+            live_in[p].set(k);
+            try work.append(s.a, p);
+        };
+    }
+}
+
+/// Joins the two homes of a copy, the most frequent copy first, where the joined home never holds two values.
+fn join(s: *State, words: usize) !void {
+    if (s.copies.items.len == 0) return;
+    std.mem.sortUnstable(Copy, s.copies.items, {}, struct {
+        fn before(_: void, x: Copy, y: Copy) bool {
+            return if (x.weight != y.weight) x.weight > y.weight else if (x.to != y.to) x.to < y.to else x.from < y.from;
+        }
+    }.before);
+    const line = try s.a.alloc(usize, words);
+    @memset(line, 0);
+    // Bounds the work for a function with very long joined homes.
+    var fuel: u64 = 1 << 24;
+    for (s.copies.items) |copy| {
+        const x = s.root(copy.from);
+        const y = s.root(copy.to);
+        if (x == y) continue;
+        const cost = (s.homes.items[x].length + s.homes.items[y].length) / 32 + 8;
+        if (cost > fuel) return;
+        fuel -= cost;
+        var last: u32 = NONE;
+        var at = s.homes.items[x].spans;
+        while (at != NONE) : (at = s.spans.items[at].next) {
+            fill(line, s.spans.items[at].from, s.spans.items[at].to);
+            last = at;
+        }
+        at = s.homes.items[y].spans;
+        const apart = while (at != NONE) : (at = s.spans.items[at].next) {
+            if (!free(line, s.spans.items[at].from, s.spans.items[at].to)) break false;
+        } else true;
+        at = s.homes.items[x].spans;
+        while (at != NONE) : (at = s.spans.items[at].next) {
+            const span = s.spans.items[at];
+            @memset(line[span.from / 64 .. span.to / 64 + 1], 0);
+        }
+        if (!apart or last == NONE) continue;
+        s.spans.items[last].next = s.homes.items[y].spans;
+        s.homes.items[x].length += s.homes.items[y].length;
+        s.homes.items[x].weight += s.homes.items[y].weight;
+        s.homes.items[y].parent = x;
+    }
+}
+
+/// Homes with the most uses for the room they take choose first. A register keeps one line of positions.
+fn colour(s: *State, lines: []usize, words: usize, index: []const u32) void {
+    const homes = s.homes.items;
+    var count: usize = 0;
+    // `block` is no longer needed: it keeps the order.
+    for (homes, 0..) |h, k| {
+        if (index[h.slot] == NONE or h.parent != k) continue;
+        homes[count].block = @intCast(k);
+        count += 1;
+    }
+    const Order = struct {
+        homes: []const Home,
+        order: []Home,
+        pub fn lessThan(o: @This(), x: usize, y: usize) bool {
+            const p = o.order[x].block;
+            const q = o.order[y].block;
+            const left = @as(u128, o.homes[p].weight) * o.homes[q].length;
+            const right = @as(u128, o.homes[q].weight) * o.homes[p].length;
+            return if (left != right) left > right else p < q;
+        }
+        pub fn swap(o: @This(), x: usize, y: usize) void {
+            std.mem.swap(u32, &o.order[x].block, &o.order[y].block);
+        }
+    };
+    std.sort.heapContext(0, count, Order{ .homes = homes, .order = homes[0..count] });
+    for (0..count) |n| {
+        const h = &homes[homes[n].block];
+        for (0..pool) |r| {
+            const line = lines[r * words ..][0..words];
+            var at = h.spans;
+            while (at != NONE) : (at = s.spans.items[at].next) {
+                if (!free(line, s.spans.items[at].from, s.spans.items[at].to)) break;
+            } else {
+                at = h.spans;
+                while (at != NONE) : (at = s.spans.items[at].next) fill(line, s.spans.items[at].from, s.spans.items[at].to);
+                h.register = @intCast(first_register + r);
+                break;
+            }
+        }
+    }
+}
+
+/// Two accumulators that swap in a loop of `rounds`, then a call that the caller may leave out.
+fn accumulate(a: Allocator, call: bool) !Function {
+    var b = try ssa.SsaBuilder.init(a, "accumulate", &.{ .ptr, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const rounds = try b.param(1);
+    try b.writeVar(0, entry, try b.load128(.u8x16, p, 0));
+    try b.writeVar(1, entry, try b.load128(.u8x16, p, 16));
+    try b.writeVar(2, entry, rounds);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const x = try b.readVar(0, head);
+    const y = try b.readVar(1, head);
+    try b.writeVar(0, head, y);
+    try b.writeVar(1, head, try b.v128(.vadd_u8x16, x, y));
+    const left = try b.sub(try b.readVar(2, head), try b.constU64(1));
+    try b.writeVar(2, head, left);
+    try b.branch(left, head, exit);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    if (call) _ = try b.call(0, .void, &.{p});
+    try b.store128(p, try b.readVar(0, exit), 0);
+    try b.store128(p, try b.readVar(1, exit), 16);
+    try b.ret(NONE);
+    return b.finish();
+}
+
+test "vector values that go round a loop and swap have registers, and none across a call" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |call| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try accumulate(a, call);
+        const f = (try lower(a, &source)).?;
+        try @import("../ir/opt/validate.zig").validateFunc(a, &f, null);
+        const counts = try a.alloc(u32, f.insts.len);
+        @memset(counts, 0);
+        for (f.insts.items(.op), 0..) |op, i| if (op == .vector) for (f.callArgsOf(@intCast(i))) |v| {
+            counts[v] += 1;
+        };
+        const regs = try registers(a, &f, counts);
+        var held: usize = 0;
+        var kept: usize = 0;
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == .stack_alloc) if (regs[i] == 0) {
+                kept += 1;
+            } else {
+                held += 1;
+            };
+            if (op != .vector) continue;
+            // No instruction may write the register of another home that is still to be read: the two phis
+            // are live together, so they never share one.
+            const args = f.callArgsOf(@intCast(i));
+            if (args.len == 3 and regs[args[0]] != 0) try t.expect(regs[args[0]] != regs[args[1]]);
+        }
+        try t.expect(held != 0);
+        try t.expectEqual(call, kept != 0);
+    }
+}

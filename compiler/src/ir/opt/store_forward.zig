@@ -22,6 +22,7 @@ pub const StoreTable = struct {
     escaping_gen: u32 = 1,
     pending: [8]ValueId = undefined,
     count: u8 = 0,
+    packets: bool = false,
 
     pub fn clear(self: *StoreTable) void {
         std.debug.assert(self.count == 0);
@@ -53,10 +54,12 @@ pub const StoreTable = struct {
             return self.invalidate();
 
         const off = inst.aux;
+        self.packets = self.packets or width == 16;
         if (width != 8 or off & 7 != 0 or self.slot_has_narrow.get(slot)) {
             self.slot_has_narrow.set(slot);
             // Inclusive endpoints keep the last representable offset in range.
-            var start = off -| 7;
+            // The widest store that may still reach this one.
+            var start = off -| (if (self.packets) @as(u32, 15) else 7);
             const last = off +| (width - 1);
             while (true) : (start += 1) {
                 const key = StoreKey{ .slot = slot, .off = start };

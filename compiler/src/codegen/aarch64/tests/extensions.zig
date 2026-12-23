@@ -485,7 +485,7 @@ test "native MFunc FP bank materializes shared results and keeps vector slots di
     try b.ret(try b.fadd(product, delta));
     const f = try b.finish();
     const allocation = try regalloc.allocate(a, &f, .native, null);
-    const slots = try regalloc.vectorSlots(a, &f, allocation.use_count);
+    const slots = try @import("../../vector_homes.zig").registers(a, &f, allocation.use_count);
     var m = try mir.MFunc.init(a, f.blocks.items);
     defer m.deinit(a);
     const body = f.blocks.items[0];
