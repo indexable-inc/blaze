@@ -266,7 +266,7 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
     for (header.inst_start + 1..br.lhs) |id| {
         if (id == k.iv) continue;
         const phi = f.insts.get(id);
-        if (k.acc != none or phi.op != .phi or phi.ty != .u64 or phi.rhs != 2) return null;
+        if (k.acc != none or phi.op != .phi or (phi.ty != .u64 and phi.ty != .f64) or phi.rhs != 2) return null;
         k.acc = @intCast(id);
         for (f.phiArgsOf(id)) |arg| {
             if (arg.block == pre) k.init = arg.value;
@@ -281,7 +281,7 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
         switch (x.op) {
             .store8, .store16, .store32, .store64 => store = true,
             .load8, .load16, .load32, .load64 => if (x.ty != .u64) return null,
-            .gep, .const_u64, .select => {},
+            .gep, .const_u64, .select, .reinterpret => {},
             else => if (!x.op.isBinary()) return null,
         }
         if (k.acc != none) refs += uses(x, k.acc);
@@ -299,6 +299,7 @@ fn iteration(b: *Builder, f: *const F, k: Kernel, ids: *Values) !void {
         const x = f.insts.get(id);
         ids[id] = switch (x.op) {
             .const_u64 => try b.constTyped(x.ty, x.constVal()),
+            .reinterpret => try b.reinterpret(ids[x.lhs], x.ty),
             .gep => try b.gep(ids[x.lhs], ids[x.rhs], x.aux),
             .select => try b.select(x.ty, ids[x.lhs], ids[x.rhs], ids[x.aux]),
             inline .load8, .load16, .load32, .load64 => |op| try @field(Builder, @tagName(op))(b, ids[x.lhs], x.rhs),
@@ -1230,6 +1231,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                 },
                 .param => args[x.aux],
                 .const_u64 => x.constVal(),
+                .reinterpret => vals[x.lhs],
                 .phi => blk: {
                     for (f.phiArgsOf(id)) |arg| if (arg.block == pred) break :blk vals[arg.value];
                     return error.BadPred;
