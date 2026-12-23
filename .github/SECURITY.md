@@ -22,7 +22,10 @@ for file in *; do
 done
 ```
 
-The installer checks the archive against `SHA256SUMS`, but not the signature.
+The installers in this checkout check the archive against `SHA256SUMS`. They verify the
+attestation on that file when you set `BLAZE_VERIFY=1` and always for an
+[offline install](/packages/site-web/guides/install.md#install-offline).
+An older installer can ignore these settings. Check the installer before relying on them.
 
 ## Native Zig compiler (`compiler/`)
 
