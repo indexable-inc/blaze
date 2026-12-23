@@ -676,7 +676,6 @@ pub fn infer<'s, A: Allocator + Copy>(
 }
 
 /// A bug to plant in inference, for a test's control.
-#[cfg(feature = "plant")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plant {
     /// A `left join`'s right side keeps its columns non-null.
@@ -684,12 +683,11 @@ pub enum Plant {
 }
 
 /// Without the `plant` feature there is no bug to plant: `Option<Plant>` is always `None`.
-#[cfg(not(feature = "plant"))]
+#[cfg(FALSE)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Plant {}
 
 /// [`infer`] with `plant` planted.
-#[cfg(feature = "plant")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn infer_planted<'s, A: Allocator + Copy>(
@@ -703,11 +701,10 @@ pub fn infer_planted<'s, A: Allocator + Copy>(
 
 /// Whether a `left join` makes its right side nullable: always, but with the planted bug.
 fn left_join_nullable(plant: Option<Plant>) -> bool {
-    #[cfg(feature = "plant")]
     {
         plant != Some(Plant::LeftJoinKeepsNonNull)
     }
-    #[cfg(not(feature = "plant"))]
+    #[cfg(FALSE)]
     {
         match plant {
             None => true,

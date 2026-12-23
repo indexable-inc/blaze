@@ -45,10 +45,8 @@ pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_call, launch_with, r
 #[cfg(target_os = "macos")]
 pub use launch::run_with_argv;
 // A test's native world, from a test's root of real-OS authority (`blaze_runtime::test::native`).
-#[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
 // A test's panic as a value (`blaze_runtime::test::catch`, `expect_panic`), its output suppressed.
-#[cfg(any(test, feature = "testing"))]
 pub(crate) mod caught;
 
 /// The baseline threads the native driver runs file calls on where it has a pool (kqueue, IOCP):

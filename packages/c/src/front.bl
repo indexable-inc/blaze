@@ -25,7 +25,6 @@ use crate::model::{AbiRow, DeclsBuilder, ModelError};
 use crate::place::{Dir, Place, PlaceError, RelPath, Root};
 use crate::{at, narrow};
 
-#[cfg(feature = "aro")]
 pub mod aro;
 
 /// A file the front end was answered with, numbered from 0 in the order answered.
@@ -219,7 +218,6 @@ pub struct ModelInclude<'t> {
 /// The front end for tests: it asks for each root header and then each of `includes`, and on
 /// the last answer builds its model by `build`, which is the test's data. A missing file stops
 /// it with [`FrontFault::NotFound`].
-#[cfg(any(test, feature = "model-front-end"))]
 pub struct ModelFrontEnd<'a, B> {
     state: FrontState,
     includes: &'a [ModelInclude<'a>],
@@ -236,7 +234,6 @@ pub struct ModelFrontEnd<'a, B> {
     alloc: Alloc<'a>,
 }
 
-#[cfg(any(test, feature = "model-front-end"))]
 impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontEnd<'a, B> {
     pub fn new(includes: &'a [ModelInclude<'a>], build: B, alloc: Alloc<'a>) -> ModelFrontEnd<'a, B> {
         ModelFrontEnd {
@@ -291,7 +288,6 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontE
     }
 }
 
-#[cfg(any(test, feature = "model-front-end"))]
 impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'a> for ModelFrontEnd<'a, B> {
     fn step(&mut self, _now: u64, input: FrontInput<'_>) -> Result<(), FrontError> {
         match (self.state, input) {

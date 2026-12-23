@@ -20,7 +20,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-#[cfg(all(feature = "std", not(test)))]
+#[cfg(not(test))]
 extern crate std;
 
 pub mod cursor;

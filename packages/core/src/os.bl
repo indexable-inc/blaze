@@ -85,7 +85,6 @@ pub fn system_wall_ns_in(_os: &Os) -> u64 {
 /// entry. The one way to it for tests; a crate turns it on in its dev-dependencies
 /// (`blaze-core = { workspace = true, features = ["testing"] }`). A use outside test code is a
 /// bug: the reach ratchet counts it as it counts [`Os::process`].
-#[cfg(any(test, feature = "testing"))]
 pub mod testing {
     /// The root, for a test.
     pub fn os() -> &'static super::Os {

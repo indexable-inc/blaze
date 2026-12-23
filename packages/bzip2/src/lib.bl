@@ -40,7 +40,6 @@ mod decode;
 mod error;
 mod huffman;
 mod plant;
-#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 #[cfg(test)]

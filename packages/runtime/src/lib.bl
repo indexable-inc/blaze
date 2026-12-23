@@ -165,7 +165,6 @@ pub mod power;
 /// Other processes: `Procs`, from `Host`, narrowed to one.
 pub mod procs;
 /// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
-#[cfg(feature = "requests")]
 pub mod requests;
 /// Name lookup alone: `Resolver`, from a `Net`, with no connect.
 pub mod resolver;
@@ -223,7 +222,6 @@ mod tests;
 /// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
 /// (packages/sim/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
-    #[cfg(feature = "batteries")]
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
@@ -248,32 +246,24 @@ pub mod test {
         Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
     };
     /// The drawn half (D109), with runtime's feature `sim-draws`.
-    #[cfg(any(test, feature = "sim-draws"))]
     pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
-    #[cfg(feature = "sim-draws")]
     pub use blaze_sim::{Any, AnyIn};
 
     /// A native world over a test's directory, made with a test's root of real-OS authority
     /// (`blaze_core::testing::os()`): the one way a test makes a native world once batch B1
     /// deletes `Io::native`. Behind the `testing` feature.
-    #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::testing_native::native;
 
     /// Capture a panic as a value with its output suppressed.
-    #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_test_collections::{Disp, List, Text, collect};
     /// The test arena the containers live in: never freed, the test process's (packages/test-collections/src/lib.bl).
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
     /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
     /// for one body, `TestArena::new(TestArenaOpts { .. })` with `reset` for a loop of cases
     /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
     /// Formatting helpers for writing values into test text.
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
 
     /// The model checker's shims, with std's API: a crate's code switches to them under
@@ -305,7 +295,6 @@ pub use crate::{
     },
     task::{Scope, Task},
 };
-#[cfg(feature = "requests")]
 pub use crate::requests::Http;
 pub use blaze_url::{Origin, Url};
 pub use blaze_core::wait::Deadline;

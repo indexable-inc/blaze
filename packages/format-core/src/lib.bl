@@ -46,7 +46,7 @@
 //! | `const_cmp`, `const_trait_impl` | comparing two `TypeId`s in a constant |
 //! | `allocator_api` | the optional `Global` and allocator-parameterized `alloc::vec::Vec` writer |
 #![no_std]
-#![cfg_attr(feature = "alloc", feature(allocator_api))]
+#![feature(allocator_api)]
 #![feature(type_info, const_cmp, const_trait_impl)]
 #![feature(thread_local, cfg_target_thread_local)]
 // `register_tool` for `#[blaze::args]` (writer.bl) and each module's `#![blaze::sans_io]`.
@@ -62,7 +62,6 @@
 #![deny(blaze::sans_io_core)]
 
 // Only `alloc`'s `Vec<u8, A>` as a writer's buffer and the deprecated global-heap `Aligned`.
-#[cfg(feature = "alloc")]
 extern crate alloc;
 // Tests use std's collections and printing; the crate itself never sees `std`.
 #[cfg(test)]
@@ -98,7 +97,6 @@ pub mod rows;
 mod schema;
 mod verified;
 mod writer;
-#[cfg(any(test, feature = "testing"))]
 pub mod test_writer;
 #[cfg(test)]
 mod verified_tests;
@@ -128,7 +126,6 @@ pub use crate::writer::{
     read_verified, to_bytes,
 };
 // Deprecated, on the global heap: for the callers not yet ported (writer.bl says which).
-#[cfg(feature = "alloc")]
 pub use crate::writer::Aligned;
 
 #[cfg(target_endian = "big")]

@@ -1585,7 +1585,6 @@ impl Io {
     }
 
     /// Start recording the files effects name ([`Io::touched`]).
-    #[cfg(any(test, feature = "testing"))]
     pub fn record(&self) {
         if let Reach::Shared { beside, .. } = &self.reach {
             beside.recording.store(true, core::sync::atomic::Ordering::Release);
@@ -1601,7 +1600,6 @@ impl Io {
     }
 
     /// The effects handed to the driver since [`Io::record`], in order, the record emptied.
-    #[cfg(any(test, feature = "testing"))]
     pub fn asked(&self) -> Vec<Effect> {
         core::mem::take(&mut self.world().lock().asked)
     }

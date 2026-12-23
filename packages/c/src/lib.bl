@@ -96,7 +96,6 @@ pub use front::{
     CFrontEnd, FileNo, FrontEffect, FrontError, FrontFault, FrontInput, FrontState, ModelInclude, Search, SearchList,
     abi_row,
 };
-#[cfg(any(test, feature = "model-front-end"))]
 pub use front::ModelFrontEnd;
 pub use grammar::{
     Arg, C_SCALARS, Define, DefineValue, Expected, GrammarError, GrammarFault, MOST_POINTERS, MacroFn, MacroParam, MacroType,
