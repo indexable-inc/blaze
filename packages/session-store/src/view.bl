@@ -5,12 +5,12 @@ type Id = code_store::Id;
 type Digest = code_store::Digest;
 
 #[derive(Clone, Copy)]
-pub struct Binding<'a> {
+pub type Binding<'a>(
     pub start: usize,
     pub spelling: &'a [u8],
     pub target: Id,
     pub shorthand: bool,
-}
+)
 
 /// No scanning for words. A token can rewrite only its own spelling.
 /// The shorthand field and the value it was initialized from may diverge.
@@ -36,10 +36,10 @@ pub fn print<'a>(text: &[u8], bindings: &[Binding<'_>],
     write(text.get(cursor..).ok_or(store::Error::Corrupt)?)
 }
 
-pub struct View<'a> {
+pub type View<'a>(
     published: Option<code_store::Root>,
     state: git_view::State<'a>,
-}
+)
 
 impl<'a> View<'a> {
     pub fn state(self) -> &git_view::State<'a> { &self.state }
