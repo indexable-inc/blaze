@@ -21,7 +21,7 @@ instructions or a kind of processor, 92 of assembly and 2,405 orders to inline o
 | Shuffles, masks, carry chains, multiplication without carry, AES | language | each instruction is a safe function with a meaning written in Blaze. The optimizer also finds it from the plain form |
 | Vectors as wide as the machine that runs it | both | the width is no number in the source. One body, compiled for each machine, chosen once |
 | Loops that end early: search, parse, compare | both | reading ahead is allowed where it cannot fault, and a text says that some bytes after it may be read |
-| Interpreters and state machines | both | a call in last place never grows the stack, by promise, with the state in registers |
+| Interpreters and state machines | both | [last calls](/compiler/design/lastcall.md) can reuse the frame when no caller storage or cleanup remains live. Keep state in registers where it fits |
 | One buffer grows, one list turns into another | optimizer | the last use hands over its memory |
 | Many small values that end together | both | a block owns them and frees them at once |
 | Hot and cold fields in one row, flags in the spare bits of a pointer | optimizer | nobody sees the layout, so the compiler picks it from the use |
