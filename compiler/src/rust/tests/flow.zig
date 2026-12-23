@@ -2506,6 +2506,73 @@ test "rust.flow who proves a trait by an impl owes the lifetimes that every trai
 }
 
 // Every code was checked against rustc.
+test "rust.flow a pointer cast changes lifetimes, but none that a method table knows, and a coercion none" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:*mut (dyn Sn+'a))->*mut (dyn Sn+'b){x as _} auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Sn+'a))->*mut (dyn Sn+'b) where 'a:'b{x as _} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Sn+'a))->*mut W<dyn Sy+'b>{x as _} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b:'a>(x:*mut (dyn Sn+'b))->*mut W<dyn Sy+'a>{x as _} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b:'a>(x:*mut (dyn Sn+'b))->*const (dyn Sy+'a){x as _} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Q+Sn+'a))->*mut (dyn Sn+'b){x as _} trait Q{} auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Q+Sn+'a))->*mut W<dyn Q+'b>{x as _} trait Q{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a:'b,'b>(x:*mut (dyn Q+Sn+'a))->*mut W<dyn Q+'b>{x as _} trait Q{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a:'b,'b>(x:*const (dyn Q<'a>))->*const W<dyn Q<'b>>{x as _} trait Q<'a>{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a:'b,'b>(x:*const (dyn Q<'a>))->*const W<dyn Q<'a>+'b>{x as _} trait Q<'a>{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a:'b,'b>(x:*const (dyn Q<'a>+Sn))->*const W<dyn Q<'b>>{x as _} trait Q<'a>{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a>(x:*const (dyn Q<'a>))->*const V<dyn Q<'static>>{x as _} trait Q<'a>{} struct V<T:?S>{t:<T as I>::O} trait I{type O:?S;} impl<T:?S> I for T{type O=T;} auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a>(x:*const (dyn Q<'a>))->*const V<dyn Q<'a>>{x as _} trait Q<'a>{} struct V<T:?S>{t:<T as I>::O} trait I{type O:?S;} impl<T:?S> I for T{type O=T;} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const (dyn Q<'a>))->*const (&'b u8,u8){x as _} trait Q<'a>{} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a dyn Q)->*const &'b dyn Q{x as _} trait Q{} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a dyn Q)->*const &'b u8{x as _} trait Q{} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const (dyn Q<O=&'a u8>+'static+Sn))->*const W<dyn Q<O=&'b u8>+'static>{x as _} trait Q{type O;} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b>(x:*mut &'a u8)->*const &'b u8{x}", 1 },
+        .{ "fn f<'a:'b,'b>(x:*mut &'a u8)->*const &'b u8{x}", 0 },
+        .{ "fn f<'a,'b>(x:*mut &'a u8)->*const &'b u8{x as *const &'b u8}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a u8)->*const &'b u8{x as *const &'b u8}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a u8)->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*mut &'a u8)->*mut &'b u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*const &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a &'a u8)->*const &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a [&'a u8;2])->*const &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:*mut V<&'a u8>)->*const V<&'b u8>{x as _} struct V<T>(T);", 0 },
+        .{ "fn f<'a,'b>(x:*const [&'a u8])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*mut [&'a u8])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Q<'a>+'a))->*const (dyn Q<'b>+'a){x} trait Q<'a>{}", 1 },
+        .{ "fn f<'a>(x:*mut &'a u8){let _:*const &'static u8=x;}", 1 },
+        .{ "fn f<'a,'b>(x:&'a u8)->&'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a u8)->&'b u8{x as &'b u8}", 1 },
+        .{ "fn f<'a,'b>(x:*const [&'a u8;2])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a:'b,'b>(x:*const [&'a u8;2])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*const [&'a u8;2])->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a:'b,'b>(x:&'a [&'a u8;2])->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a:'b,'b>(x:&'a mut [&'a u8;2])->*mut &'b u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut [&'a u8;2])->*mut &'b u8{x as _}", 1 },
+        .{ "fn f<'a:'b,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as _}", 1 },
+        .{ "fn f<'a:'b,'b>(x:&'a mut &'a u8)->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a>(x:&'a mut &'a u8)->*mut &'a u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as *mut &'a u8 as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as *mut _ as _}", 0 },
+        .{ "fn f<'a,'b,T:Q+'a>(x:*const T)->*const (dyn Q+'b){x as _} trait Q{}", 1 },
+        .{ "fn f<'a,'b>(x:*const V<'a>)->*const (dyn Q<'b>+'a){x as _} trait Q<'a>{} struct V<'a>(&'a u8); impl<'a> Q<'a> for V<'a>{}", 1 },
+        .{ "fn f<'a,'b>(x:&'a V<'a>)->*const (dyn Q<'b>+'a){x as _} trait Q<'a>{} struct V<'a>(&'a u8); impl<'a> Q<'a> for V<'a>{}", 1 },
+    });
+}
+
+// Every code was checked against rustc.
+test "rust.flow a copy has the lifetimes of the impl, and a trait's opaque type those of the header" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:&'static i32,y:&'a i32){let v=Q(x,y); let u=v; let _:&'b i32=u.0;} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 1 },
+        .{ "fn f<'a,'b>(x:&'static i32,mut y:&'a i32){let mut z=x; let v=Q::<*mut _,*mut _>(&mut z,&mut y); let u=v; let _:*mut &'a i32=u.1; let _:*mut &'static i32=u.0;} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 1 },
+        .{ "fn f<'a>(x:&'static i32,y:&'a i32)->&'a i32{let v=Q(x,y); let u=v; let _w=v; u.0} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 0 },
+        .{ "fn f<'a>(x:&'static i32,y:&'a i32)->&'static i32{let v=Q(x,y); let u=v; u.0} struct Q<T,U>(T,U); impl<T:C,U:C> C for Q<T,U>{}", 0 },
+        .{ "fn f<'a,'b,T:for<'r> W<'r>>(){e(<T as W<'a>>::h(),<T as W<'b>>::h())} fn e<X>(_:X,_:X){} trait W<'a:'a>{fn h()->impl S+use<Self>;}", 1 },
+        .{ "fn f<'a,'b,T:for<'r> W<'r>>(){e(<T as W<'a>>::h(),<T as W<'b>>::h())} fn e<X>(_:X,_:X){} trait W<'a>{fn h()->impl S+use<'a,Self>;}", 1 },
+        .{ "fn f<'a,'b,T:W>(){e(T::h::<'a>(),T::h::<'b>())} fn e<X>(_:X,_:X){} trait W{fn h<'a:'a>()->impl S+use<Self>;}", 0 },
+    });
+}
+
+// Every code was checked against rustc.
 test "rust.flow a projection's value hides what its arguments owe" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn g<'a,'b>(){f::<'a,'b>(());} trait N{type X;} impl<T> N for T{type X=();}  fn f<'a,'b>(_:<&'a &'b () as N>::X) where 'a:'a,'b:'b{}", 1 },
@@ -2617,6 +2684,26 @@ test "rust.flow a type written in a body is well formed" {
         .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'static u32>(){let b:&'a u32=N;}", 0 },
         .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'static u32>()->&'static u32{N}", 0 },
         .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'a u32>()->&'a u32{N}", 0 },
+    });
+}
+
+test "rust.flow a bound for every lifetime asks for the longest one" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+        .{ "fn f<T>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+        .{ "fn f<T:'static>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
+        .{ "fn f(x:&'static u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
+        .{ "fn f<'a>(x:&'a u8){let g=||t(x); g()} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+    });
+}
+
+test "rust.flow a constant block shows its errors, whatever lifetimes its value gets" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>()->u8{const{t::<T>();0}} const fn t<T:'static>(){}", 1 },
+        .{ "fn f<T:'static>()->u8{const{t::<T>();0}} const fn t<T:'static>(){}", 0 },
+        .{ "fn f<'a>()->u8{const{t::<&'a u8>();0}} const fn t<T:'static>(){}", 1 },
+        .{ "fn f<'a>()->&'a u8{const{t::<&'a u8>()}} const fn t<T:'static>()->T{loop{}}", 1 },
+        .{ "fn f<'a>()->V<'a>{const{n::<'a>()}} struct V<'a>(fn(&'a u8)->&'a u8); const fn n<'a>()->V<'a>{V(i)} fn i<'a>(x:&'a u8)->&'a u8{x}", 0 },
     });
 }
 
@@ -3030,7 +3117,9 @@ fn loweredAs(name: []const u8, edition: @import("../ids.zig").Edition, part: flo
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
-    const item = names.children(names.table.root)[0];
+    const item = for (names.children(names.table.root)) |child| {
+        if (q.kind(child) != .macro) break child;
+    } else return error.MissingItem;
     const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
         if (q.kind(child) == .assoc_fn) break child;
     } else return error.MissingMethod else item;

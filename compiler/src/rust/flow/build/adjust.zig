@@ -180,7 +180,7 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
                     .mut_to_const_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };
-                try s.assign(dst, .{ .cast = .{ .kind = cast_kind, .value = try s.read(t, p), .ty = adj.target } }, o);
+                try s.assign(dst, .{ .cast = .{ .kind = cast_kind, .value = try s.read(t, p), .ty = adj.target, .coerced = k == .mut_to_const_ptr } }, o);
             },
         }
         if (j + 1 == steps.len) return;
@@ -209,7 +209,9 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
     }
     // A coercion already made the value, so the cast changes no more than regions.
     // From one raw pointer to another it is still a cast: the two lifetimes need not agree.
-    if (from != .ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
+    // One that starts from a reference is a coercion too, or takes the array it leads to for its first element.
+    const lent = s.ts.tag(s.t.expr_ty[@backingInt(value)]) == .ref;
+    if ((lent or from != .ptr) and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
         // `r as &mut T` borrows from `r` again and does not move it. An adjusted `r` is new already.
         if (makes(s, value) == 0 and from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
         return s.assign(d, .{ .use = try s.operand(value) }, o);
@@ -225,7 +227,7 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         const ft = to == .prim and @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
         break :blk if (ff) (if (ft) .float_to_float else .float_to_int) else if (ft) .int_to_float else .int_to_int;
     };
-    try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value) } }, o);
+    try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value), .coerced = lent and to == .ptr } }, o);
 }
 
 /// The variant that `e` names, where it is no more than that name.

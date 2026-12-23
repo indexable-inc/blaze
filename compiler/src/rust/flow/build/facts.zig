@@ -229,7 +229,11 @@ pub const Facts = struct {
         const args = try ts.list(&.{.of(.ty, v)});
         // What finding the type itself owes is not counted: the body's own check has that.
         const debts = solver.table.owed.items.len;
-        if (try solver.selectImpl(solver.q.lang(.copy).?, args) != null) return .{ .copy = true, .guarded = solver.table.owed.items.len != debts };
+        if (try solver.selectImpl(solver.q.lang(.copy).?, args)) |inst| {
+            // `impl<T: Copy> Copy for Pair<T, T>`: both have one lifetime.
+            const all = (try solver.q.impl(inst.def)).trait.?.any_lifetimes or !@import("../../types/outlives.zig").mentions(ts, v);
+            return .{ .copy = true, .guarded = !all or solver.table.owed.items.len != debts };
+        }
         const drop = try types.select.needsDrop(solver, v);
         // A struct that owes a teardown for a field ends field by field too.
         const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
