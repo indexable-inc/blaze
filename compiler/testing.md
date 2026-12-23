@@ -47,10 +47,22 @@ Replay a reported decimal seed locally with the same test.
 BLAZE_SWARM_SEED=42 zig build test -Dfilter='generated program campaign'
 ```
 
+After `test-link`, set `tests` to the linked `all_tests` executable for that
+build. Run 256 cases per launch by giving each batch a different decimal
+run ID. Leave `BLAZE_SWARM_SEED` unset for batches. Replay one failing seed
+with the second command.
+
+```sh
+GITHUB_RUN_ID=0 "$tests" --one='generated program campaign'
+BLAZE_SWARM_SEED=42 "$tests" --one='generated program campaign'
+```
+
 Set `BLAZE_ORACLE=1` on Apple silicon with the pinned toolchain to batch
 portable cases through sandboxed rustc. This is the only external comparison.
 Blaze returns its checksum directly to the test. The in-process model checks
 native results even when the bounded SSA interpreter cannot follow a path
-through memory, floats or indirect calls. A pass name identifies the first
+through memory, floats or indirect calls. The interpreter replays executable
+entry snapshots against the final callees. It skips scalar rewrite logs until
+compaction places hoisted constants in blocks. A pass name identifies the first
 **observed** mismatch. Keep the reduced source as a regression in
 [programs.zig](src/rust/tests/programs.zig).
