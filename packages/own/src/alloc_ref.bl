@@ -360,7 +360,7 @@ unsafe fn extend_top<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: 
 
 /// Compiler-recognized capability provider trait (`#[blaze::provide]`, Wave 0A Gate G2):
 /// lets an owned or borrowed allocator capability (`Frame`, `Arena`, `Heap`, `Erased<A>`,
-/// `Bump`, `SharedAlloc`, `SharedBump`, `ArenaLocal`, `bstd::mem::Arena`) satisfy a callee's
+/// `Bump`, `SharedAlloc`, `SharedBump`, `ArenaLocal`, `blaze_runtime::mem::Arena`) satisfy a callee's
 /// `using (alloc: Alloc<'_>)` (or `using alloc: Alloc<'_>`) requirement automatically with zero
 /// thread-local storage and zero ambient global state.
 ///
@@ -514,7 +514,7 @@ mod global {
 
     impl Heap {
         /// The process's heap, for the program's entry only: `rt::run`, `rt::launch` and
-        /// `guest::start`'s caller in bstd, a plain binary's `fn main`. A library never calls
+        /// `guest::start`'s caller in the runtime, a plain binary's `fn main`. A library never calls
         /// it. A library takes `&Heap` or an `Alloc<'_>` from its caller.
         #[inline]
         pub const fn process() -> &'static Heap {

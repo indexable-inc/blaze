@@ -106,7 +106,7 @@ pub fn escape_roff_in<A: Allocator + Copy>(
     if escape_roff_into(text, &mut writer).is_err() {
         let len = writer.buf.len();
         return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::cli::man::escape_roff_in",
+            what: "blaze_cli::man::escape_roff_in",
             len,
             additional: 1,
         }));
@@ -549,7 +549,7 @@ pub fn render_man_in<A: Allocator + Copy>(
     if render_man_into(spec, path, opts, &mut writer).is_err() {
         let len = writer.buf.len();
         return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::cli::man::render_man_in",
+            what: "blaze_cli::man::render_man_in",
             len,
             additional: 1,
         }));

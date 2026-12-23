@@ -1,14 +1,12 @@
-//! `#[bstd::main]` and `#[bstd::test]` from outside the runtime, as a program's crate meets them:
+//! `#[blaze_runtime::main]` and `#[blaze_runtime::test]` from outside the runtime, as a program's crate meets them:
 //! grants picked by type, for a `main` and for a simulation test (D104, D109), the test under
 //! its default seeds and under one seed.
 
 #![feature(macro_attr)]
 
-extern crate blaze_runtime as bstd;
-
 use core::time::Duration;
 
-use bstd::{
+use blaze_runtime::{
     Cx,
     clock::Clock,
     entry::{Error, Exit, Status},
@@ -19,7 +17,7 @@ use bstd::{
 mod program {
     use super::{Clock, Cx, Duration, Error};
 
-    #[bstd::main]
+    #[blaze_runtime::main]
     pub fn main(cx: &Cx, clock: Clock) -> Result<(), Error> {
         let before = clock.now();
         clock.sleep(cx, Duration::from_millis(1))?;
@@ -30,7 +28,7 @@ mod program {
     }
 }
 
-/// The process's `main` that `#[bstd::main]` made runs the function on the native world and
+/// The process's `main` that `#[blaze_runtime::main]` made runs the function on the native world and
 /// ends as it returned.
 #[test]
 fn main_is_handed_its_roots_by_type() {
@@ -39,7 +37,7 @@ fn main_is_handed_its_roots_by_type() {
 
 /// A simulation test that takes a clock: every default seed, with the one fault kind a clock
 /// can meet (late completions) on.
-#[bstd::test]
+#[blaze_runtime::test]
 fn a_sleep_ends_after_its_wait(cx: &Cx, clock: Clock) -> Result<(), Error> {
     let before = clock.now();
     clock.sleep(cx, Duration::from_millis(5))?;
@@ -51,7 +49,7 @@ fn a_sleep_ends_after_its_wait(cx: &Cx, clock: Clock) -> Result<(), Error> {
 }
 
 /// The same test on one seed, given by the attribute.
-#[bstd::test(seed = 7)]
+#[blaze_runtime::test(seed = 7)]
 fn one_seed_is_given_by_the_attribute(cx: &Cx, clock: Clock) -> Result<(), Error> {
     clock.sleep(cx, Duration::from_millis(1))?;
     Ok(())

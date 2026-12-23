@@ -256,7 +256,7 @@ fn exclusiveInputs(ts: ty.Types, body: *const graph.Body, plan: *const @import("
             inline .binary, .checked, .unchecked => |op| if (op.op == .offset) return 0,
             .cast => |cast| switch (cast.kind) {
                 .int_to_int, .int_to_float, .float_to_int, .float_to_float => {},
-                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .witness => return 0,
+                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .witness, .member => return 0,
             },
             else => return 0,
         },

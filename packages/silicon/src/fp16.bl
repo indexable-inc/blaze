@@ -3,9 +3,9 @@
 //! Binary16 uses round-to-nearest-even and handles signed zero, subnormals, normals,
 //! infinities, NaNs (quieted with payload preserved), and overflow to infinity.
 
-use bstd::int::Int;
+use blaze_int::Int;
 #[cfg(target_os = "macos")]
-use bstd::safety::FiniteF32;
+use blaze_safety::FiniteF32;
 
 use crate::error::{ErrorMsg, SiliconError};
 

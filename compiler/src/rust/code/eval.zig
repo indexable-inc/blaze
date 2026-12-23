@@ -713,7 +713,7 @@ pub const Frame = struct {
                         if ((try Int.storage(self.ts, v.t)).bytes != (try Int.storage(self.ts, dst.t)).bytes) return error.InvalidTransmuteSize;
                         break :blk v.bits;
                     },
-                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness => return error.GapNonIntegerCast,
+                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness, .member => return error.GapNonIntegerCast,
                 };
                 try self.write(dst, bits);
             },
@@ -1150,20 +1150,27 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     var functions: dispatch.Functions = .{};
     var loaded: constants.Loaded = .{ .pool = pool, .stage = .constant };
     defer loaded.deinit(a);
-    var fuel: u64 = std.math.maxInt(u64);
+    var fuel: u64 = limit;
     var known: Known = .{ .a = a };
     defer known.deinit();
     var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .rooms = &.{}, .registers = &.{}, .about = undefined, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
-    return leaf(&frame, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
+    var stack: [ty.nesting_limit]Slot = undefined;
+    return leaf(&frame, &stack, 0, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
 }
-fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
+fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) anyerror!ty.Term {
+    try frame.step(1);
+    if (depth >= ty.nesting_limit) return error.EvalLimit;
+    for (stack[0..depth]) |outer| {
+        if (outer.t == s.t and outer.address.id == s.address.id and outer.address.offset == s.address.offset and outer.len == s.len) return error.ConstantCycle;
+    }
+    stack[depth] = s;
     const ts = frame.ts;
     var out: std.ArrayList(ty.Arg) = .empty;
     defer out.deinit(frame.a);
     switch (ts.get(ts.bare(s.t))) {
         .prim => |p| if (p == .str) {
             const len = std.math.cast(usize, s.len orelse return error.InvalidSlice) orelse return error.GapStructuralConstant;
-            for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
+            for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
         } else return graph.integerTerm(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
@@ -1176,7 +1183,7 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
         .array, .slice => {
             const arr = try frame.sequence(s);
             for (0..std.math.cast(usize, arr.len) orelse return error.GapStructuralConstant) |i|
-                try out.append(frame.a, .of(.const_, try leaf(frame, try arr.at(frame.mem, s, i))));
+                try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, try arr.at(frame.mem, s, i))));
         },
         .tuple, .adt => if (s.t != ty.Ty.unit) {
             const rec = try records.lookup(frame.table, s.t);
@@ -1191,13 +1198,13 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
             }
             var whole = s;
             if (rec.pack) |most| whole.most = s.by(most);
-            for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, try whole.part(frame.mem, t, off))));
+            for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, try whole.part(frame.mem, t, off))));
         },
         // Equal contents are equal values, wherever they are.
         .ref => |r| {
             if (r.mutability == .mut or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
             const len: ?u64 = if (ts.tag(r.ty) == .slice or r.ty == ty.Ty.prim(.str)) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
-            try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
+            try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
         },
         else => return error.GapStructuralConstant,
     }

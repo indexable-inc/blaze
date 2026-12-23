@@ -263,7 +263,7 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
 /// A refused reservation, named: on Linux a writable one is charged to the commit limit at once
 /// when the system ignores `MAP_NORESERVE` (`vm.overcommit_memory = 2`), which a reservation of
 /// tens of GiB passes.
-// to remove: callers pass HostMemory (bstd move): this reads the overcommit mode here.
+// to remove: callers pass HostMemory (allocator move): this reads the overcommit mode here.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 fn refused_reservation(bytes: usize, prot: Prot, code: SysCode) -> OsError {
@@ -288,7 +288,7 @@ fn refused_reservation_in(
 
 /// The host's memory facts as read here, with the process's `huge_pages` choice: the overcommit
 /// mode, the transparent huge page setting and the 2 MiB pool's size.
-// to remove: callers pass HostMemory (bstd move): blaze-core reads these files at boot.
+// to remove: callers pass HostMemory (allocator move): blaze-core reads these files at boot.
 pub(crate) fn host_memory_here(huge_pages: crate::host::HugeChoice) -> crate::HostMemory {
     crate::HostMemory {
         huge_pages,
@@ -309,7 +309,7 @@ pub(crate) const fn setting_path(bytes: &'static [u8]) -> &'static core::ffi::CS
 
 /// `vm.overcommit_memory`, read here; [`Overcommit::Unread`](crate::host::Overcommit::Unread)
 /// when the file cannot be read or parsed.
-// to remove: callers pass HostMemory (bstd move).
+// to remove: callers pass HostMemory (allocator move).
 #[cfg(target_os = "linux")]
 fn overcommit_here() -> crate::host::Overcommit {
     const PATH: &core::ffi::CStr = setting_path(b"/proc/sys/vm/overcommit_memory\0");
@@ -327,7 +327,7 @@ pub(crate) const SETTING_BYTES: usize = 128;
 /// The text of the small kernel file at `path` (procfs, sysfs), read into `buffer` through
 /// blaze-sys. Require EOF before the buffer fills so a partial number or mode list
 /// cannot be mistaken for the complete setting. Unreadable settings return `None`.
-// to remove: callers pass HostMemory (bstd move): blaze-core reads these files through its
+// to remove: callers pass HostMemory (allocator move): blaze-core reads these files through its
 // `Dir` at boot.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_setting<'b>(path: &core::ffi::CStr, buffer: &'b mut [u8; SETTING_BYTES]) -> Option<&'b str> {
@@ -353,7 +353,7 @@ fn overcommit_here() -> crate::host::Overcommit {
 
 /// The transparent huge page setting, read here; [`ThpSetting::Missing`](crate::host::ThpSetting::Missing)
 /// when the file cannot be read or marks no setting.
-// to remove: callers pass HostMemory (bstd move).
+// to remove: callers pass HostMemory (allocator move).
 #[cfg(target_os = "linux")]
 fn thp_here() -> crate::host::ThpSetting {
     const PATH: &core::ffi::CStr = setting_path(b"/sys/kernel/mm/transparent_hugepage/enabled\0");
@@ -369,7 +369,7 @@ fn thp_here() -> crate::host::ThpSetting {
 }
 
 /// The 2 MiB hugetlb pool's size in pages, read here; `None` when unreadable.
-// to remove: callers pass HostMemory (bstd move).
+// to remove: callers pass HostMemory (allocator move).
 #[cfg(target_os = "linux")]
 fn pool_here() -> Option<u64> {
     let mut buffer = [0u8; SETTING_BYTES];
@@ -680,7 +680,7 @@ const POOL: &core::ffi::CStr =
 
 /// Whether Linux makes transparent huge pages for a region advised `MADV_HUGEPAGE`: the
 /// setting is `always` or `madvise`, not `never`, and the kernel has them at all.
-// to remove: callers pass HostMemory (bstd move): `HostMemory::transparent_offered`.
+// to remove: callers pass HostMemory (allocator move): `HostMemory::transparent_offered`.
 #[cfg(all(test, not(blaze_check)))]
 pub(crate) fn transparent_offered() -> bool {
     cfg!(target_os = "linux") && thp_here().offers()
@@ -688,7 +688,7 @@ pub(crate) fn transparent_offered() -> bool {
 
 /// Checks the 2 MiB hugetlb pool has pages: a commit takes them from it, and a pool of none
 /// would fail the first one.
-// to remove: callers pass HostMemory (bstd move): `reserved_pool_in(host.huge_pool_2m)`.
+// to remove: callers pass HostMemory (allocator move): `reserved_pool_in(host.huge_pool_2m)`.
 pub(crate) fn reserved_pool() -> OsResult<()> {
     reserved_pool_in(pool_here())
 }

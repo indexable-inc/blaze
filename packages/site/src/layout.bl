@@ -117,6 +117,7 @@ pub struct PageLayout<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for PageLayout<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         let alloc = storage.handle();
@@ -170,6 +171,7 @@ pub struct TipLayout<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for TipLayout<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         let alloc = storage.handle();

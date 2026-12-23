@@ -139,16 +139,23 @@ Before a new experiment, search the recorded facts and dead ends: `blaze know <t
 Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
 Package parse and names are part of read. World includes the outline, facts and digests inside check.
 Read and parse lines are per file and can overlap. Types and flow sum worker times.
-Lower includes preparation, monomorphization, saving and test footprints. For each test
-program, subtract native hits from the function count to get functions compiled. A line
-ending in `kept NAME` means the entire executable matched and no link or write ran.
-Native time includes the call signature check. Register proof time sums workers. Link
+Lower includes preparation, monomorphization, saving and test footprints. The mono lines
+split discovery, effect checks, data, emission and slices. The instance counts separate
+new bodies from those made by an earlier program of the same build. Footprint lines
+split indexing, walks from tests and grouping. Subtract native hits from the function
+count to get functions compiled. Native time includes optimization, opening the store
+and generation with call signature checks. Register proof time sums workers. Link
 includes signing. Write counts executable bytes only. Main excludes startup and teardown.
 
 The function store checks the generator sources, target, CPU, build mode, unwind policy,
 SSA after optimization and Arm callee register masks. A hit still goes through relocation.
-Reusing a whole test executable also requires matching all module data, names, entry,
-compiler identity and the bytes on disk. Both paths compute test footprints afresh.
+For a test program, `mono 0` with `kept NAME` means Blaze reused the executable and test
+footprints before lowering. Its instance reads, declarations and reached bodies must
+still match. If the program embeds caller locations from the package, Blaze also
+checks source positions. The receipt binds the read graph, target, build goal,
+compiler, footprints and executable bytes. Blaze still checks which tests must run.
+Without a complete graph, `native hits` ending in `kept NAME` means Blaze lowered the
+program and matched the whole module, names, entry and executable before linking.
 
 For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
 the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,

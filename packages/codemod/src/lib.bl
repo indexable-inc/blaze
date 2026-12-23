@@ -171,6 +171,7 @@ pub struct MatchHunks<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for MatchHunks<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Both buffers are built from the same grant. Release entries before the source.
         let owner = Erased::new(self.source.allocator());

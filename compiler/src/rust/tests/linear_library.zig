@@ -116,3 +116,34 @@ test "rust.ext_effects allocator alias scoped to construction leaves one teardow
     }, false);
     try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 1 });
 }
+
+/// A wrapper of this test, with nothing that the compiler knows it by.
+const carrier =
+    \\struct Carry<T> { #[blaze::consumes] value: T, n: i32 }
+    \\fn carry<T>(value: T) -> Carry<T> { Carry { value, n: 1 } }
+    \\
+;
+
+test "rust.ext_effects a field that consumes carries a linear value for its owner" {
+    const guard =
+        \\struct Guarded<T> { inner: Carry<T> }
+        \\impl<T> D for Guarded<T> { fn drop(&mut self) {} }
+        \\
+    ;
+    try linear.run(&.{
+        .{ null, carrier, "let c = carry(open()); c.n" },
+        .{ null, carrier ++ guard, "let _g = Guarded { inner: carry(open()) }; 0" },
+        .{ null, carrier ++ guard, "let mut g = Some(Guarded { inner: carry(open()) }); g = None; 0" },
+        .{ null, "enum Slot<T> { Empty, Full(#[blaze::consumes] T) }", "let mut s = Slot::Full(open()); s = Slot::Empty; 0" },
+        // Out of the field, it is owed again.
+        .{ "linear_drop", carrier, "let c = carry(open()); let _t = c.value; 0" },
+        .{ null, carrier, "let c = carry(open()); consume(c.value); 0" },
+        .{ "linear_drop", carrier, "let Carry { value, n } = carry(open()); n" },
+        .{ null, carrier, "let Carry { value, n } = carry(open()); consume(value); n" },
+        // A write there forgets what was in it.
+        .{ "linear_overwrite", carrier, "let mut c = carry(open()); c.value = open(); 0" },
+        // Only the marked field answers.
+        .{ "linear_drop", "struct Two { #[blaze::consumes] a: Token, b: Token }", "let _t = Two { a: open(), b: open() }; 0" },
+        .{ "linear_drop", "struct Plain<T> { value: T }", "let _p = Plain { value: open() }; 0" },
+    }, false);
+}

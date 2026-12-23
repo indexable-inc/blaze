@@ -1,6 +1,6 @@
 //! Landlock (linux/landlock.h): an unprivileged process confines itself, and every child it
 //! starts after, to the files and ports its rules name. The confinement of a native build
-//! script or a tool a sandboxed step starts: bstd's hermetic run (D177) makes these calls, and
+//! script or a tool a sandboxed step starts: the runtime's hermetic run (D177) makes these calls, and
 //! blaze-core's linked start enters the result in its child (`linux::confine`).
 //!
 //! The order: [`landlock_abi`] says which rights the kernel knows (refuse to confine when it

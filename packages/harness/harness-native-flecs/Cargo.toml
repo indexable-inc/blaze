@@ -14,12 +14,13 @@ repository.workspace = true
 json = []
 
 [dependencies]
+blaze-int.workspace = true
+blaze-safety.workspace = true
 blaze-data.workspace = true
 blaze-ecs.workspace = true
 blaze-ecs-explorer.workspace = true
 blaze-json.workspace = true
 blaze-own = { workspace = true, features = ["std"] }
-blaze-std.workspace = true
 blaze-text.workspace = true
 harness-native-flecs-derive.workspace = true
 hyperion-api-layouts.workspace = true

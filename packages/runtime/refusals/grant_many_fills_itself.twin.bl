@@ -1,13 +1,13 @@
 // The twin: many folders.
 #![feature(macro_attr)]
 
-use bstd::{
+use blaze_runtime::{
     Cx,
     fs::{Dir, ReadOnly},
     grant::Many,
 };
 
-#[bstd::main]
+#[blaze_runtime::main]
 pub fn main(_cx: &Cx, inputs: Many<Dir<ReadOnly>>) {
     let _ = inputs;
 }

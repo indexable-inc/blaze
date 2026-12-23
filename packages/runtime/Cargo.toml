@@ -10,6 +10,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[package.metadata.blaze]
+call-grant = "grant::Grant"
+call-context = "Cx"
+
 [lib]
 doctest = false
 
@@ -67,10 +71,13 @@ sim-draws = ["dep:blaze-sim"]
 testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
 
 [dev-dependencies]
+blaze-cell.workspace = true
 blaze-core = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 blaze-test_kit.workspace = true
+blaze-time.workspace = true
+blaze-watch.workspace = true
 
 [lints]
 workspace = true

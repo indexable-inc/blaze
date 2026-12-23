@@ -118,7 +118,7 @@ pub struct ProcessStartUnknown {
 
 impl core::fmt::Display for ProcessStartUnknown {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "bstd::clock: when the process began is not known: {}", self.said)
+        write!(f, "runtime::clock: when the process began is not known: {}", self.said)
     }
 }
 
@@ -142,9 +142,9 @@ pub enum SleepError {
 impl core::fmt::Display for SleepError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            SleepError::Stopped(stopped) => write!(f, "bstd::clock sleep: {stopped}"),
+            SleepError::Stopped(stopped) => write!(f, "blaze_runtime::clock sleep: {stopped}"),
             SleepError::Driver { span, said } => {
-                write!(f, "bstd::clock sleep of {span}: the driver said {said}")
+                write!(f, "blaze_runtime::clock sleep of {span}: the driver said {said}")
             }
         }
     }

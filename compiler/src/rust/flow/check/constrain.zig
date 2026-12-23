@@ -2189,6 +2189,12 @@ pub fn Constraints(comptime Q: type) type {
             switch (kind) {
                 .int_to_int, .float_to_int, .int_to_float, .float_to_float, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance => {},
                 .witness => try s.sub(from, into),
+                .member => {
+                    const whole = s.ts.get(from);
+                    const part = s.ts.get(into);
+                    if (whole != .ref or part != .ref) return error.GapMemberLoop;
+                    try s.relate(whole.ref.region, part.ref.region, .co, 0);
+                },
                 .unsize => try s.unsize(from, into, 0),
                 .reify_fn, .unsafe_fn, .closure_fn => {
                     const to = s.ts.get(into);

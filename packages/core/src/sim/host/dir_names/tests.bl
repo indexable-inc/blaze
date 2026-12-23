@@ -249,7 +249,7 @@ fn a_removed_dir_comes_back_empty_or_with_its_synced_names() {
 
 /// (5) `a/b/f` written durably ([`Effect::Write`]) where neither `a` nor `a/b` is there, the
 /// write making both; then `u/w/v` made by an unsynced append (making `u` and `u/w`), its
-/// bytes synced and its name synced into `u/w`, the steps of bstd's `close_synced`; a crash.
+/// bytes synced and its name synced into `u/w`, the steps of the runtime's `close_synced`; a crash.
 /// Whether each file is gone. Both promise the file under its name after any crash, which
 /// needs each folder made on the way synced into its parent by the effect that made it (the
 /// folders rule, on [`Effect`]; `fs.bl`'s `make_parent`): the append's own sync and the sync

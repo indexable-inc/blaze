@@ -92,6 +92,8 @@ const Builder = struct {
     statements: List(g.Statement) = .empty,
     origins: List(O) = .empty,
     projections: List(g.Projection) = .empty,
+    /// The enum value behind the token of each arm of a loop over a borrowed enum.
+    members: std.AutoHashMapUnmanaged(T, P) = .empty,
     operands: List(g.Operand) = .empty,
     targets: List(g.Target) = .empty,
     asms: std.ArrayList(g.Asm) = .empty,
@@ -541,11 +543,12 @@ const Builder = struct {
                 const key = if (s.ts.tag(base) == .ref) s.ts.field(base, .ref, .ty) else base;
                 if (r == .builtin and s.h.unrolled != 0 and s.ts.tag(key) == .param) {
                     const t = s.t.expr_ty[i];
+                    if (t == base) return s.place(f.value);
+                    // The payload is a part of the value that the loop looks at, not of the loop's token.
+                    if (s.ts.tag(t) == .ref and s.ts.field(t, .ref, .ty) == base)
+                        return s.memberBorrow(s.members.get(base) orelse return error.GapMemberPayloadUse, t, o);
                     const p = try s.temp(t, o);
-                    if (s.ts.tag(t) == .ref and s.ts.field(t, .ref, .ty) == base) {
-                        s.region += 1;
-                        try s.assign(p, .{ .ref = .{ .kind = .shared, .region = @fromBackingInt(s.region), .place = try s.place(f.value) } }, o);
-                    } else try s.assign(p, .{ .use = try s.memberConstant(t, key, f.name) }, o);
+                    try s.assign(p, .{ .use = try s.memberConstant(t, key, f.name) }, o);
                     return p;
                 }
                 if (r != .field) return error.GapUnresolvedField;
@@ -578,11 +581,25 @@ const Builder = struct {
             // A field of a type parameter, whichever it is: two of them can be the same one.
             .member => |x| {
                 const base = try s.place(x.value);
-                if (s.ts.tag(try g.placeType(s.ts, s.locals.items, s.projections.items, base)) != .param) return error.GapMemberLoop;
-                return s.project(base, .{ .field = .{ .index = 0, .ty = s.t.expr_ty[i] } });
+                const t = s.t.expr_ty[i];
+                if (s.ts.tag(try g.placeType(s.ts, s.locals.items, s.projections.items, base)) == .param) return s.project(base, .{ .field = .{ .index = 0, .ty = t } });
+                // Other code can name a field of a known type, and it may be this one.
+                const part = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } });
+                return s.project(try s.memberBorrow(base, part, o), .deref);
             },
             .inline_for => return error.GapMemberLoop,
         }
+    }
+
+    /// A borrow `t` of a member of `whole`, which holds all of `whole`.
+    fn memberBorrow(s: *Builder, whole: P, t: T, o: O) !P {
+        const of = try g.placeType(s.ts, s.locals.items, s.projections.items, whole);
+        const all = try s.temp(try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = of, .mutability = .not } }), o);
+        s.region += 1;
+        try s.assign(all, .{ .ref = .{ .kind = .shared, .region = @fromBackingInt(s.region), .place = whole } }, o);
+        const p = try s.temp(t, o);
+        try s.assign(p, .{ .cast = .{ .kind = .member, .value = .{ .copy = all }, .ty = t } }, o);
+        return p;
     }
 
     // The loop's own parameter supplies a symbolic value only for generic flow.
@@ -1006,14 +1023,6 @@ const Builder = struct {
             },
             .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
             .borrow => |b| {
-                // Like an active payload binding, a shared field borrow has a
-                // symbolic type until expansion checks each concrete projection.
-                const source = s.h.exprs[@backingInt(b.value)];
-                if (s.h.unrolled != 0 and source == .member and !b.raw and b.mutability == .not and s.ts.tag(t) == .ref) {
-                    const root = try s.place(source.member.value);
-                    try s.emit(.{ .fake_read = .{ .cause = .destructure, .place = root } }, o);
-                    return s.assign(d, .{ .use = try s.memberConstant(t, s.ts.field(t, .ref, .ty), .empty) }, o);
-                }
                 if (adjust.shared(s, b.value)) |def| {
                     if (b.mutability == .mut and s.facts.statics.get(def).?.mutability != .mut) return error.GapImmutableStaticBorrow;
                     return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
@@ -1237,13 +1246,23 @@ const Builder = struct {
             .task_context => try @import("future.zig").context(s, d, t, o),
             .zero_sized => try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o),
             .inline_for => |v| {
-                if (hir.reflection(s.h.exprs[@backingInt(v.domain)]) == null) try s.discard(v.domain);
                 const key = s.t.pat_ty[@backingInt(v.pat)];
-                const active = !v.from_value and s.ts.tag(s.t.expr_ty[@backingInt(v.domain)]) == .ref and s.ts.tag(key) == .param;
+                const subject = s.t.expr_ty[@backingInt(v.domain)];
+                const active = !v.from_value and s.ts.tag(subject) == .ref and s.ts.tag(key) == .param;
+                const payload = s.ts.tag(key) == .ref;
+                // The borrow that the arm or the payload's members are parts of lasts as long as the loop.
+                const looked: P = if (active or payload) held: {
+                    const p = try s.temp(subject, o);
+                    try s.into(v.domain, p);
+                    break :held p;
+                } else undefined;
+                if (!active and !payload and hir.reflection(s.h.exprs[@backingInt(v.domain)]) == null) try s.discard(v.domain);
+                if (active) try s.members.put(s.a, key, try s.project(looked, .deref));
+                const round_mark = s.active.items.len;
                 const done = try s.block();
                 const exit = try s.block();
                 const head = if (active) done else try s.block();
-                try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = mark });
+                try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = round_mark });
                 // A value chooses exactly one arm. A query or payload can
                 // have zero or many members, so check both edges.
                 if (!active) {
@@ -1253,19 +1272,20 @@ const Builder = struct {
                     s.finish(.{ .false_edge = .{ .real = done, .imaginary = round } }, o);
                     s.start(round);
                 }
-                const value: g.Operand = if (s.ts.tag(key) == .ref)
-                    try s.memberConstant(key, s.ts.field(key, .ref, .ty), .empty)
+                const value: g.Operand = if (payload)
+                    .{ .copy = try s.memberBorrow(try s.project(looked, .deref), key, o) }
                 else
                     .{ .constant = .{ .ty = key, .value = .zero_sized } };
                 try s.bind(v.pat, value, o);
                 try s.discard(v.body);
-                try s.end(mark, o);
+                try s.end(round_mark, o);
                 s.finish(.{ .goto = head }, o);
                 s.start(done);
                 try s.assign(d, .{ .use = unit }, o);
                 s.finish(.{ .goto = exit }, o);
                 s.start(exit);
                 _ = s.labels.pop();
+                try s.end(mark, o);
             },
             .member => try s.readInto(e, t, d, o),
             .err => return error.GapErrorExpression,

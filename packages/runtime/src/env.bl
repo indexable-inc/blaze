@@ -1,5 +1,5 @@
 //! Environment variables (packages/runtime/std.md, `Env`): the world's, read once when it
-//! was made (handed in by the entry until `bstd::rt` reads the start block), and narrowed to
+//! was made (handed in by the entry until `blaze_runtime::rt` reads the start block), and narrowed to
 //! named ones by [`Env::only`], which never widens.
 //!
 //! A variable is named by a [`VarName`], never a string ("Names are typed, and authority is
@@ -238,7 +238,7 @@ pub struct NotAllowed {
 
 impl fmt::Display for NotAllowed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::env get of {}: this Env was narrowed to other variables (Env::only) and may not read it", self.name)
+        write!(f, "blaze_runtime::env get of {}: this Env was narrowed to other variables (Env::only) and may not read it", self.name)
     }
 }
 
@@ -256,10 +256,10 @@ pub enum TempDirError<'a> {
     NotRooted(NotRooted<'a>),
 }
 
-/// `bstd::env temp_dir: ...`, naming `TMPDIR` and, for a relative value, the value (lossy).
+/// `blaze_runtime::env temp_dir: ...`, naming `TMPDIR` and, for a relative value, the value (lossy).
 impl Show for TempDirError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::env temp_dir: ");
+        out.str("blaze_runtime::env temp_dir: ");
         match self {
             TempDirError::NotAllowed => {
                 out.str("this Env was narrowed to other variables (Env::only) and may not read TMPDIR");
@@ -521,18 +521,18 @@ impl Env {
         self.vars.each_os().filter(|(name, _)| self.may_read_bytes(name.as_bytes()))
     }
 
-    /// The variables this may read, as pairs in `alloc`, for code below bstd that takes a
+    /// The variables this may read, as pairs in `alloc`, for code below runtime that takes a
     /// [`blaze_own::EnvView`] (`EnvView { vars: &pairs }`): what this `Env` allows, never one
     /// more, borrowed from the world (no name or value is copied). Cost: one scan to count, one
     /// allocation of that many pairs, one scan to fill. An allocator that refuses is
-    /// [`Stopped::OutOfMemory`] naming `bstd::env pairs_in` and the bytes asked; nothing is
+    /// [`Stopped::OutOfMemory`] naming `blaze_runtime::env pairs_in` and the bytes asked; nothing is
     /// read from the process here, the world's environment was read when it was made.
     /// The allocator may block. Use [`Env::each_os`] for nonblocking iteration.
     pub fn pairs_in(&self) -> Result<blaze_own::cap::Vec<(&OsStr, &OsStr)>, Stopped>
     using alloc: blaze_own::Alloc<'_> {
         let count = self.each_os().count();
         let mut pairs = blaze_own::cap::Vec::try_with_capacity(count)
-            .map_err(|error| crate::mem::scratch_oom(error, "bstd::env pairs_in"))?;
+            .map_err(|error| crate::mem::scratch_oom(error, "blaze_runtime::env pairs_in"))?;
         for pair in self.each_os() {
             pairs.push(pair);
         }

@@ -105,6 +105,30 @@ test "MAP_JIT ADRP + ADD loads a string beyond 1.5 MiB of rodata" {
     try testing.expectEqual(@as(u64, 'Z'), try arena.call0(id));
 }
 
+test "MAP_JIT typed vector load survives overwriting both source lanes" {
+    var mod: Module = .{};
+    defer mod.deinit(testing.allocator);
+    var b = try fixture.builder("snapshot", &.{ .ptr, .ptr });
+    defer b.deinit();
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const x = try b.load128(.u64x2, src);
+    const zero = try b.constU64(0);
+    try b.store64(src, zero, 0);
+    try b.store64(src, zero, 8);
+    const sum = try b.binary128(.vadd_u64x2, x, x);
+    _ = try b.vector(.vstore128, sum, dst, ssa.NONE);
+    try b.ret(try b.load64(dst, 8));
+    _ = try mod.addFunction(testing.allocator, try b.finish());
+    var arena = try fixture.load(&mod);
+    defer arena.deinit();
+    var input = [2]u64{ std.math.maxInt(u64), 21 };
+    var output: [2]u64 = @splat(0);
+    try testing.expectEqual(@as(u64, 42), try arena.call2(0, @intFromPtr(&input), @intFromPtr(&output)));
+    try testing.expectEqual([2]u64{ 0, 0 }, input);
+    try testing.expectEqual([2]u64{ std.math.maxInt(u64) - 1, 42 }, output);
+}
+
 test "MAP_JIT signed and unsigned high products, carry and borrow on runtime operands" {
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);

@@ -91,6 +91,7 @@ struct SparseStorage<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for SparseStorage<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
         (

@@ -46,7 +46,7 @@ pub enum TempDirError {
 
 impl Show for TempDirError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::fs temp_dir: ");
+        out.str("blaze_runtime::fs temp_dir: ");
         match self {
             TempDirError::Prefix { prefix } => {
                 out.str("the prefix \"").str(prefix).str("\" is empty, longer than ").int(TEMP_PREFIX_MOST).str(" bytes, or no one part of a name");
@@ -93,7 +93,7 @@ impl Dir<ReadWrite> {
             return Err(TempDirError::Prefix { prefix });
         }
         let TempTag(nonce, sequence) = TempTag(self.io.fresh_nonce(), self.io.fresh());
-        let mut name = Bytes::new_in(cx.frame(), "bstd::fs temp_dir: its name");
+        let mut name = Bytes::new_in(cx.frame(), "blaze_runtime::fs temp_dir: its name");
         name.try_extend(b".").map_err(TempDirError::Stopped)?;
         name.try_extend(prefix.as_bytes()).map_err(TempDirError::Stopped)?;
         name.try_extend(b".").map_err(TempDirError::Stopped)?;

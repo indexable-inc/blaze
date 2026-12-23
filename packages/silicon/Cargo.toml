@@ -14,10 +14,19 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-atomics.workspace = true
+blaze-error.workspace = true
+blaze-int.workspace = true
+blaze-machine.workspace = true
+blaze-own.workspace = true
+blaze-runtime.workspace = true
+blaze-safety.workspace = true
 blaze-core.workspace = true
 blaze-hw-probe.workspace = true
-blaze-std.workspace = true
 blaze-text.workspace = true
+
+[dev-dependencies]
+blaze-runtime = { workspace = true, features = ["testing"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 blaze-objc = { path = "../objc" }

@@ -173,6 +173,14 @@ const Constants = struct {
     pub fn visit(self: *Constants, t: T) anyerror!T {
         const q = self.queue;
         if (!q.ts.flags(t).has_unevaluated) return t;
+        // This projection consumes its own constant on the worker that reads
+        // the reflected identities. Keep the body and arguments until then.
+        if (q.ts.tag(t) == .alias) {
+            const a = q.ts.get(t).alias;
+            if (a.kind == .projection) if (q.q.lang(.blaze_described)) |tr| {
+                if (q.q.parent(a.def) == tr) return t;
+            };
+        }
         if (self.depth >= 128) return error.ConstantDepth;
         self.depth += 1;
         defer self.depth -= 1;
@@ -216,7 +224,20 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .errors = &bodies.errors, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .errors = &bodies.errors, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .described = &described, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+
+// Resolve the identity on the same worker that evaluated the block. Only the
+// resulting interned type can be shared, never the evaluator’s reverse map.
+fn described(q: *DB.Worker, d: Def, args: T) @import("../types/query.zig").Error!T {
+    const queue = Queue.evaluator(q) catch return error.OutOfMemory;
+    const value = switch (try queue.constant(d, args, null)) {
+        .value => |v| v,
+        .open => return q.gap(d, "type description depends on an open parameter"),
+        .cycle => return q.fail(d, "cycle evaluating the type description"),
+        .fault => |f| return q.repeat(d, f),
+    };
+    return @import("type_info.zig").describe(queue, d, value, "");
+}
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, null);
@@ -1846,6 +1867,8 @@ pub const Queue = struct {
         prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
+            // A stored body only needs its operands patched in the final copy.
+            if (p.queue.workOf(i).linked != null) return;
             p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
                 p.queue.workOf(i).failure = err;
                 return;
@@ -1988,6 +2011,7 @@ pub const Queue = struct {
     }
 
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
+        var timer = @import("../../accel/platform.zig").Timer.start();
         try self.sections.place(self, null);
         var i: usize = 0;
         var ahead = try record.Ahead.init(self, workers);
@@ -1999,6 +2023,7 @@ pub const Queue = struct {
             const end = self.jobs.items.len;
             while (i < end) : (i += 1) try self.prepare(i);
         }
+        timer.lap("mono discover");
         var held: []const ssa.DataPointer = &.{};
         if (self.out.archives.len != 0) {
             const Natives = @import("natives.zig").Natives;
@@ -2013,7 +2038,16 @@ pub const Queue = struct {
         }
         try @import("effects/mod.zig").check(self);
         try @import("effects/callbacks.zig").check(self);
+        timer.lap("mono effects");
         try self.pool.finish(&self.ids);
+        if (self.out.kept) |k| {
+            const below = if (self.q.db.base) |b| b.crates.unkept.len else 0;
+            var callers = self.pool.locations.keyIterator();
+            while (callers.next()) |site| if (site.crate >= below) {
+                k.positions.* = true;
+                break;
+            };
+        }
         if (self.root) |root| if (root.harness != Def.none or self.out.test_child) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
@@ -2023,6 +2057,7 @@ pub const Queue = struct {
             } else false;
         };
         try self.out.module.mergeDataPointers(self.a, held);
+        timer.lap("mono data");
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         const owners = try self.a.alloc(Def, n);
@@ -2037,18 +2072,22 @@ pub const Queue = struct {
             for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (mine.failure) |err| return err;
-                try retain(self.a, func);
+                if (mine.linked) |l| {
+                    func.* = try record.link(self.a, l.code.?, l.sites);
+                } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
             const lowered = try self.lower(j, self.a);
             self.out.module.functions.items[j] = lowered;
         }
+        timer.lap("mono emit");
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
+        timer.report("mono slices");
         self.out.at = Def.none;
     }
 };

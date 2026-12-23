@@ -1,7 +1,7 @@
-//! Thin OS runtime probe for [`FsCaps`] (`bstd::fs::probe`).
+//! Thin OS runtime probe for [`FsCaps`] (`blaze_runtime::fs::probe`).
 //!
 //! Kept outside `#![blaze::sans_io]` `fs::opts` (Rule 14) because it invokes the kernel via
-//! already-existing safe `blaze-sys` calls (Rule 87: zero new raw syscalls in `bstd`, zero
+//! already-existing safe `blaze-sys` calls (Rule 87: zero new raw syscalls in `runtime`, zero
 //! `unsafe`, zero heap allocations, zero `core::fmt`, zero `as` casts).
 //!
 //! Callers probe once per mount root (Rule 74 `verify-once`) and thread the resulting [`FsCaps`]

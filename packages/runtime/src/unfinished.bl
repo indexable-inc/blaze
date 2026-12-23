@@ -65,7 +65,7 @@ impl Drop for Unfinished {
     fn drop(&mut self) {
         if !crate::rt::panicking() {
             panic!(
-                "bstd: a `{}` made at {} was dropped unfinished; it is finished with {} \
+                "runtime: a `{}` made at {} was dropped unfinished; it is finished with {} \
                  (std.md, \"Values that must be finished\": built by blaze this is a compile \
                  error, and in a debug build of rustc's it stops here)",
                 self.ty, self.made_at, self.finished_by
