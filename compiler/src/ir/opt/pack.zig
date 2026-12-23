@@ -131,3 +131,93 @@ pub const Store = struct {
         };
     }
 };
+
+/// Borrowed messages. A transport authenticates each (domain, key, bytes)
+/// before delivery. Absence costs a retry or a local compile, never a
+/// negative cache entry. One batch is bounded by one pack.
+pub const Request = struct { domain: Key, keys: []const Key };
+pub const Answer = struct { domain: Key, key: Key, bytes: S };
+pub const batch_max = limit / 36;
+
+/// Read only from a validated pack in the requested namespace. The caller
+/// owns the answer slots and keeps the pack alive through transmission.
+pub fn answer(store: *const Store, request: Request, out: []Answer) []Answer {
+    if (!std.mem.eql(u8, &store.domain, &request.domain)) return out[0..0];
+    if (request.keys.len > batch_max) return out[0..0];
+    var left: usize = limit;
+    var count: usize = 0;
+    for (request.keys) |key| {
+        if (count == out.len) break;
+        const row = store.rows.get(key) orelse continue;
+        if (row.bytes.len > left) break;
+        left -= row.bytes.len;
+        out[count] = .{ .domain = store.domain, .key = key, .bytes = row.bytes };
+        count += 1;
+    }
+    return out[0..count];
+}
+
+pub const Batch = struct {
+    domain: Key,
+    wanted: std.AutoArrayHashMapUnmanaged(Key, ?S) = .empty,
+    left: usize = limit,
+
+    /// Add in function order. Equal bodies share both request and result.
+    pub fn want(b: *Batch, a: A, key: Key) !void {
+        if (b.wanted.contains(key)) return;
+        if (b.wanted.count() == batch_max) return error.StreamTooLong;
+        try b.wanted.put(a, key, null);
+    }
+
+    /// A fresh request after loss contains just the unanswered keys.
+    pub fn ask(b: *const Batch, out: []Key) Request {
+        var n: usize = 0;
+        for (b.wanted.keys(), b.wanted.values()) |key, value| {
+            if (n == out.len) break;
+            if (value != null) continue;
+            out[n] = key;
+            n += 1;
+        }
+        return .{ .domain = b.domain, .keys = out[0..n] };
+    }
+
+    /// Borrow authenticated bytes until the batch is consumed.
+    pub fn acceptVerified(b: *Batch, row: Answer) bool {
+        if (!std.mem.eql(u8, &b.domain, &row.domain)) return false;
+        const slot = b.wanted.getPtr(row.key) orelse return false;
+        if (slot.* != null or row.bytes.len > b.left) return false;
+        b.left -= row.bytes.len;
+        slot.* = row.bytes;
+        return true;
+    }
+};
+
+test "native pack exchange loses repeats and reorders replies" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const domain = @as(Key, @splat(8));
+    var peer: Store = .{ .a = a, .io = t.io, .options = .{ .name = "peer" }, .domain = domain, .paths = .{ "", "" }, .keys = &.{} };
+    var batch: Batch = .{ .domain = domain };
+    const values = [_]S{ "first", "second", "third" };
+    for (values, 0..) |bytes, i| {
+        const key = @as(Key, @splat(@intCast(i)));
+        try peer.rows.put(a, key, .{ .bytes = bytes, .base = true });
+        try batch.want(a, key);
+        try batch.want(a, key);
+    }
+    var keys: [4]Key = undefined;
+    var rows: [4]Answer = undefined;
+    const sent = answer(&peer, batch.ask(&keys), &rows);
+    try t.expectEqual(3, sent.len);
+    var wrong = sent[1];
+    wrong.domain[0] ^= 1;
+    try t.expect(!batch.acceptVerified(wrong));
+    for ([_]usize{ 2, 2, 0 }) |i| _ = batch.acceptVerified(sent[i]);
+    const retry = answer(&peer, batch.ask(&keys), &rows);
+    try t.expectEqual(1, retry.len);
+    try t.expect(batch.acceptVerified(retry[0]));
+    try t.expectEqual(0, batch.ask(&keys).keys.len);
+    for (values, batch.wanted.values()) |expected, got| try t.expectEqualSlices(u8, expected, got.?);
+}
