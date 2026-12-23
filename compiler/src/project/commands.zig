@@ -144,7 +144,57 @@ const Records = struct {
         for (x.asked) |*one| try one.run(db, keeping);
     }
 };
+const Opened = struct {
+    dir: S,
+    name: S,
+    alone: bool,
+    package: project.Package,
+    db: *session.Database,
+    library: ?*Library,
+    settling: ?Settling,
+    program: ?*ProgramImage,
+    own: Own,
+    start: u64,
+    built: u64,
+};
+
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
+    const backing = general;
+    const opened = try openQueries(a, io, shared, given, target, workers, w, how);
+    errdefer if (opened.library) |l| keep(l, w);
+    const start = opened.start;
+    const built = opened.built;
+    const dir = opened.dir;
+    const db = opened.db;
+    const all = opened.library orelse shared;
+    const settling = opened.settling;
+    var p = opened.package;
+    errdefer p.release();
+    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
+    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
+    const also = if (how.records) |x| try x.choose(a, &p, w) else null;
+    const judged = try a.create(verdicts.Own);
+    judged.* = .{};
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (opened.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
+    const whole = now() - built;
+    const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
+    return .{
+        .dir = dir,
+        .name = opened.name,
+        .alone = opened.alone,
+        .package = p,
+        .db = db,
+        .report = found,
+        .library = opened.library,
+        .settling = settling,
+        .own = opened.own,
+        .judged = judged,
+        .program = if (settling != null) opened.program else null,
+        .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
+    };
+}
+
+fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Opened {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -251,27 +301,18 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         break :blk db;
     };
     const built = now();
-    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
-    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
-    const also = if (how.records) |x| try x.choose(a, &p, w) else null;
-    const judged = try a.create(verdicts.Own);
-    judged.* = .{};
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
-    const whole = now() - built;
-    const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
         .dir = dir,
         .name = std.fs.path.stem(real),
         .alone = file != null,
         .package = p,
         .db = db,
-        .report = found,
         .library = lib,
         .settling = settling,
         .own = own,
-        .judged = judged,
-        .program = if (settling != null) above.program else null,
-        .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
+        .program = above.program,
+        .start = start,
+        .built = built,
     };
 }
 
