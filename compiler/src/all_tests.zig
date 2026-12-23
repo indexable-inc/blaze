@@ -110,8 +110,12 @@ comptime {
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/inliner.zig");
     _ = @import("ir/opt/licm.zig");
+    _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/profile.zig");
+    _ = @import("ir/opt/range.zig");
+    _ = @import("ir/opt/reductions.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rules.zig");
@@ -269,6 +273,7 @@ comptime {
     _ = @import("rust/host/probes.zig");
     _ = @import("rust/host/records.zig");
     _ = @import("rust/host/reruns.zig");
+    _ = @import("rust/host/script_inputs.zig");
     _ = @import("rust/host/server.zig");
     _ = @import("rust/host/spawn.zig");
     _ = @import("rust/host/statics.zig");
