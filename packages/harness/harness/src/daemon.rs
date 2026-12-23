@@ -735,7 +735,7 @@ impl Daemon {
             if let Err(p) = reader_thread.join() {
                 eprintln!("session {id}: PTY reader panicked: {}", panic_text(&*p));
             }
-            archive::compact_bg(format!("s{}", s.id));
+            archive::compact_bg(format!("s{}", s.id), s.heap.shared());
         }).map_err(rollback)?;
         start.send(()).context("starting PTY reader")?;
         self.sessions.lock().insert(id, session);
@@ -1353,7 +1353,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     let next = db::max_session_id().context("reading the last session id")?.checked_add(1).context("session IDs exhausted")?;
     std::thread::spawn(move || {
         runs::backfill(a);
-        archive::compact_pending();
+        archive::compact_pending(a);
         chat::backfill_titles(a);
     });
     std::thread::spawn(move || messages::poll(a));

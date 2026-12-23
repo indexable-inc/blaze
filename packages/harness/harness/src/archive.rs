@@ -6,6 +6,7 @@
 //! Lines follow one rule shared with the REPL's live reader (src/sql.ts): split on '\n' (dropped),
 //! a trailing piece without '\n' is a line when non-empty, bytes decoded as lossy UTF-8.
 use crate::db;
+use crate::proto::H;
 use crate::err::{Context, Error, Result};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
@@ -25,14 +26,22 @@ const SCHEMA: &str = "message line {
 
 const GROUP_ROWS: usize = 128 * 1024;
 
-#[derive(Default)]
 struct Rows {
     text_bytes: usize,
     object: Vec<ByteArray>,
     stream: Vec<ByteArray>,
-    line_no: Vec<i64>,
-    ts_ms: Vec<Option<i64>>,
+    line_no: blaze_own::Vec<i64, H>,
+    ts_ms: blaze_own::Vec<Option<i64>, H>,
     text: Vec<ByteArray>,
+}
+
+impl Rows {
+    fn new(a: H) -> Self {
+        Self {
+            text_bytes: 0, object: Vec::new(), stream: Vec::new(), text: Vec::new(),
+            line_no: blaze_own::Vec::new_in(a), ts_ms: blaze_own::Vec::new_in(a),
+        }
+    }
 }
 
 fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result<()> {
@@ -61,12 +70,12 @@ fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result
         i += 1;
     }
     rg.close()?;
-    *rows = Rows::default();
+    *rows = Rows::new(*rows.line_no.allocator());
     Ok(())
 }
 
 /// Write `root`'s streams to its parquet file and mark them compacted. Idempotent.
-pub fn compact(root: &str) -> Result<()> {
+pub fn compact(root: &str, a: H) -> Result<()> {
     let streams = db::tree_streams(root).with_context(|| format!("list streams for {root}"))?;
     if streams.is_empty() {
         return Ok(());
@@ -76,7 +85,7 @@ pub fn compact(root: &str) -> Result<()> {
     let tmp = out.with_extension("tmp");
     let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?)).build();
     let mut w = SerializedFileWriter::new(std::fs::File::create(&tmp)?, Arc::new(parse_message_type(SCHEMA)?), Arc::new(props))?;
-    let mut rows = Rows::default();
+    let mut rows = Rows::new(a);
     for (object, stream, path) in &streams {
         let f = std::fs::File::open(path).with_context(|| format!("open stream {}", path.display()))?;
         let mut r = std::io::BufReader::with_capacity(1 << 20, f);
@@ -107,8 +116,8 @@ pub fn compact(root: &str) -> Result<()> {
             n = n.checked_add(1).context("archive line number overflow")?;
             rows.object.push(ByteArray::from(object.as_str()));
             rows.stream.push(ByteArray::from(stream.as_str()));
-            rows.line_no.push(n);
-            rows.ts_ms.push(ts);
+            rows.line_no.try_push(n).map_err(|e| e.why)?;
+            rows.ts_ms.try_push(ts).map_err(|e| e.why)?;
             let text = String::from_utf8_lossy(&buf);
             rows.text_bytes += text.len();
             rows.text.push(ByteArray::from(text.as_bytes().to_vec()));
@@ -125,18 +134,18 @@ pub fn compact(root: &str) -> Result<()> {
 }
 
 /// Compact in the background, logging failures.
-pub fn compact_bg(root: String) {
+pub fn compact_bg(root: String, a: H) {
     std::thread::spawn(move || {
-        if let Err(e) = compact(&root) {
+        if let Err(e) = compact(&root, a) {
             eprintln!("compact {root}: {e:#}");
         }
     });
 }
 
 /// Startup: compact every finished object that isn't yet.
-pub fn compact_pending() {
+pub fn compact_pending(a: H) {
     for root in db::uncompacted_roots() {
-        if let Err(e) = compact(&root) {
+        if let Err(e) = compact(&root, a) {
             eprintln!("compact {root}: {e:#}");
         }
     }

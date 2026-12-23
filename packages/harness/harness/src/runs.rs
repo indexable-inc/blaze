@@ -579,7 +579,7 @@ fn start(
         let id3 = id2.clone();
         if let Err(e) = tokio::task::spawn_blocking(move || {
             index(&id3, a);
-            archive::compact_bg(id3);
+            archive::compact_bg(id3, a);
         })
         .await
         {
