@@ -1,5 +1,5 @@
 //! An [`Addr`] from a `core::net::SocketAddr` ([`Addr::tcp_of`], [`Addr::udp_of`]): what a
-//! program that already holds a parsed address hands bstd, with nothing printed through
+//! program that already holds a parsed address hands runtime, with nothing printed through
 //! `core::fmt`. The IP is written as text into a stack buffer (IPv4 dotted; IPv6 in RFC 5952's
 //! form, lowercase, the longest run of zero groups as `::`, an IPv4-mapped one as
 //! `::ffff:a.b.c.d`, in brackets) and checked by [`HostPort::new`], so
@@ -27,7 +27,7 @@ pub enum AddrOfError {
 
 impl Show for AddrOfError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::net Addr from a SocketAddr: ");
+        out.str("blaze_runtime::net Addr from a SocketAddr: ");
         match self {
             AddrOfError::Scoped { scope_id, flowinfo } => {
                 out.str("an IPv6 address with scope id ").int(*scope_id).str(" and flow label ").int(*flowinfo).str(", which a HostPort cannot hold");

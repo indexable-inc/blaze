@@ -69,7 +69,7 @@ pub enum GatherError {
 impl fmt::Display for GatherError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GatherError::Buffer { gathered, why } => write!(f, "bstd::gathered {gathered}: its sorted gather's buffer: {why}"),
+            GatherError::Buffer { gathered, why } => write!(f, "blaze_runtime::gathered {gathered}: its sorted gather's buffer: {why}"),
         }
     }
 }

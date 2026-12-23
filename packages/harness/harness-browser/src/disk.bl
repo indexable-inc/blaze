@@ -1,7 +1,7 @@
 //! The process's files, as extensions.bl's [`Disk`]: a thin driver over std's file system.
 //!
-//! On std because bstd's `Fs`/`Dir` asks a `Cx` for every call and harness-browser's CEF callbacks have none (the
-//! list is asked from the UI thread inside a CEF task). The bstd piece that would replace it is listed in the report
+//! On std because the runtime's `Fs`/`Dir` asks a `Cx` for every call and harness-browser's CEF callbacks have none (the
+//! list is asked from the UI thread inside a CEF task). The the runtime piece that would replace it is listed in the report
 //! as a gap (`Fs::read_detached`).
 use core::alloc::Allocator;
 use std::io::Read;

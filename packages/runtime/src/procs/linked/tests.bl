@@ -51,7 +51,7 @@ fn host_run_error_displays_os_errno_when_present() {
     };
     let mut buf = StackBuf::new();
     write!(buf, "{without_os}").expect("fits");
-    assert_eq!(buf.as_str(), "bstd::procs run child, Start: the host refused: starting it");
+    assert_eq!(buf.as_str(), "blaze_runtime::procs run child, Start: the host refused: starting it");
 
     let with_os = RunError {
         step: RunStep::Start,
@@ -62,7 +62,7 @@ fn host_run_error_displays_os_errno_when_present() {
     write!(buf2, "{with_os}").expect("fits");
     let rendered = buf2.as_str();
     assert!(
-        rendered.starts_with("bstd::procs run child, Start: the host refused: starting it: ") && rendered.contains("24"),
+        rendered.starts_with("blaze_runtime::procs run child, Start: the host refused: starting it: ") && rendered.contains("24"),
         "expected OS errno in rendered error, got: {rendered}"
     );
 }

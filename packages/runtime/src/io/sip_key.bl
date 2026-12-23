@@ -5,7 +5,7 @@
 //! the bytes are the seeded world's, so a run keyed this way places every key alike when it is
 //! replayed by its seed.
 //!
-//! Why not from an [`Rng`](crate::rng::Rng): bstd's generator is SplitMix64, whose every output
+//! Why not from an [`Rng`](crate::rng::Rng): runtime's generator is SplitMix64, whose every output
 //! inverts to its state, and every generator of a world is forked from one stream; one number
 //! of any of them shown to an attacker (a temporary name, a request id) would give every key
 //! drawn from that stream. Sixteen fresh bytes of the driver's source share nothing with any
@@ -33,7 +33,7 @@ impl Io {
     fn draw_sip_key(&self) -> SipKey {
         let tag = self.submit(|tag| Effect::Random { len: 16, tag });
         let until = Deadline::after(self.now(), self.limits.abandon_wait);
-        match self.settle(tag, until, "bstd.io.sip_key") {
+        match self.settle(tag, until, "runtime.io.sip_key") {
             Ok(Done::Random(bytes)) if bytes.len() == 16 => {
                 let mut low = [0; 8];
                 let mut high = [0; 8];
@@ -41,8 +41,8 @@ impl Io {
                 high.copy_from_slice(&bytes[8..]);
                 SipKey::new(u64::from_le_bytes(low), u64::from_le_bytes(high))
             }
-            Ok(done) => panic!("bstd: Io::sip_key: the driver answered {done:?}, not 16 random bytes"),
-            Err(stopped) => panic!("bstd: Io::sip_key: the driver did not answer: {stopped}"),
+            Ok(done) => panic!("runtime: Io::sip_key: the driver answered {done:?}, not 16 random bytes"),
+            Err(stopped) => panic!("runtime: Io::sip_key: the driver did not answer: {stopped}"),
         }
     }
 }

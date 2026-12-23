@@ -240,7 +240,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
     /// The child's environment, as the start must give it: exactly the spec's pairs.
     pub fn env(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         self.env_rows.iter().map(|&(k, v, end)| {
-            const PUSHED: &str = "blaze-std hermetic machine: the env text was pushed from `&str`s";
+            const PUSHED: &str = "blaze-runtime hermetic machine: the env text was pushed from `&str`s";
             let key = core::str::from_utf8(&self.env_text[k..v]).expect(PUSHED);
             let value = core::str::from_utf8(&self.env_text[v..end]).expect(PUSHED);
             (key, value)
@@ -501,5 +501,5 @@ pub(super) fn decimal(mut value: u64, into: &mut [u8; 20]) -> &str {
             break;
         }
     }
-    core::str::from_utf8(&into[at..]).expect("blaze-std hermetic machine: decimal digits are ASCII")
+    core::str::from_utf8(&into[at..]).expect("blaze-runtime hermetic machine: decimal digits are ASCII")
 }

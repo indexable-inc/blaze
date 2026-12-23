@@ -19,13 +19,16 @@ name = "harness-native"
 path = "src/main.bl"
 
 [dependencies]
+blaze-image.workspace = true
+blaze-runtime.workspace = true
+blaze-safety.workspace = true
+blaze-unicode.workspace = true
 # `std`: `ToValue`/`FromValue` for the std `String`/`Vec`/`PathBuf` the app still holds (phase 2 ports them).
 blaze-data = { workspace = true, features = ["std"] }
 blaze-ecs.workspace = true
 blaze-hash.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
-blaze-std.workspace = true
 blaze-text.workspace = true
 harness-native-blaze.workspace = true
 blaze-commonmark = { path = "../../commonmark" }
@@ -86,4 +89,5 @@ harness-mach.workspace = true
 unsafe_code = "allow"
 
 [dev-dependencies]
+blaze-assert.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }

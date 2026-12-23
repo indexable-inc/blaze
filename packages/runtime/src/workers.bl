@@ -59,7 +59,7 @@
 //!
 //! # Waits account themselves
 //!
-//! Every bstd wait (`Cx::wait`, `Cx::wait_for`, a join's park) charges, on its way out, the
+//! Every runtime wait (`Cx::wait`, `Cx::wait_for`, a join's park) charges, on its way out, the
 //! time it was parked to the meter of the worker the task is on as it returns, under the wait's
 //! static name and an id where the caller has one ([`blaze_meter::Waited`]: the top
 //! [`blaze_meter::WAIT_ROWS`] names by time and an "other" row, its total exact). A task's
@@ -70,7 +70,7 @@
 //! # The allocator
 //!
 //! A `Workers`' cells are one sparse reservation of blaze-mem ([`Region::reserve_sparse`]):
-//! the header, then a column of bstd's own cells, then one column per slot. Address space is
+//! the header, then a column of runtime's own cells, then one column per slot. Address space is
 //! reserved for every cell the limits allow; only the pages a worker touches are ever backed,
 //! so 512 workers' worth of columns costs the cells of the workers that ran. Each cell is
 //! padded to the cache line (no two workers share a line), at most [`CELL_MOST`] bytes: a
@@ -113,7 +113,7 @@
 //! # A crate above adds its own slot
 //!
 //! The type checker keeps a solver cache per worker; the store keeps a read buffer per worker.
-//! Neither crate is touched by bstd: each exports the key's type and a `register` function that
+//! Neither crate is touched by runtime: each exports the key's type and a `register` function that
 //! main calls, and its drivers take the key.
 //!
 //! ```ignore
@@ -137,7 +137,7 @@
 //! }
 //!
 //! // The command's main (`blaze`), before the pool runs anything:
-//! bstd::rt::run_with_workers(os, WorkersSetup { limits: Limits::SHIPPED, seed: None, models: 0 },
+//! blaze_runtime::rt::run_with_workers(os, WorkersSetup { limits: Limits::SHIPPED, seed: None, models: 0 },
 //!     |opts, heap| Slots { solver: SolverSlot::register(opts, heap.shared()), store: StoreSlot::register(opts, heap.shared()) },
 //!     |cx, io, heap, slots| command(cx, io, heap, &slots));
 //! ```
@@ -236,7 +236,7 @@ impl Limits {
     /// The smallest legal limits: one of each.
     pub const SMALLEST: Limits = Limits { most_workers: 1, callers: 1, most_slots: 1 };
 
-    /// As [`Limits::SHIPPED`] with no slots: the cells of bstd's own fields only, what a world
+    /// As [`Limits::SHIPPED`] with no slots: the cells of runtime's own fields only, what a world
     /// made without registered slots holds ([`crate::Io::simulated`], `Io::native_in`).
     pub const BARE: Limits = Limits { most_slots: 0, ..Limits::SHIPPED };
 }
@@ -282,30 +282,30 @@ impl core::fmt::Display for WorkersError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             WorkersError::TooManySlots { slot, most } => {
-                write!(f, "bstd::workers: slot {slot} is past the most slots, {most} (Limits::most_slots)")
+                write!(f, "runtime::workers: slot {slot} is past the most slots, {most} (Limits::most_slots)")
             }
             WorkersError::LimitTooLarge { limit, wanted, most } => {
-                write!(f, "bstd::workers: Limits::{limit} of {wanted} passes the most the type holds, {most}")
+                write!(f, "runtime::workers: Limits::{limit} of {wanted} passes the most the type holds, {most}")
             }
-            WorkersError::LimitZero { limit } => write!(f, "bstd::workers: {limit} is zero; at least one is needed"),
+            WorkersError::LimitZero { limit } => write!(f, "runtime::workers: {limit} is zero; at least one is needed"),
             WorkersError::CellTooLarge { slot, bytes, most } => write!(
                 f,
-                "bstd::workers: slot {slot}'s cell is {bytes} bytes, past the most a cell takes, {most}: keep its bulk in the slot's allocator"
+                "runtime::workers: slot {slot}'s cell is {bytes} bytes, past the most a cell takes, {most}: keep its bulk in the slot's allocator"
             ),
             WorkersError::CellTooAligned { slot, align, most } => {
-                write!(f, "bstd::workers: slot {slot}'s value needs an alignment of {align}, past the cache line's, {most}")
+                write!(f, "runtime::workers: slot {slot}'s value needs an alignment of {align}, past the cache line's, {most}")
             }
             WorkersError::MakerTooLarge { slot, bytes, align } => write!(
                 f,
-                "bstd::workers: slot {slot}'s make captures {bytes} bytes aligned to {align}, past {MAKER_MOST} bytes aligned to 16"
+                "runtime::workers: slot {slot}'s make captures {bytes} bytes aligned to {align}, past {MAKER_MOST} bytes aligned to 16"
             ),
             WorkersError::CallersTaken { most } => {
-                write!(f, "bstd::workers: all {most} caller cells are leased (Limits::callers): a thread outside the pool found none")
+                write!(f, "runtime::workers: all {most} caller cells are leased (Limits::callers): a thread outside the pool found none")
             }
             WorkersError::CallersContended { attempts } => {
-                write!(f, "bstd::workers: caller cell lease did not settle within {attempts} attempts (contention)")
+                write!(f, "runtime::workers: caller cell lease did not settle within {attempts} attempts (contention)")
             }
-            WorkersError::Reserve(error) => write!(f, "bstd::workers: the cells' reservation was refused: {error}"),
+            WorkersError::Reserve(error) => write!(f, "runtime::workers: the cells' reservation was refused: {error}"),
         }
     }
 }
@@ -462,7 +462,7 @@ const IDLE: u8 = 1;
 const HELD: u8 = 2;
 const BROKEN: u8 = 3;
 
-/// bstd's own fields of a worker.
+/// runtime's own fields of a worker.
 struct Own {
     meter: Tally,
     rng: Option<SplitMix64>,
@@ -529,7 +529,7 @@ impl Core {
     }
 
     fn own(&self, id: WorkerId) -> &OwnCell {
-        assert!(id.0 < self.cells, "bstd::workers: worker {} is past the {} cells", id.0, self.cells);
+        assert!(id.0 < self.cells, "runtime::workers: worker {} is past the {} cells", id.0, self.cells);
         // SAFETY: inside the reservation (the bound above, `reserved_bytes`); a sparse region
         // reads zero until written, a valid unmade cell (`UNMADE`, `made` 0).
         unsafe { &*self.base().as_ptr().add(HEADER + idx(id.0) * OWN_STRIDE).cast::<OwnCell>() }
@@ -566,13 +566,13 @@ impl Core {
         let broken = Broken(&cell.state);
         let scratch = match Frame::new(Tag::Frames) {
             Ok(frame) => frame,
-            Err(error) => panic!("bstd::workers: worker {}'s scratch frame could not be made: {error}", id.0),
+            Err(error) => panic!("runtime::workers: worker {}'s scratch frame could not be made: {error}", id.0),
         };
         let rng = self.setup.seed.map(|seed| SplitMix64::new(SplitMix64::new(seed ^ (u64::from(id.0) << 32 | 0x5EED)).next_u64()));
         let telemetry = self.telemetry.map(|(level, alloc)| {
             match crate::telemetry::Cell::new(crate::telemetry::CellOpts { worker: id.0, level }, alloc) {
                 Ok(made) => made,
-                Err(error) => panic!("bstd::workers: worker {}'s telemetry cell could not be made: {error}", id.0),
+                Err(error) => panic!("runtime::workers: worker {}'s telemetry cell could not be made: {error}", id.0),
             }
         });
         // SAFETY: held by this thread (the caller's CAS), unmade: nothing else reads it.
@@ -775,7 +775,7 @@ fn reserved_bytes(cells: u32, slots: u32) -> Option<usize> {
     HEADER.checked_add(own)?.checked_add(columns).filter(|&bytes| isize::try_from(bytes).is_ok())
 }
 
-/// Every worker's state: bstd's own fields and the registered slots, one column each. A handle:
+/// Every worker's state: runtime's own fields and the registered slots, one column each. A handle:
 /// cloning it shares the cells, and the last one dropped drops them.
 pub struct Workers {
     core: NonNull<Core>,
@@ -783,7 +783,7 @@ pub struct Workers {
 
 // SAFETY: the header is written only before sealing (by the registration alone) and after it
 // only through atomics; a cell is reached only while held (its state byte), by one thread, and
-// every value in it is `Send` (`slot`'s bound; bstd's own fields are).
+// every value in it is `Send` (`slot`'s bound; runtime's own fields are).
 unsafe impl Send for Workers {}
 // SAFETY: as for `Send`: `&Workers` holds cells only through the state byte's CAS.
 unsafe impl Sync for Workers {}
@@ -800,7 +800,7 @@ impl Workers {
         Ok(Workers { core: opts.core })
     }
 
-    /// A `Workers` of `setup` with no slots: bstd's own fields only.
+    /// A `Workers` of `setup` with no slots: runtime's own fields only.
     pub fn bare(setup: WorkersSetup) -> Result<Workers, WorkersError> {
         Workers::new(WorkersOpts::new(setup)?)
     }
@@ -822,7 +822,7 @@ impl Workers {
     /// When `at` is outside the configured pool worker range.
     pub fn pool_worker(&self, at: u32) -> WorkerId {
         let most = self.core().setup.limits.most_workers;
-        assert!(at < most, "bstd::workers: pool worker {at} has no cell: Limits::most_workers is {most}");
+        assert!(at < most, "runtime::workers: pool worker {at} has no cell: Limits::most_workers is {most}");
         WorkerId(at)
     }
 
@@ -833,7 +833,7 @@ impl Workers {
     /// On a `Workers` with no simulated workers (a real world's).
     pub(crate) fn model(&self, worker: u32) -> WorkerId {
         let setup = self.core().setup;
-        assert!(setup.models > 0, "bstd::workers: a simulated seat on a Workers made with no simulated workers");
+        assert!(setup.models > 0, "runtime::workers: a simulated seat on a Workers made with no simulated workers");
         WorkerId(setup.limits.most_workers + worker % setup.models)
     }
 
@@ -945,7 +945,7 @@ impl Workers {
     }
 
     /// Each made cell of `key`'s column, in worker order, handed to `f`: a gather's reach
-    /// (`bstd::gathered::Gathered`). It holds no cell's state byte: another closure may hold
+    /// (`gathered::Gathered`). It holds no cell's state byte: another closure may hold
     /// a worker's cell meanwhile for its other columns and own fields, which this never
     /// touches; a cell still being made is read only up to the columns its `made` counts.
     ///
@@ -1016,11 +1016,11 @@ impl Workers {
 fn refused(busy: Busy) -> ! {
     match busy {
         Busy::Held { worker } => panic!(
-            "bstd::workers: worker {}'s cell is held already (D171: one closure holds a cell at a time; an `on_worker` inside another's, or two threads on one simulated world)",
+            "runtime::workers: worker {}'s cell is held already (D171: one closure holds a cell at a time; an `on_worker` inside another's, or two threads on one simulated world)",
             worker.0
         ),
         Busy::Broken { worker } => {
-            panic!("bstd::workers: worker {}'s cell is broken: a slot's make panicked at its first use", worker.0)
+            panic!("runtime::workers: worker {}'s cell is broken: a slot's make panicked at its first use", worker.0)
         }
     }
 }
@@ -1194,7 +1194,7 @@ impl Worker<'_> {
     pub fn rng(&mut self) -> &mut SplitMix64 {
         match &mut self.own.rng {
             Some(rng) => rng,
-            None => panic!("bstd::workers: worker {}'s random stream: its Workers was made with no seed (WorkersSetup::seed)", self.id.0),
+            None => panic!("runtime::workers: worker {}'s random stream: its Workers was made with no seed (WorkersSetup::seed)", self.id.0),
         }
     }
 }
@@ -1202,7 +1202,7 @@ impl Worker<'_> {
 #[cold]
 #[track_caller]
 fn other_workers(index: u32) -> ! {
-    panic!("bstd::workers: the key of slot {index} is another Workers': a key is used only with the Workers its registration made")
+    panic!("runtime::workers: the key of slot {index} is another Workers': a key is used only with the Workers its registration made")
 }
 
 /// One worker's trace rows, bounded: the newest [`TRACE_ROWS`] are kept, each one overwritten

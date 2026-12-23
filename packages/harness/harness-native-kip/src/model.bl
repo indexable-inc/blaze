@@ -24,7 +24,7 @@
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes};
 // Not yet on blaze-own: `Model` is held in a process static (`Character::kip`) with no allocator to name; it moves with
-// that static (the harness-bstd report).
+// that static (the harness-runtime report).
 use std::collections::BTreeMap;
 
 /// The most inks and parts a character has: what the shader's tables hold.
@@ -401,7 +401,7 @@ impl Model {
 
 /// `#rrggbb` as sRGB 0 to 1.
 pub fn hex_colour(s: &str) -> Option<[f32; 3]> {
-    match bstd::hex::decode_array::<3>(s.strip_prefix('#')?.as_bytes()) {
+    match blaze_hex::decode_array::<3>(s.strip_prefix('#')?.as_bytes()) {
         Ok(rgb) => Some(rgb.map(|b| f32::from(b) / 255.0)),
         Err(_) => None,
     }

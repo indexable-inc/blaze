@@ -1,6 +1,6 @@
 //! refused: E0499
 // Two live `get_mut` through one token (`cell.rs`'s fixture).
-use bstd::cell::{Token, TokenCell};
+use blaze_cell::{Token, TokenCell};
 
 pub fn run() {
     Token::scope(|mut token| {

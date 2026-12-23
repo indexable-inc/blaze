@@ -163,62 +163,62 @@ pub enum ZipError {
 impl fmt::Display for ZipError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            ZipError::Truncated => f.write_str("bstd::zip: truncated archive or header"),
+            ZipError::Truncated => f.write_str("zip: truncated archive or header"),
             ZipError::MissingEocd => {
-                f.write_str("bstd::zip: missing End of Central Directory record")
+                f.write_str("zip: missing End of Central Directory record")
             }
             ZipError::BadSignature { expected, found } => {
                 write!(
                     f,
-                    "bstd::zip: bad header signature 0x{found:08x} (expected 0x{expected:08x})"
+                    "zip: bad header signature 0x{found:08x} (expected 0x{expected:08x})"
                 )
             }
             ZipError::UnsupportedMethod { method } => {
                 write!(
                     f,
-                    "bstd::zip: unsupported compression method {method} (only Store=0 and Deflate=8 supported)"
+                    "zip: unsupported compression method {method} (only Store=0 and Deflate=8 supported)"
                 )
             }
             ZipError::UnsupportedEncrypted => {
-                f.write_str("bstd::zip: encrypted ZIP entries are not supported")
+                f.write_str("zip: encrypted ZIP entries are not supported")
             }
             ZipError::UnsupportedZip64 => {
-                f.write_str("bstd::zip: Zip64 and multi-disk ZIP archives are not supported")
+                f.write_str("zip: Zip64 and multi-disk ZIP archives are not supported")
             }
             ZipError::UnsafePath => {
-                f.write_str("bstd::zip: unsafe or invalid archive entry path (zip-slip refused)")
+                f.write_str("zip: unsafe or invalid archive entry path (zip-slip refused)")
             }
-            ZipError::InvalidUtf8 => f.write_str("bstd::zip: entry name is not valid UTF-8"),
+            ZipError::InvalidUtf8 => f.write_str("zip: entry name is not valid UTF-8"),
             ZipError::TooManyEntries { count, limit } => {
-                write!(f, "bstd::zip: archive has {count} entries, exceeding limit {limit}")
+                write!(f, "zip: archive has {count} entries, exceeding limit {limit}")
             }
             ZipError::EntryTooLarge { bytes, limit } => {
-                write!(f, "bstd::zip: entry size {bytes} bytes exceeds limit {limit}")
+                write!(f, "zip: entry size {bytes} bytes exceeds limit {limit}")
             }
             ZipError::TotalTooLarge { bytes, limit } => {
                 write!(
                     f,
-                    "bstd::zip: total uncompressed size {bytes} bytes exceeds limit {limit}"
+                    "zip: total uncompressed size {bytes} bytes exceeds limit {limit}"
                 )
             }
             ZipError::EntryOutOfRange { index, len } => {
-                write!(f, "bstd::zip: entry index {index} out of range (archive has {len} entries)")
+                write!(f, "zip: entry index {index} out of range (archive has {len} entries)")
             }
             ZipError::CrcMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::zip: CRC-32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
+                    "zip: CRC-32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
                 )
             }
             ZipError::SizeMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::zip: payload size mismatch (expected {expected} bytes, found {found})"
+                    "zip: payload size mismatch (expected {expected} bytes, found {found})"
                 )
             }
-            ZipError::Decompress(err) => write!(f, "bstd::zip: deflate decompression failed: {err}"),
-            ZipError::Compress(err) => write!(f, "bstd::zip: deflate compression failed: {err}"),
-            ZipError::Alloc(failure) => write!(f, "bstd::zip: {failure}"),
+            ZipError::Decompress(err) => write!(f, "zip: deflate decompression failed: {err}"),
+            ZipError::Compress(err) => write!(f, "zip: deflate compression failed: {err}"),
+            ZipError::Alloc(failure) => write!(f, "zip: {failure}"),
         }
     }
 }
@@ -983,7 +983,7 @@ mod tests {
             .add_file("empty_deflate.txt", b"", Compression::Deflate)
             .expect("empty deflate");
         writer
-            .add_file("docs/hello.txt", b"hello from bstd::zip!", Compression::Store)
+            .add_file("docs/hello.txt", b"hello from blaze_zip!", Compression::Store)
             .expect("store file");
 
         let mut repeated = OwnVec::new_in(alloc);
@@ -1014,7 +1014,7 @@ mod tests {
         let idx_hello = reader.find("docs/hello.txt").expect("find hello");
         assert_eq!(
             reader.read_entry_in(idx_hello, alloc).expect("read hello").as_slice(),
-            b"hello from bstd::zip!"
+            b"hello from blaze_zip!"
         );
 
         let idx_fox = reader.find("docs/fox.txt").expect("find fox");

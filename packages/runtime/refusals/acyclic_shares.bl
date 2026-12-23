@@ -2,7 +2,9 @@
 // `Shares::new` of a type that can come to own itself (its `Cycle` assertion).
 use std::cell::RefCell;
 
-use bstd::{cell::Token, own::{Shared, Shares}};
+use blaze_cell::Token;
+use blaze_reach::Shares;
+use blaze_runtime::own::Shared;
 
 pub struct Node {
     pub value: u32,

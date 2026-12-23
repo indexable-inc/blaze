@@ -1,6 +1,7 @@
 //! refused: Shares::join: the result holds N + M parts
 // One part and one part joined into a handle said to hold one.
-use bstd::{cell::Token, own::Shares};
+use blaze_cell::Token;
+use blaze_reach::Shares;
 
 pub fn run() {
     Token::scope(|token| {

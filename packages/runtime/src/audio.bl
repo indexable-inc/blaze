@@ -103,7 +103,7 @@ pub struct AudioError {
 
 impl fmt::Display for AudioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::audio {:?} on device {}: {}", self.op, self.device, self.kind)
+        write!(f, "blaze_runtime::audio {:?} on device {}: {}", self.op, self.device, self.kind)
     }
 }
 
@@ -181,7 +181,7 @@ impl AudioOut {
         let played = periods
             .checked_mul(PERIOD)
             .ok_or_else(|| refuse(Refused::Host("play sample count overflow")))?;
-        let cx = cx.span("bstd::audio play");
+        let cx = cx.span("blaze_runtime::audio play");
         for _ in 0..periods {
             let mut period = [0i16; PERIOD];
             // The device's pull: nothing is held while the callback runs.
@@ -242,7 +242,7 @@ impl AudioIn {
         let recorded = periods
             .checked_mul(PERIOD)
             .ok_or_else(|| refuse(Refused::Host("record sample count overflow")))?;
-        let cx = cx.span("bstd::audio record");
+        let cx = cx.span("blaze_runtime::audio record");
         for _ in 0..periods {
             let mut period = [0i16; PERIOD];
             hosted::call(&self.io, &cx, |host| {

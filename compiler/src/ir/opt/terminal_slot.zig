@@ -62,7 +62,9 @@ fn prove(f: *const ssa.Function, addr: u32) ?Escape {
                     std.mem.findScalar(u32, f.callArgsOf(i), addr) != null,
             };
             if (!used) continue;
-            if (escape != null or b == 0 or (op != .store64 and op != .call)) return null;
+            // Rust casts formatting arguments to words. Publish before the
+            // cast so every use of the derived address sees the final value.
+            if (escape != null or b == 0 or (op != .store64 and op != .call and op != .reinterpret)) return null;
             escape = .{ .addr = addr, .block = @intCast(b), .before = @intCast(i) };
         }
         if (escape != null and escape.?.block == b and accessed) return null;

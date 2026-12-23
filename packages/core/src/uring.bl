@@ -1968,7 +1968,7 @@ pub struct Uring {
 // together. None is tied to the thread that made it: the ring is set up without
 // `IORING_SETUP_SINGLE_ISSUER` (see `Ring::new`), the kernel's SQPOLL thread submits, and
 // every `io_uring_enter` and `io_uring_register` names the ring's file, which any thread may.
-// The driver is used from one thread at a time (`&mut self`; bstd drives it under its world's
+// The driver is used from one thread at a time (`&mut self`; the runtime drives it under its world's
 // `Lock`), and that lock's hand-over orders the plain reads and writes of the ring's local
 // counters between threads.
 unsafe impl Send for Uring {}

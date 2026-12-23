@@ -114,7 +114,7 @@ pub trait BlockIoExt: BlockIo {
     }
 }
 
-/// Planted-bug controls for the `bstd::block` storage engine DST (`storage_tests.bl`, Rule 43).
+/// Planted-bug controls for the `blaze_block` storage engine DST (`storage_tests.bl`, Rule 43).
 ///
 /// Each non-`None` variant disables exactly one crash-safety invariant so the DST oracle proves
 /// it catches every safeguard's removal.

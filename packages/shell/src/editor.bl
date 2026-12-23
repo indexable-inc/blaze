@@ -2662,7 +2662,7 @@ impl Editor {
                 .filter(|w| !w.starts_with('-'));
             let mut seen_flags: HashSet<String> = HashSet::new();
 
-            // 1. Native `blaze-sh` builtin flags, curated `git`/`blaze` flags, and `bgit` `bstd::cli` flags/opts.
+            // 1. Native `blaze-sh` builtin flags, curated `git`/`blaze` flags, and `bgit` `blaze_cli` flags/opts.
             if let Some(meta) = subcmd.filter(|_| cmd_base == "git")
                 .and_then(|sub| GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == sub))
             {
@@ -4172,7 +4172,7 @@ pub enum LiveHint {
     },
 }
 
-/// Walks `bgit`'s declarative `bstd::cli::CommandSpec` tree along non-flag tokens (`worktree`, `add`, …).
+/// Walks `bgit`'s declarative `blaze_cli::CommandSpec` tree along non-flag tokens (`worktree`, `add`, …).
 fn resolve_bgit_spec<'a>(words: &[&str]) -> &'static bgit::CliCommandSpec<'static> {
     let mut cur = bgit::cli_spec();
     for &w in words {

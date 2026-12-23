@@ -82,7 +82,7 @@ fn le_usize_at(bytes: &[u8], at: usize) -> Option<usize> {
 /// TO VERIFY BY A TEST (`own_file_carries_the_running_image_id`): the linkers blaze is built
 /// with put the load commands (Mach-O) and the build-id note (ELF, `.note.gnu.build-id`, in the
 /// first page) inside a file's first 64 KiB.
-/// ELF 4-byte file header magic (`\x7fELF`), shared across `bstd::rt` and `bstd::telemetry`.
+/// ELF 4-byte file header magic (`\x7fELF`), shared across `blaze_runtime::rt` and `blaze_runtime::telemetry`.
 pub(crate) const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 
 #[blaze::nonblocking]

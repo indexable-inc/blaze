@@ -9,7 +9,7 @@
 //!
 //! Test tooling reads the process's environment and files by design (`UPDATE_EXPECT`, snapshot
 //! files) and prints to standard error; those lines stay on Rust's `std`
-//! until a test is handed bstd's capabilities (std.md, row S5b).
+//! until a test is handed the runtime's capabilities (std.md, row S5b).
 
 #![forbid(unsafe_code)]
 

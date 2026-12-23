@@ -20,6 +20,12 @@ name = "bgit"
 path = "src/main.bl"
 
 [dependencies]
+blaze-cli.workspace = true
+blaze-cli-output.workspace = true
+blaze-int.workspace = true
+blaze-runtime.workspace = true
+blaze-safety.workspace = true
+blaze-secret.workspace = true
 blaze-base64.workspace = true
 blaze-core.workspace = true
 blaze-deflate.workspace = true
@@ -30,7 +36,6 @@ blaze-hash.workspace = true
 blaze-machine.workspace = true
 blaze-own.workspace = true
 blaze-sha1.workspace = true
-blaze-std.workspace = true
 blaze-sys.workspace = true
 blaze-tls.workspace = true
 

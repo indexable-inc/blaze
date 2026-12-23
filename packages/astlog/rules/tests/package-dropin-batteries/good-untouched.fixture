@@ -1,0 +1,17 @@
+use blaze_memchr::memchr;
+use blaze_memchr::memmem::Finder;
+use blaze_unicode::{is_xid_start, is_xid_continue};
+use blaze_ids::crc32c::{crc32c, extend};
+use blaze_hex::encode_into;
+use crate::memchr::foo;
+use crate::hex::bar;
+use crate::{memchr::baz, unicode_ident::qux};
+
+fn clean(hay: &[u8], c: char) -> (Option<usize>, bool, u32) {
+    let _ = crate::memchr::foo(hay);
+    let _ = super::crc32c::crc32c(hay);
+    let a = blaze_memchr::memchr(b'a', hay);
+    let b = blaze_unicode::is_xid_start(c);
+    let h = blaze_ids::crc32c::extend(blaze_ids::crc32c::crc32c(hay), b"x");
+    (a, b, h)
+}

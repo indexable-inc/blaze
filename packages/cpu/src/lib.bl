@@ -359,7 +359,7 @@ mod neon_core {
     pub type RawU32x4 = uint32x4_t;
     pub type RawF32x4 = float32x4_t;
 
-    // Every function in `neon_core` is private to `bstd::cpu` and invoked exclusively by methods
+    // Every function in `neon_core` is private to `blaze_cpu` and invoked exclusively by methods
     // taking `self: Neon`, which statically proves ARM64 NEON ISA availability.
 
     // --- U8x16 ---
@@ -647,7 +647,7 @@ mod neon_core {
 
 // Non-NEON target stubs: `Neon::detect()` always returns `None` on these targets, so no `Neon`
 // token can ever be constructed in safe code. Keeping the same 16-byte aligned representation
-// allows user code referencing `bstd::cpu::{Neon, U8x16, I32x4, U32x4, F32x4}` to compile
+// allows user code referencing `blaze_cpu::{Neon, U8x16, I32x4, U32x4, F32x4}` to compile
 // cleanly across all architectures without viral `#[cfg]` guards.
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 mod neon_core {
@@ -667,7 +667,7 @@ mod neon_core {
     #[derive(Clone, Copy)]
     pub struct RawF32x4([f32; 4]);
 
-    const UNREACHABLE_MSG: &str = "bstd::cpu::Neon cannot be constructed on targets without NEON";
+    const UNREACHABLE_MSG: &str = "blaze_cpu::Neon cannot be constructed on targets without NEON";
 
     pub fn splat_u8(_: u8) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn load_u8(_: &[u8; 16]) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
@@ -1468,7 +1468,7 @@ mod tests {
             return;
         };
 
-        // Verify `bstd::ghost` re-export works seamlessly alongside `bstd::cpu::Neon` in safe code.
+        // Verify `blaze_own::ghost` re-export works seamlessly alongside `blaze_cpu::Neon` in safe code.
         blaze_own::ghost::GhostToken::new(|mut tok| {
             let n0 = blaze_own::ghost::GhostCell::new([1.0f32, 2.0, 3.0, 4.0]);
             let n1 = blaze_own::ghost::GhostCell::new([5.0f32, 6.0, 7.0, 8.0]);
