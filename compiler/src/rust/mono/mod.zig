@@ -1792,7 +1792,7 @@ pub const Queue = struct {
         try @import("effects/mod.zig").check(self);
         try self.pool.finish(&self.ids);
         if (self.root) |root| if (root.harness != Def.none) {
-            self.out.spans, self.out.threads = try self.pool.spans(self.a);
+            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
         };
         try self.out.module.mergeDataPointers(self.a, held);
         const n = self.jobs.items.len;

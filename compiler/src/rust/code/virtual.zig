@@ -35,7 +35,19 @@ const entries_at = 12;
 /// About the object behind the pointer.
 pub const Info = struct { size: u64, alignment: u32 };
 /// `before` is the bytes of supertraits' tables in front of `offset`.
-pub const Table = struct { offset: u32, before: u32, entries: []const ty.Ty, key: Key, info: Info };
+pub const Table = struct {
+    offset: u32,
+    before: u32,
+    entries: []const ty.Ty,
+    key: Key,
+    info: Info,
+
+    pub const Bytes = struct { offset: u32, len: u32 };
+    /// All bytes of it, with the supertraits' tables.
+    pub fn span(t: Table) Bytes {
+        return .{ .offset = t.offset - t.before, .len = t.before + size(t.entries.len) };
+    }
+};
 
 /// A supertrait's table, seen from the table of an object.
 pub const Super = struct {
@@ -208,8 +220,8 @@ pub const View = struct {
         return v.table.offset - v.before;
     }
     /// Every byte that code can read from here. Upcasts go further back.
-    pub fn span(v: View) struct { offset: u32, len: u32 } {
-        return .{ .offset = v.table.offset - v.table.before, .len = v.table.before + size(v.table.entries.len) };
+    pub fn span(v: View) Table.Bytes {
+        return v.table.span();
     }
 };
 /// The address of a table. Upcasts read the bytes in front of it, so the reference covers them.

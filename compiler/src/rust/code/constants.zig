@@ -145,7 +145,7 @@ pub const Span = struct {
 
     pub const Kind = enum {
         data,
-        /// The program can write to it, so tests can see each other through it.
+        /// The program can write to it, so tests can see each other through it: see `footprint.Test`.
         shared,
         /// Each thread has its own, and so each test.
         thread,
@@ -407,7 +407,7 @@ pub const Pool = struct {
         pool.linked.clearRetainingCapacity();
     }
     /// Where everything lies, after `finish`: the data, then the thread-locals by number.
-    pub fn spans(pool: *const Pool, a: A) !struct { []const Span, []const Span } {
+    pub fn spans(pool: *const Pool, a: A, tables: *const virtual.Registry) !struct { []const Span, []const Span } {
         var defs: IdMap(ImageId, ids.Def) = .empty;
         defer defs.deinit(a);
         var it = pool.statics.iterator();
@@ -430,13 +430,15 @@ pub const Pool = struct {
             if (x.state != .placed or own.contains(id)) continue;
             const home = x.state.placed;
             switch (x.is) {
-                .function, .external => {},
-                .vtable => {
-                    const all = pool.view(x).?.span();
-                    try out.append(a, .{ .at = all.offset, .len = all.len, .global = false, .kind = .data });
-                },
+                // The tables follow, also those that only code reads.
+                .function, .external, .vtable => {},
                 .data => try out.append(a, .{ .at = home.offset, .len = @intCast(x.bytes.len), .global = home.global, .kind = if (x.writable) .shared else if (sites.contains(id)) .location else .data, .def = defs.get(id) orelse ids.Def.none }),
             }
+        }
+        var each = tables.tables.valueIterator();
+        while (each.next()) |t| {
+            const all = t.span();
+            try out.append(a, .{ .at = all.offset, .len = all.len, .global = false, .kind = .data });
         }
         return .{ out.items, threads };
     }

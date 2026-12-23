@@ -75,7 +75,7 @@ pub fn main(c: *Crate, walk: anytype) !void {
         try known.put(c.work, try c.intern(f), case.def);
         const ignored = try message(c, case.def, "ignore", "__None", "__Some");
         const panics = try message(c, case.def, "should_panic", if (attribute(c, case.def, "should_panic") == null) "__No" else "__Yes", "__Message");
-        said[i] = .{ .path = try c.a.dupe(u8, case.path), .how = try std.fmt.allocPrint(c.a, "{} {} {s} {s}", .{ case.bench, attribute(c, case.def, "ignore") != null, ignored, panics }) };
+        said[i] = .{ .path = try c.a.dupe(u8, case.path), .how = try std.fmt.allocPrint(c.a, "{} {} {s} {s}", .{ case.bench, attribute(c, case.def, "ignore") != null, ignored, panics }), .ignored = attribute(c, case.def, "ignore") != null };
         const p = c.column(case.def, .place);
         const token = @backingInt(c.ast(p.buffer).as(.item_fn, p.node).name);
         const at = try c.find(p, token);

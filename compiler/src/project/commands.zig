@@ -606,6 +606,12 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
         try w.print("not run: `{s}` has its own test harness\n", .{name});
         status = 2;
     };
+    const said = try runMade(a, io, made, asked, args, w);
+    return if (status == 0) said else status;
+}
+
+fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
+    var status: u8 = 0;
     for (made.programs) |file| {
         const env = try confined.environment(a);
         const p = try passed.plan(a, io, file, args, &env, asked.rerun);
@@ -621,6 +627,7 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
         if (p) |*x| try passed.tell(a, io, x, folder.?);
         const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder }, file, args);
         if (p) |*x| passed.learn(a, io, file, x, folder.?) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
+        if (p == null and said != 0) try passed.forget(a, io, file);
         if (status == 0) status = said;
     }
     return status;
@@ -1401,6 +1408,103 @@ test "rust.check a program that uses std runs" {
             if (answer == .gap) std.debug.print("a probe has no answer: {s}\n", .{answer.gap});
             try t.expectEqual(expected, std.meta.activeTag(answer));
         }
+    }
+}
+
+test "rust.check tests run again only when something they can reach changed, and no failure hides" {
+    const t = std.testing;
+    confined.supported() catch return error.SkipZigTest;
+    const host = Target.host orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
+    if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
+    const source = named orelse try session.pinned(a);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n" });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const lease = try pool.acquirePool(t.io, try threads());
+    defer lease.release();
+    var lib = try Library.open(a, general, t.io, source, .to(host.triple()), null, lease.pool);
+    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+    // Large functions of the library are not walked to the end.
+    defer @import("../rust/flow/drops/audit.zig").allow(.states);
+    const text = @embedFile("passed.rs");
+    // What changes in the text, the tests that run besides those that always do, and whether one of them fails.
+    const always = "x_clock x_file x_thread";
+    // The runner of these tests talks through this process's output, which the programs would write to.
+    const c = std.c;
+    const kept = c.dup(1);
+    defer _ = c.close(kept);
+    const nowhere = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
+    defer _ = c.close(nowhere);
+    if (kept < 0 or nowhere < 0 or c.dup2(nowhere, 1) < 0) return error.NoOutput;
+    defer if (c.dup2(kept, 1) < 0) @panic("the output of the tests is lost");
+    const Step = struct { S, S, S, bool };
+    const first = "g_one g_two t_add t_caller t_const t_count t_dyn t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word";
+    for ([_]Step{
+        .{ "", "", first, false },
+        .{ "", "", "", false },
+        .{ "a + b", "a - b", "t_add t_fnptr", true },
+        .{ "a + b", "b + a", "t_add t_fnptr", false },
+        .{ "", "", "", false },
+        .{ "\"word\" }", "\"ward\" }", "t_word", true },
+        .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]", "t_table", true },
+        .{ "\"cd\"", "\"ce\"", "t_names", true },
+        .{ "self.0 * self.0", "self.0 + self.0", "t_dyn", true },
+        .{ ".max()", ".min()", "t_generic", true },
+        .{ "K: i32 = 7", "K: i32 = 8", "t_const", true },
+        .{ "x > 2", "x > 3", "t_panics", true },
+        .{ "too big: {x}", "too large: {x}", "t_panics", true },
+        .{ "Cell::new(5)", "Cell::new(6)", "t_tls", true },
+        .{ "expected = \"too", "expected = \"to", "t_panics", true },
+        .{ "expected = \"too", "expected = \"oo", "t_panics", false },
+        .{ "u32 { 1 }", "u32 { 2 }", "g_one g_two", false },
+        // Every line below it moves, which only the test that asks for its line can tell.
+        .{ "pub const K", "// a comment\npub const K", "t_caller", false },
+        .{ "pub const K", "pub fn nobody() {}\n\npub const K", "t_caller", false },
+    }, 0..) |step, number| {
+        const at = std.mem.find(u8, text, step[0]) orelse return error.NoSuchText;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ text[0..at], step[1], text[at + step[0].len ..] }) });
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("step {d}: {s}", .{ number, out.written() });
+        const made = try make(a, t.io, dir, &lib, .{ .dir = dir, .tests = true, .target = host }, lease.pool, &out.writer);
+        try t.expectEqual(0, made.status);
+        const env = try confined.environment(a);
+        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false)) orelse return error.SkipZigTest;
+        var ran: std.ArrayList(u8) = .empty;
+        for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.print(a, "{s}{s}", .{ if (ran.items.len == 0) "" else " ", x.path });
+        // In the order of their names.
+        var expected: std.ArrayList(u8) = .empty;
+        var left: bool = false;
+        var each = std.mem.tokenizeScalar(u8, step[2], ' ');
+        while (each.next()) |name| {
+            if (!left and name[0] > 'i') try expected.appendSlice(a, "ignored ");
+            left = left or name[0] > 'i';
+            try expected.print(a, "{s} ", .{name});
+        }
+        if (!left) try expected.appendSlice(a, "ignored ");
+        try expected.appendSlice(a, always);
+        try t.expectEqualStrings(expected.items, ran.items);
+        try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{}, &.{}, &out.writer));
+        // All of them say the same.
+        try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{ .rerun = true }, &.{}, &out.writer));
+        if (number != 1) continue;
+        // One that fails at times: nothing changed, it passed, and now it does not. Those that the log lacks did not end.
+        const file = made.programs[0];
+        try tmp.dir.createDirPath(t.io, "told");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "told/log", .data = "ok t_word\nfailed t_add\n" });
+        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &env, true)).?;
+        try passed.learn(a, t.io, file, &again, try tmp.dir.realPathFileAlloc(t.io, "told", a));
+        const then = (try passed.plan(a, t.io, file, &.{}, &env, false)).?;
+        for (then.record.tests, then.leave) |x, leave| if (x.outside == null) {
+            const runs = std.mem.eql(u8, x.path, "t_add") or std.mem.eql(u8, x.path, "t_dyn");
+            try t.expectEqual(!runs, leave);
+        };
+        try t.expectEqual(0, try runMade(a, t.io, made, .{}, &.{}, &out.writer));
     }
 }
 

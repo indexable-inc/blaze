@@ -140,7 +140,7 @@ pub const Spot = struct {
 };
 
 /// A test by the path that a filter knows. `how` is all that its attributes ask of the harness, but for places.
-pub const Case = struct { path: []const u8, how: []const u8 };
+pub const Case = struct { path: []const u8, how: []const u8, ignored: bool };
 
 pub const Crate = struct {
     pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
