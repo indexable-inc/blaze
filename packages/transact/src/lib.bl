@@ -167,3 +167,121 @@ impl<S: State, const N: usize> Tx<S,N> {
         Ok(state)
     }
 }
+
+#[derive(Clone, Copy)]
+pub struct Record<S: State, const N: usize> {
+    owner: u64,
+    base: u64,
+    body: Option<Body<S,N>>,
+    input: S::Input,
+    tx: Tx<S,N>,
+    retried: bool,
+}
+
+impl<S: State, const N: usize> Record<S,N> {
+    pub fn read(&self) -> S { self.tx.state }
+    pub fn retried(&self) -> bool { self.retried }
+    pub fn input(&self) -> S::Input { self.input }
+
+    fn run(owner: u64, base: u64, state: S, f: Body<S,N>, input: S::Input) -> Result<Self, Error<S>> {
+        let mut tx = Tx::new(state);
+        f(&mut tx, input)?;
+        tx.check(&state)?;
+        Ok(Self { owner, base, body: Some(f), input, tx, retried: false })
+    }
+
+    fn refresh(mut self, base: u64, state: S) -> Result<Self, Error<S>> {
+        match self.tx.replay(state) {
+            Ok(next) => {
+                self.tx.state = next;
+                self.tx.check(&state)?;
+                self.base = base;
+                self.retried = false;
+            }
+            Err(_) => {
+                let f = self.body.ok_or(Error::Dependent(0))?;
+                self = Self::run(self.owner, base, state, f, self.input)?;
+                self.retried = true;
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// The owner supplies a unique stable id and journal storage. Only the
+/// prefix returned by log() is committed. Drop a preview to cancel.
+pub struct Name<'a, S: State, const N: usize> {
+    id: u64,
+    initial: S,
+    head: S,
+    revision: u64,
+    journal: &'a mut [Option<Record<S,N>>],
+    len: usize,
+}
+
+impl<'a, S: State, const N: usize> Name<'a,S,N> {
+    pub fn new(id: u64, initial: S, journal: &'a mut [Option<Record<S,N>>]) -> Self {
+        Self { id, initial, head: initial, revision: 0, journal, len: 0 }
+    }
+
+    pub fn read(&self) -> S { self.head }
+    pub fn log(&self) -> &[Option<Record<S,N>>] { &self.journal[..self.len] }
+
+    pub fn preview(&self, f: Body<S,N>, input: S::Input) -> Result<Record<S,N>, Error<S>> {
+        Record::run(self.id, self.revision, self.head, f, input)
+    }
+
+    fn append(&mut self, record: Record<S,N>) -> Result<usize, Error<S>> {
+        let next = self.revision.checked_add(1).ok_or(Error::Exhausted)?;
+        let index = self.len;
+        *self.journal.get_mut(index).ok_or(Error::JournalFull)? = Some(record);
+        self.head = record.read();
+        self.len += 1;
+        self.revision = next;
+        Ok(index)
+    }
+
+    /// One loss buys an exclusive turn. No call out to a scheduler or
+    /// an IO driver between validation, a necessary rerun and publication.
+    pub fn commit(&mut self, record: Record<S,N>) -> Result<usize, Error<S>> {
+        if record.owner != self.id { return Err(Error::WrongName); }
+        if record.base == self.revision { return self.append(record); }
+        let ready = record.refresh(self.revision, self.head)?;
+        self.append(ready)
+    }
+
+    pub fn land(&mut self, f: Body<S,N>, input: S::Input) -> Result<usize, Error<S>> {
+        let record = self.preview(f, input)?;
+        self.append(record)
+    }
+
+    /// Replay the suffix without the target. A changed observation, even
+    /// one followed by a compensating write, blocks the inverse. External
+    /// effects need an explicit compensating transaction.
+    pub fn undo(&mut self, index: usize) -> Result<usize, Error<S>> {
+        let record = self.log().get(index).copied().flatten().ok_or(Error::Missing)?;
+        let mut state = if index == 0 { self.initial } else {
+            self.journal[index - 1].ok_or(Error::Missing)?.read()
+        };
+        for i in index + 1..self.len {
+            let later = self.journal[i].ok_or(Error::Missing)?;
+            let next = later.tx.replay(state).map_err(|_| Error::Dependent(i))?;
+            let mut check = later.tx;
+            check.state = next;
+            check.check(&state)?;
+            state = next;
+        }
+        let mut tx = Tx::new(self.head);
+        for i in (0..record.tx.len).rev() {
+            if !record.tx.live[i] { continue; }
+            match record.tx.steps[i] {
+                Some(Step::Write(k, old, _)) => tx.put(k, old)?,
+                Some(Step::Send(_)) => return Err(Error::Delivery),
+                Some(Step::Save | Step::Keep | Step::Restore | Step::Saw(_) | Step::Failed(_, _)) | None => {}
+            }
+        }
+        tx.check(&self.head)?;
+        self.append(Record { owner: self.id, base: self.revision, body: None,
+            input: record.input, tx, retried: false })
+    }
+}
