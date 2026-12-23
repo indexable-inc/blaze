@@ -110,9 +110,8 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     if (node == .item_fn) {
         if (node.item_fn.flags.pure) allowed = 0;
         const range = node.item_fn.effects;
-        if (range.start != range.end) {
-            allowed &= try written(q, d, range);
-        } else allowed &= unwritten(q, d);
+        // A row is a promise. Without one the effects are inferred, and `blaze sig` prints them.
+        if (range.start != range.end) allowed &= try written(q, d, range);
     }
     // The promise is about what the crate gives others. A test may report what it saw, and what it calls is held to it.
     if (!foreign and !tested(q, d)) if (q.parent(d)) |p| if (try within(q, p)) {
@@ -134,13 +133,6 @@ fn within(q: anytype, module: Def) !bool {
     const result = (try attributes(q, module)).contains(.sans_io) or if (q.parent(module)) |p| try within(q, p) else false;
     try q.sans_io.put(q.a, module, result);
     return result;
-}
-
-/// Effects a function may have when it writes no row. A panic is a surprise in `blaze-2026.11`, so only tests have it
-/// unasked. In `blaze-2027` a row is a promise: without one the effects are inferred, and `blaze sig` prints them.
-pub fn unwritten(q: anytype, d: Def) Row {
-    if (q.db.crates.inReuseKey()[d.crate].options.edition != .blaze or tested(q, d)) return effect.all;
-    return effect.all & ~effect.bit(.panic);
 }
 
 /// `#[test]`, or below `#[cfg(test)]`.
