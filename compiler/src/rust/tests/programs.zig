@@ -825,7 +825,7 @@ test "rust.mono overlapping task loans carry no atomic reference count" {
         \\struct Input { word: i32 }
         \\struct Work<'a> { input: &'a Input }
         \\fn finish(work: Work<'_>) -> i32 { work.input.word }
-        \\#[unsafe(no_mangle)] pub extern "C" fn main(word: i32) -> i32 {
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(word: i32, _: *const u8) -> i32 {
         \\    let input = Input { word };
         \\    let a = Work { input: &input };
         \\    let b = Work { input: &input };
@@ -844,5 +844,12 @@ test "rust.mono overlapping task loans carry no atomic reference count" {
             try std.testing.expect(@intFromEnum(op) < @intFromEnum(@TypeOf(op).atomic_load) or
                 @intFromEnum(op) > @intFromEnum(@TypeOf(op).atomic_fence));
         }
+    }
+    const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &product.module);
+    try std.testing.expect(image.code_words > 0);
+    for (image.words.items[0..image.code_words]) |word| {
+        // Exclusive and acquire/release accesses, then LSE read-modify-write.
+        try std.testing.expect(word & 0x3f00_0000 != 0x0800_0000);
+        try std.testing.expect(word & 0x3f20_0c00 != 0x3820_0000);
     }
 }
