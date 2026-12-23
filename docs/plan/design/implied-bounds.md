@@ -1,24 +1,28 @@
 ---
 status: plan
-summary: "Two opt-in gates. blaze_implied_bounds: the bounds a type or trait declares hold in every function, impl and trait whose header names it (struct C<A: X> gives impl<A> C<A> the bound A: X). blaze_anon_params: a `_` type argument in a function's parameter types or an impl's header is a parameter of its own, bounded by its position (fn len<T>(v: &Vec<T, _>)); it turns on implied bounds."
+summary: "In blaze-2027 a header inherits the bounds of the types and traits it names. Each _ in a function input or impl header introduces a fresh type or const parameter. Rust editions can opt in."
 date: 2026-11-13
 ---
 # Implied bounds and anonymous parameters
 
 ```rust
-#![feature(blaze_anon_params)]
 struct Pool<T, A: Allocator> { .. }
 impl<T> Pool<T, _> { fn alloc_id(&self) -> u32 { .. } } // `_: Allocator`, from `Pool`
-fn len<T>(pool: &Pool<T, _>) -> usize { pool.len() }
+fn len(pool: &Pool<_, _>) -> usize { pool.len() }
 ```
 
 Rust makes every user of `struct C<A: X>` write `A: X` again (RFC 2089, implied bounds, was
 accepted and never shipped). The bound is said once where it belongs and copied everywhere,
 and a `Pool<T, A>` argument needs a named `A: Allocator` parameter for an allocator no one
-cares about. Both gates are opt-in (rule `superset-of-rust`); with neither, no program
-changes and every diagnostic is as before.
+cares about.
 
-## Implied bounds: `#![feature(blaze_implied_bounds)]`
+Both rules apply in `blaze-2027` without a feature attribute. Rust editions can request
+implied bounds with `#![feature(blaze_implied_bounds)]` or both rules with
+`#![feature(blaze_anon_params)]`. With neither gate, Rust keeps its usual rules.
+`blaze sig` shows each anonymous parameter and each implied bound with the definition
+that declares it. [Native coverage](../../../compiler/src/rust/extensions.md) awaits verification.
+
+## Implied bounds
 
 **The rule.** Each predicate declared on the definition of a type or trait named in an item's
 header is added to the item's where clauses, with the definition's parameters replaced by the
@@ -66,30 +70,25 @@ with the same shorthand is a cycle: `fn f<A>(_: C<A, A::Out>)` with `struct C<A:
 needs `A::Out` to lower `C`'s `B`, which needs `A`'s bounds, so it is E0391 naming `A`, as
 rustc's `fn f<A: Tr<A::Out>>` is.
 
-## Anonymous parameters: `#![feature(blaze_anon_params)]`
+## Anonymous parameters
 
-It turns on implied bounds: a `_` is bounded by nothing else.
-
-**The rule.** A `_` in type-argument position in a function's parameter types, or in an
-impl's self type or trait, is a fresh type parameter no one names, as argument-position
-`impl Trait` is. Its bounds are what its position implies.
+**The rule.** Each `_` in a function's parameter types or an impl's self type or trait
+introduces a fresh parameter. Its position determines its bounds and kind. For example,
+given `struct Block<T, const N: usize>([T; N]);`, `Block<_, _>` introduces a type and
+a constant of type `usize`.
 
 - Each `_` is its own parameter: `fn ids(a: &V<u8, _>, b: &V<u8, _>)` takes two allocators.
 - They come after the named parameters; explicit arguments (`first::<u8>(..)`) give only the
   named ones, as with `impl Trait`.
 - `x: _`, a whole parameter type, is a parameter bounded by `Sized` alone: `impl Sized`. It is
   accepted, since it is sound as written.
-- It displays as `_`; nothing downstream reads a parameter's name (an `impl Trait`
-  argument's has none either).
+- A `_` in a return type never introduces a parameter. Return type inference has its own rules.
 
 **Refused**, each E0121 with a note naming the rule and the position:
 
-- in a return type: the function chooses the type, not the caller; write it or `impl Trait`;
 - in a field type: a type's parameters are its interface;
 - in a const's or a static's type: they have no parameters;
-- as a const argument (`N<_>` where `N`'s parameter is a `const`): the natural next step is an
-  anonymous const parameter, bounded by its type;
-- anywhere else (a where clause, a bound, a type alias, a trait's items).
+- in a where clause, a bound or a type alias.
 
 ## Soundness
 
@@ -97,7 +96,7 @@ An implied predicate is one the header's well-formedness already requires: every
 item names those types, so every caller proves exactly what the item now assumes. An
 anonymous parameter is an ordinary parameter, with its bounds proved at each use as any is.
 
-## What opting in changes
+## What the rules change
 
 - Programs that were refused for a missing bound the header implies are accepted.
 - A function or impl gets more where clauses: a body can call through them, and type
