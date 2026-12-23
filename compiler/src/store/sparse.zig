@@ -46,6 +46,14 @@ pub fn Sparse(comptime T: type) type {
             return @ptrCast(@alignCast(it + groups));
         }
 
+        pub fn copy(s: Self, a: A) A.Error!Self {
+            var out = s;
+            const all = try a.alignedAlloc(Group, .fromByteUnits(room), s.groups + after(s.values));
+            @memcpy(all, s.it[0..all.len]);
+            out.it = all.ptr;
+            return out;
+        }
+
         /// How many groups take the room of the values.
         fn after(values: usize) usize {
             return (values * @sizeOf(T) + @sizeOf(Group) - 1) / @sizeOf(Group);

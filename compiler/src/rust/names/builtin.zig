@@ -445,7 +445,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         const result = if (last > start + 1) blk: {
             const path = try input.message(c, scope, p, v, start, last);
             const file_arg = try string(c.a, v, start, path, false);
-            break :blk try run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
+            break :blk try run(c.a, name, try tt.index(c.files.texts.allocator(), c.symbols, file_arg, p.buffer), 0, 1, options);
         } else try run(c.a, name, v, start, end, options);
         try c.raw.append(c.a, included.file);
         if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));

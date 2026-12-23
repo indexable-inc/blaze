@@ -128,6 +128,8 @@ pub const Ready = struct {
         if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
         // Only what a check reads is edited after it.
         plan.again = o.program != null;
+        // The record of a check says of a file which tokens it had.
+        plan.shown = if (plan.again or witness != null) .kept else .read;
         const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, reader, o.pool.?.threadCount()) else false;
         if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };

@@ -316,6 +316,9 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     c.table.a = keep;
     c.table.noting = true;
     c.scratch = scratch;
+    // It asks for no file, and what it adds stays as long as the crate.
+    var files: @import("files.zig").Files = .{ .a = c.a, .texts = .{ .kept = c.a }, .symbols = c.symbols, .edition = c.options.edition, .cfg = c.options.cfg, .read = unread };
+    c.files = &files;
     c.macros = .{};
     c.raw = .empty;
     c.reader = .items;
@@ -329,6 +332,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         c.table.a = undefined;
         c.table.noting = false;
         c.scratch = undefined;
+        c.files = undefined;
         c.splice = null;
     }
     const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };

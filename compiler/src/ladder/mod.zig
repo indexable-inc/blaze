@@ -375,6 +375,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    @import("texts.zig").forget();
     if (opts.rung == .code or opts.rung == .run) return @import("code.zig").run(a, io, roots, opts, w);
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);

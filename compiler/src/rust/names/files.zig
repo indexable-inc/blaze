@@ -11,6 +11,7 @@ const tt = @import("tt.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Scratch = @import("../scratch.zig").Scratch;
 const known = @import("../symbols.zig").known;
+const Arena = @import("../../fast/arena.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Dir = modules.Dir;
@@ -20,12 +21,12 @@ const parking = std.Io.Threaded.global_single_threaded.io();
 pub const Parsed = struct { view: tt.View, src: Str, tree: tree.Tree, node: tree.Index, lost: bool = false };
 pub const Loaded = struct { child: modules.Child, parsed: anyerror!Parsed };
 
-/// What makes a file's tree. `out` lives in `keep` at its exact size.
-pub fn parse(keep: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition: ids.Edition) !Parsed {
+/// What makes a file's tree. What stays lives in `keep` at its exact size, the index of delimiters in `texts`.
+pub fn parse(keep: A, texts: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition: ids.Edition) !Parsed {
     const top = scratch.mark();
     defer scratch.rewind(top);
     var tokens = try @import("../syntax/source.zig").lexInto(keep, scratch.allocator(), symbols, src, edition, .unspelled);
-    var view = tt.index(keep, symbols, tokens, @fromBackingInt(0)) catch |err| switch (err) {
+    var view = tt.index(texts, symbols, tokens, @fromBackingInt(0)) catch |err| switch (err) {
         error.MismatchedDelimiter, error.UnclosedDelimiter, error.InvalidToken => return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse return err),
         else => return err,
     };
@@ -74,15 +75,44 @@ const File = struct {
     result: anyerror!Loaded = undefined,
 
     pub fn run(f: *File, scratch: *Scratch) void {
+        if (!f.files.texts.enter()) return;
+        defer f.files.texts.leave();
         if (f.files.over.load(.monotonic) or f.claimed.swap(true, .monotonic)) return;
         f.result = f.files.load(scratch, f.dir, f.name, f.path);
         f.done.set(parking);
     }
 };
 
+/// The text of a crate's files and its indexes of delimiters. It ends with the crate's own work, but another thread may then still read a file that
+/// nobody wanted, so the last one to leave frees it.
+pub const Texts = union(enum) {
+    /// They stay as long as the crate.
+    kept: A,
+    own: struct { arena: Arena, users: std.atomic.Value(u32) = .init(1) },
+
+    pub fn allocator(t: *Texts) A {
+        return switch (t.*) {
+            .kept => |a| a,
+            .own => |*o| o.arena.allocator(),
+        };
+    }
+    /// No, where the memory is gone.
+    fn enter(t: *Texts) bool {
+        if (t.* == .kept) return true;
+        const users = &t.own.users;
+        var n = users.load(.monotonic);
+        while (n != 0) n = users.cmpxchgWeak(n, n + 1, .acquire, .monotonic) orelse return true;
+        return false;
+    }
+    pub fn leave(t: *Texts) void {
+        if (t.* == .own and t.own.users.fetchSub(1, .acq_rel) == 1) t.own.arena.deinit();
+    }
+};
+
 pub const Files = struct {
     /// Shared by the threads.
     a: A,
+    texts: Texts,
     symbols: *tt.Symbols,
     edition: ids.Edition,
     cfg: cfg.Set,
@@ -112,8 +142,8 @@ pub const Files = struct {
     }
 
     fn load(f: *Files, scratch: *Scratch, dir: Dir, name: Str, path: ?Str) anyerror!Loaded {
-        const child = try dir.child(f.a, name, path, false, f.read);
-        const parsed = parse(f.a, scratch, f.symbols, child.source.?, f.edition);
+        const child = try dir.child(f.a, f.texts.allocator(), name, path, false, f.read);
+        const parsed = parse(f.a, f.texts.allocator(), scratch, f.symbols, child.source.?, f.edition);
         if (parsed) |*p| try f.ask(scratch, p, child.dir) else |_| {}
         return .{ .child = child, .parsed = parsed };
     }
@@ -172,7 +202,7 @@ pub const Files = struct {
             }
             const name = p.view.word(@backingInt(x.name));
             if (x.inline_ == .inline_) {
-                const child = dir.child(f.a, name, path, true, f.read) catch |err| switch (err) {
+                const child = dir.child(f.a, f.a, name, path, true, f.read) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };
@@ -255,11 +285,11 @@ test "rust.names a file without a tree says at which token it broke" {
         .{ "fn a() { /* abc }", 9, "this comment has no end" },
         .{ "fn a() { 1 + ; }", 13, "expected identifier" },
     }) |case| {
-        const made = try parse(a, &scratch, syms, case[0], .rust2021);
+        const made = try parse(a, a, &scratch, syms, case[0], .rust2021);
         const why = made.tree.errors.items[0];
         try t.expect(made.lost);
         try t.expectEqual(case[1], made.view.tokens.starts.?.at(@backingInt(why.token)));
         try t.expectEqualStrings(case[2], why.message);
     }
-    try t.expect(!(try parse(a, &scratch, syms, "fn a() { [(1)] }", .rust2021)).lost);
+    try t.expect(!(try parse(a, a, &scratch, syms, "fn a() { [(1)] }", .rust2021)).lost);
 }

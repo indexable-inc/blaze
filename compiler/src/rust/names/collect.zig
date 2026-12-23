@@ -457,10 +457,12 @@ const Walk = struct {
         if (node == .item_mod) {
             const x = node.item_mod;
             if (x.inline_ == .inline_) {
-                const child = ctx.dir.child(c.a, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
+                const child = ctx.dir.child(c.a, c.a, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
                 sub.dir = child.dir;
                 module_items = x.items;
             } else {
+                // The file is no part of what was edited.
+                if (c.splice != null) return error.NotSpliced;
                 const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
                 sub.dir = loaded.child.dir;
                 const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
@@ -656,7 +658,7 @@ const Walk = struct {
             // The body walk counts the same calls and reports the limit.
             return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
         }
-        const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+        const v = tt.index(c.files.texts.allocator(), c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
         if (statement_call)
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
         const kind = c.column(ctx.parent, .kind);
@@ -815,6 +817,6 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         try c.record(path, .{ .res = .{ .def = d } });
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
-    const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+    const v = tt.index(c.files.texts.allocator(), c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
 }
