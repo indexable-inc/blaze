@@ -3,9 +3,8 @@ status: plan
 summary: "How crates/blaze-ladder (166k lines, one 127-module strongly connected group) is split: its module dependency picture, the target crates (blaze-symbols, blaze-poly-canon, blaze-body-checker, blaze-code-builder new; blaze-facts, blaze-borrow, blaze-export, blaze-lir, blaze-native, blaze-rungs joined), each seam, the waves with disjoint files, the fixture move to blaze-rungs, what the open switches delete, and when the crate disappears."
 date: 2026-11-27
 phase: partial
-built: [crates/blaze-ladder, crates/blaze-borrow, crates/blaze-export, crates/blaze-lir, crates/blaze-native]
+built: [crates/blaze-lir]
 unbuilt: [crates/blaze-symbols, crates/blaze-poly-canon, crates/blaze-body-checker, crates/blaze-code-builder, crates/blaze-facts, crates/blaze-facts/src/lib.rs, crates/blaze-facts/src/front_end.rs, crates/blaze-rungs, crates/blaze-rungs/src/lib.rs, crates/blaze-rungs/rungs]
-switches: [crates/blaze-ladder/src/front2/program/tabled.rs -> crates/blaze-ladder/src/front2/program/lazy, crates/blaze-ladder/src/place.rs -> crates/blaze-run]
 ---
 # The blaze-ladder split
 

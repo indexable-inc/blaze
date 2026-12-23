@@ -582,6 +582,7 @@ pub const Plan = struct {
             .read = read,
             .edition = u.edition,
             .name = u.crate_name,
+            .proc_macro_target = u.target.kind == .proc_macro,
         };
         const given = try p.scripted(s.a, &u, index);
         if (given == null) if (u.build_script) |script| for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
@@ -627,6 +628,7 @@ pub const Plan = struct {
             .env = env,
             .expander = try p.expander(a, p.built, index, u, given),
             .name = u.crate_name,
+            .proc_macro_target = u.target.kind == .proc_macro,
             .harness = u.harness,
             .published = u.package.checksum != null,
         };

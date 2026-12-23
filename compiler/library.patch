@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..063d6a184b7f952276b99c15c34187d984667d82
+index 0000000000000000000000000000000000000000..888bcda2a61e5ac225697be73433ce21bf52f66e
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+cdbdff0ae911885894fe4e59e6ab38c0d82c924bc230ce1896726e047eb2c525
++8ceecff8203ff1f0ef192508065faf4e3738acf08989c923132d443834377e21
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -55,6 +55,66 @@ index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c5
 +#   named in fixed by the compiler. test/src/unchanged.rs snapshots their inputs
 +#   and test/src/lib.rs brackets the test body. Thread spawn inherits the world.
 +# - std/src/sys/world/schedule.rs orders threads and advances timed waits in fixed tests.
+diff --git a/alloc/src/rcs/arc.rs b/alloc/src/rcs/arc.rs
+index 227a8d935f7171fa91c9233518ff869aebfb17f4..a58b652e3feb4b8e790dfcf6a0b22676583704fd 100644
+--- a/alloc/src/rcs/arc.rs
++++ b/alloc/src/rcs/arc.rs
+@@ -2979,6 +2979,7 @@ unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Arc<T, A> {
+     /// drop(foo2);   // Prints "dropped!"
+     /// ```
+     #[inline]
++    #[blaze::footprint(compares, trusted = "the assertion only compares the empty allocation address")]
+     fn drop(&mut self) {
+         // Because `fetch_sub` is already atomic, we do not need to synchronize
+         // with other threads unless we are going to delete the object. This
+@@ -3653,6 +3654,7 @@ unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Weak<T, A> {
+     ///
+     /// assert!(other_weak_foo.upgrade().is_none());
+     /// ```
++    #[blaze::footprint(compares, trusted = "the assertion only compares the empty allocation address")]
+     fn drop(&mut self) {
+         // If we find out that we were the last weak pointer, then its time to
+         // deallocate the data entirely. See the discussion in Arc::drop() about
+@@ -3941,6 +3943,7 @@ struct SliceArcInnerForStatic {
+ #[cfg(not(no_global_oom_handling))]
+ const MAX_STATIC_INNER_SLICE_ALIGNMENT: usize = 16;
+ 
++#[blaze::footprint(sentinel, trusted = "the empty allocation has a distinguished address")]
+ static STATIC_INNER_SLICE: SliceArcInnerForStatic = SliceArcInnerForStatic {
+     inner: ArcInner {
+         strong: atomic::AtomicUsize::new(1),
+diff --git a/alloc/src/string.rs b/alloc/src/string.rs
+index 56d260c871d33fd2fb5ee864d0ccf35fd79496e9..e33e23f6784b5021c755c72a12959896c52ac56b 100644
+--- a/alloc/src/string.rs
++++ b/alloc/src/string.rs
+@@ -428,4 +428,11 @@
+ impl String {
++    #[cfg(not(no_global_oom_handling))]
++    #[blaze::literal]
++    #[inline]
++    fn from_literal(s: &'static str) -> Self {
++        Self::from(s)
++    }
++
+     /// Creates a new empty `String`.
+     ///
+     /// Given that the `String` is empty, this will not allocate any initial
+diff --git a/alloc/src/vec/mod.rs b/alloc/src/vec/mod.rs
+index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c98fb23a6 100644
+--- a/alloc/src/vec/mod.rs
++++ b/alloc/src/vec/mod.rs
+@@ -451,4 +451,11 @@
+ impl<T> Vec<T> {
++    #[cfg(not(no_global_oom_handling))]
++    #[blaze::literal]
++    #[inline]
++    fn from_literal<const N: usize>(s: [T; N]) -> Self {
++        Self::from(s)
++    }
++
+     /// Constructs a new, empty `Vec<T>`.
+     ///
+     /// The vector will not allocate until elements are pushed onto it.
 diff --git a/core/src/blaze.rs b/core/src/blaze.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033
@@ -86,6 +146,18 @@ index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c398810413
 +pub macro contract_test($item:item) {
 +    /* compiler built-in */
 +}
+diff --git a/core/src/hint.rs b/core/src/hint.rs
+index 247e1430de3ed8dbb84cc5852577574f0a30fb14..f526e62cabd160a530573ea40ad30f91b4dc7c3f 100644
+--- a/core/src/hint.rs
++++ b/core/src/hint.rs
+@@ -267,6 +267,7 @@ pub const unsafe fn assert_unchecked(cond: bool) {
+ /// [`thread::yield_now`]: ../../std/thread/fn.yield_now.html
+ #[inline(always)]
+ #[stable(feature = "renamed_spin_loop", since = "1.49.0")]
++#[blaze::footprint(scheduled, trusted = "the test scheduler handles spinning")]
+ pub fn spin_loop() {
+     crate::cfg_select! {
+         miri => {
 diff --git a/core/src/intrinsics/mod.rs b/core/src/intrinsics/mod.rs
 index d12543e6b35e281b8c3da5765194fdcab4c5e549..1049688f1dc2122f65502f23992c869d5773ddd5 100644
 --- a/core/src/intrinsics/mod.rs
@@ -108,6 +180,18 @@ index d12543e6b35e281b8c3da5765194fdcab4c5e549..1049688f1dc2122f65502f23992c869d
  /// Funnel Shift left.
  ///
  /// Concatenates `a` and `b` (with `a` in the most significant half),
+diff --git a/core/src/io/error/os_functions_atomic.rs b/core/src/io/error/os_functions_atomic.rs
+index dfaf59ae742de6269b462155a8dee140db227f33..9cef4554c55e747e0ddc549e1a59f01941589243 100644
+--- a/core/src/io/error/os_functions_atomic.rs
++++ b/core/src/io/error/os_functions_atomic.rs
+@@ -12,6 +12,7 @@ use crate::fmt;
+ use crate::sync::atomic;
+ 
+ /// These default functions are not reachable, but have them just to be safe.
++#[blaze::footprint(settled, trusted = "installed before tests start")]
+ static OS_FUNCTIONS: atomic::AtomicPtr<OsFunctions> =
+     atomic::AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
+ 
 diff --git a/core/src/lib.rs b/core/src/lib.rs
 index 4974f62f15bcd89e391716f51b1b256afb86cbeb..c6b7d03cac48b40566d0bb35826c9781cf78567e 100644
 --- a/core/src/lib.rs
@@ -1506,6 +1590,90 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dc
  #[unstable(feature = "f16b", issue = "160630")]
  pub use bfloat::f16b;
  #[unstable(feature = "complex_numbers", issue = "154023")]
+diff --git a/core/src/panic/location.rs b/core/src/panic/location.rs
+index 43fbda2adf4760f2a5b2f881187359f759087539..cf08c812f3d023d0746a99aad4618dcadceef00e 100644
+--- a/core/src/panic/location.rs
++++ b/core/src/panic/location.rs
+@@ -49,6 +49,7 @@ pub struct Location<'a> {
+ #[stable(feature = "panic_hooks", since = "1.10.0")]
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+ const impl PartialEq for Location<'_> {
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     fn eq(&self, other: &Self) -> bool {
+         // Compare col / line first as they're cheaper to compare and more likely to differ,
+         // while not impacting the result.
+@@ -63,6 +64,7 @@ const impl Eq for Location<'_> {}
+ #[stable(feature = "panic_hooks", since = "1.10.0")]
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+ const impl Ord for Location<'_> {
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     fn cmp(&self, other: &Self) -> Ordering {
+         self.file()
+             .cmp(other.file())
+@@ -74,6 +76,7 @@ const impl Ord for Location<'_> {
+ #[stable(feature = "panic_hooks", since = "1.10.0")]
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+ const impl PartialOrd for Location<'_> {
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+         Some(self.cmp(other))
+     }
+@@ -81,6 +84,7 @@ const impl PartialOrd for Location<'_> {
+ 
+ #[stable(feature = "panic_hooks", since = "1.10.0")]
+ impl Hash for Location<'_> {
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     fn hash<H: Hasher>(&self, state: &mut H) {
+         self.file().hash(state);
+         self.line.hash(state);
+@@ -90,6 +94,7 @@ impl Hash for Location<'_> {
+ 
+ #[stable(feature = "panic_hooks", since = "1.10.0")]
+ impl fmt::Debug for Location<'_> {
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("Location")
+             .field("file", &self.file())
+@@ -221,6 +226,7 @@ impl<'a> Location<'a> {
+     #[must_use]
+     #[stable(feature = "panic_hooks", since = "1.10.0")]
+     #[rustc_const_stable(feature = "const_location_fields", since = "1.79.0")]
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     pub const fn file(&self) -> &'a str {
+         // SAFETY: The filename is valid.
+         unsafe { self.filename.as_ref() }
+@@ -234,6 +240,7 @@ impl<'a> Location<'a> {
+     #[inline]
+     #[stable(feature = "file_with_nul", since = "1.92.0")]
+     #[rustc_const_stable(feature = "file_with_nul", since = "1.92.0")]
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     pub const fn file_as_c_str(&self) -> &'a CStr {
+         let filename = self.filename.as_ptr();
+ 
+@@ -269,6 +276,7 @@ impl<'a> Location<'a> {
+     #[stable(feature = "panic_hooks", since = "1.10.0")]
+     #[rustc_const_stable(feature = "const_location_fields", since = "1.79.0")]
+     #[inline]
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     pub const fn line(&self) -> u32 {
+         self.line
+     }
+@@ -294,6 +302,7 @@ impl<'a> Location<'a> {
+     #[stable(feature = "panic_col", since = "1.25.0")]
+     #[rustc_const_stable(feature = "const_location_fields", since = "1.79.0")]
+     #[inline]
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     pub const fn column(&self) -> u32 {
+         self.col
+     }
+@@ -302,6 +311,7 @@ impl<'a> Location<'a> {
+ #[stable(feature = "panic_hook_display", since = "1.26.0")]
+ impl fmt::Display for Location<'_> {
+     #[inline]
++    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
+     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+         write!(formatter, "{}:{}:{}", self.file(), self.line, self.col)
+     }
 diff --git a/core/src/reflect.rs b/core/src/reflect.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4ba4148946
@@ -2007,10 +2175,18 @@ diff --git a/core/src/str/pattern.rs b/core/src/str/pattern.rs
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/std/src/alloc.rs b/std/src/alloc.rs
-index 1878ea3e320441b1a8ae61010d57af616ad3ebb0..b00cd49c37a8dc351474ebfa7b48e3f469919076 100644
+index 1878ea3e320441b1a8ae61010d57af616ad3ebb0..b02c7143271403ec7b2993a7927155058254711e 100644
 --- a/std/src/alloc.rs
 +++ b/std/src/alloc.rs
-@@ -407,6 +407,7 @@ fn default_alloc_error_hook(layout: Layout) {
+@@ -372,6 +372,7 @@ pub fn take_alloc_error_hook() -> fn(Layout) {
+ }
+ 
+ #[optimize(size)]
++#[blaze::footprint(hidden, trusted = "allocation failure ends the run")]
+ fn default_alloc_error_hook(layout: Layout) {
+     if cfg!(panic = "immediate-abort") {
+         return;
+@@ -407,6 +408,7 @@ fn default_alloc_error_hook(layout: Layout) {
      // Some platforms also require it when printing a backtrace, like `SymFromAddr` on Windows.
      // Make sure to not take this lock until after checking PREV_ALLOC_FAILURE to avoid deadlocks
      // when there is too little memory to print a backtrace.
@@ -2018,11 +2194,27 @@ index 1878ea3e320441b1a8ae61010d57af616ad3ebb0..b00cd49c37a8dc351474ebfa7b48e3f4
      let mut lock = crate::sys::backtrace::lock();
  
      match crate::panic::get_backtrace_style() {
+@@ -440,6 +442,7 @@ fn default_alloc_error_hook(layout: Layout) {
+ #[doc(hidden)]
+ #[alloc_error_handler]
+ #[unstable(feature = "alloc_internals", issue = "none")]
++#[blaze::footprint(hidden, trusted = "allocation failure ends the run")]
+ pub fn rust_oom(layout: Layout) -> ! {
+     crate::sys::backtrace::__rust_end_short_backtrace(|| {
+         let hook = HOOK.load(Ordering::Acquire);
 diff --git a/std/src/backtrace.rs b/std/src/backtrace.rs
-index 99724e29e02b20cb8da74bfe121258155bf470b6..14de0e4a52877aa833632191f68950c321d317a2 100644
+index 99724e29e02b20cb8da74bfe121258155bf470b6..903b7268e5ba7598576025317dc4f76b2f2761db 100644
 --- a/std/src/backtrace.rs
 +++ b/std/src/backtrace.rs
-@@ -323,6 +323,7 @@ impl Backtrace {
+@@ -308,6 +308,7 @@ impl Backtrace {
+     /// parts of code.
+     #[stable(feature = "backtrace", since = "1.65.0")]
+     #[inline(never)] // want to make sure there's a frame here to remove
++    #[blaze::footprint(process, trusted = "captures the process stack regardless of the environment")]
+     pub fn force_capture() -> Backtrace {
+         Backtrace::create(Backtrace::force_capture as fn() -> Backtrace as usize)
+     }
+@@ -323,6 +324,7 @@ impl Backtrace {
      // Capture a backtrace which start just before the function addressed by
      // `ip`
      fn create(ip: usize) -> Backtrace {
@@ -2030,7 +2222,7 @@ index 99724e29e02b20cb8da74bfe121258155bf470b6..14de0e4a52877aa833632191f68950c3
          let _lock = lock();
          let mut frames = Vec::new();
          let mut actual_start = None;
-@@ -438,6 +439,7 @@ mod helper {
+@@ -438,6 +440,7 @@ mod helper {
              // Use the global backtrace lock to synchronize this as it's a
              // requirement of the `backtrace` crate, and then actually resolve
              // everything.
@@ -2054,7 +2246,7 @@ index b9c21ab2d6a650c00f9963eccb9207b3153bb08e..392b96ed1ecde8d3fa623beda2fe0ff4
          // simply always called `rand::thread_rng().gen()` twice. In #31356 it
          // was discovered, however, that because we re-seed the thread-local RNG
 diff --git a/std/src/io/stdio.rs b/std/src/io/stdio.rs
-index f72a55366bfdd8b08b7dddc599f7647158a70413..7e8fe7162251fd2a0018c3157f8a51508a2b8cea 100644
+index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f605762cf 100644
 --- a/std/src/io/stdio.rs
 +++ b/std/src/io/stdio.rs
 @@ -340,6 +340,7 @@ pub struct StdinLock<'a> {
@@ -2105,8 +2297,24 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..7e8fe7162251fd2a0018c3157f8a5150
                  let _ = w.lock().unwrap_or_else(|e| e.into_inner()).write_fmt(args);
                  s.set(Some(w));
              })
+@@ -1265,6 +1271,7 @@ impl_is_terminal!(File, Stdin, StdinLock<'_>, Stdout, StdoutLock<'_>, Stderr, St
+ )]
+ #[doc(hidden)]
+ #[cfg(not(test))]
++#[blaze::footprint(hidden, trusted = "the harness captures output separately")]
+ pub fn _print(args: fmt::Arguments<'_>) {
+     print_to(args, stdout, "stdout");
+ }
+@@ -1276,6 +1283,7 @@ pub fn _print(args: fmt::Arguments<'_>) {
+ )]
+ #[doc(hidden)]
+ #[cfg(not(test))]
++#[blaze::footprint(hidden, trusted = "the harness captures output separately")]
+ pub fn _eprint(args: fmt::Arguments<'_>) {
+     print_to(args, stderr, "stderr");
+ }
 diff --git a/std/src/lib.rs b/std/src/lib.rs
-index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..80b50d96ba54d8268fa349cdd0928fbde681a3ae 100644
+index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..144303fb476de103abb3b66b12dd279a36236199 100644
 --- a/std/src/lib.rs
 +++ b/std/src/lib.rs
 @@ -528,9 +528,28 @@ pub use core::convert;
@@ -2138,6 +2346,14 @@ index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..80b50d96ba54d8268fa349cdd0928fbd
  pub use core::hint;
  #[stable(feature = "rust1", since = "1.0.0")]
  #[allow(deprecated, clippy::legacy_numeric_constants)]
+@@ -622,6 +641,7 @@ pub mod f64;
+ #[macro_use]
+ pub mod thread;
+ pub mod ascii;
++#[blaze::footprint(traces, trusted = "the harness disables environment-controlled backtraces")]
+ pub mod backtrace;
+ #[unstable(feature = "byte_str", issue = "134915")]
+ pub mod byte_str;
 diff --git a/std/src/num/mod.rs b/std/src/num/mod.rs
 index 9d713ab8128298f2a900a765b3c2d0d1b9d22f32..f65fa8f2e26bdab118b331bc3237984dcede4cd5 100644
 --- a/std/src/num/mod.rs
@@ -2149,11 +2365,315 @@ index 9d713ab8128298f2a900a765b3c2d0d1b9d22f32..f65fa8f2e26bdab118b331bc3237984d
 +// blaze: the integers of any width of `#![blaze::arbitrary_ints]`.
 +#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
 +pub use core::num::arbitrary;
+diff --git a/std/src/os/darwin/fs.rs b/std/src/os/darwin/fs.rs
+index b41391f19dccf4e344466b437073fdca7fcda4e0..55bc17164d91ccd31375b2431d841164cc105877 100644
+--- a/std/src/os/darwin/fs.rs
++++ b/std/src/os/darwin/fs.rs
+@@ -88,73 +88,94 @@ pub trait MetadataExt {
+ impl MetadataExt for Metadata {
+     #[allow(deprecated)]
+     #[cfg(any(doc, target_os = "macos", target_os = "ios"))]
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn as_raw_stat(&self) -> &super::raw::stat {
+         unsafe { &*(self.as_inner().as_inner() as *const libc::stat as *const super::raw::stat) }
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_dev(&self) -> u64 {
+         self.as_inner().as_inner().st_dev as u64
+     }
++    #[blaze::footprint(inode, trusted = "inode identity is outside the recorded file contents")]
+     fn st_ino(&self) -> u64 {
+         self.as_inner().as_inner().st_ino as u64
+     }
+     fn st_mode(&self) -> u32 {
+         self.as_inner().as_inner().st_mode as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_nlink(&self) -> u64 {
+         self.as_inner().as_inner().st_nlink as u64
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_uid(&self) -> u32 {
+         self.as_inner().as_inner().st_uid as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_gid(&self) -> u32 {
+         self.as_inner().as_inner().st_gid as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_rdev(&self) -> u64 {
+         self.as_inner().as_inner().st_rdev as u64
+     }
+     fn st_size(&self) -> u64 {
+         self.as_inner().as_inner().st_size as u64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_atime(&self) -> i64 {
+         self.as_inner().as_inner().st_atime as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_atime_nsec(&self) -> i64 {
+         self.as_inner().as_inner().st_atime_nsec as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_mtime(&self) -> i64 {
+         self.as_inner().as_inner().st_mtime as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_mtime_nsec(&self) -> i64 {
+         self.as_inner().as_inner().st_mtime_nsec as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_ctime(&self) -> i64 {
+         self.as_inner().as_inner().st_ctime as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_ctime_nsec(&self) -> i64 {
+         self.as_inner().as_inner().st_ctime_nsec as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_birthtime(&self) -> i64 {
+         self.as_inner().as_inner().st_birthtime as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_birthtime_nsec(&self) -> i64 {
+         self.as_inner().as_inner().st_birthtime_nsec as i64
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_blksize(&self) -> u64 {
+         self.as_inner().as_inner().st_blksize as u64
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_blocks(&self) -> u64 {
+         self.as_inner().as_inner().st_blocks as u64
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_gen(&self) -> u32 {
+         self.as_inner().as_inner().st_gen as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_flags(&self) -> u32 {
+         self.as_inner().as_inner().st_flags as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_lspare(&self) -> u32 {
+         self.as_inner().as_inner().st_lspare as u32
+     }
+     #[cfg(target_os = "macos")]
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_qspare(&self) -> [u64; 2] {
+         let qspare = self.as_inner().as_inner().st_qspare;
+         [qspare[0] as u64, qspare[1] as u64]
+diff --git a/std/src/os/fd/owned.rs b/std/src/os/fd/owned.rs
+index dd6336748db2c0042b7139f0349595060bd13f24..ebee7eed6ddf8027b227e676048725b8b2ecae12 100644
+--- a/std/src/os/fd/owned.rs
++++ b/std/src/os/fd/owned.rs
+@@ -225,6 +225,7 @@ impl FromRawFd for OwnedFd {
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl Drop for OwnedFd {
+     #[inline]
++    #[blaze::footprint(hidden, trusted = "closing the owned handle supplies no answer")]
+     fn drop(&mut self) {
+         unsafe {
+             // Note that errors are ignored when closing a file descriptor. According to POSIX 2024,
+diff --git a/std/src/os/linux/fs.rs b/std/src/os/linux/fs.rs
+index 0e8fa0a15da09f9d1c4c38568ec5a86e0d21e2e2..33de1e55361023890440c76e6af4d9156b6fbad8 100644
+--- a/std/src/os/linux/fs.rs
++++ b/std/src/os/linux/fs.rs
+@@ -344,6 +344,7 @@ pub trait MetadataExt {
+ #[stable(feature = "metadata_ext", since = "1.1.0")]
+ impl MetadataExt for Metadata {
+     #[allow(deprecated)]
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn as_raw_stat(&self) -> &raw::stat {
+         #[cfg(target_env = "musl")]
+         unsafe {
+@@ -354,30 +355,37 @@ impl MetadataExt for Metadata {
+             &*(self.as_inner().as_inner() as *const libc::stat64 as *const raw::stat)
+         }
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_dev(&self) -> u64 {
+         self.as_inner().as_inner().st_dev as u64
+     }
++    #[blaze::footprint(inode, trusted = "inode identity is outside the recorded file contents")]
+     fn st_ino(&self) -> u64 {
+         self.as_inner().as_inner().st_ino as u64
+     }
+     fn st_mode(&self) -> u32 {
+         self.as_inner().as_inner().st_mode as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_nlink(&self) -> u64 {
+         self.as_inner().as_inner().st_nlink as u64
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_uid(&self) -> u32 {
+         self.as_inner().as_inner().st_uid as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_gid(&self) -> u32 {
+         self.as_inner().as_inner().st_gid as u32
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_rdev(&self) -> u64 {
+         self.as_inner().as_inner().st_rdev as u64
+     }
+     fn st_size(&self) -> u64 {
+         self.as_inner().as_inner().st_size as u64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_atime(&self) -> i64 {
+         let file_attr = self.as_inner();
+         #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+@@ -386,9 +394,11 @@ impl MetadataExt for Metadata {
+         }
+         file_attr.as_inner().st_atime as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_atime_nsec(&self) -> i64 {
+         self.as_inner().as_inner().st_atime_nsec as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_mtime(&self) -> i64 {
+         let file_attr = self.as_inner();
+         #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+@@ -397,9 +407,11 @@ impl MetadataExt for Metadata {
+         }
+         file_attr.as_inner().st_mtime as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_mtime_nsec(&self) -> i64 {
+         self.as_inner().as_inner().st_mtime_nsec as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_ctime(&self) -> i64 {
+         let file_attr = self.as_inner();
+         #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+@@ -408,12 +420,15 @@ impl MetadataExt for Metadata {
+         }
+         file_attr.as_inner().st_ctime as i64
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn st_ctime_nsec(&self) -> i64 {
+         self.as_inner().as_inner().st_ctime_nsec as i64
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_blksize(&self) -> u64 {
+         self.as_inner().as_inner().st_blksize as u64
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn st_blocks(&self) -> u64 {
+         self.as_inner().as_inner().st_blocks as u64
+     }
+diff --git a/std/src/os/mod.rs b/std/src/os/mod.rs
+index f95c6ac8dd76db3f214229a5286f93c235dc0d8f..21c03933edf702c33eaa4c0e4f9b5fb0e8f3976e 100644
+--- a/std/src/os/mod.rs
++++ b/std/src/os/mod.rs
+@@ -75,6 +75,7 @@ cfg_select! {
+     target_os = "motor",
+     doc
+ ))]
++#[blaze::footprint(descriptor, trusted = "descriptors can refer to untracked resources")]
+ pub mod fd;
+ 
+ #[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]
+diff --git a/std/src/os/unix/fs.rs b/std/src/os/unix/fs.rs
+index 6edb464b949d58ed28f0c193ee8e2aba7f90bc2c..e7925cbbaa97c611827534b87094f8ea82a6773a 100644
+--- a/std/src/os/unix/fs.rs
++++ b/std/src/os/unix/fs.rs
+@@ -866,55 +866,70 @@ pub trait MetadataExt {
+ 
+ #[stable(feature = "metadata_ext", since = "1.1.0")]
+ impl MetadataExt for fs::Metadata {
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn dev(&self) -> u64 {
+         self.st_dev()
+     }
++    #[blaze::footprint(inode, trusted = "inode identity is outside the recorded file contents")]
+     fn ino(&self) -> u64 {
+         self.st_ino()
+     }
+     fn mode(&self) -> u32 {
+         self.st_mode()
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn nlink(&self) -> u64 {
+         self.st_nlink()
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn uid(&self) -> u32 {
+         self.st_uid()
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn gid(&self) -> u32 {
+         self.st_gid()
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn rdev(&self) -> u64 {
+         self.st_rdev()
+     }
+     fn size(&self) -> u64 {
+         self.st_size()
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn atime(&self) -> i64 {
+         self.st_atime()
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn atime_nsec(&self) -> i64 {
+         self.st_atime_nsec()
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn mtime(&self) -> i64 {
+         self.st_mtime()
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn mtime_nsec(&self) -> i64 {
+         self.st_mtime_nsec()
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn ctime(&self) -> i64 {
+         self.st_ctime()
+     }
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     fn ctime_nsec(&self) -> i64 {
+         self.st_ctime_nsec()
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn blksize(&self) -> u64 {
+         self.st_blksize()
+     }
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn blocks(&self) -> u64 {
+         self.st_blocks()
+     }
+     #[cfg(target_os = "vxworks")]
++    #[blaze::footprint(other_metadata, trusted = "the recorded file contents omit this platform metadata")]
+     fn attrib(&self) -> u8 {
+         self.st_attrib()
+     }
+@@ -1048,6 +1063,7 @@ pub trait DirEntryExt {
+ 
+ #[stable(feature = "dir_entry_ext", since = "1.1.0")]
+ impl DirEntryExt for fs::DirEntry {
++    #[blaze::footprint(inode, trusted = "inode identity is outside the recorded file contents")]
+     fn ino(&self) -> u64 {
+         self.as_inner().ino()
+     }
 diff --git a/std/src/panicking.rs b/std/src/panicking.rs
-index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be2348470eced789 100644
+index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54acf333c5a4 100644
 --- a/std/src/panicking.rs
 +++ b/std/src/panicking.rs
-@@ -144,6 +144,7 @@ pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>) {
+@@ -137,6 +137,7 @@ static HOOK: RwLock<Hook> = RwLock::new(Hook::Default);
+ /// panic!("Normal panic");
+ /// ```
+ #[stable(feature = "panic_hooks", since = "1.10.0")]
++#[blaze::footprint(hooks, trusted = "replaces the process panic hook")]
+ pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>) {
+     if thread::panicking() {
+         panic!("cannot modify the panic hook from a panicking thread");
+@@ -144,6 +145,7 @@ pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>) {
  
      // Drop the old hook after changing the hook to avoid deadlocking if its
      // destructor panics.
@@ -2161,7 +2681,13 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be234847
      drop(HOOK.replace(Hook::Custom(hook)));
  }
  
-@@ -181,6 +182,7 @@ pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send> {
+@@ -176,11 +178,13 @@ pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>) {
+ /// panic!("Normal panic");
+ /// ```
+ #[stable(feature = "panic_hooks", since = "1.10.0")]
++#[blaze::footprint(hooks, trusted = "replaces the process panic hook")]
+ pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send> {
+     if thread::panicking() {
          panic!("cannot modify the panic hook from a panicking thread");
      }
  
@@ -2169,7 +2695,15 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be234847
      HOOK.replace(Hook::Default).into_box()
  }
  
-@@ -227,6 +229,7 @@ where
+@@ -216,6 +220,7 @@ pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send> {
+ /// panic!("Custom and then normal");
+ /// ```
+ #[unstable(feature = "panic_update_hook", issue = "92649")]
++#[blaze::footprint(hooks, trusted = "replaces the process panic hook")]
+ pub fn update_hook<F>(hook_fn: F)
+ where
+     F: Fn(&(dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static), &PanicHookInfo<'_>)
+@@ -227,6 +232,7 @@ where
          panic!("cannot modify the panic hook from a panicking thread");
      }
  
@@ -2177,7 +2711,7 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be234847
      let mut hook = HOOK.write();
      let prev = mem::take(&mut *hook).into_box();
      *hook = Hook::Custom(Box::new(move |info| hook_fn(&prev, info)));
-@@ -254,6 +257,8 @@ fn default_hook(info: &PanicHookInfo<'_>) {
+@@ -254,6 +260,8 @@ fn default_hook(info: &PanicHookInfo<'_>) {
      |err: &mut dyn crate::io::Write| {
          // Use a lock to prevent mixed output in multithreading context.
          // Some platforms also require it when printing a backtrace, like `SymFromAddr` on Windows.
@@ -2186,7 +2720,55 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be234847
          let mut lock = backtrace::lock();
  
          thread::with_current_name(|name| {
-@@ -799,6 +804,7 @@ fn panic_with_hook(
+@@ -321,6 +329,7 @@ fn default_hook(info: &PanicHookInfo<'_>) {
+ #[doc(hidden)]
+ #[cfg(panic = "immediate-abort")]
+ #[unstable(feature = "update_panic_count", issue = "none")]
++#[blaze::footprint(hidden, trusted = "the runtime counts panics on this thread")]
+ pub mod panic_count {
+     /// A reason for forcing an immediate abort on panic.
+     #[derive(Debug)]
+@@ -361,6 +370,7 @@ pub mod panic_count {
+ #[doc(hidden)]
+ #[cfg(not(panic = "immediate-abort"))]
+ #[unstable(feature = "update_panic_count", issue = "none")]
++#[blaze::footprint(hidden, trusted = "the runtime counts panics on this thread")]
+ pub mod panic_count {
+     use crate::cell::Cell;
+     use crate::sync::atomic::{Atomic, AtomicUsize, Ordering};
+@@ -551,6 +561,7 @@ pub(crate) unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dy
+     // non-cold function, though, as of the writing of this comment).
+     #[cold]
+     #[optimize(size)]
++    #[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
+     unsafe fn cleanup(payload: *mut u8) -> Box<dyn Any + Send + 'static> {
+         // SAFETY: The whole unsafe block hinges on a correct implementation of
+         // the panic handler `__rust_panic_cleanup`. As such we can only
+@@ -599,6 +610,7 @@ pub(crate) unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dy
+ 
+ /// Determines whether the current thread is unwinding because of panic.
+ #[inline]
++#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
+ pub(crate) fn panicking() -> bool {
+     !panic_count::count_is_zero()
+ }
+@@ -606,6 +618,7 @@ pub(crate) fn panicking() -> bool {
+ /// Entry point of panics from the core crate (`panic_impl` lang item).
+ #[cfg(not(any(test, doctest)))]
+ #[panic_handler]
++#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
+ pub(crate) fn panic_handler(info: &core::panic::PanicInfo<'_>) -> ! {
+     struct FormatStringPayload<'a> {
+         inner: &'a core::panic::PanicMessage<'a>,
+@@ -770,6 +783,7 @@ fn payload_as_str(payload: &dyn Any) -> &str {
+ /// panics, panic hooks, and finally dispatching to the panic runtime to either
+ /// abort or unwind.
+ #[optimize(size)]
++#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
+ fn panic_with_hook(
+     payload: &mut dyn PanicPayload,
+     location: &'static Location<'static>,
+@@ -799,6 +813,7 @@ fn panic_with_hook(
          crate::process::abort();
      }
  
@@ -2194,6 +2776,50 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be234847
      match *HOOK.read() {
          // Some platforms (like wasm) know that printing to stderr won't ever actually
          // print anything, and if that's the case we can skip the default
+@@ -839,6 +854,7 @@ fn panic_with_hook(
+ /// This is the entry point for `resume_unwind`.
+ /// It just forwards the payload to the panic runtime.
+ #[cfg_attr(panic = "immediate-abort", inline)]
++#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
+ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+     if let Some(must_abort) = panic_count::increase(false) {
+         match must_abort {
+@@ -879,6 +895,7 @@ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+ #[inline(never)]
+ #[cfg_attr(not(test), rustc_std_internal_symbol)]
+ #[cfg(not(panic = "immediate-abort"))]
++#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
+ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
+     let code = __rust_start_panic(msg);
+     rtabort!("failed to initiate panic, error {code}")
+@@ -886,6 +903,7 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
+ 
+ #[cfg_attr(not(test), rustc_std_internal_symbol)]
+ #[cfg(panic = "immediate-abort")]
++#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
+ fn rust_panic(_: &mut dyn PanicPayload) -> ! {
+     crate::intrinsics::abort_immediate();
+ }
+diff --git a/std/src/process.rs b/std/src/process.rs
+index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..93a3e06eee151e30c2ffacf32911c1c87ad5904c 100644
+--- a/std/src/process.rs
++++ b/std/src/process.rs
+@@ -683,6 +683,7 @@ impl Command {
+     /// [`arg`]: Self::arg
+     /// [`args`]: Self::args
+     #[stable(feature = "process", since = "1.0.0")]
++    #[blaze::footprint(process, trusted = "program lookup can depend on the host before spawn")]
+     pub fn new<S: AsRef<OsStr>>(program: S) -> Command {
+         Command { inner: imp::Command::new(program.as_ref()) }
+     }
+@@ -2635,6 +2636,7 @@ pub fn exit(code: i32) -> ! {
+ #[cold]
+ #[cfg_attr(not(test), rustc_diagnostic_item = "process_abort")]
+ #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
++#[blaze::footprint(hidden, trusted = "a passing test cannot reach abort")]
+ pub fn abort() -> ! {
+     crate::sys::abort_internal();
+ }
 diff --git a/std/src/rt.rs b/std/src/rt.rs
 index 35d17d56ddd493c06676ca69f22e410a195a05f4..6d9b29a451a4ba168c9f4de10655d1cbd15ce06a 100644
 --- a/std/src/rt.rs
@@ -2259,10 +2885,10 @@ index a34eabbccb1fc39b82393c62720b6d923c3a1fd0..4c03d6a7234c017a3312f449541f89dd
              ReceiverFlavor::Array(chan) => chan.recv(Some(deadline)),
              ReceiverFlavor::List(chan) => chan.recv(Some(deadline)),
 diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
-index f9ecec0c7304f362606e1accbc73b4c1278bcedf..e6238ab34c5f119e9c26417b1496c6f6ed3b5858 100644
+index f9ecec0c7304f362606e1accbc73b4c1278bcedf..e7f8849629e351ef47d1e413c66d5fb6ee0c8c30 100644
 --- a/std/src/sys/env/unix.rs
 +++ b/std/src/sys/env/unix.rs
-@@ -65,12 +65,40 @@ pub unsafe fn environ() -> *mut *const *const c_char {
+@@ -65,12 +65,41 @@ pub unsafe fn environ() -> *mut *const *const c_char {
  static ENV_LOCK: RwLock<()> = RwLock::new(());
  
  pub fn env_read_lock() -> impl Drop {
@@ -2297,73 +2923,94 @@ index f9ecec0c7304f362606e1accbc73b4c1278bcedf..e6238ab34c5f119e9c26417b1496c6f6
 +
  /// Returns a vector of (variable, value) byte-vector pairs for all the
  /// environment variables of the current process.
++#[blaze::footprint(world_environment, trusted = "the test starts with a keyed copy of the environment")]
  pub fn env() -> Env {
 +    if let Some(x) = crate::sys::world::env() { return Env::new(x); }
 +    walked();
      unsafe {
          let _guard = env_read_lock();
          let mut result = Vec::new();
-@@ -110,6 +138,7 @@ pub fn env() -> Env {
+@@ -109,7 +138,9 @@ pub fn env() -> Env {
+     }
  }
  
++#[blaze::footprint(world_environment, trusted = "the test starts with a keyed copy of the environment")]
  pub fn getenv(k: &OsStr) -> Option<OsString> {
 +    if let Some(x) = crate::sys::world::getenv(k) { return x; }
      // environment variables with a nul byte can't be set, so their value is
      // always None as well
      run_with_cstr(k.as_bytes(), &|k| {
-@@ -130,6 +159,7 @@ pub fn getenv(k: &OsStr) -> Option<OsString> {
+@@ -129,7 +160,9 @@ pub fn getenv(k: &OsStr) -> Option<OsString> {
+     .flatten()
  }
  
++#[blaze::footprint(sets, trusted = "writes the test copy or the process environment outside a test world")]
  pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
 +    if let Some(x) = crate::sys::world::change(k, Some(v)) { return x; }
      run_with_cstr(k.as_bytes(), &|k| {
          run_with_cstr(v.as_bytes(), &|v| {
              let _guard = ENV_LOCK.write();
-@@ -139,6 +169,7 @@ pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
+@@ -138,7 +171,9 @@ pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
+     })
  }
  
++#[blaze::footprint(sets, trusted = "writes the test copy or the process environment outside a test world")]
  pub unsafe fn unsetenv(n: &OsStr) -> io::Result<()> {
 +    if let Some(x) = crate::sys::world::change(n, None) { return x; }
      run_with_cstr(n.as_bytes(), &|nbuf| {
          let _guard = ENV_LOCK.write();
          cvt(unsafe { libc::unsetenv(nbuf.as_ptr()) }).map(drop)
 diff --git a/std/src/sys/fs/mod.rs b/std/src/sys/fs/mod.rs
-index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b9f17d704 100644
+index e15841b363d18c04f47852151142797d6ce9f3d7..1be7010a2fc564b9e0326a909da605fd40013ef6 100644
 --- a/std/src/sys/fs/mod.rs
 +++ b/std/src/sys/fs/mod.rs
-@@ -71,22 +71,29 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
+@@ -65,28 +65,41 @@ pub use imp::{
+     FileTimes, FileType, OpenOptions, ReadDir,
+ };
+ 
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
+ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
+     // FIXME: use with_native_path on all platforms
+     imp::readdir(path)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn remove_file(path: &Path) -> io::Result<()> {
 +    crate::sys::world::write(path);
      with_native_path(path, &imp::unlink)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
 +    crate::sys::world::write(old);
 +    crate::sys::world::write(new);
      with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
 +    crate::sys::world::write(old);
 +    crate::sys::world::write(new);
      with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn remove_dir(path: &Path) -> io::Result<()> {
 +    crate::sys::world::write(path);
      with_native_path(path, &imp::rmdir)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn remove_dir_all(path: &Path) -> io::Result<()> {
 +    crate::sys::world::write(path);
      // FIXME: use with_native_path on all platforms
      #[cfg(not(windows))]
      return imp::remove_dir_all(path);
-@@ -95,10 +102,17 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+@@ -94,11 +107,20 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+     with_native_path(path, &imp::remove_dir_all)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn read_link(path: &Path) -> io::Result<PathBuf> {
 +    #[cfg(unix)]
 +    if crate::sys::world::current().is_some() {
@@ -2374,14 +3021,17 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      with_native_path(path, &imp::readlink)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
 +    crate::sys::world::unsupported();
      // FIXME: use with_native_path on all platforms
      #[cfg(windows)]
      return imp::symlink(original, link);
-@@ -109,32 +123,54 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
+@@ -108,33 +130,61 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
+     })
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn hard_link(original: &Path, link: &Path) -> io::Result<()> {
 +    crate::sys::world::unsupported();
      with_native_path(original, &|original| {
@@ -2389,6 +3039,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      })
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn metadata(path: &Path) -> io::Result<FileAttr> {
 +    #[cfg(unix)]
 +    if crate::sys::world::current().is_some() {
@@ -2399,6 +3050,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      with_native_path(path, &imp::stat)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn symlink_metadata(path: &Path) -> io::Result<FileAttr> {
 +    #[cfg(unix)]
 +    if crate::sys::world::current().is_some() {
@@ -2409,6 +3061,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      with_native_path(path, &imp::lstat)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn set_permissions(path: &Path, perm: FilePermissions) -> io::Result<()> {
 +    crate::sys::world::write(path);
      with_native_path(path, &|path| imp::set_perm(path, perm.clone()))
@@ -2419,6 +3072,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      with_native_path(path, &|path| imp::set_perm_nofollow(path, perm.clone()))
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 +    #[cfg(unix)]
 +    if crate::sys::world::current().is_some() {
@@ -2429,14 +3083,17 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      with_native_path(path, &imp::canonicalize)
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
 +    crate::sys::world::write(to);
      // FIXME: use with_native_path on all platforms
      #[cfg(not(windows))]
      return imp::copy(from, to);
-@@ -143,6 +179,16 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+@@ -142,7 +192,18 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+     with_native_path(from, &|from| with_native_path(to, &|to| imp::copy(from, to)))
  }
  
++#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn exists(path: &Path) -> io::Result<bool> {
 +    #[cfg(unix)]
 +    if crate::sys::world::current().is_some() {
@@ -2451,7 +3108,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      // FIXME: use with_native_path on all platforms
      #[cfg(not(windows))]
      return imp::exists(path);
-@@ -151,9 +197,11 @@ pub fn exists(path: &Path) -> io::Result<bool> {
+@@ -151,9 +212,11 @@ pub fn exists(path: &Path) -> io::Result<bool> {
  }
  
  pub fn set_times(path: &Path, times: FileTimes) -> io::Result<()> {
@@ -2464,7 +3121,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b
      with_native_path(path, &|path| imp::set_times_nofollow(path, times.clone()))
  }
 diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
-index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba637f56a9 100644
+index 76560a8e2eeaef6750d0992cecdfc2929950e979..2c3983997e520ec6b24a7db11272815cbbdf2042 100644
 --- a/std/src/sys/fs/unix.rs
 +++ b/std/src/sys/fs/unix.rs
 @@ -54,6 +54,7 @@ use crate::os::unix::prelude::*;
@@ -2494,9 +3151,153 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba
      }
  }
  
-@@ -832,6 +838,9 @@ impl Iterator for ReadDir {
+@@ -515,6 +521,7 @@ cfg_has_statx! {{
+ }}
+ 
+ impl FileAttr {
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn size(&self) -> u64 {
+         self.stat.st_size as u64
+     }
+@@ -522,6 +529,7 @@ impl FileAttr {
+         FilePermissions { mode: (self.stat.st_mode as mode_t) }
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn file_type(&self) -> FileType {
+         FileType { mode: self.stat.st_mode as mode_t }
+     }
+@@ -529,14 +537,17 @@ impl FileAttr {
+ 
+ #[cfg(target_os = "netbsd")]
+ impl FileAttr {
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_mtime as i64, self.stat.st_mtimensec as i64)
+     }
+ 
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_atime as i64, self.stat.st_atimensec as i64)
+     }
+ 
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn created(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_birthtime as i64, self.stat.st_birthtimensec as i64)
+     }
+@@ -544,14 +555,17 @@ impl FileAttr {
+ 
+ #[cfg(target_os = "aix")]
+ impl FileAttr {
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_mtim.tv_sec as i64, self.stat.st_mtim.tv_nsec as i64)
+     }
+ 
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_atim.tv_sec as i64, self.stat.st_atim.tv_nsec as i64)
+     }
+ 
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn created(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_ctim.tv_sec as i64, self.stat.st_ctim.tv_nsec as i64)
+     }
+@@ -575,6 +589,7 @@ impl FileAttr {
+         target_os = "rtems",
+         target_os = "nuttx",
+     )))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+         #[cfg(target_pointer_width = "32")]
+         cfg_has_statx! {
+@@ -592,6 +607,7 @@ impl FileAttr {
+         target_os = "vita",
+         target_os = "rtems",
+     ))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_mtime as i64, 0)
+     }
+@@ -602,6 +618,7 @@ impl FileAttr {
+         target_os = "nuttx",
+         all(target_os = "vxworks", not(vxworks_lt_25_09))
+     ))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_mtim.tv_sec as i64, self.stat.st_mtim.tv_nsec as i64)
+     }
+@@ -615,6 +632,7 @@ impl FileAttr {
+         target_os = "rtems",
+         target_os = "nuttx",
+     )))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+         #[cfg(target_pointer_width = "32")]
+         cfg_has_statx! {
+@@ -632,6 +650,7 @@ impl FileAttr {
+         target_os = "vita",
+         target_os = "rtems"
+     ))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_atime as i64, 0)
+     }
+@@ -642,6 +661,7 @@ impl FileAttr {
+         target_os = "nuttx",
+         all(target_os = "vxworks", not(vxworks_lt_25_09))
+     ))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_atim.tv_sec as i64, self.stat.st_atim.tv_nsec as i64)
+     }
+@@ -652,6 +672,7 @@ impl FileAttr {
+         target_vendor = "apple",
+         target_os = "cygwin",
+     ))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn created(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_birthtime as i64, self.stat.st_birthtime_nsec as i64)
+     }
+@@ -663,6 +684,7 @@ impl FileAttr {
+         target_vendor = "apple",
+         target_os = "cygwin",
+     )))]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn created(&self) -> io::Result<SystemTime> {
+         cfg_has_statx! {
+             if let Some(ext) = &self.statx_extra_fields {
+@@ -684,6 +706,7 @@ impl FileAttr {
+     }
+ 
+     #[cfg(target_os = "vita")]
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn created(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_ctime as i64, 0)
+     }
+@@ -691,14 +714,17 @@ impl FileAttr {
+ 
+ #[cfg(any(target_os = "nto", target_os = "qnx", target_os = "wasi", target_os = "l4re"))]
+ impl FileAttr {
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_mtim.tv_sec, self.stat.st_mtim.tv_nsec.into())
+     }
+ 
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_atim.tv_sec, self.stat.st_atim.tv_nsec.into())
+     }
+ 
++    #[blaze::footprint(file_time, trusted = "file timestamps can change without a content change")]
+     pub fn created(&self) -> io::Result<SystemTime> {
+         SystemTime::new(self.stat.st_ctim.tv_sec, self.stat.st_ctim.tv_nsec.into())
+     }
+@@ -831,7 +857,11 @@ impl fmt::Debug for ReadDir {
+ impl Iterator for ReadDir {
      type Item = io::Result<DirEntry>;
  
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      fn next(&mut self) -> Option<io::Result<DirEntry>> {
 +        if let Some(entries) = &mut self.sorted {
 +            return entries.next();
@@ -2504,9 +3305,19 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba
          if self.end_of_stream {
              return None;
          }
-@@ -1047,6 +1056,9 @@ impl DirEntry {
+@@ -1007,6 +1037,7 @@ pub(crate) fn debug_assert_fd_is_open(fd: RawFd) {
+ }
+ 
+ impl Drop for DirStream {
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     fn drop(&mut self) {
+         // dirfd isn't supported everywhere
+         #[cfg(not(any(
+@@ -1046,7 +1077,11 @@ impl DirEntry {
+         self.file_name_os_str().to_os_string()
      }
  
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn metadata(&self) -> io::Result<FileAttr> {
 +        if world::current().is_some() {
 +            return crate::sys::fs::symlink_metadata(&self.path());
@@ -2514,9 +3325,11 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba
          cfg_select! {
              // Use directory handle where possible
              not(any(
-@@ -1075,6 +1087,9 @@ impl DirEntry {
+@@ -1074,7 +1109,11 @@ impl DirEntry {
+         }
      }
  
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn file_type(&self) -> io::Result<FileType> {
 +        if world::current().is_some() {
 +            return self.metadata().map(|m| m.file_type());
@@ -2524,7 +3337,23 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba
          // Use `entry.d_type` if available.
          #[cfg(not(any(
              target_os = "solaris",
-@@ -1228,7 +1243,45 @@ impl fmt::Debug for OpenOptions {
+@@ -1102,6 +1141,7 @@ impl DirEntry {
+         self.metadata().map(|m| m.file_type())
+     }
+ 
++    #[blaze::footprint(inode, trusted = "inode identity is outside the recorded file contents")]
+     pub fn ino(&self) -> u64 {
+         self.entry.d_ino
+     }
+@@ -1146,6 +1186,7 @@ impl OpenOptions {
+         self.create_new = create_new;
+     }
+ 
++    #[blaze::footprint(descriptor, trusted = "raw access escapes path tracking")]
+     pub fn custom_flags(&mut self, flags: i32) {
+         self.custom_flags = flags;
+     }
+@@ -1228,7 +1269,46 @@ impl fmt::Debug for OpenOptions {
  }
  
  impl File {
@@ -2551,6 +3380,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba
 +        record_attr(b'm', path, Ok(&attr));
 +    }
 +
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
 +        if world::current().is_some() {
 +            if opts.custom_flags != 0 {
@@ -2570,15 +3400,131 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba
          run_path_with_cstr(path, &|path| File::open_c(path, opts))
      }
  
-@@ -1729,6 +1782,7 @@ impl DirBuilder {
+@@ -1245,6 +1325,7 @@ impl File {
+         Ok(File(unsafe { FileDesc::from_raw_fd(fd) }))
      }
  
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn file_attr(&self) -> io::Result<FileAttr> {
+         let fd = self.as_raw_fd();
+ 
+@@ -1465,16 +1546,19 @@ impl File {
+         }
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn truncate(&self, size: u64) -> io::Result<()> {
+         let size: off64_t =
+             size.try_into().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+         cvt_r(|| unsafe { ftruncate64(self.as_raw_fd(), size) }).map(drop)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+         self.0.read(buf)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+         self.0.read_vectored(bufs)
+     }
+@@ -1484,26 +1568,32 @@ impl File {
+         self.0.is_read_vectored()
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+         self.0.read_at(buf, offset)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
+         self.0.read_buf(cursor)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn read_buf_at(&self, cursor: BorrowedCursor<'_, u8>, offset: u64) -> io::Result<()> {
+         self.0.read_buf_at(cursor, offset)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn read_vectored_at(&self, bufs: &mut [IoSliceMut<'_>], offset: u64) -> io::Result<usize> {
+         self.0.read_vectored_at(bufs, offset)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
+         self.0.write(buf)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+         self.0.write_vectored(bufs)
+     }
+@@ -1513,19 +1603,23 @@ impl File {
+         self.0.is_write_vectored()
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+         self.0.write_at(buf, offset)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn write_vectored_at(&self, bufs: &[IoSlice<'_>], offset: u64) -> io::Result<usize> {
+         self.0.write_vectored_at(bufs, offset)
+     }
+ 
+     #[inline]
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn flush(&self) -> io::Result<()> {
+         Ok(())
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
+         let (whence, pos) = match pos {
+             // Casting to `i64` is fine, too large values will end up as
+@@ -1538,6 +1632,7 @@ impl File {
+         Ok(n as u64)
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn size(&self) -> Option<io::Result<u64>> {
+         match self.file_attr().map(|attr| attr.size()) {
+             // Fall back to default implementation if the returned size is 0,
+@@ -1547,10 +1642,12 @@ impl File {
+         }
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn tell(&self) -> io::Result<u64> {
+         self.seek(SeekFrom::Current(0))
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
+     pub fn duplicate(&self) -> io::Result<File> {
+         self.0.duplicate().map(File)
+     }
+@@ -1728,7 +1825,9 @@ impl DirBuilder {
+         DirBuilder { mode: 0o777 }
+     }
+ 
++    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn mkdir(&self, p: &Path) -> io::Result<()> {
 +        world::write(p);
          run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
      }
  
-@@ -1873,6 +1927,34 @@ impl fmt::Debug for Mode {
+@@ -1780,6 +1879,7 @@ impl AsFd for File {
+ 
+ impl AsRawFd for File {
+     #[inline]
++    #[blaze::footprint(descriptor, trusted = "raw access escapes path tracking")]
+     fn as_raw_fd(&self) -> RawFd {
+         self.0.as_raw_fd()
+     }
+@@ -1873,6 +1973,34 @@ impl fmt::Debug for Mode {
  }
  
  pub fn readdir(path: &Path) -> io::Result<ReadDir> {
@@ -2613,7 +3559,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba
      let ptr = run_path_with_cstr(path, &|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?;
      if ptr.is_null() {
          Err(Error::last_os_error())
-@@ -2098,6 +2180,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
+@@ -2098,6 +2226,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
      Ok(())
  }
  
@@ -2641,6 +3587,30 @@ index 58c8dc43e12aeeb85cacb9368e90cf623b6a6ede..827b7aaa383e1b35546bf72a1f235770
  
  // FIXME(117276): remove this, move feature implementations into individual
  //                submodules.
+diff --git a/std/src/sys/pal/unix/conf.rs b/std/src/sys/pal/unix/conf.rs
+index 6d42e890fd45b88d8fcae151ab70964ea7b2a345..a81703200bdfdd4fbd9128df5cfd7433ef782ccc 100644
+--- a/std/src/sys/pal/unix/conf.rs
++++ b/std/src/sys/pal/unix/conf.rs
+@@ -2,6 +2,7 @@
+ mod tests;
+ 
+ #[cfg(not(target_os = "espidf"))]
++#[blaze::footprint(hidden, trusted = "the test key already includes the system page size")]
+ pub fn page_size() -> usize {
+     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+ }
+diff --git a/std/src/sys/pal/unix/mod.rs b/std/src/sys/pal/unix/mod.rs
+index 292c02f3d1f3e9757fa465a2d3e870588fd15674..1bbac49007503a9b0f374d023bc3f4bffb58ec33 100644
+--- a/std/src/sys/pal/unix/mod.rs
++++ b/std/src/sys/pal/unix/mod.rs
+@@ -6,6 +6,7 @@ pub mod conf;
+ #[cfg(target_os = "fuchsia")]
+ pub mod fuchsia;
+ pub mod stack_overflow;
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+ pub mod sync;
+ pub mod thread_parking;
+ pub mod time;
 diff --git a/std/src/sys/pal/unix/stack_overflow/mod.rs b/std/src/sys/pal/unix/stack_overflow/mod.rs
 index dfd9e006353d2702271c2eb7517167ae3f661d38..88a25b8152cc473ba89276e51fee349f1dcd7c08 100644
 --- a/std/src/sys/pal/unix/stack_overflow/mod.rs
@@ -2770,12 +3740,20 @@ index 13bf3096bb04c6b114080482f25d5a48d0dae136..afa94b7df793a92f1a84ea4550ae2377
      }
  }
 diff --git a/std/src/sys/paths/unix.rs b/std/src/sys/paths/unix.rs
-index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..5712b0872667812df6a1432c51da1be5d01cabe5 100644
+index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..a710bc9dffe77d7fcf5a59ca61ef82234473bd4a 100644
 --- a/std/src/sys/paths/unix.rs
 +++ b/std/src/sys/paths/unix.rs
-@@ -20,6 +20,12 @@ pub fn getcwd() -> io::Result<PathBuf> {
+@@ -14,12 +14,20 @@ use crate::{fmt, io, iter, mem, ptr, slice, str};
+ const PATH_SEPARATOR: u8 = b':';
+ 
+ #[cfg(target_os = "espidf")]
++#[blaze::footprint(world_files, trusted = "the harness records the working directory")]
+ pub fn getcwd() -> io::Result<PathBuf> {
+     Ok(PathBuf::from("/"))
+ }
  
  #[cfg(not(target_os = "espidf"))]
++#[blaze::footprint(world_files, trusted = "the harness records the working directory")]
  pub fn getcwd() -> io::Result<PathBuf> {
 +    let result = system_cwd();
 +    crate::sys::world::cwd(&result);
@@ -2786,9 +3764,11 @@ index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..5712b0872667812df6a1432c51da1be5
      let mut buf = Vec::with_capacity(512);
      loop {
          unsafe {
-@@ -440,6 +446,7 @@ fn darwin_temp_dir() -> PathBuf {
+@@ -439,7 +447,9 @@ fn darwin_temp_dir() -> PathBuf {
+         })
  }
  
++#[blaze::footprint(world_environment, trusted = "the harness supplies a private temporary directory")]
  pub fn temp_dir() -> PathBuf {
 +    if let Some(dir) = crate::sys::world::temp_dir() { return dir; }
      crate::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| {
@@ -2829,19 +3809,21 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..bf62b1a54be6683b1f3b15f4573d21d7
          if self.saw_nul() {
              return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");
 diff --git a/std/src/sys/random/apple.rs b/std/src/sys/random/apple.rs
-index 417198c9d850aceb7954a3d6e0b95dcee10b827e..250071935bbabcc144c090d75c99987d42af9a57 100644
+index 417198c9d850aceb7954a3d6e0b95dcee10b827e..f1d26f62187df296996beda30fbd79dd42c8a473 100644
 --- a/std/src/sys/random/apple.rs
 +++ b/std/src/sys/random/apple.rs
-@@ -10,6 +10,7 @@
+@@ -9,7 +9,9 @@
+ //! into the same system service anyway, and `CCRandomGenerateBytes` has been
  //! proven to be App Store-compatible.
  
++#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
  pub fn fill_bytes(bytes: &mut [u8]) {
 +    if let Some(x) = crate::sys::world::fill_bytes(bytes) { return x; }
      let ret = unsafe { libc::CCRandomGenerateBytes(bytes.as_mut_ptr().cast(), bytes.len()) };
      assert_eq!(ret, libc::kCCSuccess, "failed to generate random data");
  }
 diff --git a/std/src/sys/random/linux.rs b/std/src/sys/random/linux.rs
-index 6a4e4f3e670db3bc2a13ab55502eaf0dfefc668f..fa7c13ab8a1e2d44a61b27737f6138b00e7675cb 100644
+index 6a4e4f3e670db3bc2a13ab55502eaf0dfefc668f..08796c98c2bd871850e485c17b7d8aa402090223 100644
 --- a/std/src/sys/random/linux.rs
 +++ b/std/src/sys/random/linux.rs
 @@ -84,6 +84,7 @@ fn getrandom(mut bytes: &mut [u8], insecure: bool) {
@@ -2852,31 +3834,82 @@ index 6a4e4f3e670db3bc2a13ab55502eaf0dfefc668f..fa7c13ab8a1e2d44a61b27737f6138b0
      static DEVICE: OnceLock<File> = OnceLock::new();
  
      if GETRANDOM_AVAILABLE.load(Relaxed) {
-@@ -160,10 +161,12 @@ fn getrandom(mut bytes: &mut [u8], insecure: bool) {
+@@ -159,11 +160,15 @@ fn getrandom(mut bytes: &mut [u8], insecure: bool) {
+         .expect("failed to generate random data");
  }
  
++#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
  pub fn fill_bytes(bytes: &mut [u8]) {
 +    if let Some(x) = crate::sys::world::fill_bytes(bytes) { return x; }
      getrandom(bytes, false);
  }
  
++#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
  pub fn hashmap_random_keys() -> (u64, u64) {
 +    if let Some(x) = crate::sys::world::keys() { return x; }
      let mut bytes = [0; 16];
      getrandom(&mut bytes, true);
      let k1 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
 diff --git a/std/src/sys/random/mod.rs b/std/src/sys/random/mod.rs
-index bc3dd501730b79ec681fe9b7a8d90038bae8d8bc..03796887406c8aee38f07195f969c348f8cfc4a1 100644
+index bc3dd501730b79ec681fe9b7a8d90038bae8d8bc..4189a74e29b65059c76f2de33cd68beab1b07c4d 100644
 --- a/std/src/sys/random/mod.rs
 +++ b/std/src/sys/random/mod.rs
-@@ -121,6 +121,7 @@ cfg_select! {
+@@ -120,7 +120,9 @@ cfg_select! {
+     target_os = "vexos",
      target_os = "l4re",
  )))]
++#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
  pub fn hashmap_random_keys() -> (u64, u64) {
 +    if let Some(x) = crate::sys::world::keys() { return x; }
      let mut buf = [0; 16];
      fill_bytes(&mut buf);
      let k1 = u64::from_ne_bytes(buf[..8].try_into().unwrap());
+diff --git a/std/src/sys/stdio/unix.rs b/std/src/sys/stdio/unix.rs
+index 205478f2a5e997221aa8e658a36103d68b12d268..36f6b70294d85f55859e4a0a10931f5166909b25 100644
+--- a/std/src/sys/stdio/unix.rs
++++ b/std/src/sys/stdio/unix.rs
+@@ -44,10 +44,12 @@ impl Stdout {
+ }
+ 
+ impl io::Write for Stdout {
++    #[blaze::footprint(hidden, trusted = "the harness captures writes to its output streams")]
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDOUT_FILENO)).write(buf) }
+     }
+ 
++    #[blaze::footprint(hidden, trusted = "the harness captures writes to its output streams")]
+     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDOUT_FILENO)).write_vectored(bufs) }
+     }
+@@ -58,6 +60,7 @@ impl io::Write for Stdout {
+     }
+ 
+     #[inline]
++    #[blaze::footprint(hidden, trusted = "the harness captures writes to its output streams")]
+     fn flush(&mut self) -> io::Result<()> {
+         Ok(())
+     }
+@@ -70,10 +73,12 @@ impl Stderr {
+ }
+ 
+ impl io::Write for Stderr {
++    #[blaze::footprint(hidden, trusted = "the harness captures writes to its output streams")]
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDERR_FILENO)).write(buf) }
+     }
+ 
++    #[blaze::footprint(hidden, trusted = "the harness captures writes to its output streams")]
+     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDERR_FILENO)).write_vectored(bufs) }
+     }
+@@ -84,6 +89,7 @@ impl io::Write for Stderr {
+     }
+ 
+     #[inline]
++    #[blaze::footprint(hidden, trusted = "the harness captures writes to its output streams")]
+     fn flush(&mut self) -> io::Result<()> {
+         Ok(())
+     }
 diff --git a/std/src/sys/sync/futex/unix.rs b/std/src/sys/sync/futex/unix.rs
 index 82861c35e4c43050bbe1258cf621d9fc37aab4fc..e0a7131fbc6b18b5b935e031d5a715295518e25c 100644
 --- a/std/src/sys/sync/futex/unix.rs
@@ -2908,6 +3941,25 @@ index 82861c35e4c43050bbe1258cf621d9fc37aab4fc..e0a7131fbc6b18b5b935e031d5a71529
      let ptr = futex as *const Atomic<u32> as *const u32;
      let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
      unsafe {
+diff --git a/std/src/sys/sync/mod.rs b/std/src/sys/sync/mod.rs
+index ff675d22f1dc34d56afa04937477d9631fa6b7ea..124c406722d360bfe62ab63a600d75867c371405 100644
+--- a/std/src/sys/sync/mod.rs
++++ b/std/src/sys/sync/mod.rs
+@@ -1,9 +1,14 @@
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+ mod condvar;
+ mod futex;
++#[blaze::footprint(hidden, trusted = "waiting alone supplies no input to a passing test")]
+ mod mutex;
++#[blaze::footprint(hidden, trusted = "waiting alone supplies no input to a passing test")]
+ mod once;
+ mod once_box;
++#[blaze::footprint(hidden, trusted = "waiting alone supplies no input to a passing test")]
+ mod rwlock;
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+ mod thread_parking;
+ #[cfg(any(all(target_vendor = "fortanix", target_env = "sgx"), test))]
+ #[cfg_attr(not(all(target_vendor = "fortanix", target_env = "sgx")), allow(dead_code))]
 diff --git a/std/src/sys/sync/mutex/futex.rs b/std/src/sys/sync/mutex/futex.rs
 index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae00680e7d1 100644
 --- a/std/src/sys/sync/mutex/futex.rs
@@ -3301,18 +4353,20 @@ index 691d839c41e6db2a28379f9cb3982dada07f49a9..3cfd91c31a20b23d2cda3d8a60d5a7a7
      }
  }
 diff --git a/std/src/sys/thread/unix.rs b/std/src/sys/thread/unix.rs
-index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..224bb23f2008030ca8bfcfb0061923e3f0ec90e7 100644
+index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..953e3d39b416223470fb0c65f68ef88d3d46fd7b 100644
 --- a/std/src/sys/thread/unix.rs
 +++ b/std/src/sys/thread/unix.rs
-@@ -51,6 +51,7 @@ impl Thread {
+@@ -50,7 +50,9 @@ unsafe impl Sync for Thread {}
+ impl Thread {
      // unsafe: see thread::Builder::spawn_unchecked for safety requirements
      #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
++    #[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
      pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
 +        let label = if crate::sys::world::schedule::active() { init.handle.name().map(String::from) } else { None };
          let data = init;
          let attr = pin!(COpaque::<libc::pthread_attr_t>::uninit());
          // FIXME(pin-ergonomics): remove the next line.
-@@ -106,6 +107,7 @@ impl Thread {
+@@ -106,6 +108,7 @@ impl Thread {
          let mut native: libc::pthread_t = mem::zeroed();
          let ret = libc::pthread_create(&mut native, attr.get(), thread_start, data as *mut _);
          return if ret == 0 {
@@ -3320,55 +4374,109 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..224bb23f2008030ca8bfcfb0061923e3
              Ok(Thread { id: native })
          } else {
              // The thread failed to start and as a result `data` was not consumed.
-@@ -132,6 +134,7 @@ impl Thread {
+@@ -130,30 +133,37 @@ impl Thread {
+         }
+     }
  
++    #[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
      pub fn join(self) {
          let id = self.into_id();
 +        crate::sys::world::schedule::join(id as usize);
          let ret = unsafe { libc::pthread_join(id, ptr::null_mut()) };
          assert!(ret == 0, "failed to join thread: {}", io::Error::from_raw_os_error(ret));
      }
-@@ -154,6 +157,7 @@ impl Drop for Thread {
+ 
+     #[cfg(not(target_os = "wasi"))]
++    #[blaze::footprint(thread, trusted = "exposes the native thread identifier")]
+     pub fn id(&self) -> libc::pthread_t {
+         self.id
+     }
+ 
++    #[blaze::footprint(thread, trusted = "exposes the native thread identifier")]
+     pub fn into_id(self) -> libc::pthread_t {
+         ManuallyDrop::new(self).id
+     }
  }
  
+ impl Drop for Thread {
++    #[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+     fn drop(&mut self) {
+         let ret = unsafe { libc::pthread_detach(self.id) };
+         debug_assert_eq!(ret, 0);
+     }
+ }
+ 
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
  pub fn available_parallelism() -> io::Result<NonZero<usize>> {
 +    if crate::sys::world::schedule::active() { return Ok(NonZero::new(4).unwrap()); }
      cfg_select! {
          any(
              target_os = "android",
-@@ -551,6 +555,7 @@ pub fn set_name(name: &CStr) {
+@@ -346,6 +356,7 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
+     }
+ }
+ 
++#[blaze::footprint(thread, trusted = "exposes the native thread identifier")]
+ pub fn current_os_id() -> Option<u64> {
+     // Most Unix platforms have a way to query an integer ID of the current thread, all with
+     // slightly different spellings.
+@@ -550,7 +561,9 @@ pub fn set_name(name: &CStr) {
+ }
  
  #[cfg(not(target_os = "espidf"))]
++#[blaze::footprint(world_clock, trusted = "waiting advances the test clock")]
  pub fn sleep(dur: Duration) {
 +    if let Some(x) = crate::sys::world::sleep(dur) { return x; }
      cfg_select! {
          // Any unix that has clock_nanosleep
          // If this list changes update the MIRI chock_nanosleep shim
-@@ -670,6 +675,7 @@ pub fn sleep(dur: Duration) {
+@@ -625,6 +638,7 @@ pub fn sleep(dur: Duration) {
+ }
+ 
+ #[cfg(target_os = "espidf")]
++#[blaze::footprint(world_clock, trusted = "waiting advances the test clock")]
+ pub fn sleep(dur: Duration) {
+     // ESP-IDF does not have `nanosleep`, so we use `usleep` instead.
+     // As per the documentation of `usleep`, it is expected to support
+@@ -669,7 +683,9 @@ pub fn sleep(dur: Duration) {
+     target_os = "vxworks",
      target_os = "wasi",
  ))]
++#[blaze::footprint(world_clock, trusted = "waiting advances the test clock")]
  pub fn sleep_until(deadline: crate::time::Instant) {
 +    if let Some(x) = crate::sys::world::sleep_until(deadline) { return x; }
      use crate::time::Instant;
  
      let timespec = deadline.into_inner().into_timespec();
-@@ -779,6 +785,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
+@@ -778,7 +794,9 @@ pub fn sleep_until(deadline: crate::time::Instant) {
+ }
  
  #[cfg(target_vendor = "apple")]
++#[blaze::footprint(world_clock, trusted = "waiting advances the test clock")]
  pub fn sleep_until(deadline: crate::time::Instant) {
 +    if let Some(x) = crate::sys::world::sleep_until(deadline) { return x; }
      unsafe extern "C" {
          // This is defined in the public header mach/mach_time.h alongside
          // `mach_absolute_time`, and like it has been available since the very
-@@ -831,6 +838,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
+@@ -821,6 +839,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
  }
  
+ #[cfg(target_os = "fuchsia")]
++#[blaze::footprint(world_clock, trusted = "waiting advances the test clock")]
+ pub fn sleep_until(deadline: crate::time::Instant) {
+     use crate::sys::pal::fuchsia::{zx_cvt, zx_nanosleep};
+ 
+@@ -830,7 +849,9 @@ pub fn sleep_until(deadline: crate::time::Instant) {
+     }
+ }
+ 
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
  pub fn yield_now() {
 +    if crate::sys::world::schedule::point() { return; }
      let ret = unsafe { libc::sched_yield() };
      debug_assert_eq!(ret, 0);
  }
-@@ -1089,6 +1097,7 @@ unsafe fn min_stack_size(_: *const libc::pthread_attr_t) -> usize {
+@@ -1089,6 +1110,7 @@ unsafe fn min_stack_size(_: *const libc::pthread_attr_t) -> usize {
  unsafe fn min_stack_size(_: *const libc::pthread_attr_t) -> usize {
      static STACK: crate::sync::OnceLock<usize> = crate::sync::OnceLock::new();
  
@@ -3376,13 +4484,35 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..224bb23f2008030ca8bfcfb0061923e3
      *STACK.get_or_init(|| {
          let mut stack = unsafe { libc::sysconf(libc::_SC_THREAD_STACK_MIN) };
          if stack < 0 {
+diff --git a/std/src/sys/thread_local/mod.rs b/std/src/sys/thread_local/mod.rs
+index 5d3c23ce046786df18eb89c4c404fa9909311ce3..0bea5a9c4ba066d6a4226befb40d66acec0f75a8 100644
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -68,6 +68,7 @@ cfg_select! {
+     target_thread_local,
+     not(all(target_family = "wasm", not(target_feature = "atomics"), not(target_os = "wasi")))
+ ))]
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+ pub(crate) mod destructors {
+     cfg_select! {
+         any(
+@@ -95,6 +96,7 @@ pub(crate) mod destructors {
+ /// This module provides a way to schedule the execution of the destructor list
+ /// and the [runtime cleanup](crate::rt::thread_cleanup) function. Calling `enable`
+ /// sets up the current thread to ensure that these functions are called at the right times.
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+ pub(crate) mod guard {
+     cfg_select! {
+         all(target_thread_local, target_vendor = "apple") => {
 diff --git a/std/src/sys/time/unix.rs b/std/src/sys/time/unix.rs
-index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb28469fa2 100644
+index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b86841500 100644
 --- a/std/src/sys/time/unix.rs
 +++ b/std/src/sys/time/unix.rs
-@@ -21,6 +21,9 @@ impl SystemTime {
+@@ -20,7 +20,11 @@ impl SystemTime {
+         Ok(SystemTime { t: Timespec::new(tv_sec, tv_nsec)? })
      }
  
++    #[blaze::footprint(world_clock, trusted = "the test clock supplies the timestamp")]
      pub fn now() -> SystemTime {
 +        if let Some(dur) = crate::sys::world::now() {
 +            return SystemTime { t: Timespec::zero().checked_add_duration(&dur).unwrap_or(Timespec::MAX) };
@@ -3390,9 +4520,11 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb
          SystemTime { t: Timespec::now(libc::CLOCK_REALTIME) }
      }
  
-@@ -70,6 +73,9 @@ impl Instant {
+@@ -69,7 +73,11 @@ impl Instant {
+     #[cfg(not(target_vendor = "apple"))]
      pub(crate) const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
  
++    #[blaze::footprint(world_clock, trusted = "the test clock supplies the timestamp")]
      pub fn now() -> Instant {
 +        if let Some(dur) = crate::sys::world::now() {
 +            return Instant { t: Timespec::zero().checked_add_duration(&dur).unwrap_or(Timespec::MAX) };
@@ -3963,10 +5095,10 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +}
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c40d9058e3
+index 0000000000000000000000000000000000000000..042d5a7ae01743cc57d897d78d22745fc7efe2fd
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,199 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -3976,6 +5108,7 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +use crate::time::{Duration, Instant};
 +use crate::io;
 +
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
 +pub(crate) mod schedule;
 +
 +type Environment = Vec<(OsString, OsString)>;
@@ -3991,11 +5124,13 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +    static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
 +}
 +
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
 +pub(crate) fn current() -> Option<Arc<World>> {
 +    // std can also be called by a TLS destructor after this slot is gone.
 +    CURRENT.try_with(|slot| slot.borrow().clone()).ok().flatten()
 +}
 +
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
 +pub(crate) fn enter(world: Option<Arc<World>>) {
 +    CURRENT.with(|slot| slot.replace(world));
 +}
@@ -4036,6 +5171,7 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +    x ^ (x >> 31)
 +}
 +
++#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
 +pub(crate) fn keys() -> Option<(u64, u64)> {
 +    let world = current()?;
 +    let mut seed = world.seed.lock().unwrap();
@@ -4162,11 +5298,51 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +        log.extend_from_slice(field);
 +    }
 +}
+diff --git a/std/src/thread/current.rs b/std/src/thread/current.rs
+index 3512f04868303e188ed3994a69a29c79012953ee..73639bcc6365ce352936a29cd733c4f2f290956a 100644
+--- a/std/src/thread/current.rs
++++ b/std/src/thread/current.rs
+@@ -238,6 +238,7 @@ where
+ /// Gets a handle to the thread that invokes it. If the handle stored in thread-
+ /// local storage was already destroyed, this creates a new unnamed temporary
+ /// handle to allow thread parking in nearly all situations.
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+ pub(crate) fn current_or_unnamed() -> Thread {
+     let current = CURRENT.get();
+     if current > DESTROYED {
+@@ -274,6 +275,7 @@ pub(crate) fn current_or_unnamed() -> Thread {
+ /// ```
+ #[must_use]
+ #[stable(feature = "rust1", since = "1.0.0")]
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+ pub fn current() -> Thread {
+     let current = CURRENT.get();
+     if current > DESTROYED {
+diff --git a/std/src/thread/id.rs b/std/src/thread/id.rs
+index 33b1c453614ff6b294f3a5cd5bd3cd7777a1a917..71b0b68231e782a42aca010ae1462f9e9f8af847 100644
+--- a/std/src/thread/id.rs
++++ b/std/src/thread/id.rs
+@@ -32,6 +32,7 @@ pub struct ThreadId(NonZero<u64>);
+ 
+ impl ThreadId {
+     // Generate a new unique thread ID.
++    #[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
+     pub(crate) fn new() -> ThreadId {
+         #[cold]
+         fn exhausted() -> ! {
 diff --git a/std/src/thread/lifecycle.rs b/std/src/thread/lifecycle.rs
-index b435f7185f043528979652c1f55caa90d2b8bb86..fc9efd919f85829b40081c32f4767a0bf2405e31 100644
+index b435f7185f043528979652c1f55caa90d2b8bb86..e04a59d73eed3ef90f5c9ccb6a8c553d271adbb1 100644
 --- a/std/src/thread/lifecycle.rs
 +++ b/std/src/thread/lifecycle.rs
-@@ -63,7 +63,12 @@ where
+@@ -27,6 +27,7 @@ where
+     T: Send,
+ {
+     let stack_size = stack_size.unwrap_or_else(|| {
++        #[blaze::footprint(settled, trusted = "the harness initializes the stack limit from the keyed environment")]
+         static MIN: Atomic<usize> = AtomicUsize::new(0);
+ 
+         match MIN.load(Ordering::Relaxed) {
+@@ -63,7 +64,12 @@ where
  
      // The entrypoint of the Rust thread, after platform-specific thread
      // initialization is done.
@@ -4191,6 +5367,234 @@ index d8e018bde7471326c44ce8481d524f42500e377c..cc75e1ed41d67b9c7992045a0703cb64
              self.main_thread.unpark();
          }
      }
+diff --git a/std/src/thread/thread.rs b/std/src/thread/thread.rs
+index bfcf0fa4953d2f422bdca16c3e7009d0e16cf978..db90a7b22cd775189fa37bfa8c58953a9db67ca6 100644
+--- a/std/src/thread/thread.rs
++++ b/std/src/thread/thread.rs
+@@ -266,6 +266,7 @@ impl Thread {
+     /// ```
+     #[unstable(feature = "thread_os_id", issue = "160215")]
+     #[must_use]
++    #[blaze::footprint(thread, trusted = "exposes the native thread identifier")]
+     pub fn os_id(&self) -> Option<u64> {
+         self.inner.os_id.get().copied()
+     }
+diff --git a/stdarch/crates/core_arch/src/aarch64/mod.rs b/stdarch/crates/core_arch/src/aarch64/mod.rs
+index 34fa5c817918a184ee4adc767fae75083a95f53f..c2dfea909d4848a7c6da79f9371c56b5a70793ed 100644
+--- a/stdarch/crates/core_arch/src/aarch64/mod.rs
++++ b/stdarch/crates/core_arch/src/aarch64/mod.rs
+@@ -10,10 +10,12 @@ mod mte;
+ #[unstable(feature = "stdarch_aarch64_mte", issue = "129010")]
+ pub use self::mte::*;
+ 
++#[blaze::footprint(random, trusted = "draws hardware entropy")]
+ mod rand;
+ #[unstable(feature = "stdarch_aarch64_rand", issue = "153514")]
+ pub use self::rand::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod neon;
+ #[stable(feature = "neon_intrinsics", since = "1.59.0")]
+ pub use self::neon::*;
+diff --git a/stdarch/crates/core_arch/src/arm_shared/mod.rs b/stdarch/crates/core_arch/src/arm_shared/mod.rs
+index 072743a69fc7edc6ce603a01662bc93b7650e4e4..5168586976f90c92e95d36ac1d734211415bb623 100644
+--- a/stdarch/crates/core_arch/src/arm_shared/mod.rs
++++ b/stdarch/crates/core_arch/src/arm_shared/mod.rs
+@@ -66,6 +66,7 @@ pub use self::hints::*;
+     target_feature = "v7",
+     doc
+ ))]
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ pub(crate) mod neon;
+ 
+ #[cfg(any(
+diff --git a/stdarch/crates/core_arch/src/x86/mod.rs b/stdarch/crates/core_arch/src/x86/mod.rs
+index e6875a628fbf04cfde6291068f2b24a1de8629cd..5996a1e7a3845b3db3e78fbc392f37acbb05f46a 100644
+--- a/stdarch/crates/core_arch/src/x86/mod.rs
++++ b/stdarch/crates/core_arch/src/x86/mod.rs
+@@ -616,14 +616,17 @@ mod fxsr;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::fxsr::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bswap;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::bswap::*;
+ 
++#[blaze::footprint(clock, trusted = "reads the hardware counter")]
+ mod rdtsc;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::rdtsc::*;
+ 
++#[blaze::footprint(process, trusted = "reports processor features")]
+ mod cpuid;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::cpuid::*;
+@@ -631,41 +634,53 @@ mod xsave;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::xsave::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse2;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse2::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse3;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse3::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod ssse3;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::ssse3::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse41;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse41::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse42;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse42::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod avx;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::avx::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod avx2;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::avx2::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod fma;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::fma::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod abm;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::abm::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bmi1;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::bmi1::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bmi2;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::bmi2::*;
+@@ -686,6 +701,7 @@ mod aes;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::aes::*;
+ 
++#[blaze::footprint(random, trusted = "draws hardware entropy")]
+ mod rdrand;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::rdrand::*;
+@@ -694,6 +710,7 @@ mod sha;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sha::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod adx;
+ #[stable(feature = "simd_x86_adx", since = "1.33.0")]
+ pub use self::adx::*;
+@@ -757,6 +774,7 @@ mod vpclmulqdq;
+ #[stable(feature = "stdarch_x86_avx512", since = "1.89")]
+ pub use self::vpclmulqdq::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bt;
+ #[stable(feature = "simd_x86_bittest", since = "1.55.0")]
+ pub use self::bt::*;
+diff --git a/stdarch/crates/core_arch/src/x86/xsave.rs b/stdarch/crates/core_arch/src/x86/xsave.rs
+index cb0c83ecdf473cf7370a6e529cf37bb63b0403f6..a0bd64288672fa1c1b1d15c6174d6e3b87761fa4 100644
+--- a/stdarch/crates/core_arch/src/x86/xsave.rs
++++ b/stdarch/crates/core_arch/src/x86/xsave.rs
+@@ -86,6 +86,7 @@ pub unsafe fn _xsetbv(a: u32, val: u64) {
+ #[target_feature(enable = "xsave")]
+ #[cfg_attr(test, assert_instr(xgetbv))]
+ #[stable(feature = "simd_x86", since = "1.27.0")]
++#[blaze::footprint(process, trusted = "reads processor configuration")]
+ pub unsafe fn _xgetbv(xcr_no: u32) -> u64 {
+     xgetbv(xcr_no) as u64
+ }
+diff --git a/stdarch/crates/core_arch/src/x86_64/mod.rs b/stdarch/crates/core_arch/src/x86_64/mod.rs
+index 6f1177ad94636fedba9b7e5cfa9e6a8f26ea5266..cb1d8670bd2364d857881d9005ec8093bd5ff3c2 100644
+--- a/stdarch/crates/core_arch/src/x86_64/mod.rs
++++ b/stdarch/crates/core_arch/src/x86_64/mod.rs
+@@ -44,18 +44,22 @@ mod fxsr;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::fxsr::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse2;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse2::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse41;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse41::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod sse42;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::sse42::*;
+@@ -64,17 +68,21 @@ mod xsave;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::xsave::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod abm;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::abm::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod avx;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::avx::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bmi;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::bmi::*;
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bmi2;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::bmi2::*;
+@@ -91,10 +99,12 @@ mod avx512bw;
+ #[stable(feature = "stdarch_x86_avx512", since = "1.89")]
+ pub use self::avx512bw::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bswap;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::bswap::*;
+ 
++#[blaze::footprint(random, trusted = "draws hardware entropy")]
+ mod rdrand;
+ #[stable(feature = "simd_x86", since = "1.27.0")]
+ pub use self::rdrand::*;
+@@ -103,10 +113,12 @@ mod cmpxchg16b;
+ #[stable(feature = "cmpxchg16b_intrinsic", since = "1.67.0")]
+ pub use self::cmpxchg16b::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod adx;
+ #[stable(feature = "simd_x86_adx", since = "1.33.0")]
+ pub use self::adx::*;
+ 
++#[blaze::footprint(instruction, trusted = "machine helpers here operate only on their operands")]
+ mod bt;
+ #[stable(feature = "simd_x86_bittest", since = "1.55.0")]
+ pub use self::bt::*;
 diff --git a/test/src/lib.rs b/test/src/lib.rs
 index eea136c450121d8a95f595ba52496129a796e6ba..a90ff51428fd41ab0320b5d38a2691fd8726ea87 100644
 --- a/test/src/lib.rs

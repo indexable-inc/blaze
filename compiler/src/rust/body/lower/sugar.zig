@@ -148,7 +148,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const body = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
 }
-fn store(b: anytype, data: h.Closure) Error!h.Node {
+pub fn store(b: anytype, data: h.Closure) Error!h.Node {
     if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);
     const c = &b.closures[0];
     b.closures = b.closures[1..];

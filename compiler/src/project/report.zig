@@ -165,6 +165,36 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
     return diagnose(a, w, dir, name, r, rows, null);
 }
 
+fn proposalsFor(a: A, f: check.Fault, source: S, cell: bool) ![]const check.Fix {
+    if (f.fixes.len != 0) return f.fixes;
+    if (!cell) return if (f.wrapper != .none)
+        @import("wrappers.zig").propose(a, f, source)
+    else
+        @import("import_fixes.zig").propose(a, f);
+    var fixes: std.ArrayList(check.Fix) = .empty;
+    if (f.wrapper != .none) {
+        const wrappers = @import("wrappers.zig");
+        const values = try wrappers.cell(a, f, source);
+        try fixes.appendSlice(a, values);
+    }
+    for (try @import("clone_fix.zig").propose(a, f, source)) |value| {
+        var copy = value;
+        copy.producer = .clone;
+        try fixes.append(a, copy);
+    }
+    for (try @import("borrow_fix.zig").propose(a, f, source)) |value| {
+        var copy = value;
+        copy.producer = .borrow;
+        try fixes.append(a, copy);
+    }
+    for (try @import("import_fixes.zig").propose(a, f)) |value| {
+        var copy = value;
+        copy.producer = .imports;
+        try fixes.append(a, copy);
+    }
+    return fixes.items;
+}
+
 pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows, db: ?*const Database) !void {
     var local: Rows = .{ .a = a, .count_only = true };
     const budget = rows orelse &local;
@@ -182,11 +212,11 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         }
         previous = line.*;
         const f = line.fault.*;
-        const written = if (f.wrapper != .none) try spot.text.read(a, files.again) else null;
-        const proposals = if (f.fixes.len != 0) f.fixes else if (f.wrapper != .none)
-            try @import("wrappers.zig").propose(a, f, written.?)
-        else
-            try @import("import_fixes.zig").propose(a, f);
+        if (budget.cell) |cell| {
+            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.rs") or spot.offset < cell.start or spot.offset >= cell.end) continue;
+        }
+        const written = if (f.wrapper != .none or budget.cell != null) try spot.text.read(a, files.again) else null;
+        const proposals = try proposalsFor(a, f, written orelse "", budget.cell != null);
         if (proposals.len == 0) continue;
         const source = written orelse try spot.text.read(a, files.again);
         const fixes = try a.dupe(check.Fix, proposals);
@@ -198,7 +228,8 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
                 if (std.mem.eql(u8, edit.file, spot.file)) edit.original = source;
             }
             fix.edits = edits;
-            if (try budget.reserveTrial(spot.file)) try attempt(a, dir, wrong, line, fix, db);
+            const enabled = if (budget.cell) |cell| cell.enabled[@backingInt(fix.producer)][@backingInt(fix.kind)] else true;
+            if (enabled and try budget.reserveTrial(spot.file)) try attempt(a, dir, wrong, line, fix, db);
             for (edits) |*edit| edit.file = try paths.shown(a, dir, edit.file);
         }
         const annotated = try a.create(check.Fault);
@@ -234,7 +265,7 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, line.fault.*);
-        if (line.fault.fixes.len != 0) try remedies(w, line.file, if (line.spot) |s| s.line() else 1, line.fault.fixes);
+        if (budget.cell == null and line.fault.fixes.len != 0) try remedies(w, line.file, if (line.spot) |s| s.line() else 1, line.fault.fixes);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
@@ -409,7 +440,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .compile_error => return w.writeAll(f.reason),
             .syntax => return w.print("this is not valid syntax: {s}", .{f.reason}),
             .unresolved_import => return w.print("the import `{s}` leads to nothing", .{f.reason}),
-            .unresolved_path => return w.print("cannot find `{s}` here", .{f.reason}),
+            .unresolved_path => return if (f.right.len != 0) w.writeAll(f.right) else w.print("cannot find `{s}` here", .{f.reason}),
             .unresolved_unstable => return w.print("cannot find `{s}`: it is in an unstable module, which may have had it in another version", .{f.reason}),
             .outer_parameter => return w.print("`{s}` belongs to the item around this one, which cannot name it", .{f.reason}),
             .outer_local => return w.print("`{s}` is a local of the function around this item, which cannot use it", .{f.reason}),
@@ -424,7 +455,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .lifetime_name => return w.print("a lifetime parameter cannot be called `{s}`", .{f.reason}),
             .unrelated_module => return w.print("`{s}` is not around this item, so the item cannot be visible only there", .{f.reason}),
             .outer_label => return w.print("the label `{s}` is outside this closure or block", .{f.reason}),
-            .unresolved_macro => return w.print("cannot find the macro `{s}` here", .{f.reason}),
+            .unresolved_macro => return if (f.right.len != 0) w.writeAll(f.right) else w.print("cannot find the macro `{s}` here", .{f.reason}),
             .no_rule_matched => return w.print("no rule of this macro accepts these tokens ({s})", .{f.reason}),
             .ambiguous => return w.print("`{s}` can mean more than one thing here", .{f.reason}),
             .private => return w.print("`{s}` is private", .{f.reason}),
@@ -458,6 +489,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .not_a_struct_field => return w.writeAll("the struct has no field with this name"),
                 // The bound, and the one that it comes down to: `E: From<u64>` by an impl that asks `E: IntFrom<u64>`.
                 .unsatisfied_bound, .projection_mismatch => {
+                    if (f.field.len != 0 and both) return w.print("field `{s}` has type `{s}`, which fails the bound `{s}`", .{ f.field, r, l });
                     if (!one) return if (r.len == 0) w.writeAll("a trait that is required here is not implemented") else w.print("`{s}` does not implement a trait that is required here", .{r});
                     try w.print("`{s}` does not hold", .{l});
                     if (r.len != 0 and !std.mem.eql(u8, l, r)) try w.print(", because `{s}` does not", .{r});
@@ -479,7 +511,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .no_method => return if (one) w.print("`{s}` has no such method", .{l}) else w.writeAll("there is no such method"),
                 .not_callable => return if (one) w.print("a `{s}` cannot be called", .{l}) else w.writeAll("this cannot be called"),
                 .ambiguous_member_type => return w.writeAll("write `<Type as Trait>::Name`: a type has no such names of its own"),
-                .ambiguous_method => return w.writeAll("more than one trait gives this method: name the trait"),
+                .ambiguous_method => return if (r.len != 0) w.print("more than one trait gives this method. Name one of {s}", .{r}) else w.writeAll("more than one trait gives this method: name the trait"),
                 .not_dereferencable => return if (one) w.print("a `{s}` cannot be dereferenced", .{l}) else w.writeAll("this cannot be dereferenced"),
                 .unary_operand => return if (one) w.print("this operator does not take `{s}`", .{l}) else w.writeAll("this operator does not take this type"),
                 .not_indexable => return if (one) w.print("a `{s}` cannot be indexed", .{l}) else w.writeAll("this cannot be indexed"),
@@ -593,6 +625,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .linear_suspend => "this value must be used up before the function suspends",
             .unhandled => "this result must be handled",
             .linear_context => "more than one binding could end this value",
+            .code_once => "call each code parameter exactly once on every path, in parameter order",
+            .code_effect => "call the code parameter before any other effect or loop",
         }),
         .item => {
             const code = if (f.codes.len == 1) f.codes[0] else 0;
@@ -708,6 +742,13 @@ test "project. a constant without a value is told with what its evaluation did" 
     var w: Io.Writer = .fixed(&buffer);
     try sentence(&w, .{ .cause = .item, .state = .wrong, .codes = &.{80}, .reason = "E0080 a division by zero", .at = null });
     try std.testing.expectEqualStrings("this cannot be evaluated: a division by zero", w.buffered());
+}
+
+test "project. a failed field bound names the field and its type" {
+    var buffer: [200]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = "Mute: Debug", .right = "Mute", .field = "mute" });
+    for ([_]S{ "`mute`", "`Mute`", "Debug" }) |part| try std.testing.expect(std.mem.indexOf(u8, w.buffered(), part) != null);
 }
 
 test "project. a bound that does not hold is told with the one that it comes down to" {

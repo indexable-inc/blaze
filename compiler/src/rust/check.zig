@@ -51,6 +51,7 @@ pub const Edit = struct {
 };
 
 pub const Fix = struct {
+    producer: enum { imports, question, wrap, borrow, clone, other } = .other,
     name: S,
     kind: enum { sure, choice },
     edits: []const Edit,
@@ -62,6 +63,7 @@ pub const Fix = struct {
 };
 
 pub const Fault = struct {
+    copy: ?@import("flow/fault.zig").Copy = null,
     wrapper: bodies.stored.Wrapper = .none,
     fixes: []const Fix = &.{},
     cause: Cause,
@@ -75,6 +77,7 @@ pub const Fault = struct {
     /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
+    field: S = "",
     through: S = "",
     look_param: bool = false,
     /// The arithmetic that `flow` is about.
@@ -310,12 +313,18 @@ const Lane = struct {
                         .place = l.q.db.crates[f.implied_by.crate].column(f.implied_by, .place),
                     },
                     .left = f.left,
-                    .right = f.right,
+                    .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
+                    .field = if (f.member) l.q.text(f.name) else "",
                     .wrapper = f.wrapper,
+                    .copy = if (f.capture != null and c.options.edition == .blaze2027)
+                        try flows.cloneInfo(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, f.capture.?, f.origin)
+                    else
+                        null,
                 });
             },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
+                .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
@@ -502,7 +511,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             try out.append(a, .{
                 .cause = .{ .names = f.code },
                 .state = f.code.state(),
-                .codes = nameCodes(f.code),
+                .codes = if (f.choices) |choices| switch (choices) {
+                    .type_name => &.{412},
+                    .value => &.{425},
+                    .prefix => &.{433},
+                    .macro => &.{},
+                } else nameCodes(f.code),
+                .right = if (f.choices != null) f.text else "",
                 .reason = if (f.text.len != 0) f.text else @tagName(f.code),
                 .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
                 .certain = state.whole and f.code.state() == .wrong,

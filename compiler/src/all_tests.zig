@@ -26,6 +26,7 @@ comptime {
     _ = @import("base/text.zig");
     _ = @import("base/tool.zig");
     _ = @import("cas.zig");
+    _ = @import("cli/behavior.zig");
     _ = @import("cli/cell.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
@@ -144,9 +145,12 @@ comptime {
     _ = @import("ladder/system.zig");
     _ = @import("ladder/together.zig");
     _ = @import("main.zig");
+    _ = @import("merge/lines.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
+    _ = @import("project/borrow_fix.zig");
     _ = @import("project/caps.zig");
+    _ = @import("project/clone_fix.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
@@ -161,6 +165,11 @@ comptime {
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
     _ = @import("project/live_session_test.zig");
+    _ = @import("project/merge.zig");
+    _ = @import("project/merge_markdown.zig");
+    _ = @import("project/merge_rust.zig");
+    _ = @import("project/merge_toml.zig");
+    _ = @import("project/merge_zig.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
     _ = @import("project/recheck.zig");

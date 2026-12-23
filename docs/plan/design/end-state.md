@@ -2,9 +2,8 @@
 status: plan
 summary: "The end state the audits of 2026-11-20 agree on, as three switches to complete and the layers each deletes: regions inside types with one call rule (D156), one driver whose tasks are kinds (D157), names at module grain under one crate key with cfg read (D158). Also what a request plans and what is lazy (under D157), and how compile-time code runs: blaze's own native host modules with zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`), plus an explicit `unsafe` allowlist and OS confinement or micro-VM for native tools (D175). The order, the oracles and the rule that a piece is not done while the old path exists."
 date: 2026-11-20
-phase: partial
-built: [crates/blaze-borrow, crates/blaze-engine/src/kinds.rs, crates/blaze-answer, crates/blaze-scope/src/cells]
-switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds.rs, crates/blaze-engine/src/pages.rs -> crates/blaze-answer, crates/blaze-scope/src/resolve.rs -> crates/blaze-scope/src/cells]
+phase: unstarted
+
 ---
 # The end state: the switches to complete (D156 to D159)
 

@@ -7,6 +7,7 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const S = []const u8;
 const Value = std.json.Value;
+const Did = @import("behavior.zig").Did;
 
 /// Newest first. 2025-03-26 is left out: it demands batches, which the next one removed.
 pub const revisions = [_]S{ "2025-11-25", "2025-06-18", "2024-11-05" };
@@ -94,11 +95,11 @@ pub const Machine = struct {
     }
 
     /// Answers the running call, unless the client took it back.
-    pub fn finish(m: *Machine, text: S, failed: bool) !void {
+    pub fn finish(m: *Machine, text: S, failed: bool, did: []const Did) !void {
         const c = m.running.?;
         defer m.drop(c);
         m.running = null;
-        if (!m.stopping) try m.result(c.id, text, failed);
+        if (!m.stopping) try m.result(c.id, text, failed, did);
     }
 
     fn message(m: *Machine, line: S) !void {
@@ -162,11 +163,11 @@ pub const Machine = struct {
             .null, .bool, .integer, .float, .number_string, .string, .array => .empty,
         };
         // The model wrote these, so it is the one to be told.
-        const code = string(given.get("code") orelse .null) orelse return m.result(id, "the arguments are {\"code\": \"...\"}, where code is one cell", true);
-        if (given.count() != 1) return m.result(id, "the only argument is code. Only the person who starts the server can give a cell more rights", true);
+        const code = string(given.get("code") orelse .null) orelse return m.result(id, "the arguments are {\"code\": \"...\"}, where code is one cell", true, &.{});
+        if (given.count() != 1) return m.result(id, "the only argument is code. Only the person who starts the server can give a cell more rights", true, &.{});
         if (m.running) |c| if (std.mem.eql(u8, c.id, id)) return m.fail(id, .request, "a call with this id is not answered yet");
         for (m.waiting.items) |c| if (std.mem.eql(u8, c.id, id)) return m.fail(id, .request, "a call with this id is not answered yet");
-        if (m.waiting.items.len == queue) return m.result(id, std.fmt.comptimePrint("{d} cells wait already. Cells of one session run one after the other", .{queue}), true);
+        if (m.waiting.items.len == queue) return m.result(id, std.fmt.comptimePrint("{d} cells wait already. Cells of one session run one after the other", .{queue}), true, &.{});
         const own = try m.a.dupe(u8, id);
         errdefer m.a.free(own);
         const cell = try m.a.dupe(u8, code);
@@ -183,8 +184,8 @@ pub const Machine = struct {
         for (m.waiting.items, 0..) |c, i| if (std.mem.eql(u8, c.id, id)) return m.drop(m.waiting.orderedRemove(i));
     }
 
-    fn result(m: *Machine, id: S, text: S, failed: bool) !void {
-        try m.reply(id, .{ .content = .{.{ .type = "text", .text = text }}, .isError = failed });
+    fn result(m: *Machine, id: S, text: S, failed: bool, did: []const Did) !void {
+        try m.reply(id, .{ .content = .{.{ .type = "text", .text = text }}, .isError = failed, .structuredContent = .{ .did = did } });
     }
 
     fn reply(m: *Machine, id: S, value: anytype) !void {
@@ -390,11 +391,11 @@ test "mcp runs calls in order and one at a time, wherever the bytes are cut" {
         try talk.said("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n");
         try t.expectEqualStrings("let é = 1", talk.m.next().?.code);
         try t.expectEqual(null, talk.m.next());
-        try talk.m.finish("a\n\"b\"", false);
-        try talk.said("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"a\\n\\\"b\\\"\"}],\"isError\":false}}\n");
+        try talk.m.finish("a\n\"b\"", false, &.{.{ .name = "question", .edit = "add ?" }});
+        try talk.said("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"a\\n\\\"b\\\"\"}],\"isError\":false,\"structuredContent\":{\"did\":[{\"name\":\"question\",\"edit\":\"add ?\"}]}}}\n");
         try t.expectEqualStrings("é", talk.m.next().?.code);
-        try talk.m.finish("no", true);
-        try talk.said("{\"jsonrpc\":\"2.0\",\"id\":\"three\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"no\"}],\"isError\":true}}\n");
+        try talk.m.finish("no", true, &.{});
+        try talk.said("{\"jsonrpc\":\"2.0\",\"id\":\"three\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"no\"}],\"isError\":true,\"structuredContent\":{\"did\":[]}}}\n");
     }
 }
 
@@ -433,7 +434,7 @@ test "mcp a call that is taken back gets no answer, whether it runs or waits" {
     }
     try talk.m.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
     try t.expect(talk.m.stopping);
-    try talk.m.finish("late", false);
+    try talk.m.finish("late", false, &.{});
     try talk.said("");
     try t.expectEqualStrings("3", talk.m.next().?.code);
     try t.expect(!talk.m.stopping);

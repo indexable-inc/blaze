@@ -106,6 +106,7 @@ const Paths = struct {
 const Plan = @import("../linear.zig").Plan;
 const teardown = @import("../teardown.zig");
 const Analysis = struct {
+    const Taken = struct { origin: Origin, ty: ty.Ty };
     plan: Plan,
     ts: ty.Types,
     body: *const g.Body,
@@ -124,6 +125,9 @@ const Analysis = struct {
     tracing: ?g.Local = null,
     taken: ?Origin = null,
     reporting: bool = false,
+    // Only the diagnostic pass needs a candidate move. A trial must still
+    // check it, since a join can have more than one reaching move.
+    move_sites: ?[]?Taken = null,
     unwinding: bool = false,
     ends: ?*teardown.Ends = null,
     /// Whether cleanup blocks are looked at. They end values, which needs none of them, and an assignment whose drop
@@ -247,7 +251,13 @@ const Analysis = struct {
         if (self.fault != null) return;
         self.failed_place = place;
         const local = self.body.locals[@backingInt(place.local)];
-        self.fault = .{ .origin = self.origin, .code = code, .of = t, .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content)) local.origin else null };
+        self.fault = .{ .origin = self.origin, .code = code, .of = t, .moved_name = local.name, .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content)) local.origin else null };
+        if (code == .moved) if (self.move_sites) |moves| {
+            if (moves[@backingInt(place.local)]) |move| {
+                self.fault.?.taken = move.origin;
+                self.fault.?.taken_type = move.ty;
+            }
+        };
     }
 
     fn access(self: *Analysis, place: g.Place, writing: bool) ?g.Local {
@@ -380,6 +390,9 @@ const Analysis = struct {
                     return;
                 }
                 try self.consume(p);
+                if (self.move_sites) |moves| {
+                    moves[@backingInt(p.local)] = .{ .origin = self.origin, .ty = parent };
+                }
             },
         }
     }
@@ -627,6 +640,10 @@ fn pass(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: 
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
     if (analysis.fault == null or !rows) return analysis.fault;
+    const moves = try a.alloc(?Analysis.Taken, b.locals.len);
+    defer a.free(moves);
+    @memset(moves, null);
+    analysis.move_sites = moves;
     analysis.reporting = true;
     analysis.fault = null;
     for (order.at, 0..) |at, i| {
@@ -721,7 +738,7 @@ test "rust.flow nested field moves keep siblings available and reinitialize acro
             .{ .origin = origin, .statements = .{ .start = 1, .len = 3 }, .terminator = .return_ },
         },
         .statements = &stmts,
-        .statement_origins = &.{ origin, origin, origin, origin },
+        .statement_origins = &.{ .{ .place = origin.place, .token = @fromBackingInt(7) }, origin, origin, origin },
         .targets = &.{},
         .operands = &.{},
         .projections = &.{ first, first, first, .{ .field = .{ .index = 1, .ty = .bool } } },
@@ -732,7 +749,9 @@ test "rust.flow nested field moves keep siblings available and reinitialize acro
     try t.expect(try check(t.allocator, ts, &body, .{}) == null);
     for ([_]g.Place{ field, parent, .of(arg) }) |partial| {
         stmts[1].fake_read.place = partial;
-        try t.expect((try check(t.allocator, ts, &body, .{})).?.code == .moved);
+        const failure = (try check(t.allocator, ts, &body, .{})).?;
+        try t.expect(failure.code == .moved);
+        try t.expectEqual(7, @backingInt(failure.taken.?.token));
     }
     stmts[1].fake_read.place = sibling;
     stmts[2].assign.place = sibling;

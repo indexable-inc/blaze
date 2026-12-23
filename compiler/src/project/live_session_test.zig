@@ -24,7 +24,13 @@ const Trial = struct {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         errdefer arena.deinit();
         const dir = try tmp.dir.realPathFileAlloc(t.io, ".", arena.allocator());
-        return .{ .arena = arena, .tmp = tmp, .session = .{ .backing = t.allocator, .io = t.io, .dir = dir } };
+        var session: live.Session = .{ .backing = t.allocator, .io = t.io, .dir = dir };
+        errdefer session.deinit();
+        // Isolate the pinned library audit from the bodies supplied by each test.
+        if (try session.add("") != .ready) return error.UnexpectedCellFault;
+        session.abandon();
+        try @import("../rust/flow/drops/audit.zig").expect(.{ .states = 3 });
+        return .{ .arena = arena, .tmp = tmp, .session = session };
     }
 
     fn deinit(s: *Trial) void {
