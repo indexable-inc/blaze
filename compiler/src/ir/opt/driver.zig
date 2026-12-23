@@ -527,22 +527,26 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     try Trace.capture(module, "dispatch");
     // Charge stack space to the final caller, after all inlining, and lower
     // constant divisions/remainders now that range/periodic/peval have converged.
-    var needs_div = false;
+    var needs_final = false;
     for (module.functions.items, 0..) |*f, i| {
         sroa.promoteLocal(f, module.functions.items);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
+        if (try cfg.trust(allocator, f)) {
+            changes[i] = true;
+            needs_final = true;
+        }
         if (try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
         for (f.insts.items(.op)) |op| switch (op) {
             .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
                 changes[i] = true;
-                needs_div = true;
+                needs_final = true;
                 break;
             },
             else => {},
         };
     }
-    if (pending == null and needs_div) {
+    if (pending == null and needs_final) {
         const final_mod = changes[0..module.functions.items.len];
         mergeStats(&total, try runBatch(.release, allocator, module, final_mod, opts.jobs, team, null, .{ .layout = opts.hot_cold_layout, .borrowed = false, .lower_div = true }));
     }
