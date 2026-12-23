@@ -296,9 +296,16 @@ pub const SharedPoolLease = struct {
     }
 };
 
-/// Acquires the process-wide persistent six-core `WorkPool` (or creates a temporary pool
-/// when `jobs != 0`). Call `lease.release()` when done. A caller further down may acquire it
-/// again, except from inside a job: callbacks must not reenter the pool.
+pub fn requestedJobs() !?u32 {
+    if (@import("builtin").is_test) return 2;
+    const value = @import("os_fast.zig").envVar("BLAZE_JOBS") orelse return null;
+    const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
+    if (n == 0 or n > 64) return error.InvalidBlazeJobs;
+    return n;
+}
+
+/// Acquires the process-wide pool (at most six cores) or a temporary pool
+/// when `jobs != 0`. A caller may acquire it again except inside a job.
 pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
         return .{
@@ -316,7 +323,7 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     shared_pool_mutex.lock();
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
-        const cpus = std.Thread.getCpuCount() catch 4;
+        const cpus = try requestedJobs() orelse std.Thread.getCpuCount() catch 4;
         shared_pool_instance = try WorkPool.initWithArena(general, parking, @min(6, cpus), 0);
     }
     shared_pool_holder.store(me, .monotonic);

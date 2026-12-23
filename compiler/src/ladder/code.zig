@@ -79,7 +79,7 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
     stats.add(out, start);
     try image.write(a, io, args[2], out.entry, "entry");
     try stats.print(w);
-    try w.print("{d} reused native leaves\n", .{hits});
+    try w.print("{d} reused native functions\n", .{hits});
     return 0;
 }
 

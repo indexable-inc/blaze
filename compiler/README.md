@@ -26,9 +26,12 @@ Tests must be independent. Bound loops by input size or charge fuel for each ste
 cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
 deadlock needs external cancellation. An interrupted run has no test verdict.
 
-The runner prints each skipped test by name. Both randomized edit suites default to 160 edits
+The runner prints each skipped test by name. The randomized edit suites default to 160 edits
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.
+Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare
+linked bytes with fresh builds, run each result and check that omitting instructions from
+the key causes a mismatch.
 
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
 with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
@@ -97,7 +100,7 @@ network.
 | A move or borrow is judged wrongly | `src/rust/flow/` |
 | A call, place or constant lowers wrongly | `src/rust/code/` |
 | It compiles, but the program misbehaves | `src/ir/opt`, then `src/codegen/` |
-| A cached result is stale | `src/store/artifact_cache.zig`, `src/codegen/dep_fn_cache.zig` |
+| A cached result is stale | `src/store/artifact_cache.zig`, `src/codegen/native_store.zig`, `src/project/test_image.zig` |
 | A command or its output is wrong | `src/main.zig`, `src/project/`, `src/cli/` |
 
 Prefer making the general path handle a case over adding a special case for one std method.
@@ -136,8 +139,16 @@ Before a new experiment, search the recorded facts and dead ends: `blaze know <t
 Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
 Package parse and names are part of read. World includes the outline, facts and digests inside check.
 Read and parse lines are per file and can overlap. Types and flow sum worker times.
-Lower includes preparation, monomorphization, saving and test footprints. Compare native hits
-with the function count after an edit. Main excludes process startup and teardown.
+Lower includes preparation, monomorphization, saving and test footprints. For each test
+program, subtract native hits from the function count to get functions compiled. A line
+ending in `kept NAME` means the entire executable matched and no link or write ran.
+Native time includes the call signature check. Register proof time sums workers. Link
+includes signing. Write counts executable bytes only. Main excludes startup and teardown.
+
+The function store checks the generator sources, target, CPU, build mode, unwind policy,
+SSA after optimization and Arm callee register masks. A hit still goes through relocation.
+Reusing a whole test executable also requires matching all module data, names, entry,
+compiler identity and the bytes on disk. Both paths compute test footprints afresh.
 
 For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
 the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,

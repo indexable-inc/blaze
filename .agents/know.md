@@ -132,3 +132,18 @@ about: compiler
 seen: 2026-12-23
 `zig build-exe --name configurer` stood still for 16 minutes with 0.1 s of CPU time, all threads in a lock.
 Compare elapsed and CPU time with `ps -o etime,time`. Stop your own process and start it again.
+
+## macOS binaries need chained fixups
+about: compiler, .cargo/config.toml
+holds: .cargo/config.toml has `fixup_chains`
+The older format rebases about 50,000 pointers before `main`.
+
+## Process start time is wrong for the last command of a zsh script
+about: compiler, timing, zsh
+seen: 2026-11-26
+zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms check printed 4.3 s. Use a monotonic clock from `main`.
+
+## Linear values must be handed over on every normal path
+about: compiler, linear, drop
+holds: docs/plan/design/linear.md has `#[blaze::consumes]`
+Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.

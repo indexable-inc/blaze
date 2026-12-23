@@ -357,7 +357,7 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
         .name = f.name,
         .member = f.member,
         .wrapper = Wrapper.forFault(q, ts, d, f),
-        .capture = if (f.code == .moved_capture and f.a != .err and !f.a.isLocal()) f.a else null,
+        .capture = if (f.code == .moved_capture and f.a != ty.Term.err and !f.a.isLocal()) f.a else null,
     };
     return out;
 }

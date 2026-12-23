@@ -9,9 +9,9 @@ pub struct Game {
 }
 
 impl Game {
-    pub fn open() -> Result<Self, &'static str> {
+    pub fn open() -> Result<Self, blaze_live::LoadError> {
         Ok(Self {
-            code: Live::open("rules", "step").map_err(|_| "cannot load rules/step")?,
+            code: Live::open("rules", "step")?,
             generation: 1,
             error: None,
             paused: false,

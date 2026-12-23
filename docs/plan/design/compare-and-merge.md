@@ -61,6 +61,9 @@ Git starts a program for a merge, so there is `blaze merge-driver`, a wrapper of
 conflict and nothing around the rest. GitHub does not run such programs, neither for its merge button nor for its diff. So `dev land`
 merges main on this machine before it pushes, and the PR gets the rows of `project.diff` in its text.
 
+The driver is built and off. `compiler/tools/merge_replay.zig` first has to merge the history of this repository again without one silent difference.
+Then `dev land` sets `merge.blaze.driver` to `blaze merge-driver %O %A %B %P`. A clone without that setting merges as git does.
+
 ## Order
 
 1. The tree of pieces, comparison and merge, with readers for Blaze and Zig. The compiler is written in Zig, and most conflicts are there.
