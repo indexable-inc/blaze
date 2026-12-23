@@ -9,7 +9,7 @@ What `superset-of-rust` asks of the front end for stable Rust: each entry of the
 sections (and the language entries of "Compatibility Notes") of rustc's
 [RELEASES.md](https://github.com/rust-lang/rust/blob/master/RELEASES.md) from 1.80.0 to 1.100.0
 (released 2026-11-12), and `compiler/rustc_feature/src/accepted.rs` at the pin
-(`library/UPSTREAM`: rustc 1.101.0-nightly 16d1ffac1, which has all of 1.100). Checked on
+(paths in `library/` are of the pinned copy: rustc 1.101.0-nightly 16d1ffac1, which has all of 1.100). Checked on
 136432aa02 plus the branch `rust-1100-lang`. No rustc was run: the references are rustc's source
 and UI tests at the pinned commit, and the Reference.
 

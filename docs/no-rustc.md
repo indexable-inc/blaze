@@ -32,7 +32,7 @@ A blaze extension is not a rustc run: code that opts into one need not build und
 
 ## The end state
 
-1. **The standard library is compiled by blaze**, from `library/`, kept in the store per target
+1. **The standard library is compiled by blaze**, from the pinned Rust source with `compiler/library.patch`, kept in the store per target
    and profile like any other crate. No rlib of a sysroot is read or linked.
 2. **Blaze compiles and runs procedural macros for Rust editions 2015–2024.**
    The [confinement policy](plan/design/proc-macros.md) assigns pure Rust to Tier 1 SFI
