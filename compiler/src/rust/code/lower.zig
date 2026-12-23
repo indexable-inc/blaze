@@ -90,6 +90,8 @@ pub const Integer = struct {
 
     /// Shifting by the width or more wraps. A width that is no power of two divides.
     pub fn amount(t: Integer, b: *Builder, n: V) !V {
+        // Keep immediate shifts visible to instruction selection. Overflow checks use the original operand.
+        if (b.constantOf(n)) |by| return if (by < t.bits) n else b.constU64(by % t.bits);
         if (std.math.isPowerOfTwo(t.bits)) return b.bitAnd(n, try b.constU64(t.bits - 1));
         return b.urem(n, try b.constU64(t.bits));
     }
