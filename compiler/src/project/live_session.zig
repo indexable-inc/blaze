@@ -26,6 +26,7 @@ pub const Report = extern struct {
 };
 
 pub const Fault = struct {
+    generated: ?@import("report.zig").Where = null,
     cell: u32,
     offset: ?u32 = null,
     related: ?u32 = null,
@@ -221,17 +222,7 @@ pub const Session = struct {
                 }
                 const faults = try a.alloc(Fault, errors.len);
                 for (errors, faults) |e, *fault| {
-                    const here = locate(src, e.start, index);
-                    const other = if (here != index) index else locate(src, e.related, index);
-                    fault.* = .{
-                        .message = try a.dupe(u8, e.message),
-                        .cell = here,
-                        .code = if (e.code) |name| try a.dupe(u8, name) else null,
-                        .end = if (e.end) |pos| src.offset(here - 1, pos) orelse if (src.offset(here - 1, pos -| 1)) |last| last + 1 else null else null,
-                        .offset = if (e.start) |pos| src.offset(here - 1, pos) else null,
-                        .related = if (other != here or e.related != null) other else null,
-                        .related_offset = if (e.related) |pos| src.offset(other - 1, pos) else null,
-                    };
+                    fault.* = try mapFault(a, src, e, index);
                 }
                 s.refused = memory;
                 return .{ .faults = faults };
@@ -253,11 +244,51 @@ pub const Session = struct {
     }
 };
 
-fn locate(src: source.Source, pos: ?u32, current: u32) u32 {
-    const byte = pos orelse return current;
-    var i = current;
-    while (i > 0) : (i -= 1) if (src.starts[i - 1] <= byte) return i;
-    return current;
+fn mapFault(a: A, src: source.Source, e: driver.Fault, current: u32) !Fault {
+    const primary = if (e.start) |pos| src.origin(pos) else null;
+    const related = if (e.related) |pos| src.origin(pos) else null;
+    const here = primary orelse related orelse {
+        const where = e.generated orelse if (e.start) |pos| @import("report.zig").Where{
+            .file = source.main_file,
+            .line = 1 + std.mem.countScalar(u8, src.text[0..@min(pos, src.text.len)], '\n'),
+        } else return .{ .cell = current, .message = try a.dupe(u8, e.message) };
+        return .{
+            .cell = current,
+            .generated = .{ .file = try a.dupe(u8, where.file), .line = where.line },
+            .message = try std.fmt.allocPrint(a, "Compiler fault in generated {s}:{d}: {s}", .{ where.file, where.line, e.message }),
+        };
+    };
+    var result: Fault = .{
+        .cell = here.cell,
+        .offset = here.offset,
+        .message = try a.dupe(u8, e.message),
+        .code = if (e.code) |name| try a.dupe(u8, name) else null,
+    };
+    if (primary != null) {
+        if (e.end) |end| if (end > e.start.?) {
+            if (src.origin(end - 1)) |last| {
+                if (last.cell == here.cell and last.offset >= here.offset) result.end = last.offset + 1;
+            }
+        };
+        if (related) |other| {
+            result.related = other.cell;
+            result.related_offset = other.offset;
+        }
+    }
+    return result;
+}
+
+test "live faults map the generated result binding or identify a compiler line" {
+    const t = std.testing;
+    var arena = Arena.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try source.generate(a, &.{"let x = 3; x"}, "fn helper() {}");
+    const mapped = try mapFault(a, src, .{ .message = "type", .start = src.starts[0] + src.ranges[0].split }, 1);
+    try t.expectEqual(@as(?u32, 11), mapped.offset);
+    const bug = try mapFault(a, src, .{ .message = "bad helper", .start = 3 }, 1);
+    try t.expectEqualStrings("Compiler fault in generated src/main.bl:1: bad helper", bug.message);
+    try t.expect(bug.offset == null and bug.generated.?.line == 1);
 }
 
 // Report is host-owned. It grants exactly capacity writable bytes for this

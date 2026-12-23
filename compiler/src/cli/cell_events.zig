@@ -92,6 +92,13 @@ pub const Batch = struct {
         b.ending = .Refused;
         try b.edited(plan.did.items);
         for (faults, 0..) |fault, i| {
+            if (fault.generated) |at| {
+                try b.add(.{ .Problem = .{
+                    .message = try b.a.dupe(u8, fault.message),
+                    .at = .{ .source = .{ .File = try b.a.dupe(u8, at.file) }, .line = @intCast(at.line), .start = 0, .end = 0 },
+                } });
+                continue;
+            }
             const start = fault.offset orelse 0;
             var p: e.Problem = .{ .message = try b.a.dupe(u8, fault.message), .code = if (fault.code) |code| try b.a.dupe(u8, code) else null, .at = b.location(compiler, plan.body, fault.cell, start, fault.end orelse start) };
             if (fault.related) |other| {

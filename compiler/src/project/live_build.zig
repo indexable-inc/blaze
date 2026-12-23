@@ -29,6 +29,7 @@ fn embedded(_: A, path: S) !S {
 
 /// Byte offsets in the generated crate. The client knows which cells they belong to.
 pub const Fault = struct {
+    generated: ?report.Where = null,
     message: S,
     code: ?S = null,
     start: ?u32 = null,
@@ -66,6 +67,8 @@ fn diagnostics(a: A, root: *const names.Crate, lines: report.Lines) ![]const Fau
         if (try locate(root, f.at)) |spot| {
             fault.start = spot.offset;
             fault.end = std.math.cast(u32, spot.offset + spot.len) orelse return error.SessionTooLarge;
+        } else if (line.spot) |spot| {
+            fault.generated = .{ .file = line.file, .line = spot.line() };
         }
         if (try locate(root, f.related)) |spot| fault.related = spot.offset;
         try faults.append(a, fault);

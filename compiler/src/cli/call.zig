@@ -365,6 +365,8 @@ fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S,
         return refused(err.written());
     } orelse return refused(err.written());
     try words.appendSlice(a, data);
+    var rows: @import("../project/rows.zig").Rows = .{ .a = a, .count_only = true, .replay = .{ .expr = "", .earlier = 0, .call = true } };
+    options.build.rows = &rows;
     return cell.execute(a, io, request, options, 0, words.items);
 }
 

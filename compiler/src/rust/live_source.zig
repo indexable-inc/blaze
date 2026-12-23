@@ -44,7 +44,30 @@ pub const Source = struct {
     starts: []const u32,
     ranges: []const Range,
 
-    const Range = struct { len: u32, split: u32, inserted: u32 };
+    copies: []const Copy = &.{},
+    const Copy = struct { start: u32, len: u32, original: Point };
+    pub const Point = struct { cell: u32, offset: u32 };
+
+    pub fn origin(src: Source, byte: u32) ?Point {
+        for (src.copies) |copy| {
+            if (byte >= copy.start and byte - copy.start < copy.len)
+                return .{ .cell = copy.original.cell, .offset = copy.original.offset + (byte - copy.start) };
+        }
+        var i = src.starts.len;
+        while (i != 0) {
+            i -= 1;
+            if (byte < src.starts[i]) continue;
+            const r = src.ranges[i];
+            const cell: u32 = @intCast(i + 1);
+            if (src.offset(i, byte)) |at| return .{ .cell = cell, .offset = at };
+            // Both the binding and the display call stand for the tail expression.
+            if (r.inserted != 0 and byte < r.show_end) return .{ .cell = cell, .offset = r.split };
+            return null;
+        }
+        return null;
+    }
+
+    const Range = struct { len: u32, split: u32, inserted: u32, show_end: u32 = 0 };
 
     /// Generated punctuation and copies of functions have no user offset.
     pub fn offset(source: Source, cell_index: usize, generated_byte: u32) ?u32 {
@@ -194,6 +217,7 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
     defer symbols.deinit();
     const starts = try a.alloc(u32, cells.len);
     const ranges = try a.alloc(Source.Range, cells.len);
+    var copies: std.ArrayList(Source.Copy) = .empty;
     var active: std.ArrayList(Item) = .empty;
     var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
     var out: std.ArrayList(u8) = .empty;
@@ -227,6 +251,11 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
             if (f.cell == i) continue;
             if (f.key.kind != .value and !fresh.contains(f.key.name)) continue;
             if (out.items.len >= limit or f.text.len >= limit - out.items.len) return error.SessionTooLarge;
+            try copies.append(a, .{
+                .start = @intCast(out.items.len),
+                .len = @intCast(f.text.len),
+                .original = .{ .cell = @intCast(f.cell + 1), .offset = @intCast(@intFromPtr(f.text.ptr) - @intFromPtr(cells[f.cell].ptr)) },
+            });
             try out.appendSlice(a, f.text);
             try out.append(a, '\n');
         };
@@ -250,6 +279,7 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
             try out.print(a, "__blaze_show(__blaze_report, &{s})", .{name});
             if (temporary) try out.appendSlice(a, " }");
             try out.append(a, ';');
+            ranges[i].show_end = @intCast(out.items.len);
         }
         try out.appendSlice(a, if (cell.semi) "\n;\n" else "\n");
     }
@@ -257,7 +287,7 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
     try out.appendSlice(a, if (cli) "__blaze_end(mut __blaze_complete)\n" else "__blaze_end();\n0\n");
     if (out.items.len > limit or depth > limit - out.items.len) return error.SessionTooLarge;
     try out.appendNTimes(a, '}', depth);
-    return .{ .text = out.items, .result = result, .starts = starts, .ranges = ranges };
+    return .{ .text = out.items, .result = result, .starts = starts, .ranges = ranges, .copies = copies.items };
 }
 
 test "rust.live source maps a tail after a statement and keeps the old callers" {
@@ -276,6 +306,8 @@ test "rust.live source maps a tail after a statement and keeps the old callers" 
     try t.expectEqualStrings("r5", source.result.?);
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, source.text, caller));
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, source.text, "__blaze_begin();"));
+    const copy = std.mem.lastIndexOf(u8, source.text, caller).?;
+    try t.expectEqualDeep(Source.Point{ .cell = 2, .offset = 3 }, source.origin(@intCast(copy + 3)).?);
     const byte = std.mem.find(u8, source.text, "x + 1").?;
     try t.expectEqual(@as(?u32, "let x = g(); ".len), source.offset(4, @intCast(byte)));
     try t.expect(source.offset(4, @intCast(byte - 1)) == null);

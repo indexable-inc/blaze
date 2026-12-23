@@ -377,30 +377,31 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-const Position = struct { file: S, line: usize, wrapper_column: ?usize = null };
+const Position = struct { file: S, line: usize, generated: bool = false };
 
 // Generated main has one line before the declarations and one after the cell.
 fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
     const raw: Position = .{ .file = file, .line = number };
     const source = replay orelse return raw;
+    const generated: Position = .{ .file = file, .line = number, .generated = true };
+    if (std.mem.startsWith(u8, file, "blaze-rows/src/") or std.mem.startsWith(u8, file, "blaze-channel/src/") or std.mem.startsWith(u8, file, "blaze-session/src/")) return generated;
+    if (source.call and (std.mem.eql(u8, file, "src/arguments.bl") or std.mem.eql(u8, file, "src/view.bl"))) return generated;
     if (!std.mem.eql(u8, file, "src/main.bl")) return raw;
-    if (number <= 1) return .{ .file = "cell", .line = 1, .wrapper_column = 1 };
+    if (source.call or number <= 1) return generated;
     const n = number - 1;
     if (n <= source.earlier) return .{ .file = "session", .line = n };
-    const last = 1 + std.mem.countScalar(u8, source.expr, '\n');
-    if (n <= last) return .{ .file = "cell", .line = n - source.earlier };
-    const start = if (std.mem.lastIndexOfScalar(u8, source.expr, '\n')) |i| i + 1 else 0;
-    return .{ .file = "cell", .line = last - source.earlier, .wrapper_column = width(source.expr[start..]) + 1 };
+    if (n > 1 + std.mem.countScalar(u8, source.expr, '\n')) return generated;
+    return .{ .file = "cell", .line = n - source.earlier };
 }
 
 test "replay positions ignore the wrappers and preserve dependency locations" {
     const t = std.testing;
     const src: Rows.Replay = .{ .expr = "fn f() {}\n1 +\n é", .earlier = 1 };
     const file = "src/main.bl";
-    try t.expectEqualDeep(Position{ .file = "cell", .line = 1, .wrapper_column = 1 }, position(file, 1, src));
+    try t.expectEqualDeep(Position{ .file = file, .line = 1, .generated = true }, position(file, 1, src));
     try t.expectEqualDeep(Position{ .file = "session", .line = 1 }, position(file, 2, src));
     try t.expectEqualDeep(Position{ .file = "cell", .line = 1 }, position(file, 3, src));
-    try t.expectEqualDeep(Position{ .file = "cell", .line = 2, .wrapper_column = 3 }, position(file, 5, src));
+    try t.expectEqualDeep(Position{ .file = file, .line = 5, .generated = true }, position(file, 5, src));
     try t.expectEqualDeep(Position{ .file = "dep/lib.rs", .line = 7 }, position("dep/lib.rs", 7, src));
 }
 
@@ -410,7 +411,7 @@ fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Repl
     const mapped = position(line.file, original, replay);
     const number = mapped.line;
     const file = mapped.file;
-    if (mapped.wrapper_column) |column| return w.print(" --> {s}:{d}:{d}\n\n", .{ file, number, column });
+    if (mapped.generated) try w.writeAll("Compiler fault in generated source\n");
     const start = spot.text.lines[original - 1];
     const rest = (try spot.text.read(a, files.again))[start..];
     const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
