@@ -5,6 +5,7 @@
 //! DIR/<seed> holds the digest of the package that the script saw, and then the digest and path of each file.
 const std = @import("std");
 const cache = @import("cache.zig");
+const inputs = @import("script_inputs.zig");
 const Known = @import("known.zig").Known;
 const paths = @import("../paths.zig");
 const Unit = @import("../package/units.zig").Unit;
@@ -15,6 +16,7 @@ const A = std.mem.Allocator;
 const Digest = [32]u8;
 
 pub const Reruns = struct {
+    script_inputs: ?*inputs.Report = null,
     a: A,
     io: std.Io,
     dir: Dir,
@@ -44,11 +46,15 @@ pub const Reruns = struct {
         };
         var lines = std.mem.splitScalar(u8, text, '\n');
         const was = try parse(lines.first());
+        var observed: std.ArrayList(inputs.Observation) = .empty;
         while (lines.next()) |line| {
             if (line.len == 0) continue;
             if (line.len < 66 or line[64] != ' ') return error.CorruptHostStore;
-            if (!std.mem.eql(u8, &try parse(line[0..64]), &try r.state(a, line[65..]))) return null;
+            const subject = try r.state(a, line[65..]);
+            if (!std.mem.eql(u8, &try parse(line[0..64]), &subject.digest)) return null;
+            if (r.script_inputs) |report| try observed.append(report.a, subject);
         }
+        if (r.script_inputs) |report| try report.watch(seed, observed.items, true);
         return was;
     }
 
@@ -59,14 +65,14 @@ pub const Reruns = struct {
         return out;
     }
 
-    fn state(r: *const Reruns, a: A, file: S) !Digest {
+    fn state(r: *const Reruns, a: A, file: S) !inputs.Observation {
         // A script can distinguish a missing path from a non-directory parent.
         // An empty directory and an empty file also have the same content digest.
         var h = std.crypto.hash.Blake3.init(.{});
         const stat = Dir.cwd().statFile(r.io, file, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 cache.add(&h, @errorName(err));
-                return cache.finish(&h);
+                return .{ .path = file, .kind = if (err == error.FileNotFound) .missing else .not_directory, .digest = cache.finish(&h) };
             },
             else => return err,
         };
@@ -77,7 +83,7 @@ pub const Reruns = struct {
             else => return error.UnsupportedHostFile,
         };
         cache.add(&h, &contents);
-        return cache.finish(&h);
+        return .{ .path = file, .kind = if (stat.kind == .directory) .directory else .file, .digest = cache.finish(&h) };
     }
 
     /// Unit `index` ran or was found. `compiled` are the files of its program.
@@ -101,9 +107,12 @@ pub const Reruns = struct {
         for (compiled) |file| try files.put(a, file, {});
         var text = std.Io.Writer.Allocating.init(a);
         text.writer.print("{x}\n", .{&seen.tree}) catch return error.OutOfMemory;
+        var observed: std.ArrayList(inputs.Observation) = .empty;
         for (files.keys()) |file| {
             if (std.mem.findScalar(u8, file, '\n') != null) return;
-            text.writer.print("{x} {s}\n", .{ &try r.state(a, file), file }) catch return error.OutOfMemory;
+            const subject = try r.state(a, file);
+            text.writer.print("{x} {s}\n", .{ &subject.digest, file }) catch return error.OutOfMemory;
+            if (r.script_inputs) |report| try observed.append(report.a, subject);
         }
         // Another tree was edited meanwhile, or is the one that this names already.
         if (!std.mem.eql(u8, &seen.tree, &try cache.snapshot(a, r.io, unit.package.dir, .package, r.known))) return;
@@ -111,6 +120,7 @@ pub const Reruns = struct {
         defer file.deinit(r.io);
         try file.file.writeStreamingAll(r.io, text.written());
         try file.replace(r.io);
+        if (r.script_inputs) |report| try report.watch(seen.seed, observed.items, false);
     }
 };
 
@@ -161,9 +171,19 @@ test "rust.host an edited package keeps a script's key until a file changes that
     try Put.put(tmp.dir, "app/lib.rs", "changed");
     const second = try Key.of(a, &r, unit);
     try t.expect(!std.mem.eql(u8, &no_watch, &second));
+    var buffer = std.Io.Writer.Allocating.init(a);
+    var report: inputs.Report = .{ .a = a, .out = &buffer.writer };
+    r.script_inputs = &report;
+    const seed = r.seen.get(0).?.seed;
     try r.keep(a, 0, unit, &.{ root, helper }, &said);
+    const fresh = report.watches.get(seed).?;
+    try t.expect(!fresh.reused);
+    try t.expectEqual(.missing, fresh.values[1].kind);
     try Put.put(tmp.dir, "app/lib.rs", "3");
     try t.expectEqual(second, try Key.of(a, &r, unit));
+    const reused = report.watches.get(seed).?;
+    try t.expect(reused.reused);
+    try t.expectEqualDeep(fresh.values, reused.values);
     // The tree is not the one that the script saw, so it says nothing new about it.
     try r.keep(a, 0, unit, &.{root}, &said);
     // A missing parent and an existing non-directory parent give different errors on POSIX.

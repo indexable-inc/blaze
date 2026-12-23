@@ -15,6 +15,7 @@ const Rows = @import("rows.zig").Rows;
 const report = @import("report.zig");
 const Library = @import("library.zig").Library;
 const Scripts = @import("scripts.zig").Command;
+pub const ScriptInputs = @import("../rust/host/script_inputs.zig").Report;
 const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
@@ -170,7 +171,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+const How = struct { script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
 
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
 /// that.
@@ -302,6 +303,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     defer if (scripts) |*s| s.close();
     if (scripts) |*s| {
         s.stored_macros = how.stored_macros;
+        s.script_inputs = how.script_inputs;
         if (target == Target.host) s.making.library = shared orelse if (active) |x| try x.library(a, io, options) else null;
     }
     var lib: ?*Library = null;
@@ -335,6 +337,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         },
         else => return err,
     };
+    if (how.script_inputs) |trace| try trace.plan(ready.plan.printed.?.dir, ready.plan.units, ready.plan.needed, ready.keys);
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
@@ -709,6 +712,7 @@ const Optimization = struct {
 };
 
 pub const BuildOptions = struct {
+    script_inputs: ?*ScriptInputs = null,
     profile: ?S = null,
     explain: ?S = null,
     explain_only: ?S = null,
@@ -821,6 +825,7 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
     for (made.programs) |file| try w.print("built {s}\n", .{file});
     for (made.modules) |file| try w.print("built {s}\n", .{file});
     try w.flush();
+    if (o.script_inputs) |trace| try trace.finish(made.status);
     return made.status;
 }
 
@@ -1196,11 +1201,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         };
     }
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
+    if (o.script_inputs) |trace| trace.options = built.what;
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and o.profile_map == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });

@@ -77,7 +77,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 
 const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
-const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
+const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
 const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
@@ -187,7 +187,10 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
 
     if (eq(cmd, "build")) {
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
-        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: " ++ build_usage, .{});
+        const capture = args.len != 0 and eq(args[0], "--script-inputs");
+        var o = commands.BuildOptions.parse(args[@intFromBool(capture)..]) orelse return diagnose("usage: " ++ build_usage, .{});
+        var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
+        if (capture) o.script_inputs = &report;
         const status = try commands.buildRows(io, o, stderr, &rows);
         try rows.hint(stderr, json, ci);
         return status;

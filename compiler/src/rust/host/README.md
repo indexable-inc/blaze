@@ -30,6 +30,16 @@ On Windows nothing here runs yet: `Runner` says `UnsupportedHostProgram`. `windo
 `blaze test` start there (`windows_acts.zig` tries it), and is the home for scripts and macros too.
 Mac monitors resident memory by sampling. It has no hard address-space cap.
 
+`blaze build --script-inputs DIR` writes one JSON object to stdout for native builds.
+Require exit 0, `schema == "blaze.script-inputs/1"` and `complete == true`.
+`build` binds the workspace plan, options and script configurations. It is not an executable digest.
+Each workspace script names its consumers and whether it ran, was reused or was unavailable.
+Paths are workspace-relative. `omitted_scripts` counts scripts outside that scope.
+`subjects` gives opaque answers for cache inputs, not a trace of file opens.
+`tree` covers a whole granted directory, including additions and removals.
+Explicit watches distinguish files, directories, missing paths and non-directory parents.
+`evidence` is `partial` when a path was withheld or `unavailable` without observations.
+
 Call `Plan.prepareHost` before the first target unit with images
 indexed by unit. It visits only scripts required by the plan, including
 metadata sources and build dependencies. Give each script its own immutable
