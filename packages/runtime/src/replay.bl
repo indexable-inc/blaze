@@ -110,7 +110,7 @@ impl Recording {
             self.failed = None;
             self.asked = None;
         }
-        Stream { provider: None, recording: self, next: 0, limit: n }.run(body)
+        Stream { recording: self, next: 0, limit: n }.run(None, body)
     }
 }
 
@@ -124,12 +124,12 @@ pub struct Run<V> {
 /// Use #[blaze::intercept(Boundary)] on the provider trait. A single
 /// cursor orders shared and mutable calls on this task.
 pub struct Boundary<T> {
-    stream: RefCell<Stream<T>>,
+    provider: RefCell<Option<T>>,
+    stream: RefCell<Stream>,
     reentered: Cell<bool>,
 }
 
-struct Stream<T> {
-    provider: Option<T>,
+struct Stream {
     recording: Recording,
     next: usize,
     limit: usize,
@@ -142,7 +142,7 @@ pub fn record<T, V>(alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>
         asked: None,
         incomplete: false,
     };
-    Stream { provider: Some(provider), recording, next: 0, limit: usize::MAX }.run(body)
+    Stream { recording, next: 0, limit: usize::MAX }.run(Some(provider), body)
 }
 
 /// Preserve the answer prefix even when the test body panics. The panic
@@ -173,7 +173,7 @@ impl<T> Boundary<T> {
     {
         match self.stream.try_borrow_mut() {
             Ok(mut stream) => {
-                if let Ok(value) = stream.answer(method, question, ask) {
+                if let Ok(value) = stream.answer(self.provider.borrow_mut().as_mut(), method, question, ask) {
                     return value;
                 }
             }
@@ -183,18 +183,19 @@ impl<T> Boundary<T> {
     }
 }
 
-impl<T> Stream<T> {
-    fn run<V>(self, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+impl Stream {
+    fn run<T, V>(self, provider: Option<T>, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
         if let Some(stop) = self.recording.failed {
             return Run { value: Err(stop), recording: self.recording };
         }
-        let mut boundary = Boundary { stream: RefCell::new(self), reentered: Cell::new(false) };
+        let capturing = provider.is_some();
+        let mut boundary = Boundary { provider: RefCell::new(provider), stream: RefCell::new(self), reentered: Cell::new(false) };
         let ran = crate::rt::catch_unwind(AssertUnwindSafe(|| body(&mut boundary)));
         let stream = boundary.stream.into_inner();
         let mut recording = stream.recording;
         if boundary.reentered.get() {
             recording.failed = Some(Stop::Reentered { at: stream.next });
-            recording.incomplete = stream.provider.is_some();
+            recording.incomplete = capturing;
         } else if recording.failed.is_none() && stream.next != recording.events.len() {
             recording.failed = Some(Stop::Different { at: stream.next });
         }
@@ -207,8 +208,9 @@ impl<T> Stream<T> {
         Run { value, recording }
     }
 
-    fn answer<Q, R>(
+    fn answer<T, Q, R>(
         &mut self,
+        provider: Option<&mut T>,
         method: &'static str,
         question: Q,
         ask: impl FnOnce(&mut T, Q) -> R,
@@ -225,7 +227,7 @@ impl<T> Stream<T> {
         if let Some(stop) = log.failed { return Err(stop) }
         let alloc = *log.events.allocator();
         let at = self.next;
-        if let Some(provider) = self.provider.as_mut() {
+        if let Some(provider) = provider {
             // A caller may catch an unwind inside the body. Such a call
             // cannot disappear and leave a usable recording of its suffix.
             log.failed = Some(Stop::Unanswered { at });
