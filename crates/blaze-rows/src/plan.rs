@@ -119,6 +119,10 @@ impl Plan {
         if fields.is_empty() {
             p.stage = ROW;
         }
+        self.place(p);
+    }
+
+    const fn place(&mut self, mut p: Part) {
         let h = &mut self.history;
         let barrier = p.effects & !QUIET;
         if self.original || barrier != 0 || h.barrier != 0 {
@@ -240,6 +244,7 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
     const CODE: Code = code::of::<F>();
     const PLAN: Plan = Plan::make(&Self::CODE, S::FIELDS, P::HISTORY);
     const BODY: Text = Self::PLAN.emit(&Self::CODE, S::FIELDS, STAGE);
+    const ORIGINAL: bool = Self::PLAN.original;
     pub const HISTORY: History = Self::PLAN.history;
     pub fn run<A>(f: &F, args: A) -> bool {
         blaze_code_run::<F, Self, A, bool>(f, args)
@@ -248,7 +253,7 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
     where
         F: Fn(&S::Row) -> bool,
     {
-        if Self::PLAN.original { f(row) } else { Self::run(f, (row,)) }
+        if Self::ORIGINAL { f(row) } else { Self::run(f, (row,)) }
     }
     pub fn explain(out: &mut String, stage: u8) {
         let plan = &Self::PLAN;
@@ -270,7 +275,13 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
                 if p.reason & 16 != 0 {
                     out.push_str("do io")
                 } else {
-                    out.push_str(code::EFFECTS[p.reason.trailing_zeros() as usize]);
+                    let reason = code::EFFECTS[p.reason.trailing_zeros() as usize];
+                    out.push_str(match reason {
+                        "state" => "change state",
+                        "positions" => "observe positions",
+                        "unbounded" => "run without a bound",
+                        word => word,
+                    });
                 }
             } else if plan.original {
                 out.push_str(": opaque closure")
@@ -291,13 +302,14 @@ impl<F> Key<F> {
     pub const COLUMN: Option<usize> = {
         let c = &Self::CODE;
         let n = c.node(c.root);
-        match n.kind {
-            Kind::Call(path)
-                if eq(path, "core::clone::Clone::clone") && n.effects & !ALLOC == 0 =>
-            {
+        if let Kind::Call(path) = n.kind {
+            if eq(path, "core::clone::Clone::clone") && n.effects & !ALLOC == 0 {
                 column(c, n.first)
+            } else {
+                None
             }
-            _ => column(c, c.root),
+        } else {
+            column(c, c.root)
         }
     };
     pub const DESC: Option<usize> = {
@@ -315,4 +327,46 @@ impl<F> Key<F> {
             None
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIELDS: &[Field] = &[Field::Entry(0), Field::Path, Field::Size, Field::Entry(1)];
+
+    #[test]
+    fn preserve_call_identity_when_projecting_arguments() {
+        const C: Code = code::parse(
+            r#"(code 2 1 (and (call 0 "larger" (panic) (field (arg 0) "size" 2) (capture 0 8 ref "u64")) (call 1 "check" (alloc) (field (arg 0) "path" 1) (field (arg 0) "is_dir" 3))))"#,
+        );
+        const P: Plan = Plan::make(&C, FIELDS, START);
+        const EARLY: Text = P.emit(&C, FIELDS, ENTRY);
+        const LATE: Text = P.emit(&C, FIELDS, SIZE);
+        assert!(
+            EARLY.text().contains(r#"(call 1 "check" (alloc) (arg 1) (field (arg 0) "is_dir" 1))"#)
+        );
+        assert!(
+            LATE.text().contains(r#"(call 0 "larger" (panic) (arg 2) (capture 0 8 ref "u64"))"#)
+        );
+        assert!(P.history.path && !P.history.prune);
+    }
+
+    #[test]
+    fn every_effect_pair_obeys_both_sides_of_the_rule() {
+        let mut effects = [0u16; 10];
+        for i in 0..9 {
+            effects[i + 1] = 1 << i;
+        }
+        for before in effects {
+            for after in effects {
+                let mut p =
+                    Plan { parts: [EMPTY; LIMIT], count: 0, history: START, original: false };
+                p.place(Part { stage: SIZE, effects: before, ..EMPTY });
+                p.place(Part { stage: ENTRY, effects: after, ..EMPTY });
+                let moves = matches!(before, 0 | 1 | 2 | 8 | 128) && matches!(after, 0 | 2);
+                assert_eq!(p.parts[1].stage == ENTRY, moves);
+            }
+        }
+    }
 }
