@@ -17,6 +17,7 @@ pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions
 pub const InlineCall = @import("opt/inliner.zig").Call;
 pub const InlineDecision = @import("opt/inliner.zig").Decision;
 pub const why_inlined = @import("opt/inliner.zig").why_inlined;
+pub const whyOrdered = @import("opt/effects.zig").whyOrdered;
 pub const OptStats = @import("opt/driver.zig").OptStats;
 pub const layoutPrivate = @import("opt/private_layout.zig").run;
 pub const optimizeFunc = @import("opt/driver.zig").optimizeFunc;
