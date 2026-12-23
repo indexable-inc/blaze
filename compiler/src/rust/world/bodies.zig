@@ -318,7 +318,13 @@ pub const Bodies = struct {
                 for (x.h.expr_origins, x.t.expr_ty) |at, t| try b.typeAt(owner, at, t);
                 for (x.h.pat_origins, x.t.pat_ty) |at, t| try b.typeAt(owner, at, t);
             }
-            if (r.kind == .type) return;
+            if (r.wants(.given)) {
+                for (x.t.given) |input| {
+                    const from = b.site(owner, x.h.expr_origins[@backingInt(input.value)]);
+                    try b.detail(owner, x.h.expr_origins[@backingInt(input.call)], .{ .given = .{ .source = from } });
+                }
+            }
+            if (r.kind == .type or r.kind == .given) return;
         } else {
             try b.words(&x.h, &x.t);
             try b.written(owner, &x.h, &x.t);
