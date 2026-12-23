@@ -396,6 +396,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
                 .unknown => |by| if (!last) return .{ .wait = .{ .scope = scope, .attr = at, .path = null, .derive = by } },
             };
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
+            if (d.owner() != c.options.id and c.home(d).table.sorts.get(d) == .both) try @import("scope.zig").requireAttribute(c, at);
             if (derived) try c.builtins.attributes.before.put(c.a, at, .{ .scope = scope, .places = try c.a.dupe(Place, places[0..n]) });
             const call = if (derived and !@import("../replaced.zig").derivable(c, item)) error.InvalidDeriveTarget else proc.attribute(c, d, item, at, places);
             return .{ .call = .{ .derives = if (derived) try c.work.dupe(Place, places) else null, .call = call catch |err| {

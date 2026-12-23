@@ -524,6 +524,7 @@ const Walk = struct {
             .macro => {
                 if (m.builtin == null) {
                     const attr = node == .item_macro_rules and lexical.hasAttribute(c.view(p.buffer), node.item_macro_rules.body);
+                    if (attr) try lexical.requireAttribute(c, p);
                     try c.table.sorts.put(c.table.a, d, if (attr) .both else .call);
                 }
                 if (node == .item_macro) try c.table.define(scope, .macros, bound, d, vis) else {

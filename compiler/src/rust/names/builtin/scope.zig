@@ -514,7 +514,7 @@ test "rust.names declarative attribute and bang arms share one macro" {
     const fixture = struct {
         fn read(_: std.mem.Allocator, file: []const u8) anyerror![]const u8 {
             if (std.mem.eql(u8, file, "provider")) return
-            \\#![no_core]
+            \\#![no_core] #![feature(macro_attr)]
             \\#[macro_export]
             \\macro_rules! wrap {
             \\    attr(seed = $n:literal) ($vis:vis fn $name:ident($p:ident: $ty:ty) $b:block) => {
@@ -525,7 +525,7 @@ test "rust.names declarative attribute and bang arms share one macro" {
             \\}
             ;
             return
-            \\#![no_core]
+            \\#![no_core] #![feature(macro_attr)]
             \\extern crate provider;
             \\#[provider::wrap(seed = 7)] fn check(n: u32) { let _ = n; }
             \\#[provider::wrap] struct Made;
@@ -544,4 +544,50 @@ test "rust.names declarative attribute and bang arms share one macro" {
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(5, c.sources().len);
+}
+
+pub fn requireAttribute(c: *Crate, p: Place) !void {
+    const token = c.ast(p.buffer).token(p.node);
+    if (c.view(p.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) return;
+    const feature = try c.intern("macro_attr");
+    if (!c.enables(feature) and !@import("../stability.zig").allowed(c, p, token, feature))
+        try c.fault(p, .feature_gate, "macro_attr");
+}
+
+const wrapper = "#[macro_export] macro_rules! w { attr() ($($i:tt)*) => {$($i)*}; () => {}; }";
+const enabled = "#![feature(macro_attr)] ";
+
+fn attributeCrate(a: std.mem.Allocator, syms: *@import("../crate.zig").Symbols, edition: ids.Edition, source: []const u8, dep: ?*const Crate) !Crate {
+    return @import("../crate.zig").build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(@as(u32, @intFromBool(dep != null))),
+        .name = if (dep == null) "dep" else "caller",
+        .file = source,
+        .read = @import("../proc.zig").Fake.read,
+        .edition = edition,
+        .deps = if (dep) |d| try a.dupe(@import("../crate.zig").Dependency, &.{.{ .name = "dep", .crate = d }}) else &.{},
+    });
+}
+
+test "rust.names declarative attribute gates definitions and foreign calls independently" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../crate.zig").Symbols);
+    try syms.init(a);
+    const call = "#[dep::w] struct S;";
+    const dep = try attributeCrate(a, syms, .rust2024, enabled ++ wrapper, null);
+    try std.testing.expectEqual(0, dep.faults().len);
+    for ([_]Crate{
+        try attributeCrate(a, syms, .rust2024, wrapper, null),
+        try attributeCrate(a, syms, .rust2024, call, &dep),
+    }) |c| {
+        try std.testing.expectEqual(1, c.faults().len);
+        try std.testing.expectEqual(defs.Code.feature_gate, c.faults()[0].code);
+        try std.testing.expectEqualStrings("macro_attr", c.faults()[0].text);
+    }
+    const blaze = try attributeCrate(a, syms, .blaze, wrapper, null);
+    try std.testing.expectEqual(0, blaze.faults().len);
+    try std.testing.expectEqual(0, (try attributeCrate(a, syms, .blaze, call, &blaze)).faults().len);
+    try std.testing.expectEqual(0, (try attributeCrate(a, syms, .rust2024, "dep::w!();", &dep)).faults().len);
 }
