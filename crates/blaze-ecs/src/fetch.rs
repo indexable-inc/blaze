@@ -1129,7 +1129,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     /// Freeze this typed query into an incrementally-synced [`CachedQuery`].
     pub fn build_cached(#[blaze::consumes] self) -> Result<CachedQuery, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, .. } = self;
+        let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let mut full = guard(Q::build_spec(world)?, alloc);
         for &term in spec.0.terms() {
@@ -1166,7 +1166,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     #[inline]
     pub fn each(#[blaze::consumes] self, f: impl for<'r> FnMut(Q::Item<'r>)) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, .. } = self;
+        let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         world.each_filtered::<Q>(&spec.0, f)
     }
@@ -1178,7 +1178,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         f: impl for<'r> FnMut(Q::Chunk<'r>),
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, .. } = self;
+        let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         world.each_chunk_filtered::<Q>(&spec.0, f)
     }
@@ -1190,7 +1190,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         f: impl for<'r> FnMut(Entity, Q::Item<'r>),
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, .. } = self;
+        let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         world.each_with_entity_filtered::<Q>(&spec.0, f)
     }
@@ -1198,7 +1198,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     /// Count matching live enabled entities.
     #[inline]
     pub fn count(#[blaze::consumes] self) -> Result<usize, EcsError> using alloc: Alloc<'_> {
-        let Self { world, spec, .. } = self;
+        let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         world.count_filtered::<Q>(&spec.0)
     }
@@ -1206,7 +1206,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     /// Return the first matching [`Entity`] for this query, if any.
     pub fn first_entity(#[blaze::consumes] self) -> Result<Option<Entity>, EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, .. } = self;
+        let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let mut found: Option<Entity> = None;
         world.each_with_entity_filtered::<Q>(&spec.0, |ent, _| {
