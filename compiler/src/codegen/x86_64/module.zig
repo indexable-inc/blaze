@@ -27,11 +27,14 @@ pub const CompiledModule = struct {
     global_patches: std.ArrayListUnmanaged(common.GlobalPatch) = .empty,
     extern_patches: std.ArrayListUnmanaged(common.ExternPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
+    fields: std.ArrayList(ssa.Machine.Field) = .empty,
+    failed_field: ?*?ssa.Machine.Field.Origin = null,
     data_pointers: []const common.DataPointer = &.{},
     unwind: tables.Tables = .{},
     pub fn deinit(self: *CompiledModule, a: Allocator) void {
         a.free(self.owned_globals);
         a.free(self.data_pointers);
+        self.fields.deinit(a);
         a.free(self.unwind.entries);
         a.free(self.threads.offsets);
         ssa.Section.free(self.sections, a);
@@ -203,7 +206,14 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     }
     if (store) |s| try s.capture(results);
     try out.bytes.ensureTotalCapacity(a, total);
-    for (results, out.fn_byte_offsets.items) |result, base| {
+    for (results, out.fn_byte_offsets.items, m.functions.items) |result, base, f| {
+        if (f.machine) |machine| for (machine.fields) |field| {
+            var p = field;
+            if (!p.data) p.at = std.math.add(u32, base, p.at) catch return error.RipOutOfRange;
+            if (p.target == .code) p.target.code = std.math.add(u32, base, p.target.code) catch return error.RipOutOfRange;
+            if (p.target == .symbol and p.target.symbol >= out.extern_syms.items.len) return error.UnsupportedOp;
+            try out.fields.append(a, p);
+        };
         while (out.bytes.items.len < base) out.bytes.appendAssumeCapacity(0x90);
         out.bytes.appendSliceAssumeCapacity(result.bytes.items);
         for (result.refs.items) |*ref| switch (ref.*) {
@@ -248,6 +258,13 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
         const settled = try common.Settled.init(a, m.definitions.items, &out.extern_syms, out.fn_byte_offsets.items);
         defer a.free(settled.places);
         settled.pointers(pointers);
+        for (out.fields.items) |*p| if (p.target == .symbol) {
+            p.target = switch (settled.places[p.target.symbol]) {
+                .import => |i| .{ .symbol = i },
+                .code => |at| .{ .code = at },
+                .global => |at| .{ .global = at },
+            };
+        };
         try settle(&out, a, settled);
     }
     // Vtable entries hold signed offsets relative to the slot itself.

@@ -1217,7 +1217,20 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.native += p.native_ns;
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
-        if (p.image) |*image| try dest.write(a, io, image, p.product.entry);
+        if (p.image) |compiled| {
+            var image = compiled;
+            var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
+            switch (image) {
+                .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
+                .aarch64_macos, .aarch64_linux => {},
+            }
+            dest.write(a, io, &image, p.product.entry) catch |err| {
+                const origin = failed orelse return err;
+                try w.print("not built: `{s}`: {t} {s}: {s}\n", .{ name, err, origin.member, origin.relocation });
+                status = 2;
+                continue;
+            };
+        }
         if (o.profile_map) |file| Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } }) catch |err| {
             try notDone(a, w, "write", file, err);
             return .{ .status = 2, .library = l.library };
