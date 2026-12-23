@@ -300,7 +300,7 @@ test "rust.code unwind tables of macOS say a usual frame in one word" {
                 try t.expectEqual(0x0300_0000, row.word & 0xff00_0000);
                 const got = try frame(image, .arm_macos, made.frames + (row.word & 0xff_ffff), f.start, f.end);
                 try t.expectEqual(f.landings.len != 0, got.lsda != null);
-                try t.expectEqual(32, got.saved[21].?);
+                try t.expectEqual(24, got.saved[21].?); // As the frame above was made.
                 continue;
             }
             try t.expectEqual(word, row.word & 0x0fff_ffff);

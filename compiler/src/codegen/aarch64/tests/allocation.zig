@@ -99,7 +99,9 @@ test "native regalloc preserves call-crossing values and stack offsets" {
     const ops = func.insts.items(.op);
     const param = std.mem.findScalar(ssa.Op, ops, .param).?;
     try std.testing.expectEqual(19, alloc.locs[param].val);
-    try std.testing.expectEqual(32, alloc.locs[std.mem.findScalar(ssa.Op, ops, .stack_alloc).?].val);
+    // The frame record and the saved registers are above the locals.
+    try std.testing.expectEqual(0, alloc.locs[std.mem.findScalar(ssa.Op, ops, .stack_alloc).?].val);
+    try std.testing.expectEqual(64, alloc.frame_size);
     const masks = [_]u32{1 << 9};
     const partial = try regalloc.allocate(a, &func, .native, &masks);
     try std.testing.expectEqual(10, partial.locs[param].val);
