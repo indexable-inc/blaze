@@ -721,6 +721,8 @@ test "rust.calls labels check a function and a method without changing the recei
         \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
         \\fn f() -> i32 { Score { value: 30 }.add(for: points(4, bonus: 3)) }
     , 37);
+}
+
 test "rust.ext_named direct record arguments fill declaration constants" {
     try expectSourceIn(.blaze,
         \\const BASE: i32 = 21;
