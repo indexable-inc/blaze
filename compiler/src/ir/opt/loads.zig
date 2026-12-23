@@ -179,16 +179,15 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
             else => continue,
         };
         const x = f.insts.get(i);
-        var base = x.lhs;
-        while (base < f.insts.len and (f.insts.items(.op)[base] == .copy or f.insts.items(.op)[base] == .reinterpret)) base = f.insts.items(.lhs)[base];
-        if (base >= f.insts.len) continue;
-        const data = module.constant(f.insts.get(base));
-        if (@as(u64, x.rhs) + width > data.bytes.len) continue;
-        const at = data.at + x.rhs;
+        const from: Address = .of(f, x.lhs, x.rhs, @intCast(width));
+        if (from.word >= f.insts.len) continue;
+        const data = module.constant(f.insts.get(from.word));
+        if (from.offset > data.bytes.len or width > data.bytes.len - from.offset) continue;
+        const at = data.at + @as(u32, @intCast(from.offset));
         const address = for (data.pointers) |p| {
             if (p.at + 8 > at and p.at < at + width) break p;
         } else {
-            _ = try plan.emit(ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, data.bytes[x.rhs..][0..width], .little)));
+            _ = try plan.emit(ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, data.bytes[@intCast(from.offset)..][0..width], .little)));
             try plan.stage(@intCast(i), .replace);
             continue;
         };
@@ -234,6 +233,9 @@ test "a load of a constant is the constant, but not where the linker writes" {
     b.switchToBlock(try b.createBlock());
     const table = try b.strPtr(at, 12);
     var sum = try b.add(try b.load64(table, 0), try b.load32(table, 8));
+    // The third byte, by its address and by its number.
+    sum = try b.add(sum, try b.load8(try b.add(try b.reinterpret(table, .u64), try b.constU64(2)), 0));
+    sum = try b.add(sum, try b.load8(try b.gep(table, try b.constU64(1), 2), 0));
     // A pointer to ";" in a place that is fixed, and a word beside it that is not.
     const global = try b.globalAddr(slot);
     sum = try b.add(sum, try b.load8(try b.load64(global, 8), 1));
@@ -249,7 +251,10 @@ test "a load of a constant is the constant, but not where the linker writes" {
         const x = f.insts.get(i);
         try t.expect(x.op != .load8 and (x.op != .load64 or x.rhs == 16));
         if (x.op == .load32) seen += 1;
-        if (x.op == .const_u64) try t.expect(x.constVal() == ';' or x.constVal() == std.mem.readInt(u64, "headword", .little));
+        if (x.op == .const_u64) switch (x.constVal()) {
+            1, 2, 'a', ';', std.mem.readInt(u64, "headword", .little) => {},
+            else => return error.WrongConstant,
+        };
     }
     try t.expectEqual(@as(usize, 1), seen);
 }

@@ -285,6 +285,57 @@ test "`?` after a tested index asks the test once" {
     }
 }
 
+test "a tested index compared with a constant option asks for the index and the byte" {
+    const t = std.testing;
+    // `bytes.get(at) == Some(&b'-')`: both sides are references or null, and the right one lies in a constant.
+    // Where nobody says that the word stays as it is, it has to be read.
+    for ([_]bool{ true, false }) |fixed| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        const byte = try m.addRodata(a, "-");
+        const slot = try m.addGlobal(a, &@as([8]u8, @splat(0)), 8);
+        if (fixed) try m.fix(a, slot, 8);
+        try m.addDataPointer(a, .{ .at = slot, .target = .{ .rodata = byte }, .len = 1, .object = byte });
+        var b = try ssa.SsaBuilder.init(a, "minus", &.{ .ptr, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const both = try b.createBlock();
+        const same = try b.createBlock();
+        const other = try b.createBlock();
+        b.switchToBlock(entry);
+        const at = try b.param(1);
+        const zero = try b.constU64(0);
+        const place = try b.know(try b.reinterpret(try b.gep(try b.param(0), at, 1), .u64), .{ .nonzero = true });
+        const got = try b.select(.u64, try b.cmp(.cmp_ult, at, try b.param(2)), place, zero);
+        const wanted = try b.load64(try b.globalAddr(slot), 0);
+        try b.branch(try b.cmp(.cmp_ne, got, zero), left, right);
+        b.switchToBlock(left);
+        try b.branch(try b.cmp(.cmp_ne, wanted, zero), both, other);
+        b.switchToBlock(right);
+        try b.branch(try b.cmp(.cmp_ne, wanted, zero), other, same);
+        b.switchToBlock(both);
+        try b.ret(try b.reinterpret(try b.cmp(.cmp_eq, try b.load8(got, 0), try b.load8(wanted, 0)), .u64));
+        b.switchToBlock(same);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(other);
+        try b.ret(zero);
+        _ = try m.addFunction(a, try b.finish());
+        _ = try @import("../../opt.zig").optimizeModule(a, &m);
+        try ssa.validateModule(a, &m);
+        const ops = m.functions.items[0].insts.items(.op);
+        try t.expectEqual(@as(usize, if (fixed) 0 else 1), std.mem.countScalar(ssa.Op, ops, .load64));
+        if (!fixed) continue;
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load8));
+        var tests: usize = 0;
+        for (ops) |op| tests += @intFromBool(op.isCompare());
+        try t.expectEqual(2, tests);
+        try t.expect(std.mem.countScalar(ssa.Op, ops, .branch) <= 1);
+    }
+}
+
 test "a pointer that is its own answer is not selected again, and one of two that may differ is" {
     const t = std.testing;
     // `NonNull::new(p).ok_or(..)?`: `p != 0 ? p : 0`, whichever way it is asked.
