@@ -1070,8 +1070,8 @@ const Live = struct {
 };
 
 const Project = struct {
-    const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, undo };
-    const Part = enum { generic, errors, record, unrelated };
+    const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, expansion, undo };
+    const Part = enum { generic, errors, record, unrelated, macros };
     flags: std.EnumSet(Change) = .{},
     parts: std.EnumSet(Part) = .full,
 
@@ -1084,6 +1084,8 @@ const Project = struct {
             "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }",
             if (f.contains(.move)) extra else "",
             if (f.contains(.comment)) "// changed\n" else "",
+            if (p.parts.contains(.macros)) "#[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn label()->&'static str { " else "",
+            if (p.parts.contains(.macros)) (if (f.contains(.expansion)) "stringify!(changed) }" else "stringify!(original) }") else "",
             "#[cfg(feature=\"wide\")] pub const N:i32=5; #[cfg(not(feature=\"wide\"))] pub const N:i32=7;",
             if (generic) "pub trait Get { fn get(&self)->i32 { N } } pub struct Item; impl Get for Item {" else "",
             if (generic and f.contains(.implementation)) "fn get(&self)->i32 { 2 }" else "",
@@ -1126,7 +1128,11 @@ const Project = struct {
         }
         s.crates.shrinkRetainingCapacity(2);
         const bridge = s.crates.items[1];
-        const entry = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(2), .name = "entry", .file = "entry.rs", .read = read, .edition = .blaze, .deps = &.{.{ .name = if (f.contains(.dependency)) "other" else "bridge", .crate = bridge }}, .cfg = .{ .values = &.{.{ .key = "target_arch", .value = if (f.contains(.target)) "aarch64" else "x86_64" }} } });
+        const manifest = try rust.package.manifest.parse(mem, if (f.contains(.dependency))
+            "[package]\nname=\"entry\"\n[dependencies]\nother={package=\"bridge\",path=\"bridge\"}\n"
+        else
+            "[package]\nname=\"entry\"\n[dependencies]\nbridge={path=\"bridge\"}\n");
+        const entry = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(2), .name = "entry", .file = "entry.rs", .read = read, .edition = .blaze, .deps = &.{.{ .name = manifest.dependencies.items[0].name, .crate = bridge }}, .cfg = .{ .values = &.{.{ .key = "target_arch", .value = if (f.contains(.target)) "aarch64" else "x86_64" }} } });
         return Run.finish(a, mem, s, &.{ .{ .crate = s.crates.items[0] }, .{ .crate = bridge }, .{ .crate = entry } }, before, .blaze);
     }
 };
