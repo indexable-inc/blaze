@@ -11,7 +11,6 @@ pub const ValidateError = @import("opt/validate.zig").ValidateError;
 pub const validateFunc = @import("opt/validate.zig").validateFunc;
 pub const validateModule = @import("opt/validate.zig").validateModule;
 const ssa = @import("ssa/mod.zig");
-pub const pruneUnreachableFunctions = @import("opt/prune.zig").pruneUnreachableFunctions;
 pub const orderHotColdBlocks = @import("opt/dce_layout.zig").orderHotColdBlocks;
 pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
 pub const InlineCall = @import("opt/inliner.zig").Call;
@@ -32,30 +31,6 @@ pub const optimizeModuleWithOptions = @import("opt/driver.zig").optimizeModuleWi
 test {
     std.testing.refAllDecls(l1);
     _ = @import("opt/tests.zig");
-}
-
-test "closed graph compaction preserves root and canonical metadata positions" {
-    const a = std.testing.allocator;
-    var module: ssa.Module = .{};
-    defer module.deinit(a);
-    for (0..5) |i| {
-        var b = try ssa.SsaBuilder.init(a, "instance", &.{}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        if (i == 4) {
-            const left = try b.call(1, .u64, &.{});
-            const right = try b.call(2, .u64, &.{});
-            try b.ret(try b.add(left, right));
-        } else try b.ret(try b.constU64(21));
-        var f = try b.finish();
-        errdefer f.deinit(a);
-        _ = try module.addFunction(a, f);
-    }
-    const map = try pruneUnreachableFunctions(a, &module, &.{ 3, 4 });
-    defer a.free(map);
-    try std.testing.expectEqualSlices(ssa.FnId, &.{ ssa.NONE, 0, ssa.NONE, 1, 2 }, map);
-    const caller = &module.functions.items[2];
-    for (caller.insts.items(.op), caller.insts.items(.aux)) |op, target| {
-        if (op == .call) try std.testing.expectEqual(0, target);
-    }
+    _ = @import("opt/reach.zig");
+    _ = @import("opt/settled.zig");
 }

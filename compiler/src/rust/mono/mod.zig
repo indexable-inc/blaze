@@ -2459,8 +2459,9 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             out.entry = try out.module.addFunction(a, try b.finish());
             return;
         }
-        // The default Unix SIGPIPE mode is zero.
-        try b.ret(try b.call(0, .u64, &.{ try b.fnPtr(1), argc, try b.param(1), try b.constU64(0) }));
+        // The default Unix SIGPIPE mode is zero. The high bit has our std look for a request from a test harness.
+        const mode: u64 = if (out.test_child) 0x80 else 0;
+        try b.ret(try b.call(0, .u64, &.{ try b.fnPtr(1), argc, try b.param(1), try b.constU64(mode) }));
         out.entry = try out.module.addFunction(a, try b.finish());
     }
 }

@@ -389,6 +389,11 @@ pub const Function = struct {
         self.call_args.deinit(allocator);
     }
 
+    /// Nothing reaches it: it has a number and no code.
+    pub fn absent(self: *const Function) bool {
+        return self.insts.len == 0 and self.machine == null;
+    }
+
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
     }
@@ -513,6 +518,8 @@ pub const DataPointer = struct {
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
+    /// Where what the address belongs to starts, if that is not the address itself: it can also point behind the end.
+    object: u32 = NONE,
 };
 
 /// Where an import lies after all: this program defines it, in the code of a function or in the globals. Code and
@@ -586,13 +593,18 @@ pub const ThreadImage = struct {
 pub const Threads = struct {
     /// Where in the block each one lies, by its number in `thread_addr`.
     offsets: []const u32 = &.{},
+    shapes: []const Shape = &.{},
     at: u32 = 0,
     size: u32 = 0,
     alignment: u32 = 8,
 
+    pub const Shape = struct { len: u32, alignment: u32 };
+
+    /// What an image needs, which is all but the shapes.
     pub fn dupe(t: Threads, a: Allocator) !Threads {
         var own = t;
         own.offsets = try a.dupe(u32, t.offsets);
+        own.shapes = &.{};
         return own;
     }
     /// How many bytes at `at`, the end of the globals, each block starts with. Checks what an image writer relies on.
@@ -628,6 +640,22 @@ pub const Module = struct {
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
     /// At most one for an import.
     definitions: std.ArrayListUnmanaged(Definition) = .empty,
+    /// What the outside calls. The optimizer drops what these do not reach. Null where someone asks for functions by
+    /// number later.
+    entries: ?[]const FnId = null,
+    /// What `rodata` and `globals` consist of, for `ir/opt/reach.zig`. Thread-locals are not here.
+    pieces: std.ArrayListUnmanaged(Piece) = .empty,
+
+    pub const Piece = struct {
+        at: u32,
+        len: u32,
+        alignment: u32,
+        global: bool,
+        /// It stays, although nothing may name it: `#[used]`.
+        kept: bool = false,
+        /// Some code may write to it.
+        writable: bool = false,
+    };
 
     pub fn deinit(self: *Module, allocator: Allocator) void {
         for (self.functions.items) |*f| {
@@ -637,6 +665,8 @@ pub const Module = struct {
         self.rodata.deinit(allocator);
         self.globals.deinit(allocator);
         allocator.free(self.threads.offsets);
+        allocator.free(self.threads.shapes);
+        self.pieces.deinit(allocator);
         self.data_pointers.deinit(allocator);
         for (self.sections.items) |s| s.deinit(allocator);
         self.sections.deinit(allocator);
@@ -708,7 +738,10 @@ pub const Module = struct {
         if (images.len == 0) return;
         const offsets = try allocator.alloc(u32, images.len);
         errdefer allocator.free(offsets);
-        var out: Threads = .{ .offsets = offsets };
+        const shapes = try allocator.alloc(Threads.Shape, images.len);
+        errdefer allocator.free(shapes);
+        for (images, shapes) |image, *to| to.* = .{ .len = std.math.cast(u32, image.bytes.len) orelse return error.GlobalsTooLarge, .alignment = image.alignment };
+        var out: Threads = .{ .offsets = offsets, .shapes = shapes };
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(allocator);
         var size: u64 = 0;

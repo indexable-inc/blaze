@@ -670,6 +670,7 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
     }
     const len = vals.len * 8;
     const off = try module.addAlignedRodata(a, bytes[0..len], 8);
+    if (module.entries != null) try module.pieces.append(a, .{ .at = off, .len = @intCast(len), .alignment = 8, .global = false });
     const base = try plan.emit(.{ .op = .str_ptr, .ty = .ptr, .lhs = off, .rhs = @intCast(len) });
     const addr = try plan.emit(.{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = k_id, .aux = 8 });
     const load_op: Op = switch (ty) {

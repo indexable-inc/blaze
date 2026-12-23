@@ -55,6 +55,8 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
         out = .init(a);
         try @import("explain_module.zig").write(scratch, &out.writer, log, input, target);
         source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
+        // It shows every function that was asked for, also one that the program does without.
+        source.entries = null;
         for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
     }
     defer if (source.traces) |ts| {
@@ -289,13 +291,19 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 }
 
 const Session = @import("../ir/opt/cache.zig").Session;
+/// `a` is an arena.
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*Session) !ssa.Module {
+    const reach = @import("../ir/opt/reach.zig");
     var view = switch (goal) {
-        .build => return prepare(a, temp, input),
-        .speed => try prepare(a, temp, input),
+        .build, .speed => try prepare(a, temp, input),
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try inlineSingle(a, input),
     };
+    if (goal == .build) {
+        try reach.run(a, &view, .all);
+        return view;
+    }
+    try reach.run(a, &view, .functions);
     try explain.Trace.capture(&view, "inline");
     const driver = @import("../ir/opt/driver.zig");
     if (goal == .speed) {
@@ -303,6 +311,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
     } else {
         _ = try driver.runBatch(.compact, a, &view, null, 0, null, if (reuse) |s| .{ .session = s, .index = 0 } else null, .{});
     }
+    try reach.run(a, &view, .all);
     return view;
 }
 test "rust.mono optimization goals keep the stored program intact" {

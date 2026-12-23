@@ -336,6 +336,7 @@ pub const Pool = struct {
             const list = if (room.global) &pool.module.globals else &pool.module.rodata;
             @memcpy(list.items[room.offset..][0..it.bytes.len], it.bytes);
             it.state = .{ .placed = room };
+            try pool.module.pieces.append(pool.allocator, .{ .at = room.offset, .len = @intCast(@max(1, it.bytes.len)), .alignment = alignment, .global = room.global, .kept = true, .writable = it.writable });
             if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
             for (it.pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, it.mutable);
             return;
@@ -346,9 +347,17 @@ pub const Pool = struct {
         const inner = if (it.static) it.mutable else writable;
         const home: Image.Home = .{ .global = global, .offset = if (global) try pool.module.addGlobal(pool.allocator, bytes, alignment) else try pool.module.addAlignedRodata(pool.allocator, bytes, alignment) };
         it.state = .{ .placed = home };
+        try pool.module.pieces.append(pool.allocator, .{ .at = home.offset, .len = @intCast(bytes.len), .alignment = alignment, .global = global, .writable = it.writable });
         if (pool.traced) try pool.homes.put(pool.allocator, .{ .offset = home.offset, .global = @intFromBool(global) }, id);
         if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
         if (!shared) for (it.pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, inner);
+    }
+    /// The static stays in the program, even if nothing names it.
+    pub fn keep(pool: *Pool, def: ids.Def) !void {
+        const it = pool.image(pool.statics.get(def) orelse return);
+        if (it.state != .placed or it.is != .data) return;
+        const home = it.state.placed;
+        try pool.module.pieces.append(pool.allocator, .{ .at = home.offset, .len = @intCast(@max(1, it.bytes.len)), .alignment = it.placedAlignment(), .global = home.global, .kept = true, .writable = it.writable });
     }
     /// Hand the module the addresses that placed images hold. Everything has its home, and every function its id, by now.
     pub fn finish(pool: *Pool, instances: *const lower.calls.Instances) !void {
@@ -381,7 +390,7 @@ pub const Pool = struct {
                     continue;
                 }
                 const offset = std.math.cast(u32, to.offset +| try it.word(p.offset)) orelse return error.InvalidDataPointer;
-                try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = if (to.global) .{ .global = offset } else .{ .rodata = offset } });
+                try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = if (to.global) .{ .global = offset } else .{ .rodata = offset }, .object = to.offset });
             }
         }
         pool.linked.clearRetainingCapacity();
