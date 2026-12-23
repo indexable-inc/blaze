@@ -102,7 +102,7 @@ fn Fixpoint(comptime Q: type) type {
         fn visit(s: *S, t: T, w: Way, above: usize) anyerror!void {
             const f = s.ts.flags(t);
             if (!f.has_param or w == .unused) return;
-            if (above == 128) return error.GapVarianceDepth;
+            if (above == ty.nesting_limit) return error.GapVarianceDepth;
             const depth = above + 1;
             switch (s.ts.get(t)) {
                 inline .param, .re_param, .ct_param => |p| s.mark(p.index, w),

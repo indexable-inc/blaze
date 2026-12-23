@@ -1,5 +1,9 @@
 //! Paths as text. What a person, a record or a generated source sees has `/` on every system.
 const std = @import("std");
+
+/// What a source file's name ends with. A `.rs` file is taken before a `.bl` file of the same name.
+pub const extensions = [_][]const u8{ ".rs", ".bl" };
+
 const path = std.fs.path;
 const A = std.mem.Allocator;
 const S = []const u8;

@@ -94,7 +94,7 @@ fn Walk(comptime Q: type) type {
         pub fn visit(w: *W, t: Term) anyerror!Term {
             const ts = w.q.types;
             if (w.leaked or (try w.seen[@intFromBool(w.opaques)].getOrPut(ts.allocator(), t)).found_existing) return t;
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             switch (ts.get(t)) {

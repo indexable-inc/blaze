@@ -17,7 +17,7 @@ const Coverage = enum { local, uncovered, foreign };
 /// `t` is resolved. An inference variable stands for any type a downstream
 /// crate could write, like a parameter of the impl. A projection without a value counts as `alias`.
 fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, alias: Coverage, depth: u32) Error!Coverage {
-    if (depth == 256) return q.gap(d, "orphan type depth");
+    if (depth == ty.nesting_limit) return q.gap(d, "orphan type depth");
     return switch (ts.get(t)) {
         .param => .uncovered,
         .infer => |v| if (v.kind == .general) .uncovered else .foreign,
