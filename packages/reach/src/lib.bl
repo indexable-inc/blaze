@@ -35,7 +35,7 @@
 #![expect(
     clippy::disallowed_types,
     reason = "how each of std's containers holds its contents is stated here once, for the \
-              names bstd replaces too: code that still holds one is walked the same way"
+              names our packages replace too: code that still holds one is walked the same way"
 )]
 
 extern crate alloc;
@@ -84,7 +84,7 @@ mod extended;
 unsafe impl<T: ?Sized> Acyclic for T {}
 
 /// A value that lets its holder reach something outside the program: the disk, the network,
-/// the clock. bstd's capabilities implement it; a type that wraps one implements it too.
+/// the clock. The runtime's capabilities implement it; a type that wraps one implements it too.
 pub trait Capability {}
 
 /// Is a capability reachable from the type, owned or borrowed?
@@ -227,13 +227,13 @@ unsafe impl<T: ?Sized, A: Allocator> Owns<Nothing> for rc::Weak<T, A> {}
 // SAFETY: as `rc::Weak`, of an `Arc`.
 unsafe impl<T: ?Sized, A: Allocator> Owns<Nothing> for sync::Weak<T, A> {}
 
-// How the containers only Rust's `std` has hold their type arguments, for `bstd::own`'s walk
+// How the containers only Rust's `std` has hold their type arguments, for `blaze_runtime::own`'s walk
 // (`lib.bl` states core's and alloc's, with the rule): the maps behind a pointer they alone
 // own, the locks and the once-cells in place, changeable through a shared reference.
 #[expect(
     clippy::disallowed_types,
     reason = "how each of std's containers holds its contents is stated once, for the names \
-              bstd replaces too: code that still holds one is walked the same way"
+              our packages replace too: code that still holds one is walked the same way"
 )]
 #[expect(unsafe_code, reason = "the trusted `Owns` assertions for std's own containers, with their SAFETY")]
 mod owns {

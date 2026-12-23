@@ -27,7 +27,7 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 ## Never
 
 - **Never special-case.** The compiler knows no library type, function or crate by name, and no rule has a list of exceptions for our own code. What ours can do, a user's can do in the same way. Test a language feature with a type that the test declares. If you need an exception, find the missing primitive and build it.
-- Never depend on crates.io, tests included. [Write or adopt](/packages/bstd/packages.md#write-or-adopt-never-depend).
+- Never depend on crates.io, tests included. [Write or adopt](/packages/AGENTS.md#write-or-adopt-never-depend).
 - Never use AWS. Never start Hypervisor.framework or `hvbox` on a Mac: the kernel panics.
 - Never run user code, build scripts or macros outside the sandbox. Ask before you widen or save a grant.
 - Never put secrets or private code in public output.

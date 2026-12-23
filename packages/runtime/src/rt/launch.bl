@@ -5,8 +5,8 @@
 //!
 //! **File descriptor 3**, read only when
 //! [`SPEC_MARK`] says the parent put the spec there; without it the start is ordinary, and only
-//! what fills itself (and `Io`) is filled. Marked, it must hold `bstd spec\n` and a spec, or
-//! `bstd manifest\n`, written by the parent and closed: anything else, or nothing within
+//! what fills itself (and `Io`) is filled. Marked, it must hold the runtime spec\n` and a spec, or
+//! the runtime manifest\n`, written by the parent and closed: anything else, or nothing within
 //! [`SPEC_WAIT`], is a refusal naming it, never a start without it. It is opened as `/dev/fd/3`
 //! (on Linux a link to `/proc/self/fd/3`), so no `unsafe` adopts a descriptor.
 

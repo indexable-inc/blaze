@@ -178,7 +178,7 @@ pub fn implements(id: TypeId, marker: TypeId) -> bool {
         return true;
     }
     // A function pointer is asked as `fn()`: under the pinned nightly the intrinsic found no
-    // impl of `bstd::flat::Address` for `fn(u32) -> u32` through its blanket
+    // impl of `blaze_flat::Address` for `fn(u32) -> u32` through its blanket
     // `impl<F: FnPtr> Address for F` (`tests::flat` saw the walk clear it), so a trait that
     // holds of every function pointer states it for `fn()` too, and is found there. Right for a
     // trait held of all function pointers or of none, which is the only kind the walk asks.

@@ -1,4 +1,4 @@
-//! The Mach thread calls bstd's sampler stops a worker with (D178), arm64 macOS, behind a safe
+//! The Mach thread calls the runtime's sampler stops a worker with (D178), arm64 macOS, behind a safe
 //! interface: [`enter`] on the worker's thread, [`sample`] on the sampler's. All calls are
 //! PUBLIC: declared in the SDK's `<mach/thread_act.h>`, `<mach/mach_port.h>`, `<pthread.h>`
 //! and `<mach-o/dyld.h>`; none is private.
@@ -250,7 +250,7 @@ mod tests {
     fn every_sample_symbol_exists() {
         for name in super::SAMPLE_SYMBOLS {
             let at = crate::macos::cold::lookup(name);
-            assert!(!at.is_null(), "{name:?}, which bstd's sampler stops workers with, is gone from this macOS");
+            assert!(!at.is_null(), "{name:?}, which the sampler stops workers with, is gone from this macOS");
         }
     }
 

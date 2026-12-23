@@ -88,7 +88,7 @@ warnings-as-errors = true
 std-allow-rust = [
     "blaze-alloc-count",
     # Stage-1 bootstrap compiler binary: thin std OS CLI over #![no_std] core (must not depend on blaze-runtime).
-    "blaze-bstd-convert",
+    "blaze-std-convert",
     "blaze-bytes",
     "blaze-check",
     "blaze-core",
@@ -112,7 +112,6 @@ std-allow-rust = [
     "blaze-sim",
     "blaze-solve",
     "blaze-sql",
-    "blaze-std",
     "blaze-trace",
     "blaze-url",
     "parser",
@@ -195,7 +194,7 @@ blaze-blake3.opt-level = 3 # every key's digest: its tests hash every length to 
 blaze-script.opt-level = 3
 memchr.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
-# test of the new front end resolves core, alloc, std and bstd first. Unoptimized that was about two minutes a
+# test of the new front end resolves core, alloc and std first. Unoptimized that was about two minutes a
 # run, each run under the one build lock (2026-11-16); these crates are run by those tests, not developed by
 # them. `cargo check` does no codegen, so only a test build of an edited one of these pays for it.
 blaze-lex.opt-level = 3
@@ -224,7 +223,6 @@ blaze-memchr.opt-level = 2
 blaze-format.opt-level = 2
 blaze-mem.opt-level = 2
 blaze-runtime.opt-level = 2
-blaze-std.opt-level = 2
 blaze-manifest.opt-level = 2
 # Launcher runtime and wire (keeps `on_signal` stack frames small on Linux AArch64's 16 KiB
 # SIGSTKSZ alternate stack), CAD mesh/field/math/sim (prevents `simplify_plants_are_caught`
@@ -330,7 +328,6 @@ cef-dll-sys = { path = "packages/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
 blaze-codemod = { path = "packages/codemod" }
-blaze-bstd-convert = { path = "packages/bstd-convert" }
 # Workspace 1 local crates + W1-only third-party crates (byte-sorted).
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
 blaze-actors = { path = "packages/actors" }
@@ -489,7 +486,7 @@ blaze-sort = { path = "packages/sort" }
 blaze-spin = { path = "packages/spin" }
 blaze-sql = { path = "packages/sql" }
 blaze-sse = { path = "packages/sse" }
-blaze-std = { path = "packages/bstd" }
+blaze-std-convert = { path = "packages/std-convert" }
 blaze-storage = { path = "packages/storage" }
 blaze-strx = { path = "packages/strx" }
 blaze-swiss = { path = "packages/swiss" }

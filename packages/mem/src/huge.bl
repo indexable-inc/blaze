@@ -62,7 +62,7 @@ static CHOSEN: Once<(Pages, Thp)> = once("huge page policy");
 /// The pages of a region that asks for huge pages in this process: what `BLAZE_HUGE_PAGES`
 /// names, checked against what the system has. An error names the variable, its value and
 /// what to do.
-// to remove: callers pass HostMemory (bstd move): blaze-core reads the variable and the
+// to remove: callers pass HostMemory (allocator move): blaze-core reads the variable and the
 // files at boot and calls `chosen_in`; this reads them here.
 pub fn chosen() -> Result<Pages, OsError> {
     if let Some(&(pages, _)) = CHOSEN.get() {
@@ -154,7 +154,7 @@ pub unsafe fn keep_base_pages(ptr: core::ptr::NonNull<u8>, bytes: usize) {
 }
 
 /// The pages `value` of `BLAZE_HUGE_PAGES` chooses on this system.
-// to remove: callers pass HostMemory (bstd move): this reads the host's files here.
+// to remove: callers pass HostMemory (allocator move): this reads the host's files here.
 #[cfg(all(test, not(blaze_check)))]
 #[cold]
 pub(crate) fn choose(value: Option<&[u8]>) -> Result<Pages, OsError> {

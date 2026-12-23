@@ -450,7 +450,7 @@ impl App {
         let rel = w.component::<InlineState>().id().0;
         for (key, loc, component) in fixed {
             let Ok(path) = harness_native_ui_inline::open_target(loc, None, "/", home) else { continue };
-            // AMBIENT: the file system read in place; bstd's `fs` grants a rooted `Dir` and the app holds none (see
+            // AMBIENT: the file system read in place; the runtime's `fs` grants a rooted `Dir` and the app holds none (see
             // the report: `App.fs`).
             let (state, tip) = match std::fs::metadata(&path) {
                 Ok(m) => (Some(if m.is_dir() { "folder" } else { "file" }), Said::new()),

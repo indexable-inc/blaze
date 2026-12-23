@@ -1,4 +1,4 @@
-//! Deterministic simulation tests (DST) with planted-bug controls for `bstd::block`'s
+//! Deterministic simulation tests (DST) with planted-bug controls for `blaze_block`'s
 //! TigerBeetle-style storage engine (`BlockIo`, `AlternatingSuperblock`, `RingWal`,
 //! `AppendSlab`, `SimBlockIo`, and `MappedFileIo`).
 //!

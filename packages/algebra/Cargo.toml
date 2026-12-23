@@ -1,6 +1,6 @@
 [package]
 name = "blaze-algebra"
-description = "Zero-dependency, no_std, sans-IO symbolic algebra, memoized DAG symbolic differentiation, bounded e-graph equality saturation, symbolic equation solving, and const-fn comptime expression graphs (bstd::algebra)"
+description = "Zero-dependency, no_std, sans-IO symbolic algebra, memoized DAG symbolic differentiation, bounded e-graph equality saturation, symbolic equation solving, and const-fn comptime expression graphs (blaze_algebra)"
 publish = false
 
 version.workspace = true

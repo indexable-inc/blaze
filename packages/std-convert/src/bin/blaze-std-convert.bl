@@ -1,4 +1,4 @@
-//! Thin CLI driver for `blaze-bstd-convert`.
+//! Thin CLI driver for `blaze-std-convert`.
 //!
 //! All analysis, decision planning, state-machine compilation, and AST/manifest rewriting happen
 //! in the pure sans-IO library crate; this binary only reads files, prompts stdin/stdout in `ask`
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
 use syntax::{AstNode, ast::{self, HasName}};
 
-use blaze_bstd_convert::{
+use blaze_std_convert::{
     Decisions, SmAllocMode, WorkspaceSnapshot, analyze_workspace, build_questions,
     MAX_SOURCE_BYTES, compile_file_functions_opts, convert_workspace, rust_source_issue,
     report::{
@@ -25,16 +25,16 @@ use blaze_bstd_convert::{
 };
 
 const USAGE: &str = "\
-blaze-bstd-convert: convert Rust workspaces from std + third-party crates onto Blaze packages & explicit sans-IO state machines
+blaze-std-convert: convert Rust workspaces from std + third-party crates onto Blaze packages & explicit sans-IO state machines
 
 USAGE:
-  blaze-bstd-convert analyze     <workspace-dir> [--json]
-  blaze-bstd-convert questions   <workspace-dir> [--out <decisions.json>] [--md]
-  blaze-bstd-convert ask         <workspace-dir> --out <decisions.json>
-  blaze-bstd-convert lift        <file.rs> [--fn <name>] [--plain-alloc]
-  blaze-bstd-convert convert     <workspace-dir> --out <dest-dir> [--decisions <decisions.json> | --defaults] [--crate <name>]...
-  blaze-bstd-convert no-std-core <crate-dir>... [--write]
-  blaze-bstd-convert verify      <converted-dir>
+  blaze-std-convert analyze     <workspace-dir> [--json]
+  blaze-std-convert questions   <workspace-dir> [--out <decisions.json>] [--md]
+  blaze-std-convert ask         <workspace-dir> --out <decisions.json>
+  blaze-std-convert lift        <file.rs> [--fn <name>] [--plain-alloc]
+  blaze-std-convert convert     <workspace-dir> --out <dest-dir> [--decisions <decisions.json> | --defaults] [--crate <name>]...
+  blaze-std-convert no-std-core <crate-dir>... [--write]
+  blaze-std-convert verify      <converted-dir>
 ";
 
 fn output(args: std::fmt::Arguments<'_>) -> Result<(), String> {
@@ -311,12 +311,12 @@ fn repeated_flag_values(args: &[String], flag: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn run_interactive_qa(questions: &[blaze_bstd_convert::Question]) -> Result<Decisions, String> {
+fn run_interactive_qa(questions: &[blaze_std_convert::Question]) -> Result<Decisions, String> {
     let stdin = io::stdin();
     let mut lines = stdin.lock();
     let mut answers = BTreeMap::new();
 
-    output_line(format_args!("Interactive `blaze-bstd-convert` Q&A ({} decisions). Press Enter for recommended.\n", questions.len()))?;
+    output_line(format_args!("Interactive `blaze-std-convert` Q&A ({} decisions). Press Enter for recommended.\n", questions.len()))?;
     for (idx, q) in questions.iter().enumerate() {
         output_line(format_args!("[{}/{}] {} ({})", idx + 1, questions.len(), q.id, q.category.as_str()))?;
         output_line(format_args!("  {}", q.prompt))?;
@@ -491,7 +491,7 @@ fn write_output_dir(
     out_dir: &Path,
     files: &BTreeMap<String, String>,
     only_crates: Option<&BTreeSet<String>>,
-    analysis: &blaze_bstd_convert::WorkspaceAnalysis,
+    analysis: &blaze_std_convert::WorkspaceAnalysis,
 ) -> Result<(), String> {
     // A nested virtual workspace ends the parent package's ownership too.
     let mut owners = BTreeMap::new();
@@ -607,7 +607,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
             }
             // Stage the edition with the library and publish it last. This mode
             // only targets core + alloc and must not add a runtime dependency.
-            let updated = rewrite_manifest(toml, &[], &[], false, None, &[], &[], None, alloc);
+            let updated = rewrite_manifest(toml, &[], &[], &BTreeMap::new(), None, alloc);
             require_modern_edition("Cargo.toml", &updated, alloc)?;
             if &updated != toml {
                 rewritten_files.insert("Cargo.toml".to_owned(), updated);
@@ -757,7 +757,7 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
                         &mut rs_error_samples
                     };
                     if samples.len() < 10 {
-                        let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
+                        let line = blaze_std_convert::analyze::line_of_offset(content, off);
                         let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
                         with alloc = alloc { samples.try_push(format!("{rel}:{line}: {detail} | `{snippet}`")) }
                             .map_err(|e| format!("record diagnostic for {rel}: {}", e.why))?;
@@ -786,7 +786,7 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
         }
     }
 
-    output_line(format_args!("# blaze-bstd-convert Verification Report\n"))?;
+    output_line(format_args!("# blaze-std-convert Verification Report\n"))?;
     output_line(format_args!("- **Cargo.toml files parsed cleanly**: {} / {toml_total} ({toml_errors} errors)", toml_total.saturating_sub(toml_errors)))?;
     output_line(format_args!("- **Rust `.rs` files parsed cleanly**: {} / {rs_total} ({rs_parse_errors} files with syntax errors)", rs_total.saturating_sub(rs_parse_errors)))?;
     output_line(format_args!("- **Generated `sans_io_machines.rs` files**: {sm_files} ({sm_parse_errors} parse errors, {sm_duplicate_names} duplicate machine names, {sm_bounded_unreachables} depth-limit hits)"))?;
