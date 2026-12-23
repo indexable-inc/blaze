@@ -165,6 +165,8 @@ fn split(queue: anytype, defs: *Definitions, starts: []const usize, edges: []con
         if (mask.* == 0) continue;
         const f = queue.ts.get(job.key).fn_def;
         if (!try defs.open(f.def)) continue;
+        // What a panic and an allocator do on their way counts for nobody.
+        if ((try declaration(queue.q, f.def, false)).seeds != 0) continue;
         if (all == null) all = try graph.settle(row.Row, a, starts, edges, local, row.cycle);
         if (all.?[i] & mask.* == 0) continue;
         const targets = try defs.givenTo(f.def, f.args) orelse {

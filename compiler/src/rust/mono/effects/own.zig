@@ -36,6 +36,8 @@ pub const Definitions = struct {
 
     /// Whether a caller chooses a type of `d`.
     pub fn open(s: *const Definitions, d: Def) !bool {
+        const kind = s.queue.q.kind(d);
+        if (kind != .fn_ and kind != .assoc_fn) return false;
         for (s.queue.ts.items(try s.queue.q.identity(d))) |arg| if (arg.sort == .ty) return true;
         return false;
     }

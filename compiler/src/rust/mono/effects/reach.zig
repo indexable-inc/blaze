@@ -545,8 +545,9 @@ const One = struct {
         if (seen.count() > most_promises) return o.lose();
         // Those above it.
         try o.promised(try q.predicates(tr), args, seen);
-        for (q.children(tr)) |m| switch (q.kind(m)) {
-            .assoc_fn => {
+        for (q.children(tr)) |m| {
+            const kind = q.kind(m);
+            if (kind == .assoc_fn) {
                 const all_args, const open = try o.anyOf(m, args);
                 if (try o.impossible(m, all_args)) continue;
                 var env = o.env;
@@ -558,16 +559,14 @@ const One = struct {
                 }
                 const item = try ts.make(.{ .fn_def = .{ .def = m, .args = all_args } });
                 try o.e.edges.append(o.e.a, @backingInt(try o.e.node(item, env)));
-            },
-            .assoc_type => {
+            } else if (kind == .assoc_type) {
                 const all_args, const open = try o.anyOf(m, args);
                 if (open) return o.lose();
                 const value = try o.instance(try ts.make(.{ .alias = .{ .kind = .projection, .def = m, .args = all_args } }), T.no_args);
                 try o.ended(value, .whole);
                 try o.promised(try q.itemBounds(m), all_args, seen);
-            },
-            else => {},
-        };
+            }
+        }
     }
 
     /// `args` of a trait, then parameters for what its item `m` adds, which nobody else has. And whether it adds a type or a value.
@@ -656,6 +655,7 @@ const One = struct {
             if (q.kind(f.def) == .fn_ and dispatch.linkage(q, f.def) != .external) return o.lose();
             o.own.bits |= said.seeds;
             o.own.trusted = said.trusted;
+            if (said.seeds != 0) return;
         } else if (said.seeds != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
             if (said.seeds & row.bit(.panic) != 0) o.own.rows.yes |= bit(.panics);
