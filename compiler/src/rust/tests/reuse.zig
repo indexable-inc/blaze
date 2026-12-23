@@ -14,6 +14,47 @@ fn read(_: A, _: S) !S {
     return text;
 }
 
+test "rust.reuse field obligations determine impl overlap" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = prelude ++
+        \\#[lang="blaze_field"] trait Member<Base> { type Value; }
+        \\trait Mark {} impl Mark for i32 {}
+        \\trait Pick {} struct Wrap<T>(T);
+        \\impl<T> Pick for Wrap<T> where for<K: Member<T>> K::Value: Mark {}
+        \\impl Pick for Wrap<Row> {}
+        \\struct Row { pub x: i32,
+    ;
+    const apart = try Run.in(a, .blaze, prefix ++ "pub y: bool }", &.{}, .flow);
+    try std.testing.expectEqual(0, apart.status);
+    const overlap = try Run.in(a, .blaze, prefix ++ "}", try apart.left(a, &.{}), .flow);
+    try std.testing.expect(std.mem.indexOf(u8, overlap.report, "E0119") != null);
+}
+
+test "rust.reuse adding a field invalidates a caller's finite proof" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
+        \\#[lang="blaze_field"] trait Member<Base> { type Value; }
+        \\trait Mark {} impl Mark for i32 {}
+        \\fn need<T>() where for<K: Member<T>> K::Value: Mark {}
+        \\fn call() { need::<Row>(); }
+        \\fn apart() {}
+        \\struct Row { pub ok: i32,
+    ;
+    const first = try Run.in(a, .blaze, prefix ++ "}", &.{}, .flow);
+    try std.testing.expectEqual(0, first.status);
+    const edited = prefix ++ "pub bad: bool }";
+    const again = try Run.in(a, .blaze, edited, try first.left(a, &.{}), .flow);
+    const fresh = try Run.in(a, .blaze, edited, null, .flow);
+    try std.testing.expectEqual(1, again.status);
+    try std.testing.expectEqualStrings(fresh.report, again.report);
+    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "call") != null);
+}
+
 const Run = struct {
     status: u8,
     total: usize,

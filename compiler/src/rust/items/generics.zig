@@ -504,7 +504,7 @@ fn Uses(comptime Q: type) type {
                 .param_type => |x| self.list(x.bounds, pos),
                 .param_const => |x| self.walk(x.ty, pos),
                 .where_bound => |x| {
-                    self.walk(x.ty, pos);
+                    self.walk(if (self.t.fieldBinder(x)) |field| field.container else x.ty, pos);
                     self.list(x.bounds, pos);
                 },
                 .where_outlives => |x| {

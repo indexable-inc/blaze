@@ -583,7 +583,6 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.waits.live -= 1;
         },
         .no => {
-            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (result.field) |field| return g.missingField(c, field, result);
             if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
                 const members = @import("../../types/members.zig");
                 const snap = c.table.snapshot();
@@ -592,6 +591,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
                 _ = try members.checkFields(s, g.pred, &failure);
                 if (failure) |f| return g.fieldFault(c, f);
             };
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (result.field) |field| return g.missingField(c, field, result);
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
             if (c.ts.tag(g.pred) != .is_projection) {
                 // An impl asks for another value than the one there is.
