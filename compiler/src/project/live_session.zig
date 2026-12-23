@@ -41,6 +41,7 @@ pub const Fault = struct {
 };
 
 pub const Ready = struct {
+    layout: driver.Layout,
     replay_audit: ?ReplayAudit = null,
     path: S,
     new_slots: []const Slot,
@@ -71,6 +72,7 @@ const State = struct {
 };
 
 pub const Session = struct {
+    heat: driver.Heat = .{},
     backing: A,
     io: std.Io,
     /// A private directory for this session. The caller removes it after host exit.
@@ -234,7 +236,8 @@ pub const Session = struct {
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io, s.cli);
             const retry_temporary = !transient[old] and src.result != null;
             const repairs: ?driver.Repairs = if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
-            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs);
+            var feedback = driver.Feedback{ .a = a, .heat = &s.heat };
+            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs, &feedback);
             if (errors.len != 0) {
                 if (retry_temporary and errors[0].temporary) {
                     transient[old] = true;
@@ -260,7 +263,7 @@ pub const Session = struct {
             results[old] = shown;
             s.pending = .{ .memory = memory, .results = results, .cells = cells, .inputs = inputs, .numbers = numbers, .transient = transient, .record = record };
             const audit = if (recording) ReplayAudit.of(&product, plan.entry) else null;
-            return .{ .ready = .{ .replay_audit = audit, .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
+            return .{ .ready = .{ .layout = feedback.layout, .replay_audit = audit, .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
         }
     }
 };
@@ -443,7 +446,7 @@ test "cell edition checks live templates, sample probes and embedded dependencie
         const probe: ?u32 = if (i == 2) 1 else null;
         const head = if (cli) try cliPrelude(a, .{ .path = &.{.{ .Item = 0 }} }, probe != null) else prelude;
         const src = try source.body(a, &.{ "1u32", if (probe != null) "" else "r1 + 1" }, head, &.{}, cli, &.{}, probe);
-        const faults = try driver.build(&base.lib, a, t.allocator, t.io, src.text, null, "", "", cli, null);
+        const faults = try driver.build(&base.lib, a, t.allocator, t.io, src.text, null, "", "", cli, null, null);
         for (faults) |fault| std.debug.print("{s}\n", .{fault.message});
         try t.expectEqual(0, faults.len);
     }

@@ -129,7 +129,11 @@ pub const Active = struct {
         const slots = try proposal.slotsFor(client.Slot, self.host.slots);
         const ms = seconds *| 1000;
         const reply = try self.host.run(proposal.path, slots, .{ .cpu_ms = ms, .wall_ms = ms, .output = 64 << 20 });
-        if (reply.status == .ok) self.compiler.commit();
+        if (reply.status == .ok) {
+            self.compiler.heat.record(proposal.layout, reply.samples);
+            self.compiler.commit();
+            if (reply.samples.len != 0) self.compiler.heat.save(self.compiler.io, Io.Dir.cwd()) catch {};
+        }
         if (reply.depth != self.compiler.depth) return error.HostFrame;
         return reply;
     }
