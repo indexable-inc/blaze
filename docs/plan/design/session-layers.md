@@ -23,7 +23,7 @@ call and the grant it needs.
 
 A layer uses only those before it in this table. A person's terminal is one more view. A session can have several readers, each with a view of its own.
 
-## Reading a value
+## A value is described, not printed
 
 Stream one JSON line per event in order. Test the compiler against samples written
 by the package. Derive a description field by field for structs and enums unless the
