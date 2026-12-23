@@ -71,3 +71,32 @@ Use a trait with no supertraits or trait parameters, borrowed receivers
 and named arguments. The wrapper must support every argument tuple and
 result. Calls outside this trait, including direct foreign calls, remain
 outside the recording. The method label includes the enclosing module path.
+
+## Waiting and cancellation
+
+The `block` effect includes calls that can give up the current worker. Blaze 2027
+checks a direct Rust async call against the output of the declared future.
+The compiler passes the future to the `wait_future` language item with its
+concrete input and output types. The hosted implementation currently requires
+the [tasks package](/packages/tasks/src/scope.bl). A Rust function returning
+a future as ordinary data keeps that return type.
+
+In a hosted scope, `all` returns results in spawn order. `first` cancels its
+siblings and waits for them to return. `wait` checks cancellation before each
+poll, including the poll after a wake. The stack stays on its original thread
+so values held across waits need not move. Outside a scope the calling thread
+parks. A foreign call promising an arbitrary T cannot manufacture a cancellation
+error. The current bridge waits for that call to finish. Use a fallible wait
+when an owner must be able to stop the operation.
+
+The scope asks `Order::choose` for a position in the ready queue before each
+normal dispatch. A recording can store the chosen spawn index. Playback finds
+its position among the ready indices. An invalid choice cancels the scope and
+drains it in FIFO order. The hosted driver takes the same controller through
+`Runtime::with_order` and reports schedule failures through `finish`. The separate
+runtime package's worker pool still makes its own decisions.
+
+To measure idle stacks, call `blaze_tasks::scope::idle_100k()` in a fresh
+process. The last job samples peak resident bytes after every preceding job
+suspended. A complete run returns 100000 cancelled waits and the reading.
+Compare against the same executable without starting the scope.

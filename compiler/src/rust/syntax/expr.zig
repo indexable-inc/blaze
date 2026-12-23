@@ -320,6 +320,7 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
             },
             .dot => {
                 _ = p.bump();
+                if (p.tag() == .kw_await) try p.rustWaiting("remove .await and call the waiting function directly");
                 if (p.eat(.kw_await)) {
                     lhs = try p.add(at, .{ .expr_await = .{ .value = lhs } });
                     continue;

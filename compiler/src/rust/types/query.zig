@@ -416,6 +416,7 @@ pub const LangItem = enum {
     iterator,
     future_trait,
     future_output,
+    wait_future,
     coroutine,
     coroutine_state,
     coroutine_yield,

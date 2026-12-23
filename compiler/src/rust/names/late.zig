@@ -323,6 +323,15 @@ pub const Walk = struct {
             }
         }
         var r = try w.c.resolvePath(w.owner, w.at, w.c.start(w.at), ns, first, true);
+        // Follow imports, including renames. A user's unrelated Pin is ordinary.
+        if (r.res == .def and w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n))) == .blaze2027) {
+            const home = w.c.home(r.res.def);
+            for (home.langItems()) |item| {
+                if (item.def != r.res.def or !std.mem.eql(u8, home.text(item.name), "pin")) continue;
+                try w.c.fault(w.at, .syntax, "keep pinning inside the Rust adapter and call its waiting function directly");
+                break;
+            }
+        }
         // A module shadows a primitive as a prefix, never as a bare type.
         if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.column(r.res.def, .kind) == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
