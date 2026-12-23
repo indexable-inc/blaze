@@ -3529,6 +3529,8 @@ test "rust.flow code must run once on both arms and before a loop or effect" {
         .{ null, "if yes { return check(); } check()" },
         .{ .code_once, "if yes { check() } else { false }" },
         .{ .code_once, "check(); check()" },
+        .{ .code_once, "let alias = check; alias()" },
+        .{ .code_once, "let delayed = move || check(); delayed()" },
         .{ .code_once, "loop { if check() { break true; } }" },
         .{ .code_effect, "while yes {} check()" },
         .{ .code_effect, "side(); check()" },
