@@ -20,28 +20,38 @@ slower, less safe or harder to use correctly.
 
 - When the foundation is wrong, replace it. Do not tune it.
 - Break any of our own interfaces to get a better one, and move every caller in the same change.
+- Own the stack from top to bottom. With agents, one team can hold and change all of its code, so
+  `pub` is no promise to strangers and a better design is reason enough to break it. The compiler
+  finds every caller, and an agent fixes them. The real boundary is what you cannot change in the
+  same commit: stored data, a network protocol, a foreign ABI, or Rust that others wrote.
 - Finish what you start. A new path is done when real commands use it and the old one is deleted.
 
 *Rules out:* compatibility layers for our own code, "temporary" second versions, and copying a
 design because rustc, LLVM or POSIX has it.
 
-## 2. Rust always works, and the blaze edition fixes Rust
+## 2. Rust always works, and Blaze is its own language
 
-- **Every Rust edition keeps its meaning.** If rustc accepts a crate, blaze must give it the same
-  behavior. A difference is a bug in blaze.
-- **New features are for everyone.** A crate on edition 2021 can use capabilities, refinements or
-  contracts, because their syntax was an error before and so cannot change old code.
-- **Breaking fixes go in the blaze edition.** Where Rust chose badly, that edition does the right
-  thing by default instead of warning about the wrong one.
+A crate's edition picks the language it is written in. There are two kinds, with opposite duties.
+
+- **A Rust edition is frozen.** On 2015, 2018, 2021 or 2024, if rustc accepts a crate, blaze must
+  give it the same behavior. A difference is a bug in blaze.
+- **A Blaze edition is the best language we know how to design.** It owes nothing to Rust's syntax,
+  defaults or habits. Keep what Rust got right because it is right, never because it is Rust's.
+  Valid Rust may be an error there, or mean something else.
+- **A Blaze edition is not frozen either.** When a better design turns up, change the edition and
+  move our code in the same commit. A new edition name is for code that we cannot move ourselves.
 - **The two mix freely.** Either kind of crate can depend on the other, with one type system
-  underneath.
+  underneath. That boundary is the one thing a Blaze edition must keep.
+- **Do not split a feature without a reason.** One that cannot change valid Rust may work in every
+  edition. One that is only good as a default, or needs syntax Rust has taken, belongs to Blaze.
 
-Traits are the clearest example. Rust allows one implementation of a trait for a type in the
-whole program. The blaze edition will let the surrounding code choose one, and Rust crates will
-accept the result without changes. See [editions and contextual traits](plan/design/contextual-traits.md).
+Borrowing is the clearest example. Rust makes the caller build a reference with `&` or `&mut`. A
+Blaze edition may let the signature say whether a function looks at a value, changes it or keeps
+it. A Rust crate still sees ordinary references. See [the edition](plan/design/edition.md) for
+what is planned and what is built.
 
-*Rules out:* a feature locked to the new edition only to promote it, and a change to old code's
-meaning because the new meaning is nicer.
+*Rules out:* "Rust does it this way" as a reason inside a Blaze edition, and a change to a Rust
+edition's meaning because the new meaning is nicer.
 
 ## 3. Write for a reader who can see only this function
 
@@ -50,6 +60,10 @@ the code. Do not judge it by the number of characters.
 
 - **A signature tells the truth.** If a function allocates, reads a file or checks the clock, it
   takes that power as an argument. If it can panic or block, its type says so.
+- **Write what you decide. Ask for the rest.** Source holds the author's choices. What the
+  compiler can work out, such as a type or an effect, may be left out, in a `pub` function
+  as in a private one. It must then be there to ask for: as an inlay hint in an editor, and as
+  the full signature from one command. Left out is fine. Unknowable is not.
 - **Types carry the facts.** Prefer `ByteLen` to `u64`, a named choice to a `bool`, and
   `usize is 1..` to a comment saying "never zero".
 - **Obligations cannot be forgotten.** A value that must be closed, committed or freed is an
@@ -58,7 +72,8 @@ the code. Do not judge it by the number of characters.
 - **Few features that combine.** Add a general one that removes several special cases. If a
   library can do it, leave the compiler alone.
 
-*Rules out:* ambient globals, silent defaults, and syntax whose only benefit is being shorter.
+*Rules out:* ambient globals, silent defaults, an inferred fact that no command can print, and
+shorter syntax that hides something the reader cannot ask for.
 
 ## 4. One standard library that people enjoy
 
