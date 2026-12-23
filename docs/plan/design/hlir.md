@@ -9,8 +9,6 @@ built: [packages/gpu-emit/src/gpu.rs]
 
 ## Today
 
-See `packages/gpu-emit/src/gpu.rs`.
-
 Replace the [token parser](../../../packages/gpu-macros/src/ir.rs) with
 direct lowering from the typed shader front end to
 [GPU AIR](../../../packages/gpu-emit/src/gpu.rs). Preserve loop bounds,

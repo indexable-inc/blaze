@@ -9,8 +9,6 @@ built: [compiler/src/rust/package/project.zig]
 
 ## Today
 
-See `compiler/src/rust/package/project.zig`.
-
 The [planner](../../../compiler/src/rust/package/project.zig) follows the first segment of paths and imports.
 General conditions, local shadowing and macro expansion can change which packages a program needs.
 Make discovery agree with resolution in all three cases. When a local module hides a package,

@@ -13,8 +13,6 @@ A field edit can remove a trait. Report every use that depended on it.
 
 ## Today
 
-See `compiler/src/rust/types/solve/given.zig`.
-
 The [solver](../../../compiler/src/rust/types/solve/given.zig) can name
 one failing field. Show the full path from the outer type to that field.
 Keep written derives until the compiler and patched library agree.

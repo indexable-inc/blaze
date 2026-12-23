@@ -9,8 +9,6 @@ built: [compiler/src/rust/tests/witness.zig]
 
 ## Today
 
-See `compiler/src/rust/tests/witness.zig`.
-
 Extend [named impls](../../../compiler/src/rust/tests/witness.zig) to
 container conversions, derived supertraits and impls that need a capability.
 

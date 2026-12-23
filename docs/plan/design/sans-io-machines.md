@@ -9,8 +9,6 @@ date: 2026-11-27
 
 ## Today
 
-See `packages/machine` and `packages/core/src/request.rs`.
-
 [Explicit machines](../../../packages/machine/src/lib.rs) can already issue
 [typed requests](../../../packages/core/src/request.rs). A blocking call in a workflow
 still hides when the task may yield. Give the native compiler a direct way to express

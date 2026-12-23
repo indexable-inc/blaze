@@ -9,8 +9,6 @@ date: 2026-12-03
 
 ## Today
 
-See `packages/silicon`.
-
 The [macOS drivers](../../../packages/silicon/src/lib.rs) rely on Apple frameworks.
 Emitting Apple's undocumented AIR would still require its compiler service to turn
 bitcode into GPU instructions. That service is absent on bare metal.

@@ -9,8 +9,6 @@ built: [packages/channel]
 
 ## Today
 
-See `packages/channel`.
-
 The [channel API](../../../packages/channel/README.md) needs a derive and
 automatic type discovery in cells. Verify the embedded packages and grants
 with a sender and a reader in separate sessions.

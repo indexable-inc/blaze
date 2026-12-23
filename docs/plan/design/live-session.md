@@ -9,8 +9,6 @@ built: [compiler/src/project/live_session.zig, compiler/src/project/live_host.zi
 
 ## Today
 
-See `compiler/src/project/live_session.zig` and `compiler/src/project/live_host.zig` and `compiler/src/cli/behavior.zig`.
-
 The [session](../../../compiler/src/project/live_session.zig) checks the whole
 function. Keep facts about types and loans across cells so that checking a new
 cell costs only its own work. Show checking, compilation, linking, loading and

@@ -9,8 +9,6 @@ built: [packages/c, packages/roots]
 
 ## Today
 
-See `packages/c` and `packages/roots`.
-
 The [declaration model](../../../packages/c/src/lib.rs) needs a front end.
 Keep Clang outside the compiler so that another front end can produce the
 same declarations and be compared on the same headers.

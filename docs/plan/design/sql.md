@@ -9,8 +9,6 @@ built: [packages/sql, packages/sqlite, packages/pg]
 
 ## Today
 
-See `packages/sql` and `packages/sqlite` and `packages/pg`.
-
 The [checker](../../../packages/sql/src/lib.rs) and drivers for
 [SQLite](../../../packages/sqlite) and [Postgres](../../../packages/pg)
 need a typed interface. Derive parameters and results with [types from

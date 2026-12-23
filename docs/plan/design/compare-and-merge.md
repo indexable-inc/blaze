@@ -9,8 +9,6 @@ built: [compiler/src/project/merge.zig]
 
 ## Today
 
-See `compiler/src/project/merge.zig`.
-
 The [file merge](../../../compiler/src/project/merge.zig) needs a project
 view. Keep source as text so people and tools can still edit it directly.
 

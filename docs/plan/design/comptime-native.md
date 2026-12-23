@@ -9,8 +9,6 @@ built: [packages/comptime]
 
 ## Today
 
-See `packages/comptime`.
-
 Route every native macro and build script request through the same
 [host protocol](../../../packages/comptime/src/lib.rs). A separate file or
 environment adapter could omit a failed lookup from the cache key.

@@ -9,8 +9,6 @@ built: [packages/bstd/src/own/shares/extended.rs]
 
 ## Today
 
-See `packages/bstd/src/own/shares/extended.rs`.
-
 [Fractional ownership](../../../packages/bstd/src/own/shares/extended.rs)
 needs the type of a join to carry `N + M`. A caller that splits and rejoins the
 same allocation should recover the original type without a runtime counter.

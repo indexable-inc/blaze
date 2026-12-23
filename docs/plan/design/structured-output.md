@@ -9,8 +9,6 @@ built: [packages/report]
 
 ## Today
 
-See `packages/report`.
-
 Connect [reports](../../../packages/report/src/lib.rs) to the session.
 Keep each failure as a queryable value with its facts, proposed fixes and
 causes. Let a caller ask for a rule's explanation or a package's last

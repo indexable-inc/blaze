@@ -9,8 +9,6 @@ built: [packages/bstd]
 
 ## Today
 
-See `packages/bstd`.
-
 A program that wants one module of [bstd](../../../packages/bstd/src) gets the names of all of them.
 Move each module to its own package so a path such as `yaml::parse` can select just that dependency.
 Repeating the dependency in a manifest would give the two lists a chance to disagree.

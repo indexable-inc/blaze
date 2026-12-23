@@ -9,8 +9,6 @@ built: [compiler/src/rust/flow/linear.zig]
 
 ## Today
 
-See `compiler/src/rust/flow/linear.zig`.
-
 The [flow check](../../../compiler/src/rust/flow/linear.zig) refuses captures that would
 leave a closure owing a value. The [remaining limits](../../../compiler/src/rust/extensions.md#limits-of-linearity-and-teardown)
 also cover async functions.

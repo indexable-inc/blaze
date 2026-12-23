@@ -9,8 +9,6 @@ date: 2026-11-02
 
 ## Today
 
-See `compiler/src/ir/opt/devirt.zig`.
-
 Extend [address resolution](../../../compiler/src/ir/opt/devirt.zig) with a proof across the whole executable.
 
 ## Collect possible targets

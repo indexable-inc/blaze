@@ -9,8 +9,6 @@ date: 2026-11-13
 
 ## Today
 
-See `compiler/src/rust/mono/effects/mod.zig`.
-
 Extend the [instance summary](../../../compiler/src/rust/mono/effects/mod.zig)
 with lock acquisitions and durable writes. A blocking call can stall an entire
 event loop. A sync on the path to a response makes every client wait for disk.

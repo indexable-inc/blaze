@@ -9,8 +9,6 @@ date: 2026-11-12
 
 ## Today
 
-See `compiler/src/rust/tests/effects_own.zig`.
-
 A positive list lets the reader see every possibility at once. An upper bound
 can go stale when a callee stops allocating or blocking. An exact declaration
 should report the stale word as well as a missing one.

@@ -9,8 +9,6 @@ built: [packages/core/src/claim_table.rs, packages/bstd/src/task/threads.rs]
 
 ## Today
 
-See `packages/core/src/claim_table.rs` and `packages/bstd/src/task/threads.rs`.
-
 The packages have [claims](../../../packages/core/src/claim_table.rs) and a
 [worker pool](../../../packages/bstd/src/task/threads.rs). The goal for the native
 compiler is one entry per item even when another worker holds a fact it needs.

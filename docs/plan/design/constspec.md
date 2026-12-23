@@ -9,8 +9,6 @@ built: [compiler/src/ir/opt/specialize.zig]
 
 ## Today
 
-See `compiler/src/ir/opt/specialize.zig`.
-
 The [specializer](../../../compiler/src/ir/opt/specialize.zig) keys copies
 by argument values. Share a copy across values when they decide exactly
 the same branches. For example, 5 and 6 both disprove `n == 0`. Fold the

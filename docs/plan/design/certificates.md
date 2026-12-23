@@ -9,8 +9,6 @@ built: [packages/cert]
 
 ## Today
 
-See `packages/cert`.
-
 Have the solver emit a [certificate](../../../packages/cert/src/lib.rs).
 Before repeating a search after an edit or accepting a fetched answer,
 check the recorded questions and replay the derivation against current

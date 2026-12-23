@@ -9,8 +9,6 @@ date: 2026-11-27
 
 ## Today
 
-See `compiler/src/rust/flow/teardown.zig`.
-
 Extend [contextual cleanup](../../../compiler/src/rust/flow/teardown.zig) to the
 [End trait](end-of-a-value.md). Derive the cleanup for tuples, structs and enums by
 reflection. Visit fields in declaration order, and only the active variant's payload.

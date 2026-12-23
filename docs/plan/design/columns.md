@@ -9,8 +9,6 @@ built: [packages/columns/src/enc, packages/format-core]
 
 ## Today
 
-See `packages/columns/src/enc` and `packages/format-core`.
-
 Add a column field to the [record format](../../../packages/format-core/src/lib.rs).
 Include the eight padding bytes in the field length. Open its integer or
 string view during deep validation so a verified record needs no second

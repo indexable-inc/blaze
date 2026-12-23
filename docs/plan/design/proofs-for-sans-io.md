@@ -9,8 +9,6 @@ built: [packages/core/lean]
 
 ## Today
 
-See `packages/core/lean`.
-
 The [lock and wait proofs](../../../packages/core/lean) use frozen definitions.
 Their agreement with current Rust remains open. Keep deterministic simulation
 tests even after proving the models. A driver or the compiler can break an

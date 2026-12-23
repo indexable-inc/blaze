@@ -9,8 +9,6 @@ built: [compiler/src/rust/items/bounds.zig, compiler/src/rust/items/generics.zig
 
 ## Today
 
-See `compiler/src/rust/items/bounds.zig` and `compiler/src/rust/items/generics.zig`.
-
 [Header bounds](../../../compiler/src/rust/items/bounds.zig) and
 [anonymous parameters](../../../compiler/src/rust/items/generics.zig)
 await [verification](../../../compiler/src/rust/tests/solve.zig).

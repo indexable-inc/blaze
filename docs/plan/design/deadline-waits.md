@@ -9,8 +9,6 @@ date: 2026-11-04
 
 ## Today
 
-See `packages/core/src/wait.rs`.
-
 A sampling signal can interrupt a wait more often than its relative timeout. Retrying
 the full timeout then leaves a worker asleep indefinitely. Keep the
 [absolute deadline](../../../packages/core/src/wait.rs) across every retry.

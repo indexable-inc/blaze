@@ -9,8 +9,6 @@ built: [compiler/src/project/bodies.zig]
 
 ## Today
 
-See `compiler/src/project/bodies.zig`.
-
 The [body store](../../../compiler/src/project/bodies.zig) shares checked bodies and graphs.
 Start with repeated builds of one root. Separate lock files often select different features
 or versions, so even related programs share few instances. Skip instances whose arguments

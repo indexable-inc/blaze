@@ -9,8 +9,6 @@ built: [packages/live, compiler/src/rust/mono/module.zig]
 
 ## Today
 
-See `packages/live` and `compiler/src/rust/mono/module.zig`.
-
 [Live](../../../packages/live/README.md) can replace code while the program owns
 the data. The [compiler](../../../compiler/src/rust/mono/module.zig) checks a
 module's whole image because an effect row alone cannot tell whether a pointer
