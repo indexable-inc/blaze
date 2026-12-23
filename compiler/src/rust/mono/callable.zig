@@ -146,7 +146,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             return error.GapClosureOwner;
         },
         .fn_ => {
-            if (q.langOf(f.def) != .drop_glue) return false;
+            if (q.langOf(f.def) != .drop_glue) return @import("splice.zig").again(queue, key);
             const args = ts.items(f.args);
             var b = try start(queue, key);
             _ = try b.local(.unit);

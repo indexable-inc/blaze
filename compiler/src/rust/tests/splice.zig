@@ -9,7 +9,7 @@ const header = mono.closure_fixture[0..std.mem.find(u8, mono.closure_fixture, "#
     \\impl Duplicable for f64 {}
     \\#[lang="drop"] trait Dispose {}
     \\#[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
-    \\#[lang="blaze_program"] pub trait Program { type Words; const TEXT: &'static str; }
+    \\pub trait Program { type Words; const TEXT: &'static str; }
     \\#[rustc_intrinsic] const fn blaze_code_of<F>() -> &'static str;
     \\#[rustc_intrinsic] fn blaze_code_run<F, P: Program, A, R>(f: &F, args: A) -> R;
     \\
@@ -101,8 +101,8 @@ test "rust.code splice charges panic, the closure and even unused words to the c
         \\    type Words = (W,);
         \\    const TEXT: &'static str = "(code 2 0 (int 1 i32))";
         \\}
-        \\fn use_plan<F,W>(f: &F, _: W) -> i32 { blaze_code_run::<F,Plan<W>,_,i32>(f, ()) }
-        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\fn use_plan<F,W>(f: &F, _: W) -> i32 / {panic, io, block} { blaze_code_run::<F,Plan<W>,_,i32>(f, ()) }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 / {panic, io, block} {
         \\    use_plan(&|| unsafe(ffi) { read() }, word)
         \\}
     ;

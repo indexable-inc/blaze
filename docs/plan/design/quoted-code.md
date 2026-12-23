@@ -49,13 +49,12 @@ literal. A fraction must come out whole; anything else is refused as an invalid 
 ```rust
 #[rustc_intrinsic]
 const fn blaze_code_of<F>() -> &'static str;
-#[lang = "blaze_program"]
 pub trait Program { type Words; const TEXT: &'static str; }
 #[rustc_intrinsic]
 fn blaze_code_run<F, P: Program, A, R>(f: &F, args: A) -> R;
 ```
 
-The crate declares the intrinsics by name in any edition. `blaze_code_of` returns the typed
+The crate declares the intrinsics by name in any edition. `Program` is the bound on `P`, whatever its name. `blaze_code_of` returns the typed
 body of this closure instance. Other types give a zero-parameter `opaque` with reason
 `"not a closure"` and all effects.
 

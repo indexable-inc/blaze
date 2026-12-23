@@ -1,6 +1,7 @@
 //! Build an ordinary closed function of (&F, A) from Program::TEXT.
 const std = @import("std");
 const Queue = @import("mod.zig").Queue;
+const reach = @import("effects/reach.zig");
 const quote = @import("quote.zig");
 const effect = @import("../effect.zig");
 const h = @import("../body/hir.zig");
@@ -228,6 +229,9 @@ const Builder = struct {
         if (!negative) return v;
         return b.node(pos, .{ .unary = .{ .op = .neg, .value = v.e } }, t, .builtin);
     }
+    fn of(queue: *Queue, g: []const ty.Arg) Builder {
+        return .{ .queue = queue, .ts = queue.ts, .f = g[0].term(), .args = g[2].term(), .r = .{ .text = "", .a = queue.scratch } };
+    }
     fn local(b: *Builder, pos: usize, i: u32, t: T) !Value {
         const l: h.Local = @fromBackingInt(i);
         var v = try b.node(pos, .{ .local = l }, t, .{ .local = l });
@@ -438,12 +442,9 @@ const Builder = struct {
         }
         return b.literal(pos, op);
     }
-    fn programText(b: *Builder, p: T) anyerror!Str {
+    fn programText(b: *Builder, def: ids.Def, p: T) anyerror!Str {
         const q = b.queue.q;
-        const tr = q.lang(.blaze_program) orelse return b.r.fail("missing blaze_program");
-        const d = for (q.children(tr)) |item| {
-            if (q.kind(item) == .assoc_const and eq(q.text(q.name(item)), "TEXT")) break item;
-        } else return b.r.fail("missing Program::TEXT");
+        const d = try reach.programItem(q, b.ts, def, .assoc_const, "TEXT") orelse return b.r.fail("missing Program::TEXT");
         const item_key: @FieldType(@FieldType(@import("../flow/graph.zig").Constant, "value"), "item") = .{ .def = d, .args = try b.ts.list(&.{.of(.ty, p)}) };
         try b.queue.evaluate(item_key);
         const value = b.queue.pool.items.get(item_key).?;
@@ -497,7 +498,7 @@ const Builder = struct {
     fn instance(b: *Builder, d: ids.Def, g: []const ty.Arg) anyerror!T {
         const p = g[1].term();
         const result = g[3].term();
-        b.r.text = try b.programText(p);
+        b.r.text = try b.programText(d, p);
         const q = b.queue.q;
         const text = try b.ts.make(.{ .ct_str = .{ .text = try q.symbol(b.r.text) } });
         const args = try b.ts.list(&.{ g[0], g[1], g[2], g[3], .of(.const_, text) });
@@ -506,12 +507,25 @@ const Builder = struct {
         const sig = try b.queue.fnShape((try q.signature(d)).sig, try b.ts.list(g));
         const params = sig.items(b.ts);
         if (params.len != 3 or params[0].term() != try b.reference(b.f) or params[1].term() != b.args or params[2].term() != result) return b.r.fail("invalid blaze_code_run signature");
-        const projection = try @import("effects/reach.zig").programWords(q, b.ts, p) orelse return b.r.fail("missing Program::Words");
+        const words = try reach.programItem(q, b.ts, d, .assoc_type, "Words") orelse return b.r.fail("missing Program::Words");
+        const projection = try b.ts.make(.{ .alias = .{ .kind = .projection, .def = words, .args = try b.ts.list(&.{g[1]}) } });
         b.words = try b.tuple(try b.queue.normalized(projection, T.no_args), 0);
         try b.generate(key, result, sig);
         return key;
     }
 };
+
+/// Makes the body of `key` again, where a record names it and nothing in this run has made it.
+pub fn again(queue: *Queue, key: T) anyerror!bool {
+    const f = queue.ts.get(key).fn_def;
+    const g = queue.ts.items(f.args);
+    if (g.len != 5) return false;
+    const rule = try @import("intrinsics.zig").find(queue.q, f.def) orelse return false;
+    if (rule != .code_run) return false;
+    var b: Builder = .of(queue, g[0..4]);
+    if (try b.instance(f.def, g[0..4]) != key) return error.InvalidIntrinsic;
+    return true;
+}
 
 pub fn run(queue: *Queue, owner: ids.Def, origin: h.Origin, callee: *T, depth: u32) anyerror!void {
     if (queue.q.reads) |r| r.touch(.faulty);
@@ -519,7 +533,7 @@ pub fn run(queue: *Queue, owner: ids.Def, origin: h.Origin, callee: *T, depth: u
     const g = queue.ts.items(f.args);
     if (g.len != 4) return error.InvalidIntrinsic;
     for (g) |arg| if (arg.sort != .ty) return error.InvalidIntrinsic;
-    var b: Builder = .{ .queue = queue, .ts = queue.ts, .f = g[0].term(), .args = g[2].term(), .r = .{ .text = "", .a = queue.scratch } };
+    var b: Builder = .of(queue, g);
     const key = b.instance(f.def, g) catch |err| {
         if (err == error.BadCode) return typed.badCode(queue, owner, origin, b.r.pos, b.r.why);
         return err;

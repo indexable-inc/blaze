@@ -448,7 +448,7 @@ const One = struct {
             else => return o.unknown(),
         }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
-        if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.args);
+        if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.def, f.args);
         const said = (try mono.declaration(q, f.def, false)).seeds;
         if (said != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
@@ -571,10 +571,21 @@ const One = struct {
 
         /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
         pub fn invoke(c: Calls, body: *const g.Body, op: g.Operand) !void {
-            const ts = c.one.e.ts;
-            const t = try g.operandType(ts, body.locals, body.projections, op);
-            if (ts.tag(t) == .fn_ptr and ts.field(ts.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
+            const all_types = c.ts();
+            const t = try g.operandType(all_types, body.locals, body.projections, op);
+            if (all_types.tag(t) == .fn_ptr and all_types.field(all_types.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
             try c.call(op);
+        }
+
+        pub fn ts(c: Calls) ty.Types {
+            return c.one.e.ts;
+        }
+        pub fn isNonNull(c: Calls, d: Def) bool {
+            return c.one.e.q.langOf(d) == .non_null;
+        }
+        /// A type of the body with what the caller put into it. Null where nobody can say.
+        pub fn whole(c: Calls, t: T) error{OutOfMemory}!?T {
+            return c.one.instance(t, c.args) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
         }
 
         /// The build holds a function to the type it becomes. To become a pointer has no effect.
@@ -627,7 +638,7 @@ const One = struct {
         o.unknown();
     }
 
-    fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
+    fn intrinsic(o: *One, rule: intrinsics.Rule, def: Def, args: T) !void {
         switch (rule) {
             .code_run => {
                 // Even calls eliminated by the library count toward the caller's contract.
@@ -636,7 +647,8 @@ const One = struct {
                 const given = ts.items(args);
                 if ((given.len != 4 and given.len != 5) or given[0].sort != .ty or given[1].sort != .ty) return o.unknown();
                 try o.callableEdge(given[0].term());
-                const projection = try programWords(o.e.q, ts, given[1].term()) orelse return o.unknown();
+                const words_item = try programItem(o.e.q, ts, def, .assoc_type, "Words") orelse return o.unknown();
+                const projection = try ts.make(.{ .alias = .{ .kind = .projection, .def = words_item, .args = try ts.list(&.{given[1]}) } });
                 const words = ts.get(try o.instance(projection, T.no_args));
                 if (words != .tuple) return o.unknown();
                 for (ts.items(words.tuple.elems)) |word| try o.callableEdge(word.term());
@@ -665,11 +677,14 @@ const One = struct {
     }
 };
 
-pub fn programWords(q: *Database.Worker, ts: ty.Types, program: T) !?T {
-    const tr = q.lang(.blaze_program) orelse return null;
-    for (q.children(tr)) |item| {
-        if (q.kind(item) != .assoc_type or !std.mem.eql(u8, q.text(q.name(item)), "Words")) continue;
-        return try ts.make(.{ .alias = .{ .kind = .projection, .def = item, .args = try ts.list(&.{.of(.ty, program)}) } });
+/// An item of the trait that `def`, a `blaze_code_run`, asks of its second type parameter.
+pub fn programItem(q: anytype, ts: ty.Types, def: Def, kind: @import("../../names/defs.zig").Kind, name: []const u8) !?Def {
+    const params = ts.items(try q.identity(def));
+    if (params.len < 2) return null;
+    for (try q.predicates(def)) |pred| {
+        const p = ts.get(pred);
+        if (p != .is_trait or ts.items(p.is_trait.args)[0].term() != params[1].term()) continue;
+        for (q.children(p.is_trait.trait)) |item| if (q.kind(item) == kind and std.mem.eql(u8, q.text(q.name(item)), name)) return item;
     }
     return null;
 }

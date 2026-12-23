@@ -3,7 +3,6 @@ use crate::code::{self, Code, Kind, LIMIT, NONE, eq};
 use crate::query::{Checks, Source};
 use core::marker::PhantomData;
 
-#[lang = "blaze_program"]
 pub trait Program {
     type Words;
     const TEXT: &'static str;

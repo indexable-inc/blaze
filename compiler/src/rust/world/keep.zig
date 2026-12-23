@@ -163,7 +163,6 @@ pub const Keep = struct {
     }
 };
 
-
 fn moved(comptime V: type) bool {
     return V == Item or V == Node or V == Def or V == Term;
 }

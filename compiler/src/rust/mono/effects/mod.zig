@@ -10,20 +10,21 @@ const Sink = struct {
     a: std.mem.Allocator,
     ids: *const code.calls.Instances,
     intrinsics: *const code.calls.intrinsics.Table,
-    ts: @import("../../types/ty.zig").Types,
+    types: @import("../../types/ty.zig").Types,
     drops: *const ends.Table,
+    non_null: ?Def,
     edges: std.ArrayList(u32) = .empty,
     // Taking an address constrains its target without making it a call edge.
     pure: std.ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
     fn of(queue: anytype) Sink {
-        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(queue.jobs.items.len) };
+        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, queue: anytype, i: usize) !void {
         const work = queue.workOf(i);
         const job_key = queue.jobs.items[i].key;
-        const f = self.ts.get(job_key).fn_def;
+        const f = self.types.get(job_key).fn_def;
         if (!f.def.isMade() and queue.made.contains(job_key) and queue.q.kind(f.def) == .fn_) {
             if (try @import("../intrinsics.zig").find(queue.q, f.def)) |rule| {
                 // F and unused words need not have jobs. Keep their effects even on a record hit.
@@ -38,6 +39,15 @@ const Sink = struct {
             try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
         }
     }
+    pub fn ts(self: *const Sink) @import("../../types/ty.zig").Types {
+        return self.types;
+    }
+    pub fn isNonNull(self: *const Sink, d: Def) bool {
+        return self.non_null == d;
+    }
+    pub fn whole(_: *const Sink, t: @import("../../types/ty.zig").Ty) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
+        return t;
+    }
     pub fn seed(self: *Sink, e: row.Effect) void {
         self.bits |= row.bit(e);
     }
@@ -45,17 +55,17 @@ const Sink = struct {
         self.bits = row.all;
     }
     pub fn drop(self: *Sink, b: *const g.Body, d: @FieldType(g.Terminator, "drop")) !void {
-        switch (try ends.resolve(self.drops, try g.placeType(self.ts, b.locals, b.projections, d.place), d)) {
+        switch (try ends.resolve(self.drops, try g.placeType(self.types, b.locals, b.projections, d.place), d)) {
             .trivial => {},
             .item => |t| try self.call(.{ .constant = .{ .ty = t, .value = .zero_sized } }),
         }
     }
     fn purePointer(self: *Sink, t: @import("../../types/ty.zig").Ty) bool {
-        return self.ts.tag(t) == .fn_ptr and self.ts.field(self.ts.field(t, .fn_ptr, .sig), .sig, .flags).pure;
+        return self.types.tag(t) == .fn_ptr and self.types.field(self.types.field(t, .fn_ptr, .sig), .sig, .flags).pure;
     }
     pub fn reify(self: *Sink, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) !void {
         if (!self.purePointer(c.ty)) return;
-        const key = try g.operandType(self.ts, b.locals, b.projections, c.value);
+        const key = try g.operandType(self.types, b.locals, b.projections, c.value);
         try self.requirePure(key);
     }
     fn requirePure(self: *Sink, key: @import("../../types/ty.zig").Ty) !void {
@@ -63,7 +73,7 @@ const Sink = struct {
         try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
     pub fn invoke(self: *Sink, b: *const g.Body, op: g.Operand) !void {
-        if (self.purePointer(try g.operandType(self.ts, b.locals, b.projections, op))) return;
+        if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
         try self.call(op);
     }
     pub fn call(self: *Sink, op: g.Operand) !void {
@@ -88,6 +98,9 @@ const Sink = struct {
 /// What the declaration of a function says, the same for each of its instances.
 const Declaration = struct { allowed: row.Row, trusted: row.Row, seeds: row.Row = 0 };
 pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
+    // A function of the C library behind an intrinsic, such as `memcmp` for `compare_bytes`, has no row of its own.
+    if (foreign) if (try @import("../intrinsics.zig").find(q, d)) |rule| if (rule == .symbol)
+        if (@import("symbols.zig").of(rule.symbol)) |known| return .{ .allowed = symbolRow(known), .trusted = 0 };
     const contract = try items.contract(q, d, foreign);
     var out: Declaration = .{ .allowed = contract.allowed, .trusted = contract.trusted };
     if (q.langOf(d)) |lang| switch (lang) {
@@ -106,6 +119,11 @@ pub fn own(queue: anytype, i: usize, pure_constants: []const @import("../../type
     try sink.body(queue, i);
     for (pure_constants) |key| try sink.requirePure(key);
     return .{ .edges = sink.edges.items, .pure = sink.pure.items, .bits = sink.bits };
+}
+
+fn symbolRow(known: @import("symbols.zig").Known) row.Row {
+    const said = @import("reach.zig").Signature.from(.{ .yes = known.yes.bits.mask, .perhaps = known.perhaps.bits.mask }, 0);
+    return if (said.unknown) row.all else said.bits;
 }
 
 pub fn check(queue: anytype) !void {
@@ -168,7 +186,7 @@ pub fn check(queue: anytype) !void {
         queue.out.at = d;
         starts[i] = sink.edges.items.len;
         names[i] = queue.q.text(queue.q.name(d));
-        allowed[i] = try items.declared(queue.q, d, true);
+        allowed[i] = (try declaration(queue.q, d, true)).allowed;
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;
