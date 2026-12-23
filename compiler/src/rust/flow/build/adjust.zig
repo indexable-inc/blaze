@@ -89,15 +89,7 @@ fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin)
     const dest = try s.temp(output, o);
     const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     try s.operands.append(s.a, try s.read(receiver, input));
-    const next = try s.block();
-    s.finish(.{ .call = .{
-        .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } },
-        .args = .{ .start = at, .len = 1 },
-        .dest = dest,
-        .target = next,
-        .unwind = s.unwind(s.active.items.len),
-    } }, o);
-    s.start(next);
+    try s.invoke(.{ .constant = .{ .ty = callee, .value = .zero_sized } }, .{ .start = at, .len = 1 }, dest, o);
     return s.project(dest, .deref);
 }
 
@@ -145,9 +137,7 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
                 const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
                 const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                 try s.operands.append(s.a, try s.read(t, p));
-                const next = try s.block();
-                s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = dst, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
-                s.start(next);
+                try s.invoke(.{ .constant = .{ .ty = ft, .value = .zero_sized } }, .{ .start = at, .len = 1 }, dst, o);
             },
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,

@@ -849,9 +849,14 @@ const Builder = struct {
         const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
         // A return diverges after the call to from_output completes.
         const diverges = s.t.expr_ty[i] == T.never and s.h.exprs[i] != .return_ and !s.facts.projected.contains(item.def);
-        const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
+        const callee: g.Operand = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } };
+        try s.invoke(callee, args, if (diverges) null else d, s.h.expr_origins[i]);
+    }
+    pub fn invoke(s: *Builder, callee: g.Operand, args: g.Range, result_place: ?P, o: O) !void {
+        // A diverging call never reaches the code that coerces its result.
+        const dest = result_place orelse try s.temp(T.never, o);
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (result_place == null) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(next);
     }
     /// `e` names a place that holds a `t`.
@@ -1094,11 +1099,7 @@ const Builder = struct {
                     },
                     else => try nominal.indirect(s, v.callee, v.args, r, o),
                 };
-                // The coerced type belongs to the code after the call, which never runs.
-                const dest = if (t == T.never) try s.temp(t, o) else d;
-                const next = try s.block();
-                s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
-                s.start(next);
+                try s.invoke(callee, args, if (t == T.never) null else d, o);
             },
             .array, .tuple => |v| {
                 if (t == T.unit) return s.assign(d, .{ .use = unit }, o);
@@ -1232,9 +1233,7 @@ const Builder = struct {
                     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                     try s.operands.appendSlice(s.a, &.{ try s.integer(.prim(.u32), step.variant), try s.integer(.prim(.u32), step.field) });
                     const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = try s.ts.list(&.{.of(.ty, step.ty)}) } });
-                    const next = try s.block();
-                    s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = own, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
-                    s.start(next);
+                    try s.invoke(.{ .constant = .{ .ty = ft, .value = .zero_sized } }, .{ .start = at, .len = 2 }, own, o);
                     if (n != 0) try s.assign(d, .{ .binary = .{ .op = .add, .lhs = .{ .copy = d }, .rhs = .{ .copy = own } } }, o);
                 }
             },
