@@ -248,3 +248,23 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
         } else try result;
     }
 }
+
+test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
+    const graph = @import("../mono/effects/graph.zig");
+    const effect = @import("../effect.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const starts = [_]usize{ 0, 1, 3, 3, 4, 4 };
+    const edges = [_]u32{ 1, 0, 2, 4 };
+    var local = [_]effect.Row{ 0, 0, effect.bit(.alloc), 0, effect.bit(.io) };
+    const first = try graph.settle(effect.Row, a, &starts, &edges, &local, effect.cycle);
+    var old: [5]?graph.Previous = undefined;
+    for (&old, first, local) |*x, r, l| x.* = .{ .row = r, .recursive = l & effect.cycle };
+    old[2] = null;
+    local = .{ 0, 0, effect.bit(.panic), 0, effect.bit(.io) };
+    var fresh = local;
+    const result = try graph.solve(effect.Row, a, &starts, &edges, &local, effect.cycle, null, &old);
+    try std.testing.expectEqualSlices(effect.Row, try graph.settle(effect.Row, a, &starts, &edges, &fresh, effect.cycle), result);
+    for (old, 0..) |x, i| try std.testing.expectEqual(i >= 3, x != null);
+}
