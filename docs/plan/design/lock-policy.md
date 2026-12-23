@@ -179,7 +179,7 @@ its first argument when that is a string literal. A constructor that forwards a 
 (bstd's `Lock::new`, `Once`, `Flight`, `Chan`, `Swap`, `RankedLock`) carries the attribute
 once, at its own body, and its callers then need none for that type.
 
-The ratchet (`scripts/src/bin/ambient/sansio.rs`): a column `locks_constructed` per crate, the count of
+The design tracks `locks_constructed` per crate, the count of
 those calls in shipped code by the same rule as the lint, and `locks_without_reason` beside it.
 `locks_constructed` may only fall; `locks_without_reason` falls to 0 and is then held there.
 
