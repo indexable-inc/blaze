@@ -137,7 +137,7 @@ impl Plan {
         }
         h.barrier |= barrier;
         h.path |= p.path && p.stage != ROW;
-        if self.original || (p.stage != ENTRY && p.effects & !ALLOC != 0) {
+        if self.original || (p.stage == ROW && p.effects & !ALLOC != 0) {
             h.prune = false
         }
         self.parts[self.count] = p;
@@ -349,7 +349,7 @@ mod tests {
         assert!(
             LATE.text().contains(r#"(call 0 "larger" (panic) (arg 2) (capture 0 8 ref "u64"))"#)
         );
-        assert!(P.history.path && !P.history.prune);
+        assert!(P.history.path && P.history.prune);
     }
 
     #[test]

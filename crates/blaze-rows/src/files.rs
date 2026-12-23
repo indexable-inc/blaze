@@ -223,7 +223,7 @@ impl<D: Disk> Source for Files<D> {
                         // Ties lose to earlier rows. Never skip an observable check.
                         let lost =
                             tests.can_prune() && cutoff.get().is_some_and(|last| size <= last);
-                        if !lost && tests.sized(&entry, &path, size) {
+                        if tests.sized(&entry, &path, size) && !lost {
                             if !early {
                                 path = make_path()?;
                             }

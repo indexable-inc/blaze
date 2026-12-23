@@ -254,3 +254,37 @@ impl<K: Ord, R> PartialEq for Ranked<K, R> {
 }
 
 impl<K: Ord, R> Eq for Ranked<K, R> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::{Disk, Entry, Files, Size};
+    use std::path::Path;
+
+    struct Listing;
+
+    impl Disk for Listing {
+        type Handle = u64;
+        fn list(&self, _: &Path) -> Result<Vec<Entry<u64>>, Error> {
+            Ok([3, 4, 5]
+                .into_iter()
+                .map(|handle| Entry { name: handle.to_string(), handle, is_dir: false })
+                .collect())
+        }
+        fn stat(&self, entry: &Entry<u64>) -> Result<u64, Error> {
+            Ok(entry.handle)
+        }
+    }
+
+    #[test]
+    fn file_scan_does_not_emit_losing_rows_or_late_ties() {
+        let mut emitted = Vec::new();
+        Files::new(Listing, "src", false)
+            .scan(&All(None), &Cell::new(Some(Size(4))), |row| {
+                emitted.push(row.name);
+                true
+            })
+            .unwrap();
+        assert_eq!(emitted, ["5"]);
+    }
+}
