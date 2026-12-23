@@ -50,8 +50,8 @@ test "rust.code a loop over a walk runs its body where the walk yields" {
         .{ "fn f()->i32{let mut s=0; for x in up(3) {for y in up(3) {s=s*10+x*y;}} s}", 1224 },
         // Several yields, with a small body that is there for each and a large one that is there once.
         .{ "fn f()->i32{let mut s=0; for x in three(5) {s=s*10+x;} s}", 5129 },
-        .{ "fn f()->i32{let mut s=0; let mut t=0; for x in three(5) {" ++ times(40, "t=t+x; if t>40 {t=t-3;} ") ++ "s=s*10+x;} s}", 5129 },
-        .{ "fn f()->i32{let mut s=0; let mut t=0; for x in three(5) {" ++ times(40, "t=t+x; if t>40 {t=t-3;} ") ++ "if x==2 {break;} s=s*10+x;} s}", 51 },
+        .{ "fn f()->i32{let mut s=0; let mut t=0; for x in three(5) {" ++ comptime times(40, "t=t+x; if t>40 {t=t-3;} ") ++ "s=s*10+x;} s}", 5129 },
+        .{ "fn f()->i32{let mut s=0; let mut t=0; for x in three(5) {" ++ comptime times(40, "t=t+x; if t>40 {t=t-3;} ") ++ "if x==2 {break;} s=s*10+x;} s}", 51 },
         // The walk is made before the loop, in one of two ways, or by a function that hides what it is.
         .{ "fn g(c:bool)->i32{let w=if c {up(3)} else {up(4)}; let mut s=0; for x in w {s=s*10+x;} s} fn f()->i32{g(true)*1000+g(false)}", 12123 },
         .{ "fn some(n:i32)->impl Iterator<Item=i32>{odd(up(n))} fn f()->i32{let mut s=0; for x in some(6) {s=s*10+x;} s}", 135 },
@@ -122,7 +122,7 @@ test "rust.code nothing asks for the next value in a loop over a walk" {
         "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in Plus(Above(up(n),3),1) {s=s+x;} s} fn f()->i32{sum(6)}",
         "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in Above(Plus(up(n),1),3) {s=s+x;} s} fn f()->i32{sum(6)}",
         "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in three(n) {if x==9 {break;} s=s+x;} s} fn f()->i32{sum(6)}",
-        "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in three(n) {" ++ times(40, "s=s+x; if s>40 {s=s-3;} ") ++ "} s} fn f()->i32{sum(6)}",
+        "#[inline(never)] fn sum(n:i32)->i32{let mut s=0; for x in three(n) {" ++ comptime times(40, "s=s+x; if s>40 {s=s-3;} ") ++ "} s} fn f()->i32{sum(6)}",
     };
     for (rows) |src| {
         errdefer std.debug.print("{s}\n", .{src});
