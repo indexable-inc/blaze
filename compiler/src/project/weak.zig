@@ -187,11 +187,15 @@ fn mirror(a: A, io: Io, root: S, scratch: S) !S {
     const workspace = try graph.workspaceDir(a, &cache, root);
     var folders: std.ArrayList(S) = .empty;
     try folders.append(a, root);
+    // The files elsewhere in the workspace that the packages name.
+    var named: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true })) |u| {
+        if (u.package.checksum == null) try folders.append(a, u.package.dir);
+        for (try @import("../rust/host/foreseen.zig").files(a, io, u)) |file| try named.put(a, file, {});
+    }
     // A project resolves names among all of its packages, so it is whole or none.
     if (try @import("../rust/package/project.zig").packagesIn(a, &cache, workspace)) |members| {
         for (members) |m| try folders.append(a, m.dir);
-    } else for (try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true })) |u| {
-        if (u.package.checksum == null) try folders.append(a, u.package.dir);
     }
     std.mem.sort(S, folders.items, {}, struct {
         fn less(_: void, x: S, y: S) bool {
@@ -203,6 +207,7 @@ fn mirror(a: A, io: Io, root: S, scratch: S) !S {
         for (folders.items[0..i]) |outer| if (std.mem.eql(u8, outer, dir) or below(outer, dir) != null) continue :next;
         try copy(a, io, dir, try std.fs.path.join(a, &.{ scratch, dir }));
     }
+    for (named.keys()) |file| try Io.Dir.copyFileAbsolute(file, try std.fs.path.join(a, &.{ scratch, file }), io, .{ .make_path = true });
     const dest = try std.fs.path.join(a, &.{ scratch, workspace });
     try cwd().createDirPath(io, dest);
     for ([_]S{ "Cargo.toml", "Cargo.lock", "project.bl", "blaze.lock" }) |name| {
@@ -338,8 +343,10 @@ test "rust.check weak lists what no test notices, and stops a change that never 
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(t.io, "src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\n" });
+    for ([_]S{ "app/src", "assets" }) |path| try tmp.dir.createDirPath(t.io, path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['app']\nresolver='2'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "assets/a.txt", .data = "text" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\n" });
     const source =
         \\pub fn small(x: i32) -> bool { x < 2 }
         \\pub fn spare() -> bool { true } // false
@@ -350,9 +357,10 @@ test "rust.check weak lists what no test notices, and stops a change that never 
         \\    #[test] fn edge() { assert!(!super::small(2)); }
         \\    #[test] fn ends() { assert_eq!(super::down(3), 0); }
         \\}
+        \\pub const TEXT: &str = include_str!("../../assets/a.txt");
     ;
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = source });
-    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = source });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     var session: commands.Persistent = try .init(t.io);
     defer session.deinit();
     try session.loadTestLibrary(dir);
@@ -366,5 +374,5 @@ test "rust.check weak lists what no test notices, and stops a change that never 
     try t.expect(std.mem.endsWith(u8, out.written(), "src/lib.rs:2: `true` became `false`: no test fails\n" ++
         "src/lib.rs:3: `1` became `0`: not known, the tests took more than ten times as long and were stopped\n" ++
         "6 changes: 4 noticed, 1 unnoticed, 1 stopped, 0 did not compile. 0 more places were not tried\n"));
-    try t.expectEqualStrings(source, try tmp.dir.readFileAlloc(t.io, "src/lib.rs", a, .limited(4096)));
+    try t.expectEqualStrings(source, try tmp.dir.readFileAlloc(t.io, "app/src/lib.rs", a, .limited(4096)));
 }
