@@ -8,17 +8,17 @@ type Kind = syntax::SyntaxKind;
 type Node = syntax::SyntaxNode;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    Parse,
-    Range,
-    Ambiguous,
-    Scratch,
+pub type Error {
+    Parse |
+    Range |
+    Ambiguous |
+    Scratch
 }
 
-pub struct File<'a> {
+pub type File<'a>(
     source: &'a str,
     root: Node,
-}
+)
 
 pub fn read(source: &str, extensions: syntax::Extensions) -> Result<File<'_>, Error> {
     let parsed = syntax::SourceFile::parse_shared_with(source, syntax::Edition::CURRENT, extensions);
@@ -28,19 +28,19 @@ pub fn read(source: &str, extensions: syntax::Extensions) -> Result<File<'_>, Er
     Ok(File { source, root: parsed.syntax_node() })
 }
 
-pub struct Definition<'a> {
+pub type Definition<'a>(
     pub kind: Kind,
     pub name: &'a str,
     pub gap: &'a str,
     pub text: &'a str,
     source: &'a str,
     members: Option<Node>,
-}
+)
 
-pub struct Scope<'a, 'm> {
+pub type Scope<'a, 'm>(
     pub items: own::Vec<Definition<'a>, own::Alloc<'m>>,
     pub tail: &'a str,
-}
+)
 
 fn span<'a>(source: &'a str, node: &Node) -> Result<&'a str, Error> {
     let range = node.text_range();
@@ -101,11 +101,11 @@ fn split<'a, 'm>(source: &'a str, root: &Node) -> Result<Scope<'a, 'm>, Error>
 /// Positions are local to the two scopes. An insertion shifts positions
 /// without necessarily changing the relative order of surviving definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Change {
+pub type Change(
     pub before: Option<usize>,
     pub after: Option<usize>,
     pub edited: bool,
-}
+)
 
 fn locate(items: &[Definition<'_>], key: &Definition<'_>) -> Result<Option<usize>, Error> {
     let mut found = None;
@@ -134,7 +134,7 @@ pub fn compare(old: &[Definition<'_>], new: &[Definition<'_>], mut emit: impl Fn
         let after = locate(new, item)?;
         let edited = match after {
             None => true,
-            Some(j) => item.text != new[j].text || item.gap != new[j].gap,
+            Some(j) => new.get(j).is_none_or(|next| item.text != next.text || item.gap != next.gap),
         };
         if edited || after != Some(i) {
             emit(Change { before: Some(i), after, edited });

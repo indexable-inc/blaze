@@ -1,16 +1,16 @@
 #[derive(Clone, PartialEq)]
-pub struct Key {
+pub type Key(
     code: Option<String>,
     message: String,
     context: String,
     file: Option<String>,
-}
+)
 
-pub struct Report {
+pub type Report(
     pub retained: Vec<Key>,
     pub added: Vec<Key>,
     pub lines: Vec<String>,
-}
+)
 
 fn context(text: &str, at: &blaze_session::Place) -> String {
     let Some(before) = text.get(..at.start as usize) else { return String::new() };

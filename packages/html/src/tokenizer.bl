@@ -6,26 +6,26 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// One raw attribute slice parsed from a start tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RawAttr<'src> {
+pub type RawAttr<'src>(
     pub name: &'src str,
     pub value: &'src str,
-}
+)
 
 /// One HTML token emitted by [`Tokenizer`].
 #[derive(Debug, PartialEq, Eq)]
 #[blaze::linear]
-pub enum Token<'src> {
-    StartTag {
+pub type Token<'src> {
+    StartTag(
         name: &'src str,
         attrs: Vec<RawAttr<'src>>,
         self_closing: bool,
-    },
-    EndTag {
+    ) |
+    EndTag(
         name: &'src str,
-    },
-    Text(&'src str),
-    Comment(&'src str),
-    Doctype(&'src str),
+    ) |
+    Text(&'src str) |
+    Comment(&'src str) |
+    Doctype(&'src str)
 }
 
 impl<'a> DropWith<Alloc<'a>> for Token<'_> {
@@ -37,11 +37,11 @@ impl<'a> DropWith<Alloc<'a>> for Token<'_> {
 }
 
 /// Incremental, zero-recursion HTML5 tokenizer over a borrowed `&'src str`.
-pub struct Tokenizer<'src> {
+pub type Tokenizer<'src>(
     src: &'src str,
     pos: usize,
     raw_text_end: Option<&'static str>,
-}
+)
 
 impl<'src> Tokenizer<'src> {
     /// Create a tokenizer over `src`.

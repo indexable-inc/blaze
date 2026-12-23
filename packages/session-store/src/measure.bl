@@ -3,18 +3,18 @@
 //! together, outside the transactions. Disk and checkout costs are separate.
 
 #[derive(Clone, Copy)]
-pub struct Sample {
+pub type Sample(
     pub ns: u64,
     pub bytes: usize,
-}
+)
 
-pub struct Report {
+pub type Report(
     pub extra_agent: Sample,
     pub branches: Sample,
     pub edits: Sample,
     pub land: Sample,
     pub conflicts: usize,
-}
+)
 
 impl Sample {
     fn since(self, start: Self) -> Result<Self,super::Error> {

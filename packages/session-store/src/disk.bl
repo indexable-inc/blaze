@@ -4,9 +4,9 @@ type Id = code_store::Id;
 type Digest = code_store::Digest;
 
 #[derive(Debug)]
-pub enum Error {
-    Disk(store::Error),
-    Rejected,
+pub type Error {
+    Disk(store::Error) |
+    Rejected
 }
 
 impl super::Branch<'_> {

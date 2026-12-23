@@ -176,11 +176,11 @@ fn each_concurrent_history_has_a_serial_witness() {
 }
 
 #[derive(Clone, Copy)]
-struct Disk<'a> {
+type Disk<'a>(
     root: Option<crate::recovery::Root<Table>>,
     rows: [crate::fixtures::Slot<'a>; 2],
     arena: own::Arena<'a>,
-}
+)
 
 impl<'a> Disk<'a> {
     fn write(mut self, main: &Name<'a>, limit: usize) -> Result<(), ()> {
@@ -241,7 +241,7 @@ fn stop_at_each_write_and_between_delivery_and_ack() {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Register(Option<converge::Latest<u8>>);
+type Register(Option<converge::Latest<u8>>)
 
 impl crate::State for Register {
     type Key = ();
@@ -301,7 +301,7 @@ fn nested_branches_reuse_unchanged_answers() {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Item { id: u64, package: Option<u16> }
+type Item(id: u64, package: Option<u16>)
 
 type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool>;
 

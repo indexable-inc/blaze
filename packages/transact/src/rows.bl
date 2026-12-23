@@ -4,18 +4,18 @@
 
 type Project<R,K,V> = pure fn(&R) -> (K, Option<V>);
 #[derive(Clone, Copy)]
-pub struct Rows<'a, R, K, V, I, A> {
+pub type Rows<'a, R, K, V, I, A>(
     base: &'a [R],
     project: Project<R,K,V>,
     edits: crate::Map<'a,K,Option<V>>,
     types: core::marker::PhantomData<(I,A)>,
-}
+)
 
 #[derive(Clone, Copy, Debug)]
-pub enum Refusal<K> {
-    Allocation(own::AllocFailure),
-    Missing(K),
-    Taken(K),
+pub type Refusal<K> {
+    Allocation(own::AllocFailure) |
+    Missing(K) |
+    Taken(K)
 }
 
 impl<'a, R, K: Ord + Copy, V: Copy, I, A> Rows<'a,R,K,V,I,A> {
