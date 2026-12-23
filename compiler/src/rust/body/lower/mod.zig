@@ -20,7 +20,6 @@ pub const Error = A.Error || error{
     MissingBody,
     LazyBody,
     CoroutineFunction,
-    VariadicParameter,
     BodyDepth,
     BodyTooLarge,
     UnresolvedPath,
@@ -63,12 +62,11 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
             if (x.flags.is_gen) return error.CoroutineFunction;
-            if (x.flags.variadic) return error.VariadicParameter;
             const nodes = try b.active(x.params);
             params = try a.alloc(P, nodes.len);
             for (nodes, params) |param, *dest| {
                 dest.* = switch (tr.get(param)) {
-                    .param => |p| try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, true),
+                    .param => |p| if (p.pat.unwrap()) |pat| try b.pat(pat, true) else if (p.ty == .none and x.flags.variadic) try b.pushPat(param, .wild) else return error.UnknownParameter,
                     .param_self => |p| try b.bindSelf(param, p.by_ref == .no and p.mutability == .mut),
                     else => return error.UnknownParameter,
                 };

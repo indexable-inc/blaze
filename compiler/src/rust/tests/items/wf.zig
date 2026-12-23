@@ -22,6 +22,10 @@ fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     }
 }
 
+test "rust.items a variadic definition requires a C calling convention" {
+    try table(&.{.{ "unsafe extern \"Rust\" fn f(x:i32, mut rest:...) {}", "E0045" }});
+}
+
 test "rust.items a trait whose bound on an associated type needs the trait itself has no end" {
     // The query of the trait itself says E0391 for it, as rustc does.
     try table(&.{.{ "trait Up{type T;} trait Down:Up<T:Down>{}", "E0275" }});

@@ -63,6 +63,7 @@ pub const Rule = union(enum) {
     unreachable_,
     abort,
     caller_location,
+    va_arg,
     barrier: @import("../../ir/ssa/mod.zig").Barrier.Kind,
     /// Another operation of one processor.
     vendor,
@@ -170,6 +171,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "abort_immediate", .abort },
     .{ @import("../flow/questions.zig").chooser, .select_eval },
     .{ "caller_location", .caller_location },
+    // Core implements va_copy by duplicating VaList and va_end as a no-op.
+    .{ "va_arg", .va_arg },
     .{ "const_allocate", Rule{ .heap = .allocate } },
     .{ "const_deallocate", Rule{ .heap = .deallocate } },
     .{ "const_make_global", Rule{ .heap = .make_global } },
@@ -313,6 +316,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_o
         },
         .vector => |v| return if (try vectors.native(queue, v, key, caller)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
+        .va_arg => .va_arg,
         .catch_panic => if (queue.panic == .unwind) blk: {
             try queue.personality(0);
             break :blk .catch_panic;
@@ -510,7 +514,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name, .code_of => 0,
             .skip => args.len,
@@ -520,7 +524,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
