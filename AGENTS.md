@@ -12,7 +12,7 @@ Ask before you search: `blaze know <path|words>` for facts, `dev docs WORD...` f
 - Put everything else in a shared layer. **bstd** holds known algorithms, tuned and verified, under names a model would guess. The **language** says what, not how, and keeps facts (ownership, bounds) for the optimizer. The **optimizer** turns plain composition into expert code.
 - Design language, bstd and optimizer as one. The idiomatic form must be the form that the optimizer compiles best. A new feature or call says which fact it hands to the optimizer or which freedom it leaves (order, layout, evaluation), has a test on the emitted code, and costs nothing over the hand-written version. Never add a second, uglier spelling that is faster: teach the optimizer the normal one.
 - Judge a change by two numbers: tokens, and distance from the best known version of the same work on the same input. Lower one without raising the other.
-- Look for the primitive behind a request. Before you add a feature, name three unrelated things that it replaces; if you find one, look for the more general form. If bstd needs what a user's library cannot do, or a ban needs an exception, [a primitive is missing](docs/philosophy.md#3-write-for-a-reader-who-can-see-only-this-function): add that, not the exception.
+- Look for the primitive behind a request. Before you add a feature, name three unrelated things that it replaces. If you find one, look for the more general form.
 - When a program is too long or too slow, do not patch it. Fix the missing call, lost fact or missing rewrite once, and keep the short program as the test.
 
 ## Audience
@@ -29,6 +29,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 ## Never
 
+- **Never special-case.** The compiler does not know a library type, function or crate by name (`String`, `Vec`, `Result`, bstd), and no rule, ban or check has a list of exceptions for our own code. What ours can do, a user's can do in the same way, through an attribute, a trait or a general rule. Test each language feature with a type that the test declares. If it works only for ours, it is not done. If you need an exception, stop: [find the missing primitive](docs/philosophy.md#3-write-for-a-reader-who-can-see-only-this-function) and build that. Where you meet an old special case, replace it or report it.
 - Never use AWS.
 - Never start Hypervisor.framework or `hvbox` on a Mac. The kernel panics.
 - Never run user code, build scripts or macros outside the sandbox.
