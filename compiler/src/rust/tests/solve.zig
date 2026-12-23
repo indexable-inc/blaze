@@ -2917,6 +2917,7 @@ test "rust.names found names consider std and direct dependencies together" {
         try std.testing.expectEqual(@as(usize, @intFromBool(case.missing or case.paths.len != 0)), root.faults().len);
         try std.testing.expectEqual(case.searched, root.discovery.?.index != null);
         for (case.paths) |path| try std.testing.expect(std.mem.indexOf(u8, root.faults()[0].text, path) != null);
+    }
 }
 
 test "rust.names the writer's edition and resolved crate decide which macros may run" {
