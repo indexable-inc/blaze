@@ -1,7 +1,7 @@
 # A program is functions that anyone can call
 
-Not built. The parts that exist: grants as parameters of `main` ([grant.rs](../../packages/bstd/src/grant.rs)),
-samples of any value ([session](../../packages/session/session-layers.md)).
+Not built. The parts that exist: grants as parameters of `main` ([grant.rs](/packages/runtime/src/grant.rs)),
+samples of any value ([session](/packages/session/session-layers.md)).
 
 ```blaze
 data Cleaned { files: u64, bytes: u64 }

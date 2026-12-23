@@ -10,8 +10,8 @@ a partial last line after a crash. Close stdin to drain outstanding requests.
 {"Cell":{"by":"alice","source":"1 + 1"}}
 ```
 
-See the [requests](../../session/samples/requests.jsonl) and
-[events](../../session/samples/events.jsonl). To share the stream, start
+See the [requests](/packages/session/samples/requests.jsonl) and
+[events](/packages/session/samples/events.jsonl). To share the stream, start
 `blaze session --session demo`. While it runs, `blaze session --session demo --attach`
 reads the same events from the beginning and follows new ones. The reader cannot
 send cells. The writer stores events under `~/.blaze/session` until normal exit.

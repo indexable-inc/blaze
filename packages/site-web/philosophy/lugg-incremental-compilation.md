@@ -17,6 +17,6 @@ value, a function body. It records what each unit read, and stops when a recompu
 the same. Changed functions are written over the old ones in the output file. A change to a real
 editor took 37 to 70 milliseconds. The author says the language was adjusted to make this easier.
 
-Blaze also [tracks reads](../../../compiler/src/rust/reuse.zig) and stops when a recomputed
+Blaze also [tracks reads](/compiler/src/rust/reuse.zig) and stops when a recomputed
 fact is unchanged. A missing read can leave a wrong answer in the cache, so the
-[reuse tests](../../../compiler/src/rust/tests/reuse.zig) compare an incremental check with a fresh one.
+[reuse tests](/compiler/src/rust/tests/reuse.zig) compare an incremental check with a fresh one.

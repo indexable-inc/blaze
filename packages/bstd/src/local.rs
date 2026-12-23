@@ -1,11 +1,11 @@
-//! Local connections (packages/bstd/std.md, "The rest of the set", `Local`): pipes and
+//! Local connections (packages/runtime/std.md, "The rest of the set", `Local`): pipes and
 //! local sockets between tasks and processes.
 //!
 //! - [`pair`] makes a connected pair in memory, a [`Pair`] of two [`End`]s: what one writes
 //!   the other reads, in order and once, through a bounded buffer each way. It needs no
 //!   capability: it reaches nothing outside its own two values.
 //! - [`Local`] is the capability to the named local sockets beneath one directory: made from a
-//!   [`Dir`] ([`Local::beneath`]), narrowed to one socket's path by [`Local::only`], which
+//!   [`crate::fs::Dir`] ([`Local::beneath`]), narrowed to one socket's path by [`Local::only`], which
 //!   never widens. Its connections and listeners are [`crate::net`]'s, over blaze-core's Unix
 //!   socket effects, so it has a real provider wherever sockets do.
 //!
@@ -24,16 +24,14 @@ use core::{fmt, num::NonZero};
 
 use blaze_core::lock::Lock;
 
+use blaze_runtime::unfinished::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Stopped,
     cx::Cx,
-    fs::{Dir, ReadOnly, Rights},
     mem::Bytes,
-    narrow::Allowed,
-    net::{self, Addr, Conn, Listener, Net, NetError, NetKind, NetOp},
-    path::Path,
-    unfinished::Unfinished,
 };
+
+pub use blaze_runtime::net::local::{Local, SOCKET_PATH_MOST};
 
 /// What a call on an [`End`] was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +95,8 @@ struct Link {
 #[blaze::linear]
 #[must_use = "an end of a local pair is finished with finish(cx)"]
 pub struct End {
+    #[cfg(test)]
+    pub(crate) drops: bool,
     half: Half,
     unfinished: Unfinished,
 }
@@ -159,10 +159,14 @@ pub fn pair(name: &'static str, capacity: NonZero<usize>) -> Pair {
     // alloc: once per pair, what its two ends share.
     let link = Arc::new(Link { name, forth: pipe("bstd.local.forth"), back: pipe("bstd.local.back") });
     let first = End {
+        #[cfg(test)]
+        drops: false,
         half: Half { link: Arc::clone(&link), first: true, open: true },
         unfinished: Unfinished::new("local::End", "finish(cx)"),
     };
     let second = End {
+        #[cfg(test)]
+        drops: false,
         half: Half { link, first: false, open: true },
         unfinished: Unfinished::new("local::End", "finish(cx)"),
     };
@@ -184,12 +188,14 @@ impl End {
     pub fn write_all(&self, cx: &Cx, bytes: &[u8]) -> Result<(), LocalError> {
         let name = self.half.link.name;
         let refuse = |kind, moved| LocalError { op: LocalOp::Write, pair: name, kind, moved };
-        let io = cx.io();
-        cx.stopped_by(io.now()).map_err(|stopped| refuse(LocalKind::Stopped(stopped), 0))?;
+        cx.bound().check().map_err(|stopped| refuse(LocalKind::Stopped(stopped), 0))?;
         let cx = cx.span("bstd::local write_all: room in the pipe");
-        let drops = cx.plant() == Plant::LocalDropsChunk;
+        #[cfg(test)]
+        let drops = self.drops;
+        #[cfg(not(test))]
+        let drops = false;
         let mut moved = 0;
-        let waited = cx.wait_for(io, || {
+        let waited = cx.wait_for(None, || {
             let mut pipe = self.half.out().lock();
             if pipe.reader_gone {
                 return Some(Err(LocalKind::Closed));
@@ -216,15 +222,14 @@ impl End {
     pub fn read(&self, cx: &Cx, most: usize, into: &mut Bytes<'_>) -> Result<usize, LocalError> {
         let name = self.half.link.name;
         let refuse = |stopped| LocalError { op: LocalOp::Read, pair: name, kind: LocalKind::Stopped(stopped), moved: 0 };
-        let io = cx.io();
-        cx.stopped_by(io.now()).map_err(refuse)?;
+        cx.bound().check().map_err(refuse)?;
         if most == 0 {
             return Ok(0);
         }
         // Room is made before the pipe's lock is taken: nothing allocates under it.
         into.try_reserve(most).map_err(refuse)?;
         let cx = cx.span("bstd::local read: bytes in the pipe");
-        let waited = cx.wait_for(io, || {
+        let waited = cx.wait_for(None, || {
             let mut pipe = self.half.inward().lock();
             let take = most.min(pipe.bytes.len());
             if take == 0 {
@@ -260,80 +265,5 @@ impl fmt::Debug for End {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let which = if self.half.first { "first" } else { "second" };
         write!(f, "End({which} of {})", self.half.link.name)
-    }
-}
-
-/// The most bytes a local socket's absolute path may hold, its NUL counted: the size of
-/// `sockaddr_un.sun_path` (104 on macOS, 108 on Linux). A path longer cannot be bound or
-/// connected to; a caller that knows its root's text checks a socket's path against this before
-/// either, and says so as its own typed error naming the path (blaze-cli journal_ask.rs
-/// `SocketFits`), rather than reading it from a driver's string.
-#[cfg(target_os = "macos")]
-pub const SOCKET_PATH_MOST: usize = 104;
-/// See the macOS item: Linux's `sun_path` is 108 bytes.
-#[cfg(not(target_os = "macos"))]
-pub const SOCKET_PATH_MOST: usize = 108;
-
-// The constant is the system's: blaze-sys' `sockaddr_un` is the one the driver binds through.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const _: () = assert!(SOCKET_PATH_MOST == blaze_sys::posix::net::sockaddr_un::ZERO.sun_path.len());
-
-/// The named local sockets beneath one directory: from [`Local::beneath`].
-#[derive(Clone)]
-pub struct Local {
-    dir: Dir<ReadOnly>,
-    /// Whether it may make a socket (its directory was writable): else it only connects.
-    listens: bool,
-    allowed: Allowed<Path>,
-}
-
-impl Local {
-    /// The sockets beneath `dir`: connecting to them, and listening on them where `dir` is
-    /// writable (a listen makes the socket's file).
-    pub fn beneath<#[blaze::linear] P: Rights>(dir: &Dir<P>) -> Local {
-        Local { dir: dir.read_only(), listens: P::WRITE, allowed: Allowed::Any }
-    }
-
-    /// Only the socket at `path`, if this reaches it already.
-    pub fn only(&self, path: &Path) -> Local {
-        // clone: authority held, narrowed: refcounts.
-        Local { dir: self.dir.clone(), listens: self.listens, allowed: self.allowed.one(path, self.dir.io().plant()) }
-    }
-
-    /// Connects only, to the sockets this reaches.
-    pub fn connect_only(&self) -> Local {
-        // clone: authority held, narrowed: refcounts.
-        Local { dir: self.dir.clone(), listens: false, allowed: self.allowed.clone() }
-    }
-
-    /// The socket at `path` as an address, and the network that reaches only it.
-    fn socket(&self, path: &Path) -> (Addr, Net) {
-        (Addr::Unix(self.dir.path_beneath(path)), Net::new(self.dir.io().clone()))
-    }
-
-    /// A connection to the socket at `path`: finished with [`Conn::finish`].
-    #[track_caller]
-    pub fn connect(&self, cx: &Cx, path: &Path) -> Result<Conn, NetError> {
-        let (addr, net) = self.socket(path);
-        if !self.allowed.allows(path) {
-            return Err(net::error(NetOp::Connect, &addr, NetKind::NotAllowed));
-        }
-        net.connect(cx, &addr)
-    }
-
-    /// Listens on the socket at `path`, making it: finished with [`Listener::close`].
-    #[track_caller]
-    pub fn listen(&self, cx: &Cx, path: &Path) -> Result<Listener, NetError> {
-        let (addr, net) = self.socket(path);
-        if !self.listens || !self.allowed.allows(path) {
-            return Err(net::error(NetOp::Listen, &addr, NetKind::NotAllowed));
-        }
-        net.listen(cx, &addr)
-    }
-}
-
-impl fmt::Debug for Local {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Local(beneath {}, listens: {}, {:?})", self.dir.name(), self.listens, self.allowed)
     }
 }

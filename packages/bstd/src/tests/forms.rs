@@ -9,7 +9,6 @@
 
 use super::{root, world};
 use crate::{
-    Plant,
     cx::Cx,
     io::Io,
     mem::{Alloc, Erased, Frame},
@@ -44,7 +43,7 @@ unsafe impl SoaRow for Point {
 
 /// A simulated world and its root context, whose frame the forms are made in.
 fn task() -> (Io, Cx) {
-    let io = world(1, Plant::None);
+    let io = world(1);
     let cx = root(&io);
     (io, cx)
 }

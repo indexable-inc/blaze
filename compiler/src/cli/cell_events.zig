@@ -51,7 +51,7 @@ pub const Batch = struct {
         try b.add(.{ .Value = .{ .name = try std.fmt.allocPrint(b.a, "r{d}", .{b.id}), .ty = try b.a.dupe(u8, ty), .sample = sample } });
     }
 
-    fn output(b: *Batch, stream: e.Stream, bytes: S) !void {
+    pub fn output(b: *Batch, stream: e.Stream, bytes: S) !void {
         var at: usize = 0;
         while (at < bytes.len) {
             const end = @min(at + 16384, bytes.len);

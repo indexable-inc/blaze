@@ -17,7 +17,7 @@ treats tools as inputs with a hash and isolates each step. This buys caching, pa
 builds that can be repeated. The page lists the usual leaks: timestamps, system compilers, and steps
 that write into the source tree.
 
-Blaze [confines build scripts and macros](../../../compiler/src/project/scripts.zig).
+Blaze [confines build scripts and macros](/compiler/src/project/scripts.zig).
 Inside the compiler the unit of work can be smaller than a build step. Blaze
-[records what a query read](../../../compiler/src/rust/reuse.zig) so an edit need only
+[records what a query read](/compiler/src/rust/reuse.zig) so an edit need only
 invalidate answers that depend on it.

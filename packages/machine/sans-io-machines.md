@@ -3,7 +3,7 @@
 ## Today
 
 [Explicit machines](src/lib.rs) can already issue
-[typed requests](../core/src/request.rs). A blocking call in a workflow
+[typed requests](/packages/core/src/request.rs). A blocking call in a workflow
 still hides when the task may yield. Give the native compiler a direct way to express
 the same transitions.
 

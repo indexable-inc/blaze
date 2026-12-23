@@ -17,7 +17,7 @@ yet. Every loop and queue has a bound, recursion is forbidden, memory is taken o
 a function has at least two assertions on average. There are no dependencies and no debt left for
 later.
 
-Blaze gives [bounds an owner](../../mem/bounds-have-parents.md) and works out a floor
+Blaze gives [bounds an owner](/packages/mem/bounds-have-parents.md) and works out a floor
 before measuring.
 
 An assertion finds the bug at run time. Blaze ranks it below a type or a contract. It does not fix

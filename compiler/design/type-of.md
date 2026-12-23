@@ -1,6 +1,6 @@
 # `type_of!`: a type from a const value
 
-A [query](../../packages/sql/sql.md) needs a parameter type and a row type computed from the
+A [query](/packages/sql/sql.md) needs a parameter type and a row type computed from the
 schema and the statement. Let any constant expression describe a type.
 
 ## The form

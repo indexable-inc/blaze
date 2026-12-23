@@ -4,7 +4,7 @@
 
 See `compiler/src/project/recheck.zig`.
 
-[Individually tried fixes](../site-web/guides/repl.md#preview-and-write-fixes) can interfere.
+[Individually tried fixes](/packages/site-web/guides/repl.md#preview-and-write-fixes) can interfere.
 Check their combination before writing. Keep a plan as a value so an agent
 can inspect it, combine it with another or hand it on.
 

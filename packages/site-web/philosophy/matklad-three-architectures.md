@@ -18,7 +18,7 @@ needs the third because macros and crate-wide name resolution leave nothing smal
 skip.
 
 Blaze takes the skipping first: outlines are parsed for every crate and a body only when something
-needs it ([front end](../../../compiler/src/rust/README.md)).
+needs it ([front end](/compiler/src/rust/README.md)).
 
-The [reuse check](../../../compiler/src/rust/reuse.zig) tracks what each query read. If a body edit
+The [reuse check](/compiler/src/rust/reuse.zig) tracks what each query read. If a body edit
 leaves its signature unchanged, callers that read only the signature can keep their answers.

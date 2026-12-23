@@ -62,7 +62,7 @@ zig build test
   does not run them outside one, unless you opt out by a documented setting. The sandbox bounds what user code of a build can read and
   write; it has not been reviewed as a security boundary against hostile code. Tests and the
   programs `blaze run` starts are your code run as you: plain `blaze test` runs them outside
-  any sandbox, as cargo does. See the [host implementation](../compiler/src/rust/host/README.md).
+  any sandbox, as cargo does. See the [host implementation](/compiler/src/rust/host/README.md).
 - **The daemon's socket is for one user.** It lives in a directory that must be owned by
   you with mode 0700, the socket is 0600, and a connection from another user is refused
   before its request is read. `blaze serve --http ADDR` listens on TCP only with a bearer
@@ -76,4 +76,4 @@ zig build test
   the lock file, and the toolchain and the pinned LLVM against the sha256 blaze pins.
 - **blaze refuses what its checks find, and they are not all of rustc's.** Its borrow checker
   refuses the errors it finds, which is not yet every error rustc gives, so a program rustc
-  rejects may build. See [borrow checking](../compiler/src/rust/flow/mod.zig).
+  rejects may build. See [borrow checking](/compiler/src/rust/flow/mod.zig).

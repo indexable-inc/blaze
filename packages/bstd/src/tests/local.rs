@@ -14,9 +14,9 @@ use std::{collections::VecDeque, num::NonZero, time::Duration};
 
 use blaze_sim::{Config, Tape};
 
-use super::{check, control, root, world};
+use super::{Plant, check, control, root, world};
 use crate::{
-    Cx, Plant, Stopped,
+    Cx, Stopped,
     io::Io,
     local::{End, LocalKind, Pair, pair},
 };
@@ -138,11 +138,13 @@ fn drained(cx: &Cx, end: &End, pipe: &VecDeque<u8>) -> Result<(), String> {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let io = world(plan.seed, plant);
+    let io = world(plan.seed);
     let cx = root(&io);
     let (mut forth, mut back) = (VecDeque::new(), VecDeque::new());
     // The ends are linear: the acts borrow them, then each is finished whatever they found.
-    let Pair { first, second } = pair("test", plan.capacity);
+    let Pair { mut first, mut second } = pair("test", plan.capacity);
+    first.drops = plant == Plant::LocalDropsChunk;
+    second.drops = first.drops;
     let acted = acts(plan, &io, &cx, &first, &second, &mut forth, &mut back);
     first.finish(&cx);
     let left = match acted {

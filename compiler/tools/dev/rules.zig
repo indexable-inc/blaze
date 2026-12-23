@@ -1,12 +1,13 @@
 //! What `zig build check` refuses in the tracked files: a Python or shell script, as neither runs the same on every
-//! system and a shell loses the exit code of a step, and in this program an error that nobody sees.
+//! system and a shell loses the exit code of a step, a link that climbs with `..`, as it breaks when its page moves,
+//! and in this program an error that nobody sees.
 const std = @import("std");
 const r = @import("run.zig");
 const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev rules                     no Python or shell file outside a short list, no ignored error in compiler/tools/dev; part of `zig build check`
+    \\dev rules                     no Python or shell file outside a short list, no `..` in a Markdown link, no ignored error in compiler/tools/dev; part of `zig build check`
     \\
 ;
 
@@ -33,13 +34,17 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         count += 1;
         const own = r.starts(path, "compiler/tools/dev/") and std.mem.endsWith(u8, path, ".zig");
         const bare = std.mem.findScalar(u8, std.fs.path.basenamePosix(path), '.') == null;
-        if (isAllowed(path) or !(own or bare or hasSuffix(path))) continue;
+        const page = std.mem.endsWith(u8, path, ".md");
+        if (isAllowed(path) or !(own or bare or page or hasSuffix(path))) continue;
         const full = try d.path(&.{ d.root, path });
         // Deleted, and not yet in the index.
         if (!try d.exists(full)) continue;
         if (own) {
             if (std.mem.find(u8, try d.read(full), "catch " ++ "{}") == null) continue;
             try d.note("rules: {s} ignores an error\n", .{path});
+        } else if (page) {
+            const link = climbs(try d.read(full)) orelse continue;
+            try d.note("rules: {s} links to {s}: start at the root of the repository, as in /compiler/AGENTS.md\n", .{ path, link });
         } else {
             if (!hasSuffix(path) and !isScript(try start(d, full))) continue;
             try d.note("rules: {s} is a script: make it a command of compiler/tools/dev or a step of compiler/build.zig\n", .{path});
@@ -63,6 +68,19 @@ fn hasSuffix(path: S) bool {
     } else false;
 }
 
+/// The first link of a page that has a `..` part.
+fn climbs(text: S) ?S {
+    var rest = text;
+    while (std.mem.find(u8, rest, "](")) |at| {
+        rest = rest[at + 2 ..];
+        const link = rest[0 .. std.mem.findAny(u8, rest, ")#? \n") orelse rest.len];
+        if (std.mem.find(u8, link, "://") != null) continue;
+        var parts = std.mem.splitScalar(u8, link, '/');
+        while (parts.next()) |part| if (r.eql(part, "..")) return link;
+    }
+    return null;
+}
+
 fn isScript(first: S) bool {
     return r.starts(first, "#!");
 }
@@ -81,4 +99,11 @@ test "the list allows a folder by its slash and a file by its whole name" {
     for ([_]S{ "packages/harness/scripts/x.py", "packages/site-web/install.sh", "compiler/tools/ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
     for ([_]S{ "Formula/blaze.rb", "library.py", "packages/site-web/install.sh.sh", "tools/round.sh", "compiler/library/x.py" }) |path| try t.expect(!isAllowed(path));
     try t.expect(hasSuffix("a/b.py") and !hasSuffix("a/py") and isScript("#!") and !isScript(""));
+}
+
+test "a link climbs only by a part that is two dots" {
+    const t = std.testing;
+    try t.expectEqualStrings("../a.md", climbs("see [a](/a.md) and [b](../a.md#x)").?);
+    try t.expectEqualStrings("a/../b.md", climbs("[b](a/../b.md)").?);
+    for ([_]S{ "", "[a](/a.md)", "[a](b/c.md)", "[a](a..b/c.md)", "[a](https://x.org/../y)", "`../a`", "[a](" }) |page| try t.expect(climbs(page) == null);
 }
