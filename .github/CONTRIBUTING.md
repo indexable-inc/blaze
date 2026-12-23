@@ -8,7 +8,7 @@ The long version, with the rules for code and how to change the vendored rust-an
 ```
 git clone https://github.com/indexable-inc/blaze
 cd blaze
-sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # stage 0: the release CI builds with
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh          # stage 0: the latest release
 blaze build --release -p blaze-cli                            # blaze builds blaze; it fetches the pinned LLVM itself
 ```
 

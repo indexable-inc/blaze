@@ -2,10 +2,9 @@
 # Installs blaze:
 #
 #   curl -fsSL https://ix.dev/blaze | sh
-#   curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
+#   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261222.0
 #
-#   --version V    this release, such as 0.20261222.0 (or BLAZE_VERSION)
-#   --channel C    stable (the default) or canary, the newest release (or BLAZE_CHANNEL)
+#   --version V    this release and not the latest (or BLAZE_VERSION)
 #   --minimal      only the programs: no PATH line, completions or manual (or BLAZE_MINIMAL=1)
 #
 # It needs curl and tar, asks nothing, and replaces an older blaze. The archive is unpacked while
@@ -16,7 +15,7 @@
 
 set -eu
 
-# The stable version, then its archives' checksums. ci/stamp-install.sh fills this in when stable moves.
+# The latest version, then its archives' checksums. ci/stamp-install.sh fills this in for each release.
 pinned=''
 
 say() { printf '%s\n' "$*"; }
@@ -32,20 +31,17 @@ main() {
     releases=${BLAZE_RELEASES:-https://blaze-releases.ix.dev}
     releases=${releases%/}
     version=${BLAZE_VERSION:-}
-    channel=${BLAZE_CHANNEL:-stable}
     minimal=${BLAZE_MINIMAL:-}
     while [ $# -gt 0 ]; do
         case "$1" in
-            --version=* | --channel=*) option=${1%%=*}; value=${1#*=}; shift; set -- "$option" "$value" "$@" ;;
+            --version=*) option=${1%%=*}; value=${1#*=}; shift; set -- "$option" "$value" "$@" ;;
             --version) version=${2:?--version needs a version}; shift 2 ;;
-            --channel) channel=${2:?--channel needs stable or canary}; shift 2 ;;
             --minimal) minimal=1; shift ;;
-            --help | -h) say "Options: --version V, --channel stable|canary, --minimal"; exit 0 ;;
-            *) fail "unknown option $1" "Options: --version V, --channel stable|canary, --minimal" ;;
+            --help | -h) say "Options: --version V, --minimal"; exit 0 ;;
+            --channel | --channel=*) fail "blaze has no channels any more: leave out $1, and this installs the latest release." ;;
+            *) fail "unknown option $1" "Options: --version V, --minimal" ;;
         esac
     done
-    case "$version" in stable | canary) channel=$version; version= ;; esac
-    case "$channel" in stable | canary) ;; *) fail "unknown channel $channel" "The channels are stable and canary." ;; esac
     case "$releases" in https://*) ;; *) fail "BLAZE_RELEASES must start with https://" ;; esac
     for tool in curl tar; do
         command -v "$tool" >/dev/null 2>&1 || fail "installing blaze needs $tool"
@@ -61,9 +57,9 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 130' HUP INT TERM
 
-    if [ -z "$version" ] && [ "$channel" = stable ]; then version=${pinned%%[!0-9.]*}; fi
+    if [ -z "$version" ]; then version=${pinned%%[!0-9.]*}; fi
     if [ -z "$version" ]; then
-        version=$(get "$releases/channels/$channel") || fail "could not reach $releases" "Is the network up?"
+        version=$(get "$releases/channels/stable") || fail "could not reach $releases" "Is the network up?"
     fi
     version=${version#v}
     case "$version" in
@@ -169,9 +165,6 @@ install_files() {
     done
     "$bin/blaze" --version > "$tmp/version" 2>"$tmp/error" ||
         fail "blaze is installed, but does not run on this machine." "$(cat "$tmp/error")"
-    if [ "$channel" = canary ] && ! grep -qs '^\[update\]' "$home/config.toml"; then
-        printf '\n[update]\nchannel = "canary"\n' >> "$home/config.toml"
-    fi
 }
 
 finish() {

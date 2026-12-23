@@ -332,7 +332,7 @@ using alloc: Alloc<'a> {
     add_block(
         w,
         installer,
-        Block::Paragraph("Releases are dated, `0.YYYYMMDD.N`. A canary is published whenever main has changed and main's build of it passes; a canary whose commit then passes main's unit tests on every platform and the heavy tests (building and testing bun, servo, cargo, zed and others, and beating cargo on them) becomes the stable release, which the installer installs. On macOS / Linux, end the line with `| sh -s -- --channel canary` for the newest canary, or `| sh -s -- --version 0.YYYYMMDD.N` for a given release (`--help` says what else it takes). On Windows PowerShell, pass `-Channel canary` or `-Version 0.YYYYMMDD.N` to `install.ps1`."),
+        Block::Paragraph("Releases are dated, `0.YYYYMMDD.N`. The installer gives the latest one: a release becomes the latest when it has been installed and used on clean machines of every system. `blaze self update` updates blaze. For a given release, end the line with `| sh -s -- --version 0.YYYYMMDD.N` (`--help` says what else it takes)."),
     )?;
 
     let nix = add_block(w, page, Block::Section { id: "nix", title: "With Nix" })?;

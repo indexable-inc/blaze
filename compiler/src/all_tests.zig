@@ -27,6 +27,7 @@ comptime {
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/older.zig");
+    _ = @import("cli/self_cmd.zig");
     _ = @import("cli/store_cmd.zig");
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
@@ -377,5 +378,4 @@ comptime {
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");
     _ = @import("store/store_tests/system.zig");
-    _ = @import("store/toolchain.zig");
 }

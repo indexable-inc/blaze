@@ -70,9 +70,9 @@ files in no package (docs, harness scripts, workflows).
 The root manifest's package is a member at `.` unless excluded; a deeper member owns its files.
 Only CI filters root-owned documentation and repository metadata (keeping documentation whose
 basename occurs in a Rust file under root src/). CI triggers on Cargo.toml, Cargo.lock,
-.rustfmt.toml, rust-toolchain, rust-toolchain.toml, .github/blaze-cli-version,
+.rustfmt.toml, rust-toolchain, rust-toolchain.toml,
 scripts/src/bin/{changed.rs,thirdparty/checkout.rs}, and paths under pins/, .cargo/,
-library/, vendor/, or .github/actions/blaze/. An override or trigger selects full; otherwise
+library/ or vendor/. An override or trigger selects full; otherwise
 all members or more than threshold_pct selects full, a positive count at or below it selects
 scoped, and zero selects none. CI packages are in dependency order and direct lists the owners;
 counts and packages describe the measured change even for full mode. Only scoped emits -p
@@ -497,11 +497,10 @@ fn input_files(root: &Path, args: &Args) -> Result<Vec<String>, String> {
 
 /// A CI trigger changes selection, not the measured owners or reverse-dependency closure.
 fn ci_trigger(file: &str) -> Option<String> {
-    const EXACT: [&str; 6] = [
+    const EXACT: [&str; 5] = [
         "Cargo.toml", "Cargo.lock", ".rustfmt.toml", "rust-toolchain", "rust-toolchain.toml",
-        ".github/blaze-cli-version",
     ];
-    const PREFIXES: [&str; 5] = ["pins/", ".cargo/", "library/", "vendor/", ".github/actions/blaze/"];
+    const PREFIXES: [&str; 4] = ["pins/", ".cargo/", "library/", "vendor/"];
     if EXACT.contains(&file) || SELECTOR.contains(&file) {
         Some(format!("core/manifest file changed: {file}"))
     } else if PREFIXES.iter().any(|prefix| file.starts_with(prefix)) {
