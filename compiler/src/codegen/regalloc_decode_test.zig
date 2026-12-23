@@ -101,7 +101,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
             try @call(.auto, @field(x86_enc, name), args);
             const use: Use = comptime if (named(name, .{ "loadBase8", "loadRsp8" }))
                 "ur" // The upper bits stay.
-            else if (starts(name, .{ "mov", "load", "lea", "pop" })) "wr" else if (starts(name, .{ "cmp", "test", "push", "store", "call" })) "rr" else if (starts(name, .{ "mulReg", "imulWide", "div", "idiv" })) "r" else "ur";
+            else if (starts(name, .{ "mov", "load", "lea", "pop" })) "wr" else if (starts(name, .{ "cmp", "test", "push", "store", "call", "jmp" })) "rr" else if (starts(name, .{ "mulReg", "imulWide", "div", "idiv" })) "r" else "ur";
             var extra = Seen{ .reads = 0, .writes = 0, .sp = std.mem.find(u8, name, "Rsp") != null };
             if (comptime starts(name, .{ "mulReg", "imulWide" })) extra = .{ .reads = 1, .writes = 5, .sp = false };
             if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };

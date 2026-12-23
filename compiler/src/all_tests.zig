@@ -443,6 +443,7 @@ comptime {
     _ = @import("rust/tests/solve.zig");
     _ = @import("rust/tests/splice.zig");
     _ = @import("rust/tests/syntax/printer.zig");
+    _ = @import("rust/tests/tail.zig");
     _ = @import("rust/tests/types/lifetimes.zig");
     _ = @import("rust/tests/types/outlives.zig");
     _ = @import("rust/tests/types/solve_builtin.zig");

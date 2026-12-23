@@ -115,7 +115,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Portable SIMD | `#![blaze::simd]`, `native_lanes!()` | pending | — |
 | Differentiation | `#[blaze::differentiable]` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
-| Tail calls | `become f()` | syntax, body lowering | — |
+| Tail calls | `become f()` of a function or a function pointer, also in `rust-preserve-none`. x86-64 jumps; aarch64 and wasm refuse until they do. | syntax, body, flow, code | [rust.code become calls a function ten million deep in one frame](tests/tail.zig) |
 
 ## Test footprints
 

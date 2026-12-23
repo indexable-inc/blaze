@@ -464,6 +464,8 @@ pub fn compileFunction(
                 },
                 .trap => try code.append(allocator, enc.brk(3)),
                 .ret => {
+                    // A tail call needs its call to be the jump; this backend does not make one yet.
+                    if (func.insts.items(.rhs)[i] == ssa.TAIL) return error.UnsupportedOp;
                     if (func.ret_type.isPair()) {
                         if (mode.isSfi() or !func.pairSlot(lhss[i], func.ret_type)) return error.UnsupportedOp;
                         const slot = locs[lhss[i]];

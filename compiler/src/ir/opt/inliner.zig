@@ -12,9 +12,17 @@ const call_graph = @import("call_graph.zig");
 
 const Replacement = union(enum) { none, operation, param: u8, forward };
 
+/// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
+/// that frame each time instead of reusing it, so such a body is never inlined, nor is a tail call inlined into one.
+fn tails(f: *const ssa.Function) bool {
+    for (f.insts.items(.op), f.insts.items(.rhs)) |op, rhs| if (op == .ret and rhs == ssa.TAIL) return true;
+    return false;
+}
+
 /// A lowered call can leave a jump to its continuation. The linear
 /// remapper can fuse these blocks only in execution order.
 fn nativeResult(f: *const ssa.Function) ?Inst {
+    if (tails(f)) return null;
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return null;
     const n: usize = f.param_count;
     if (f.insts.len < n + 2 or f.insts.len > n + 10) return null;
@@ -118,7 +126,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
             const id = caller.insts.items(.aux)[site];
-            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site)) continue;
+            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
             const f = &funcs[id];
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
@@ -611,7 +619,7 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
     if (target == id or target >= graphs.len) return false;
     // `dropPads` took the pad from every callee that cannot unwind. The calls of any other body
     // would each need an edge to this pad, which has one predecessor.
-    if (caller.unwinds(site)) return false;
+    if (caller.unwinds(site) or caller.tailCall(site)) return false;
     if (leaves.get(target)) {
         const f = &funcs[target];
         if (!fitsProfile(caller, f)) return false;
@@ -666,6 +674,7 @@ fn localStack(f: *ssa.Function) bool {
 }
 
 fn classify(f: *ssa.Function, id: usize) ?Graph {
+    if (tails(f)) return null;
     const blocks = f.blocks.items;
     if (blocks.len < 2 or blocks.len > 12 or f.insts.len > max_graph_insts or blocks[0].inst_start != 0) return null;
     var graph = Graph{};

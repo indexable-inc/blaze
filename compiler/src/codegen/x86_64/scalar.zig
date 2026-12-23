@@ -139,6 +139,16 @@ pub fn arguments(c: anytype, args: []const u32, row: *const ssa.convention.Conve
     if (variadic and row.variadic == .vector_count) try enc.movImm32(c.b, c.a, .rax, cursor.fp);
 }
 
+/// Whether one of `args` goes on the stack, where `arguments` would put it.
+pub fn stacked(c: anytype, args: []const u32, row: *const ssa.convention.Convention) bool {
+    var cursor = Cursor{ .row = row, .stack = row.shadow };
+    for (args) |v| switch (cursor.next(c.f.insts.items(.ty)[v])) {
+        .loc => |dst| if (dst.tag == .spill) return true,
+        .xmm, .high => {},
+    };
+    return false;
+}
+
 pub fn narrow(c: anytype) !void {
     try c.b.appendSlice(c.a, "\x0f\xb7\xc0"); // movzx eax,ax
 }
