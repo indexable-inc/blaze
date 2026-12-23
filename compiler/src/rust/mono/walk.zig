@@ -23,6 +23,7 @@ const instance = @import("instance.zig");
 const tidy = @import("../flow/drops/tidy.zig");
 const Queue = @import("mod.zig").Queue;
 const DB = @import("../items/mod.zig").DB;
+const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
 const T = ty.Ty;
@@ -584,7 +585,7 @@ const Walks = struct {
         return true;
     }
 
-    fn implements(w: *Walks, trait: @FieldType(@FieldType(ty.Kind, "fn_def"), "def"), t: T) !bool {
+    fn implements(w: *Walks, trait: Def, t: T) !bool {
         var table = types.infer.Table.codegen(w.a, w.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(w.queue.q, &table, &w.queue.solve_cache, T.no_args);

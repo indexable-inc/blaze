@@ -227,7 +227,7 @@ const Threads = struct {
     fn all(t: *Threads) !void {
         const h = t.h;
         const nothing = try h.a.alloc(Fact, t.slots.locals.len);
-        @memset(nothing, .none);
+        @memset(nothing, Fact.none);
         _ = try t.enter(.entry, nothing);
         var blocks: std.ArrayList(g.BlockInfo) = .empty;
         const facts = try h.a.alloc(Fact, nothing.len);
@@ -251,7 +251,7 @@ const Threads = struct {
             const of = bit(@intCast(s));
             if (t.wanted[i] & of == 0 or t.forget[i] & of != 0 and fact.kind == .number and fact.value >= t.fixed[s]) fact.* = .none;
         }
-        if (t.made[i] >= limits.copies or t.nodes.items.len >= t.most) @memset(mine, .none);
+        if (t.made[i] >= limits.copies or t.nodes.items.len >= t.most) @memset(mine, Fact.none);
         const name = try a.alloc(u8, 4 + 8 * mine.len);
         std.mem.writeInt(u32, name[0..4], i, .little);
         @memcpy(name[4..], std.mem.sliceAsBytes(mine));
@@ -401,7 +401,7 @@ fn unwrap(h: *Host, answers: []const g.Local) !void {
 
 fn unwrapOne(h: *Host, answer: g.Local) !void {
     if (@backingInt(answer) <= h.b.args) return;
-    var b = h.view();
+    const b = h.view();
     var value: ?@import("../types/ty.zig").Ty = null;
     const Check = struct {
         b: *const g.Body,

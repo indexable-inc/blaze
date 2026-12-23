@@ -101,6 +101,8 @@ pub const Code = enum(u16) {
     readonly = 594,
     borrow_mut = 596,
     dangling = 597,
+    /// A coroutine that can be moved borrows from itself while it is suspended.
+    suspended_borrow = 626,
     temporary = 716,
     /// The destructor of what holds the place could still use it.
     destroyed = 713,
