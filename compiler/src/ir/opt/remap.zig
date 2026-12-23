@@ -7,22 +7,8 @@ inline fn value(map: []const ssa.ValueId, id: ssa.ValueId) ssa.ValueId {
 }
 
 pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
-    switch (inst.op.operands()) {
-        .none, .arguments => {},
-        .indirect => inst.aux = value(map, inst.aux),
-        .pair => {
-            inst.lhs = value(map, inst.lhs);
-            inst.rhs = value(map, inst.rhs);
-        },
-        .triple => {
-            inst.lhs = value(map, inst.lhs);
-            inst.rhs = value(map, inst.rhs);
-            inst.aux = value(map, inst.aux);
-        },
-        .lhs => {
-            inst.lhs = value(map, inst.lhs);
-        },
-    }
+    var inputs = inst.directOperands();
+    while (inputs.next()) |input| input.setDirect(inst, value(map, input.value));
 }
 
 pub fn values(func: *ssa.Function, map: []const ssa.ValueId) void {
@@ -72,4 +58,32 @@ test "SSA remap separates value IDs from overlapping offsets and targets" {
         operands(&inst, &.{ 3, 4, 5 });
         try @import("std").testing.expectEqual(case.result, [3]u32{ inst.lhs, inst.rhs, inst.aux });
     }
+}
+
+test "SSA operands rewrite callee, arguments and phi edges without touching metadata" {
+    const t = @import("std").testing;
+    const a = t.allocator;
+    var f: ssa.Function = .{ .name = "operands" };
+    defer f.deinit(a);
+    try f.call_args.appendSlice(a, &.{ 9, 4, 5 });
+    try f.phi_incomings.append(a, .{ .block = 2, .value = 7 });
+    try f.insts.append(a, .{ .op = .call_indirect, .ty = .u64, .lhs = 1, .rhs = 2, .aux = 3 });
+    try f.insts.append(a, .{ .op = .phi, .ty = .u64, .lhs = 0, .rhs = 1, .aux = 8 });
+    try f.insts.append(a, .{ .op = .ret, .ty = .void });
+    var call = f.operands(0);
+    for ([_]u32{ 3, 4, 5 }) |v| {
+        const input = call.next().?;
+        try t.expect(input.value == v and input.block == null);
+        input.set(&f, 0, v + 10);
+    }
+    try t.expect(call.next() == null);
+    try t.expectEqual(13, f.insts.get(0).aux);
+    try t.expectEqualSlices(u32, &.{ 9, 14, 15 }, f.call_args.items);
+    var phi = f.operands(1);
+    const edge = phi.next().?;
+    try t.expect(edge.block == 2 and edge.value == 7 and phi.next() == null);
+    edge.set(&f, 1, 17);
+    try t.expectEqual(ssa.PhiIncoming{ .block = 2, .value = 17 }, f.phiArgsOf(1)[0]);
+    var ret = f.operands(2);
+    try t.expect(ret.next() == null);
 }

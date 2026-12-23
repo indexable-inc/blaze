@@ -1,0 +1,5 @@
+edition: "2024",
+features: (
+    native: ["toml/data"],
+),
+test: ["native"],

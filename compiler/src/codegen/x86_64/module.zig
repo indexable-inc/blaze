@@ -97,7 +97,7 @@ pub const FunctionCode = struct {
     }
 };
 
-const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode) CodegenError!u32;
+const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode, ?*@import("../../ir/explain.zig").Trace) CodegenError!u32;
 const Batch = struct {
     module: *const ssa.Module,
     mode: CodegenMode,
@@ -121,7 +121,7 @@ const Batch = struct {
             };
             if (found) return;
         }
-        result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result);
+        result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result, @import("../../ir/explain.zig").Trace.get(self.module, i));
         // Windows raises structured exceptions, for which nothing writes tables yet.
         if (result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
     }

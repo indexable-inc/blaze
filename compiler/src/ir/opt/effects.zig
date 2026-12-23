@@ -5,7 +5,7 @@ const Attrs = ssa.Attributes;
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
-pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) ![]const Attrs {
+pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     const funcs = module.functions.items;
     const facts = try a.alloc(Attrs, funcs.len);
     errdefer a.free(facts);
@@ -45,7 +45,7 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) ![]const Attrs {
     return facts;
 }
 
-fn analyze(f: *const ssa.Function, facts: []const Attrs, unknown: Attrs) Attrs {
+fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system or f.ret_type.isPair()) return unknown;
     var out = unknown;
     out.pure = true;
@@ -68,35 +68,52 @@ fn analyze(f: *const ssa.Function, facts: []const Attrs, unknown: Attrs) Attrs {
             .unwind, .trap => return unknown,
         }
     }
-    for (ops, f.insts.items(.aux)) |op, target| switch (op) {
+    for (ops, f.insts.items(.lhs), f.insts.items(.aux)) |op, lhs, target| switch (op) {
         .block, .branch, .jump, .ret, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep => {},
+        .str_ptr, .global_addr, .fn_ptr, .stack_alloc => {},
         .v128, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {},
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
+        .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => {},
+        .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => {},
         .call => {
             if (target >= facts.len) return unknown;
             const callee = facts[target];
-            out.pure = out.pure and callee.pure;
-            out.readonly = out.readonly and callee.readonly;
-            out.nounwind = out.nounwind and callee.nounwind;
-            out.removable = out.removable and callee.removable;
+            if (callee.noreturn_) {
+                out.pure = false;
+                out.nounwind = false;
+                out.removable = false;
+            } else {
+                out.pure = out.pure and callee.pure;
+                out.readonly = out.readonly and callee.readonly;
+                out.nounwind = out.nounwind and callee.nounwind;
+                out.removable = out.removable and callee.removable;
+            }
         },
         .load8, .load16, .load32, .load64, .memchr => {
             out.pure = false;
             out.removable = false;
         },
-        .vector, .store8, .store16, .store32, .store64 => {
+        .store8, .store16, .store32, .store64 => {
+            out.pure = false;
+            out.removable = false;
+            var base = lhs;
+            var hops: u8 = 0;
+            while (hops < 4 and base < ops.len and (ops[base] == .gep or ops[base] == .copy)) : (hops += 1) {
+                base = f.insts.items(.lhs)[base];
+            }
+            if (base >= ops.len or ops[base] != .stack_alloc) out.readonly = false;
+        },
+        .vector => {
             out.pure = false;
             out.readonly = false;
             out.removable = false;
         },
         // Division can trap even though it neither unwinds nor touches memory.
         .udiv, .sdiv, .urem => out.removable = false,
-        .stack_alloc, .argument_area, .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => return unknown,
+        .argument_area, .extern_addr, .thread_addr => return unknown,
         .trap, .caught, .unwind, .call_indirect, .syscall, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return unknown,
         .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => return unknown,
         .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => return unknown,
-        .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => return unknown,
-        .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => return unknown,
     };
     return out;
 }

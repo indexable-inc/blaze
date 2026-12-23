@@ -1,0 +1,5 @@
+edition: "2024",
+features: (
+    testing: ["core/testing", "own/testing"],
+),
+test: ["testing"],

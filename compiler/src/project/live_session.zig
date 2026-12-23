@@ -33,6 +33,7 @@ pub const Fault = struct {
     offset: ?u32 = null,
     related: ?u32 = null,
     related_offset: ?u32 = null,
+    earlier: ?source.Source.Point = null,
     message: S,
     code: ?S = null,
     end: ?u32 = null,
@@ -289,7 +290,12 @@ fn mapFault(a: A, src: source.Source, e: driver.Fault, current: u32, inputs: []c
                 if (last.cell == here.cell and last.offset >= here.offset) result.end = last.offset + 1;
             }
         };
-        if (related) |other| {
+        // A new use can extend a loan across an already accepted write.
+        // Link that write to the triggering cell and retain the borrow site.
+        if (here.cell != current and (related == null or related.?.cell != current)) {
+            result.related = current;
+            result.earlier = related;
+        } else if (related) |other| {
             result.related = other.cell;
             result.related_offset = other.offset;
         }
@@ -308,6 +314,12 @@ test "live faults map the generated result binding or identify a compiler line" 
     const bug = try mapFault(a, src, .{ .message = "bad helper", .start = 3 }, 1, &.{});
     try t.expectEqualStrings("Compiler fault in generated src/main.bl:1: bad helper", bug.message);
     try t.expect(bug.offset == null and bug.generated.?.line == 1);
+    const cells = try source.generate(a, &.{ "let mut x = 1;", "let r = &x;", "x = 2;", "*r" }, "");
+    const loan = try mapFault(a, cells, .{ .message = "borrowed", .start = cells.starts[2], .related = cells.starts[1] + 8 }, 4, &.{});
+    try t.expectEqual(3, loan.cell);
+    try t.expectEqual(@as(?u32, 4), loan.related);
+    try t.expect(loan.related_offset == null);
+    try t.expectEqual(source.Source.Point{ .cell = 2, .offset = 8 }, loan.earlier.?);
 }
 
 const common =
@@ -426,4 +438,5 @@ test "cell edition checks live templates, sample probes and embedded dependencie
         for (faults) |fault| std.debug.print("{s}\n", .{fault.message});
         try t.expectEqual(0, faults.len);
     }
+    try @import("../rust/flow/drops/audit.zig").expect(.{ .states = 2 });
 }

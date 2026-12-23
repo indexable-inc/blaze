@@ -195,7 +195,7 @@ fn earlier(rpo: []const u32, a: u32, b: u32) bool {
     return rpo[a] < rpo[b];
 }
 
-pub fn run(scratch: std.mem.Allocator, f: *ssa.Function, module: ?*const ssa.Module) !u32 {
+pub fn run(scratch: std.mem.Allocator, f: *ssa.Function, callees: ssa.CalleeFacts) !u32 {
     const blocks = f.blocks.items;
     // Bound dominator workspace and use counts well below the 128 KiB slab.
     if (blocks.len < 2 or blocks.len > 1024 or f.insts.len > 8192 or f.attrs.cold) return 0;
@@ -233,7 +233,7 @@ pub fn run(scratch: std.mem.Allocator, f: *ssa.Function, module: ?*const ssa.Mod
             const block = body[cursor];
             const blk = blocks[block];
             size += blk.inst_end - blk.inst_start;
-            if (size > limit or f.isColdBlock(block, module)) continue :loops;
+            if (size > limit or f.isColdBlock(block, callees)) continue :loops;
             for (f.predsOf(block)) |p| {
                 if (seen.isSet(p) or tree.idom[p] == ssa.NONE or !tree.dominates(h, p)) continue;
                 if (headers.isSet(p) or len == limit) continue :loops;

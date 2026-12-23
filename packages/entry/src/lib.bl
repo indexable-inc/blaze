@@ -152,7 +152,7 @@ mod tests;
 /// Testing. `#[blaze_entry::test]` (the attribute, [`test!`]) is the default test of a runtime program:
 /// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
 /// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
-/// seed and the line that replays it ([`test::granted`]; packages/runtime/sim-test.md).
+/// seed and the line that replays it ([`test::granted`]; packages/entry/sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), allocation counting
 /// (`test::Counting`, `test::measure` with `batteries`).
