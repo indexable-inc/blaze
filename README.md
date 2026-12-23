@@ -49,7 +49,7 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it reuses unaffected checks and reruns only the tests that depend on what changed. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` runs every test each time for now. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
 
 `blaze build -o app` writes a runnable JIT executable.
 
