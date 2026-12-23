@@ -149,7 +149,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none };
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -346,7 +346,7 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
 
 fn spelled(q: *Worker, ts: ty.Types, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
-    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by };
+    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by, .wrapper = if (f.code == .mismatched_types) Wrapper.of(q, ts, f.a, f.b) else .none };
     return out;
 }
 
@@ -441,6 +441,42 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked
     h.* = try lower(a, home, d, home.symbols);
     return .{ .h = h.*, .t = try checkCached(a, ts, q, h, solved) };
 }
+
+/// Keep the relation while both terms are still live. Two items can print the same name.
+pub const Wrapper = enum {
+    none,
+    ok,
+    some,
+    propagate,
+
+    fn of(q: anytype, ts: ty.Types, actual: ty.Term, want: ty.Term) Wrapper {
+        if (actual == ty.Term.err or want == ty.Term.err) return .none;
+        const wrap = outer(q, ts, want, actual);
+        if (wrap != .none) return wrap;
+        return if (outer(q, ts, actual, want) != .none) .propagate else .none;
+    }
+
+    fn outer(q: anytype, ts: ty.Types, container: ty.Term, value: ty.Term) Wrapper {
+        if (ts.tag(container) != .adt) return .none;
+        const adt = ts.get(container).adt;
+        const args = ts.items(adt.args);
+        if (args.len == 0 or !matches(ts, args[0].term(), value)) return .none;
+        if (q.lang(.Ok)) |d| if (q.parent(d) == adt.def) return .ok;
+        if (q.lang(.Some)) |d| if (q.parent(d) == adt.def) return .some;
+        return .none;
+    }
+
+    fn matches(ts: ty.Types, payload: ty.Term, value: ty.Term) bool {
+        if (payload == value) return true;
+        if (ts.tag(value) != .infer) return false;
+        const kind = ts.get(value).infer.kind;
+        return switch (ty.primOf(payload) orelse return false) {
+            .bool, .char, .str, .never => false,
+            .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => kind == .int,
+            .f16, .f32, .f64, .f128 => kind == .float,
+        };
+    }
+};
 
 fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {
     if (t == ty.Term.err) return "";
@@ -701,4 +737,31 @@ fn aliased(q: *Worker, owner: Def, def: Def, args: ty.List) anyerror!ty.Ty {
         };
     }
     return @import("../types/fold.zig").subst(ts, found.ty, try ts.list(out));
+}
+
+test "rust E0308 needs the language variant and matching payload" {
+    const t = std.testing;
+    const Q = struct {
+        fn lang(_: @This(), comptime item: query.LangItem) ?Def {
+            return .{ .crate = 0, .index = if (item == .Some) 1 else 2 };
+        }
+        fn parent(_: @This(), variant: Def) ?Def {
+            return .{ .crate = 0, .index = variant.index + 2 };
+        }
+    };
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const data: ty.Term = .prim(.i32);
+    const args = try ts.list(&.{.of(.ty, data)});
+    const option = try ts.make(.{ .adt = .{ .def = .{ .crate = 0, .index = 3 }, .args = args } });
+    const result = try ts.make(.{ .adt = .{ .def = .{ .crate = 0, .index = 4 }, .args = try ts.list(&.{ .of(.ty, data), .of(.ty, .unit) }) } });
+    const other = try ts.make(.{ .adt = .{ .def = .{ .crate = 0, .index = 5 }, .args = args } });
+    try t.expect(Wrapper.of(Q{}, ts, data, option) == .some);
+    try t.expect(Wrapper.of(Q{}, ts, data, result) == .ok);
+    try t.expect(Wrapper.of(Q{}, ts, result, data) == .propagate);
+    try t.expect(Wrapper.of(Q{}, ts, data, other) == .none);
+    try t.expect(Wrapper.of(Q{}, ts, .unit, result) == .none);
 }
