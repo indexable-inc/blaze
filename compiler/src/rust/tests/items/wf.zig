@@ -491,6 +491,8 @@ test "rust.items a receiver leads to the type of its impl" {
         .{ more ++ "impl S{fn m(self:P<&Self>){}}", null },
         .{ more ++ "impl S{fn m(self:&P<Self>){}}", null },
         .{ more ++ "impl S{fn m(self:S){} fn n(self:&S){}}", null },
+        .{ more ++ "fn m(self:u8){}", "misplaced receiver" },
+        .{ more ++ "extern \"C\"{fn m(self:u8);}", "misplaced receiver" },
         .{ more ++ "impl S{fn m(self:u8){}}", "E0307" },
         .{ more ++ "impl S{fn m(self:&u8){}}", "E0307" },
         .{ more ++ "trait T{fn m(self:&u8);}", "E0307" },
