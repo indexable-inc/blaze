@@ -351,9 +351,8 @@ impl<'a> IndexedGraph<'a> {
             graph.states.get(entry).ok_or(INVALID_METADATA)?.initial_handles;
         *index.rank.get_mut(entry).ok_or(INVALID_METADATA)? = 0;
         index.order.push(entry).map_err(MinimizeError::states_full)?;
-        let mut head = 0;
-        while let Some(&u) = index.order.as_slice().get(head) {
-            head += 1;
+        for head in 0..MAX_GRAPH_STATES {
+            let Some(&u) = index.order.as_slice().get(head) else { break };
             let incoming = *index.mask.get(u).ok_or(INVALID_METADATA)?;
             if *index.terminal.get(u).ok_or(INVALID_METADATA)? && incoming != 0 {
                 return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleLeakedOnTerminal {
@@ -399,8 +398,9 @@ impl<'a> IndexedGraph<'a> {
     }
 
     fn row_range(&self, u: usize) -> Result<core::ops::Range<usize>, MinimizeError> {
-        let start = *self.start.get(u).ok_or(INVALID_METADATA)?;
-        let end = *self.start.get(u + 1).ok_or(INVALID_METADATA)?;
+        let &[start, end, ..] = self.start.get(u..).ok_or(INVALID_METADATA)? else {
+            return Err(INVALID_METADATA);
+        };
         Ok(start..end)
     }
 

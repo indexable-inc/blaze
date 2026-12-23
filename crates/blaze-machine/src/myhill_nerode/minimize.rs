@@ -291,7 +291,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                     }
                     let new_b = num_blocks;
                     let new_id = to_u16(new_b)?;
-                    num_blocks += 1;
+                    num_blocks = num_blocks.checked_add(1).ok_or(INVALID_METADATA)?;
                     refinement_splits = refinement_splits.checked_add(1).ok_or(INVALID_METADATA)?;
 
                     // Assign the smaller half to new_b so block_of updates touch O(n log n)
