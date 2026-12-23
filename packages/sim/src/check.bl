@@ -44,6 +44,60 @@ mod board_tests;
 #[cfg(test)]
 mod tests;
 
+/// Turn a failed operation into a harness failure. Pass an inexpensive
+/// value or `format_args!` so success never formats the context.
+pub trait Context<T> {
+    fn context(self, value: impl fmt::Display) -> Result<T, Broke>;
+    fn harness(self) -> Result<T, Broke>;
+}
+
+impl<T, E: fmt::Display> Context<T> for Result<T, E> {
+    fn context(self, value: impl fmt::Display) -> Result<T, Broke> {
+        self.map_err(|cause| Broke::Harness(format!("{value}: {cause}")))
+    }
+
+    fn harness(self) -> Result<T, Broke> {
+        self.map_err(|cause| Broke::Harness(cause.to_string()))
+    }
+}
+
+/// Install once in a test crate. The compiler calls this only on the
+/// failure arm of `?`. Other residuals keep their original representation.
+#[macro_export]
+macro_rules! trace_failures {
+    () => {
+        #[track_caller]
+        #[rustc_diagnostic_item = "blaze_trace_residual"]
+        fn trace_residual<R>(value: R, function: &'static str) -> R {
+            $crate::check::propagate(value, function, ::core::panic::Location::caller())
+        }
+    };
+}
+
+#[doc(hidden)]
+pub fn propagate<R>(mut value: R, function: &str, at: &Location<'_>) -> R {
+    value.record(function, at);
+    value
+}
+
+trait RecordFrame {
+    fn record(&mut self, function: &str, at: &Location<'_>);
+}
+
+impl<R> RecordFrame for R {
+    default fn record(&mut self, _: &str, _: &Location<'_>) {}
+}
+
+impl<T> RecordFrame for Result<T, Broke> {
+    fn record(&mut self, function: &str, at: &Location<'_>) {
+        use core::fmt::Write;
+        if let Err(Broke::Harness(text) | Broke::Oracle(text)) = self {
+            // Writing static strings and integers into a String cannot fail.
+            write!(text, "\n  at {function} ({at})").expect("String accepts every frame");
+        }
+    }
+}
+
 /// What a case's body returns.
 pub trait Outcome {
     fn ended(self) -> Ended;
