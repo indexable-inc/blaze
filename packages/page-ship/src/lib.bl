@@ -1,0 +1,122 @@
+//! The frigate in ship space, measured in metres from the waterline.
+//! Each stream contains little-endian floats in the order its vertex shader reads.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[test]
+fn draws_the_full_frigate() {
+    assert_eq!(SOLID, 99006);
+    assert_eq!(COUNT - SOLID, 1438);
+    assert_eq!(hull().len(), COUNT as usize * 14 * 4);
+    assert_eq!(capsule().len(), 540 * 4 * 4);
+    assert_eq!(crew(0.0).len(), 386 * 16 * 4);
+    assert_ne!(crew(0.0), crew(1.0));
+    assert_eq!(sets(0.0).iter().sum::<f32>(), 11.0);
+    let start = motion(0.0);
+    assert!((start[0] + 1.8194375).abs() < 0.0001);
+    assert!(motion(1.0)[3] < start[3]);
+}
+
+/// The first vertices form triangles. The remainder form pairs of rigging endpoints.
+pub const SOLID: u32 = 99006;
+pub const COUNT: u32 = 100444;
+
+/// Position, normal, texture coordinates, material and rig (3 + 3 + 2 + 2 + 4).
+pub fn hull() -> &'static [u8] {
+    include_bytes!("hull.bin")
+}
+
+/// One unit limb, instanced for the two endpoints, side and colour of each part.
+pub fn capsule() -> &'static [u8] {
+    include_bytes!("capsule.bin")
+}
+
+/// At eighteen metres per second all eleven sails are set.
+pub fn sets(_time: f32) -> [f32; 12] {
+    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+}
+
+fn word(bytes: &[u8], index: usize) -> u32 {
+    let (words, _) = bytes.as_chunks::<4>();
+    u32::from_le_bytes(words[index % words.len()])
+}
+
+/// The number of visible limbs changes when a sailor climbs below deck.
+/// The clip starts with 161 byte offsets relative to the first of 160 poses.
+pub fn crew(time: f32) -> &'static [u8] {
+    const POSES: usize = 160;
+    const FIRST: usize = (POSES + 1) * 4;
+    let clip: &'static [u8] = include_bytes!("crew.bin");
+    let i = (time * 10.0) as usize % POSES;
+    let start = FIRST + word(clip, i) as usize;
+    let end = FIRST + word(clip, i + 1) as usize;
+    &clip[start..end]
+}
+
+fn frame(i: usize) -> [f32; 6] {
+    let track: &'static [u8] = include_bytes!("motion.bin");
+    let mut out = [0.0; 6];
+    for k in 0..6 {
+        out[k] = f32::from_bits(word(track, i * 6 + k));
+    }
+    out
+}
+
+const PERIOD: usize = 88 * 30;
+const FADE: usize = 2 * 30;
+
+fn mix(start: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
+    let mut a = start;
+    for k in 0..6 {
+        a[k] += (b[k] - a[k]) * t;
+    }
+    a
+}
+
+fn sample(i: usize, fraction: f32, cycles: usize) -> [f32; 6] {
+    let mut pose = mix(frame(i), frame(i + 1), fraction);
+    if cycles > 0 {
+        let start = frame(0);
+        let end = frame(PERIOD);
+        for k in 3..5 {
+            pose[k] += (end[k] - start[k]) * cycles as f32;
+        }
+    }
+    pose
+}
+
+/// Lift, pitch, roll, displacement east and north, and speed after the initial swell.
+/// The final two seconds overlap the first two. Keep the distance already sailed.
+pub fn motion(time: f32) -> [f32; 6] {
+    let t = time.max(0.0) * 30.0;
+    let i = t as usize;
+    let fraction = t - i as f32;
+    let k = i % PERIOD;
+    let cycles = i / PERIOD;
+    let pose = sample(k, fraction, cycles);
+    if cycles == 0 || k >= FADE { return pose; }
+    let tail = sample(PERIOD + k, fraction, cycles - 1);
+    mix(tail, pose, (k as f32 + fraction) / FADE as f32)
+}
+
+#[test]
+fn pose_offsets_land_on_whole_limbs() {
+    for i in 0..160 {
+        let size = crew(i as f32 / 10.0).len();
+        assert_eq!(size % 64, 0);
+        assert!((383..=403).contains(&(size / 64)));
+    }
+    assert_eq!(crew(0.0), crew(16.0));
+}
+
+#[test]
+fn keeps_sailing_through_the_join() {
+    for t in [88.0, 90.0, 176.0, 178.0] {
+        let before = motion(t - 0.001);
+        let after = motion(t + 0.001);
+        for k in 0..6 {
+            assert!((after[k] - before[k]).abs() < 0.03);
+        }
+        assert!(after[3] < before[3]);
+    }
+}

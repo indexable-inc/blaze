@@ -1,0 +1,31 @@
+# Frigate geometry and animation
+
+The source is the website prototype in `packages/site-web/prototype` on
+`design/blaze-plain` at `4268676de237db83b7c9c4d863901eee43bea081`. Keep the
+model in ship coordinates. The renderer applies the ship transform to both
+the hull and the people, including their shadows and reflections.
+
+To recapture, load the prototype in sandboxed Chromium with animation frames
+paused, wind at 18 m/s, crew at 24 and physics enabled. Use the original
+`ship.js`, `crew.js`, `waves.js` and `ocean.js`. Record the floats as little-endian
+32-bit words. These are draw buffers and tracks, with no executable code.
+
+* Save `Vessel.data` as `hull.bin`. The first `Vessel.solid` vertices are
+  triangles. Draw the remaining vertices as lines.
+* Save the four-component capsule vertices from `ocean.js` as `capsule.bin`
+  at the point where it sets `manN`.
+* Run `begin()` once to settle the sea and the crew. At each sample after
+  the first, advance `weather(dt)` and `sail(dt, true)` with a 1/30 second step.
+  Waiting on the GPU makes each height query refer to the same simulation
+  step across captures. For every sample set `Crew.big` to 1.32 and run
+  `Crew.step(dt, news(dt))` with zero step for the first sample.
+* Save lift, pitch, roll, ox, oy and speed for samples 0 through 2700
+  inclusive as `motion.bin`. Two seconds of overlap smooth the join.
+* Save the first `Crew.many * Crew.LIMB` floats of `Crew.buf` every third
+  sample from 0 through 477. Prefix the concatenated buffers with their
+  160 byte offsets and one end offset as little-endian unsigned 32-bit
+  integers relative to the start of the poses. Save this as `crew.bin`.
+
+Run `blaze test packages/page-ship` to check draw ranges, the crew loop,
+sail states and continuity of the ship's motion. The crew clip replays the
+default voyage. Changes to wind or crew assignments need a live simulation.
