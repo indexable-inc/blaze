@@ -641,6 +641,57 @@ test "peephole selects shifted arms only with dead flags and a single entry" {
     try expectStream(&alias, &alias);
 }
 
+test "native SSA signed overflow uses the V flag of the sum or difference only for a private test" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Check = enum { branch, select, shared };
+    for ([_]bool{ false, true }) |sub| for ([_]Check{ .branch, .select, .shared }) |check| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "checked", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const fallback = try b.constU64(42);
+        const sign = try b.constU64(1 << 63);
+        const value = if (sub) try b.sub(x, y) else try b.add(x, y);
+        const changed = try b.bitXor(x, value);
+        const bits = try b.bitAnd(changed, try b.bitXor(y, if (sub) x else value));
+        if (check == .select) {
+            try b.ret(try b.select(.u64, try b.cmp(.cmp_ult, bits, sign), value, fallback));
+        } else {
+            const ov = try b.createBlock();
+            const ok = try b.createBlock();
+            try b.branch(try b.cmp(.cmp_ule, sign, bits), ov, ok);
+            b.switchToBlock(ov);
+            try b.ret(if (check == .shared) changed else fallback);
+            b.switchToBlock(ok);
+            try b.ret(value);
+        }
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        const arithmetic = if (sub) enc.subsReg(0, 0, 0) else enc.addsReg(0, 0, 0);
+        const fused = for (words[1..], 0..) |w, i| {
+            if (words[i] & 0xffe0_fc00 != arithmetic) continue;
+            if (check == .select or w & 0xff00_001e == 0x5400_0006) break true;
+        } else false;
+        try t.expectEqual(check != .shared, fused);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            const cases = [_]i64{ std.math.minInt(i64), -1, 0, 1, std.math.maxInt(i64) };
+            for (cases) |left| for (cases) |right| {
+                const answer = if (sub) @subWithOverflow(left, right) else @addWithOverflow(left, right);
+                const on_overflow = if (check == .shared) left ^ answer[0] else 42;
+                const expected: i64 = if (answer[1] != 0) on_overflow else answer[0];
+                try t.expectEqual(@as(u64, @bitCast(expected)), try jit.runJitRaw(image.words.items, @bitCast(left), @bitCast(right), 0));
+            };
+        }
+    };
+}
+
 test "native SSA compiles unsigned add overflow to ADDS+B.CS and 32-bit arithmetic to W ALU" {
     const t = std.testing;
     const a = t.allocator;

@@ -44,3 +44,21 @@ pub fn made(f: *const ssa.Function, id: Id, op: Op) ?ssa.Inst {
     const x = f.insts.get(id);
     return if (x.ty == .u64) x else null;
 }
+
+/// A complete five-row signed check in order, from the arithmetic through its comparison.
+/// A consumer can replace the whole group only when the intermediate results stay inside.
+pub fn group(f: *const ssa.Function, first: Id, last: Id) ?bool {
+    if (last - first != 4) return null;
+    const ops = f.insts.items(.op);
+    if (ops[first] != .add and ops[first] != .sub) return null;
+    if (ops[first + 1] != .bit_xor or ops[first + 2] != .bit_xor or ops[first + 3] != .bit_and) return null;
+    if (!pairs(f.insts.get(first + 3), first + 1, first + 2)) return null;
+    const cmp = f.insts.get(last);
+    if (cmp.lhs != first + 3 and cmp.rhs != first + 3) return null;
+    const check = addSub(f, cmp, literal(f, cmp.lhs), literal(f, cmp.rhs)) orelse return null;
+    return if (check.of.result == first) check.truth else null;
+}
+
+fn literal(f: *const ssa.Function, id: Id) ?u64 {
+    return if (id < f.insts.len and f.insts.items(.op)[id] == .const_u64) f.constValueAt(id) else null;
+}

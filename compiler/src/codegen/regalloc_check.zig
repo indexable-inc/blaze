@@ -1685,8 +1685,9 @@ pub fn For(comptime Isa: type) type {
         /// a place of that value.
         fn answers(c: *Self) bool {
             const i = c.last - 1;
-            // A sum and its carry are one instruction.
-            if (c.first != i and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub))) return false;
+            // Arithmetic can produce its carry or its signed overflow flag alongside its result.
+            if (c.first != i and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub)) and
+                ssa.overflow.group(c.in.f, c.first, i) == null) return false;
             const v = switch (c.ops[i]) {
                 .adds_c, .subs_b => i,
                 .select => c.lhs[i],
