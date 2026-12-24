@@ -1,7 +1,7 @@
 //! City furniture is placed in order along the two curbs of each street.
 //! A single seeded stream feeds the pavements, lamps, trees and then lots.
 use super::super::district::{Plan, Pos, COLS, ROWS, ZERO, sample, slope, water};
-use super::{Town, Color};
+use super::{Town, Color, CELL, LAMP_COLUMNS, LAMP_START};
 use super::lots::tall;
 
 #[derive(Clone,Copy)]
@@ -99,6 +99,16 @@ impl Garden {
         if !self.free(p) {return Ok(());}
         let light=(power*(0.85+sample(mut self.seed)*0.3)) as f32;
         let seed=sample(mut self.seed);
+        let x=((p.x+self.a)/CELL) as usize;
+        let y=((p.y+1.0/2.25)/CELL) as usize;
+        let index=LAMP_START+(y*LAMP_COLUMNS+2*x)*4;
+        let Some(cell)=town.data.get_mut(index..index+8) else {return Err(core::fmt::Error);};
+        for bulb in cell.chunks_exact_mut(4) {
+            if bulb.len()==4 && bulb[2]==0.0 {
+                bulb.copy_from_slice(&[p.x as f32,p.y as f32,light,seed as f32]);
+                break;
+            }
+        }
         town.object(p,0.0,[0.0006,0.0006,0.0112],0.0,0,[0.10,0.10,0.11],seed)?;
         town.object(p,0.0112,[0.0012,0.0012,0.0008],0.0,9,[light,0.95*light,0.86*light],seed)
     }
@@ -223,13 +233,9 @@ impl Garden {
                 x+=0.020;
             }
         }
-        let paints:[[f32;3];8]=[[0.62,0.62,0.61],[0.10,0.10,0.105],[0.30,0.31,0.32],[0.44,0.45,0.46],
-            [0.70,0.69,0.66],[0.055,0.085,0.13],[0.27,0.045,0.035],[0.16,0.19,0.17]];
         for &(p,t) in &self.parked[..self.cars] {
-            let k=paints[(sample(mut self.seed)*8.0) as usize%8];
-            let seed=sample(mut self.seed);
-            town.object(p,0.0006,[0.0088,0.0040,0.0015],t,13,k,seed)?;
-            town.object(p,0.0021,[0.0045,0.0035,0.0014],t,13,[0.03,0.035,0.04],seed)?;
+            let k=super::motion::paint(mut self.seed);
+            town.car(p,t,k,sample(mut self.seed),1.0,false)?;
         }
         Ok(())
     }

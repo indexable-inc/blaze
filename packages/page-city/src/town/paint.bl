@@ -11,8 +11,8 @@ fn shader(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
         875 => &[SOFT],
         876 => &[MESH],
         877 => &[HASH, HOUSE, HEIGHT],
-        878 => &[HASH, AIR, GATHER],
-        879 => &[HASH, HOUSE, AIR, SKIN],
+        878 => &[HASH, AIR, LAMPS, GATHER],
+        879 => &[HASH, HOUSE, AIR, LAMPS, SKIN],
         880 => &[FILM, OVER],
         882 => &[FILM, MOVING],
         _ => return Err(core::fmt::Error),
@@ -56,10 +56,11 @@ void project(){
 }
 void building(int face,vec2 uv){
   vec2 q[4]=vec2[](pose.xy,pose.zw,extent.xy,extent.zw);
-  vec2 upper[4];
+  vec2 upper[4],inset=vec2(floor(cap.y/4096.),mod(cap.y,4096.))/4096.;
   for(int i=0;i<4;i++){
-    vec2 du=q[(i+1)%4]-q[i],dv=q[(i+3)%4]-q[i];
-    upper[i]=q[i]+du*min(.48,cap.y/max(length(du),1e-6))+dv*min(.48,cap.y/max(length(dv),1e-6));
+    vec2 uv0=(i==1||i==2)?1.-inset:inset;
+    float h=i>=2?1.-inset.y:inset.y;
+    upper[i]=mix(mix(q[0],q[1],uv0.x),mix(q[3],q[2],uv0.x),h);
   }
   b=1.;
   albedo=unpackRGB(wall.z);
@@ -71,7 +72,7 @@ void building(int face,vec2 uv){
     n=normalize(cross(vec3(edge,0.),vec3(h-p,wall.y-wall.x)));
     k=albedo;m=vec2(cap.z,cap.x);
     const float pitch[8]=float[](.01,.0104,.0108,.0142,.0086,.0092,.01,.0108);
-    u=vec2(uv.x*max(1.,round(length(edge)/pitch[min(7,int(cap.z))])),w.z/.0118);
+    u=vec2(uv.x*max(1.,round(length(edge)/pitch[min(7,int(cap.z))])),(cap.z==7.?w.z-wall.x:w.z)/.0118);
   }else{
     if(face==5||cap.w==1055.)uv=vec2(0.);
     w=vec3(mix(mix(upper[0],upper[1],uv.x),mix(upper[3],upper[2],uv.x),uv.y),wall.y);
@@ -80,7 +81,30 @@ void building(int face,vec2 uv){
   }
   l=w.xy;
 }
+// An icosahedral lobe shares its tree's centre and height with every other
+// lobe. Both offsets distort the profile before shading the outer canopy.
+void foliage(){
+  const float t=1.61803399;
+  const vec3 vertex[12]=vec3[](
+    vec3(-1,t,0),vec3(1,t,0),vec3(-1,-t,0),vec3(1,-t,0),
+    vec3(0,-1,t),vec3(0,1,t),vec3(0,-1,-t),vec3(0,1,-t),
+    vec3(t,0,-1),vec3(t,0,1),vec3(-t,0,-1),vec3(-t,0,1));
+  const int index[60]=int[](0,11,5,0,5,1,0,1,7,0,7,10,0,10,11,1,5,9,5,11,4,11,10,2,10,7,6,7,1,8,
+    3,9,4,3,4,2,3,2,6,3,6,8,3,8,9,4,9,5,2,4,11,6,2,10,8,6,7,9,8,1);
+  vec3 p=normalize(vertex[index[gl_VertexID]]);
+  float r=extent.x*(.80+.22*sin(p.x*5.+pose.w)+.20*sin(p.y*6.+pose.w*2.1)+.12*sin(p.z*7.+pose.w));
+  w=pose.xyz+p*r*vec3(1.,1.,.82);
+  vec3 outward=normalize(w-vec3(cap.xy,cap.z*.45));
+  n=normalize(p+outward*.7);
+  k=wall.xyz*clamp(.45+.6*w.z/cap.z,.35,1.);
+  albedo=wall.xyz;m=vec2(8.,wall.w);u=p.xy;l=w.xy;b=1.;
+}
 void main(){
+  if(extent.w==8.&&cap.w==8.){
+    foliage();
+    project();
+    return;
+  }
   int f=gl_VertexID/6;
   vec2 t=corners[gl_VertexID%6];
   if(cap.w>=1024.){
@@ -93,15 +117,6 @@ void main(){
     vec2 uv=(vec2(f%24,f/24)+.5*(t+1.))*vec2(.26179939,.26179939);
     normal=vec3(cos(uv.x)*sin(uv.y),sin(uv.x)*sin(uv.y),cos(uv.y));
     a=normal-vec3(.09,.43,0.)*normal.z;
-  }else if(extent.w==8.){
-    // Eight faces of each foliage lobe with continuously varying normals.
-    int j=gl_VertexID/3;
-    float angle=float(j&3)*1.57079633;
-    float sign_=j<4?1.:-1.;
-    if(gl_VertexID%3==0)a=vec3(0.,0.,sign_);
-    else { angle+=gl_VertexID%3==1?0.:1.57079633; a=vec3(cos(angle),sin(angle),0.); }
-    if(j>=8)a=vec3(0.);
-    normal=a;
   }else if(f<2){
     float s=f==0?1.:-1.;
     normal=vec3(0.,0.,s);a=vec3(t,s);
@@ -142,13 +157,13 @@ void main(){
     vec3 E=texture(light,.5+.5*w.xy/vec2(A,H)).rgb;
     vec3 c=k*E*(.6+.4*N.z)+E*.12*pow(1.-max(dot(N,V),0.),2.)+.03*E;
     c*=mix(1.1,.86,night);
-    c+=m.y*997.>1.5?vec3(.9,.92,.95):m.y*997.>.5?vec3(.30,.02,.02):vec3(0);
+    c+=m.y>1.5?vec3(.9,.92,.95):m.y>.5?vec3(.30,.02,.02):vec3(0);
     o=vec4(film(c*2.1,1.16),1.);
     return;
   }
   if(z>w.z+.004&&m.x<21.5)hid=.30;
   float d=max(dot(N,S),0.),g=pow(max(dot(R,S),0.),40.),f=pow(1.-max(dot(N,V),0.),3.);
-  vec3 c=m.x>21.5?k*(.72+.42*d)+vec3(1.)*(g*.35+f*.05):k*(.22+.35*d)+g*.2;
+  vec3 c=m.x>22.5?k*(.18+.30*d+.22*N.z):m.x>21.5?k*(.72+.42*d)+vec3(1.)*(g*.35+f*.05):k*(.22+.35*d)+g*.2;
   c=1.-exp(-c*1.28);
   o=vec4(pow(c,vec3(.4545)),1.)*hid;
 }
@@ -172,6 +187,35 @@ void main(){
 }
 "#;
 
+// Inverse-square street lamps. A single random depth sample along each
+// ray softens the shadows as successive frames are accumulated.
+const LAMPS: &str = r#"uniform sampler2D lampT;
+uniform float cell;
+vec3 lamps(vec3 p,vec3 N,float j){
+  if(p.z>.0112+cell)return vec3(0.);
+  ivec2 c=ivec2(floor((p.xy+vec2(A,H))/cell)),size=textureSize(lampT,0);
+  vec3 s=vec3(0.);
+  for(int y=-1;y<2;y++)for(int x=-1;x<2;x++)for(int i=0;i<2;i++){
+    ivec2 g=ivec2((c.x+x)*2+i,c.y+y);
+    if(any(lessThan(g,ivec2(0)))||any(greaterThanEqual(g,size)))continue;
+    vec4 L=texelFetch(lampT,g,0);
+    if(L.z<=0.)continue;
+    vec3 source=vec3(L.xy,.0112),v=source-p;
+    float r2=dot(v,v);
+    if(r2>cell*cell)continue;
+    float r=sqrt(max(1e-10,r2));
+    float f=max(dot(N,v)/r,0.)*smoothstep(-.55,.35,v.z/r)*(1.+6.*pow(1.-clamp(v.z/r,0.,1.),2.));
+    if(f<=0.)continue;
+    float cut=1.-r2*r2/(cell*cell*cell*cell);
+    vec3 q=mix(p+N*.0022,source,j*.9);
+    vec4 h=textureLod(tops,on(q.xy),0.);
+    f*=h.r>q.z+.0006?h.a*.45:1.;
+    s+=mix(PALE,vec3(.90,.95,1.),L.w*.8)*L.z*f*cut*cut/(r2+.000030);
+  }
+  return s*.0000300;
+}
+"#;
+
 const GATHER: &str = r#"in vec2 v;
 uniform float turn;
 out vec4 o;
@@ -187,7 +231,7 @@ void main(){
     vec3 d=vec3(sqrt(1.-z*z)*vec2(cos(t),sin(t)),z);
     E+=trace(w,d,.0022,fract(j*7.31),0.);
   }
-  o=vec4(E*.1+PALE*texture(data,v).b*.16,1.);
+  o=vec4(E*.1+lamps(w,vec3(0,0,1),j),1.);
 }
 "#;
 
@@ -238,6 +282,7 @@ layout(location=1)out vec4 data;
 void main(){
   if(k.w<0.) {
     if(pavement<.5||away(q)<.096)discard;
+    if(k.w< -1.5){skin=vec4(k.rgb,1.);data=vec4(0.,0.,0.,1.);return;}
     vec2 p=q-vec2(A>.7?.03:.10,-.265);
     float track=min(abs(length(p*vec2(1.,2.))-.125),min(abs(p.y-.03*sin((p.x+.17)*20.58)),abs(p.x-.04*sin((p.y+.13)*19.23))));
     float pond=1.-smoothstep(.033,.035,length((p-vec2(.05,-.026))*vec2(1.,2.)));
@@ -275,7 +320,7 @@ vec3 back(vec3 q,vec3 d,vec4 t,float hot){vec2 g=on(q.xy);bool top=t.r-q.z<.0030
 vec3 trace(vec3 p,vec3 d,float t0,float j,float hot){float t=t0*pow(1.55,j);for(int i=0;i<13;i++){vec3 q=p+d*t;if(q.z>.52||abs(q.x)>A-.02444||q.y>.35556||q.y<-.41333){if(d.z>0.)break;return vec3(.05,.055,.07);}vec4 h=textureLod(tops,on(q.xy),0.);if(q.z<h.r){float a=t/1.55,b=t;for(int k=0;k<3;k++){float c=(a+b)*.5;vec3 e=p+d*c;if(e.z<textureLod(tops,on(e.xy),0.).r)b=c;else a=c;}q=p+d*b;return back(q,d,textureLod(tops,on(q.xy),0.),hot);}t*=1.55;}return sky(d);}
 "#;
 
-const SKIN: &str = r#"uniform sampler2D skin,light,way,glare;uniform vec2 jit;in vec3 w,n,k;in vec2 u,l;flat in vec2 m;flat in float b;layout(location=0)out vec4 o;layout(location=1)out vec4 more;
+const SKIN: &str = r#"uniform float turn;uniform sampler2D skin,light,way,glare;uniform vec2 jit;in vec3 w,n,k;in vec2 u,l;flat in vec2 m;flat in float b;layout(location=0)out vec4 o;layout(location=1)out vec4 more;
 const float FL=.01180;
 float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*val(p);p=p*2.03+7.1;a*=.5;}return s;}
 float I(float t,float a,float b){return floor(t)*(b-a)+clamp(fract(t)-a,0.,b-a);}
@@ -284,7 +329,18 @@ vec3 dome(vec3 N){return mix(vec3(.052,.060,.078),vec3(.125,.165,.250),N.z*.5+.5
 void main(){
  vec3 N=normalize(n),V=normalize(vec3(EX,-EY,D)-w),a=k,glow=vec3(0),shiny=N,E=texture(light,on(w.xy)).rgb;float F=0.,kind=m.x,s=m.y,wet=0.,core=0.;vec2 g=on(w.xy);float dirt=fbm(w.xy*70.+w.z*50.+s*9.);
  if(b>.5 && w.z<-.0002) discard;
- E=mix(E,dome(N),.55*(1.-max(n.z,0.)));
+ if(n.z<.5&&kind<8.){
+   vec2 seat=fract(vec2(52.9829189)*fract(vec2(dot(gl_FragCoord.xy,vec2(.06711056,.00583715)),dot(gl_FragCoord.yx+47.,vec2(.06711056,.00583715)))));
+   vec3 p=w+N*.0021;
+   E=vec3(0.);
+   for(int i=0;i<3;i++){
+     vec2 r=fract(seat+(turn*6.+float(i))*vec2(.754877666,.569840291));
+     float z=1.-2.*r.x,t=6.2832*r.y;
+     vec3 d=normalize(N*1.0001+vec3(sqrt(1.-z*z)*vec2(cos(t),sin(t)),z));
+     E+=trace(p,d,.0022,fract(r.x*7.31+r.y),0.);
+   }
+   E=E/3.+lamps(p,N,seat.x);
+ }else if(kind==8.)E=mix(E,dome(N),.55*(1.-max(n.z,0.)));
  if(kind<.5)a*=.86+.26*dirt;
  else if(kind<5.5||(kind>6.5&&kind<7.5)){
   float x0,x1,y0,y1,small=max(fwidth(u.x)*.55,fwidth(u.y)),seen=1.-smoothstep(.40,.85,small);vec2 c=floor(u),f=fract(u);float r=rnd(c+s*91.),r2=rnd(c*1.7+s*37.),r3=rnd(c*2.3+s*17.),r4=rnd(c*.7+s*63.),shop=step(u.y,1.12)*step(kind,5.5)*step(N.z,.5),of=office(kind);bool sheer=kind>3.5&&kind<4.5;

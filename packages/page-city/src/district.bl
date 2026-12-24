@@ -56,12 +56,12 @@ const NONE: Street = Street { a: 0, b: 0, width: 0 };
 type Plan(
     a: f64, cols: usize, first: usize, seed: u32,
     grid: [Corner; COLS*ROWS], points: [Point;CAP], world:[Pos;CAP], degree: [u32;CAP],
-    links: [Street;128], times: [u32;128], extra: usize,
+    links: [Street;128], times: [u32;128], extra: usize, order:[usize;128], streets:usize,
 )
 
 fn plan(a: f64) -> Plan {
     let mut base = Plan(a:a,cols:0,first:0,seed:5,grid:[BLANK; COLS*ROWS],points:[(0,0); CAP],world:[ZERO;CAP],
-        degree:[0;CAP],links:[NONE;128],times:[0;128],extra:super::LAST+1);
+        degree:[0;CAP],links:[NONE;128],times:[0;128],extra:super::LAST+1,order:[0;128],streets:0);
     let ys = [-0.66,-0.51,-0.382,-0.217,-0.083,0.075,0.205,0.355,0.485];
     let mut xs = [0.0;COLS];
     let cx = if a > 0.7 { -0.02 } else { 0.02 };
@@ -177,7 +177,10 @@ impl Plan {
             let Some(link)=super::street(k) else { continue; };
             if a==link.a && b==link.b { id=k; break; }
         }
-        if id>=128 { return; }
+        if id>=128 || self.streets>=128 { return; }
+        // Preserve construction order independently of the keyboard IDs.
+        self.order[self.streets]=id;
+        self.streets+=1;
         if id==self.extra { self.extra+=1; }
         self.links[id]=Street(a:a,b:b,width:if f==3 {27} else if f==2 {20} else {13});
         self.times[id]=(t*562500.0) as u32;

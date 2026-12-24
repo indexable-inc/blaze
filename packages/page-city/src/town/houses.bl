@@ -51,6 +51,17 @@ impl Town {
     // Four xy pairs, two heights and two packed finishes share a standard
     // instance. The last word selects the quadrilateral vertex path.
     fn prism(mut self,q:Quad,lo:f64,hi:f64,kind:u32,k:Color,s:f64,roof:u32,cap:Color,taper:f64)->core::fmt::Result {
+        let (u,v)=if taper>0.0 {
+            (2.0*taper/(q[0].distance(q[1])+q[3].distance(q[2])),2.0*taper/(q[0].distance(q[3])+q[1].distance(q[2])))
+        } else {(0.0,0.0)};
+        self.wedge(q,lo,hi,kind,k,s,roof,cap,u,v)
+    }
+
+    // The two edge fractions specify a smaller top, for sloping roofs,
+    // water tanks, and windshields. Two 12-bit values fit one float.
+    fn wedge(mut self,q:Quad,lo:f64,hi:f64,kind:u32,k:Color,s:f64,roof:u32,cap:Color,u:f64,v:f64)->core::fmt::Result {
+        let fraction=|t:f64| (t.clamp(0.0,0.48)*4096.0+0.5) as u32;
+        let taper=fraction(u)*4096+fraction(v);
         self.push([q[0].x as f32,q[0].y as f32,q[1].x as f32,q[1].y as f32],
             [q[2].x as f32,q[2].y as f32,q[3].x as f32,q[3].y as f32],
             [lo as f32,hi as f32,packed(k),packed(cap)],
@@ -215,7 +226,10 @@ impl Town {
             let mut color=k;
             for j in 0..3 {color[j]*=shade*(1.0+(sample(mut seed) as f32-0.5)*0.14);}
             let angle=sample(mut seed)*9.0;
-            self.object(at,z-q*0.82,[q*2.0,q*2.0,q*1.64],angle,8,color,s)?;
+            self.push([at.x as f32,at.y as f32,z as f32,angle as f32],
+                [q as f32,q as f32,(q*1.64) as f32,8.0],
+                [color[0],color[1],color[2],s as f32],
+                [p.x as f32,p.y as f32,h as f32,8.0])?;
         }
         self.group(first,square(p,r),true)
     }

@@ -133,6 +133,10 @@ const PLAN: [Point; 60] = [
 #[derive(Clone, Copy)]
 type Street(a: usize, b: usize, width: i32)
 
+impl Street {
+    fn radius(self)->f64 { match self.width {27=>0.0245,20=>0.018,_=>0.0115} }
+}
+
 fn street(id: usize) -> Street? {
     let (a, step, width) = match id {
         1..=45 => {
@@ -645,10 +649,10 @@ fn controls(out: &mut impl core::fmt::Write, scene: Scene, overlay: bool) -> cor
         let (x,y) = scene.plan.points[s.a];
         let (u,v) = scene.plan.points[s.b];
         let action = if closed[id] { "Open" } else { "Close" };
-        if closed[id] {
+        if closed[id] && !overlay {
             let (a,b) = mix((x,y), (u,v), 1, 7);
             let (c,d) = mix((u,v), (x,y), 1, 7);
-            if !overlay { write!(out, r##"<path d="M{a} {b}L{c} {d}" stroke="url(#city-hatch)" stroke-width="{}"/>"##, s.width*3/4)?; }
+            write!(out, r##"<path d="M{a} {b}L{c} {d}" stroke="url(#city-hatch)" stroke-width="{}"/>"##, s.width*3/4)?;
             let angle = math::atan2((v-y) as f64, (u-x) as f64)*57.29578;
             let scale = s.width as f64 / 20.0;
             for (p,q) in [(a,b),(c,d)] {

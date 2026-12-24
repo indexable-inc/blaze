@@ -153,6 +153,10 @@ impl Lot {
             span.clear(o,0.0105) && q.iter().enumerate().all(|(i,p)|span.clear(*p,0.0105) && span.clear(p.mix(q[(i+1)%4],0.5),0.0105))
         });
         if !dry || !valid(q,4) || w.min(h)<=0.012 || !clear || self.inside || sample(mut garden.seed)<0.05 {
+            if dry && w.min(h)>0.006 {
+                let grass=[0.07,0.095,0.032];
+                town.prism(shrink(q,0.0015),0.0,0.00012,0,grass,0.0,12,grass,0.0)?;
+            }
             for _ in 0..5 {
                 let p=at(q,0.1+sample(mut garden.seed)*0.8,0.1+sample(mut garden.seed)*0.8);
                 if !p.wet(0.060) && garden.open(p,0.006) {

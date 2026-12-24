@@ -1,13 +1,13 @@
 //! Cache a model for each viewport. Rerouting moves only the groups that
 //! hide the path, and never regenerates a building or resamples a tree.
-use super::{Scene,Town,PX,HEADER,STRIDE,LIMIT};
+use super::{Scene,Town,HEADER,STRIDE,LIMIT};
 use super::super::district::{Pos,ZERO};
 use super::lots::{Quad,center};
 
 const GROUPS:usize=2048;
 #[derive(Clone,Copy)]
-type Group(q:Quad,height:f64,first:usize,end:usize,tree:bool,start:f32,target:f32,current:f32)
-const EMPTY:Group=Group {q:[ZERO;4],height:0.0,first:0,end:0,tree:false,start:0.0,target:0.0,current:0.0};
+type Group(corners:[[f32;2];4],height:f64,first:usize,end:usize,tree:bool,start:f32,target:f32,current:f32)
+const EMPTY:Group=Group {corners:[[0.0;2];4],height:0.0,first:0,end:0,tree:false,start:0.0,target:0.0,current:0.0};
 type Model(a:f64,groups:[Group;GROUPS],count:usize,houses:usize,bridges:usize)
 const NEW:Model=Model {a:0.0,groups:[EMPTY;GROUPS],count:0,houses:0,bridges:0};
 
@@ -41,15 +41,19 @@ impl Road {
 
 impl Group {
     fn cover(self,road:Road)->f32 {
-        let p=center(self.q);
+        let mut q=[ZERO;4];
+        for i in 0..4 {
+            q[i]=Pos(x:self.corners[i][0] as f64,y:self.corners[i][1] as f64);
+        }
+        let p=center(q);
         if p.distance(road.mid)>road.len+self.height*0.6+0.09 {return 0.0;}
         let (dx,dy)=((p.x+0.45)/5.0,(p.y+2.15)/5.0);
-        if !road.intersects(self.q,dx,dy,self.height) {return 0.0;}
+        if !road.intersects(q,dx,dy,self.height) {return 0.0;}
         if self.tree {return (self.height+0.002) as f32;}
         let (mut low,mut high)=(0.0,self.height);
         for _ in 0..9 {
             let mid=(low+high)*0.5;
-            if road.intersects(self.q,dx,dy,mid) {high=mid;} else {low=mid;}
+            if road.intersects(q,dx,dy,mid) {high=mid;} else {low=mid;}
         }
         (self.height-(low-0.001).max(0.011)).max(0.0) as f32
     }
@@ -66,7 +70,9 @@ impl Town {
         }
         let Some(g)=self.model.groups.get_mut(self.model.count) else {return Err(core::fmt::Error);};
         let roads=self.data[0] as usize;
-        *g=Group(q:q,height:h as f64,first:first-roads,end:self.used-roads,tree:tree,..EMPTY);
+        let mut corners=[[0.0;2];4];
+        for i in 0..4 { corners[i]=[q[i].x as f32,q[i].y as f32]; }
+        *g=Group(corners:corners,height:h as f64,first:first-roads,end:self.used-roads,tree:tree,..EMPTY);
         self.model.count+=1;
         if !tree {self.model.houses+=1;}
         Ok(())
@@ -79,13 +85,12 @@ impl Town {
             if !self.search.lit[id] {continue;}
             let s=scene.plan.links[id];
             if s.width==0 {continue;}
-            let Some(&(x,y))=scene.plan.points.get(s.a) else {continue;};
-            let Some(&(u,v))=scene.plan.points.get(s.b) else {continue;};
-            let (dx,dy)=((u-x) as f64,(y-v) as f64);
-            let l=math::sqrt(dx*dx+dy*dy);
+            let Some(a)=scene.plan.world.get(s.a) else {continue;};
+            let Some(b)=scene.plan.world.get(s.b) else {continue;};
+            let (dx,dy)=(b.x-a.x,b.y-a.y);
+            let l=a.distance(*b);
             if l==0.0 {continue;}
-            let p=Pos(x:(x+u-960) as f64/(2.0*PX),y:(500-y-v) as f64/(2.0*PX));
-            let road=Road(mid:p,c:dx/l,s:dy/l,len:l/(2.0*PX)+0.0074,width:(s.width as f64*0.41/PX).max(0.0114));
+            let road=Road(mid:a.mix(*b,0.5),c:dx/l,s:dy/l,len:l*0.5+0.0074,width:(s.radius()*0.82).max(0.0114));
             for g in groups.iter_mut() {g.target=g.target.max(g.cover(road));}
         }
     }
