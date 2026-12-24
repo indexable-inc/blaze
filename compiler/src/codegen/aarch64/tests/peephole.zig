@@ -51,7 +51,11 @@ const rewrites = [_]Rewrite{
     .{ .name = "ldp", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
     .{ .name = "stp", .old = &.{ enc.str64Imm(0, 2, 6), enc.str64Imm(1, 2, 7), enc.RET } },
     .{ .name = "ldp across copy", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.movReg(3, 0), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 10 },
-    .{ .name = "stp across copy", .old = &.{ enc.str64Imm(0, 2, 6), enc.movReg(1, 0), enc.str64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
+    .{ .name = "stp across copy", .old = &.{ enc.str64Imm(0, 2, 6), enc.movReg(0, 1), enc.str64Imm(0, 2, 7), enc.RET } },
+    .{ .name = "ldp of halves, upper first", .old = &.{ enc.ldr32Imm(0, 2, 7), enc.ldr32Imm(1, 2, 6), enc.RET }, .live = returned | 2 },
+    .{ .name = "stp of halves, upper first", .old = &.{ enc.str32Imm(0, 2, 7), enc.str32Imm(1, 2, 6), enc.RET } },
+    .{ .name = "ldp over loads and a sum", .old = &.{ enc.ldr64Imm(3, 2, 6), enc.ldr64Imm(4, 5, 1), enc.addReg(4, 4, 3), enc.ldrbImm(6, 2, 3), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 0x5a },
+    .{ .name = "stp over a product", .old = &.{ enc.str32Imm(0, 2, 6), enc.mulReg(1, 3, 4), enc.str32Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
     .{ .name = "forward", .old = &.{ enc.str64Imm(1, SP, 1), enc.ldr64Imm(0, SP, 1), enc.RET } },
     .{ .name = "cbz", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 3), enc.movReg(0, 1), enc.RET, enc.movReg(0, 2), enc.RET } },
     .{ .name = "csel", .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movReg(0, 1), enc.b(2), enc.movReg(0, 2), enc.RET } },
@@ -134,7 +138,9 @@ test "peephole check refuses each unproved side condition" {
         .{ .name = "base lost to the first load", .old = &.{ enc.ldr64Imm(2, 2, 0), enc.ldr64Imm(0, 2, 1), enc.RET }, .new = &.{ enc.ldp64(2, 0, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "loads exchanged", .old = &.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldp64(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "stores exchanged", .old = &.{ enc.str32Imm(0, 2, 1), enc.str32Imm(3, 2, 0), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
-        .{ .name = "loads that are no neighbours in the other order", .old = &.{ enc.ldr64Imm(0, 2, 2), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldr64Imm(3, 2, 0), enc.ldr64Imm(0, 2, 2), enc.RET }, .cuts = &.{ 0, none, 2 } },
+        .{ .name = "loads in the other order around a store", .old = &.{ enc.ldr64Imm(0, 2, 2), enc.str64Imm(4, 5, 0), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldr64Imm(3, 2, 0), enc.str64Imm(4, 5, 0), enc.ldr64Imm(0, 2, 2), enc.RET }, .cuts = &.{ 0, none, none, 3 } },
+        .{ .name = "stores that are no neighbours in the other order", .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(4, 5, 0), enc.RET }, .new = &.{ enc.str64Imm(4, 5, 0), enc.str64Imm(0, 2, 0), enc.RET }, .cuts = &.{ 0, none, 2 } },
+        .{ .name = "one of two equal loads dropped", .old = &.{ enc.ldr64Imm(0, 2, 0), enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{ enc.ldr64Imm(0, 2, 0), enc.RET }, .cuts = &.{ 0, 1, 1 } },
         .{ .name = "a word as two halves", .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(3, 2, 1), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "base lost to the upper load", .old = &.{ enc.ldr32Imm(2, 2, 1), enc.ldr32Imm(0, 2, 0), enc.RET }, .new = &.{ enc.ldp32(0, 2, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "load dropped", .old = &.{ enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
@@ -295,6 +301,36 @@ test "peephole rejects live temporaries, second entries, live flags and invalid 
     }) |words| try expectStream(words, words);
 }
 
+test "peephole brings neighbours in memory together over arithmetic that does not touch them" {
+    const sum = enc.addReg(4, 5, 6);
+    const load = enc.ldr64Imm(1, 2, 0);
+    const store = enc.str32Imm(1, SP, 5);
+    try expectStream(&.{ load, sum, enc.cmpImm(4, 0), enc.ldr64Imm(3, 2, 1), enc.RET }, &.{ enc.ldp64(1, 3, 2, 0), sum, enc.cmpImm(4, 0), enc.RET });
+    // The stored value is made on the way.
+    try expectStream(&.{ store, enc.mulReg(3, 4, 5), store + 0x400 + 2, enc.RET }, &.{ enc.mulReg(3, 4, 5), enc.stp32(1, 3, SP, 5), enc.RET });
+    // Three in a row are one pair and one more.
+    try expectStream(&.{ store, sum, store + 0x400, sum, store + 0x800, enc.RET }, &.{ sum, enc.stp32(1, 1, SP, 5), sum, store + 0x800, enc.RET });
+    for ([_][]const u32{
+        &.{ load, enc.addReg(2, 5, 6), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.addReg(4, 3, 6), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.addReg(3, 5, 6), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.maddReg(4, 5, 6, 3), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.movk(3, 7, 1), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.str64Imm(5, 6, 0), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, sum, sum, sum, sum, sum, sum, sum, enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.ldr64Imm(4, 3, 0), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.ldr64Imm(2, 5, 0), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.ldar(.double, 4, 5), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.NOP, enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.ldr64Imm(4, 5, 0), enc.NOP, enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, sum, enc.ldr64Imm(3, 2, 2), enc.RET },
+        &.{ enc.cbz(5, 2), load, sum, enc.ldr64Imm(3, 2, 1), enc.cbz(5, -2), enc.RET },
+        &.{ store, enc.addReg(1, 5, 6), store + 0x400, enc.RET },
+        &.{ store, enc.addImm(SP, SP, 16, false), store + 0x400, enc.RET },
+        &.{ store, enc.ldr64Imm(5, 6, 0), store + 0x400, enc.RET },
+    }) |words| try expectStream(words, words);
+}
+
 test "peephole copy between accesses respects register hazards and alternate entries" {
     const load = enc.ldr64Imm(1, 2, 0);
     const next = enc.ldr64Imm(3, 2, 1);
@@ -306,8 +342,6 @@ test "peephole copy between accesses respects register hazards and alternate ent
         &.{ load, enc.movReg(0, 3), next, enc.RET },
         &.{ load, enc.movReg(3, 0), next, enc.RET },
         &.{ store, enc.movReg(2, 0), last, enc.RET },
-        &.{ store, enc.movReg(31, 0), enc.str64Imm(31, 2, 1), enc.RET },
-        &.{ store, enc.movReg(29, 0), last, enc.RET },
         &.{ enc.cbz(0, 2), load, copy, next, enc.RET },
         &.{ enc.cbz(0, 3), store, copy, last, enc.RET },
         &.{ store, enc.str64Imm(0, 2, 4), last, enc.RET },

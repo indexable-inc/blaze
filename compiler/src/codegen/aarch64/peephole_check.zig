@@ -567,18 +567,16 @@ const Check = struct {
         if (top.tag == .store and top.k == 8 and top.b == try c.plus(at, 8)) top = c.terms.items[top.a];
         if (top.tag == .store and top.b == at and top.k == 8 and width == 8) return top.c;
         const v = try c.term(.{ .tag = .load, .a = s.memory, .b = at, .k = width });
-        // Loads of neighbours have one form too, if nothing was written between them.
-        const seen = c.terms.items[s.loads];
-        if (seen.tag == .seen_load) {
-            const upper = c.terms.items[seen.b];
-            if (upper.a == s.memory and upper.k == width and width <= 8 and upper.b == try c.plus(at, width)) {
-                const low = try c.term(.{ .tag = .seen_load, .a = seen.a, .b = v });
-                s.loads = try c.term(.{ .tag = .seen_load, .a = low, .b = seen.b });
-                return v;
-            }
-        }
-        s.loads = try c.term(.{ .tag = .seen_load, .a = s.loads, .b = v });
+        s.loads = try c.seen(s.loads, s.memory, v);
         return v;
+    }
+    /// Loads with nothing written between them have one order here, whatever that in the code is: the processor does not
+    /// keep it either. What needs one is an acquire load, and `memory` counts that as a write.
+    fn seen(c: *Check, loads: u32, memory_in: u32, v: u32) Error!u32 {
+        const last = c.terms.items[loads];
+        if (last.tag == .seen_load and last.b > v and c.terms.items[last.b].a == memory_in)
+            return c.term(.{ .tag = .seen_load, .a = try c.seen(last.a, memory_in, v), .b = last.b });
+        return c.term(.{ .tag = .seen_load, .a = loads, .b = v });
     }
 
     /// The new words' calls take their facts from the old ones, in order.

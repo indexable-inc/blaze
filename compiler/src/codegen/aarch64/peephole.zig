@@ -164,6 +164,66 @@ fn pair(a: u32, b: u32) ?u32 {
     if (x.width == 4) return if (x.load) enc.ldp32(low, high, rn(a), off) else enc.stp32(low, high, rn(a), off);
     return if (x.load) enc.ldp64(low, high, rn(a), off) else enc.stp64(low, high, rn(a), off);
 }
+/// What an instruction reads and writes of the integer registers, a bit for each. 31 stands for zero and for the stack
+/// pointer, and a field that is no register may be counted as one: too much is safe.
+const Registers = struct {
+    reads: u32,
+    writes: u32,
+    /// For arithmetic on them. Null for everything else, also for the place of a word that is still to come.
+    fn of(w: u32) ?Registers {
+        const d = @as(u32, 1) << rd(w);
+        const n = @as(u32, 1) << rn(w);
+        const m = @as(u32, 1) << rm(w);
+        if (w & 0x0e000000 == 0x0a000000) {
+            const third = if (w & 0x1f000000 == 0x1b000000) @as(u32, 1) << @truncate(w >> 10) else 0;
+            return .{ .reads = n | m | third, .writes = d };
+        }
+        return switch (w >> 23 & 63) {
+            0b100010, 0b100011, 0b100100 => .{ .reads = n, .writes = d },
+            // Some of these keep a part of what the register held.
+            0b100101 => .{ .reads = d, .writes = d },
+            0b100110 => .{ .reads = n | d, .writes = d },
+            0b100111 => .{ .reads = n | m, .writes = d },
+            else => null,
+        };
+    }
+    /// For a plain load of one register, integer or vector, at a fixed distance from another.
+    fn loaded(w: u32) ?Registers {
+        const vector = w & 0x04000000 != 0;
+        const at = w & 0x3b000000 == 0x39000000 or w & 0x3b200c00 == 0x38000000;
+        const opc = w >> 22 & 3;
+        if (!at or opc != 1 and !(vector and opc == 3)) return null;
+        return .{ .reads = @as(u32, 1) << rn(w), .writes = if (vector) 0 else @as(u32, 1) << rd(w) };
+    }
+};
+/// How many words may stand between two accesses that become one. A turn of a hash is a product, a sum, a rotation, a
+/// product and a mask.
+const reach = 6;
+/// The place of a neighbour in memory that can come next to the access `w[0]`: a load goes up to the first one, over
+/// arithmetic and other loads, and for a store the first one goes down to it, over arithmetic. Null too if it is next to
+/// it already.
+fn neighbour(w: []const u32, entries: anytype) ?usize {
+    const a = w[0];
+    const x = Access.decode(a) orelse return null;
+    var between: Registers = .{ .reads = 0, .writes = 0 };
+    for (1..@min(w.len, reach + 2)) |k| {
+        if (entries[k].incoming != 0) return null;
+        if (pair(a, w[k]) == null) {
+            const r = Registers.of(w[k]) orelse (if (x.load) Registers.loaded(w[k]) else null) orelse return null;
+            between.reads |= r.reads;
+            between.writes |= r.writes;
+            continue;
+        }
+        if (k == 1) return null;
+        const base = @as(u32, 1) << rn(a);
+        const lost = if (x.load)
+            (between.writes & base) | ((between.reads | between.writes) & (@as(u32, 1) << rd(w[k])))
+        else
+            between.writes & (base | (@as(u32, 1) << rd(a)));
+        return if (lost == 0) k else null;
+    }
+    return null;
+}
 // Hoist the second access over one scratch-register copy. Stores can
 // consume the original source directly. Loads cannot change the copy.
 fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
@@ -388,6 +448,17 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     var i: usize = 0;
     while (i < words.len) {
         const w = words[i..];
+        if (neighbour(w, entries[i..])) |k| {
+            const moved, const by: usize = if (w[0] & 0x400000 != 0) .{ .{ i + 1, i + k + 1 }, k - 1 } else .{ .{ i, i + k }, 1 };
+            std.mem.rotate(u32, words[moved[0]..moved[1]], by);
+            // Who comes in at the first of them still finds all of them.
+            var ends: [reach + 1]bool = undefined;
+            const last_use = ends[0 .. moved[1] - moved[0]];
+            for (last_use, entries[moved[0]..moved[1]]) |*to, e| to.* = e.last_use;
+            std.mem.rotate(bool, last_use, by);
+            for (last_use, entries[moved[0]..moved[1]]) |from, *e| e.last_use = from;
+            for (entries[i + 1 .. i + k + 1]) |*e| e.inside = true;
+        }
         const a = w[0];
         map[i] = out;
         if (Constant.init(w, entries[i..])) |c| {
