@@ -80,7 +80,8 @@ pub const Vector = packed struct(u56) {
     dst: u5 = 0,
     /// Of an operation with three inputs.
     third: u5 = 0,
-    _: u4 = 0,
+    rhs_lane_zero: bool = false,
+    _: u3 = 0,
     lhs_off: u12 = 0,
     rhs_off: u12 = 0,
 };

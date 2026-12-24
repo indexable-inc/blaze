@@ -513,7 +513,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vsub_f32x4 => enc.neonBinary(0x4ea0d400, out_reg, n, m),
         .vsub_f64x2 => enc.neonBinary(0x4ee0d400, out_reg, n, m),
         .vmul_f32x4 => enc.neonBinary(0x6e20dc00, out_reg, n, m),
-        .vmul_f64x2 => enc.neonBinary(0x6e60dc00, out_reg, n, m),
+        .vmul_f64x2 => enc.neonBinary(if (plan.rhs_lane_zero) 0x4fc09000 else 0x6e60dc00, out_reg, n, m),
         .vdiv_f32x4 => enc.neonBinary(0x6e20fc00, out_reg, n, m),
         .vdiv_f64x2 => enc.neonBinary(0x6e60fc00, out_reg, n, m),
         .vlow_u8x16 => enc.neonBinary(0x4e003800, out_reg, n, m),

@@ -31,6 +31,79 @@ test "native NEON broadcasts a scalar double without a trip through an integer" 
     }
 }
 
+const ProductCheck = struct {
+    const machine = @import("../regalloc_decode.zig");
+    const check = @import("../../regalloc_check.zig");
+    witness: machine.Witness = .{ .see = see },
+    seen: bool = false,
+
+    fn see(w: *machine.Witness, in: check.Input, isa: machine.Decoder) void {
+        const self: *ProductCheck = @fieldParentPtr("witness", w);
+        self.plant(in, isa) catch |err| std.debug.panic("checking lane product: {t}", .{err});
+    }
+
+    fn plant(self: *ProductCheck, in: check.Input, isa: machine.Decoder) !void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const copy = try a.dupe(u32, isa.words);
+        for (isa.words, 0..) |word, i| {
+            if (word & 0xffe0fc00 != 0x4fc09000) continue;
+            // Feed the wrong scalar, then use both lanes of the right register.
+            for ([_]u32{ word ^ (1 << 16), (word & ~@as(u32, 0xffe0fc00)) | 0x6e60dc00 }) |bad| {
+                copy[i] = bad;
+                var fault = check.Fault{};
+                try std.testing.expectError(error.WrongAllocation, check.For(machine.Decoder).run(a, in, .{ .words = copy }, &fault));
+            }
+            self.seen = true;
+            return;
+        }
+    }
+};
+
+test "native NEON multiplies by a live scalar lane without a broadcast" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |only_products| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "scale", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pair = try b.load128(.f64x2, try b.param(0), 0);
+        const scale = try b.fneg(try b.reinterpret(try b.param(1), .f64));
+        const both = try b.v128(.vsplat64, scale, ssa.NONE);
+        const once = try b.v128(.vmul_f64x2, pair, both);
+        const twice = try b.v128(if (only_products) .vmul_f64x2 else .vadd_f64x2, once, both);
+        const sum = try b.v128(.vsum_f64x2, twice, ssa.NONE);
+        try b.ret(try b.reinterpret(try b.fadd(sum, scale), .u64));
+        _ = try module.addFunction(a, try b.finish());
+        try ssa.validateModule(a, &module);
+        var probe = ProductCheck{};
+        if (only_products) ProductCheck.machine.witness = &probe.witness;
+        defer ProductCheck.machine.witness = null;
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        try std.testing.expectEqual(only_products, probe.seen);
+        var broadcasts: u32 = 0;
+        var products: u32 = 0;
+        for (image.words.items) |w| {
+            broadcasts += @intFromBool(w & 0xfffffc00 == 0x4e080400);
+            products += @intFromBool(w & 0xffe0fc00 == 0x4fc09000);
+        }
+        try std.testing.expectEqual(@as(u32, if (only_products) 0 else 1), broadcasts);
+        try std.testing.expectEqual(@as(u32, if (only_products) 2 else 0), products);
+        const v = [2]f64{ 0.25, -3.0 };
+        for ([_]f64{ -0.0, 0.0, -1.5, 0x1p-512 }) |s| {
+            const result = try jit.runJitRaw(image.words.items, @intFromPtr(&v), @bitCast(-s), 0);
+            const x = v[0] * s;
+            const y = v[1] * s;
+            const total = if (only_products) x * s + y * s else (x + s) + (y + s);
+            try std.testing.expectEqual(@as(u64, @bitCast(total + s)), result);
+        }
+    }
+}
+
 test "native NEON horizontal double sum keeps scalar rounding and signed zero" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const a = std.testing.allocator;
