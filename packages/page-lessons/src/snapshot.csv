@@ -202,7 +202,7 @@ intern,5134,277,64,40
 iter,1005,79,19,0
 jq,6808,316,3,0
 js,6464,152,11,0
-json,4052,267,42,0
+json,4059,268,42,0
 json-bench,613,33,1,0
 json-pick,432,28,4,0
 jwt,1231,42,6,0
@@ -260,7 +260,7 @@ page-games,2109,93,22,0
 page-hill,456,25,2,14
 page-lessons,897,47,8,0
 page-mixer,291,13,4,0
-page-ocean,909,32,11,0
+page-ocean,965,35,12,0
 page-play,151,7,3,0
 page-relations,668,36,9,0
 page-ship,1120,69,12,0

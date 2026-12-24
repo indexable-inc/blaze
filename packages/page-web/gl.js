@@ -185,6 +185,7 @@ export function ocean(canvas, wasm, text, patch, invalidate) {
     for (const step of steps) {
       const [op,a,b,c={},kind,layer] = step;
       switch (op) {
+        case 'group': run(graph[a],{...frame,...b},count); break;
         case 'draw': {
           if (kind==='points' && !frame.points) break;
           bind(b,layer);
@@ -258,9 +259,9 @@ export function ocean(canvas, wasm, text, patch, invalidate) {
     if (canvas.width!==w) canvas.width=w;
     if (canvas.height!==h) canvas.height=h;
     graph.targets.forEach(allocate);
-    if (first) { run(graph.once,{},0); first = false; }
     collect();
     const frame = packet(t);
+    if (first) { run(graph.once,frame,0); first = false; }
     if (frame.panel) patch(text(wasm.view(frame.panel,t,w,h)));
     const count = wasm.limb_count(frame.pose);
     gl.bindBuffer(gl.ARRAY_BUFFER,instances);

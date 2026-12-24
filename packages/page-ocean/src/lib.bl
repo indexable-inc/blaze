@@ -179,3 +179,25 @@ fn storm_modules_and_boarding() {
     assert_eq!(out.matches(r#"["draw","fft","#).count(),16);
     assert_eq!(out.matches(r#"["draw","keep","#).count(),3);
 }
+
+#[test]
+fn the_first_still_frame_has_a_trail_without_advancing_the_clock() {
+    let mut ship = Voyage::default();
+    let mut out = std::string::String::new();
+    render(mut out, mut ship, -1.0,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
+    let (once, passes) = out.split_once(r#""passes":"#).unwrap();
+    assert_eq!(once.matches(r#"["group","waves""#).count(),70);
+    assert_eq!(once.matches(r#"["swap","past","disp"]"#).count(),70);
+    assert_eq!(once.matches(r#"["draw","churn","wake""#).count(),70);
+    assert_eq!(once.matches(r#"["swap","trail","wake"]"#).count(),70);
+    assert_eq!(passes.matches(r#"["draw","churn","wake""#).count(),1);
+    assert!(!ship.started);
+    ship.advance(1.0,18.0,0.0,0,false,0.0,0.0,true);
+    let origin = ship.origin;
+    assert!(origin[0] > ship.east && origin[1] > ship.north);
+    ship.advance(2.0,18.0,0.0,0,false,0.0,0.0,true);
+    assert_eq!(ship.origin,origin);
+    let before = [ship.east,ship.north];
+    ship.advance(2.1,18.0,0.0,0,false,0.0,0.0,false);
+    assert_eq!(ship.origin,before);
+}
