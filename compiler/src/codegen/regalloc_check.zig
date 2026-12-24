@@ -645,8 +645,7 @@ pub fn For(comptime Isa: type) type {
                     break :blk 0;
                 },
                 .addr => blk: {
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    return c.fail(.wrong_value, r, NONE, cell);
+                    break :blk c.addressOf(cell) orelse return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .undef, .junk, .entry, .arg, .joined => return c.fail(.wrong_value, r, NONE, cell),
             };
@@ -1210,6 +1209,13 @@ pub fn For(comptime Isa: type) type {
             return v < blk.inst_start or v >= blk.inst_end or c.ops[v] == .param or c.ops[v] == .phi;
         }
 
+        /// The operand that is the address `cell`. A place in the frame that lives now has one owner.
+        fn addressOf(c: *const Self, cell: Cell) ?u28 {
+            return for (c.ids[0..c.n], 0..) |v, k| {
+                if (c.holds(cell, id(v)) == true) break @as(u28, 1) << @intCast(k);
+            } else null;
+        }
+
         /// Dependencies when any path may supply the value, null when unusable.
         fn known(c: *Self, cell: Cell) Error!?u28 {
             return switch (cell.tag) {
@@ -1218,7 +1224,8 @@ pub fn For(comptime Isa: type) type {
                 .mem => cell.deps,
                 .res => if (cell.val >> 4 < c.begin) null else FROM_CALL,
                 .constant => if (cell.val < c.const_begin) null else 0,
-                .addr => 0,
+                // One that only this code uses, such as the base of a table, belongs to no operand.
+                .addr => c.addressOf(cell) orelse 0,
                 .in => blk: {
                     for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val and c.entered(v)) {
                         try c.need(c.block, cell.val, id(v));
