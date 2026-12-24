@@ -7,6 +7,9 @@
 //!
 //! The optimizer wants the opposite, a value without its mask, because then more expressions are equal. So this is done to
 //! a function that is about to get its registers.
+//!
+//! The `n` lowest bits of a word are `x & (1 << n) - 1`, or `x & ~(-1 << n)`. A target that takes the inverse of an operand
+//! as it is has nothing left of the subtraction then.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
@@ -16,6 +19,63 @@ const Id = ssa.ValueId;
 /// `lowered` is a copy of `original` that may change. It is made here when there was none.
 pub fn lower(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
     if (!opt.passes.runs(.low_parts)) return;
+    try words(scratch, original, lowered);
+    try counted(scratch, original, lowered);
+}
+
+/// `(1 << n) - 1` as `~(-1 << n)`, where a mask is all that reads it.
+fn counted(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
+    const seen: *const F = if (lowered.*) |*f| f else original;
+    var plan: opt.Rewrite = .{ .a = scratch, .base = seen.insts.len };
+    defer plan.deinit();
+    for (0..seen.insts.len) |i| {
+        const by = ones(seen, @intCast(i)) orelse continue;
+        const power = seen.insts.items(.lhs)[i];
+        if (!only(seen, power, @intCast(i))) continue;
+        for (i + 1..seen.insts.len) |u| {
+            if (seen.insts.items(.op)[u] == .bit_and and only(seen, @intCast(i), @intCast(u))) break;
+        } else continue;
+        const all = try plan.emit(ssa.Inst.makeConst(.u64, std.math.maxInt(u64)));
+        _ = try plan.binary(.shl, all, by);
+        try plan.stage(power, .replace);
+        _ = try plan.binary(.bit_xor, power, all);
+        try plan.stage(@intCast(i), .replace);
+    }
+    if (plan.edits.items.len == 0) return;
+    if (lowered.* == null) lowered.* = try original.clone(scratch);
+    _ = plan.commit(scratch, &lowered.*.?) catch |e| switch (e) {
+        error.OutOfMemory => |full| return full,
+        // Each stands for itself.
+        error.InvalidRewrite => unreachable,
+    };
+}
+
+/// Whether `u` reads `v` once, and nothing else does.
+fn only(f: *const F, v: Id, u: Id) bool {
+    var n: usize = 0;
+    for (0..f.insts.len) |i| {
+        var inputs = f.operands(i);
+        while (inputs.next()) |input| if (input.value == v) {
+            if (i != u) return false;
+            n += 1;
+        };
+    }
+    return n == 1;
+}
+
+/// By how much the 1 is moved up, if `i` is one less than that.
+fn ones(f: *const F, i: Id) ?Id {
+    const x = f.insts.get(i);
+    if (x.ty != .u64 or (x.op != .sub and x.op != .add)) return null;
+    const one: u64 = if (x.op == .sub) 1 else std.math.maxInt(u64);
+    const ops = f.insts.items(.op);
+    if (ops[x.rhs] != .const_u64 or f.constValueAt(x.rhs) != one or ops[x.lhs] != .shl) return null;
+    const s = f.insts.get(x.lhs);
+    if (s.ty != .u64 or ops[s.lhs] != .const_u64 or f.constValueAt(s.lhs) != 1 or ops[s.rhs] == .const_u64) return null;
+    return s.rhs;
+}
+
+fn words(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
     const seen: *const F = if (lowered.*) |*f| f else original;
     for (0..seen.insts.len) |i| {
         if (match(seen, @intCast(i)) != null) break;
@@ -134,6 +194,42 @@ test "a word whose readers all want its low half is made once, without the rest"
                 defer arena.deinit();
                 var i = ssa.Interp.init(arena.allocator(), &m, .{});
                 g.* = try (try i.run(func, &.{ .{ .word = v }, .{ .word = w } })).bits();
+            }
+            try t.expectEqual(got[0], got[1]);
+        };
+    }
+}
+
+test "the mask of the n lowest bits becomes the inverse of those above them" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = struct { add: bool = false, first: bool = false, reader: ssa.Op = .bit_and, again: bool = false, done: bool = true };
+    for ([_]Case{ .{}, .{ .add = true, .first = true }, .{ .reader = .bit_or, .done = false }, .{ .again = true, .done = false } }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "low", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const power = try b.shl(try b.constU64(1), try b.param(1));
+        const mask = if (case.add) try b.add(power, try b.constU64(std.math.maxInt(u64))) else try b.sub(power, try b.constU64(1));
+        const low = if (case.first) try b.binop(case.reader, .u64, mask, x) else try b.binop(case.reader, .u64, x, mask);
+        try b.ret(if (case.again) try b.mul(low, mask) else low);
+        var before = try b.finish();
+        defer before.deinit(a);
+        var changed: ?F = null;
+        defer if (changed) |*f| f.deinit(a);
+        try lower(a, &before, &changed);
+        try t.expectEqual(case.done, changed != null);
+        const f = if (changed) |*f| f else continue;
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .sub));
+        const m: ssa.Module = .{};
+        for ([_]u64{ 0, 1, 0x0123_4567_89ab_cdef, std.math.maxInt(u64) }) |v| for ([_]u64{ 0, 1, 7, 31, 32, 63 }) |n| {
+            var got: [2]u64 = undefined;
+            for (&got, [_]*const F{ &before, f }) |*g, func| {
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer arena.deinit();
+                var i = ssa.Interp.init(arena.allocator(), &m, .{});
+                g.* = try (try i.run(func, &.{ .{ .word = v }, .{ .word = n } })).bits();
             }
             try t.expectEqual(got[0], got[1]);
         };
