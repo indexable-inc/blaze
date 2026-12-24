@@ -53,7 +53,9 @@ Blood is 0.0.20, its programs unchanged, built with `--release --opt 3 --lto ful
 [versus.zig](/compiler/tools/dev/versus.zig). Ours are built with `--opt speed`. Ours are safe Blaze without copies of a
 loop made for speed, and nothing in a program or a package may know the input of a workload.
 
-`bench-inputs NAME SCALE FILE` writes the inputs, the same bytes on every machine.
+`bench-inputs NAME SCALE FILE` writes the same bytes on every machine. Each run builds it once,
+when the first missing file needs generation. Jobs with no input files skip this build, as do
+jobs that only need downloads or the Git path corpus.
 
 ## How it is measured
 
