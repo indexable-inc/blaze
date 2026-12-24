@@ -1,0 +1,5 @@
+fn trip(city: [[u32; 3]; 3], home: usize, work: usize, mut say: impl FnMut(usize)) -> u64? {
+    let way = route::fastest(city, from: home, to: work)?;
+    for stop in way.stops() { say(*stop) }
+    Some(way.cost)
+}
