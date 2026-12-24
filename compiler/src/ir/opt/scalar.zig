@@ -15,6 +15,7 @@ const GvnSlot = @import("gvn.zig").GvnSlot;
 /// Constants that one pass can add. They get the ids after the last instruction.
 pub const max_hoisted = 128;
 const rules = @import("rules.zig");
+const bit_count = @import("bit_count.zig");
 const vector_rules = @import("vector_rules.zig");
 const passes = @import("passes.zig");
 const OptStats = @import("pipeline.zig").OptStats;
@@ -476,7 +477,11 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 stats.folded += 1;
                 return;
             }
-            while (rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
+            // A machine has one instruction for a count of bits. A quarter of it is a second one, and joined with the last
+            // shift of the count it would take all the steps apart again.
+            const counted = cur_op == .lsr and a < orig_n and ops[a] == .lsr and is_const.get(b) and const_val[b] % 64 != 0 and
+                (bit_count.init(func).source(a, u64) != null or bit_count.init(func).source(a, u32) != null);
+            while (if (counted) null else rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
                 .value => |id| {
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, id);
                     canonical[i] = id;

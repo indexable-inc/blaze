@@ -237,7 +237,11 @@ fn fold(c: *C, op: Op, k: @FieldType(Op.Kind, "fold"), dest: places.Slot, from: 
         const every = k.op == .all and k.by == .signs;
         return dest.put(c, try b.cmp(if (every) .cmp_eq else .cmp_ne, found, try b.constU64(if (every) 0xffff else 0)));
     }
-    const across: ?VectorOp = if (k.op == .add and n == registers.bytes) Op.sized(op.lane, .{ .vsum_u8x16, null, .vsum_u32x4, null }) else null;
+    const across: ?VectorOp = if (n != registers.bytes) null else switch (k.op) {
+        .add => Op.sized(op.lane, .{ .vsum_u8x16, null, .vsum_u32x4, null }),
+        .min, .max => if (k.by == .extremes and all.lane.kind == .unsigned and op.lane == 1) (if (k.op == .min) .min else .max) else null,
+        else => null,
+    };
     const word = if (across) |x| try b.v128(x, all.id, ssa.NONE) else word: {
         var half = n / 2;
         while (half >= op.lane) : (half /= 2) all = try r.join(k.op, all.lane, all, try m.upper(all, half));

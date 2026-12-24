@@ -35,6 +35,8 @@ pub const Pass = enum {
     hoisting,
     /// `vector_rules`: what is known of vectors, above all of masks.
     masks,
+    /// `first_lane`: the number of the first lane that a mask has, by the bits of a word.
+    first_lanes,
     // A module.
     reach,
     settled,
