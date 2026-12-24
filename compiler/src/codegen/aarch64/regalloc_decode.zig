@@ -253,6 +253,7 @@ fn word(w: u32, pos: u32) ?Step {
     if (w & 0xFC000000 == 0x14000000) return .{ .kind = .jump, .target = at + signed(26, w) };
     if (w & 0xFF000000 == 0x54000000) return .{ .kind = .cond, .flags_in = true, .target = at + signed(19, n) };
     if (w & 0x7E000000 == 0x34000000) return .{ .kind = .cond, .a = gpr(d), .target = at + signed(19, n) };
+    if (w & 0x7E000000 == 0x36000000) return .{ .kind = .cond, .a = gpr(d), .target = at + signed(14, n) };
 
     if (w & 0x9F800000 == 0x92800000) {
         const shift: u6 = @intCast((w >> 21 & 3) * 16);

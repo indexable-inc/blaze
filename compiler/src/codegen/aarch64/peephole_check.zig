@@ -461,7 +461,12 @@ const Check = struct {
             .jump => s.pos = try c.target(new, x),
             .cond => {
                 const when = if (x.flags_in) try c.condition(s.r[FLAGS], w & 15) else blk: {
-                    var z = try c.isZero(try c.get(s, x.a), wide);
+                    const tested = try c.get(s, x.a);
+                    // TBZ asks what AND with the one bit leaves.
+                    var z = if (w & 0x7E000000 == 0x36000000) z: {
+                        const asked = w >> 31 << 5 | (w >> 19 & 31);
+                        break :z try c.isZero(try c.term(.{ .tag = .band, .a = tested, .k = 0x1000 | (64 - asked & 63) << 6 }), true);
+                    } else try c.isZero(tested, wide);
                     z.is = z.is == (w >> 24 & 1 == 0);
                     break :blk z;
                 };

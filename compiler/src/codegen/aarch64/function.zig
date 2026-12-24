@@ -305,7 +305,7 @@ const Emitter = struct {
                     const is_madd = op == .mul and (next_op == .add or next_op == .sub);
                     const is_narrow32 = (op == .add or op == .sub or op == .mul) and
                         next_op == .bit_and and ops[rhss[i + 1]] == .const_u64 and e.func.constValueAt(rhss[i + 1]) == 0xffff_ffff;
-                    if (is_madd or is_narrow32) try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
+                    if (is_madd or is_narrow32 or decidesBranch(e.func, e.allocation, i)) try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
                 }
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
@@ -665,6 +665,17 @@ const Emitter = struct {
         t.loops.?.text = out.written();
     }
 };
+
+/// Whether all that `v`, one bit of a word, is for is the branch behind it: by itself or compared with 0.
+fn decidesBranch(f: *const Function, a: regalloc.Allocation, v: u32) bool {
+    const ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    if (ops[v] != .bit_and or ops[rhs[v]] != .const_u64 or @popCount(f.constValueAt(rhs[v])) != 1) return false;
+    if (ops[v + 1] == .branch) return lhs[v + 1] == v;
+    if (ops[v + 1] != .cmp_eq and ops[v + 1] != .cmp_ne) return false;
+    return v + 2 < f.insts.len and a.use_count[v + 1] == 1 and ops[v + 2] == .branch and lhs[v + 2] == v + 1;
+}
 
 pub fn compileFunction(
     allocator: Allocator,

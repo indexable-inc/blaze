@@ -243,6 +243,39 @@ test "a carry that only a branch reads is the condition of the branch" {
     };
 }
 
+test "a bit that only a branch reads is asked by the branch" {
+    const a = std.testing.allocator;
+    for ([_]u6{ 0, 5, 31, 32, 63 }) |k| for ([_]bool{ false, true }) |nonzero| for ([_]u5{ 9, 1 }) |t| for ([_]bool{ false, true }) |once| {
+        const mask = enc.encodeLogicalImm64(@as(u64, 1) << k).?;
+        const old = [_]u32{ enc.andImm(t, 1, mask), if (nonzero) enc.cbnz(t, 3) else enc.cbz(t, 3), enc.addImm(2, 2, 1, false), if (once) enc.addImm(2, 2, 4, false) else enc.addReg(2, 2, t), enc.movReg(0, 2), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{0}, .cuts = &cuts });
+        try std.testing.expectEqual(old.len - 1, n);
+        // From the manual: b5 0110110 b40 imm14 Rt, and the next bit says which way.
+        const want = @as(u32, k >> 5) << 31 | 0x3600_0000 | @as(u32, @intFromBool(nonzero)) << 24 | @as(u32, k & 31) << 19 | 3 << 5 | 1;
+        try std.testing.expectEqual(want, words[0]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        if (!once) {
+            try std.testing.expect(try refused(in));
+            continue;
+        }
+        try proof.prove(a, in);
+        for (0..32) |bit| {
+            words[0] = want ^ @as(u32, 1) << @intCast(bit);
+            try std.testing.expect(try refused(in));
+        }
+    };
+    // A target that is too far for the field, and a mask of two bits.
+    var far: [8300]u32 = @splat(enc.NOP);
+    far[0] = enc.andImm(9, 1, enc.encodeLogicalImm64(4).?);
+    far[1] = enc.cbz(9, 8200);
+    far[8299] = enc.RET;
+    try std.testing.expectEqual(far.len, try ph.optimize(a, &far, .strict, .{ .last_use = &.{0} }));
+    var two = [_]u32{ enc.andImm(9, 1, enc.encodeLogicalImm64(6).?), enc.cbz(9, 2), enc.movReg(0, 2), enc.RET };
+    try std.testing.expectEqual(two.len, try ph.optimize(a, &two, .strict, .{ .last_use = &.{0} }));
+}
+
 test "a sum with nothing is compared with what it was made of" {
     const a = std.testing.allocator;
     for (0..2) |k| {

@@ -320,6 +320,16 @@ fn carryBranch(a: u32, b: u32) ?u32 {
     // Without a carry (3), or with one (2).
     return 0x5400_0003 - (b >> 24 & 1) | (b & 0x00FF_FFE0);
 }
+/// `and xT, xN, #1 << k; cbz/cbnz xT`: the branch that asks one bit, for a target `distance` words from the second.
+fn bitBranch(a: u32, b: u32, distance: i64) ?u32 {
+    const t = rd(a);
+    // One bit alone, turned to its place.
+    if (a & 0xFFC0_FC00 != 0x9240_0000 or t == 31 or rn(a) == 31 or b & 0xFE00_001F != 0xB400_0000 | @as(u32, t)) return null;
+    // Words go and none come, so the target only gets nearer.
+    if (distance < -(1 << 13) or distance >= 1 << 13) return null;
+    const k = 64 - (a >> 16 & 63) & 63;
+    return 0x3600_0000 | (k >> 5) << 31 | (b & 0x0100_0000) | (k & 31) << 19 | Branch.bit.relocate(0, distance) | rn(a);
+}
 fn flagsDead(words: []const u32) bool {
     for (words[0..@min(words.len, 32)]) |w| {
         if (w == enc.RET or w & 0xFFE0_001F == 0xD420_0000 or
@@ -548,7 +558,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         }
         if (w.len >= 2 and entries[i + 1].incoming == 0) {
             const b = w[1];
-            if (entries[i].last_use) if (carryBranch(a, b)) |fused| {
+            if (entries[i].last_use) if (carryBranch(a, b) orelse bitBranch(a, b, Branch.conditional.target(b, 0))) |fused| {
                 map[i + 1] = out;
                 words[out] = fused;
                 out += 1;
