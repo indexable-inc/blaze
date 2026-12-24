@@ -51,6 +51,10 @@ impl Room {
     pub(super) const USUAL: Self = Self { rows: 4096, steps: 1 << 18, members: 1 << 18 };
 }
 
+/// The most steps of [`Tables::groups_of`].
+const MOST_ALONE: usize = 1 << 14;
+/// More states than this between two characters are too many for it.
+const MOST_VISITS: usize = 64;
 const BUCKETS: usize = 512;
 /// How often a scan may read each byte: forward, backward, and beyond the matches that it finds.
 const READS: usize = 8;
@@ -153,6 +157,8 @@ pub(super) struct Sorts {
     /// One character of each sort. Empty when there are too many sorts for a table.
     faces: Vec<char>,
     beginnings: Option<Beginnings>,
+    /// Every match begins with this text, if it is not empty. It is longer than what `beginnings` know.
+    prefix: Vec<u8>,
     anchored: bool,
 }
 
@@ -162,12 +168,14 @@ impl Sorts {
         wide: Vec::new(),
         faces: Vec::new(),
         beginnings: None,
+        prefix: Vec::new(),
         anchored: false,
     };
 
     pub(super) fn drop_in<S: Allocator>(&mut self, storage: &S) {
         replace_linear(&mut self.wide, Vec::new()).drop_with_fn(storage, drop);
         replace_linear(&mut self.faces, Vec::new()).drop_with_fn(storage, drop);
+        replace_linear(&mut self.prefix, Vec::new()).drop_with_fn(storage, drop);
     }
 
     #[inline]
@@ -342,6 +350,27 @@ impl<A: Allocator> Nfa<A> {
             }
         }
         self.sorts.beginnings = self.find_beginnings()?;
+        self.find_prefix()
+    }
+
+    /// The text that every match begins with, up to the first choice.
+    fn find_prefix(&mut self) -> Result<(), RegexError> using alloc: Alloc<'_> {
+        let mut at = self.start;
+        while let Some(inst) = self.state(at) {
+            at = match inst {
+                Inst::Char { ch, case_insensitive, next } if !(case_insensitive && ch.is_ascii_alphabetic()) => {
+                    let mut room = [0; 4];
+                    self.sorts.prefix.try_extend_from_slice(ch.encode_utf8(&mut room).as_bytes()).map_err(RegexError::alloc)?;
+                    next
+                }
+                // An anchor that does not hold only takes matches away.
+                Inst::Save { next, .. } | Inst::Anchor { next, .. } => next,
+                Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } | Inst::Split { .. } | Inst::Match => break,
+            };
+        }
+        if self.sorts.prefix.len() < 3 || self.sorts.beginnings.is_none() {
+            self.sorts.prefix.clear();
+        }
         Ok(())
     }
 
@@ -449,7 +478,7 @@ impl<A: Allocator> Nfa<A> {
 
     /// Where the state goes on when it takes `ch`.
     #[inline]
-    fn after(&self, inst: Inst, ch: char) -> Option<StateId> {
+    pub(super) fn after(&self, inst: Inst, ch: char) -> Option<StateId> {
         match inst {
             Inst::Char { ch: own, case_insensitive, next } => {
                 char_matches(own, ch, case_insensitive).then_some(next)
@@ -698,6 +727,77 @@ impl Table {
     }
 }
 
+/// A step of one thread: where it goes on, and which slots it sets where it stands.
+#[derive(Clone, Copy)]
+struct Alone {
+    next: u32,
+    saves: u32,
+}
+
+impl Alone {
+    const UNMADE: Self = Self { next: UNMADE, saves: 0 };
+    /// There is no step, or more than one.
+    const MANY: Self = Self { next: UNMADE - 1, saves: 0 };
+}
+
+impl<A: Allocator> Nfa<A> {
+    /// The only step from `state` over `ch`, or to the end of the match, and whether an anchor had a say in it.
+    fn alone_step(&self, state: StateId, ch: Option<char>, edges: (Edge, Edge)) -> (Alone, bool) {
+        let mut ways = [(state, 0u32); 16];
+        let mut left = 1usize;
+        let mut step = None;
+        let mut anchored = false;
+        // As for the threads, only the first way to a state counts.
+        let mut seen = [StateId(u32::MAX); MOST_VISITS];
+        for visit in 0..MOST_VISITS {
+            let Some(last) = left.checked_sub(1) else { return (step.unwrap_or(Alone::MANY), anchored) };
+            left = last;
+            let Some(&(id, saves)) = ways.get(left) else { break };
+            if seen.contains(&id) {
+                continue;
+            }
+            seen[visit] = id;
+            let Some(inst) = self.state(id) else { break };
+            let mut go = |next: StateId, saves: u32| {
+                if let Some(way) = ways.get_mut(left) {
+                    *way = (next, saves);
+                }
+                left = left.saturating_add(1);
+            };
+            match inst {
+                Inst::Split { primary, secondary } => {
+                    go(secondary, saves);
+                    go(primary, saves);
+                }
+                Inst::Save { slot, next } => go(next, saves | 1u32.checked_shl(slot).unwrap_or(0)),
+                Inst::Anchor { kind, next } => {
+                    anchored = true;
+                    if holds(kind, edges.0, edges.1) {
+                        go(next, saves);
+                    }
+                }
+                Inst::Match => {
+                    if ch.is_none() {
+                        return (Alone { next: 0, saves }, anchored);
+                    }
+                }
+                Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } => {
+                    if let Some(next) = ch.and_then(|ch| self.after(inst, ch)) {
+                        if step.is_some() {
+                            return (Alone::MANY, anchored);
+                        }
+                        step = Some(Alone { next: next.0, saves });
+                    }
+                }
+            }
+            if left > ways.len() {
+                break;
+            }
+        }
+        (Alone::MANY, anchored)
+    }
+}
+
 /// Which states were met, forgotten all at once.
 struct Marks {
     at: Vec<u32>,
@@ -772,6 +872,8 @@ impl Sources {
 pub(super) enum Found {
     Nothing,
     Match(Match),
+    /// All groups are in the slots.
+    Groups,
     /// The tables cost too much here. The threads have to search from the same place.
     GaveUp,
 }
@@ -787,6 +889,8 @@ pub(super) struct Tables<S: Allocator> {
     /// The states of a list that wait for a character, or that lead to a match.
     waiting: Vec<StateId>,
     made: Vec<StateId>,
+    /// The steps of [`Self::groups_of`], a row for each state.
+    alone: Vec<Alone>,
     reads_left: usize,
     makes_left: usize,
     steps_left: usize,
@@ -803,6 +907,7 @@ impl<S: Allocator> Drop for Tables<S> {
         replace_linear(&mut self.stack, Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.waiting, Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.made, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.alone, Vec::new()).drop_with_fn(&self.storage, drop);
     }
 }
 
@@ -825,6 +930,7 @@ impl<S: Allocator + Copy> Tables<S> {
             stack: Vec::new(),
             waiting: Vec::new(),
             made: Vec::new(),
+            alone: Vec::new(),
             reads_left,
             makes_left,
             steps_left,
@@ -833,13 +939,15 @@ impl<S: Allocator + Copy> Tables<S> {
         Ok(tables)
     }
 
-    /// The leftmost-first match at or after `from`. With `soon` its span is empty, at the first end.
+    /// The leftmost-first match at or after `from`. With `soon` its span is empty, at the first end. If there are
+    /// slots for more than the match itself, they are filled if that is easy.
     pub(super) fn find<A: Allocator>(
         &mut self,
         nfa: &Nfa<A>,
         text: &str,
         from: usize,
         soon: bool,
+        slots: &mut [Option<usize>],
     ) -> Result<Found, RegexError> {
         let ahead = text.len().saturating_sub(from);
         if ahead > self.reads_left || ahead > self.steps_left {
@@ -856,10 +964,19 @@ impl<S: Allocator + Copy> Tables<S> {
             if soon {
                 return Ok(Found::Match(Match { start: end, end }));
             }
-            Ok(match self.start_of(nfa, text, floor, end)? {
-                Some(start) => Found::Match(Match { start, end }),
-                None => Found::GaveUp,
-            })
+            let groups = slots.len() > 2;
+            // No match begins before `floor`, so if one goes from there to `end` it is this one.
+            if groups && self.groups_of(nfa, text, Match { start: floor, end }, slots)? {
+                return Ok(Found::Groups);
+            }
+            let Some(start) = self.start_of(nfa, text, floor, end)? else { return Ok(Found::GaveUp) };
+            if groups && start != floor && self.groups_of(nfa, text, Match { start, end }, slots)? {
+                return Ok(Found::Groups);
+            }
+            for slot in slots {
+                *slot = None;
+            }
+            Ok(Found::Match(Match { start, end }))
         }
     }
 
@@ -876,7 +993,12 @@ impl<S: Allocator + Copy> Tables<S> {
         loop {
             if let (true, Some(beginnings)) = (idle, sorts.beginnings) {
                 // An idle row has no match behind it, and no thread that began before this place.
-                let Some(next) = beginnings.next(bytes, at) else {
+                let next = if sorts.prefix.is_empty() {
+                    beginnings.next(bytes, at)
+                } else {
+                    bytes.get(at..).and_then(|rest| blaze_memchr::memmem::find(rest, &sorts.prefix)).map(|ahead| at.saturating_add(ahead))
+                };
+                let Some(next) = next else {
                     at = bytes.len();
                     break;
                 };
@@ -959,6 +1081,69 @@ impl<S: Allocator + Copy> Tables<S> {
         }
         self.read(end.saturating_sub(at));
         Ok(start)
+    }
+
+    /// The groups of a match whose place is known, if one thread finds them: at each of its characters only one state
+    /// goes on. Says `false`, and leaves the groups to the threads, where there are two.
+    pub(super) fn groups_of<A: Allocator>(
+        &mut self,
+        nfa: &Nfa<A>,
+        text: &str,
+        found: Match,
+        slots: &mut [Option<usize>],
+    ) -> Result<bool, RegexError> {
+        let sorts = &nfa.sorts;
+        let bits = self.ends.column_bits;
+        if slots.len() > 32 || nfa.state_count() << bits > MOST_ALONE {
+            return Ok(false);
+        }
+        if self.alone.is_empty() {
+            try_fill_vec(&mut self.alone, nfa.state_count() << bits, Alone::UNMADE, self.storage)?;
+        }
+        for slot in slots.iter_mut() {
+            *slot = None;
+        }
+        let bytes = text.as_bytes();
+        let mut state = nfa.start;
+        let mut at = found.start;
+        loop {
+            let byte = if at < found.end { bytes.get(at).copied().unwrap_or(0) } else { 0 };
+            let mut width = 1;
+            let mut ch = Some(char::from(byte));
+            let mut sort = usize::from(sorts.of_byte[usize::from(byte)]);
+            if at >= found.end {
+                (ch, width, sort) = (None, 0, sorts.end());
+            } else if byte >= 128 {
+                let Some(wide) = char_after(text, at) else { return Ok(false) };
+                (ch, width, sort) = (Some(wide), wide.len_utf8(), sorts.of(wide));
+            }
+            let place = (idx(state.0) << bits).saturating_add(sort);
+            let mut step = self.alone.as_slice().get(place).copied().unwrap_or(Alone::MANY);
+            if step.next == UNMADE {
+                let edges = (sorts.edge(char_before(text, at)), sorts.edge(char_after(text, at)));
+                let anchored;
+                (step, anchored) = nfa.alone_step(state, ch, edges);
+                // An anchor may hold here and not elsewhere.
+                if let (false, Some(known)) = (anchored, self.alone.get_mut(place)) {
+                    *known = step;
+                }
+            }
+            if step.next == Alone::MANY.next {
+                return Ok(false);
+            }
+            let mut left = step.saves;
+            while left != 0 {
+                if let Some(slot) = slots.get_mut(idx(left.trailing_zeros())) {
+                    *slot = Some(at);
+                }
+                left &= left.wrapping_sub(1);
+            }
+            if width == 0 {
+                return Ok(true);
+            }
+            state = StateId(step.next);
+            at = at.saturating_add(width);
+        }
     }
 
     /// Gives the tables the same again for a text of `length` bytes. What they hold stays.

@@ -760,6 +760,14 @@ impl<S: Allocator> PikeVmScratch<S> {
         Some(Match { start, end })
     }
 
+    /// The slots, emptied, for whoever finds the groups in another way.
+    pub(super) fn empty_slots(&mut self) -> &mut [Option<usize>] {
+        for slot in self.best_slots.as_mut_slice() {
+            *slot = None;
+        }
+        self.best_slots.as_mut_slice()
+    }
+
     #[inline]
     pub(crate) fn best_slots(&self) -> &[Option<usize>] {
         self.best_slots.as_slice()

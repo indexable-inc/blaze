@@ -119,6 +119,18 @@ fn find_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+/// How often a byte is met in text and code, roughly.
+fn commonness(byte: u8) -> u8 {
+    match byte {
+        b' ' | b'e' | b't' => 6,
+        b'a' | b'i' | b'n' | b'o' | b'r' | b's' | 0 => 5,
+        b'c' | b'd' | b'h' | b'l' | b'm' | b'p' | b'u' | b'0' | b'1' | b'\n' => 4,
+        b'b' | b'f' | b'g' | b'v' | b'w' | b'y' | b'2'..=b'9' | b'.' | b',' | b'-' | b'_' | b'/' | b'"' | b'(' | b')' | b':' | b'=' => 3,
+        b'A'..=b'Z' | b'j' | b'k' | b'q' | b'x' | b'z' | b';' | b'<' | b'>' | b'\'' | b'\t' => 2,
+        _ => 1,
+    }
+}
+
 /// The first start of the needle in the haystack, or 0 for an empty needle.
 #[inline]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -134,6 +146,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let firsts = haystack.get(..haystack.len().checked_sub(last)?)?;
     let lasts = haystack.get(last..)?;
     let inner = needle.get(1..last)?;
+    let second = needle.get(1);
     let first_byte = ByteChunk::splat(first);
     let last_byte = ByteChunk::splat(last_byte);
 
@@ -143,7 +156,13 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let mut at = 0;
     loop {
         if matches!(ByteChunk::WIDTH, 16 | 32) {
-            at += simd::skip_apart(firsts.get(at..)?, lasts.get(at..)?, first, *needle.last()?);
+            let (left, right) = (firsts.get(at..)?, lasts.get(at..)?);
+            let last = *needle.last()?;
+            at += if commonness(last) < commonness(first) {
+                simd::skip_apart(right, left, last, first)
+            } else {
+                simd::skip_apart(left, right, first, last)
+            };
         }
         // The block that has a candidate, or what is too short for one.
         let mut more = false;
@@ -155,7 +174,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             let mask = a.eq(first_byte).and(b.eq(last_byte)).to_mask();
             let mut found = None;
             mask.for_each_set(at, |start| {
-                if found.is_none() && haystack.get(start + 1..start + last) == Some(inner) {
+                if found.is_none() && haystack.get(start + 1) == second && haystack.get(start + 1..start + last) == Some(inner) {
                     found = Some(start);
                 }
             });

@@ -789,14 +789,15 @@ impl<'r, A: Allocator, S: Allocator + Copy> Search<'r, A, S> {
         let mut start = from;
         let mut stop = usize::MAX;
         if let Some(tables) = &mut self.tables {
-            match tables.find(self.nfa, text, from, self.slots == 0)? {
+            match tables.find(self.nfa, text, from, self.slots == 0, self.vm.empty_slots())? {
                 Found::Nothing => return Ok(false),
+                Found::Groups => return Ok(true),
                 Found::Match(found) => {
                     if self.slots <= 2 {
                         self.vm.set_match(found);
                         return Ok(true);
                     }
-                    // Only the threads know the groups, and now they have only the match to read.
+                    // Now the threads have only the match to read.
                     start = found.start;
                     stop = found.end;
                 }
