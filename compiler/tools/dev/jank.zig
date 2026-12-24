@@ -12,7 +12,8 @@ pub const usage =
     \\dev jank [--all] [--rust] [--production] [--history] [--unused] [DIR...]    First 10 per kind or all. Default: compiler/src and compiler/tools/dev.
     \\                              --rust: Rust only, default packages. Directories: Zig and Rust separately. Skips caches and test_data.
     \\                              --production: omit conventional test, fixture, example, benchmark and generated paths.
-    \\                              --unused: private Rust functions named once in scanned files (before macro expansion).
+    \\                              --unused: Zig declarations that no program reaches, by name: "only tests use" or "nothing uses".
+    \\                              And private Rust functions named once in scanned files (before macro expansion).
     \\                              operator?: near copies differing by one operator. Inspect intent before editing.
     \\                              --history: files edited together in >=4 and >=50% of their small commits (last 250).
     \\                              Bodies of 40+ tokens, names normalized. Blocks: 60+ consecutive tokens, sampled by winnowing.
@@ -302,6 +303,7 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
     const zig_ok = try scan(d, files, false, limit);
     const rust_ok = try scan(d, files, true, limit);
     if (unused and rust_ok) try @import("jank_unused.zig").report(d, files, limit);
+    if (unused and !rust_only) try @import("jank_unused_zig.zig").report(d, roots.items, limit);
     return if (zig_ok and rust_ok) .ok else .fail;
 }
 
@@ -323,6 +325,7 @@ test "rank repeated bodies by extra tokens, independent of walk order" {
 
 test {
     _ = @import("jank_unused.zig");
+    _ = @import("jank_unused_zig.zig");
     _ = rust;
     _ = @import("jank_history.zig");
     _ = near;
