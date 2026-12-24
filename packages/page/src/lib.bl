@@ -11,6 +11,22 @@ const FRAME_BYTES: usize = 2097152;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod next;
+
+#[test]
+fn the_default_promise_is_the_function_we_compile() {
+    let example = html().split_once(r#"id="promise""#).unwrap().1
+        .split_once("<pre>").unwrap().1.split_once("</pre>").unwrap().0;
+    let mut code = std::string::String::new();
+    for part in example.split('<') {
+        code.push_str(part.split_once('>').map_or(part, |(_, text)| text));
+    }
+    assert_eq!(code.replace("&gt;", ">").trim(), include_str!("next.bl").trim());
+    assert_eq!(next::next(0), 1);
+    assert_eq!(next::next(99), 100);
+}
+
 #[test]
 fn every_dotted_word_has_an_explanation_and_a_source() {
     let mut card = std::string::String::new();

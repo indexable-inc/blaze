@@ -23,8 +23,11 @@ live field. The host supplies the surrounding controls and handles their keys.
 | 184 | Explain a dotted word in a code sample and link to its source or design |
 
 The example project has seven stable definition numbers and room for sixteen
-changes. No input runs as code. The promise messages use the original compiler
-witnesses. The package query reads the [directory](/packages/page-directory/README.md)
+changes. No input runs as code. The promise example checks the bounded domain
+in Blaze, showing the first failing return or reporting division by zero.
+The page test compiles [the displayed function](/packages/page/src/next.bl)
+and compares it with the text inside the markup.
+The package query reads the [directory](/packages/page-directory/README.md)
 snapshot at build time. Each CSV row gives the path under packages, source
 lines, named functions, test attributes and unsafe tokens. The Blaze REPL
 counts .bl and .rs files under each member's src folder using rustc_lexer.

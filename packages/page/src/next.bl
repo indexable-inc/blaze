@@ -1,0 +1,5 @@
+fn next(x: 0..100) -> usize
+    ensures result > x
+{
+    x + 1
+}

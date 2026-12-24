@@ -8,6 +8,23 @@ fn step(s: &mut Lessons, id: u32, n: u32) -> String {
 }
 
 #[test]
+fn promises_report_the_first_defined_counterexample() {
+    let mut s = Lessons::default();
+    for sign in 0..4 {
+        step(mut s, 117, sign);
+        for n in 0..=5 {
+            let answer = step(mut s, 118, n);
+            match (sign, n) {
+                (0, 1..=5) => assert!(answer.contains("For every allowed x")),
+                (3, 0) => assert!(answer.contains("division by zero")),
+                (1, x) => assert!(answer.contains(&std::format!("next({x})"))),
+                _ => assert!(answer.contains("next(0)")),
+            }
+        }
+    }
+}
+
+#[test]
 fn branches_and_units() {
     let mut s = Lessons::default();
     assert!(step(&mut s, 120, 0).contains("moved before"));

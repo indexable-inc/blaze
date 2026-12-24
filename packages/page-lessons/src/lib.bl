@@ -50,15 +50,28 @@ impl Lessons {
             117 | 118 => {
                 // Encode the initial +1 as zero so the whole page can start in zeroed memory.
                 if id == 117 { self.sign = v % 4; } else { self.n = v.min(5) ^ 1; }
-                let n = self.n ^ 1;
-                if self.sign == 0 && n > 0 {
+                let n = (self.n ^ 1) as usize;
+                // A postcondition constrains returned values. Underflow and
+                // division by zero return none, so check defined results first.
+                let mut defined = false;
+                for x in 0usize..100 {
+                    let result = match self.sign {
+                        0 => x.checked_add(n),
+                        1 => x.checked_sub(n),
+                        2 => x.checked_mul(n),
+                        _ => x.checked_div(n),
+                    };
+                    if let Some(y) = result {
+                        defined = true;
+                        if y <= x {
+                            return say(mut *out, "promise", false, format_args!("error: postcondition fails for next({x})"));
+                        }
+                    }
+                }
+                if defined {
                     say(mut *out, "promise", true, format_args!("For every allowed x, the result is larger than x."))
-                } else if self.sign == 3 && n == 0 {
-                    say(mut *out, "promise", false, format_args!("error: not checked: not proved, 0 inputs tried"))
                 } else {
-                    // Recorded compiler witnesses. The solver can pick any failing input.
-                    let x = if self.sign == 1 { if n == 3 { 4 } else { n } } else { 0 };
-                    say(mut *out, "promise", false, format_args!("error: postcondition fails for next({x})"))
+                    say(mut *out, "promise", false, format_args!("No result to check. Every input causes division by zero."))
                 }
             }
             119..=121 => {
