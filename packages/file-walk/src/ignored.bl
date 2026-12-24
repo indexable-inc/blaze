@@ -6,7 +6,7 @@
 use crate::Rules;
 use glob::PathPattern;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,25 +202,50 @@ impl Files {
 
 /// What the files in a directory say, and whether a repository begins in it.
 fn sets(folder: &Path, files: Files, rules: &Rules) -> ([Set; 3], bool) {
-    let read = |there: bool, name: &str| {
-        if !there {
-            return Set::default();
+    let read = |there: bool, name: &str| if there { rules_in(&folder.join(name)) } else { Set::default() };
+    let repository = if files.repository { common(&folder.join(".git")) } else { None };
+    let mut git = Set::default();
+    // What comes first in a set gives way.
+    if let Some(repository) = &repository {
+        if rules.users && let Some(file) = everywhere() {
+            git.rules.append(mut rules_in(&file).rules);
         }
-        let mut text = Vec::new();
-        match std::fs::File::open(folder.join(name)).and_then(|file| file.take(LONGEST).read_to_end(mut text)) {
-            Ok(_) => Set::read(&String::from_utf8_lossy(&text)),
-            Err(_) => Set::default(),
-        }
-    };
-    let repository = files.repository && folder.join(".git").exists();
-    let mut git = read(files.git, ".gitignore");
-    if repository {
-        // It counts after `.gitignore`: what comes first in a set gives way.
-        let mut all = read(true, ".git/info/exclude");
-        all.rules.append(mut git.rules);
-        git = all;
+        git.rules.append(mut rules_in(&repository.join("info/exclude")).rules);
     }
-    ([git, read(files.plain, ".ignore"), rules.own_file.map_or_else(Set::default, |name| read(files.own, name))], repository)
+    git.rules.append(mut read(files.git, ".gitignore").rules);
+    let own = rules.own_file.map_or_else(Set::default, |name| read(files.own, name));
+    ([git, read(files.plain, ".ignore"), own], repository.is_some())
+}
+
+fn rules_in(path: &Path) -> Set {
+    let mut text = Vec::new();
+    match std::fs::File::open(path).and_then(|file| file.take(LONGEST).read_to_end(mut text)) {
+        Ok(_) => Set::read(&String::from_utf8_lossy(&text)),
+        Err(_) => Set::default(),
+    }
+}
+
+/// The directory of a repository, given its `.git`. A worktree has a file there that names a directory of its
+/// own, and that one names the directory of all worktrees.
+fn common(git: &Path) -> Option<PathBuf> {
+    if git.is_dir() {
+        return Some(git.to_path_buf());
+    }
+    let text = std::fs::read_to_string(git).ok()?;
+    let own = git.parent()?.join(text.strip_prefix("gitdir:")?.trim());
+    match std::fs::read_to_string(own.join("commondir")) {
+        Ok(text) => Some(own.join(text.trim())),
+        Err(_) => Some(own),
+    }
+}
+
+/// Where git looks for the rules that a user has for all repositories, if its settings name no other file.
+fn everywhere() -> Option<PathBuf> {
+    let settings = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(settings) if !settings.is_empty() => PathBuf::from(move settings),
+        Some(_) | None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(settings.join("git/ignore"))
 }
 
 /// More of a file with rules is not read: nobody writes so many.

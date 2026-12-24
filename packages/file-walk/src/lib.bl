@@ -34,6 +34,8 @@ pub type Rules(
     pub own_file: Option<&'static str> = None,
     /// Heed `.gitignore` outside of a repository too.
     pub anywhere: bool = false,
+    /// Heed what the user has git ignore in every repository.
+    pub users: bool = true,
     /// Patterns of `.gitignore` for what is left out in any case.
     pub excluded: Vec<String> = Vec::new(),
     /// How many directories down. What stands in a start itself is at 1.

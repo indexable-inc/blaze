@@ -46,13 +46,13 @@ fn many_threads_find_what_one_finds() {
     }
     let files: Vec<(&str, &str)> = files.iter().map(|path| (path.as_str(), "")).collect();
     let room = room("threads", &files);
-    let one = paths(&room.0, &Rules { .. });
+    let one = paths(&room.0, &Rules { users: false, .. });
     assert_eq!(one.len(), 12 + 2 * 144);
     for threads in [2, 7] {
         assert_eq!(paths(&room.0, &Rules { threads: NonZeroUsize::new(threads).unwrap(), .. }), one);
     }
     assert_eq!(paths(&room.0, &Rules { depth: 2, .. }).len(), 12 + 144);
-    let stopped = walk(&[room.0.to_str().unwrap()], &Rules { .. }, || 0, |count: &mut i32, _: Found<'_>| {
+    let stopped = walk(&[room.0.to_str().unwrap()], &Rules { users: false, .. }, || 0, |count: &mut i32, _: Found<'_>| {
         *count += 1;
         if *count == 5 { .Stop } else { .On }
     });
@@ -69,18 +69,19 @@ fn rules_count_as_git_has_them() {
         ("up/excluded", ""), ("up/#not", ""), ("up/#yes", ""),
         ("up/sub/.gitignore", "!a.log\nkeep.log\n"), ("up/sub/a.log", ""), ("up/sub/keep.log", ""),
         ("up/sub/.ignore", "plain\n"), ("up/sub/plain", ""), ("up/sub/more/plain", ""),
-        ("up/inner/.git/HEAD", ""), ("up/inner/b.log", ""), ("up/.hidden", ""),
+        ("up/inner/.git", "gitdir: ../../store/trees/inner\n"), ("store/trees/inner/commondir", "../..\n"),
+        ("store/info/exclude", "elsewhere\n"), ("up/inner/elsewhere", ""), ("up/inner/b.log", ""), ("up/.hidden", ""),
     ]);
     let up = room.0.join("up");
     let wanted = [
         "/#not", "/inner", "/inner/b.log", "/keep.log", "/mid", "/sub", "/sub/a.log", "/sub/build", "/sub/mid",
         "/sub/mid/a.tmp", "/sub/more", "/sub/only-top",
     ];
-    assert_eq!(paths(&up, &Rules { .. }), wanted);
+    assert_eq!(paths(&up, &Rules { users: false, .. }), wanted);
     // The rules above a start count for what is below it.
-    assert_eq!(paths(&up.join("mid"), &Rules { .. }), Vec::<String>::new());
-    assert_eq!(paths(&up.join("sub"), &Rules { .. }), ["/a.log", "/build", "/mid", "/mid/a.tmp", "/more", "/only-top"]);
+    assert_eq!(paths(&up.join("mid"), &Rules { users: false, .. }), Vec::<String>::new());
+    assert_eq!(paths(&up.join("sub"), &Rules { users: false, .. }), ["/a.log", "/build", "/mid", "/mid/a.tmp", "/more", "/only-top"]);
     let excluded = Rules { ignored: true, excluded: vec!["*.log".to_owned(), "/sub".to_owned()], .. };
-    assert_eq!(paths(&up, &excluded).len(), 9);
-    assert!(paths(&up, &Rules { hidden: true, .. }).contains(&"/.hidden".to_owned()));
+    assert_eq!(paths(&up, &excluded).len(), 10);
+    assert!(paths(&up, &Rules { hidden: true, users: false, .. }).contains(&"/.hidden".to_owned()));
 }
