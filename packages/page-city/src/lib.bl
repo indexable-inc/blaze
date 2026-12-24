@@ -1,222 +1,457 @@
-//! A city with two bridges. The same streets feed the map and the route solver.
-//! Coordinates are in a 960 by 500 view. A trip costs seconds.
+//! An evening commute. The streets that carry traffic are the links the solver
+//! sees. Positions are in a 960 by 500 view, with the south bank first.
 #![no_std]
 #![forbid(unsafe_code)]
 
-const N: usize = 40;
+const N: usize = 50;
+type Closures = [bool; 128];
 type City = [[u32; N]; N];
+type Point = (i32, i32);
 
-fn point(node: usize) -> (usize, usize) {
-    let x = node % 8;
-    (54 + x * 110 + if x >= 4 { 82 } else { 0 }, 62 + node / 8 * 94)
-}
+// The warped grid of the city model, projected onto its ground plane. The
+// last row is the north verge. Off-road corners still delimit building lots.
+const PLAN: [Point; 60] = [
+    (66,472),(133,473),(216,472),(326,470),(421,470),(535,469),(627,466),(727,460),(811,454),(893,451),
+    (70,380),(138,383),(221,382),(331,378),(426,375),(540,373),(631,372),(731,369),(816,365),(897,361),
+    (74,304),(144,309),(226,309),(337,304),(432,299),(546,295),(637,294),(737,292),(822,291),(903,288),
+    (78,213),(150,221),(232,223),(342,218),(438,212),(552,205),(643,202),(743,201),(827,202),(909,202),
+    (79,138),(151,147),(234,151),(344,148),(439,141),(553,132),(645,127),(744,126),(829,127),(911,129),
+    (76,50),(148,60),(231,66),(341,66),(436,60),(550,49),(642,42),(742,39),(826,40),(908,43)
+];
 
 #[derive(Clone, Copy)]
-type Street(a: usize, b: usize, seconds: u32)
+type Street(a: usize, b: usize, width: i32)
 
-// Seven streets across each row, then eight streets down to the next row.
-// Three crossings are missing in the river. The two bridges have different speeds.
-fn street(id: u32) -> Street? {
-    if id == 0 || id > 67 { return None; }
-    let i = id as usize - 1;
-    if i < 35 {
-        let a = i + i / 7;
-        let seconds = if i % 7 == 3 {
-            match id { 11 => 120, 25 => 66, _ => return None }
-        } else if i / 7 == 1 || i / 7 == 3 { 48 } else { 72 };
-        Some(Street(a: a, b: a + 1, seconds: seconds))
-    } else {
-        let a = i - 35;
-        let seconds = if a % 8 == 1 || a % 8 == 6 { 42 } else { 60 };
-        Some(Street(a: a, b: a + 8, seconds: seconds))
-    }
+fn street(id: usize) -> Street? {
+    let (a, step, width) = match id {
+        1..=45 => {
+            let i = id - 1;
+            let (row, col) = (i / 9, i % 9);
+            if row == 1 && col >= 6 || row == 2 && (col == 4 || col == 5)
+                || row == 3 && col < 5 { return None; }
+            (i + row, 1, if row == 1 || row == 4 { 20 } else { 13 })
+        }
+        46..=85 => {
+            let i = id - 46;
+            let (row, col) = (i / 10, i % 10);
+            let avenue = col == 2 || col == 6;
+            if !avenue && (row == 0 && col >= 4 || row == 1 && col >= 5
+                || row == 2 && col < 7 || row == 3 && col < 5) { return None; }
+            (i, 10, if avenue { 20 } else { 13 })
+        }
+        86..=89 => (2 + (id - 86) * 11, 11, 27),
+        _ => return None,
+    };
+    Some(Street(a: a, b: a + step, width: width))
 }
 
-fn streets(closed: u32) -> City {
+fn network(closed: Closures) -> City {
     let mut city = [[0u32; N]; N];
-    for id in 1..=67 {
-        if id == closed { continue; }
+    for id in 1..=89 {
         let Some(s) = street(id) else { continue; };
-        if s.a < N && s.b < N {
-            city[s.a][s.b] = s.seconds;
-            city[s.b][s.a] = s.seconds;
-        }
+        if closed[id] || s.a >= N || s.b >= N { continue; }
+        let (x, y) = PLAN[s.a];
+        let (u, v) = PLAN[s.b];
+        let length = math::sqrt(((x-u)*(x-u) + (y-v)*(y-v)) as f64);
+        let speed = if s.width == 27 { 1.8 } else if s.width == 20 { 1.5 } else { 1.0 };
+        let delay = 1.0 + ((id * 41) % 23) as f64 / 50.0;
+        let time = (length * delay / speed) as u32;
+        city[s.a][s.b] = time;
+        city[s.b][s.a] = time;
     }
     city
 }
 
-#[test]
-fn closing_a_bridge_changes_the_route() {
-    let first = route::fastest(streets(0), from: 32, to: 7).unwrap();
-    let detour = route::fastest(streets(25), from: 32, to: 7).unwrap();
-    assert!(first.stops().contains(&27));
-    assert!(!detour.stops().windows(2).any(|pair| pair == [27, 28]));
-    assert!(detour.stops().contains(&11));
-    assert!(detour.cost > first.cost);
+fn junctions() -> [u32; N] {
+    let mut count = [0u32; N];
+    for id in 1..=89 {
+        let Some(s) = street(id) else { continue; };
+        if s.a < N && s.b < N {
+            count[s.a] += 1;
+            count[s.b] += 1;
+        }
+    }
+    count
 }
 
-const WATERFRONT: &str = r##"<defs>
-<pattern id="city-lots" width="55" height="47" patternUnits="userSpaceOnUse" x="54" y="15">
-<path fill="#dfddd3" d="M5 6h46v36H5z"/>
-<path fill="#cbc9bf" d="M7 8h12v29H7zm16 0h24v14H23zm0 18h24v11H23z"/>
-</pattern>
-<pattern id="city-river" width="61" height="50" patternUnits="userSpaceOnUse">
-<path fill="none" stroke="#dbedee" stroke-width="1.4" opacity=".55" d="M28 2l5 12m2 3 7 13M3 18l3 7m3 6 7 15m29-31 3 7"/>
-</pattern>
-<g id="city-tree"><circle cx="2" cy="3" r="6" fill="#708a6e" opacity=".33"/><circle r="6" fill="#83aa7a"/><circle cx="-1" cy="-1" r="4.6" fill="#a1bf82"/></g>
-<g id="city-park">
-<rect x="11" y="11" width="88" height="72" rx="5" fill="#bfd5a7"/>
-<path stroke="#f7f6df" stroke-width="3" fill="none" d="M11 42Q51 55 98 43M24 11Q50 50 78 83M87 11Q71 49 33 83"/>
-<use href="#city-tree" x="24" y="26"/><use href="#city-tree" x="37" y="22"/><use href="#city-tree" x="75" y="30"/><use href="#city-tree" x="84" y="23"/><use href="#city-tree" x="23" y="64"/><use href="#city-tree" x="34" y="69"/><use href="#city-tree" x="85" y="64"/>
-</g>
-<g id="city-block">
-<rect x="11" y="11" width="88" height="72" rx="5" fill="#e5e2d9"/>
-<path fill="#b8b7ae" d="M18 19h34v24H34v19H18zm39 0h37v12H57zm0 17h37v42H57zM18 66h34v12H18z"/>
-<path fill="#cfcdc6" stroke="#bab8b1" d="M15 15h34v24H31v19H15zm39 0h37v12H54zm0 17h37v42H54zM15 62h34v12H15z"/>
-<path fill="#eeeae3" d="M59 37h27v32H59zM19 19h26v3H19z"/>
-<path fill="#c0cfaa" d="M35 44h14v14H35z"/>
-<use href="#city-tree" x="41" y="51"/>
-</g>
-<g id="city-yard">
-<rect x="11" y="11" width="88" height="72" rx="4" fill="#e0dcd0"/>
-<path fill="#c4bdb0" d="M17 19h78v22H17zm0 32h42v28H17zm49 0h29v28H66z"/>
-<path fill="#d8cbbc" stroke="#c0b4a7" d="M15 16h77v22H15zm0 32h41v28H15zm49 0h28v28H64z"/>
-<path fill="none" stroke="#f3eee3" stroke-width="2" d="M27 17v20m13-20v20m13-20v20m13-20v20m13-20v20M24 57h23v10H24z"/>
-</g>
-<g id="city-bridge">
-<path d="M384 5H576" stroke="#698b9a" opacity=".35" stroke-width="24"/>
-<path d="M384 0H576" stroke="#b5b6ae" stroke-width="24"/>
-<path d="M384 0H576" stroke="#fffdf7" stroke-width="18"/>
-<path d="M400 0H560" stroke="#c5c4bd" stroke-width="2" stroke-dasharray="8 6"/>
-</g>
-<path id="city-water" d="M386-10C394 95 508 132 436 236S486 411 454 510H567C595 392 479 343 547 236S516 77 498-10Z"/>
-</defs>
-<path fill="#f2f0e9" d="M0 0H960V500H0Z"/>
-<path fill="url(#city-lots)" d="M0 0H960V500H0Z"/>
-<path fill="#cbd9ba" d="M367 0H584V500H367Z"/>
-<path fill="#fffdf8" d="M46 53H392V447H46ZM568 53H914V447H568Z"/>
-<use href="#city-water" fill="#a6ceda" stroke="#eef0e5" stroke-width="10"/>
-<use href="#city-water" fill="url(#city-river)"/>
-<use href="#city-bridge" y="156"/><use href="#city-bridge" y="344"/>
-<path fill="#f9f8f0" stroke="#719eaf" d="M473 223l8-17 8 17-4 8h-8zm49 189 6-15 7 15-4 6h-6z"/>
-<path fill="none" stroke="#fff" stroke-width="2" opacity=".8" d="M475 235l-10 15m21-15 9 14m29 174-4 10m12-10 6 9"/>
-"##;
+/// Snap a dragged pin to the nearest junction, including closed streets.
+fn near(x: f64, y: f64) -> u32 {
+    let mut best = f64::MAX;
+    let mut node = 0;
+    let count = junctions();
+    for k in 0..N {
+        if count[k] < 2 { continue; }
+        let (u, v) = PLAN[k];
+        let dx = x - u as f64;
+        let dy = y - v as f64;
+        let distance = dx*dx + dy*dy;
+        if distance < best { best = distance; node = k as u32; }
+    }
+    node
+}
 
-fn district(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    out.write_str(WATERFRONT)?;
-    for row in 0..4 {
-        for col in 0..7 {
-            if col == 3 { continue; }
-            let (x, y) = point(row * 8 + col);
-            let kind = match (row, col) {
-                (0, 2) | (1, 0) | (2, 5) | (3, 2) => "park",
-                (1, 2) | (2, 1) | (0, 6) | (3, 4) | (1, 5) => "yard",
-                _ => "block",
-            };
-            let angle = if (row + col) % 2 == 0 { 0 } else { 180 };
-            write!(out, r##"<use href="#city-{kind}" transform="translate({x} {y}) rotate({angle} 55 47)"/>"##)?;
+/// Number of streets in the trip. A disconnected trip has no finite length.
+fn trip(from: u32, to: u32, closed: Closures) -> u32 {
+    let city = network(closed);
+    let Some(way) = route::fastest(city, from as usize, to as usize) else { return u32::MAX; };
+    (way.stops().len() - 1) as u32
+}
+
+#[test]
+fn close_both_avenues_and_the_diagonal() {
+    let mut closed = [false; 128];
+    assert_eq!(near(138.0, 383.0), 11);
+    assert_eq!(near(833.0, 108.0), 48);
+    let direct = route::fastest(network(closed), 10, 48).unwrap();
+    assert_eq!(direct.stops(), &[10, 11, 12, 13, 24, 35, 46, 47, 48]);
+    closed[88] = true;
+    let detour = route::fastest(network(closed), 10, 48).unwrap();
+    assert!(detour.cost > direct.cost);
+    assert!(!detour.stops().windows(2).any(|pair| pair == [24,35]));
+    closed[68] = true;
+    closed[62] = true;
+    assert_eq!(trip(10, 48, &closed), u32::MAX);
+    closed[68] = false;
+    assert!(trip(10, 48, &closed) < u32::MAX);
+}
+
+#[test]
+fn every_selectable_pin_can_reach_the_park() {
+    let count = junctions();
+    let city = network([false; 128]);
+    for k in 0..N {
+        if count[k] < 2 { continue; }
+        let (x, y) = PLAN[k];
+        assert_eq!(near(x as f64, y as f64), k as u32);
+        assert!(route::fastest(city, k, 16).is_some());
+    }
+}
+
+fn mix(p: Point, q: Point, n: i32, d: i32) -> Point {
+    (p.0 + (q.0-p.0)*n/d, p.1 + (q.1-p.1)*n/d)
+}
+
+fn river(x: i32) -> i32 {
+    let k = (480 - x) as f64 / 250.0;
+    (295.0 - 85.0 * math::sin(k * 1.05 + 0.4) - 17.5 * math::sin(k * 3.1)) as i32
+}
+
+fn tree(out: &mut impl core::fmt::Write, x: i32, y: i32) -> core::fmt::Result {
+    write!(out, r##"<use href="#city-tree" x="{x}" y="{y}"/>"##)
+}
+
+fn banks(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    for side in [-1, 1] {
+        for i in 0..131 {
+            let x = 15 + i*7;
+            let y = river(x) + side * (39 + (i*17 % 13));
+            tree(mut out, x, y)?;
+            if i%4 == 1 { tree(mut out, x-3, y + side*5)?; }
         }
     }
-    for i in 2..15 {
-        let y = 30 * i + 27;
-        if (y < 140 || y > 172) && (y < 328 || y > 360) {
-            let x = if y > 255 && y < 370 { 403 } else { 411 };
-            write!(out, r##"<use href="#city-tree" x="{x}" y="{y}"/>"##)?;
+    for i in 0..74 {
+        let x = 440 + (79*i % 175);
+        let y = 390 + (i*i*7 + 32*i) % 63;
+        if (x-525)*(x-525) + 4*(y-413)*(y-413) > 2450 { tree(mut out, x, y)?; }
+    }
+    Ok(())
+}
+
+// Draw the pavement first, then join all the carriageways before laying
+// down the markings. The northernmost blocks extend past the last crossing.
+fn pavement(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let fringe = "M14 473L66 472M893 451L946 450M14 380H70M14 304H74M903 288L946 287M909 202L946 203M14 135L79 138M911 129L946 130M79 138L76 50M151 147L148 60M234 151L231 66M344 148L341 66M439 141L436 60M553 132L550 49M645 127L642 42M744 126L742 39M829 127L826 40M911 129L908 43M14 50L148 60L231 66L341 66L436 60L550 49L642 42L742 39L826 40L946 43";
+    for (extra, color) in [(10, "#171d29"), (7, "#575760"), (1, "#222630"), (0, "#30333d")] {
+        write!(out, r#"<g fill="none" stroke="{color}" stroke-linecap="round">"#)?;
+        for width in [13, 20, 27] {
+            write!(out, r#"<path stroke-width="{}" d=""#, width + extra)?;
+            if width == 13 { out.write_str(fringe)?; }
+            if width == 27 { out.write_str("M645 127L742 39")?; }
+            for id in 1..=89 {
+                let Some(s) = street(id) else { continue; };
+                if s.a >= N || s.b >= N { continue; }
+                if s.width != width { continue; }
+                let (x, y) = PLAN[s.a];
+                let (u, v) = PLAN[s.b];
+                write!(out, "M{x} {y}L{u} {v}")?;
+            }
+            out.write_str(r#""/>"#)?;
+        }
+        out.write_str("</g>")?;
+    }
+    out.write_str(r##"<g stroke="#97928b" stroke-width=".6" stroke-dasharray="4 4" opacity=".6" fill="none">"##)?;
+    for id in 1..=89 {
+        let Some(s) = street(id) else { continue; };
+        if s.a >= N || s.b >= N { continue; }
+        let p = PLAN[s.a];
+        let q = PLAN[s.b];
+        let (x, y) = mix(p, q, 1, 7);
+        let (u, v) = mix(q, p, 1, 7);
+        write!(out, r#"<path d="M{x} {y}L{u} {v}"/>"#)?;
+        if s.width == 13 { continue; }
+        let (dx, dy) = if s.width == 27 { (4,5) } else if s.b == s.a+1 { (0,5) } else { (5,0) };
+        for sign in [-1,1] {
+            write!(out, r#"<path d="M{} {}L{} {}"/>"#, x+sign*dx, y+sign*dy, u+sign*dx, v+sign*dy)?;
         }
     }
-    out.write_str(r##"<g font-family="inherit" fill="#5a605d" stroke="#fdfbf4" stroke-width="5" paint-order="stroke" text-anchor="middle" font-size="15" letter-spacing="2">
-<text x="210" y="114">WEST END</text><text x="745" y="303">MILL PARK</text>
-<text x="678" y="207">OLD TOWN</text><text x="205" y="398">THE QUAYS</text>
+    out.write_str("</g>")
+}
+
+fn traffic(out: &mut impl core::fmt::Write, closed: Closures, stops: &[usize], t: f64) -> core::fmt::Result {
+    for id in 1..=89 {
+        let Some(s) = street(id) else { continue; };
+        if s.a >= N || s.b >= N { continue; }
+        let p = PLAN[s.a];
+        let q = PLAN[s.b];
+        let r = s.width/2;
+        let (dx, dy) = if s.width == 27 { (8,10) } else if s.b == s.a+1 { (0,r) } else { (r,0) };
+        let angle = if s.width == 27 { -39 } else if s.b == s.a+1 { 0 } else { -87 };
+        for (a,b,turn) in [(p,q,angle),(q,p,angle+180)] {
+            let (cx,cy) = mix(a,b,1,6);
+            let scale = r as f64 / 6.0;
+            write!(out, r##"<use href="#city-crossing" transform="translate({cx} {cy}) rotate({turn}) scale(1 {scale:.1})"/>"##)?;
+        }
+        for sign in [-1, 1] {
+            let (x, y) = mix(p, q, 3+sign, 6);
+            write!(out, r##"<use href="#city-light" x="{}" y="{}"/>"##, x + sign*dx, y + sign*dy)?;
+        }
+        if closed[id] || stops.contains(&s.a) && stops.contains(&s.b) { continue; }
+        let ((x, y), (u, v), sign) = if id%2 == 0 { (p,q,1) } else { (q,p,-1) };
+        let duration = 6 + (id % 5);
+        let delay = (id * 23 % 101) as f64 * 0.1 + t.max(0.0);
+        let color = match id % 5 { 0 => "#a34739", 1 => "#c0bcb4", 2 => "#576079", _ => "#373c49" };
+        if id % 3 != 0 || t < 0.0 {
+            let (a,b) = mix(p,q,3+(id%4) as i32,10);
+            write!(out, r##"<use href="#city-car" color="{color}" transform="translate({} {}) rotate({angle})"/>"##, a-sign*dx, b-sign*dy)?;
+        }
+        if t < 0.0 { continue; }
+        write!(out, r##"<g color="{color}" transform="translate({} {})"><animateMotion dur="{duration}s" begin="-{delay:.1}s" repeatCount="indefinite" rotate="auto" path="M{x} {y}L{u} {v}"/><use href="#city-car"/></g>"##, sign*dx/2, sign*dy/2)?;
+    }
+    Ok(())
+}
+
+// Each roof type and height has its own reusable mesh. The direction of the
+// visible side wall changes across the eye of the camera.
+fn towers(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("<defs>")?;
+    for level in 0..9 {
+        let h = match level { 0 => 5, 1 => 8, 2 => 11, 3 => 15, 4 => 19, 5 => 28, 6 => 44, 7 => 65, _ => 114 };
+        for style in 0..4 {
+            let roof = match style { 0 => "#505464", 1 => "#41495a", 2 => "#626573", _ => "#524e53" };
+            let lean = if style == 0 { -(h/8 + 1) } else { h/6 + 1 };
+            let side = if lean < 0 { 12 } else { -12 };
+            let edge = if lean < 0 { "#202331" } else { "#4e4945" };
+            write!(out, r##"<g id="city-b{level}{style}">
+<path d="M-14-12H15V12H-14Z" fill="#10151f" opacity=".73"/>
+<path d="M{side} 10v-20l{lean}-{h}v20Z" fill="{edge}"/>
+<path d="M-12 10h24l{lean}-{h}h-24Z" fill="url(#city-windows)"/>
+<g transform="translate({lean} -{h})">
+<path d="M-12-10h24v20h-24Z" fill="{roof}" stroke="#858794" stroke-width=".6"/>
+<path d="M-11-9h22v18h-22Z" fill="url(#city-gravel)" stroke="#282c39" stroke-width=".7"/>"##)?;
+            match (style + level) % 5 {
+                4 => out.write_str(r##"<use href="#city-panels"/>"##)?,
+                0 => out.write_str(r##"<path d="M-9-6h9v12h-9Z" fill="#2e394d" stroke="#68768b" stroke-width=".5"/><use href="#city-ac" x="3" y="-3"/>"##)?,
+                1 => out.write_str(r##"<use href="#city-ac" x="-8" y="-4"/><use href="#city-ac" x="-2" y="-4"/><path d="M-7 4h14V0" stroke="#999da7" stroke-width=".6" fill="none"/>"##)?,
+                2 => out.write_str(r##"<path d="M-9-4h17M-9 0h17M-9 4h17" stroke="#3e414c" stroke-width=".6"/><use href="#city-ac" x="-7" y="2"/>"##)?,
+                _ => out.write_str(r##"<path d="M-9-6h7v9h-7Z" fill="#404d41"/><circle cx="5" cy="3" r="3.4" fill="#2c3038"/><circle cx="5" cy="1" r="3" fill="#836657"/>"##)?,
+            }
+            if level >= 6 {
+                out.write_str(r##"<path d="M-7-8H6V4H-7Z" fill="#333745" stroke="#949ba8"/><path d="M-1 0L2-13" stroke="#76787d"/><circle cx="2" cy="-13" r=".9" fill="#ff5a32"/>"##)?;
+            }
+            out.write_str("</g></g>")?;
+        }
+    }
+    out.write_str("</defs>")
+}
+
+// Trim the skyline wherever it would obscure the chosen route. Along the
+// diagonal avenue, reserve enough room for both sidewalks.
+fn clearance(x: i32, y: i32, stops: &[usize]) -> i32 {
+    let mut gap = 160;
+    for edge in stops.windows(2) {
+        if edge.len() < 2 { continue; }
+        let Some(&(a,b)) = PLAN.get(edge[0]) else { continue; };
+        let Some(&(u,v)) = PLAN.get(edge[1]) else { continue; };
+        if x < a.min(u)-15 || x > a.max(u)+15 { continue; }
+        let height = if a == u || (u-a).abs() < 16 { b.max(v) } else { b + (v-b)*(x-a)/(u-a) };
+        if height <= y { gap = gap.min(y-height-15); }
+    }
+    gap
+}
+
+fn buildings(out: &mut impl core::fmt::Write, stops: &[usize]) -> core::fmt::Result {
+    for row in (0..5).rev() {
+        for col in 0..9 {
+            if row == 0 && (col == 4 || col == 5) { continue; }
+            let corner = row*10 + col;
+            let Some(&a) = PLAN.get(corner) else { continue; };
+            let Some(&b) = PLAN.get(corner+1) else { continue; };
+            let Some(&c) = PLAN.get(corner+10) else { continue; };
+            let Some(&d) = PLAN.get(corner+11) else { continue; };
+            let rows = if a.1-c.1 >= 82 { 3 } else { 2 };
+            let cols = if b.0-a.0 > 89 { 3 } else { 2 };
+            for j in 0..rows {
+                let left = mix(c, a, 2*j+1, 2*rows);
+                let right = mix(d, b, 2*j+1, 2*rows);
+                for i in 0..cols {
+                    let seed = (corner as i32 * 43 + i*13 + j*7 + i*j*11) % 137;
+                    let (mut x, mut y) = mix(left, right, 2*i+1, 2*cols);
+                    x += (cols-1-2*i)*4;
+                    y += (rows-1-2*j)*4;
+                    let dy = (y - river(x)).abs();
+                    if dy < 49 { continue; }
+                    let avenue = (x*82 + y*100 - 64800).abs();
+                    if avenue < 4050 { continue; }
+                    if seed % 17 == 0 || dy < 54 {
+                        tree(mut out, x-4, y-3)?;
+                        tree(mut out, x+3, y+3)?;
+                        continue;
+                    }
+                    let radius = (x-504)*(x-504) + (y-174)*(y-174)*2;
+                    let mut level = if radius < 600 && y < 174 { 8 } else if radius < 2200 { 6 + seed%2 }
+                        else if radius < 8000 { 3 + seed%4 } else if radius < 20000 { 2 + seed%3 }
+                        else { seed % 3 };
+                    let gap = clearance(x, y, stops);
+                    if gap < 8 { level = 0; } else if gap < 18 { level = level.min(2); }
+                    else if gap < 42 { level = level.min(4); } else if gap < 90 { level = level.min(6); }
+                    let style = if x < 232 { 0 } else { 1 + seed%3 };
+                    let width = (b.0-a.0-20)/cols - 2 - seed%4;
+                    let depth = (a.1-c.1-21)/rows - 1;
+                    let turn = (b.1-a.1)*57/(b.0-a.0);
+                    let rx = width as f64 / 24.0;
+                    let ry = depth as f64 / 20.0;
+                    write!(out, r##"<use href="#city-b{level}{style}" transform="translate({x} {y}) rotate({turn}) scale({rx:.2} {ry:.2})"/>"##)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn outskirts(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    // Narrower lots at the two ends of the model where the streets continue.
+    for (x, width) in [(25, 0.79), (48, 0.83), (933, 0.92)] {
+        for i in 0..16 {
+            let y = 73 + i*25;
+            let level = (i*5+x) % 3;
+            let style = (i*3+x) % 4;
+            let water = (river(x)-y).abs();
+            if water < 53 { continue; }
+            let mut street_gap = 100;
+            for j in 0..6 {
+                let idx = j * 10 + if x < 480 { 0 } else { 9 };
+                if idx < PLAN.len() { street_gap = street_gap.min((PLAN[idx].1 - y).abs()); }
+            }
+            if street_gap < 14 { continue; }
+            write!(out, r##"<use href="#city-b{level}{style}" transform="translate({x} {y}) scale({width:.2} 1)"/>"##)?;
+        }
+    }
+    Ok(())
+}
+
+fn light(out: &mut impl core::fmt::Write, stops: &[usize]) -> core::fmt::Result {
+    if stops.len() < 2 { return Ok(()); }
+    out.write_str(r#"<g fill="none" stroke-linecap="round" stroke-linejoin="round"><defs><path id="city-way" d="M"#)?;
+    for &i in stops {
+        if i >= N { return Err(core::fmt::Error); }
+        let (x,y) = PLAN[i];
+        write!(out, "{x} {y} ")?;
+    }
+    out.write_str(r##""/></defs>
+<use href="#city-way" stroke="#ff7116" opacity=".58" stroke-width="24" filter="url(#city-bloom)"/>
+<use href="#city-way" stroke="#ff5c11" opacity=".75" stroke-width="12" filter="url(#city-shadow)"/>
+<use href="#city-way" stroke="#f06a0d" stroke-width="8.6"/>
+<use href="#city-way" stroke="#ff8818" stroke-width="6.5"/>
+<use href="#city-way" stroke="#ffb74d" stroke-width="3.3"/>
 </g>"##)
 }
 
-fn journey(out: &mut impl core::fmt::Write, city: City, way: route::Way<N>, t: f64) -> core::fmt::Result {
-    let stops = way.stops();
-    out.write_str(r##"<g fill="none" stroke-linecap="round" stroke-linejoin="round"><defs><path id="city-way" d="M"##)?;
-    for node in stops {
-        let (x, y) = point(*node);
-        write!(out, "{x} {y} ")?;
-    }
-    out.write_str(r##""/></defs><use href="#city-way" stroke="#fffdf7" stroke-width="14"/><use href="#city-way" stroke="#ea5316" stroke-width="8"/></g>"##)?;
-    if way.cost > 0 {
-        // A complete trip lasts twelve seconds on screen. A slower street takes longer.
-        let phase = t.max(0.0) / 12.0;
-        let mut left = (phase - math::floor(phase)) * way.cost as f64;
-        for leg in stops.windows(2) {
-            if leg.len() < 2 { continue; }
-            let (a, b) = (leg[0], leg[1]);
-            if a >= N || b >= N { continue; }
-            let time = city[a][b] as f64;
-            if left < time {
-                let (x, y) = point(a);
-                let (u, v) = point(b);
-                let cx = (x as f64 + (u as f64 - x as f64) * left / time) as usize;
-                let cy = (y as f64 + (v as f64 - y as f64) * left / time) as usize;
-                write!(out, r##"<circle cx="{cx}" cy="{cy}" r="8" fill="white" stroke="#d74200" stroke-width="4"/>"##)?;
-                break;
-            }
-            left -= time;
-        }
-    }
-    let minutes = way.cost / 60;
-    let seconds = way.cost % 60;
-    write!(out, r##"<g transform="translate(20 8)"><rect width="230" height="32" rx="16" fill="#232c2d"/><text x="115" y="22" fill="white" text-anchor="middle" font-size="16">{minutes} min {seconds} s · {} stops</text></g>"##, stops.len())
-}
-
-fn roads(out: &mut impl core::fmt::Write, closed: u32) -> core::fmt::Result {
-    for id in 1..=67 {
+fn controls(out: &mut impl core::fmt::Write, closed: Closures, from: u32, to: u32) -> core::fmt::Result {
+    let count = junctions();
+    out.write_str(r#"<g stroke="transparent" stroke-width="20" cursor="pointer">"#)?;
+    for id in 1..=89 {
         let Some(s) = street(id) else { continue; };
-        let (x, y) = point(s.a);
-        let (u, v) = point(s.b);
-        let shut = id == closed;
-        let action = if shut { "Open" } else { "Close" };
-        let pressed = if shut { "true" } else { "false" };
-        if shut {
-            let (cx, cy) = ((x + u) / 2, (y + v) / 2);
-            write!(out, r##"<path d="M{x} {y}L{u} {v}" stroke="#a33a2c" stroke-width="5" stroke-dasharray="5 5"/><g transform="translate({cx} {cy})"><circle r="12" fill="#a33a2c"/><path stroke="white" stroke-width="4" d="M-7 0H7"/></g>"##)?;
+        if s.a >= N || s.b >= N { continue; }
+        let (x,y) = PLAN[s.a];
+        let (u,v) = PLAN[s.b];
+        let action = if closed[id] { "Open" } else { "Close" };
+        if closed[id] {
+            let (a,b) = mix((x,y), (u,v), 1, 7);
+            let (c,d) = mix((u,v), (x,y), 1, 7);
+            write!(out, r##"<path d="M{a} {b}L{c} {d}" stroke="url(#city-hatch)" stroke-width="{}"/><path d="M{a} {b}L{c} {d}" stroke="#eb6937" stroke-width="3" stroke-dasharray="4 4"/>"##, s.width-3)?;
         }
-        write!(out, r##"<path d="M{x} {y}L{u} {v}" data-street="{id}" data-control="6" data-value="{id}" tabindex="0" role="button" aria-pressed="{pressed}" aria-label="{action} street {id}" stroke="transparent" stroke-width="30" cursor="pointer"/>"##)?;
+        write!(out, r#"<path d="M{x} {y}L{u} {v}" data-street="{id}" data-control="6" data-value="{id}" tabindex="0" role="button" aria-pressed="{}" aria-label="{action} street {id}"/>"#, closed[id])?;
+    }
+    out.write_str(r#"</g><g fill="transparent" cursor="pointer">"#)?;
+    for k in 0..N {
+        if count[k] < 2 { continue; }
+        let (x, y) = PLAN[k];
+        write!(out, r#"<circle cx="{x}" cy="{y}" r="13" data-node="{k}" data-control="7" data-value="{k}" role="button" tabindex="0" aria-label="Intersection {k}"/>"#)?;
+    }
+    out.write_str("</g>")?;
+    for (pin, node, label) in [(0, from, "Start"), (1, to, "Finish")] {
+        let i = node as usize;
+        if i >= N { continue; }
+        let (x, y) = PLAN[i];
+        let dx = (x-227)/55;
+        let dy = (y-1460)/55;
+        write!(out, r##"<g data-pin="{pin}" aria-label="{label}" transform="translate({x} {y})" cursor="grab">
+<circle r="25" fill="url(#city-lamp)"/>
+<path d="M0 0L{dx} {dy}" stroke="#3d3433" stroke-width="3.1"/>
+<path d="M0 0L{dx} {dy}" stroke="#d3c7b4" stroke-width="1.5"/>
+<circle r="3" fill="#ff9919"/>
+<circle cx="{dx}" cy="{dy}" r="10.4" fill="url(#city-amber)"/>
+<circle cx="{dx}" cy="{dy}" r="18" fill="transparent"/>
+</g>"##)?;
     }
     Ok(())
 }
 
-fn junctions(out: &mut impl core::fmt::Write, from: u32, to: u32) -> core::fmt::Result {
-    for n in 0..N as u32 {
-        let (x, y) = point(n as usize);
-        let what = if from == n && to == n { "AB" } else if from == n { "A" } else if to == n { "B" } else { "" };
-        write!(out, r#"<g transform="translate({x} {y})">"#)?;
-        if what.is_empty() {
-            out.write_str(r##"<circle r="3.4" fill="#596962" stroke="#fffdf7" stroke-width="1.5"/>"##)?;
-        } else {
-            write!(out, r##"<circle r="17" fill="#152d31" stroke="#fffdf7" stroke-width="3"/><text y="6" fill="white" text-anchor="middle" font-size="17">{what}</text>"##)?;
-        }
-        write!(out, r#"<circle r="19" fill="transparent" data-node="{n}" data-control="7" data-value="{n}" role="button" tabindex="0" aria-label="Intersection {n} {what}" cursor="pointer"/></g>"#)?;
-    }
-    Ok(())
+/// Draw on input changes. Traffic follows its own SVG motion paths, starting
+/// at t seconds. A negative time parks the cars for reduced motion.
+fn map(out: &mut impl core::fmt::Write, t: f64, from: u32, to: u32, closed: Closures) -> core::fmt::Result {
+    let city = network(closed);
+    let path = route::fastest(city, from as usize, to as usize);
+    let stops = match &path { Some(way) => way.stops(), None => &[] };
+    out.write_str(include_str!("ground.svg"))?;
+    out.write_str(r#"<g clip-path="url(#city-border)">"#)?;
+    banks(mut out)?;
+    pavement(mut out)?;
+    traffic(mut out, closed, stops, t)?;
+    out.write_str("</g>")?;
+    towers(mut out)?;
+    buildings(mut out, stops)?;
+    outskirts(mut out)?;
+    light(mut out, stops)?;
+    controls(mut out, closed, from, to)
 }
 
-/// Select intersections with data-node, and toggle one closure with data-street.
-/// Use zero for an open network. Invalid endpoints leave the map selectable.
 fn draw(out: &mut impl core::fmt::Write, t: f64, from: u32, to: u32, closed: u32) -> core::fmt::Result {
-    district(mut out)?;
-    let city = streets(closed);
-    if let Some(way) = route::fastest(city, from: from as usize, to: to as usize) {
-        journey(mut out, city, way, t)?;
-    }
-    roads(mut out, closed)?;
-    junctions(mut out, from, to)
+    let mut streets = [false; 128];
+    if let Some(flag) = streets.get_mut(closed as usize) { *flag = true; }
+    map(mut out, t, from, to, streets)
 }
 
 #[cfg(test)]
 extern crate std;
 
 #[test]
-fn every_link_and_stop_can_be_selected() {
+fn map_fits_the_frame_with_and_without_a_route() {
     let mut picture = std::string::String::new();
-    draw(&mut picture, 3.5, 32, 7, 25).unwrap();
-    assert_eq!(picture.matches("data-street=").count(), 64);
+    map(&mut picture, 0.0, 10, 48, &[false; 128]).unwrap();
+    assert!(picture.len() <= 256*1024);
+    assert!(picture.contains("city-way"));
+    assert!(picture.contains("animateMotion"));
+    assert_eq!(picture.matches("data-street=").count(), 61);
     assert_eq!(picture.matches("data-node=").count(), 40);
-    assert!(picture.contains("Open street 25"));
-    assert_eq!(picture.matches(r##"href="#city-way""##).count(), 2);
-    assert!(picture.len() < 256 * 1024);
+    assert_eq!(picture.matches("data-pin=").count(), 2);
+    picture.clear();
+    map(&mut picture, 0.0, 11, 48, &[true; 128]).unwrap();
+    assert!(picture.len() <= 256*1024);
+    assert!(!picture.contains("city-way"));
+    assert!(picture.contains("Open street 88"));
+    picture.clear();
+    draw(&mut picture, -1.0, 32, 7, 25).unwrap();
+    assert!(!picture.contains("animateMotion"));
+    assert!(picture.contains(r#"aria-pressed="true""#));
 }
