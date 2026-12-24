@@ -40,6 +40,20 @@ fn numbers() {
     assert_eq!(stop::<f64>("\"1\""), (0, What::Unexpected { found: '"', expected: Expected::Number }));
 }
 
+#[test]
+fn typed_numbers_report_the_start_or_the_bad_digit() {
+    let whole = What::Refused { wanted: "a whole number" };
+    assert_eq!(stop::<Vec<u64>>("[0, -0.0]"), (4, whole));
+    assert_eq!(stop::<Vec<i64>>("[0, 1e3]"), (4, whole));
+    assert_eq!(stop::<Vec<i64>>("[0, -9223372036854775809]"), (4, What::IntegerOutOfRange));
+    assert_eq!(stop::<Vec<f32>>("[0, 1e39]"), (4, What::FloatOutOfRange));
+    assert_eq!(stop::<Vec<u64>>("[0, 1e+]"), (7, What::Unexpected { found: ']', expected: Expected::Digit }));
+    let limits = Limits { most_number_len: 3, ..Limits::SHIPPED };
+    let read = |bytes| Text::new(bytes, limits)?.all::<Vec<f64>>();
+    assert_eq!(read(b"[0, 2e1]"), Ok(vec![0.0, 20.0]));
+    assert_eq!(read(b"[0, -2e1]"), Err(Error { at: 4, what: What::NumberTooLong { most: 3 } }));
+}
+
 /// The same number, by the reader of values and by this one.
 #[test]
 fn numbers_are_those_of_the_other_reader() {
@@ -154,4 +168,18 @@ fn keys() {
         from.unknown()
     };
     assert_eq!(strict(), Err(Error { at: 1, what: What::UnknownKey }));
+}
+
+#[test]
+fn a_space_after_the_colon_can_be_followed_by_more_whitespace() {
+    let value = |input: &str| -> Result<u64, Error> {
+        let mut from = Text::new(input.as_bytes(), Limits::SHIPPED)?;
+        assert!(from.start_map()? && from.is_key("a")?);
+        from.uint()
+    };
+    assert_eq!(value(r#"{"a": 42}"#), Ok(42));
+    assert_eq!(value("{\"a\": \n\t\r 42}"), Ok(42));
+    let what = What::Unexpected { found: '\u{b}', expected: Expected::Number };
+    assert_eq!(value("{\"a\": \u{b}42}"), Err(Error { at: 6, what }));
+    assert_eq!(value(r#"{"a": "#), Err(Error { at: 6, what: What::End { expected: Expected::Number } }));
 }
