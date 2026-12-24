@@ -114,7 +114,12 @@ test "rust.ext_effects a panic that constants rule out is none" {
     // As `u64::from(u32)` does in a build with assertions.
     const bounds = "const SMALL:u32=4294967295; const LARGE:u64=18446744073709551615; const LEAST:i8=-128; ";
     const zero = "#[lang=\"panic_const_div_by_zero\"] fn zero()->! { loop {} } ";
+    const choose = "fn f<const N:usize>()->i32 { match N { 8 => 8, 16 => 16, 24 => booms(), 32 => 32, _ => 0 } } ";
     try all(&.{
+        .{ choose ++ entry ++ "/ {} { f::<16>() }", .{ .row = 0 } },
+        .{ choose ++ entry ++ "/ {} { f::<24>() }", .{ .fault = "Forbidden effect panic in main -> f -> booms -> boom" } },
+        .{ "fn f(n:u32)->i32 { match n { 8 => 8, 16 => 16, 24 => booms(), _ => 0 } } " ++ entry ++ "/ {} { f(16) }", .{ .fault = "Forbidden effect panic in main -> f -> booms -> boom" } },
+        .{ "fn f()->i32 { let mut n = 16; let p = &mut n; *p = 24; match n { 8 => 8, 16 => 16, 24 => booms(), _ => 0 } } " ++ entry ++ "/ {} { f() }", .{ .fault = "Forbidden effect panic in main -> f -> booms -> boom" } },
         .{ bounds ++ "fn f()->i32 / {} { if !(SMALL as u128 <= LARGE as u128) { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
         .{ bounds ++ "fn f()->i32 / {} { if LEAST as i128 > 0 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
         .{ bounds ++ "fn f()->i32 / {} { if LARGE as u128 <= SMALL as u128 { 3 } else { booms() } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
