@@ -410,10 +410,14 @@ test "native loop spills cold outer values but keeps the hot recurrence in regis
     var native = try aarch64.compileModule(a, &mod, .native, .native());
     defer native.deinit(a);
     const words = native.words.items;
-    // The sole backward B delimits the complete header, body and phi copies.
+    // The only branch backwards, with a condition or without, delimits the header, the body and what the phis cost.
     for (words, 0..) |word, pc| {
-        if (word & 0xfe00_0000 != 0x1600_0000) continue;
-        const distance = 0x0400_0000 - (word & 0x03ff_ffff);
+        const distance = if (word & 0xfe00_0000 == 0x1600_0000)
+            0x0400_0000 - (word & 0x03ff_ffff)
+        else if (word & 0x7e80_0000 == 0x3480_0000 or word & 0xff80_0010 == 0x5480_0000)
+            0x8_0000 - (word >> 5 & 0x7_ffff)
+        else
+            continue;
         try testing.expect(distance <= pc);
         for (words[pc - distance .. pc]) |w| {
             // Load/store major opcode with Rn = SP, including paired spills.

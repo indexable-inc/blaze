@@ -5,6 +5,7 @@ comptime {
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/cfg.zig");
     _ = @import("ir/opt/checked.zig");
+    _ = @import("ir/opt/choices.zig");
     _ = @import("ir/opt/divide.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/effects.zig");
@@ -26,7 +27,6 @@ comptime {
     _ = @import("ir/opt/reductions.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rotate.zig");
-    _ = @import("ir/opt/choices.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");

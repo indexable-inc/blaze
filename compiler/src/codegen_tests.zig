@@ -9,10 +9,13 @@ comptime {
     _ = @import("codegen/aarch64/tests/extensions.zig");
     _ = @import("codegen/aarch64/tests/peephole.zig");
     _ = @import("codegen/aarch64/vendor.zig");
+    _ = @import("codegen/alive.zig");
     _ = @import("codegen/assembler.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/forward.zig");
+    _ = @import("codegen/frequency.zig");
+    _ = @import("codegen/frozen.zig");
     _ = @import("codegen/glibc.zig");
     _ = @import("codegen/gpu/msl.zig");
     _ = @import("codegen/inline_asm.zig");
@@ -20,7 +23,6 @@ comptime {
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/native.zig");
-    _ = @import("codegen/frozen.zig");
     _ = @import("codegen/pack.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("codegen/regalloc.zig");
@@ -44,6 +46,7 @@ comptime {
     _ = @import("codegen/vector_homes.zig");
     _ = @import("codegen/verify_packet.zig");
     _ = @import("codegen/wasm.zig");
+    _ = @import("codegen/webs.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");

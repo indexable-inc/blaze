@@ -27,7 +27,7 @@ fn key() heap_image.Key {
     var out: heap_image.Key = undefined;
     var h = std.crypto.hash.Blake3.init(.{});
     // Not the processor: a compiler for one saves what an optimizer for another reads. `shaped` has sizes and places.
-    h.update(&.{ @intFromEnum(builtin.cpu.arch.endian()), @intFromBool(std.debug.runtime_safety) });
+    h.update(&.{ @backingInt(builtin.cpu.arch.endian()), @intFromBool(std.debug.runtime_safety) });
     h.update(std.mem.asBytes(&shaped));
     h.final(&out);
     return out;

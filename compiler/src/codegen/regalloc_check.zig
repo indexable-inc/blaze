@@ -596,13 +596,24 @@ pub fn For(comptime Isa: type) type {
                         c.s.regs[r] = id(t.v);
                         break :blk t.bit;
                     }
+                    // It came back from where it was saved, which is the home of nobody. That it is this operand is a
+                    // guess, and the need has it proved.
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == r) {
+                        try c.need(c.block, cell.val, id(v));
+                        c.s.regs[r] = id(v);
+                        break :blk @as(u28, 1) << @intCast(k);
+                    };
                     return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .object => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
                 .temp, .mem => if (cell.tag == .temp and cell.val < c.begin * 2) return c.fail(.stale_scratch, r, NONE, cell) else cell.deps,
                 .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
                 .constant => blk: {
-                    if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
+                    // One from an earlier operation counts only in the home of an operand with that value.
+                    if (cell.val < c.const_begin) {
+                        for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == r and c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
+                        return c.fail(.stale_scratch, r, NONE, cell);
+                    }
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
                     if (!c.own_consts and c.own != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
