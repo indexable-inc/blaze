@@ -133,6 +133,7 @@ test "rust.ext_types edition" {
     const t = std.testing;
     for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze, .blaze2027 }) |ed| {
         try t.expectEqual(ed, manifest(if (ed == .blaze) "blaze-2026.11" else ed.name()).?);
+        try t.expectEqual(ed == .blaze2027, enabled(.no_user_macros, ed));
     }
     for ([_][]const u8{ "blaze", "blaze-2026.12", "blaze-2027.1", "2025", "" }) |bad| try t.expect(manifest(bad) == null);
 }
