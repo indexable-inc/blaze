@@ -1,0 +1,85 @@
+//! Projection of the prototype's seeded road plan at a 960 by 500 plate.
+//! The margin outside the plate participates in street generation too.
+fn sample(mut seed: u32) -> f64 {
+    seed = seed.wrapping_add(0x6d2b79f5);
+    let mut t = (seed ^ (seed>>15)).wrapping_mul(seed|1);
+    t = t.wrapping_add((t^(t>>7)).wrapping_mul(t|61))^t;
+    (t^(t>>14)) as f64 / 4294967296.0
+}
+
+type Pos(x: f64, y: f64)
+
+fn water(x: f64) -> f64 {
+    let u = -x*2.25;
+    (-0.18+0.34*math::sin(u*1.05+0.4)+0.07*math::sin(u*3.1))/2.25
+}
+
+impl Pos {
+    fn inside(self) -> bool { self.x.abs() < 466.25/562.5-0.012 && self.y > -0.93/2.25+0.012 && self.y < 0.8/2.25-0.012 }
+    fn bank(self) -> bool { self.y > water(self.x) }
+    fn wet(self, width: f64) -> bool {
+        let slope = (water(self.x+0.002)-water(self.x-0.002))/0.004;
+        (self.y-water(self.x)).abs() < width*math::sqrt(1.0+slope*slope)
+    }
+    fn park(self) -> bool {
+        let (x,y) = ((self.x-0.03)*0.62,self.y+0.265);
+        x*x+y*y<0.108*0.108 && !self.bank()
+    }
+}
+
+fn point(i: usize, j: usize) -> Pos {
+    let ys = [-0.66,-0.51,-0.382,-0.217,-0.083,0.075,0.205,0.355,0.485];
+    let Some(&y) = ys.get(j) else { return Pos(x: 2.0,y: 2.0); };
+    let x = match i {
+        0 => -1.1006, 1 => -0.9286, 11 => 0.7603, 12 => 0.9463, 13 => 1.0863,
+        2..=10 => -0.02+(ys[i-2]+0.03)*1.22,
+        _ => 9.0,
+    };
+    Pos(x: x+0.016*math::sin(y*5.0+0.6)+0.010*math::sin(x*6.0),
+        y: y+0.020*math::sin(x*3.0-0.5)+0.009*math::cos(x*5.0-y*4.0))
+}
+
+fn network() -> super::City {
+    let mut seed = 5;
+    let mut city = [[0u32;super::N];super::N];
+    for j in 0..9 {
+        for i in 0..14 {
+            let p = point(i,j);
+            for (di,dj) in [(1,0),(0,1),(1,1)] {
+                if i+di>=14 || j+dj>=9 || (di+dj==2 && i!=j+2) { continue; }
+                let q = point(i+di,j+dj);
+                let m = Pos(x: (p.x+q.x)*0.5,y: (p.y+q.y)*0.5);
+                let wet = p.wet(0.067)||q.wet(0.067)||p.bank()!=q.bank();
+                let avenue = if dj==0 { (j==3 || j==6) && !wet }
+                    else { i%4==0 && !(i==j+2 && p.wet(0.067)) && !(i==j+3 && q.wet(0.067)) };
+                let f = if di+dj==2 { 3 } else if avenue { 2 } else { 1 };
+                if f<2 && (wet || m.wet(0.062) || m.park() || sample(mut seed)<0.05) { continue; }
+                if !p.inside() || !q.inside() || i<2 || j<2 { continue; }
+                let (dx,dy) = (p.x-q.x,p.y-q.y);
+                let length = math::sqrt(dx*dx+dy*dy);
+                let speed = if f==3 { 1.8 } else if f==2 { 1.5 } else { 1.0 };
+                let t = length/speed*(1.0+0.7*sample(mut seed));
+                let a = (j-2)*10+i-2;
+                let b = a+di+dj*10;
+                if a>=super::N || b>=super::N { continue; }
+                let cost = (t*562500.0) as u32;
+                city[a][b]=cost;
+                city[b][a]=cost;
+            }
+        }
+    }
+    city
+}
+
+#[test]
+fn every_link_has_one_hit_target() {
+    let mut city = network();
+    for id in 1..=super::LAST {
+        let Some(s) = super::street(id) else { continue; };
+        if s.a >= super::N || s.b >= super::N { panic!("street outside the plate"); }
+        assert_ne!(city[s.a][s.b],0);
+        city[s.a][s.b] = 0;
+        city[s.b][s.a] = 0;
+    }
+    assert!(city.iter().all(|line| line.iter().all(|cost| *cost == 0)));
+}
