@@ -299,12 +299,14 @@ impl Tell for Report {
 
 impl<A: Allocator + Clone> FromValue<A> for Report {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Report, ShapeError<A>> {
-        // A cursor may come from a reader with a larger depth budget. Bound both
-        // decoding and the returned Report's recursive drop. Each level opens a
-        // report map and its causes list, even when the list is empty.
-        read_report(c, blaze_json::Limits::SHIPPED.most_depth / 2)
+        // This bounds the recursive drop of the report too. A cause is two steps
+        // below its report: into the list, and to its place there.
+        read_report(c, MOST_CAUSES)
     }
 }
+
+/// The most reports in a chain of causes. A cursor goes no deeper, whatever its reader allows.
+pub(crate) const MOST_CAUSES: usize = blaze_data::MOST_STEPS / 2;
 
 fn read_report<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, remaining: usize) -> Result<Report, ShapeError<A>> {
     if remaining == 0 {

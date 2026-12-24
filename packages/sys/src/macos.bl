@@ -365,7 +365,7 @@ pub mod cold {
                 // SAFETY: dyld returned libSystem's non-null int dlclose(void *). Release
                 // only this thread's extra reference, leaving the published handle live.
                 let status = unsafe {
-                    let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(close);
+                    let call = function::<unsafe extern "C" fn(*mut c_void) -> c_int>(close);
                     close_image(call, handle)
                 };
                 if status != 0 {
@@ -384,6 +384,18 @@ pub mod cold {
     pub(crate) unsafe fn close_image(call: unsafe extern "C" fn(*mut c_void) -> c_int, handle: *mut c_void) -> c_int {
         // SAFETY: the caller checked the symbol and owns the reference.
         unsafe { call(handle) }
+    }
+
+    /// The C function at `found`.
+    ///
+    /// # Safety
+    ///
+    /// `found` is a mapped export of libSystem whose C type is `F`.
+    #[blaze::limit(panic, alloc, trusted = "libSystem's exports neither unwind nor allocate")]
+    pub(crate) unsafe fn function<F: Copy>(found: *mut c_void) -> F {
+        const { assert!(size_of::<F>() == size_of::<*mut c_void>()) };
+        // SAFETY: `F` is a function pointer by the contract, and Darwin has one representation for both.
+        unsafe { core::mem::transmute_copy(&found) }
     }
 
     /// Look up `name` directly in `libSystem.B.dylib`, bypassing this table's own definitions.

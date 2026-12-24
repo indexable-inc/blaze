@@ -1,7 +1,8 @@
 //! Kernel provided-buffer ring and linear lease return.
 
+use crate::fixed::FixedVec;
 use crate::{
-    BufferRing, DriveError, DriveOpts, LeaseError, LeasePlant, LeasedBuf, Machine, ReturnBuf,
+    BufferRing, DriveError, DriveOpts, Handler as _, LeaseError, LeasePlant, LeasedBuf, Machine, ReturnBuf,
     RingBufId, RingGroupId, Turn, drive, must_err, must_ok, with_brand,
 };
 
@@ -12,15 +13,14 @@ fn zero_word_and_partial_word_rings_respect_capacity_on_discard() {
         let mut empty = must_ok(BufferRing::<0>::with_words(group, 0, brand));
         assert_eq!(must_err(empty.acquire_for_rx(0)), LeaseError::RingEmpty);
         let mut ring = must_ok(BufferRing::<2>::with_words(group, 65, brand));
-        let live: [LeasedBuf<'_>; 65] = core::array::from_fn(|index| {
+        let mut live = FixedVec::<LeasedBuf<'_>, 65>::new();
+        for index in 0..65 {
             let lease = must_ok(ring.acquire_for_rx(u32::MAX));
             assert_eq!(usize::from(lease.buf_id().0), index);
-            lease
-        });
-        assert_eq!(must_err(ring.acquire_for_rx(1)), LeaseError::RingEmpty);
-        for lease in live {
-            must_ok(ring.discard(lease.into_return()));
+            must_ok(live.push(lease));
         }
+        assert_eq!(must_err(ring.acquire_for_rx(1)), LeaseError::RingEmpty);
+        live.end_each(|lease| must_ok(ring.discard(lease.into_return())));
         assert_eq!(ring.verify_drained(), Ok(()));
     });
 }

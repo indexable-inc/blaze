@@ -87,8 +87,12 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
 
     /// Appends one expected `(request, answer)` step; records overflow cleanly if full.
     #[inline]
-    pub fn expect_answer(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, answer: Ans) {
-        if self.try_expect_answer(request, answer).is_err() {
+    pub fn expect_answer(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, answer: Ans)
+    where
+        Req: Request,
+    {
+        if let Err(step) = self.try_expect_answer(request, answer) {
+            step.request.abandon();
             self.overflowed = self.overflowed.saturating_add(1);
         }
     }
@@ -109,8 +113,12 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
     /// Appends one expected `(request, Stopped)` cancellation step; records overflow cleanly if
     /// full.
     #[inline]
-    pub fn expect_stop(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, stopped: Stopped) {
-        if self.try_expect_stop(request, stopped).is_err() {
+    pub fn expect_stop(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, stopped: Stopped)
+    where
+        Req: Request,
+    {
+        if let Err(step) = self.try_expect_stop(request, stopped) {
+            step.request.abandon();
             self.overflowed = self.overflowed.saturating_add(1);
         }
     }
@@ -215,6 +223,7 @@ where
         deliver: impl FnOnce(Perform<Req::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         if self.overflowed != 0 {
+            request.abandon();
             return Err(ScriptError::CapacityExceeded { cap: N, dropped: self.overflowed });
         }
         let step = self.cursor;
@@ -230,7 +239,10 @@ where
             // here so a failed final match cannot pass finish() or resume replay.
             return Err(ScriptError::Mismatch { step, expected: expect.request, actual: request });
         }
-        let perf = match expect.outcome {
+        let Expect { request: expected, outcome } = expect;
+        expected.abandon();
+        request.abandon();
+        let perf = match outcome {
             Perform::Answered(ans) => Perform::Answered(ans.into()),
             Perform::Stopped(s) => Perform::Stopped(s),
         };

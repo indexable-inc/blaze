@@ -40,17 +40,22 @@ const MAX_POLL_ROUNDS: u32 = 1 << 16;
 
 /// BatchReady carries a u16 index, while Batch accepts a usize number of requests.
 /// Reject overflow before submitting any part of the batch on either backend.
-pub(super) fn indexed_stats<'io, const CAP: usize>(
+/// After the first failure of `each`, the rest of the batch is given up.
+pub(super) fn each_stat<'io, const CAP: usize, E>(
     batch: Batch<Stat<'io>, CAP>,
-) -> Result<impl Iterator<Item = (u16, Stat<'io>)>, HandleError> {
-    let items = batch.into_items();
-    if items.len() > usize::from(u16::MAX) + 1 {
-        for req in items {
-            let _ = req.into_parts();
-        }
-        return Err(HandleError::TableFull { max_slots: u32::from(u16::MAX) + 1 });
+    table_full: impl Fn(HandleError) -> E,
+    mut each: impl FnMut(u16, Stat<'io>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut outcome = Ok(());
+    if batch.len() > usize::from(u16::MAX) + 1 {
+        outcome = Err(table_full(HandleError::TableFull { max_slots: u32::from(u16::MAX) + 1 }));
     }
-    Ok((0..=u16::MAX).zip(items))
+    let mut indices = 0..=u16::MAX;
+    batch.into_items().end_each(|stat| match (&outcome, indices.next()) {
+        (Ok(()), Some(index)) => outcome = each(index, stat),
+        _ => stat.abandon(),
+    });
+    outcome
 }
 
 pub(super) fn batch_full<T>(full: blaze_machine::Full<T>) -> HandleError {
@@ -1257,22 +1262,20 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let mut pending: FixedVec<(Tag, u16, FileName), CAP> = FixedVec::new();
         self.submit_buf.clear();
 
-        let items = indexed_stats(batch).map_err(DriverHandlerError::TableFull)?;
-        for (index, Stat { dir, path }) in items {
+        each_stat(batch, DriverHandlerError::TableFull, |index, Stat { dir, path }| {
             let base = match self.dirs.get(dir.id()) {
                 Ok(d) => d.share(),
                 Err(e) => {
-                    ready.push(BatchReady { index, answer: Err(FsError::StaleHandle(e)) })
-                        .map_err(batch_full).map_err(DriverHandlerError::TableFull)?;
-                    continue;
+                    return ready.push(BatchReady { index, answer: Err(FsError::StaleHandle(e)) })
+                        .map_err(batch_full).map_err(DriverHandlerError::TableFull);
                 }
             };
             let full_path = resolve_path(&base, &path);
             let tag = self.alloc_tag();
             self.submit_buf.push(Effect::Stat { file: full_path.share(), tag });
             pending.push((tag, index, full_path))
-                .map_err(batch_full).map_err(DriverHandlerError::TableFull)?;
-        }
+                .map_err(batch_full).map_err(DriverHandlerError::TableFull)
+        })?;
 
         if pending.is_empty() {
             return Ok(ready);

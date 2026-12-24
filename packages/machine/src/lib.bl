@@ -98,6 +98,11 @@ pub trait Request: Sized {
     /// caller-owned DMA buffers (`ReadInto`, `WriteFrom`, `ReadAll`) ignore `'s` and return the
     /// owned buffer directly.
     type Answer<'s>;
+
+    /// Gives up a request that no driver took. A buffer in it frees itself, and the driver reclaims
+    /// a handle. A request that owns anything else has to end that here.
+    #[blaze::consumes]
+    fn abandon(self) {}
 }
 
 /// Terminal success outcome of a machine.
@@ -516,8 +521,14 @@ pub trait Machine<Ctx = ()>: Sized {
         _stopped: Stopped,
         _cx: &mut Ctx,
     ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+        self.abandon();
         CancelAction::Abandon
     }
+
+    /// Gives up a paused machine that gets no answer and may do no more. As for
+    /// [`Request::abandon`], a machine that owns more than buffers and handles ends that here.
+    #[blaze::consumes]
+    fn abandon(self) {}
 }
 
 /// Result of handling one request inside [`Handler::perform`].
@@ -542,7 +553,7 @@ pub trait Handler<R: Request> {
     /// Handlers for linear resources must discharge their obligations here,
     /// and wrappers must forward to the owner. Ordinary values need only drop.
     fn discard(&mut self, #[blaze::consumes] request: R) -> Result<(), Self::Error> {
-        core::mem::drop(request);
+        request.abandon();
         Ok(())
     }
 
@@ -607,20 +618,36 @@ enum DriveBudget {
     Cleanup { original: Stopped, left: GraceBudget },
 }
 
+/// Why no further step may run. It owns nothing, unlike the error of a handler, which can own requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spent {
+    Steps(u32),
+    Stopped(Stopped),
+}
+
+impl<E, H> From<Spent> for DriveError<E, H> {
+    fn from(spent: Spent) -> Self {
+        match spent {
+            Spent::Steps(max_steps) => Self::StepBudgetExhausted { max_steps },
+            Spent::Stopped(stopped) => Self::Stopped(stopped),
+        }
+    }
+}
+
 impl DriveBudget {
-    fn charge<E, H>(&mut self, opts: DriveOpts) -> Result<(), DriveError<E, H>> {
+    fn charge(&mut self, opts: DriveOpts) -> Result<(), Spent> {
         match self {
             Self::Running { steps } => {
                 if *steps >= opts.max_steps {
-                    return Err(DriveError::StepBudgetExhausted { max_steps: opts.max_steps });
+                    return Err(Spent::Steps(opts.max_steps));
                 }
                 *steps += 1;
             }
             Self::Cleanup { original, left } => {
                 if left.max_ns == 0 {
-                    return Err(DriveError::Stopped(*original));
+                    return Err(Spent::Stopped(*original));
                 }
-                left.max_steps = left.max_steps.checked_sub(1).ok_or(DriveError::Stopped(*original))?;
+                left.max_steps = left.max_steps.checked_sub(1).ok_or(Spent::Stopped(*original))?;
             }
         }
         Ok(())
@@ -654,14 +681,17 @@ where
     M: Machine<Ctx>,
     H: Handler<M::Req>,
 {
-    let terminal = run_sub(&mut *handler, cx, machine, opts);
-    match &terminal {
-        Ok(_) | Err(DriveError::Machine(_) | DriveError::Stopped(_)) => {
-            handler.finish_run().map_err(DriveError::Handler)?;
-        }
-        Err(DriveError::Handler(_) | DriveError::StepBudgetExhausted { .. }) => {}
+    // The error of a handler can own requests, so each outcome is taken apart before the run is finished.
+    let terminal = match run_sub(&mut *handler, cx, machine, opts) {
+        Ok(out) => Ok(out),
+        Err(DriveError::Machine(err)) => Err(DriveError::Machine(err)),
+        Err(DriveError::Stopped(stopped)) => Err(DriveError::Stopped(stopped)),
+        Err(unfinished @ (DriveError::Handler(_) | DriveError::StepBudgetExhausted { .. })) => return Err(unfinished),
+    };
+    match handler.finish_run() {
+        Ok(()) => terminal,
+        Err(err) => Err(DriveError::Handler(err)),
     }
-    terminal
 }
 
 /// Run a [`Call`] child with its own step budget on the parent's handler.
@@ -685,12 +715,16 @@ where
             Turn::Done(out) => break Ok(out),
             Turn::Fail(err) => break Err(DriveError::Machine(err)),
             Turn::Ask { request, next } => {
-                if let Err(exhausted) = budget.charge(opts) {
+                if let Err(spent) = budget.charge(opts) {
+                    next.abandon();
                     handler.discard(request).map_err(DriveError::Handler)?;
-                    return Err(exhausted);
+                    return Err(spent.into());
                 }
-                let outcome = handler
-                    .perform(request, |perf| match perf {
+                // The machine waits here and not in the closure, which a handler that fails drops uncalled.
+                let mut waiting = Some(next);
+                let performed = handler.perform(request, |perf| {
+                    let Some(next) = waiting.take() else { unreachable!("a request has one answer") };
+                    match perf {
                         Perform::Answered(ans) => Ok(next.resume(ans, cx)),
                         Perform::Stopped(stopped) => {
                             let (original, notice) = budget.stop(stopped);
@@ -699,8 +733,12 @@ where
                                 CancelAction::Cleanup(cleanup_turn) => Ok(cleanup_turn),
                             }
                         }
-                    })
-                    .map_err(DriveError::Handler)?;
+                    }
+                });
+                if let Some(unanswered) = waiting {
+                    unanswered.abandon();
+                }
+                let outcome = performed.map_err(DriveError::Handler)?;
                 turn = match outcome {
                     Ok(next_turn) => next_turn,
                     Err(stopped) => break Err(DriveError::Stopped(stopped)),
@@ -1103,6 +1141,6 @@ fn last_cleanup_step_is_charged_once() {
     let original = Stopped::cancelled(grace);
     let mut budget = DriveBudget::Cleanup { original, left: grace };
     let opts = DriveOpts { max_steps: 0 };
-    assert_eq!(budget.charge::<(), ()>(opts), Ok(()));
-    assert_eq!(budget.charge::<(), ()>(opts), Err(DriveError::Stopped(original)));
+    assert_eq!(budget.charge(opts), Ok(()));
+    assert_eq!(budget.charge(opts), Err(Spent::Stopped(original)));
 }

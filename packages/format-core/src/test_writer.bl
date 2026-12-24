@@ -44,6 +44,7 @@ impl TestBytes {
 }
 
 impl Drop for TestBytes {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = heap().alloc() { self.0.clear_and_free() }
     }

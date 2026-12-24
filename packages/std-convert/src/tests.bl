@@ -497,6 +497,7 @@ fn compile_and_run_generated(tag: &str, harness: &str) {
 }
 
 #[test]
+#[ignore = "starts the compiler, which no confined test can: run the test program itself with BLAZE_BIN"]
 fn emitted_sans_io_state_machine_compiles_and_runs_under_blaze() {
     let src = r#"
 use std::{env, fs};
@@ -615,6 +616,7 @@ pub fn sync_item(key: &str) -> Result<String, String> {
 }
 
 #[test]
+#[ignore = "starts the compiler, which no confined test can: run the test program itself with BLAZE_BIN"]
 fn cyclic_loop_with_mut_var_compiles_and_runs_under_blaze() {
     let src = r#"
 use std::fs;

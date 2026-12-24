@@ -26,7 +26,7 @@ use blaze_sim::{Broke, Tape};
 use super::{cases, panics_ending, same};
 use crate::{
     AllocFailure, Arena, BindCol, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased,
-    Inline, LenMismatch, cap, soa,
+    Inline, LenMismatch, LinearGuard, cap, soa,
     testing::{Counting, CountingBump, TestHeap, every_failure},
     with_shared_len, with_soa_branded, with_soa_branded_mut,
 };
@@ -130,7 +130,7 @@ fn cap_soa_reuses_slab_after_draining_linear_rows() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-        let mut table = cap::Soa::new();
+        let mut table = LinearGuard::new(cap::Soa::<(u32, cap::String)>::new(), |it| it.drop_with_fn(alloc, |(_, s)| s.free()));
         for i in 0..6u32 {
             let mut s = cap::String::from_str("row-");
             s.push(char::from(b'0' + u8::try_from(i).unwrap()));
@@ -149,7 +149,6 @@ fn cap_soa_reuses_slab_after_draining_linear_rows() {
         assert_eq!(id, 10);
         assert_eq!(text.as_str(), "reused");
         text.free();
-        table.free();
     }
     counting.assert_empty();
 }
@@ -655,12 +654,12 @@ fn cap_vec_remove_shift_and_unwind_teardown() {
         assert_eq!(v.as_slice(), &[30, 40]);
         v.free();
 
-        let mut nested = cap::Vec::new();
+        let mut nested = LinearGuard::new(cap::Vec::new(), |it| it.drop_with_alloc_elems(handle));
         for name in ["one", "two", "three", "four"] {
             nested.push(cap::String::from_str(name));
         }
         let seen = Cell::new(0usize);
-        let panicked = panics_ending(nested, |nested| {
+        let panicked = panics_ending(LinearGuard::dismiss(nested), |nested| {
             nested.drop_with_fn(handle, |item| {
                 seen.set(seen.get() + 1);
                 item.drop_with(handle);
@@ -686,19 +685,18 @@ fn branded_cap_growth_and_nested_teardown() {
         values.reserve(cx, old_capacity);
         assert!(values.capacity() > old_capacity);
         values.insert(cx, 1, 20);
-        let mut boxed = cap::BrandedBox::new(cx, values);
+        let mut boxed = LinearGuard::new(cap::BrandedBox::new(cx, values), |it| it.drop_with_alloc_inner(cx));
         boxed.as_mut_slice()[0] += 1;
         assert_eq!(boxed.as_slice(), &[11, 20, 30]);
         assert_eq!(counting.live(), 2);
-        boxed.drop_with_alloc_inner(cx);
+        drop(boxed);
         counting.assert_empty();
 
-        let mut rows = cap::BrandedVecIdx::<_, u32>::new();
+        let mut rows = LinearGuard::new(cap::BrandedVecIdx::<_, u32>::new(), |it| it.drop_with_each(cx, cx));
         for n in 0..3u32 {
             rows.push(cx, cap::BrandedVecIdx::<_, u16>::from_slice_in(cx, &[n]));
         }
         assert_eq!(counting.live(), 4);
-        rows.drop_with_each(cx, cx);
     });
     counting.assert_empty();
 }
@@ -769,11 +767,11 @@ fn branded_cap_unwind_finishes_lifo_and_frees_both_layers() {
     let mut seen = StdVec::new();
     let panicked = catch_unwind(AssertUnwindSafe(|| {
         BrandedAlloc::scope(&counting, |cx| {
-            let mut items = cap::BrandedVecIdx::<_, u32>::new();
+            let mut items = LinearGuard::new(cap::BrandedVecIdx::<_, u32>::new(), |it| it.drop_with_each(cx, cx));
             for n in 1..=3 {
                 items.push(cx, cap::BrandedBox::new(cx, Item(n)));
             }
-            items.drop_with_fn(cx, |item| {
+            LinearGuard::dismiss(items).drop_with_fn(cx, |item| {
                 seen.push((*item).0);
                 item.drop_with_alloc_inner(cx);
             });

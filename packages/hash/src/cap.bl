@@ -1570,6 +1570,7 @@ unsafe impl<K: Sync, V: Sync, S: Sync> Sync for OrderMap<K, V, S> {}
 impl<K, V> OrderMap<K, V, FixedState> {
     /// Creates an empty insertion-ordered map on [`FixedState`] with zero allocations.
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self::with_hasher(FixedState)
     }
@@ -1589,6 +1590,7 @@ impl<K, V> OrderMap<K, V, FixedState> {
 impl<K, V, S> OrderMap<K, V, S> {
     /// Creates an empty insertion-ordered map on `hasher` with zero allocations.
     #[inline]
+    #[blaze::nopanic]
     pub const fn with_hasher(hasher: S) -> Self {
         Self {
             entries: CompactVec::new(),
@@ -1913,6 +1915,18 @@ impl<K, V, S> OrderMap<K, V, S> {
             unsafe { raw::deallocate::<u32, _>(c, u32_usize(g), &alloc) };
         });
         entries.free();
+    }
+
+    /// Gives each entry to `end`, the last one first, and frees both buffers: for entries that must be used up.
+    /// If `end` panics, the entries before that one still go to it.
+    #[blaze::consumes]
+    pub fn drop_with_fn(self, alloc: Alloc<'_>, mut end: impl FnMut((K, V))) {
+        let Self { entries, idx_ctrl, idx_groups, .. } = self;
+        let _idx = DropGuard::new((idx_ctrl, idx_groups), |(c, g)| {
+            // SAFETY: `c` was allocated via `raw::allocate::<u32, _>` in `alloc`.
+            unsafe { raw::deallocate::<u32, _>(c, u32_usize(g), &alloc) };
+        });
+        entries.drop_with_fn(alloc, |slot| end((slot.key, slot.value)));
     }
 
     /// Drops live entries without freeing backing memory (0 instructions when `!needs_drop::<(K, V)>()`).

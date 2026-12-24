@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use blaze_machine::{BufferRing, Handler, LeaseError, RingGroupId, TaskFrame, with_brand};
 use core::cell::Cell;
@@ -44,6 +44,7 @@ fn misrouted_return_can_still_drain_the_owner() {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "a ticket whose completion never comes")]
 fn abandoning_partially_drained_dma_retains_both_owners() {
     struct Witness<'a>(&'a Cell<u8>);
     impl Drop for Witness<'_> {
@@ -63,6 +64,7 @@ fn abandoning_partially_drained_dma_retains_both_owners() {
     assert_eq!(busy.in_flight_dma, 1);
     drop(frame);
     // The driver never received the original operation's terminal completion.
-    let _pending = core::mem::ManuallyDrop::new(pending);
+    // SAFETY: the frame keeps the buffer of this ticket for ever, which is what the test is about.
+    unsafe(contract) { core::mem::abandon(pending) };
     assert_eq!(drops.get(), 0);
 }

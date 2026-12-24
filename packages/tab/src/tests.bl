@@ -715,8 +715,8 @@ fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
         tab_len.widen_to::<u128>() * 100 <= json_len.widen_to::<u128>() * 60,
         "expected blaze-tab ({tab_len} B) to be >= 40% smaller than compact JSON ({json_len} B)"
     );
-    // Pin exact byte counts (4,381 B vs 7,949 B = 44.9% smaller) to catch accidental format bloat.
-    assert_eq!((tab_len, json_len), (4381, 7949));
+    // Pin exact byte counts (4,361 B vs 7,929 B = 45.0% smaller) to catch accidental format bloat.
+    assert_eq!((tab_len, json_len), (4361, 7929));
 }
 
 #[test]

@@ -107,7 +107,7 @@ fn rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<MRow> {
 fn plain_rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<LineRow> {
     rows_of(t)
         .into_iter()
-        .map(|r| LineRow { text: r.padded(), wrap: r.wrap, cont: false, cursor: None })
+        .map(|r| LineRow { text: r.padded(), wrap: r.wrap, cursor: None })
         .collect()
 }
 
@@ -193,7 +193,6 @@ fn against_the_model(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Br
         let plain = m.all_rows().map(|r| LineRow {
             text: r.padded(),
             wrap: r.wrap,
-            cont: false,
             cursor: None,
         });
         logical_lines(plain)
@@ -220,16 +219,14 @@ fn against_the_model(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Br
     style_refs(&t)
 }
 
-/// Found by the model check. A blank row that continues a wrap writes nothing when it reflows
-/// (PageList.zig:1593, `if (!src_row.wrap_continuation) self.new_rows += 1`), so the row after it
-/// joins the wrapped line. SD keeps the wrap flag on the cleared rows, so they stay blank
-/// continuations. A quirk, kept.
+/// SD takes the wrap flags of the rows it clears, and an erased row ends its line when it reflows:
+/// what is printed later does not join the text that wrapped before.
 #[test]
-fn reflow_joins_across_a_blank_wrap_continuation() {
+fn an_erased_continuation_ends_its_line_when_it_reflows() {
     let mut t = crate::test_support::fed(2, 2, b"aaaaaa\x1b[2T\x08\x1b[1Sa");
     t.resize(1, 1);
     let lines = logical_lines(plain_rows_of(&t).into_iter());
-    assert_eq!(lines.first().map(String::as_str), Some("aa  a"), "{lines:?}");
+    assert_eq!(lines, ["aa", "", "a"]);
 }
 
 #[test]

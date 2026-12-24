@@ -1204,12 +1204,11 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
     > {
         let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
             blaze_machine::FixedVec::new();
-        let items = super::handler::indexed_stats(batch).map_err(DirectFsHandlerError::TableFull)?;
-        for (index, req) in items {
+        super::handler::each_stat(batch, DirectFsHandlerError::TableFull, |index, req| {
             let answer = self.exec_stat(req)?;
             ready.push(BatchReady { index, answer })
-                .map_err(super::handler::batch_full).map_err(DirectFsHandlerError::TableFull)?;
-        }
+                .map_err(super::handler::batch_full).map_err(DirectFsHandlerError::TableFull)
+        })?;
         Ok(ready)
     }
 }

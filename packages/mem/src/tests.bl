@@ -982,7 +982,7 @@ fn frame_vec_matches_vec_and_grows_in_place() {
 fn frame_arena_vectors_extend_only_the_newest_block() {
     let frame = ok(Frame::new(Tag::Infer));
     let other = ok(Frame::new(Tag::Infer));
-    let (arena, elsewhere) = (frame.arena(), other.arena());
+    let arena = frame.arena();
     let mut v = blaze_own::cap::Vec::<u64>::new();
     with alloc = arena.alloc() { v.push(0) };
     let first = v.as_ptr();
@@ -999,6 +999,7 @@ fn frame_arena_vectors_extend_only_the_newest_block() {
     }
     assert_ne!(v.as_ptr(), first, "an older block moves");
     assert_eq!(*fence, 7, "the block after it is untouched");
+    let elsewhere = other.arena();
     // Only the top probe accepts a foreign allocation. Allocator::grow requires its owner.
     let ptr = some(core::ptr::NonNull::new(v.as_mut_ptr())).cast();
     let old = ok(Layout::array::<u64>(v.capacity()));

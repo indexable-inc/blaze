@@ -47,6 +47,8 @@ impl OsStr {
     #[inline]
     #[must_use]
     #[blaze::limit(io)]
+    #[blaze::may(state)]
+    #[blaze::limit(state, trusted = "the same bytes behind the same shared borrow, with no cell in either type")]
     pub const fn from_bytes(bytes: &[u8]) -> &OsStr {
         // SAFETY: `OsStr` is `#[repr(transparent)]` over `[u8]`, so a `*const [u8]` and a
         // `*const OsStr` have the same layout and metadata (the length); the borrow's lifetime is
@@ -239,6 +241,8 @@ impl HostPath {
     #[inline]
     #[must_use]
     #[blaze::limit(io)]
+    #[blaze::may(state)]
+    #[blaze::limit(state, trusted = "the same bytes behind the same shared borrow, with no cell in either type")]
     pub const fn from_os_str(text: &OsStr) -> &HostPath {
         // SAFETY: `HostPath` is `#[repr(transparent)]` over `OsStr`, itself over `[u8]`: the same
         // layout and metadata; the lifetime is carried over.
@@ -417,6 +421,8 @@ impl RootedPath {
     /// `path` as a rooted path, when its first byte is `/`; else [`NotRooted`] naming it. One
     /// byte read, no allocation.
     #[blaze::limit(io)]
+    #[blaze::may(state)]
+    #[blaze::limit(state, trusted = "the same bytes behind the same shared borrow, with no cell in either type")]
     pub fn new(path: &HostPath) -> Result<&RootedPath, NotRooted<'_>> {
         if !path.is_rooted() {
             return Err(NotRooted { path });
@@ -435,6 +441,8 @@ impl RootedPath {
 
     /// The parent, which is rooted too (`/` keeps its root); `None` for `/` itself.
     #[blaze::limit(io)]
+    #[blaze::may(state)]
+    #[blaze::limit(state, trusted = "the same bytes behind the same shared borrow, with no cell in either type")]
     pub fn parent(&self) -> Option<&RootedPath> {
         let parent = self.path.parent()?;
         // SAFETY: as in `new`; a rooted path's parent keeps its leading `/` (`HostPath::parent`

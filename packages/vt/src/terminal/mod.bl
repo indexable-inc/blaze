@@ -501,7 +501,6 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             status_display: StatusDisplay::Main,
             title: Vec::new(),
             pwd: Vec::new(),
-            title_stack: Vec::new(),
             color_scheme: None,
             focused: true,
             replies: ReplyVec::new_in(alloc),
@@ -516,6 +515,8 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             apc: Apc::new(opts.apc, KittyGraphics::new(opts.graphics, alloc), alloc),
             stats: Stats::default(),
             plant,
+            // Last, so that no call above can panic while it is owed: its items end by hand.
+            title_stack: Vec::new(),
         };
         with alloc = alloc { t.tabstops.try_resize(cols, false)?; };
         t.tab_reset();

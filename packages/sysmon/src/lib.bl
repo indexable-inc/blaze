@@ -1097,14 +1097,17 @@ impl MonitorState {
         self.computed_procs.reserve(additional);
         let additional = snap.cores.len().saturating_sub(self.core_utils.len());
         self.core_utils.reserve(additional);
-        let mut snap = LinearGuard::dismiss(snap);
+        // Taken apart here, so that a panic below ends each part that is still owned.
+        let RawSnapshot {
+            timestamp_ns, wall_time_secs, cores, mem, gpu, mut processes, load_avg, uptime_secs,
+        } = LinearGuard::dismiss(snap);
 
         // 1. Per-core and aggregate CPU delta utilization.
         self.core_utils.clear();
-        if self.prev_cores.len() == snap.cores.len() && !snap.cores.is_empty() {
+        if self.prev_cores.len() == cores.len() && !cores.is_empty() {
             let mut sum_active: u128 = 0;
             let mut sum_total: u128 = 0;
-            for (cur, prev) in snap.cores.iter().zip(self.prev_cores.iter()) {
+            for (cur, prev) in cores.iter().zip(self.prev_cores.iter()) {
                 // A high bit in either sample establishes the width for the entire core.
                 let bits = cur.user | cur.system | cur.nice | cur.idle
                     | prev.user | prev.system | prev.nice | prev.idle;
@@ -1121,27 +1124,27 @@ impl MonitorState {
             }
             self.total_cpu_pct = counter_pct(sum_active, sum_total, 100.0);
         } else {
-            for _ in 0..snap.cores.len() {
+            for _ in 0..cores.len() {
                 self.core_utils.push(0.0);
             }
             self.total_cpu_pct = 0.0;
         }
-        replace_linear(&mut self.prev_cores, snap.cores).drop_with(alloc);
+        replace_linear(&mut self.prev_cores, cores).drop_with(alloc);
 
         // 2. Per-process CPU %, GPU %, and disk bytes/sec deltas.
         let dt_ns = self
             .prev_timestamp_ns
-            .map(|prev| snap.timestamp_ns.saturating_sub(prev))
+            .map(|prev| timestamp_ns.saturating_sub(prev))
             .unwrap_or(0);
         while let Some(proc) = self.computed_procs.pop() {
             proc.drop_with(alloc);
         }
 
         let mut total_threads: u32 = 0;
-        let duplicates = next_prev_procs.len() != snap.processes.len();
-        while let Some(proc) = snap.processes.pop() {
+        let duplicates = next_prev_procs.len() != processes.len();
+        while let Some(proc) = processes.pop() {
             if duplicates && next_prev_procs.get(&proc.pid)
-                .is_some_and(|p| p.first_index != snap.processes.len())
+                .is_some_and(|p| p.first_index != processes.len())
             {
                 proc.drop_with(alloc);
                 continue;
@@ -1189,21 +1192,21 @@ impl MonitorState {
             });
         }
 
-        snap.processes.drop_with(alloc);
+        processes.drop_with(alloc);
         // Canonical traversal makes cycle breaks and floating-point rollups
         // independent of the host's process enumeration order.
         sort_entries(self.computed_procs.as_mut_slice(), |a, b| a.pid.cmp(&b.pid));
         replace_linear(&mut self.prev_procs, LinearGuard::dismiss(next_prev_procs)).drop_with(alloc);
-        self.prev_timestamp_ns = Some(snap.timestamp_ns);
-        self.wall_time_secs = snap.wall_time_secs;
+        self.prev_timestamp_ns = Some(timestamp_ns);
+        self.wall_time_secs = wall_time_secs;
         self.process_count = self.computed_procs.len();
         self.thread_count = total_threads;
-        self.mem = snap.mem;
-        replace_linear(&mut self.gpu, snap.gpu).drop_with(alloc);
-        self.load_avg = snap.load_avg.map(|load| {
+        self.mem = mem;
+        replace_linear(&mut self.gpu, gpu).drop_with(alloc);
+        self.load_avg = load_avg.map(|load| {
             if load.is_finite() && load > 0.0 { load } else { 0.0 }
         });
-        self.uptime_secs = snap.uptime_secs;
+        self.uptime_secs = uptime_secs;
         self.sample_count = self.sample_count.saturating_add(1);
 
         // 3. Push history rings.

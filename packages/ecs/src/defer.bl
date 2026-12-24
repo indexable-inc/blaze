@@ -131,6 +131,7 @@ pub(crate) struct DeferQueue<'a> {
 
 impl<'a> DeferQueue<'a> {
     #[inline]
+    #[blaze::nopanic]
     pub(crate) const fn new() -> Self {
         Self { depth: 0, ops: cap::Vec::new() }
     }

@@ -197,9 +197,7 @@ impl<'a> DmaBuf<'a> {
     /// Consumes this linear buffer explicitly (freeing through its named allocator).
     #[blaze::consumes]
     #[inline]
-    pub fn release(self) {
-        drop(self);
-    }
+    pub fn release(self) {}
 }
 
 /// Filled DMA buffer returned by `ReadInto` / `ReadAll` / `RecvInto`.

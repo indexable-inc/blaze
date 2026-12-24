@@ -474,19 +474,12 @@ impl<A: Allocator> Drop for InvertedIndex<A> {
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         let alloc = owner.handle();
-        while let Some(doc) = self.docs.pop() {
+        replace_linear(&mut self.docs, cap::Vec::new()).drop_with_fn(alloc, |doc| {
             doc.namespace.drop_with(alloc);
             doc.indexed_terms.drop_with(alloc);
-        }
-        replace_linear(&mut self.docs, cap::Vec::new()).drop_with(alloc);
-        while let Some((uri, _)) = self.doc_ids.pop() {
-            uri.drop_with(alloc);
-        }
-        replace_linear(&mut self.doc_ids, OrderMap::new()).drop_with(alloc);
-        while let Some((term, _)) = self.terms.pop() {
-            term.drop_with(alloc);
-        }
-        replace_linear(&mut self.terms, OrderMap::new()).drop_with(alloc);
+        });
+        replace_linear(&mut self.doc_ids, OrderMap::new()).drop_with_fn(alloc, |(uri, _)| uri.drop_with(alloc));
+        replace_linear(&mut self.terms, OrderMap::new()).drop_with_fn(alloc, |(term, _)| term.drop_with(alloc));
         replace_linear(&mut self.postings, cap::Vec::new()).drop_with_alloc_elems(alloc);
     }
 }

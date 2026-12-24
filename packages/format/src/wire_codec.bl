@@ -2642,10 +2642,13 @@ mod tests {
                 offs64.len()
             );
 
-            // 3. SymbolIds column (1024 refs over 48 distinct DefIds = 4096 B).
+            // 3. SymbolIds column (1024 refs over 48 distinct DefIds = 4096 B). Their order never repeats: a copy of
+            // earlier refs would be shorter than the dictionary, and then that method would rightly win.
             let mut syms = [0u8; 1024 * 4];
-            for (chunk, i) in syms.chunks_exact_mut(4).zip(0u32..) {
-                let id = 10_000 + ((i * 7 + (i >> 2)) % 48) * 19;
+            let mut random = 1u32;
+            for chunk in syms.chunks_exact_mut(4) {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let id = 10_000 + ((random >> 16) % 48) * 19;
                 chunk.copy_from_slice(&id.to_le_bytes());
             }
             let meta_syms = round_trip_assert(PayloadKind::SymbolIds, syms.as_slice(), &mut wire);

@@ -386,6 +386,7 @@ fn special_tokens_lex_alike_at_every_offset_of_a_window() {
 /// Every `.rs` and `.bl` file of `packages/` lexes alike, in the 2015 edition and the current one,
 /// on as many threads as the machine has.
 #[test]
+#[ignore = "reads every package: the compiler's test `project.world the tests of packages that read every package` runs it"]
 fn every_file_of_the_corpus_lexes_alike() {
     let root = manifest_dir().join("../..");
     let files = rust_files(["packages"].map(|dir| root.join(dir)));

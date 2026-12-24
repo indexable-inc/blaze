@@ -310,9 +310,9 @@ pub fn parse_dir_commits_in(
     max_entries: usize,
 ) -> Vec<DirCommit> using alloc: Alloc<'_> {
     let prefix = rel_dir.strip_suffix('/').unwrap_or(rel_dir);
-    let mut out = Vec::new();
+    let mut out = LinearGuard::new(Vec::new(), |it| it.drop_with_alloc_elems(alloc));
     if rel_dir.starts_with('/') || (!prefix.is_empty() && !repo_relative(prefix)) {
-        return out;
+        return LinearGuard::dismiss(out);
     }
     let mut seen = LinearGuard::new(Set::<&str>::new(), |set| set.drop_with(alloc));
 
@@ -376,11 +376,11 @@ pub fn parse_dir_commits_in(
                 subject: String::from_str(subject),
             });
             if max_entries > 0 && out.len() >= max_entries {
-                return out;
+                return LinearGuard::dismiss(out);
             }
         }
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 // A log header can be repeated for every file or blamed line in a commit.
@@ -435,7 +435,7 @@ pub fn parse_blame_porcelain_in(
     raw: &str,
     max_lines: usize,
 ) -> Vec<BlameLine> using alloc: Alloc<'_> {
-    let mut out = Vec::new();
+    let mut out = LinearGuard::new(Vec::new(), |it| it.drop_with_alloc_elems(alloc));
     parse_blame(raw, max_lines, |line_no, full_sha, meta, code| {
         out.push(BlameLine {
             line_no,
@@ -448,7 +448,7 @@ pub fn parse_blame_porcelain_in(
             code: String::from_str(code),
         });
     });
-    out
+    LinearGuard::dismiss(out)
 }
 
 fn parse_blame(
@@ -527,7 +527,7 @@ fn valid_avatar_fields(key: &str, login: &str) -> bool {
 
 /// Parse complete rows from the persistent avatar disk cache.
 pub fn parse_avatar_index_in(raw: &str) -> Vec<AvatarIndexRow> using alloc: Alloc<'_> {
-    let mut out = Vec::new();
+    let mut out = LinearGuard::new(Vec::new(), |it| it.drop_with_alloc_elems(alloc));
     for line in raw.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -562,7 +562,7 @@ pub fn parse_avatar_index_in(raw: &str) -> Vec<AvatarIndexRow> using alloc: Allo
             status,
         });
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// Serialize valid avatar cache index rows deterministically as TSV.
@@ -619,7 +619,7 @@ pub fn parse_git_log_commits_in(
     stdout: &str,
     limit: usize,
 ) -> Vec<BranchCommit> using alloc: Alloc<'_> {
-    let mut commits = Vec::with_capacity(limit.min(64));
+    let mut commits = LinearGuard::new(Vec::with_capacity(limit.min(64)), |it| it.drop_with_alloc_elems(alloc));
     for rec in stdout.split('\x1e') {
         if limit > 0 && commits.len() >= limit {
             break;
@@ -664,7 +664,7 @@ pub fn parse_git_log_commits_in(
             stat,
         });
     }
-    commits
+    LinearGuard::dismiss(commits)
 }
 
 /// Split `"WIP on main: c54fc93e6 Merge..."` or `"On main: pre-pull-backup"` into
@@ -684,7 +684,9 @@ pub fn parse_stash_header(raw: &str) -> (&str, &str) {
 /// Parse `git diff --numstat` lines (`<added>\t<deleted>\t<path>`) into `(path, added, deleted)`
 /// entries (bounded to 256 lines). Binary entries (`-\t-\t<path>`) are omitted.
 pub fn parse_git_diff_numstat_in(stdout: &str) -> Vec<(String, u32, u32)> using alloc: Alloc<'_> {
-    let mut out = Vec::new();
+    let mut out = LinearGuard::new(Vec::new(), |rows: Vec<(String, u32, u32)>| {
+        rows.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
+    });
     for line in stdout.lines().take(256) {
         let mut parts = line.splitn(3, '\t');
         let (Some(a_s), Some(d_s), Some(raw_path)) = (parts.next(), parts.next(), parts.next())
@@ -699,7 +701,7 @@ pub fn parse_git_diff_numstat_in(stdout: &str) -> Vec<(String, u32, u32)> using 
             out.push((String::from_str(path), added, deleted));
         }
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 #[cfg(test)]
@@ -719,31 +721,28 @@ mod tests {
                 parsed.drop_with(alloc);
                 assert!(rejected);
             }
-            let rows = parse_git_diff_numstat_in("1\t2\ta/../b\n1\t2\t.git/x\n1\t2\tsrc/lib.rs\n");
+            let rows = LinearGuard::new(parse_git_diff_numstat_in("1\t2\ta/../b\n1\t2\t.git/x\n1\t2\tsrc/lib.rs\n"), |it| {
+                it.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
+            });
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].0.as_str(), "src/lib.rs");
-            rows.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
         }
     }
 
     #[test]
     fn incomplete_metadata_never_creates_rows() {
         with alloc = blaze_own::testing::heap().alloc() {
-            let commits = parse_git_log_commits_in("\x1eabcdef1\x1f9223372036854775808\x1fsubject", 1);
+            let commits = LinearGuard::new(parse_git_log_commits_in("\x1eabcdef1\x1f9223372036854775808\x1fsubject", 1), |it| it.drop_with_alloc_elems(alloc));
             assert!(commits.is_empty());
-            commits.drop_with_alloc_elems(alloc);
             let raw = "\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fAlice\x1fa@b\x1f1\x1fok\x1f\nsafe/../x\nsrc/lib.rs\n";
-            let entries = parse_dir_commits_in(raw, "", 2);
+            let entries = LinearGuard::new(parse_dir_commits_in(raw, "", 2), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].entry_name.as_str(), "src");
-            entries.drop_with_alloc_elems(alloc);
-            let lines = parse_blame_porcelain_in("abc1234 1 4294967296\n\tbad\nabc1234 1 1\nsummary incomplete", 3);
+            let lines = LinearGuard::new(parse_blame_porcelain_in("abc1234 1 4294967296\n\tbad\nabc1234 1 1\nsummary incomplete", 3), |it| it.drop_with_alloc_elems(alloc));
             assert!(lines.is_empty());
-            lines.drop_with_alloc_elems(alloc);
-            let rows = parse_avatar_index_in("../a\t123\tbob\tok\n0123456789abcdef\t1\tbob\n0123456789abcdef\t1\t\tmiss\n");
+            let rows = LinearGuard::new(parse_avatar_index_in("../a\t123\tbob\tok\n0123456789abcdef\t1\tbob\n0123456789abcdef\t1\t\tmiss\n"), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].status, AvatarCacheStatus::Miss);
-            rows.drop_with_alloc_elems(alloc);
         }
     }
 
@@ -795,7 +794,7 @@ mod tests {
     fn parses_batched_dir_log_first_commit_per_child() {
         with alloc = blaze_own::testing::heap().alloc() {
             let raw = "\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fAndrew\x1fa@b.c\x1f1700000002\x1fnewer touch\x1f\nsrc/main.rs\nCargo.toml\n\x1ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1fbbbbbbb\x1fBob\x1fb@b.c\x1f1700000001\x1folder touch\x1f\nsrc/lib.rs\nREADME.md\n";
-            let got = parse_dir_commits_in(raw, "", 64);
+            let got = LinearGuard::new(parse_dir_commits_in(raw, "", 64), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(got.len(), 3);
             assert_eq!(got[0].entry_name.as_str(), "src");
             assert_eq!(got[0].short_sha.as_str(), "aaaaaaa");
@@ -803,10 +802,8 @@ mod tests {
             assert_eq!(got[1].short_sha.as_str(), "aaaaaaa");
             assert_eq!(got[2].entry_name.as_str(), "README.md");
             assert_eq!(got[2].short_sha.as_str(), "bbbbbbb");
-            let capped = parse_dir_commits_in(raw, "", 1);
+            let capped = LinearGuard::new(parse_dir_commits_in(raw, "", 1), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(capped.as_slice(), &got[..1]);
-            capped.drop_with_alloc_elems(alloc);
-            got.drop_with_alloc_elems(alloc);
         }
     }
 
@@ -824,7 +821,7 @@ filename src/main.rs
 1111111111111111111111111111111111111111 2 2
 \t    println!(\"hi\");
 ";
-            let lines = parse_blame_porcelain_in(raw, 100);
+            let lines = LinearGuard::new(parse_blame_porcelain_in(raw, 100), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(lines.len(), 2);
             assert_eq!(lines[0].line_no, 1);
             assert_eq!(lines[0].short_sha.as_str(), "1111111");
@@ -835,7 +832,6 @@ filename src/main.rs
             assert_eq!(lines[1].author_name.as_str(), "Andrew Gazelka");
             assert_eq!(lines[1].summary.as_str(), "initial commit");
             assert_eq!(lines[1].code.as_str(), "    println!(\"hi\");");
-            lines.drop_with_alloc_elems(alloc);
         }
     }
 
@@ -846,13 +842,12 @@ filename src/main.rs
                        7654321 2 2\nauthor Bob\n\tsecond\n\
                        abc1234 3 3\nsummary updated\n\tthird\n\
                        7654321 4 4\n\tfourth\n";
-            let lines = parse_blame_porcelain_in(raw, 3);
+            let lines = LinearGuard::new(parse_blame_porcelain_in(raw, 3), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(lines.len(), 3);
             assert_eq!(lines[0].summary.as_str(), "old");
             assert_eq!(lines[1].author_name.as_str(), "Bob");
             assert_eq!(lines[2].author_name.as_str(), "Alice");
             assert_eq!(lines[2].summary.as_str(), "updated");
-            lines.drop_with_alloc_elems(alloc);
         }
     }
 
@@ -866,11 +861,10 @@ filename src/main.rs
                 status: AvatarCacheStatus::Ok,
             };
             let encoded = format_avatar_index_in(core::slice::from_ref(&row));
-            let decoded = parse_avatar_index_in(encoded.as_str());
+            let decoded = LinearGuard::new(parse_avatar_index_in(encoded.as_str()), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(decoded.len(), 1);
             assert_eq!(decoded[0].github_login.as_str(), "andrewgazelka");
             assert_eq!(decoded[0].status, AvatarCacheStatus::Ok);
-            decoded.drop_with_alloc_elems(alloc);
             encoded.free();
             row.drop_with(alloc);
         }
@@ -912,7 +906,7 @@ filename src/main.rs
 
 \x1e9999999\x1f1700000000\x1fempty commit
 ";
-            let all = parse_git_log_commits_in(raw, 5);
+            let all = LinearGuard::new(parse_git_log_commits_in(raw, 5), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(all.len(), 3);
             assert_eq!(all[0].short_sha.as_str(), "a1b2c3d");
             assert_eq!(all[0].time_secs, 1_700_000_100);
@@ -929,11 +923,9 @@ filename src/main.rs
             assert_eq!(all[2].short_sha.as_str(), "9999999");
             assert_eq!(all[2].stat, ShortStat::default());
 
-            let capped = parse_git_log_commits_in(raw, 2);
+            let capped = LinearGuard::new(parse_git_log_commits_in(raw, 2), |it| it.drop_with_alloc_elems(alloc));
             assert_eq!(capped.len(), 2);
             assert_eq!(capped[1].short_sha.as_str(), "e4f5a6b");
-            capped.drop_with_alloc_elems(alloc);
-            all.drop_with_alloc_elems(alloc);
         }
     }
 
@@ -957,13 +949,14 @@ filename src/main.rs
     fn parses_git_diff_numstat_text_and_skips_binary() {
         with alloc = blaze_own::testing::heap().alloc() {
             let raw = "12\t3\tsrc/prompt.rs\n-\t-\tassets/logo.png\n0\t5\told.md\r\n\n";
-            let got = parse_git_diff_numstat_in(raw);
+            let got = LinearGuard::new(parse_git_diff_numstat_in(raw), |it| {
+                it.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
+            });
             assert_eq!(got.len(), 2);
             assert_eq!(got[0].0.as_str(), "src/prompt.rs");
             assert_eq!((got[0].1, got[0].2), (12, 3));
             assert_eq!(got[1].0.as_str(), "old.md");
             assert_eq!((got[1].1, got[1].2), (0, 5));
-            got.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
         }
     }
 }

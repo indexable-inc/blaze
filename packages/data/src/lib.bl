@@ -108,7 +108,7 @@ pub use lossy::{
 };
 pub use map::{Map, Taken};
 pub use plant::DataPlant;
-pub use path::{At, Cursor, Extra, Fields, Shape, ShapeError, Step, write_step};
+pub use path::{At, Cursor, Extra, Fields, MOST_STEPS, Shape, ShapeError, Step, write_step};
 pub use reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
 pub use blaze_typed::{Sink, Tell};
 pub use traits::FromValue;

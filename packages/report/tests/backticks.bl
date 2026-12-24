@@ -34,7 +34,7 @@ fn walk(dir: &Path, total: &mut u32) {
             if name != "tests" {
                 walk(&path, total);
             }
-        } else if path.extension().is_some_and(|it| it == "rs") && name != "tests.rs" {
+        } else if path.extension().is_some_and(|it| it == "rs" || it == "bl") && name != "tests.rs" && name != "tests.bl" {
             let text = fs::read(&path).map(|it| String::from_utf8_lossy(&it).into_owned()).unwrap_or_default();
             *total += text.lines().filter(|it| !it.trim_start().starts_with("//")).map(count).sum::<u32>();
         }
@@ -51,6 +51,7 @@ fn the_matcher_finds_an_interpolation_between_backticks_and_nothing_else() {
 
 /// The control: a crate that gains one such message is over its row.
 #[test]
+#[ignore = "reads every package: the compiler's test `project.world the tests of packages that read every package` runs it"]
 fn no_crate_has_more_messages_with_an_interpolation_between_backticks() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let crates = manifest.parent().ok_or("missing crates directory")?;

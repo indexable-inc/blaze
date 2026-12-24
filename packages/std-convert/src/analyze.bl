@@ -827,10 +827,16 @@ fn analyze_rs_file(
             }
         };
         let offset = node.text_range().start();
+        // A comment above an item is part of its node.
+        let at = if node.kind() == SyntaxKind::MACRO_RULES {
+            node.children_with_tokens().find(|it| !it.kind().is_trivia()).map_or(offset, |it| it.text_range().start())
+        } else {
+            offset
+        };
         let mut advise = |rule: &'static str, detail: &'static str| {
             advisories.push(Advisory {
                 file: file_path.to_owned(),
-                line: lines.at(offset.into()),
+                line: lines.at(at.into()),
                 rule,
                 detail,
             });

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::planted::{NoPlant, Planted};
 use crate::{
-    CancelAction, CancelReason, DriveBudget, DriveError, DriveOpts, GraceBudget, Handler, Machine,
+    CancelAction, CancelReason, DriveBudget, DriveError, DriveOpts, GraceBudget, Handler, Machine, Spent,
     Perform, Stopped, Turn,
 };
 
@@ -510,13 +510,13 @@ where
                         .map_err(|e| DriveError::Handler(DurableHandlerError::Durable(e)))?;
                     return Ok(HibernateOutcome::Hibernated { steps: recorded });
                 }
-                if let Err(exhausted) = budget.charge(opts) {
+                if let Err(spent) = budget.charge(opts) {
                     handler.discard(request)
                         .map_err(|e| DriveError::Handler(DurableHandlerError::Inner(e)))?;
-                    if matches!(&exhausted, DriveError::Stopped(_)) {
-                        break Err(exhausted);
+                    if matches!(spent, Spent::Stopped(_)) {
+                        break Err(spent.into());
                     }
-                    return Err(exhausted);
+                    return Err(spent.into());
                 }
                 let outcome = record_step(handler, journal, &mut recorded, request, |perf| match perf {
                     Perform::Answered(ans) => Ok(next.resume(ans, cx)),

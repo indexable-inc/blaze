@@ -232,24 +232,24 @@ fn linear_guard_disarms_once_and_nested_drop_with_resumes() {
     require_success(tokens::check(0));
     counting.assert_empty();
 
-    let mut pairs = cap::Vec::new();
+    let mut pairs = LinearGuard::new(cap::Vec::new(), |it| it.drop_with_alloc_elems(cx));
     with alloc = cx {
         for i in 0..4 {
             pairs.push((cap::Box::new(Token::new(i)), cap::Box::new(Token::new(10 + i))));
         }
     };
     tokens::panic_on_drop(2);
-    require_success(panics_ending(pairs, |it| it.drop_with_alloc_elems(cx)));
+    require_success(panics_ending(LinearGuard::dismiss(pairs), |it| it.drop_with_alloc_elems(cx)));
     require_success(tokens::check(0));
     counting.assert_empty();
 
     BrandedAlloc::scope(&counting, |brand| {
-        let mut owners = cap::BrandedVec::new();
+        let mut owners = LinearGuard::new(cap::BrandedVec::new(), |it| it.drop_with_each(brand, brand));
         for i in 0..4 {
             owners.push(brand, cap::BrandedBox::new(brand, Token::new(i)));
         }
         tokens::panic_on_drop(2);
-        require_success(panics_ending(owners, |it| it.drop_with_each(brand, brand)));
+        require_success(panics_ending(LinearGuard::dismiss(owners), |it| it.drop_with_each(brand, brand)));
     });
     require_success(tokens::check(0));
     counting.assert_empty();

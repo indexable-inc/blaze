@@ -423,6 +423,31 @@ pub(crate) struct RawSoa<C: Columns> {
     _owns: PhantomData<C>,
 }
 
+/// Rows on their way to `end`. As [`crate::cap::Vec::drop_with_fn`] does, a panic in `end` leaves the rest to `drop`.
+struct DrainRows<C: Columns, F: FnMut(C)> {
+    cols: Cols,
+    rem: usize,
+    end: F,
+    _row: PhantomData<fn(C)>,
+}
+
+impl<C: Columns, F: FnMut(C)> DrainRows<C, F> {
+    fn finish(&mut self) {
+        while self.rem > 0 {
+            self.rem -= 1;
+            // SAFETY: rows `0..=rem` were initialized and owned. Row `rem` is counted no more, so it is read once.
+            let row = unsafe { C::read(self.cols, self.rem) };
+            (self.end)(row);
+        }
+    }
+}
+
+impl<C: Columns, F: FnMut(C)> Drop for DrainRows<C, F> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 impl<C: Columns> RawSoa<C> {
     #[inline]
     pub(crate) const fn new() -> Self {
@@ -714,6 +739,24 @@ impl<C: Columns> RawSoa<C> {
     /// Every row in `0..self.slab.len` holds initialized values owned by `self`.
     pub(crate) unsafe fn drop_elements(&mut self) {
         self.truncate(0);
+    }
+
+    /// Gives each row to `end`, the last one first, and deallocates the slab in `alloc`, also when `end` panics.
+    ///
+    /// # Safety
+    ///
+    /// Any live allocation belongs to `alloc` and has no outstanding borrows.
+    #[blaze::consumes]
+    pub(crate) unsafe fn drain_in<A: Allocator>(self, alloc: A, end: impl FnMut(C)) {
+        let cols = self.cols();
+        let rem = self.len();
+        let Self { slab, _owns } = self;
+        let _dealloc = DropGuard::new(slab, |slab| {
+            // SAFETY: the caller supplies the matching allocator. `drain` is gone before this runs, and with it each row.
+            unsafe { slab.free_slab_in(&alloc, C::FIELDS) };
+        });
+        let mut drain = DrainRows { cols, rem, end, _row: PhantomData };
+        drain.finish();
     }
 
     /// Drops all live rows and deallocates the single slab in `alloc` (panic-safe via `DropGuard`).

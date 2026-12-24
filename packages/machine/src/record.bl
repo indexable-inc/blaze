@@ -102,7 +102,7 @@ impl<'h, H, Req, Ans, const N: usize> RecordHandler<'h, H, Req, Ans, N> {
     /// Produces a zero-IO replayable [`Script`] from the recorded transcript.
     pub fn into_script(&self) -> Script<Req, Ans, N>
     where
-        Req: StepCopy,
+        Req: StepCopy + Request,
         Ans: StepCopy,
     {
         let mut script = Script::with_capacity();

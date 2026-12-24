@@ -265,15 +265,18 @@ mod tests {
         let large: std::vec::Vec<u64> = (0..10_000).collect();
         let own_large = with alloc = STD_HEAP.alloc() { from_std_vec(large.clone()) }.expect("large vec");
         assert_eq!(own_large.as_slice(), large.as_slice());
-        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(own_large) }, large);
+        let back = with alloc = STD_HEAP.alloc() { into_std_vec(own_large) };
+        assert_eq!(back, large);
 
         // Slice helper (Copy + non-Copy)
         let copied = with alloc = STD_HEAP.alloc() { from_std_slice(&[10u8, 20, 30, 40]) }.expect("copy slice");
-        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(copied) }, std::vec![10u8, 20, 30, 40]);
+        let back = with alloc = STD_HEAP.alloc() { into_std_vec(copied) };
+        assert_eq!(back, std::vec![10u8, 20, 30, 40]);
 
         let owned_strings = std::vec![std::string::String::from("a"), std::string::String::from("bb")];
         let cloned = with alloc = STD_HEAP.alloc() { from_std_slice(&owned_strings) }.expect("clone slice");
-        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(cloned) }, owned_strings);
+        let back = with alloc = STD_HEAP.alloc() { into_std_vec(cloned) };
+        assert_eq!(back, owned_strings);
 
         // Unicode string round-trip
         let text = "blaze 🚀 blaze_own::bridge — naïve café 日本語";
@@ -285,7 +288,8 @@ mod tests {
         let zsts = std::vec![(); 256];
         let own_zsts = with alloc = STD_HEAP.alloc() { from_std_vec(zsts) }.expect("zst vec");
         assert_eq!(own_zsts.len(), 256);
-        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(own_zsts) }.len(), 256);
+        let back = with alloc = STD_HEAP.alloc() { into_std_vec(own_zsts) };
+        assert_eq!(back.len(), 256);
     }
 
     #[test]

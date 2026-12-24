@@ -15,7 +15,7 @@
 use core::fmt::Write as _;
 
 use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
-use blaze_own::{Alloc, DropWith, Rc, Share};
+use blaze_own::{Alloc, DropWith, LinearGuard, Rc, Share};
 
 use crate::{Scoped, Writer};
 
@@ -78,7 +78,7 @@ pub fn infer_schema_value<'a>(value: &Value<'a>, alloc: Alloc<'a>) -> Value<'a> 
 }
 
 fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
-    let mut rows: Vec<FieldRow> = Vec::new();
+    let mut rows = LinearGuard::new(Vec::<FieldRow>::new(), |rows| rows.drop_with_alloc_elems(alloc));
     let kind_str = value.type_name();
     let mut summary = String::new();
     let root_count: i64;
@@ -180,7 +180,7 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
         table.push_row_values(&vals);
     }
 
-    rows.drop_with_alloc_elems(alloc);
+    drop(rows);
 
     let mut out = Record::new(alloc);
     out.insert(Rc::from_str_in(SCHEMA_MARKER_KEY, alloc), Value::Bool(true));

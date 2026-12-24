@@ -32,7 +32,9 @@ pub struct At<'p> {
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<At<'static>>() == 32);
 
-const MAX_DEPTH: usize = 64;
+/// The most steps from its root that a [`Cursor`] goes, so that a type which reads itself out of a value from outside
+/// ends on a small stack. A type of its own depth takes its limit from this one.
+pub const MOST_STEPS: usize = 64;
 
 impl fmt::Debug for At<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,7 +60,7 @@ impl<'p> At<'p> {
     pub fn write_into<W: fmt::Write + ?Sized>(&self, out: &mut W) -> fmt::Result {
         // Include the first refused step in an error. Standalone paths can be
         // longer than a cursor path, so explicitly mark an omitted prefix.
-        let mut steps = [Step::Root; MAX_DEPTH + 1];
+        let mut steps = [Step::Root; MOST_STEPS + 1];
         let mut at = self;
         for slot in &mut steps {
             let Some(parent) = at.parent else { break };
@@ -246,8 +248,8 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
 
     fn child<'q>(&self, value: &'v Value<A>, at: At<'q>) -> Result<Cursor<'v, 'q, A>, ShapeError<A>> {
         let child = Cursor { value, at, alloc: self.alloc.clone(), policy: self.policy, depth: self.depth + 1 };
-        if usize::from(child.depth) > MAX_DEPTH {
-            return Err(child.invalid("value", &"cursor nesting exceeds 64 steps"));
+        if usize::from(child.depth) > MOST_STEPS {
+            return Err(child.invalid("value", &format_args!("cursor nesting exceeds {MOST_STEPS} steps")));
         }
         Ok(child)
     }

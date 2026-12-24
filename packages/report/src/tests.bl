@@ -157,7 +157,7 @@ fn causes_keep_sibling_and_footer_order() {
 #[test]
 fn direct_report_decode_bounds_malformed_cause_chains() {
     let alloc = blaze_own::testing::heap().alloc();
-    let levels = blaze_json::Limits::SHIPPED.most_depth / 2;
+    let levels = crate::data::MOST_CAUSES;
     let open = r#"{"facts":[],"fixes":[],"causes":["#;
     let mut valid = open.repeat(levels);
     valid.push_str(&r#"],"headline":[],"severity":"Note"}"#.repeat(levels));

@@ -471,6 +471,7 @@ const ULF_NO_ERRNO: u32 = 0x0100_0000;
 // Resolve against the process-lifetime libSystem image. A global lookup could
 // cache an unrelated export from an unloadable plugin in a Copy Kernel.
 pub(crate) use crate::macos::cold::lookup as find;
+use crate::macos::cold::function;
 
 /// libsystem_kernel's own entry points one layer down ([`KERNEL_ENTRIES`]), each found by
 /// `dlsym` once when the value is made and held in it (no `static`). `fstat` is [`Public`]'s:
@@ -508,16 +509,16 @@ impl Kernel {
         // dlsym returns the native function pointer representation.
         unsafe {
             Ok(Kernel {
-                open: core::mem::transmute::<*mut c_void, OpenFn>(at(Entry::OpenNocancel)?),
-                read: core::mem::transmute::<*mut c_void, ReadFn>(at(Entry::ReadNocancel)?),
-                write: core::mem::transmute::<*mut c_void, WriteFn>(at(Entry::WriteNocancel)?),
-                close: core::mem::transmute::<*mut c_void, CloseFn>(at(Entry::CloseNocancel)?),
-                pread: core::mem::transmute::<*mut c_void, PreadFn>(at(Entry::PreadNocancel)?),
-                fcntl: core::mem::transmute::<*mut c_void, FcntlFn>(at(Entry::FcntlNocancel)?),
-                getpid: core::mem::transmute::<*mut c_void, GetpidFn>(at(Entry::Getpid)?),
-                ulock_wait2: core::mem::transmute::<*mut c_void, UlockWait2Fn>(at(Entry::UlockWait2)?),
-                ulock_wake: core::mem::transmute::<*mut c_void, UlockWakeFn>(at(Entry::UlockWake)?),
-                continuous: core::mem::transmute::<*mut c_void, ContinuousFn>(at(Entry::ContinuousTime)?),
+                open: function::<OpenFn>(at(Entry::OpenNocancel)?),
+                read: function::<ReadFn>(at(Entry::ReadNocancel)?),
+                write: function::<WriteFn>(at(Entry::WriteNocancel)?),
+                close: function::<CloseFn>(at(Entry::CloseNocancel)?),
+                pread: function::<PreadFn>(at(Entry::PreadNocancel)?),
+                fcntl: function::<FcntlFn>(at(Entry::FcntlNocancel)?),
+                getpid: function::<GetpidFn>(at(Entry::Getpid)?),
+                ulock_wait2: function::<UlockWait2Fn>(at(Entry::UlockWait2)?),
+                ulock_wake: function::<UlockWakeFn>(at(Entry::UlockWake)?),
+                continuous: function::<ContinuousFn>(at(Entry::ContinuousTime)?),
                 timebase: facts.timebase,
             })
         }

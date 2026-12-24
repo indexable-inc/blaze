@@ -23,6 +23,7 @@ pub type GuardedIn<'a, T> = LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>;
 
 /// Wrap a `#[blaze::linear]` value in a [`Guarded`] so early `?` returns always tear it down.
 #[inline]
+#[blaze::nopanic]
 pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
@@ -36,6 +37,7 @@ pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
 
 /// Dismiss a [`Guarded`] without running teardown, returning the linear value.
 #[inline]
+#[blaze::nopanic]
 pub fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
     let (value, _alloc) = LinearGuard::dismiss(g);
     value
@@ -44,6 +46,7 @@ pub fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
 /// Wrap a `'a`-bound `#[blaze::linear]` value in a [`GuardedIn`] so early `?` returns always tear
 /// it down via `DropWith<Alloc<'a>>`.
 #[inline]
+#[blaze::nopanic]
 pub fn guard_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
@@ -54,6 +57,7 @@ pub fn guard_in<'a, T: DropWith<Alloc<'a>>>(
 
 /// Dismiss a [`GuardedIn`] without running teardown, returning the linear value.
 #[inline]
+#[blaze::nopanic]
 pub fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
     let (value, _alloc) = LinearGuard::dismiss(g);
     value
@@ -62,6 +66,7 @@ pub fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
 /// Guard a [`cap::Vec`] of `#[blaze::linear]` elements so early `?` returns run `T::drop_with(alloc)`
 /// on every pushed element before freeing the vector buffer.
 #[inline]
+#[blaze::nopanic]
 pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: cap::Vec<T>,
     alloc: Alloc<'a>,
@@ -73,6 +78,7 @@ pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
 /// Guard a [`CapFlatMap`] with `#[blaze::linear]` keys so early `?` returns run `K::drop_with(alloc)`
 /// on every entry before freeing the map buffer.
 #[inline]
+#[blaze::nopanic]
 pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
     #[blaze::consumes] value: CapFlatMap<K, V>,
     alloc: Alloc<'a>,

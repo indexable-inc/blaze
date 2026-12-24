@@ -316,18 +316,24 @@ impl<'a, T: Record> Items<'a, T> {
     /// Item `index` as a proof, `None` past the end.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&'a Verified<T>> {
-        self.iter().nth(index)
+        let trailing = self.len.checked_sub(index)?.checked_sub(1)?;
+        Some(self.before(trailing))
     }
 
     /// Each item as a proof, in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a Verified<T>> + 'a {
-        let bytes = self.bytes;
-        (0..self.len).rev().map(move |trailing| {
-            let (prefix, _) = bytes.split_at(bytes.len() - trailing * size_of::<T>());
-            // SAFETY: removing exactly the later items leaves the checked item
-            // last, with the same aligned address even at zero stride.
-            unsafe { Verified::assume(prefix) }
-        })
+        let items = *self;
+        (0..items.len).rev().map(move |trailing| items.before(trailing))
+    }
+
+    /// The item that `trailing` others follow, fewer than there are.
+    #[inline]
+    fn before(self, trailing: usize) -> &'a Verified<T> {
+        debug_assert!(trailing < self.len);
+        let (prefix, _) = self.bytes.split_at(self.bytes.len() - trailing * size_of::<T>());
+        // SAFETY: removing exactly the later items leaves the checked item
+        // last, with the same aligned address even at zero stride.
+        unsafe { Verified::assume(prefix) }
     }
 }
 

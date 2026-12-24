@@ -2988,6 +2988,40 @@ test "project.world a crate that does no input or output can be tested" {
     try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 
+test "project.world the tests of packages that read every package" {
+    // A package's own run shows it no folder but its own, so these are ignored there.
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const packages = try Io.Dir.cwd().realPathFileAlloc(t.io, "../packages", a);
+    for ([_]struct { S, []const S }{
+        .{ "lex", &.{ "tests::every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do", "tests::every_path_is_the_same_on_a_sample_of_the_trees" } },
+        .{ "parser", &.{"lexed_str::differential::every_file_of_the_corpus_lexes_alike"} },
+        .{ "report", &.{ "no_crate_has_more_of_stds_print_macros", "no_crate_has_more_messages_with_an_interpolation_between_backticks" } },
+    }) |case| {
+        const name, const tests = case;
+        const dir = try std.fs.path.join(a, &.{ packages, name });
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer std.debug.print("{s}\n{s}", .{ name, out.written() });
+        const made = try make(a, t.io, dir, &trial.lib, .{ .dir = dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+        try t.expectEqual(0, made.status);
+        const args = try std.mem.concat(a, S, &.{ &.{ "--ignored", "--exact" }, tests });
+        for (made.programs) |file| {
+            const folder = try passed.room(a, t.io, file);
+            defer Io.Dir.cwd().deleteTree(t.io, folder) catch unreachable;
+            try passed.tell(a, t.io, file, null, folder, &.{});
+            var may: confined.May = .{ .package = made.dir, .keep = true, .read = &.{packages}, .test_of = made.started, .told = folder };
+            try t.expectEqual(0, try runCaptured(a, t.io, &may, folder, file, args, &out.writer, &out.writer));
+        }
+        // A test with another name would not run, and nothing would say so.
+        for (tests) |each| try t.expect(std.mem.find(u8, out.written(), try std.fmt.allocPrint(a, "test {s} ... ok", .{each})) != null);
+    }
+}
+
 test "project.world loops in a function that must not panic" {
     // A loop kind, the function with it, its call, what that gives, and else where the panic comes from. The real library
     // decides this: `for` over a slice goes through functions of it, and an assertion there that holds always must not count.

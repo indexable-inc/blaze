@@ -103,9 +103,7 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
             }
         }
         // Return every ticket even when a planted bug trips the oracle.
-        while let Some(ticket) = live.pop() {
-            must_ok(frame.try_complete_dma(ticket));
-        }
+        live.end_each(|ticket| must_ok(frame.try_complete_dma(ticket)));
         result?;
         if frame.in_flight_dma() != 0 {
             return Err(Broke::Oracle("in_flight_dma counter leaked after full drain".into()));
