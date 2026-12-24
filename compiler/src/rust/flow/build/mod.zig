@@ -3,6 +3,7 @@ const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
+const numbers = @import("../../types/numbers.zig");
 const typed = @import("../../body/typed.zig");
 const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
@@ -728,7 +729,7 @@ const Builder = struct {
             .bool => |x| @intFromBool(x),
             .char => |x| x,
             .byte => |x| x,
-            .int => |x| x.value,
+            .int => |x| if (numbers.integer(s.ts, t)) |k| k.stored(x.value, false) else x.value,
             .float => |x| blk: {
                 const text = s.facts.floats.get(x.text) orelse return error.GapFloatLiteral;
                 switch (s.ts.get(t).prim) {
@@ -1159,7 +1160,7 @@ const Builder = struct {
                     .deref => try s.readInto(e, t, d, o),
                     .neg => {
                         const n = s.h.exprs[@backingInt(u.value)];
-                        if (n == .lit and n.lit == .int) return s.assign(d, .{ .use = try s.integer(t, 0 -% n.lit.int.value) }, o);
+                        if (n == .lit and n.lit == .int) return s.assign(d, .{ .use = try s.integer(t, if (numbers.integer(s.ts, t)) |k| k.stored(n.lit.int.value, true) else 0 -% n.lit.int.value) }, o);
                         try math.neg(s, o, d, t, try s.operand(u.value));
                     },
                     .not => try s.assign(d, .{ .unary = .{ .op = .not, .value = try s.operand(u.value) } }, o),

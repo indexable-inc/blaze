@@ -3,7 +3,8 @@
 //! the winner according to its format before accepting it.
 const std = @import("std");
 const Io = std.Io;
-const os = @import("builtin").os.tag;
+const builtin = @import("builtin");
+const os = builtin.os.tag;
 const windows = os == .windows;
 /// `file`: a power cut cannot leave the name with missing bytes. Use it when
 /// nothing checks the content on reading. It may still lose the whole write.
@@ -14,6 +15,34 @@ const Options = struct {
     sync: Sync = .none,
     make_path: bool = false,
 };
+
+/// Of one system call. Darwin refuses 2 GiB and more in one.
+const piece = if (builtin.is_test) 1 << 12 else 1 << 30;
+
+/// All of a file that an earlier run left to save work, or null where that work has to be done again. No caller says
+/// how large the file may be: `write` takes any number of bytes, so a limit here would end the run after the one that
+/// went over it. A file that is larger than the memory is null too, like any that cannot be read.
+pub fn read(io: Io, dir: Io.Dir, path: []const u8, a: std.mem.Allocator, comptime alignment: std.mem.Alignment) Io.Cancelable!?[]align(alignment.toByteUnits()) u8 {
+    const file = dir.openFile(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else null;
+    defer file.close(io);
+    const stat = file.stat(io) catch |err| return if (err == error.Canceled) error.Canceled else null;
+    if (stat.kind != .file) return null;
+    const bytes = a.alignedAlloc(u8, alignment, std.math.cast(usize, stat.size) orelse return null) catch return null;
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const n = file.readPositionalAll(io, bytes[at..][0..@min(piece, bytes.len - at)], at) catch |err| {
+            a.free(bytes);
+            return if (err == error.Canceled) error.Canceled else null;
+        };
+        // Somebody else made it shorter.
+        if (n == 0) {
+            a.free(bytes);
+            return null;
+        }
+        at += n;
+    }
+    return bytes;
+}
 
 pub fn write(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, options: Options) !void {
     var tmp = try stage(io, dir, path, parts, options);
@@ -40,7 +69,14 @@ pub fn stage(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, o
         .make_path = options.make_path,
     });
     errdefer tmp.deinit(io);
-    for (parts) |part| try tmp.file.writeStreamingAll(io, part);
+    for (parts) |part| {
+        var rest = part;
+        while (rest.len != 0) {
+            const n = @min(piece, rest.len);
+            try tmp.file.writeStreamingAll(io, rest[0..n]);
+            rest = rest[n..];
+        }
+    }
     if (!windows and options.kind == .executable) try tmp.file.setPermissions(io, .fromMode(0o755));
     return tmp;
 }
@@ -70,6 +106,28 @@ pub const fail_io = @import("fail_io.zig");
 
 test "store failed immutable publication never exposes a partial executable" {
     try fail_io.check(linkExecutable);
+}
+
+test "store a kept file has no largest size, and one that cannot be read is none" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try t.allocator.alloc(u8, 3 * piece + 7);
+    defer t.allocator.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @truncate(i / 3);
+    try write(t.io, tmp.dir, "kept", &.{ bytes[0..5], bytes[5..] }, .{});
+    const found = (try read(t.io, tmp.dir, "kept", t.allocator, .@"16")).?;
+    defer t.allocator.free(found);
+    try t.expectEqualSlices(u8, bytes, found);
+    try t.expectEqual(null, try read(t.io, tmp.dir, "absent", t.allocator, .@"1"));
+    try t.expectEqual(null, try read(t.io, tmp.dir, ".", t.allocator, .@"1"));
+    // More than there is memory for.
+    const file = try tmp.dir.openFile(t.io, "kept", .{ .mode = .read_write });
+    defer file.close(t.io);
+    try file.setLength(t.io, 1 << 40);
+    var room: [64]u8 = undefined;
+    var little: std.heap.FixedBufferAllocator = .init(&room);
+    try t.expectEqual(null, try read(t.io, tmp.dir, "kept", little.allocator(), .@"1"));
 }
 
 fn linkExecutable(io: Io, failure: ?fail_io.Failure) !void {

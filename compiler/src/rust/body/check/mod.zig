@@ -527,9 +527,10 @@ pub fn Context(comptime Q: type) type {
                     return err;
                 };
                 if (known) |k| k.value_ptr.* = v.*;
-                if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
+                if (column == 0 and c.b.exprs[i] == .lit)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            try @import("integers.zig").checkRanges(c);
             try @import("passing.zig").checkKeeps(c);
             for (c.aliased.items) |*x| {
                 const said = try c.table.resolve(x.ty);
