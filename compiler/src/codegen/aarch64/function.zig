@@ -748,6 +748,7 @@ pub fn compileFunction(
     if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../carries.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
+    if (mode == .native) try selection.gatherLoads(scratch, original, &lowered);
     var scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const whole = if (lowered) |*f| f else original;
     if (whole.insts.len == 0 or whole.blocks.items.len == 0) return 0;
