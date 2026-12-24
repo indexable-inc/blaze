@@ -332,6 +332,37 @@ test "rust.code a framework import reaches the library its block names" {
     }
 }
 
+test "rust.code a block for Linux names the file of a library that every system has under one name" {
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "#[link(name=\"asound\")]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"asound\", kind=\"dylib\")]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"c\")]", "f", true },
+        // Each name finds its library by itself.
+        .{ "#[link(name=\"X11\")] #[link(name=\"Xi\")]", "f", true },
+        .{ "#[link(name=\"z\")]", "z!f", false },
+        .{ "#[link(name=\"X11\")] #[link(name=\"z\")]", "libX11.so.6 or z!f", false },
+        .{ "#[link(name=\"asound\", kind=\"static\")]", "asound!f", false },
+        .{ "#[link(name=\"asound\", kind=\"framework\")]", "asound!f", false },
+        // As std has it for its unwinder.
+        .{ "#[link(name=\"asound\", cfg(not(target_feature=\"crt-static\")))]", "libasound.so.2!f", true },
+        .{ "#[link(cfg(all()), name=\"asound\",)]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"asound\", kind=\"static\", cfg(target_feature=\"crt-static\"))]", "f", true },
+        .{ "#[link(name=\"z\", cfg(any()))] #[link(name=\"asound\", cfg(all()),)]", "libasound.so.2!f", true },
+    }) |case| for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .aapcs64 }) |target| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .target = target };
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        try compile.single(a, try std.mem.concat(a, u8, &.{ start, case[0], " unsafe extern \"C\" { fn f() -> i32; } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { unsafe { f() } }" }), null, &out);
+        try t.expectEqual(1, out.module.extern_syms.items.len);
+        try t.expectEqualStrings(case[1], out.module.extern_syms.items[0]);
+        try t.expectEqual(case[2], try @import("../mono/linked.zig").unlinked(&out.module) == null);
+    };
+}
+
 test "rust.code a library that a block names is loaded by its own path" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
@@ -527,17 +558,59 @@ test "rust.code a program links what it needs of an archive" {
         const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
-        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
-        // `nobody_calls` is gone then, and only then is anything.
-        const starts = image.aarch64_macos.fn_byte_offsets.items;
+        const native = @import("../../codegen/native.zig");
+        const image = try native.compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        // `nobody_calls` is gone then, and only then is anything. Where it was says nothing: what comes after it can
+        // be of the archive, which starts at a round address.
+        const view = try native.optimized(a, t.allocator, &out.module, .speed);
         var gone: usize = 0;
-        for (starts[1..], starts[0 .. starts.len - 1]) |next, start_| gone += @intFromBool(next == start_);
+        for (out.module.functions.items, view.functions.items[0..out.module.functions.items.len]) |*all, *left| gone += @intFromBool(left.absent() and !all.absent());
         try t.expectEqual(case[2], gone != 0);
         try image.write(a, t.io, file, out.entry, "program");
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         const died = got.term == .signal;
         try t.expectEqual(case[1] != null, died);
         if (!died) try t.expectEqual(37, got.term.exited);
+    }
+}
+
+// A program of this system that calls the thread-locals of C in `archive_threads.c`, each way that a compiler reaches one.
+test "rust.code every thread of a program has its own thread-locals of an archive" {
+    const t = std.testing;
+    const builtin = @import("builtin");
+    const Target = @import("../../codegen/executable.zig").Target;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    for ([_]struct { Target, []const u8, bool }{
+        .{ .aarch64_macos, @embedFile("aarch64-macos-threads.a"), builtin.os.tag == .macos and builtin.cpu.arch == .aarch64 },
+        .{ .aarch64_linux, @embedFile("aarch64-linux-gnu-threads.a"), builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 },
+        .{ .x86_64_linux, @embedFile("x86_64-linux-gnu-threads.a"), builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 },
+    }) |case| {
+        const target, const archive, const here = case;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .target = target.convention(), .cfg = &.{.{ .key = "target_os", .value = if (target == .aarch64_macos) "macos" else "linux" }}, .archives = &.{.{ .name = "given", .bytes = archive }} };
+        errdefer std.debug.print("{t}: {?s}\n", .{ target, out.fault });
+        try compile.single(a, start ++
+            \\#[link(name="given", kind="static")] unsafe extern "C" { fn threads() -> i32; fn threads_wide() -> i32; }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+            \\    let (plain, wide) = unsafe { (threads(), threads_wide()) };
+            \\    // An exit function of the archive makes 37 of it.
+            \\    if plain != 37 { plain } else if wide != 37 { 10 + wide } else { 30 }
+            \\}
+        , null, &out);
+        try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const file = try std.fs.path.join(a, &.{ home, "program" });
+        var hits: usize = 0;
+        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, target, &out.module, &hits);
+        // Every system writes each image. Only its own can run it.
+        try image.write(a, t.io, file, out.entry, "program");
+        if (!here) continue;
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        try t.expectEqual(std.process.Child.Term{ .exited = 37 }, got.term);
     }
 }
 
@@ -556,28 +629,25 @@ test "rust.code the entry of a program for Linux calls the constructors of an ar
         const a = arena.allocator();
         var out: mono.Product = .{ .target = .aapcs64, .cfg = &.{.{ .key = "target_os", .value = "linux" }}, .archives = &.{.{ .name = given.name, .bytes = given.bytes, .whole = whole }} };
         errdefer std.debug.print("{?s}\n", .{out.fault});
-        const made = compile.single(a, source, null, &out);
-        if (whole) {
-            // The fourth member has one with a priority.
-            try t.expectError(error.GapObjectSection, made);
-            try t.expect(std.mem.endsWith(u8, out.fault.?, ".init_array.200"));
-            continue;
-        }
-        try made;
+        try compile.single(a, source, null, &out);
         // It loads each address from the globals, and the loader puts the code of the archive there.
         const insts = out.module.functions.items[out.entry].insts;
         var calls: usize = 0;
+        var last: u64 = std.math.maxInt(u64);
         for (insts.items(.op), insts.items(.aux)) |op, callee| {
             if (op != .call_indirect or insts.items(.op)[callee] != .load64) continue;
             const from = insts.get(insts.items(.lhs)[callee]);
             try t.expectEqual(.global_addr, from.op);
+            // The fourth member lies behind the second and has a priority, so it comes first.
+            try t.expect(from.lhs < last);
+            last = from.lhs;
             const held = for (out.module.data_pointers.items) |p| {
                 if (p.at == from.lhs) break p.target.external;
             } else return error.NoPointer;
             try t.expectEqualStrings("\x01archives", out.module.extern_syms.items[held.sym]);
             calls += 1;
         }
-        try t.expectEqual(1, calls);
+        try t.expectEqual(@as(usize, if (whole) 2 else 1), calls);
     }
 }
 

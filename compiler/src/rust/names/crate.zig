@@ -76,6 +76,7 @@ pub const Options = struct {
     harness: bool = false,
     /// Threads that read and parse this crate's files ahead of its walk.
     queue: ?*files_mod.Queue = null,
+    unit: u32 = 0,
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     /// Unpacked from a registry's archive. A program can hold a package under test and the published copy of the same
@@ -1155,7 +1156,7 @@ pub fn build(a: A, o: Options) !Crate {
     const work = lane.work.allocator();
     // Another thread may still hold a file of this crate when the crate is done.
     const files = try a.create(files_mod.Files);
-    files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
+    files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue, .unit = o.unit };
     var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
     c.table.prelude = o.prelude;
     if (o.edition == .blaze2027) {

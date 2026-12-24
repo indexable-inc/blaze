@@ -5,8 +5,10 @@ const std = @import("std");
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
 const builtin = @import("../names/builtin.zig");
+const cfg = @import("../names/cfg.zig");
 pub const Target = @import("../../ir/ssa/mod.zig").convention.Target;
 const Import = @import("../../ir/ssa/mod.zig").Import;
+const system = @import("../../fast/system_libraries.zig");
 const Worker = items.CrateDatabase.Worker;
 const S = []const u8;
 
@@ -54,15 +56,15 @@ pub fn unlinked(module: *const @import("../../ir/ssa/mod.zig").Module) !?Import 
     return null;
 }
 
-/// The paths that the `#[link]` attributes of a crate name, used or not: a class is found by its name at run time
-/// only if its framework is loaded. Archives are left out, and so is what is not known here.
+/// The paths that the `#[link]` attributes of a crate name, used or not: on macOS a class is found by its name at run
+/// time only if its framework is loaded. Archives are left out, and so is what is not known here.
 pub fn named(a: std.mem.Allocator, q: *Worker, crate: usize, target: Target, out: *std.StringArrayHashMapUnmanaged(void)) !void {
     for (q.db.crates.unkept[crate].rows.items(.kind), 0..) |kind, i| if (kind == .foreign_mod) {
         var links: std.ArrayList(Link) = .empty;
         try read(a, q, .{ .crate = @intCast(crate), .index = @intCast(i) }, &links);
         for (links.items) |link| if (link.shared()) {
             const path = try installed(a, link.name, link.kind == .framework, target) orelse continue;
-            if (std.mem.findScalar(u8, path, '/') != null) try out.put(a, path, {});
+            if ((Import{ .library = path, .name = "" }).found()) try out.put(a, path, {});
         };
     };
 }
@@ -71,6 +73,11 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
     var links: std.ArrayList(Link) = .empty;
     try read(a, q, block, &links);
     var result: ?S = null;
+    // A name that says no library finds the right one of these by itself (`named`).
+    if (links.items.len > 1 and (target == .sysv or target == .aapcs64)) for (links.items) |link| {
+        const path = if (link.shared()) try installed(a, link.name, link.kind == .framework, target.?) orelse continue else break;
+        if (system.ofFile(path) == null) break;
+    } else return null;
     for (links.items) |link| {
         if (link.kind == .host) {
             if (links.items.len != 1 or (target != null and target.? != .apple_arm64)) return error.GapLinkedLibrary;
@@ -110,7 +117,7 @@ const win32 = std.StaticStringMap(void).initComptime(.{
 });
 
 fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
-    for (q.attrs(block)) |place| {
+    attributes: for (q.attrs(block)) |place| {
         const home = q.fact(block, .shell);
         const tree = &q.src(block, place).tree;
         if (tree.tag(place.node) != .attr) continue;
@@ -127,6 +134,16 @@ fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Li
         var link: Link = .{ .name = "" };
         var host = false;
         while (i + 1 < end) : (i += 4) {
+            // std names the library of its unwinder so. Where the condition does not hold, the attribute says nothing.
+            if (i + 3 < end and v.tokens.tags[i + 1] == .l_paren and std.mem.eql(u8, v.word(i), "cfg")) {
+                const close = v.mate(i + 1);
+                var needs: cfg.Needs = .{};
+                if (!try cfg.eval(v, i + 2, close, q.db.crates.inReuseKey()[block.crate].options.cfg, &needs)) continue :attributes;
+                if (close + 2 < end and v.tokens.tags[close + 1] != .comma) return error.GapLinkedLibrary;
+                // To where a value would have ended.
+                i = close - 2;
+                continue;
+            }
             if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
             const value = try builtin.decode(a, v, i + 2);
             const key = v.word(i);
@@ -164,7 +181,11 @@ pub fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target)
             if (own.has(name)) return null;
             return try std.fmt.allocPrint(a, "/usr/lib/{s}.dylib", .{apple.get(name) orelse return name});
         },
-        .aapcs64, .sysv => return if (!framework and own.has(name)) null else name,
+        .aapcs64, .sysv => {
+            if (framework) return name;
+            if (own.has(name)) return null;
+            return if (system.linked(name)) |l| l.file else name;
+        },
         .win64 => {
             if (framework) return name;
             if (static_c.has(name)) return null;
