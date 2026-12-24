@@ -1,0 +1,163 @@
+//! Two-bone inverse kinematics and instanced capsule geometry for the crew.
+//! One frame contains every visible body, its clothes and any tools in hand.
+use math::{Vec3,sin,cos};
+use crate::watch::{Watch,Sailor,EAT,PUMP};
+use crate::pose::Pose;
+type Color = [f64;3];
+type Limb = [f32;16];
+const LEFT: Vec3 = Vec3::new(0.0,1.0,0.0);
+const AHEAD: Vec3 = Vec3::new(1.0,0.0,0.0);
+
+#[derive(Clone,Copy,Default)]
+type Outfit(height:f64, skin:Color, shirt:Color, pattern:f64, legs:Color, hair:Color, hat:u8, cap:Color)
+
+impl Watch {
+    fn pick<T: Copy, const N:usize>(mut self, values:[T;N]) -> T {
+        let index = (self.random()*N as f64) as usize;
+        values[index%N]
+    }
+
+    fn outfit(mut self, captain: bool) -> Outfit {
+        let height = (0.95+self.random()*0.13)*1.06;
+        let skin = self.pick([[0.58,0.36,0.25],[0.42,0.24,0.15],[0.25,0.13,0.075],
+            [0.66,0.44,0.32],[0.12,0.062,0.036],[0.50,0.30,0.19]]);
+        let linen = [0.74,0.69,0.58];
+        let (shirt,pattern) = if captain { ([0.035,0.05,0.095],0.0) } else {
+            self.pick([(linen,0.0),(linen,7.0),([0.055,0.10,0.17],0.0),([0.10,0.27,0.31],0.0),
+                ([0.62,0.53,0.40],0.0),(linen,9.0),([0.33,0.12,0.07],0.0)])
+        };
+        let legs = if captain { [0.70,0.66,0.56] } else {
+            self.pick([[0.60,0.54,0.42],[0.07,0.08,0.11],[0.20,0.125,0.07],[0.42,0.36,0.27]])
+        };
+        let hair = self.pick([[0.02,0.014,0.01],[0.10,0.05,0.022],[0.26,0.15,0.06],
+            [0.03,0.03,0.03],[0.30,0.28,0.26]]);
+        let hat = if captain { 2 } else { self.pick([0,0,1,3,3]) };
+        let cap = self.pick([[1.0,0.20,0.012],[0.10,0.27,0.31],[0.33,0.12,0.07],[0.05,0.09,0.15]]);
+        Outfit { height, skin, shirt, pattern, legs, hair, hat, cap }
+    }
+}
+
+fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
+
+/// The pole fixes which way a knee or elbow bends. Clamp the reach so
+/// that wrists and ankles stay attached even at full extension.
+fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,Vec3) {
+    let delta = target-root;
+    let reach = delta.length().clamp(0.05,upper+lower-0.005);
+    let axis = unit(delta);
+    let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
+    let h = math::sqrt((upper*upper-along*along).max(0.0));
+    let across = unit(pole-axis*pole.dot(axis));
+    (root+(axis*along+across*h), root+axis*reach)
+}
+
+type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize)
+
+impl Rig {
+    fn new(q: Sailor, up: Vec3, scale: f64) -> Self {
+        let climbing = match q.path.next() {
+            Some(leg) => leg.mode >= 2,
+            None => (2..13).contains(&q.slot),
+        };
+        let plumb = Vec3::new(0.0,0.0,1.0);
+        let up = unit(plumb+(up-plumb)*if climbing { 0.25 } else { 0.8 });
+        let dir = Vec3::new(cos(q.path.facing),sin(q.path.facing),0.0);
+        let front = unit(dir-up*dir.dot(up));
+        let left = up.cross(front);
+        let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
+        Rig { origin, front, left, up, size:q.outfit.height*scale, count:0 }
+    }
+
+    fn direction(self, v: Vec3) -> Vec3 { self.front*v.x+self.left*v.y+self.up*v.z }
+
+    fn limb(mut self, mut buf:[Limb], a: Vec3, b: Vec3, r: f64, s: f64, color:Color,
+        side: Vec3, flat:f64, kind:f64) {
+        let p = self.origin+self.direction(a)*self.size;
+        let q = self.origin+self.direction(b)*self.size;
+        let normal = self.direction(side);
+        if let Some(item) = buf.get_mut(self.count) {
+            *item = [p.x,p.y,p.z,r*self.size,q.x,q.y,q.z,s*self.size,normal.x,normal.y,normal.z,
+                flat,color[0],color[1],color[2],kind].map(|v| v as f32);
+            self.count += 1;
+        }
+    }
+
+    fn tube(mut self, mut buf:[Limb], a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
+        self.limb(mut buf,a,b,r,s,color,LEFT,1.0,0.0);
+    }
+
+    fn draw(mut self, mut buf:[Limb], q: Sailor, z: Pose, boss: bool) {
+        let o = q.outfit;
+        let (sn,cs) = math::sin_cos(z.lean);
+        let spine = |d:f64| Vec3::new(sn*d,0.0,z.hip+cs*d);
+        let front = Vec3::new(cs,0.0,-sn);
+        let sh = spine(0.44);
+        let neck = spine(0.49);
+        let nod = z.lean*0.45;
+        let head = neck+Vec3::new(sin(nod)*0.15+0.015,0.0,cos(nod)*0.15);
+        let look = Vec3::new(cos(z.yaw),sin(z.yaw),0.0);
+        self.limb(mut buf,spine(-0.01),spine(0.10),0.125,0.128,o.legs,front,0.74,0.0);
+        self.limb(mut buf,spine(0.10),spine(0.36),0.128,0.158,o.shirt,front,0.68,o.pattern);
+        self.tube(mut buf,spine(0.42),neck,0.062,0.052,o.skin);
+        self.tube(mut buf,head,head+Vec3::new(0.0,0.0,0.035),0.088,0.092,o.skin);
+        self.tube(mut buf,head+look*0.085,head+look*0.100+Vec3::new(0.0,0.0,-0.018),0.017,0.019,o.skin);
+        if boss {
+            self.limb(mut buf,spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.34),0.142,0.19,o.shirt,front,0.80,0.0);
+            self.limb(mut buf,spine(0.20),spine(0.21),0.145,0.145,[0.62,0.37,0.11],front,0.72,0.0);
+        }
+        let cap = head+Vec3::new(-0.012,0.0,0.055);
+        if o.hat == 0 {
+            self.tube(mut buf,cap,cap+Vec3::new(-0.008,0.0,0.022),0.100,0.092,o.cap);
+            self.tube(mut buf,cap+Vec3::new(-0.09,0.0,-0.01),cap+Vec3::new(-0.14,0.02,-0.07),0.024,0.012,o.cap);
+        } else if o.hat == 3 {
+            self.tube(mut buf,cap,cap+Vec3::new(-0.01,0.0,0.012),0.100,0.096,o.hair);
+            self.tube(mut buf,head+Vec3::new(-0.06,0.0,0.02),head+Vec3::new(-0.10,0.0,-0.06),0.060,0.038,o.hair);
+        } else {
+            let hat = if boss { [0.018,0.02,0.03] } else { [0.50,0.37,0.17] };
+            let rim = if boss { 0.185 } else { 0.205 };
+            self.limb(mut buf,head+Vec3::new(0.0,0.0,0.068),head+Vec3::new(0.0,0.0,0.078),
+                rim,if boss { 0.17 } else { 0.195 },hat,LEFT,1.0,-1.0);
+            self.tube(mut buf,head+Vec3::new(-0.004,0.0,0.08),head+Vec3::new(-0.004,0.0,0.125),0.098,0.086,hat);
+        }
+        let mut hands = [Vec3::ZERO;2];
+        for i in 0..2 {
+            let sign = if i == 0 { 1.0 } else { -1.0 };
+            let hip = Vec3::new(0.0,sign*0.085,z.hip-0.02);
+            let foot = z.feet[i]+Vec3::new(0.0,0.0,0.075);
+            let (knee,ankle) = bend(hip,foot,0.425,0.42,Vec3::new(1.0,sign*0.12,0.15));
+            let shoulder = Vec3::new(sh.x,sign*0.185,sh.z);
+            let (elbow,wrist) = bend(shoulder,z.hands[i],0.285,0.27,Vec3::new(-0.7,sign*0.55,-0.55));
+            self.tube(mut buf,hip,knee,0.080,0.058,o.legs);
+            self.tube(mut buf,knee,ankle,0.056,0.040,o.legs);
+            self.tube(mut buf,ankle+Vec3::new(-0.02,0.0,-0.035),ankle+Vec3::new(0.13,0.0,-0.045),
+                0.040,0.034,[0.03,0.02,0.016]);
+            self.limb(mut buf,shoulder,elbow,0.056,0.044,o.shirt,AHEAD,1.0,o.pattern);
+            self.limb(mut buf,elbow,wrist,0.042,0.030,o.shirt,AHEAD,1.0,o.pattern);
+            self.tube(mut buf,wrist,wrist+unit(wrist-elbow)*0.055,0.036,0.030,o.skin);
+            hands[i] = wrist;
+        }
+        if q.path.left == 0 { self.tools(mut buf,q.slot,hands[0],hands[1]); }
+    }
+
+    fn tools(mut self, mut buf:[Limb], slot:usize, a:Vec3, b:Vec3) {
+        match slot {
+            13 => {
+                let rope = [0.36,0.27,0.16];
+                self.tube(mut buf,b,Vec3::new(2.6,0.0,1.22),0.016,0.016,rope);
+                self.tube(mut buf,b,Vec3::new(-0.9,0.0,0.1),0.016,0.016,rope);
+            }
+            PUMP => self.tube(mut buf,a+Vec3::new(0.12,0.1,0.0),Vec3::new(0.68,0.0,0.98),
+                0.022,0.022,[0.03,0.03,0.03]),
+            15 => self.tube(mut buf,a+Vec3::new(0.0,-0.14,-0.02),b+Vec3::new(0.0,0.14,-0.02),
+                0.035,0.035,[0.40,0.26,0.12]),
+            16 => {
+                let tip = a+Vec3::new(1.55,0.0,1.05);
+                self.tube(mut buf,b,tip,0.015,0.006,[0.30,0.18,0.08]);
+                self.tube(mut buf,tip,Vec3::new(a.x+1.75,a.y,-2.6),0.004,0.004,[0.3,0.3,0.3]);
+            }
+            EAT => self.tube(mut buf,a+Vec3::new(0.0,0.0,0.04),a+Vec3::new(0.0,0.0,0.07),
+                0.055,0.075,[0.42,0.28,0.15]),
+            _ => {}
+        }
+    }
+}

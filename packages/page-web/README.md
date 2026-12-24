@@ -62,8 +62,13 @@ reopens the game. Escape closes it. Opening a game link directly and closing it
 must leave the user on the page. Search for
 `shortest path` and check the [route](/packages/route/src/lib.bl) link.
 
-The mixer is a silent visual demo. The crew uses recorded poses with live
-wave, wind and camera updates. The hanging diagram shows the initial watch.
+The mixer is a silent visual demo. Drag a dial up and right, then check Home,
+End and Enter. The arrows move five units and a double-click centres the dial.
+In code, arrows move by one printed step and double-click leaves the number alone.
+The [Blaze controls](/packages/page/src/controls.bl) interpret the pointer travel.
+
+The [crew](/packages/page-ship/README.md) walks between stations and moves
+with its current work, the helm and the ship. The hanging diagram shows the initial watch.
 It shares the ship's task selection and uses a second camera to follow the
 selected sailor. Switching the camera leaves the main view alone.
 The games use vector graphics.

@@ -1,6 +1,6 @@
 //! Ship navigation in metres. The asset holds the graph and clear lines of
 //! sight on deck. A* chooses a path each time a sailor changes station.
-const DATA: &[u8;57803] = include_bytes!("deck.bin");
+const DATA: &[u8;60859] = include_bytes!("deck.bin");
 const N: usize = 421;
 const EDGES: usize = N*28;
 const CLEAR: usize = EDGES+1546*12;
@@ -34,6 +34,10 @@ fn duration(task: usize) -> f64 { short(JOBS+task*8+4) as f64 }
 fn room(task: usize) -> usize { short(JOBS+task*8+6) }
 fn anchor(spot: usize) -> usize { short(SPOTS+26*spot) }
 fn station(spot: usize) -> Point { point(SPOTS+26*spot+2) }
+fn facing(spot: usize) -> f64 {
+    let at = SPOTS+191*26+spot*16;
+    math::atan2(real(at+8),real(at))
+}
 fn distance(a: Point, b: Point) -> f64 {
     let x = a[0]-b[0];
     let y = a[1]-b[1];
@@ -44,13 +48,17 @@ fn distance(a: Point, b: Point) -> f64 {
 #[derive(Clone,Copy,Default)]
 type Leg(n: usize, mode: usize)
 #[derive(Clone,Copy,Default)]
-type Path(legs: [Leg;32], left: usize, at: Point, n: usize, goal: Point)
+type Path(legs: [Leg;32], left: usize, at: Point, n: usize, goal: Point, retained: Option<Point>,
+    stride: f64, speed: f64, facing: f64, target: f64)
 
 impl Path {
     fn arrive(mut self, spot: usize) {
         self.left = 0;
+        self.retained = None;
         self.n = anchor(spot);
         self.at = station(spot);
+        self.facing = facing(spot);
+        self.target = self.facing;
     }
     fn next(self) -> Option<Leg> { self.legs.get(self.left.checked_sub(1)?).copied() }
     fn going(self) -> bool { self.left > 1 || self.left == 1 && distance(self.at,self.goal) > 1.0 }
@@ -122,6 +130,10 @@ impl Path {
             at = leg.n;
         }
         path.push(Leg(n:end,mode:if deck(end) { 0 } else { 3 }))?;
+        // The final few steps go from the closest node to the workbench.
+        // An interruption here must finish that leg before taking the new path.
+        if self.left == 1 { self.retained = Some(self.goal); }
+        if self.left == 0 { self.retained = None; }
         self.left = path.left;
         self.legs = path.legs;
         self.legs[..self.left].reverse();
@@ -130,10 +142,11 @@ impl Path {
     }
 
     fn walk(mut self, dt: f64, index: usize, rush: bool) {
+        self.speed = 0.0;
         let mut left = dt;
         while left > 0.0 {
             let Some(leg) = self.next() else { break; };
-            let p = if self.left == 1 { self.goal } else { node(leg.n) };
+            let p = if self.left == 1 { self.goal } else { self.retained.unwrap_or_else(|| node(leg.n)) };
             let d = distance(self.at,p);
             let speed = match leg.mode {
                 0 => if rush { 3.1 } else { 1.35 },
@@ -142,16 +155,44 @@ impl Path {
                 _ => 1.1,
             }*(0.92+(index%5) as f64*0.04);
             let go = d.min(left*speed);
+            self.stride += go;
+            self.speed = speed;
+            let dx = p[0]-self.at[0];
+            let dy = p[1]-self.at[1];
             left -= go/speed;
             if d < 1e-3 || go >= d-1e-4 {
                 self.at = p;
+                self.retained = None;
                 self.n = leg.n;
                 self.left -= 1;
             } else {
                 for i in 0..3 { self.at[i] += (p[i]-self.at[i])*(go/d); }
             }
+            if leg.mode == 2 {
+                self.target = math::atan2(if self.at[1] > 0.0 { -1.0 } else { 1.0 },-0.25);
+            } else if leg.mode == 3 {
+                self.target = facing(spots(2).start);
+            } else if d <= 0.05 {
+                self.target = self.facing;
+            } else if dx != 0.0 || dy != 0.0 {
+                self.target = math::atan2(dy,dx);
+            }
         }
     }
+}
+
+#[test]
+fn rerouting_keeps_the_exact_destination_of_the_current_step() {
+    let mut path = Path::default();
+    let first = spots(14).start;
+    path.n = anchor(first);
+    path.at = node(path.n);
+    path.route(first).unwrap();
+    let start = path.at;
+    let before = distance(start,station(first));
+    path.route(spots(18).start).unwrap();
+    path.walk(0.02,1,false);
+    assert!(distance(path.at,station(first)) < before);
 }
 
 #[test]
