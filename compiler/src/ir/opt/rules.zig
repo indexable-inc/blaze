@@ -10,7 +10,7 @@ const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const value = ssa.meaning.lanes;
 
-/// `x y` any value, `f` a value known to be 0 or 1, `A B C` constants. Lower
+/// `x y` any value, `f` an `x` known to be 0 or 1, `A B C` constants. Lower
 /// lines see what an upper line left. Guards name the words' width W.
 /// `(gep p i S)` is p + i * S. Two forms are no instruction of their own:
 /// `(address p D)` is where a load or store at displacement D goes, and
@@ -70,12 +70,13 @@ pub const table = .{
     .{ "(asr x (bit_and y A))", "(asr x y)", "A=W-1" },
     // Opposite rotations.
     .{ "(bit_or (shl (bit_or (shl x A) (lsr x B)) B) (lsr (bit_or (shl x A) (lsr x B)) A))", "x", "A+B=W" },
-    // Reassembling complementary shifted halves restores x.
-    .{ "(bit_or (lsr (shl x A) A) (shl (lsr x B) B))", "x", "A+B=W" },
-    .{ "(bit_or (shl (lsr x B) B) (lsr (shl x A) A))", "x", "A+B=W" },
-    // Shifting out low bits that were already zeroed by a narrower round-trip shift.
-    .{ "(lsr (shl (lsr x A) A) B)", "(lsr x B)", "A<=B<W" },
-    .{ "(shl (lsr (shl x A) A) A)", "(shl x A)", "A<W" },
+    // A shift there and back is a mask, and two masks of one value are one.
+    .{ "(lsr (shl x A) A)", "(bit_and x ones>>A)", "A<W" },
+    .{ "(shl (lsr x A) A)", "(bit_and x ones<<A)", "A<W" },
+    .{ "(bit_or (bit_and x A) (bit_and x B))", "(bit_and x A|B)" },
+    // A mask of bits that the shift drops anyway.
+    .{ "(lsr (bit_and x A) B)", "(lsr x B)", "B<W,A>>B=ones>>B" },
+    .{ "(shl (bit_and x A) B)", "(shl x B)", "B<W,A<<B=ones<<B" },
 
     // A test of the top bit is a signed comparison with zero.
     .{ "(cmp_ne (bit_and x sign) 0)", "(cmp_lt x 0)" },
@@ -110,7 +111,14 @@ pub const table = .{
     .{ "(cmp_ne (cmp_le x y) 1)", "(cmp_lt y x)" },
     .{ "(cmp_ne (cmp_ult x y) 1)", "(cmp_ule y x)" },
     .{ "(cmp_ne (cmp_ule x y) 1)", "(cmp_ult y x)" },
+    .{ "(cmp_eq (bit_xor x y) 0)", "(cmp_eq x y)" },
+    .{ "(cmp_ne (bit_xor x y) 0)", "(cmp_ne x y)" },
     .{ "(cmp_eq x x)", "1" },
+    // A distance other than zero leads to another word, however the sum wraps.
+    .{ "(cmp_eq (add x A) x)", "0", "A!=0" },
+    .{ "(cmp_eq x (add x A))", "0", "A!=0" },
+    .{ "(cmp_ne (add x A) x)", "1", "A!=0" },
+    .{ "(cmp_ne x (add x A))", "1", "A!=0" },
     .{ "(cmp_le x x)", "1" },
     .{ "(cmp_ule x x)", "1" },
     .{ "(cmp_ne x x)", "0" },
@@ -122,6 +130,8 @@ pub const table = .{
     .{ "(select x y y)", "y" },
     .{ "(select f 1 0)", "f" },
     .{ "(select f 0 1)", "(cmp_eq f 0)" },
+    .{ "(select f (add y 1) y)", "(add y f)" },
+    .{ "(select f (sub y 1) y)", "(sub y f)" },
     .{ "(select (cmp_lt x 0) (cmp_le 0 x) 0)", "0" },
     .{ "(select (cmp_le 0 x) (cmp_lt x 0) 0)", "0" },
     .{ "(gep x 0 A)", "x" },
@@ -133,8 +143,8 @@ pub const table = .{
     .{ "(low64 x)", "x" },
 };
 
-const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A*B+C", @"A+C" };
-const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)" };
+const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"A*B+C", @"A+C" };
+const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
 
 pub const Head = union(enum) {
     op: Op,
@@ -197,6 +207,9 @@ fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
         .@"A+B" => a +% b,
         .@"A-B" => a -% b,
         .@"A&B" => a & b,
+        .@"A|B" => a | b,
+        .@"ones>>A" => std.math.shr(T, std.math.maxInt(T), a),
+        .@"ones<<A" => std.math.shl(T, std.math.maxInt(T), a),
         .@"A*B+C" => a * b + c,
         .@"A+C" => a + c,
         .x, .y, .z, .f => comptime unreachable,
@@ -218,6 +231,8 @@ pub fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
         .@"A<B" => a < b,
         .@"A<=B" => a <= b,
         .@"A!=0" => a != 0,
+        .@"B<W,A>>B=ones>>B" => b < w and std.math.shr(T, ~a, b) == 0,
+        .@"B<W,A<<B=ones<<B" => b < w and std.math.shl(T, ~a, b) == 0,
         // B and C are half words, so this cannot wrap at twice the width.
         .@"A*B+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) * b + c) >> w / 2 == 0,
         .@"A+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) + c) >> w / 2 == 0,
@@ -584,6 +599,7 @@ test "a wrong right side or guard of a rewrite rule is refused" {
         .{ "(bit_or (shl (bit_or (shl x A) (lsr x B)) B) (lsr (bit_or (shl x A) (lsr x B)) A))", "x", .@"A+B<W" },
         .{ "(select A x y)", "y", .@"A!=0" },
         .{ "(select A x y)", "x", .always },
+        .{ "(select x (add y 1) y)", "(add y x)", .always },
         .{ "(gep x 1 A)", "x", .always },
         .{ "(address (gep x A B) C)", "(address x A*B+C)", .@"A!=0" },
         .{ "(low16 x)", "(bit_and x 0xff)", .always },

@@ -20,6 +20,10 @@ pub const Limits = struct {
     caller: u16 = 4096,
     /// What the program may grow by, in percent of its size.
     program: u32 = 200,
+    /// A loop that looks for a byte looks at 16 before its first turn, which costs what three or four turns do. Runs in
+    /// text are shorter than that where many of its bytes stop the loop, as in one over digits or white space. So this
+    /// is how many of the 95 that can be seen may do so. Of the others any number may: bytes from 128 on stop few runs.
+    searched: u8 = 32,
 };
 /// The most that `Limits.graph` can be.
 pub const most = 4096;

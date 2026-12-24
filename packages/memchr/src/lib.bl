@@ -183,6 +183,13 @@ pub fn memchr3(a: u8, b: u8, c: u8, haystack: &[u8]) -> Option<usize> {
     simd::find_byte3(haystack, a, b, c)
 }
 
+/// The first byte of `haystack` that is one of `first` and has one of `second` after it. A set of
+/// fewer than three bytes names one of them again.
+#[inline]
+pub fn mempair(first: (u8, u8, u8), second: (u8, u8, u8), haystack: &[u8]) -> Option<usize> {
+    simd::find_pair(haystack, first, second)
+}
+
 /// The last `needle` in `haystack`.
 #[inline]
 pub fn memrchr(needle: u8, haystack: &[u8]) -> Option<usize> {
@@ -204,17 +211,42 @@ pub fn memrchr3(a: u8, b: u8, c: u8, haystack: &[u8]) -> Option<usize> {
 /// Every `needle` in `haystack`, by position, from either end.
 #[inline]
 pub fn memchr_iter(needle: u8, haystack: &[u8]) -> Memchr<'_> {
-    Memchr { needle, haystack, start: 0, end: haystack.len() }
+    Memchr { needle, haystack, found: 0, block: 0, start: 0, end: haystack.len() }
 }
 
-/// The iterator of [`memchr_iter`]: the positions of one byte in `start..end`, the part not yet
-/// yielded from either end.
+/// The iterator of [`memchr_iter`]. It reads each block once, however many matches are in it.
 #[derive(Clone, Debug)]
 pub struct Memchr<'h> {
     needle: u8,
     haystack: &'h [u8],
+    /// The matches in the 64 bytes from `block` on that were not yielded yet, a bit for each byte.
+    found: u64,
+    block: usize,
+    /// What no one looked at yet is `start..end`.
     start: usize,
     end: usize,
+}
+
+impl Memchr<'_> {
+    /// Looks at the next block. False if there is none.
+    #[inline]
+    fn advance(&mut self) -> bool {
+        let Some(rest) = self.haystack.get(self.start..self.end) else { return false };
+        self.block = self.start;
+        if let Some(block) = rest.first_chunk::<64>() {
+            self.found = simd::positions(block, self.needle);
+            self.start += 64;
+            return true;
+        }
+        // Zeros behind the end may match, and those do not count.
+        let mut block = [0; 64];
+        for (to, &byte) in block.iter_mut().zip(rest) {
+            *to = byte;
+        }
+        self.found = simd::positions(&block, self.needle) & ((1 << rest.len()) - 1);
+        self.start = self.end;
+        !rest.is_empty()
+    }
 }
 
 impl Iterator for Memchr<'_> {
@@ -222,12 +254,13 @@ impl Iterator for Memchr<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<usize> {
-        let Some(offset) = memchr(self.needle, self.haystack.get(self.start..self.end)?) else {
-            self.start = self.end;
-            return None;
-        };
-        let at = self.start + offset;
-        self.start = at + 1;
+        while self.found == 0 {
+            if !self.advance() {
+                return None;
+            }
+        }
+        let at = self.block + self.found.trailing_zeros() as usize;
+        self.found &= self.found - 1;
         Some(at)
     }
 }
@@ -235,13 +268,15 @@ impl Iterator for Memchr<'_> {
 impl DoubleEndedIterator for Memchr<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<usize> {
-        let Some(offset) = memrchr(self.needle, self.haystack.get(self.start..self.end)?) else {
-            self.start = self.end;
-            return None;
-        };
-        let at = self.start + offset;
-        self.end = at;
-        Some(at)
+        if let Some(offset) = memrchr(self.needle, self.haystack.get(self.start..self.end)?) {
+            self.end = self.start + offset;
+            return Some(self.end);
+        }
+        self.start = self.end;
+        // The last ones are in the block that `next` is in.
+        let last = self.found.checked_ilog2()?;
+        self.found ^= 1 << last;
+        Some(self.block + last as usize)
     }
 }
 

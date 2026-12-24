@@ -273,6 +273,10 @@ pub const Borrow = packed struct(u32) {
     }
 };
 
+/// The smallest page of any target. Memory is mapped by pages of at least this size, and a larger page consists of
+/// whole ones of this size, so what lies in one of these lies in one page everywhere.
+pub const smallest_page = 4096;
+
 /// What the front end knows of a word because of its type, in the rhs of a copy like a borrow.
 pub const Known = packed struct(u32) {
     /// The word is less than this. Zero: no such bound.
@@ -294,6 +298,13 @@ pub const Known = packed struct(u32) {
 /// It speaks of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
 pub fn unsay(f: *Function, id: ValueId) void {
     if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
+}
+
+/// Whether a copied block may hold a second one of `inst`, where control gets to one or the other. A copy that says what a
+/// word is holds there too, and is no instruction. One that names a borrow does not: two of one scope are apart in one
+/// activation, and the copy at the end of a loop belongs to the next, though it stands behind the stores of this one.
+pub fn repeats(inst: Inst) bool {
+    return inst.op == .phi or inst.op == .const_u64 or (inst.op == .copy and Borrow.decode(inst) == null);
 }
 
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };

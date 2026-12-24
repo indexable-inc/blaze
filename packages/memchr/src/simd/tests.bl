@@ -71,6 +71,14 @@ fn scan_parity(
         native::find_byte4(bytes, a, b, c, d),
         swar::find_byte4(bytes, a, b, c, d),
     )?;
+    for (first, second) in [((a, b, c), (d, d, d)), ((d, d, d), (a, b, c)), ((a, a, a), (b, b, b))] {
+        parity(
+            "find_pair",
+            oracle::find_pair(bytes, first, second),
+            native::find_pair(bytes, first, second),
+            swar::find_pair(bytes, first, second),
+        )?;
+    }
     parity(
         "rfind_byte",
         oracle::rfind_byte(bytes, a),

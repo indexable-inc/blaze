@@ -138,12 +138,19 @@ const Walk = struct {
         const start = f.terminator(from);
         if (start.op != .jump and (start.op != .branch or start.rhs == start.aux)) return;
         const info = f.blocks.items[to];
+        // What this way knows is no work in its copy: a match that packs the value again has the tag in every step.
+        var left: usize = 0;
         for (info.inst_start + 1..info.inst_end - 1) |i| {
             const id: Id = @intCast(i);
-            if (f.insts.items(.op)[i] == .phi) {
+            const x = f.insts.get(i);
+            if (x.op == .phi) {
                 for (f.phiArgsOf(i)) |arg| if (arg.block == from) try s.equal(id, arg.value, .operation);
-            } else try s.learn(id, s.transfer(id), .operation);
+                continue;
+            }
+            try s.learn(id, s.transfer(id), .operation);
+            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
         }
+        if (left > cost.threaded_insts) return;
         const end_ = f.terminator(to);
         const r = s.of(end_.lhs);
         if (r.has(0) and r.umax != 0) return;
@@ -221,6 +228,7 @@ const Walk = struct {
         const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
             .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
             .udiv => return w.divided(id),
+            .urem => if (w.s.of(x.lhs).umax < w.s.of(x.rhs).umin) .{ .op = .copy, .ty = x.ty, .lhs = x.lhs } else return w.divided(id),
             .bit_and => for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
                 if (pair[0] >= f.insts.len or f.insts.items(.ty)[pair[0]] != x.ty) continue;
                 // Every bit that the mask can clear is clear.
@@ -237,7 +245,7 @@ const Walk = struct {
                 };
                 break :signless plain;
             },
-            .asr => .{ .op = .copy, .ty = x.ty, .lhs = w.extended(x) orelse return },
+            .asr, .lsr => .{ .op = .copy, .ty = x.ty, .lhs = w.returned(x) orelse return },
             else => return,
         };
         w.set(id, new);
@@ -280,8 +288,9 @@ const Walk = struct {
         if (try divide.rewrite(&w.plan, w.f, &w.s, id, w.last)) w.changed = true;
     }
 
-    /// What `x` copies the sign bit of a narrower word into, if all bits there are that sign already.
-    fn extended(w: *const Walk, x: ssa.Inst) ?Id {
+    /// What `x` shifts back down after a shift up by as much, if the bits that fell out were all what comes in again: the
+    /// sign for `asr`, and zero for `lsr`.
+    fn returned(w: *const Walk, x: ssa.Inst) ?Id {
         const f = w.f;
         const by = w.s.of(x.rhs).single() orelse return null;
         if (by > 63 or x.lhs >= f.insts.len) return null;
@@ -289,6 +298,7 @@ const Walk = struct {
         if (up.op != .shl or up.ty != .u64 or w.s.of(up.rhs).single() != by) return null;
         if (up.lhs >= f.insts.len or f.insts.items(.ty)[up.lhs] != x.ty) return null;
         const r = w.s.of(up.lhs);
+        if (x.op == .lsr) return if (r.zeros | @as(u64, full) >> @intCast(by) == full) up.lhs else null;
         const most = @as(i64, std.math.maxInt(i64)) >> @intCast(by);
         return if (r.smin >= -most - 1 and r.smax <= most) up.lhs else null;
     }
