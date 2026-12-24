@@ -880,6 +880,16 @@ test "rust.contracts a value is proved at the exits that give one" {
     });
 }
 
+test "rust.contracts a range in a signature is proved where it can be" {
+    const pct = panicking ++ "fn pct(x: 0..100) -> 0..100 never panic { x } fn low(x: -5..5) -> i32 { x } type Outcome<T, E> { #[lang=\"Ok\"] Good(T) | #[lang=\"Err\"] Bad(E) } ";
+    try each(.blaze2027, &.{
+        // The caller knows the answer, and the function its parameter.
+        .{ pct ++ "fn f(x: usize) -> usize never panic { if x < 100 { pct(x) + 1 } else { 0 } }", null },
+        .{ pct ++ "fn f(x: 0..99) -> 0..100 never panic { x + 1 }", null },
+        .{ pct ++ "fn f(xs: &[u8]) -> 0..100 ! u8 never panic { if xs.len() > 99 { fail 1 } xs.len() }", null },
+    });
+}
+
 test "rust.contracts a value on entry takes part in a proof" {
     const caller = "fn caller(t: &[u8; 16], x: u64) -> u8 never panic { t[low(x)] }" ++ panicking;
     try each(.blaze2027, &.{

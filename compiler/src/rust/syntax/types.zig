@@ -66,6 +66,7 @@ fn set(p: *P) E!t.Index {
     const at = p.at();
     const first = try maybe(p, true);
     if (p.tag() != .pipe or !p.tokens.extensions) return first;
+    if (p.tree.promised(first) != .none) return p.fail("a range cannot be one of several types");
     const mark = p.mark();
     try p.push(first);
     while (p.eat(.pipe)) try p.push(try maybe(p, true));
@@ -101,7 +102,10 @@ fn parse(p: *P, plus: bool) E!t.Index {
     try p.enter();
     defer p.leave();
     const at = p.at();
+    const bound = p.bound;
+    p.bound = false;
     const base = try primary(p, plus);
+    if (bound and p.tree.tag(base) == .ty_pattern) return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = p.tree.as(.ty_pattern, base).pat, .bound = p.opt(p.at()) } });
     if (p.tokens.extensions and p.word("via")) return p.fail("use a wrapper type instead of `via`");
     if (plus and p.word("is")) {
         _ = p.bump();
@@ -109,21 +113,30 @@ fn parse(p: *P, plus: bool) E!t.Index {
             _ = p.bump();
             return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = .none, .non_null = @fromBackingInt(@backingInt(p.bump())) } });
         }
-        return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = try patterns.single(p) } });
+        const pat = try patterns.single(p);
+        return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = pat, .bound = if (bound and p.tree.tag(pat) == .pat_range) p.opt(p.at()) else .none } });
     }
     return base;
 }
 
 /// Also used in generic arguments, where a lone literal is a constant.
 pub fn countRange(p: *const P, offset: u32) bool {
-    return p.peek(offset) == .int_lit and
-        (p.peek(offset + 1) == .dot_dot or p.peek(offset + 1) == .dot_dot_eq) and
+    const digits = offset + @intFromBool(p.peek(offset) == .minus);
+    return p.peek(digits) == .int_lit and
+        (p.peek(digits + 1) == .dot_dot or p.peek(digits + 1) == .dot_dot_eq) and
         p.tokens.editionAt(p.pos + offset) == .blaze2027;
+}
+
+/// The type of a parameter or of an answer.
+pub fn signed(p: *P) E!t.Index {
+    p.bound = p.tokens.editionAt(p.pos) == .blaze2027;
+    defer p.bound = false;
+    return bindingType(p);
 }
 
 /// Only a binding or a return has a program point at which to measure a place.
 pub fn bindingType(p: *P) E!t.Index {
-    if (!countRange(p, 0) or p.peek(1) != .dot_dot or p.peek(3) != .dot or
+    if (!countRange(p, 0) or p.tag() == .minus or p.peek(1) != .dot_dot or p.peek(3) != .dot or
         !(p.identAt(2) or p.peek(2) == .kw_self)) return ty(p);
     const at = p.at();
     const start = try p.add(at, .{ .pat_lit = .{ .value = try expr.literal(p) } });
@@ -411,7 +424,7 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     }
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
-    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try bindingType(p) else try ty(p));
+    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try signed(p) else try ty(p));
     if (code and p.tree.tag(typ) != .ty_path) {
         if (p.tree.tag(typ) != .ty_impl or p.tree.as(.ty_impl, typ).callback == .none or
             p.tree.as(.ty_fn, p.tree.as(.ty_impl, typ).callback).params.len != 0)

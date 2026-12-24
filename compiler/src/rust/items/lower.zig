@@ -336,7 +336,9 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                 if (!std.mem.eql(u8, q.text(first), "0")) return q.fail(d, "start a measured count range at 0");
                 return .usize;
             }
-            const base: ty.Ty = if (x.ty == .none) .usize else try lower(q, d, c, x.ty);
+            // A count, unless it starts below zero.
+            const below = x.ty == .none and tr.tag(x.pat) == .pat_range and q.source(d).tokens.tags[@backingInt(tr.token(x.pat))] == .minus;
+            const base: ty.Ty = if (below) ty.Term.prim(.i32) else if (x.ty == .none) .usize else try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
                 // A parameter gets its pointer from the instance: layout checks it there.
                 switch (q.types.tag(base)) {
@@ -345,7 +347,8 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                 }
                 return q.types.make(.{ .pattern = .{ .ty = base, .kind = .non_null } });
             }
-            return pattern(q, d, c, x.pat, base);
+            const refined = try pattern(q, d, c, x.pat, base);
+            return if (x.bound != .none) base else refined;
         },
         else => return q.fail(d, "expected type syntax"),
     }

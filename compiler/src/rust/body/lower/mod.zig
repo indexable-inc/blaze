@@ -188,6 +188,8 @@ fn Builder(comptime Names: type) type {
         /// Whether the owner returns `T ! E`, where `ensures` speaks of `T`.
         success: bool = false,
         befores: List(h.Body.Before) = .empty,
+        /// What `result` is in the condition being lowered.
+        answer: ?h.Local = null,
         /// The condition being lowered, by its index in the body.
         clause: u32 = 0,
         trace_residual: ?ids.Def = null,
@@ -673,7 +675,7 @@ fn Builder(comptime Names: type) type {
             return .{ .start = start, .len = len, .labels = try b.symbols.intern(labels.items) };
         }
 
-        fn endpoint(b: *B, i: I) Error!h.Opt(E) {
+        pub fn endpoint(b: *B, i: I) Error!h.Opt(E) {
             if (i == .none) return .none;
             return .of(switch (b.tree().get(i)) {
                 .pat_lit => |x| try b.expr(x.value),
@@ -1266,6 +1268,7 @@ fn Builder(comptime Names: type) type {
                 .expr_return => |x| .{ .return_ = if (b.scope.fails) .of(try sugar.succeed(b, i, (try b.opt(x.value)).unwrap())) else try b.opt(x.value) },
                 .expr_fail => |x| try sugar.fail(b, i, x.value),
                 .expr_before => |x| try sugar.before(b, i, x.value),
+                .expr_within => |x| try sugar.within(b, i, x.binding, x.pat),
                 .expr_continue => |x| .{ .continue_ = try b.label(i, x.label) },
                 .expr_break => |x| .{ .break_ = .{ .label = try b.label(i, x.label), .value = try b.opt(x.value) } },
                 .expr_become => |x| .{ .become_ = try b.expr(x.value) },

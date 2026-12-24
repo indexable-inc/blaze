@@ -333,6 +333,8 @@ fn promised(c: *Crate, t: *const tree.Tree, v: tt.View, place: Place, at: Place)
             error.GapEffectArguments => "a comma stands between two effects, as in `never panic, alloc`",
         }),
         .condition => |x| {
+            if (f.body == .none and t.tag(if (x.kind == .ensures) t.as(.expr_closure, x.value).body else x.value) == .expr_within)
+                return c.fault(at, .syntax, "a range in a signature needs a function body to check: a declaration takes the integer type");
             if (f.body == .none) return c.fault(at, .syntax, "`requires` and `ensures` need a function body to check: a declaration cannot have them yet");
             try c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = x.kind == .ensures, .native = true });
         },

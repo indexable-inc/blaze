@@ -195,6 +195,7 @@ test "rust.syntax print retains contextual words in 2027 expressions and signatu
         \\fn half(x: u32) -> u32 ! Zero | Big<u8> never alloc, block may panic requires x > 1 requires x < 9 ensures result < before(x) { if x == 3 { fail Zero() } if x == 4 { fail .Big } x }
         \\fn save<T>(run: fn(T) ! Zero) ! _ where T: Copy never alloc { let x: (T ! Zero) = fail; fail(x) }
         \\fn first(xs: [u32]? | Zero, run: impl Fn(u32) -> u32? ! Zero) -> (&u32)? ! Zero { let x: u32?? = None; x? }
+        \\fn within(x: 0..100, y: -5..=5, z: u8 is 1..MOST, i: 0..xs.len()) -> 0..9 ! Zero never alloc ensures result < x { x }
         \\type Kept(last: u32 ! Zero) trait Get { fn get(self) -> Never ! Zero never panic; }
     , .blaze2027);
 }

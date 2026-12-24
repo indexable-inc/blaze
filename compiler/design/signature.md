@@ -55,6 +55,13 @@ variant also works in a `const fn` and for a type parameter.
 `fail` is a name before `(`, `.name`, `::`, an operator or an end. It is the exit when a value follows it. The words of the clauses are names
 everywhere else.
 
+## A range as a type
+
+`x: 0..100` is an integer and a promise: the value travels as `usize`, and as `i32` where the range starts below zero. Another width is
+written before the range, as in `x: u8 is 1..=9`. On a parameter the range is a `requires` and on the answer an `ensures`, with the same proof
+and the same message. So the value needs no conversion on either side, and a pointer to the function does not know the range. A method that a
+trait only declares takes the integer type. [Numbers](/compiler/design/numbers.md#form-proposed-for-blaze-2027) has the rest of the plan.
+
 ## Conditions
 
 `result` is the value, without `*`. A parameter with that name in a function with `ensures` is an error. Where the function can fail,
@@ -73,7 +80,7 @@ Only the value of `e` is kept, never the list. `e` reads the parameters. `result
 naming one is an error. Where the condition is proved, `e` does not run. In an `ensures`, `before(` is always this word: a function of your own
 with that name is called by its path there.
 
-A limit on one number belongs in its type and not in `requires`.
+A limit on one number belongs in its type and not in `requires`, as in `x: 0..100`.
 
 ### Question: should a program with an unproved `ensures` run?
 
@@ -86,7 +93,8 @@ and the message says that the condition is checked while the program runs.
 
 ## Open
 
-- Number ranges as types of parameters and answers: [numbers](/compiler/design/numbers.md).
+- A constant range as the type of a field, a `let`, a parameter of a closure or a `using` parameter. There it is still a type apart from its
+  integer, which nothing converts to.
 - `f() else { Missing => value }?`, which handles some errors and passes the rest.
 - `ensures Missing => e`, a condition on one error.
 - A caller learns nothing from a proved `ensures` of a function that can fail. It has the value only on one side of a `match`.

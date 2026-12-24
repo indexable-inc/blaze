@@ -328,7 +328,8 @@ pub const Walk = struct {
     fn promise(w: *Walk, at: Place) !void {
         std.debug.assert(at.buffer == w.at.buffer);
         const x = w.ast().as(.condition, at.node);
-        if (x.kind == .ensures) if (w.lexical(w.answer(at.node))) |named| if (named.res == .local)
+        const unnamed_answer = w.ast().tag(x.value) == .expr_closure and w.ast().tag(w.ast().as(.expr_closure, x.value).body) == .expr_within;
+        if (x.kind == .ensures and !unnamed_answer) if (w.lexical(w.answer(at.node))) |named| if (named.res == .local)
             return w.c.fault(at, .syntax, "in `ensures`, `result` is what the function gives: give the parameter `result` another name");
         w.promised = w.stack.items.len;
         try w.visit(x.value);
@@ -1066,6 +1067,8 @@ pub const Walk = struct {
                 try w.visit(p.lhs);
                 try w.visit(p.rhs);
             },
+            // The type of the parameter resolved the ends, and the binding needs no name.
+            .expr_within => {},
             .expr_before => |p| {
                 // A closure in it belongs to the function and not to a closure of the condition.
                 w.enclosing = null;

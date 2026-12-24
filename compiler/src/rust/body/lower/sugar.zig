@@ -69,6 +69,18 @@ pub fn before(b: anytype, i: I, value: I) Error!h.Node {
     try b.befores.append(b.a, .{ .value = v, .local = local, .clause = b.clause });
     return .{ .local = local };
 }
+/// `start <= x && x < end`. An open end asks nothing.
+pub fn within(b: anytype, i: I, binding: I, pat: I) Error!h.Node {
+    const x = b.tree().as(.pat_range, pat);
+    const local = if (binding == .none) b.answer.? else b.bindings.get(b.placeOf(binding)) orelse return error.PatternSyntax;
+    const low = try b.endpoint(x.start);
+    const high = try b.endpoint(x.end);
+    const above: ?h.Node = if (low.unwrap()) |start| .{ .binary = .{ .op = .ge, .lhs = try b.push(i, try b.localUse(i, local)), .rhs = start } } else null;
+    const below: ?h.Node = if (high.unwrap()) |end| .{ .binary = .{ .op = if (x.kind == .half_open) .lt else .le, .lhs = try b.push(i, try b.localUse(i, local)), .rhs = end } } else null;
+    const first = above orelse return below orelse .{ .lit = .{ .bool = true } };
+    const second = below orelse return first;
+    return .{ .binary = .{ .op = .and_, .lhs = try b.push(i, first), .rhs = try b.push(i, second) } };
+}
 /// The condition of an `ensures` where the function returns `T ! E`: `match *out { Ok(result) => condition, _ => true }`.
 fn aboutValue(b: anytype, i: I, out: h.Local, result: h.Local, condition: I) Error!E {
     const place = try b.push(i, .{ .unary = .{ .op = .deref, .value = try b.push(i, .{ .local = out }) } });
@@ -222,6 +234,7 @@ fn ensured(b: anytype, i: I, def: ids.Def, condition: I) Error!h.Node {
     const result = try b.addLocal(i, name, .param);
     b.locals.items[@backingInt(result)].through = true;
     try b.bindings.put(b.a, b.placeOf(i), result);
+    b.answer = result;
     const out = if (b.success) try b.addLocal(i, .empty, .param) else result;
     const params = try b.a.alloc(h.Param, 1);
     params[0] = .{ .pat = try b.pushPat(i, .{ .bind = .{ .local = out, .mode = .{}, .sub = .none } }), .ty = .none };

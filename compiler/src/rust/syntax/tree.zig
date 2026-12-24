@@ -110,7 +110,8 @@ pub const Node = union(enum(u8)) {
     /// `#[blaze::may(..)]` say the same. `words` has the effects and the commas between them.
     clause: struct { kind: enum(u32) { never, may }, words: Range },
     /// `requires e` and `ensures e`, in `attrs` too. The value of `ensures` is a closure over `result`.
-    condition: struct { kind: enum(u32) { requires, ensures }, value: Index },
+    /// `end` is the token behind it.
+    condition: struct { kind: enum(u32) { requires, ensures }, value: Index, end: Token },
 
     // Items. `vis` is none when nothing was written.
     item_use: struct { attrs: List, vis: Index, tree: Index },
@@ -225,7 +226,9 @@ pub const Node = union(enum(u8)) {
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
     // An omitted base is a count range with the target's addressable domain.
-    ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
+    // A `bound` one, which has the token behind it, is a parameter or an answer. Its value travels as the base, and a
+    // condition in `attrs` has the range.
+    ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none, bound: OptToken = .none },
     ty_self_implicit: struct {},
 
     // Patterns
@@ -313,6 +316,8 @@ pub const Node = union(enum(u8)) {
     expr_fail: struct { value: Index },
     /// `before(value)` in an `ensures`: what `value` is when the function starts.
     expr_before: struct { value: Index },
+    /// Whether the parameter that `binding` names, or `result` where it is none, is in the range `pat` of its type.
+    expr_within: struct { binding: Index, pat: Index },
     /// Each entry is a `stmt_let` for `name = value`.
     expr_with: struct { entries: List, body: Index },
     expr_closure: struct { binder: List, flags: ClosureFlags, params: List, ret: Index, body: Index },
@@ -487,6 +492,19 @@ pub const Tree = struct {
         if (x.ty != .none or self.tag(x.pat) != .pat_range) return null;
         const end = self.as(.pat_range, x.pat).end;
         return if (end != .none and self.tag(end) == .expr_method) end else null;
+    }
+
+    /// `T` of `T ! E`, and any other type itself.
+    pub fn value(self: *const Tree, n: Index) Index {
+        return if (self.fails(n)) |x| x.ok else n;
+    }
+
+    /// The range that a parameter or an answer of type `n` promises, also as the value of `T ! E`.
+    pub fn promised(self: *const Tree, n: Index) Index {
+        const at = self.value(n);
+        if (at == .none or self.tag(at) != .ty_pattern) return .none;
+        const x = self.as(.ty_pattern, at);
+        return if (x.bound != .none) x.pat else .none;
     }
 
     /// The type `T ! E` as it is written, perhaps in parentheses. An alias of one is a name.

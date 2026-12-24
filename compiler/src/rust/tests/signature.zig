@@ -113,6 +113,23 @@ test "rust.signature a type with `?` may have no value" {
         .{ "fn f<T: ?Sized>(x: &T) {}", null },
     });
 }
+test "rust.signature a range is a condition on a parameter or an answer" {
+    try table(&.{
+        // The value travels as its integer, so it needs no conversion on either side.
+        .{ "fn pct(x: 0..100) -> 0..100 { x } fn f() -> usize { let a: usize = pct(99); a }", null },
+        .{ "fn low(x: -5..5) -> i32 { x } fn f() -> i32 { low(-5) }", null },
+        .{ "fn small(x: u8 is 1..=9) -> u8 { x } fn f() -> u8 { small(9) }", null },
+        .{ "fn f(x: i32 is ..=9) -> i32 { x } fn g() -> i32 { f(-100) }", null },
+        .{ "const MOST: u8 = 9; fn f(x: u8 is 1..=MOST) -> u8 { x }", null },
+        .{ "fn f(x: usize) -> 0..9 ! Zero { if x > 8 { fail Zero() } x } fn g() -> Outcome<usize, Zero> { f(1) }", null },
+        .{ "struct Door(i32); impl Door { fn at(self, x: 0..9, result: 0..9) -> 0..9 { x } }", null },
+        .{ "fn f(x: u8 is 0..300) -> u8 { x }", "" },
+        .{ "trait Get { fn get(self, x: 0..9); }", "a range in a signature needs a function body" },
+        .{ "fn f(_: 0..9) {}", "a parameter whose type is a range needs a name" },
+        .{ "fn f(x: 0..9 | Zero) {}", "a range cannot be one of several types" },
+        .{ "fn f() -> 0..9? { Choice::Missing }", "a range cannot stand before `?` yet" },
+    });
+}
 test "rust.signature an exit gives the value and `fail` an error" {
     try table(&.{
         .{ "fn f(x: i32) -> i32 ! Zero { if x == 0 { fail Zero() } x }", null },
