@@ -1,5 +1,47 @@
 <g xmlns="http://www.w3.org/2000/svg">
 <defs>
+<style>
+  .city-street:hover,.city-street:focus-visible {stroke:#a1b4d0;stroke-opacity:.28;outline:none}
+  .city-street:focus-visible {stroke-opacity:.6;stroke-width:8}
+</style>
+<g id="city-barrier" stroke-width="3">
+ <path d="M1-10V10" stroke="#0d1017"/>
+ <path d="M-1-10V10" stroke="#d2d6dc"/>
+ <path d="M-1-6V-2M-1 2V6" stroke="#252b37"/>
+</g>
+<pattern id="city-brick" width="22" height="18" patternUnits="userSpaceOnUse">
+ <rect width="22" height="18" fill="#70504b"/>
+ <path stroke="#493734" opacity=".75" stroke-width=".5" d="M0 3h22M0 6h22M0 9h22M0 12h22M0 15h22M0 18h22"/>
+ <path stroke="#22232d" stroke-width="1.8" stroke-dasharray="1.5 1.25" d="M0 1.5H22M0 4.5H22M0 7.5H22M0 10.5H22M0 13.5H22M0 16.5H22"/>
+ <path stroke="#bc8553" d="M0 1.5h1.5M11 7.5h1.5M14 7.5h1.5M5.5 16.5H7"/>
+</pattern>
+<pattern id="city-stone" width="30" height="15" patternUnits="userSpaceOnUse">
+ <rect width="30" height="15" fill="#726c68"/>
+ <path stroke="#c8b6a6" opacity=".45" stroke-width=".5" d="M0 0h30M0 6h30M0 9h30"/>
+ <path stroke="#232431" stroke-width="2" stroke-dasharray="1.5 1.5" d="M0 1.5H30M0 4.5H30M0 7.5H30M0 10.5H30M0 13.5H30"/>
+ <path stroke="#cf955e" d="M3 4.5h1.5M18 10.5h1.5M21 10.5h1.5M12 1.5h1.5"/>
+</pattern>
+<pattern id="city-glass" width="28" height="27" patternUnits="userSpaceOnUse">
+ <rect width="28" height="27" fill="#232635"/>
+ <path stroke="#687081" stroke-width=".7" d="M0 0h28M0 3h28M0 6h28M0 9h28M0 12h28M0 15h28M0 18h28M0 21h28M0 24h28"/>
+ <path stroke="#616575" opacity=".6" stroke-width=".5" d="M0 0v27M4 0v27M8 0v27M12 0v27M16 0v27M20 0v27M24 0v27"/>
+ <path stroke="#a58064" stroke-width="1.4" d="M0 4.5h7M12 4.5h4M10 10.5h6M19 22.5h6M2 16.5h3"/>
+</pattern>
+<linearGradient id="city-shade" x1="0" y1="1" x2="1" y2="0">
+ <stop stop-color="#080b18" stop-opacity=".55"/><stop offset="1" stop-color="#151622" stop-opacity=".08"/>
+</linearGradient>
+<linearGradient id="city-wake" x1="0" x2="1">
+ <stop stop-color="#91b0c5" stop-opacity="0"/><stop offset="1" stop-color="#dce9e8" stop-opacity=".38"/>
+</linearGradient>
+<filter id="city-grain" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1">
+ <feTurbulence type="fractalNoise" baseFrequency=".68" numOctaves="3" stitchTiles="stitch"/>
+ <feColorMatrix type="saturate" values="0"/>
+</filter>
+<filter id="city-current" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1">
+ <feTurbulence type="fractalNoise" baseFrequency=".021 .09" numOctaves="4" stitchTiles="stitch"/>
+ <feColorMatrix type="saturate" values="0"/>
+</filter>
+<mask id="city-wet"><use href="#city-river" fill="none" stroke="white" stroke-width="56"/></mask>
 <linearGradient id="city-water" x1="0" x2="1" y1="0" y2=".4">
  <stop stop-color="#283246"/><stop offset=".13" stop-color="#404c62"/><stop offset=".22" stop-color="#24304a"/><stop offset=".38" stop-color="#48556a"/><stop offset=".52" stop-color="#313b52"/><stop offset=".61" stop-color="#6a6064"/><stop offset=".72" stop-color="#293449"/><stop offset=".9" stop-color="#485569"/><stop offset="1" stop-color="#252e42"/>
 </linearGradient>
@@ -8,11 +50,11 @@
  <path opacity=".18" stroke="#071925" d="M20 4l8 2m-3 4 16-1M3 11l6 1m10 3 6 1m18-5 8-2"/>
 </pattern>
 <pattern id="city-paving" width="14" height="19" patternUnits="userSpaceOnUse">
- <rect width="14" height="19" fill="#41434b"/>
- <path fill="#565761" opacity=".55" d="M1 1h6v3H1zm0 9h9v2H1zm8-4h4v2H9zm0 8h3v3H9z"/>
+ <rect width="14" height="19" fill="#37383f"/>
+ <path fill="#565761" opacity=".14" d="M1 1h6v3H1zm0 9h9v2H1zm8-4h4v2H9zm0 8h3v3H9z"/>
 </pattern>
-<pattern id="city-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(36)">
- <rect width="8" height="8" fill="#4b5564"/><rect width="3" height="8" fill="#c6c9c8"/>
+<pattern id="city-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(-51)">
+ <rect width="6" height="6" fill="#39414f"/><rect width="3" height="6" fill="#8593a5"/>
 </pattern>
 <pattern id="city-windows" patternUnits="userSpaceOnUse" width="24" height="13">
  <rect width="24" height="13" fill="#282b38"/>
@@ -26,35 +68,43 @@
  <path opacity=".15" stroke="#dae3f9" stroke-width=".5" d="M0 2h6M9 8h3M1 9h2M6 6h1"/>
 </pattern>
 <radialGradient id="city-leaf" cx=".25" cy=".22" r=".84">
- <stop stop-color="#516544"/><stop offset=".5" stop-color="#273d30"/><stop offset="1" stop-color="#0b181b"/>
+ <stop stop-color="#435633"/><stop offset=".5" stop-color="#1c2c22"/><stop offset="1" stop-color="#0f1616"/>
 </radialGradient>
 <radialGradient id="city-amber" cx=".25" cy=".28" r=".76">
- <stop stop-color="#ffbf67"/><stop offset=".32" stop-color="#ff932f"/><stop offset=".78" stop-color="#e87014"/><stop offset="1" stop-color="#c14809"/>
+ <stop stop-color="#ed8c33"/><stop offset=".45" stop-color="#ee872f"/><stop offset=".85" stop-color="#d77123"/><stop offset="1" stop-color="#b75912"/>
 </radialGradient>
 <radialGradient id="city-lamp">
  <stop stop-color="#ffd7a7" stop-opacity=".62"/><stop offset=".32" stop-color="#e0a26a" stop-opacity=".21"/><stop offset="1" stop-color="#ebba95" stop-opacity="0"/>
 </radialGradient>
 <filter id="city-shadow" x="-.2" y="-.2" width="1.4" height="1.4"><feGaussianBlur stdDeviation="3"/></filter>
 <filter id="city-bloom" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="500"><feGaussianBlur stdDeviation="8"/></filter>
+<filter id="city-spill" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="500"><feGaussianBlur stdDeviation="16"/></filter>
 <g id="city-tree">
- <ellipse cx="2" cy="2" rx="5" ry="4" fill="#060e15" opacity=".74"/>
- <path fill="url(#city-leaf)" d="M-5 0Q-7-3-3-4Q-1-7 2-4Q6-4 5 0Q6 4 2 4Q0 7-3 4Q-6 4-5 0"/>
- <path stroke="#879357" stroke-width="1.2" opacity=".32" d="M-4 0l2-1m1-2h2M1 2l1-1"/>
+ <ellipse cx="-1" cy="2" rx="5" ry="4" fill="#070d14" opacity=".75"/>
+ <g fill="url(#city-leaf)">
+  <circle cx="-2" cy="0" r="3.5"/><circle cx="1.5" cy="1.5" r="3.7"/>
+  <circle cx="2.3" cy="-2.3" r="3.1"/><circle cx="-1" cy="-2" r="3.8"/>
+  <circle cx="-3" cy="-4" r="1.8"/><circle cx="0" cy="-1" r="2.6"/>
+ </g>
+</g>
+<g id="city-parked">
+ <path d="M-2.5-1.2h5v2.4h-5Z" fill="#171921" stroke="currentColor" stroke-width=".6"/>
+ <path d="M-1-.9h1.5V1H-1Z" fill="currentColor"/>
 </g>
 <g id="city-car">
- <path d="M-4-2H4V2H-4Z" fill="#161f2d" stroke="currentColor" stroke-width=".8"/>
- <path d="M-2-1.6H1V1.6H-2Z" fill="currentColor"/>
- <path d="M4-1.8v1M4 .8v1" stroke="#ffedd0"/><path d="M-4-1.8v1M-4 .8v1" stroke="#ec482f"/>
+ <use href="#city-parked"/>
+ <path d="M2.5-1v.5M2.5 .5v.5" stroke="#cec6b5"/><path d="M-2.5-1v.5M-2.5 .5v.5" stroke="#973429"/>
 </g>
 <g id="city-boat">
- <path d="M-4 0L-42-5L-26 0L-44 5Z" opacity=".18" fill="#c6d9e9"/>
- <path d="M-8-3H4L10 0L4 3H-8Z" fill="#a5abba"/><path fill="#59647a" d="M-6-2H1V2H-6Z"/>
+ <path d="M-4 0L-84-8L-26 0L-84 8Z" opacity=".38" fill="url(#city-wake)"/>
+ <path d="M-9-3H4L10 0L4 3H-9Z" fill="#898c99"/><path fill="#59647a" d="M-6-2H1V2H-6Z"/>
+ <path d="M-7-2H1M-6-1V1" stroke="#d3d7e6" stroke-width=".7"/>
 </g>
 <g id="city-ac">
  <path d="M0 0h6v5H0z" fill="#252937"/><path d="M-1-2h6v5h-6z" fill="#96969f"/>
  <circle r="1.6" cx="2" cy=".5" fill="#434656"/><circle r=".4" cx="2" cy=".5" fill="#aeb4bd"/>
 </g>
-<g id="city-light"><circle r="8" fill="url(#city-lamp)"/><circle r=".8" fill="#ffcb8a"/></g>
+<g id="city-light" opacity=".55"><circle r="6" fill="url(#city-lamp)"/><circle r=".5" fill="#edae70"/></g>
 <path id="city-river" d="M0 244C32 242 64 240 96 236S160 224 192 217S256 204 288 204S352 207 384 218S448 244 480 262S544 298 576 312S640 335 672 341S736 348 768 349S832 353 864 357S928 368 960 374"/>
 <g id="city-crossing" opacity=".57">
  <path stroke="#c6c6bf" stroke-dasharray="1 1" stroke-width="3.3" d="M0-5v10"/>
@@ -65,14 +115,15 @@
  <path stroke="#8793a6" stroke-width=".4" d="M-9-2h18M-9 2h18M-6-6V6M0-6V6M6-6V6"/>
 </g>
 <clipPath id="city-border"><path d="M14 50H946V482H14Z"/></clipPath>
+<clipPath id="city-floor"><path d="M-200 0H200V-300H-200Z"/></clipPath>
 </defs>
-<path d="M14 54H946V488H14Z" fill="#0a0b11" opacity=".42" filter="url(#city-shadow)"/>
+<path d="M14 54H946V488H14Z" fill="#0a0b11" opacity=".5" filter="url(#city-shadow)"/>
 <path d="M14 58H946V486H14Z" fill="#242636"/>
 <g clip-path="url(#city-border)">
 <path d="M14 50H946V482H14Z" fill="url(#city-paving)"/>
 <path fill="#253124" d="M427 380L622 375L619 459L429 463Z"/>
-<path fill="none" stroke="#858477" opacity=".69" stroke-width="2.7" d="M427 425Q547 493 615 385M472 382Q520 449 573 457M539 379Q535 415 484 461M437 426C474 369 603 380 580 426S439 443 437 426Z"/>
-<ellipse cx="525" cy="413" rx="23" ry="11" fill="#485366"/>
+<path fill="none" stroke="#858477" opacity=".69" stroke-width="3" d="M407 399C481 380 528 454 590 400M479 463C502 428 534 397 514 372M433 400C433 357 568 377 568 400S433 447 433 400Z"/>
+<path d="M504 415C506 403 535 403 546 410S537 424 528 423S500 423 504 415Z" fill="#485366" stroke="#666254" stroke-width=".8"/>
 <g fill="none">
  <use href="#city-river" stroke="#182a21" stroke-width="106"/>
  <use href="#city-river" stroke="#62645d" stroke-width="71"/>
@@ -80,7 +131,13 @@
  <use href="#city-river" stroke="url(#city-water)" stroke-width="58"/>
  <use href="#city-river" stroke="url(#city-ripple)" stroke-width="58"/>
 </g>
-<use href="#city-boat" transform="translate(259 207) rotate(-12)"/>
-<use href="#city-boat" transform="translate(786 351) rotate(184)"/>
+<path d="M0 150H960V420H0Z" filter="url(#city-current)" mask="url(#city-wet)" style="mix-blend-mode:soft-light" opacity=".77"/>
+<g mask="url(#city-wet)" filter="url(#city-bloom)" opacity=".42" fill="#101727">
+ <path d="M0 193L105 193L151 230L244 177L280 210L328 168L425 235L510 250L666 345L748 323L795 362L861 347L960 376V145H0Z"/>
+ <path d="M236 280L273 257L353 216L395 262L458 249L479 300L570 317V420H231Z"/>
+</g>
+<path mask="url(#city-wet)" d="M241 156L233 275M444 315L570 210M646 274L641 430" fill="none" stroke="#0c1824" stroke-width="31" opacity=".55" filter="url(#city-shadow)"/>
+<use href="#city-boat" transform="translate(244 201) rotate(-9)"/>
+<use href="#city-boat" transform="translate(772 356) rotate(184)"/>
 </g>
 </g>
