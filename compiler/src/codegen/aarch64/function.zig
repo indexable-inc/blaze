@@ -255,7 +255,7 @@ const Emitter = struct {
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),
             .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
-            .v128, .load128, .store128 => return error.UnsupportedOp,
+            .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i, e.page_safe),
             // The unwinder put it in x0, which nothing before this has written.
@@ -591,31 +591,29 @@ pub fn compileFunction(
     if (source.machine) |m| {
         return emitPrecompiled(allocator, patch_allocator, m, syscall_target, code, call_patches, fn_addr_patches, rodata_patches, global_patches, extern_patches);
     }
-    var homes = try @import("../vector_homes.zig").lower(scratch, source);
+    // Linux and Darwin share the native register and frame conventions.
+    const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
+    // The shared optimizer also feeds cross-target and sandbox builds.
+    // Materialize native-only instructions in worker-local storage.
+    var loops: @import("../../ir/opt.zig").LoweredLoops = .{};
+    defer if (loops.function) |*f| f.deinit(scratch);
+    if (mode == .native) loops = try @import("../../ir/opt.zig").lowerLoops(scratch, source);
+    const looped = if (loops.function) |*f| f else source;
+    var homes = try @import("../vector_homes.zig").lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
-    const original = if (homes) |*h| h else source;
+    const original = if (homes) |*h| h else looped;
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;
     for (original.param_types[0..original.param_count]) |ty| if (ty.isVector()) return error.UnsupportedOp;
     if (original.convention != .system) return error.UnsupportedOp;
     for (original.insts.items(.ty)) |ty| if (ty.isVector() or ty.convention() != .system) return error.UnsupportedOp;
-    // Linux and Darwin share the native register and frame conventions.
-    const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
-    // The shared optimizer also feeds cross-target and sandbox builds.
-    // Materialize native-only instructions in worker-local storage.
     var lowered: ?Function = null;
-    var page_safe = false;
-    if (mode == .native) {
-        const loops = try @import("../../ir/opt.zig").lowerLoops(scratch, original);
-        lowered = loops.function;
-        page_safe = loops.page_safe;
-    }
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
-    if (trace) |t| if (homes != null or lowered != null) try t.lower(func);
+    if (trace) |t| if (func != source) try t.lower(func);
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);
@@ -643,7 +641,7 @@ pub fn compileFunction(
         .scalars = scalars,
         .vectors = vectors,
         .cold = cold,
-        .page_safe = page_safe,
+        .page_safe = loops.page_safe,
         .dom = if (mode.isSfi()) try ssa.computeDominators(scratch, func) else null,
         .code = code,
         .calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = allocation.locs, .landings = &unwind.landings, .landing_allocator = patch_allocator },

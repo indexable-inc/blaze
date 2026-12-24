@@ -73,6 +73,7 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
     var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .trace = trace };
     try passes.straighten();
+    try passes.walks();
     try passes.narrow(6);
     if (try passes.select()) try passes.narrow(5);
     const loops = try passes.loops();
@@ -178,6 +179,14 @@ const Passes = struct {
         // Forwarded loads and pruned phis can make a second branch constant.
         // Remove its dead edge before computing natural loops.
         _ = try p.blocks();
+    }
+
+    /// Before anything is asked of a loop.
+    fn walks(p: *Passes) !void {
+        p.begin();
+        const changed = runs(.pointer_walks) and try @import("pointer_walks.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("pointer_walks", changed);
+        if (changed) try p.scalar();
     }
 
     /// What holds at each place decides comparisons and branches, which makes more hold.
