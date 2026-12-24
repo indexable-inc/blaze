@@ -43,10 +43,11 @@ test "rust.code become calls through a function pointer in one frame" {
 }
 
 test "rust.code become passes what the caller's locals hold before they are gone" {
-    // The arguments are read before the frame goes, each into its own register.
+    // The arguments are read before the frame goes, each into its own register. Four, as Win64 passes only four
+    // in registers.
     try run(
-        \\fn last(a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> u64 { if a == 6 && b == 5 && c == 4 && d == 3 && e == 2 && g == 1 { 7 } else { 0 } }
-        \\fn first(a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> u64 { let x = (g, e, d, c, b, a); become last(x.0, x.1, x.2, x.3, x.4, x.5) }
-        \\fn f() -> i32 { first(1, 2, 3, 4, 5, 6) as i32 }
+        \\fn last(a: u64, b: u64, c: u64, d: u64) -> u64 { if a == 4 && b == 3 && c == 2 && d == 1 { 7 } else { 0 } }
+        \\fn first(a: u64, b: u64, c: u64, d: u64) -> u64 { let x = (d, c, b, a); become last(x.0, x.1, x.2, x.3) }
+        \\fn f() -> i32 { first(1, 2, 3, 4) as i32 }
     , 7);
 }
