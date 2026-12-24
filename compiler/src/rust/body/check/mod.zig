@@ -226,7 +226,42 @@ pub fn Context(comptime Q: type) type {
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
             if (code == .unsatisfied_bound) if (try @import("refusal.zig").of(c, e, left, right)) |own| return c.report(c.b.expr_origins[@backingInt(e)], own.code, own.left, own.right);
+            if (code == .mismatched_types and c.exits(e)) return c.add(.{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = try c.table.resolve(left), .b = try c.table.resolve(right), .exit = c.wrapped(e) });
             return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
+        }
+        /// Whether `e`, which is being checked, gives the value of an exit that is wrapped in the success of `T ! E`.
+        fn exits(c: *const C, e: E) bool {
+            var depth = c.depth;
+            if (depth != 0 and c.stack[depth - 1] == e) depth -= 1;
+            var child = e;
+            while (depth != 0) {
+                depth -= 1;
+                const parent = c.stack[depth];
+                const inside = switch (c.b.exprs[@backingInt(parent)]) {
+                    .call => |x| return h.wraps(c.b.exprs, x.callee),
+                    .block => |x| x.tail.unwrap() == child,
+                    .if_ => |x| x.then == child or x.else_.unwrap() == child,
+                    .match => |x| for (c.b.list(x.arms)) |arm| {
+                        if (arm.body == child) break true;
+                    } else false,
+                    else => false,
+                };
+                if (!inside) return false;
+                child = parent;
+            }
+            return false;
+        }
+        /// Whether `e` calls one of the two variants of the type `T ! E`.
+        fn wrapped(c: *const C, e: E) @FieldType(t.Fault, "exit") {
+            const node = c.b.exprs[@backingInt(e)];
+            if (node != .call) return .other;
+            const callee = c.resolution[@backingInt(node.call.callee)];
+            if (callee != .item) return .other;
+            const def = callee.item.def;
+            inline for (.{ .{ .Ok, .value }, .{ .Err, .failure } }) |pair| if (c.q.lang(pair[0])) |variant| {
+                if (def == variant or c.q.parent(def) == variant) return pair[1];
+            };
+            return .other;
         }
         /// Resolves now: the probe that fails here rolls back the variables it made.
         pub fn report(c: *C, origin: anytype, code: t.Code, left: T, right: T) Refused {
@@ -319,6 +354,7 @@ pub fn Context(comptime Q: type) type {
             for (c.b.input_bounds) |bound| _ = try c.expr(bound.limit, .usize);
             if (c.b.output_limit.unwrap()) |limit| _ = try c.expr(limit, .usize);
             const before = if (c.choices) |choices| choices.widen.count() else 0;
+            for (c.b.befores) |entry| c.local_ty[@backingInt(entry.local)] = try c.expr(entry.value, null);
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
                 if (clause.law) {
@@ -1230,6 +1266,9 @@ pub fn Context(comptime Q: type) type {
         fn implicitSuccess(c: *C, e: E) !bool {
             const i = @backingInt(e);
             if (c.success_body == null or !@import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[i]))) return false;
+            // Lowering has wrapped every exit of `T ! E`, the omitted ones too.
+            const body = c.b.exprs[@backingInt(c.success_body.?)];
+            if (body == .call and h.wraps(c.b.exprs, body.call.callee)) return false;
             // An omitted exit contributes no errors. Check Try and its output
             // in the body pass once the error set is known.
             if (c.leaving) |l| if (c.output == l.output) return true;

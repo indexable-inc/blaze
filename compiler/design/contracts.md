@@ -11,10 +11,19 @@ return. A return from a nested closure belongs to that closure.
 fn next(x: u32) -> u32 { x + 1 }
 ```
 
+In `.bl` files the same two conditions are [clauses of the signature](/compiler/design/signature.md#conditions), where `result` is the answer:
+
+```rust
+fn next(x: u32) -> u32
+    requires x < 100
+    ensures result > x
+{ x + 1 }
+```
+
 The result is evaluated once. A predicate such as
 `#[blaze::ensures(|out| out.is_sorted())]` can use ordinary methods.
-Use pure expressions. Checking purity transitively and snapshotting entry
-values across mutation remain open. Rust's nightly contract attributes
+In a clause, [`before(e)`](/compiler/design/signature.md#conditions) is the value of `e` on entry.
+Use pure expressions. Checking purity transitively remains open. Rust's nightly contract attributes
 retain their own capture and evaluation rules.
 
 ## Evidence
@@ -43,7 +52,10 @@ sample always leaves `not proved, N inputs tried`. N counts completed cases.
 The generator flattens up to eight scalar fields of simple public records,
 tuples and fixed arrays. It tries small values, extremes, literal neighbors
 and mutations of inputs that opened branches. It refuses records with
-attributes rather than inventing values for constrained types. A failure
+attributes rather than inventing values for constrained types.
+A slice of scalars that is only read is tried empty, with one element and with two, and every combination of edge
+values comes before the sample. Longer slices are never tried, so this proves nothing. The interpreter follows
+assignment to locals, `while`, `loop`, `for` over a range or such a slice, `len`, subscripts and casts. A failure
 is reduced by changing one argument at a time while preserving the same
 failed clause. The diagnostic includes a call and can propose a test for
 a free function. Checked bodies retain their findings. An unchanged body
@@ -56,7 +68,9 @@ whoever calls it: a direct call, a function pointer, a trait object or foreign c
 on it, and `#[blaze::requires(i < xs.len())]` is all that `xs[i]` needs. No caller is trusted, and no
 build leaves the check out. A caller that breaks a requirement compiles, and the program stops there.
 
-A proved `ensures` has no check. Any other is checked before the parameters are dropped.
+A proved `ensures` has no check. Any other is checked before the parameters are dropped. So `blaze run` and
+`blaze build` start a program with an open condition, and `blaze check` reports it and ends with 2. A condition
+with a counterexample stops all of them.
 
 A caller believes a proved `ensures` and nothing else. "Not proved, N inputs tried" is evidence for a
 person: it removes no check here or in a caller, and neither does running out of fuel. What a caller
@@ -75,8 +89,8 @@ Without the `ensures`, or with `x & 31`, `digits[low(x)]` is refused.
 
 ## Remaining work
 
-- Evaluate arbitrary pure calls in the sandbox. Reflect nested and variable
-  length values, starting with empty and repeated elements. Construct only
+- Evaluate arbitrary pure calls in the sandbox. Reflect nested values, a list that a
+  function changes, and slices of records. Construct only
   values admitted by the type's invariant.
 - Charge deterministic steps against a project allowance. Persist the
   frontier, visited inputs and coverage so a later check can extend a search.

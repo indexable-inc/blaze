@@ -285,6 +285,7 @@ const Printer = struct {
         try p.spelling(&out.writer, p.d, start, end);
         try out.writer.writeAll(if (blaze) " / " else " // effects: ");
         try out.writer.writeAll(effects);
+        try p.promises(&out.writer, f);
         if (try facts.provider(a, q, p.d, sig.sig)) |index| {
             const params = try q.active(p.d, f.params);
             const param = src.tree.as(.param, params[index]);
@@ -296,6 +297,19 @@ const Printer = struct {
         }
         if (per_callback) try out.writer.writeAll(" // compiled per callback");
         return out.written();
+    }
+
+    /// What the function promises after its types, which stands behind the effects.
+    fn promises(p: Printer, w: *W, f: anytype) !void {
+        const tr = &p.q.source(p.d).tree;
+        const attrs = tr.list(f.attrs);
+        const first = for (attrs) |n| {
+            if (tr.tag(n) == .clause or tr.tag(n) == .condition) break n;
+        } else return;
+        // A condition needs a body, so without one the last clause names effects.
+        const end = if (f.body != .none) tr.token(f.body) else tr.as(.clause, attrs[attrs.len - 1]).words.end;
+        try w.writeByte(' ');
+        try p.spelling(w, p.d, @backingInt(tr.token(first)), @backingInt(end));
     }
 
     fn borrowedFrom(p: Printer, a: A, sig: query.Signature) !S {

@@ -522,7 +522,7 @@ fn Uses(comptime Q: type) type {
                     }
                     self.walk(x.ty, pos);
                 },
-                inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
+                inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren, .ty_maybe => |x| self.walk(x.ty, pos),
                 .ty_infer => if (pos == .anonymous) self.addHole(n, null),
                 .ty_slice => |x| self.walk(x.elem, pos),
                 .ty_array => |x| {
@@ -530,6 +530,10 @@ fn Uses(comptime Q: type) type {
                     if (pos == .anonymous and self.t.tag(x.len) == .expr_infer) self.addHole(x.len, .usize);
                 },
                 inline .ty_record, .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
+                .ty_fails => |x| {
+                    self.walk(x.ok, pos);
+                    self.walk(x.err, pos);
+                },
                 .ty_dyn => |x| self.list(x.bounds, pos),
                 .ty_impl => |x| switch (pos) {
                     .result, .storage => self.list(x.bounds, pos),

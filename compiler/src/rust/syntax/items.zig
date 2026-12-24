@@ -78,6 +78,92 @@ pub fn starts(p: *P) bool {
     };
 }
 
+const clause_order = "the parts of a signature stand in this order: `where`, `using`, `never`, `may`, `requires`, `ensures`";
+
+/// What a signature promises after its types. Each is an entry of the function's `attrs`, so whoever reads
+/// `#[blaze::limit(..)]` there reads `never` too.
+fn clauses(p: *P) E!L {
+    const mark = p.mark();
+    var last: ?paths.Clause = null;
+    while (paths.clauseAt(p, 0)) |clause| {
+        if (last) |before| {
+            if (@backingInt(clause) < @backingInt(before)) return p.fail(clause_order);
+            if (clause == before) switch (clause) {
+                .never => return p.fail("write one `never` with every effect, as in `never panic, alloc`"),
+                .may => return p.fail("write one `may` with every effect, as in `may panic, alloc`"),
+                .requires, .ensures => {},
+            };
+        }
+        last = clause;
+        const at = p.bump();
+        try p.push(switch (clause) {
+            .never => try p.add(at, .{ .clause = .{ .kind = .never, .words = try effectWords(p) } }),
+            .may => try p.add(at, .{ .clause = .{ .kind = .may, .words = try effectWords(p) } }),
+            .requires => blk: {
+                const value = try condition(p);
+                break :blk try p.add(at, .{ .condition = .{ .kind = .requires, .value = value, .end = p.at() } });
+            },
+            .ensures => blk: {
+                p.entry = .yes;
+                defer p.entry = .no;
+                const body = try condition(p);
+                const over = try p.add(at, .{ .expr_closure = .{ .binder = .{}, .flags = .{ .result = true }, .params = .{}, .ret = .none, .body = body } });
+                break :blk try p.add(at, .{ .condition = .{ .kind = .ensures, .value = over, .end = p.at() } });
+            },
+        });
+    }
+    if (last != null and (p.tag() == .kw_where or p.tag() == .slash or paths.atUsing(p))) return p.fail(clause_order);
+    return p.finish(mark);
+}
+
+/// `x: 0..100` is `x: usize requires x < 100`, and `-> 0..100` the same with `ensures`.
+fn ranges(p: *P, params: L, ret: I) E!L {
+    const mark = p.mark();
+    for (0..params.len) |i| {
+        const n = p.tree.list(params)[i];
+        if (p.tree.tag(n) != .param) continue;
+        const x = p.tree.as(.param, n);
+        const pat = p.tree.promised(x.ty);
+        if (pat == .none) continue;
+        if (x.pat == .none or p.tree.tag(x.pat) != .pat_bind) return p.fail("a parameter whose type is a range needs a name");
+        const at = p.tree.token(pat);
+        const value = try p.add(at, .{ .expr_within = .{ .binding = x.pat, .pat = pat } });
+        try p.push(try p.add(at, .{ .condition = .{ .kind = .requires, .value = value, .end = rangeEnd(p, x.ty) } }));
+    }
+    const pat = p.tree.promised(ret);
+    if (pat != .none) {
+        const at = p.tree.token(pat);
+        const value = try p.add(at, .{ .expr_within = .{ .binding = .none, .pat = pat } });
+        const over = try p.add(at, .{ .expr_closure = .{ .binder = .{}, .flags = .{ .result = true }, .params = .{}, .ret = .none, .body = value } });
+        try p.push(try p.add(at, .{ .condition = .{ .kind = .ensures, .value = over, .end = rangeEnd(p, ret) } }));
+    }
+    return p.finish(mark);
+}
+
+fn rangeEnd(p: *P, n: I) t.Token {
+    return p.tree.as(.ty_pattern, p.tree.value(n)).bound.unwrap().?;
+}
+
+fn effectWords(p: *P) E!t.Range {
+    const start = p.at();
+    while (true) {
+        if (!p.ident()) return p.fail("name an effect after `never` or `may`, such as `panic`, `alloc` or `block`");
+        _ = p.bump();
+        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or paths.clauseAt(p, 0) != null) break;
+    }
+    return .{ .start = start, .end = p.at() };
+}
+
+fn condition(p: *P) E!I {
+    const saved = p.setRow(null);
+    defer p.row = saved;
+    if (!expr.starts(p, true)) return p.fail("a condition follows `requires` and `ensures`, as in `requires n > 0`");
+    // A `{` after it is the body.
+    const value = try expr.rhs(p, true, 0);
+    if (p.tag() == .comma) return p.fail("one condition follows each `requires` and `ensures`: join two with `&&`, or repeat the word");
+    return value;
+}
+
 fn grantedBlock(p: *const P) bool {
     var i: u32 = 2;
     while (p.peek(i) != .r_paren) : (i += 1) if (p.peek(i) == .eof) return false;
@@ -209,7 +295,10 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         const name = try p.name();
         const g = try G.begin(p);
         var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item, abi);
-        const ret: I = if (p.eat(.arrow)) try types.bindingType(p) else if (atYields(p)) try yields(p, &ff) else .none;
+        const ret: I = if (p.eat(.arrow)) blk: {
+            try types.returned(p);
+            break :blk try types.signed(p);
+        } else if (atYields(p)) try yields(p, &ff) else try types.failing(p, p.at(), .none);
         const from: L = if (ret != .none and p.word("from") and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos))) try sources(p) else .{};
         var generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
@@ -217,6 +306,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         if (using != .none) params = try types.usingParameters(p, params);
         if (generics == null and p.tag() == .kw_where) generics = try g.finish(p);
         const effects = try types.effectRow(p);
+        attrs = try a.merge(p, try a.merge(p, attrs, try ranges(p, params, ret)), try clauses(p));
         const signature = generics orelse try g.finish(p);
         const body: I = if (p.eat(.semi)) .none else if (p.full) try stmts.block(p, .plain, .none) else blk: {
             const start = p.at();

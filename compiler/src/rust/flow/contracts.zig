@@ -113,7 +113,15 @@ fn walked(q: *Worker, a: A, ts: ty.Types, body: *const stored.Checked.Body) quer
         q.forget(mark);
         return out;
     };
-    for (list) |c| out[c.index] = c.proved;
+    // Without the condition itself among them nothing was walked, as in an edition of Rust.
+    for (body.h.contracts, out, 0..) |c, *settled, i| {
+        var walk = false;
+        settled.* = c.native and c.ensures and for (list) |part| {
+            if (part.index != i) continue;
+            if (!part.proved) break false;
+            walk = walk or part.no != null;
+        } else walk;
+    }
     return out;
 }
 
@@ -165,7 +173,8 @@ fn bounds(a: A, scratch: A, ts: ty.Types, measure: ?Def, b: *const h.Body, t: *c
     var list: std.ArrayList(Bound) = .empty;
     var parts: std.ArrayList(h.Expr) = .empty;
     for (b.contracts, 0..) |c, i_clause| {
-        if (!c.native or !c.ensures or !answer.proved(i_clause)) continue;
+        // A caller has the value only on one side of a `match`, which these facts do not say yet.
+        if (!c.native or !c.ensures or c.success or !answer.proved(i_clause)) continue;
         const closure = b.exprs[@backingInt(c.condition)].closure;
         const pat = b.pats[@backingInt(closure.params[0].pat)];
         if (pat != .bind or pat.bind.sub != .none) continue;
@@ -222,6 +231,69 @@ fn returns(b: *const h.Body, t: *const Typed, e: h.Expr, result: h.Local) bool {
     return base == .local and base.local == result;
 }
 
+/// What an `ensures` asks and the name that it has for the result.
+const Question = struct {
+    condition: h.Expr,
+    result: ?h.Local,
+
+    fn of(b: *const h.Body, clause: h.Body.Contract) ?Question {
+        const closure = b.exprs[@backingInt(clause.condition)].closure;
+        if (!clause.success) {
+            const pat = b.pats[@backingInt(closure.params[0].pat)];
+            if (pat != .bind and pat != .wild) return null;
+            return .{ .condition = closure.body, .result = if (pat == .bind) pat.bind.local else null };
+        }
+        const arm = b.list(b.exprs[@backingInt(closure.body)].match.arms)[0];
+        const inner = b.list(b.pats[@backingInt(arm.pat)].tuple_struct.elems)[0];
+        return .{ .condition = arm.body, .result = b.pats[@backingInt(inner)].bind.local };
+    }
+};
+
+/// Every small slice with the first values of each kind, which are its edges. Where there is no slice, nothing: scalars alone
+/// are enumerated or sampled.
+const Grid = struct {
+    /// How many values each scalar and element takes.
+    side: usize = 0,
+    count: usize = 0,
+
+    const most = 1024;
+
+    fn of(args: []const Input) Grid {
+        for (args) |p| {
+            if (p.part == .length) break;
+        } else return .{};
+        var side: usize = 7;
+        while (side > 1) : (side -= 1) {
+            var count: usize = 1;
+            for (args) |p| count = @min(most + 1, count * @min(side, p.len));
+            if (count <= most) return .{ .side = side, .count = count };
+        }
+        return .{};
+    }
+
+    /// False for a round that differs from another only behind the end of a slice.
+    fn set(g: Grid, args: []Input, round: usize) bool {
+        var index = round;
+        var len: Int = 0;
+        for (args) |*p| {
+            const n = @min(g.side, p.len);
+            const digit = index % n;
+            index /= n;
+            p.value = p.values[digit];
+            if (p.part == .length) len = p.value;
+            if (p.part == .element and p.field.? >= len and digit != 0) return false;
+        }
+        return true;
+    }
+};
+
+/// The value inside the success that lowering puts around an exit of a function that returns `T ! E`.
+fn success(b: *const h.Body, e: h.Expr) ?h.Expr {
+    const node = b.exprs[@backingInt(e)];
+    if (node != .call or !h.wraps(b.exprs, node.call.callee)) return null;
+    return b.list(node.call.args)[0];
+}
+
 const Domain = struct {
     lo: Int,
     hi: Int,
@@ -249,6 +321,11 @@ const Input = struct {
     values: [budget]Int = undefined,
     len: usize = 0,
     value: Int = 0,
+    /// A slice is its length and then `longest` elements, of which the first `length` count.
+    part: enum { whole, length, element } = .whole,
+
+    /// Enough for every way that a search leaves: nothing there, found, passed over, and an order between two.
+    const longest = 2;
 
     fn add(p: *Input, v: Int) void {
         if (p.len == budget or p.domain.fit(v) == null or std.mem.indexOfScalar(Int, p.values[0..p.len], v) != null) return;
@@ -288,6 +365,12 @@ fn valueOf(b: *const h.Body, t: *const Typed, e: h.Expr) ?h.Local {
     return base.local;
 }
 
+/// Which `before(..)` left its value in `local`. The proof here follows no assignment, so it reads the expression where it stands.
+fn entered(b: *const h.Body, local: h.Local) ?usize {
+    for (b.befores, 0..) |entry, i| if (entry.local == local) return i;
+    return null;
+}
+
 /// The type of the value that a parameter names. Null for one that its function may change.
 fn parameterType(ts: ty.Types, b: *const h.Body, local: h.Local, written: ty.Term) ?ty.Term {
     if (!b.locals[@backingInt(local)].through) return written;
@@ -308,6 +391,15 @@ const Model = struct {
     edges: []u2 = &.{},
     novel: bool = false,
     calls: []const ?*const stored.Checked.Body = &.{},
+    /// The function that gives the length of a slice.
+    measure: ?Def = null,
+    /// Whether the condition is about the value of a function that can fail, so that an error leaves with `none`.
+    fails: bool = false,
+    /// What `return` gave. Its evaluation ends that of everything around it with null, as `jump` does up to its loop.
+    left: ?union(enum) { value: Int, none } = null,
+    jump: ?struct { loop: h.Expr, again: bool } = null,
+    /// What each `before(..)` was on entry, or null where that is not known.
+    entries: [8]?Int = @splat(null),
 
     fn invoke(m: *Model, i: usize, depth: usize) ?Int {
         if (m.calls.len == 0) return null;
@@ -327,7 +419,10 @@ const Model = struct {
         }
         child.fuel = m.fuel;
         defer m.fuel = child.fuel;
-        return child.eval(body.h.value, depth - 1);
+        return child.eval(body.h.value, depth - 1) orelse switch (child.left orelse return null) {
+            .value => |v| v,
+            .none => null,
+        };
     }
 
     /// Whether the call takes a shared reference to `e`, and changes nothing else about it.
@@ -338,9 +433,9 @@ const Model = struct {
     }
 
     fn known(m: *const Model, local: h.Local) ?Int {
-        for (m.args) |*p| if (p.local == local and p.field == null) return p.value;
         for (m.bindings[0..m.bound]) |binding| if (binding.local == local) return binding.value;
-        return null;
+        for (m.args) |*p| if (p.local == local and p.field == null) return p.value;
+        return if (m.result == local) m.out else null;
     }
 
     fn edge(m: *Model, i: usize, taken: bool) void {
@@ -350,8 +445,184 @@ const Model = struct {
         m.edges[i] |= bit;
     }
 
+    fn bind(m: *Model, local: h.Local, v: Int) bool {
+        if (m.bound == m.bindings.len) return false;
+        m.bindings[m.bound] = .{ .local = local, .value = v };
+        m.bound += 1;
+        return true;
+    }
+
+    /// The slice parameter whose elements `e` leads to.
+    fn slice(m: *const Model, e: h.Expr) ?h.Local {
+        const i = @backingInt(e);
+        for (m.t.adjusts[m.t.adjust_at[i]..m.t.adjust_at[i + 1]]) |step| {
+            if (step.kind == .deref and step.kind.deref == null) continue;
+            if (step.kind == .borrow and step.kind.borrow.mutability == .not) continue;
+            return null;
+        }
+        const node = m.b.exprs[i];
+        const local = if (node == .unary and node.unary.op == .deref) m.b.exprs[@backingInt(node.unary.value)] else node;
+        if (local != .local) return null;
+        for (m.args) |*p| if (p.local == local.local and p.part == .length) return local.local;
+        return null;
+    }
+
+    fn length(m: *const Model, local: h.Local) Int {
+        for (m.args) |*p| if (p.local == local and p.part == .length) return p.value;
+        unreachable;
+    }
+
+    /// Null outside the slice, where the program stops.
+    fn element(m: *const Model, local: h.Local, index: Int) ?Int {
+        if (index < 0 or index >= m.length(local)) return null;
+        for (m.args) |*p| if (p.local == local and p.part == .element and p.field == @as(usize, @intCast(index))) return p.value;
+        unreachable;
+    }
+
+    /// Runs `body` once and says whether its loop `e` goes on. Null if that is not known or something further out goes on.
+    fn turn(m: *Model, e: h.Expr, body: h.Expr, depth: usize) ?bool {
+        if (m.passes(body, depth - 1)) return true;
+        const jump = m.jump orelse return null;
+        if (jump.loop != e) return null;
+        m.jump = null;
+        return jump.again;
+    }
+
+    /// `for i in a..b` and `for x in xs`, which lowering wrote as calls of the library's iterators.
+    fn each(m: *Model, e: h.Expr, depth: usize) bool {
+        const outer = m.b.exprs[@backingInt(e)].match;
+        const input = m.b.exprs[@backingInt(outer.value)];
+        if (input != .call) return false;
+        const head = m.b.exprs[@backingInt(m.b.list(input.call.args)[0])];
+        const loop = m.b.list(outer.arms)[0].body;
+        if (head != .use_temp or m.b.exprs[@backingInt(loop)] != .loop) return false;
+        const step = m.b.exprs[@backingInt(m.b.exprs[@backingInt(loop)].loop.body)];
+        if (step != .match) return false;
+        const some = m.b.list(step.match.arms)[0];
+        const pat = m.b.pats[@backingInt(m.b.list(m.b.pats[@backingInt(some.pat)].tuple_struct.elems)[0])];
+        if (pat != .wild and (pat != .bind or pat.bind.sub != .none)) return false;
+        const over = m.b.exprs[@backingInt(head.use_temp)];
+        const xs = m.slice(head.use_temp);
+        var at: Int = 0;
+        var end: Int = undefined;
+        if (xs) |local| {
+            end = m.length(local);
+        } else {
+            if (over != .struct_ or over.struct_.path.base != .lang or over.struct_.path.base.lang != .Range) return false;
+            const fields = over.struct_.fields;
+            at = m.eval(m.b.field_inits[fields.start].value, depth - 1) orelse return false;
+            end = m.eval(m.b.field_inits[fields.start + 1].value, depth - 1) orelse return false;
+        }
+        while (at < end) : (at += 1) {
+            if (m.fuel == 0) return false;
+            m.fuel -= 1;
+            const mark = m.bound;
+            defer m.bound = mark;
+            if (pat == .bind and !m.bind(pat.bind.local, if (xs) |local| m.element(local, at).? else at)) return false;
+            if (!(m.turn(loop, some.body, depth) orelse return false)) return true;
+        }
+        return true;
+    }
+
+    /// Runs the statements of a block. The caller ends their bindings.
+    fn statements(m: *Model, list: []const h.Stmt, depth: usize) bool {
+        for (list) |stmt| switch (stmt) {
+            .expr => |x| if (!m.passes(x.value, depth - 1)) return false,
+            .let => |x| {
+                const pat = m.b.pats[@backingInt(x.pat)];
+                if (x.else_ != .none or x.assigned or pat != .bind or pat.bind.sub != .none or pat.bind.mode.by_ref) return false;
+                if (!m.bind(pat.bind.local, m.eval(x.init.unwrap() orelse return false, depth - 1) orelse return false)) return false;
+            },
+            .item => return false,
+        };
+        return true;
+    }
+
+    fn store(m: *Model, place: h.Expr, v: Int) bool {
+        const i = @backingInt(place);
+        const node = m.b.exprs[i];
+        if (node != .local or m.b.locals[@backingInt(node.local)].through or m.t.adjust_at[i] != m.t.adjust_at[i + 1]) return false;
+        for (m.bindings[0..m.bound]) |*binding| if (binding.local == node.local) {
+            binding.value = v;
+            return true;
+        };
+        return false;
+    }
+
+    /// Whether the code after `e`, whose value nothing uses, runs. False with `left` and `jump` unset if that is not known.
+    fn passes(m: *Model, e: h.Expr, depth: usize) bool {
+        if (depth == 0 or m.fuel == 0) return false;
+        m.fuel -= 1;
+        const i = @backingInt(e);
+        switch (m.b.exprs[i]) {
+            .return_ => |x| {
+                const given = x.unwrap() orelse return false;
+                const shown = if (m.fails) success(m.b, given) else given;
+                if (shown) |v| m.left = .{ .value = m.eval(v, depth - 1) orelse return false } else m.left = .none;
+            },
+            .break_ => |x| if (x.value == .none) {
+                m.jump = .{ .loop = x.label, .again = false };
+            },
+            .continue_ => |label| m.jump = .{ .loop = label, .again = true },
+            .tuple => |x| return x.len == 0,
+            .assign => |x| return m.t.resolution[i] == .builtin and m.store(x.lhs, m.eval(x.rhs, depth - 1) orelse return false),
+            .assign_op => |x| {
+                const d = Domain.of(m.t.expr_ty[@backingInt(x.lhs)]) orelse return false;
+                if (m.t.resolution[i] != .builtin) return false;
+                const l = m.eval(x.lhs, depth - 1) orelse return false;
+                const r = m.eval(x.rhs, depth - 1) orelse return false;
+                return m.store(x.lhs, d.fit(arithmetic(x.op, l, r, d) orelse return false) orelse return false);
+            },
+            .loop => |x| {
+                while (m.fuel != 0) {
+                    if (!(m.turn(e, x.body, depth) orelse return false)) return true;
+                }
+                return false;
+            },
+            .match => |x| return x.source == .for_ and m.each(e, depth),
+            .if_ => |x| {
+                const taken = (m.eval(x.cond, depth - 1) orelse return false) == 1;
+                m.edge(i, taken);
+                return m.passes(if (taken) x.then else x.else_.unwrap() orelse return true, depth - 1);
+            },
+            .block => |x| {
+                if (x.labelled) return false;
+                const mark = m.bound;
+                defer m.bound = mark;
+                if (!m.statements(m.b.list(x.stmts), depth)) return false;
+                return m.passes(x.tail.unwrap() orelse return true, depth - 1);
+            },
+            else => return m.eval(e, depth - 1) != null,
+        }
+        return false;
+    }
+
+    fn arithmetic(op: h.Op, l: Int, r: Int, d: Domain) ?Int {
+        return switch (op) {
+            .and_, .or_ => r,
+            .eq => @intFromBool(l == r),
+            .ne => @intFromBool(l != r),
+            .lt => @intFromBool(l < r),
+            .le => @intFromBool(l <= r),
+            .gt => @intFromBool(l > r),
+            .ge => @intFromBool(l >= r),
+            .add => l + r,
+            .sub => l - r,
+            .mul => std.math.mul(Int, l, r) catch return null,
+            .div, .rem => if (r == 0 or (l == d.lo and r == -1)) return null else if (op == .div) @divTrunc(l, r) else @rem(l, r),
+            .bit_and => l & r,
+            .bit_or => l | r,
+            .bit_xor => l ^ r,
+            .shl, .shr => null,
+        };
+    }
+
     fn eval(m: *Model, e: h.Expr, depth: usize) ?Int {
         const i = @backingInt(e);
+        if (m.t.expr_ty[i] == ty.Term.never) {
+            _ = m.passes(e, depth);
+            return null;
+        }
         return if (m.t.adjust_at[i] == m.t.adjust_at[i + 1]) m.value(e, depth) else null;
     }
 
@@ -362,6 +633,10 @@ const Model = struct {
         const i = @backingInt(e);
         const d = Domain.of(m.t.expr_ty[i]) orelse return null;
         if (m.b.exprs[i] == .call) return d.fit(m.invoke(i, depth) orelse return null);
+        if (m.b.exprs[i] == .method) {
+            if (m.t.resolution[i] != .item or m.measure == null or m.t.resolution[i].item.def != m.measure.?) return null;
+            return m.length(m.slice(m.b.exprs[i].method.receiver) orelse return null);
+        }
         if (m.t.resolution[i] == .item) return null;
         const v: Int = switch (m.b.exprs[i]) {
             .lit => |l| switch (l) {
@@ -370,8 +645,10 @@ const Model = struct {
                 .byte => |x| x,
                 .float, .char, .str, .byte_str, .c_str => return null,
             },
-            .local => m.known(valueOf(m.b, m.t, e) orelse return null) orelse return null,
-            inline .field, .index => |x| blk: {
+            .local => |l| if (entered(m.b, l)) |k| m.entries[k] orelse return null else m.known(valueOf(m.b, m.t, e) orelse return null) orelse return null,
+            inline .field, .index => |x, tag| blk: {
+                if (tag == .index) if (m.slice(x.value)) |local|
+                    break :blk m.element(local, m.eval(x.index, depth - 1) orelse return null) orelse return null;
                 const base = valueOf(m.b, m.t, x.value) orelse return null;
                 const field: usize = if (m.b.exprs[i] == .index)
                     std.math.cast(usize, m.eval(m.b.exprs[i].index.index, depth - 1) orelse return null) orelse return null
@@ -384,14 +661,7 @@ const Model = struct {
             .block => |x| blk: {
                 const mark = m.bound;
                 defer m.bound = mark;
-                for (m.b.list(x.stmts)) |stmt| {
-                    if (stmt != .let or stmt.let.else_ != .none or stmt.let.assigned or m.bound == m.bindings.len) return null;
-                    const pat = m.b.pats[@backingInt(stmt.let.pat)];
-                    if (pat != .bind or pat.bind.sub != .none) return null;
-                    const init = m.eval(stmt.let.init.unwrap() orelse return null, depth - 1) orelse return null;
-                    m.bindings[m.bound] = .{ .local = pat.bind.local, .value = init };
-                    m.bound += 1;
-                }
+                if (!m.statements(m.b.list(x.stmts), depth)) return null;
                 break :blk m.eval(x.tail.unwrap() orelse return null, depth - 1) orelse return null;
             },
             .if_ => |x| blk: {
@@ -405,8 +675,8 @@ const Model = struct {
                 .deref => blk: {
                     if (valueOf(m.b, m.t, e)) |l| break :blk m.known(l) orelse return null;
                     const n = m.b.exprs[@backingInt(x.value)];
-                    if (n != .local or m.result != n.local) return null;
-                    break :blk m.out;
+                    if (n != .local) return null;
+                    break :blk if (m.result == n.local) m.out else m.known(n.local) orelse return null;
                 },
             },
             .binary => |x| blk: {
@@ -415,25 +685,11 @@ const Model = struct {
                 if (x.op == .and_ and l == 0) break :blk 0;
                 if (x.op == .or_ and l == 1) break :blk 1;
                 const r = m.eval(x.rhs, depth - 1) orelse return null;
-                break :blk switch (x.op) {
-                    .and_, .or_ => r,
-                    .eq => @intFromBool(l == r),
-                    .ne => @intFromBool(l != r),
-                    .lt => @intFromBool(l < r),
-                    .le => @intFromBool(l <= r),
-                    .gt => @intFromBool(l > r),
-                    .ge => @intFromBool(l >= r),
-                    .add => l + r,
-                    .sub => l - r,
-                    .mul => std.math.mul(Int, l, r) catch return null,
-                    .div, .rem => if (r == 0 or (l == d.lo and r == -1)) return null else if (x.op == .div) @divTrunc(l, r) else @rem(l, r),
-                    .bit_and => l & r,
-                    .bit_or => l | r,
-                    .bit_xor => l ^ r,
-                    .shl, .shr => return null,
-                };
+                break :blk arithmetic(x.op, l, r, d) orelse return null;
             },
-            .path, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
+            // Between integers a cast keeps the low bits.
+            .cast => |x| @mod((m.eval(x.value, depth - 1) orelse return null) - d.lo, d.hi - d.lo + 1) + d.lo,
+            .path, .assign, .assign_op, .assign_pat, .borrow, .call, .method, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
         };
         return d.fit(v);
     }
@@ -443,30 +699,50 @@ const Model = struct {
         m.fuel = 1024;
         m.novel = false;
         m.result = null;
+        m.bound = 0;
+        for (m.b.params) |id| {
+            const bound = m.b.pats[@backingInt(id)].bind;
+            if (bound.mode.is_mut) if (m.known(bound.local)) |v| if (!m.bind(bound.local, v)) return .unknown;
+        }
         for (m.b.contracts) |pre| {
             if (!pre.native or pre.ensures) continue;
             const accepted = (m.eval(pre.condition, 64) orelse return .unknown) == 1;
             m.edge(@backingInt(pre.condition), accepted);
             if (!accepted) return .excluded;
         }
-        m.out = m.eval(m.b.value, 64) orelse return .unknown;
+        m.left = null;
+        m.jump = null;
+        m.fails = clause.success;
+        for (m.b.befores, 0..) |entry, i| {
+            if (i < m.entries.len) m.entries[i] = m.eval(entry.value, 64);
+        }
+        const shown = if (clause.success) success(m.b, m.b.value) orelse return .unknown else m.b.value;
+        m.out = m.eval(shown, 64) orelse switch (m.left orelse return .unknown) {
+            .value => |v| v,
+            // The condition says nothing of an error.
+            .none => return .pass,
+        };
+        m.left = null;
         if (clause.law) return if (m.out == 1) .pass else .fail;
-        const closure = m.b.exprs[@backingInt(clause.condition)].closure;
-        const pat = m.b.pats[@backingInt(closure.params[0].pat)];
-        if (pat != .bind and pat != .wild) return .unknown;
-        if (pat == .bind) m.result = pat.bind.local;
-        return if ((m.eval(closure.body, 64) orelse return .unknown) == 0) .fail else .pass;
+        const question = Question.of(m.b, clause) orelse return .unknown;
+        m.result = question.result;
+        return if ((m.eval(question.condition, 64) orelse return .unknown) == 0) .fail else .pass;
     }
 
     fn shrink(m: *Model, clause: h.Body.Contract) void {
-        var left: usize = budget;
-        for (m.args) |*p| {
-            var step = p.value;
-            while (step != 0 and left > 0) : (step = @divTrunc(step, 2)) {
-                left -= 1;
-                const old = p.value;
-                p.value -= step;
-                if (@abs(p.value) >= @abs(old) or m.attempt(clause) != .fail) p.value = old;
+        var left: usize = 2 * budget;
+        var smaller = true;
+        // One pass halves its steps, which can end above the smallest value.
+        while (smaller) {
+            smaller = false;
+            for (m.args) |*p| {
+                var step = p.value;
+                while (step != 0 and left > 0) : (step = @divTrunc(step, 2)) {
+                    left -= 1;
+                    const old = p.value;
+                    p.value -= step;
+                    if (@abs(p.value) >= @abs(old) or m.attempt(clause) != .fail) p.value = old else smaller = true;
+                }
             }
         }
     }
@@ -474,12 +750,20 @@ const Model = struct {
     fn call(m: *Model, a: A, name: []const u8) ![]const u8 {
         var w: std.Io.Writer.Allocating = .init(a);
         try w.writer.print("{s}(", .{name});
+        var shown: usize = 0;
         for (m.args, 0..) |*p, i| {
-            if (i != 0) try w.writer.writeAll(", ");
+            if (p.part == .element and p.field.? >= m.length(p.local)) continue;
+            if (shown != 0 and m.args[i - 1].part != .length) try w.writer.writeAll(", ");
+            shown += 1;
+            if (p.part == .length) {
+                try w.writer.print("{s}{s}", .{ p.prefix, if (p.value == 0) "]" else "" });
+                continue;
+            }
             try w.writer.writeAll(p.prefix);
             if (p.label.len != 0) try w.writer.print("{s}: ", .{p.label});
             if (p.domain.boolean) try w.writer.writeAll(if (p.value == 0) "false" else "true") else try w.writer.print("{d}", .{p.value});
             try w.writer.writeAll(p.suffix);
+            if (p.part == .element and p.field.? + 1 == m.length(p.local)) try w.writer.writeByte(']');
         }
         try w.writer.writeByte(')');
         return w.written();
@@ -503,7 +787,9 @@ const Proof = struct {
         const d = Domain.of(t.expr_ty[i]) orelse return null;
         if (t.adjust_at[i] != t.adjust_at[i + 1] or t.resolution[i] == .item) return null;
         const s = &p.table;
+        if (b.exprs[i] == .local) if (entered(b, b.exprs[i].local)) |k| return p.term(b.befores[k].value, depth - 1);
         if (valueOf(b, t, e)) |l| {
+            if (p.binding == l) return p.output;
             for (p.m.args) |*arg| {
                 if (arg.local == l) return try s.make(.{ .kind = .free, .b = @backingInt(l), .lo = d.lo, .hi = d.hi });
             }
@@ -564,15 +850,15 @@ const Proof = struct {
             p.table.ask();
             if (!try p.table.assume(&p.facts, id, 1, true)) return false;
         }
-        p.output = try p.term(b.value, 64) orelse return false;
+        const given = if (clause.success) success(b, b.value) orelse return false else b.value;
+        p.output = try p.term(given, 64) orelse return false;
         if (clause.law) {
             p.table.ask();
             return p.table.decide(&p.facts, p.output.?) == true;
         }
-        const closure = b.exprs[@backingInt(clause.condition)].closure;
-        const pat = b.pats[@backingInt(closure.params[0].pat)];
-        if (pat == .bind) p.binding = pat.bind.local else if (pat != .wild) return false;
-        const id = try p.term(closure.body, 64) orelse return false;
+        const question = Question.of(b, clause) orelse return false;
+        p.binding = question.result;
+        const id = try p.term(question.condition, 64) orelse return false;
         p.table.ask();
         return p.table.decide(&p.facts, id) == true;
     }
@@ -588,6 +874,16 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
         if (pat != .bind or pat.bind.sub != .none or used == slots.len) return null;
         const local = pat.bind.local;
         const v = parameterType(ts, b, local, t.pat_ty[i]) orelse return null;
+        const lent = ts.get(v);
+        const list = if (lent == .ref and lent.ref.mutability == .not) ts.get(lent.ref.ty) else lent;
+        if (list == .slice) {
+            if (Input.longest + 1 > slots.len - used) return null;
+            const domain = Domain.of(list.slice.elem) orelse return null;
+            slots[used] = .{ .local = local, .field = 0, .part = .length, .prefix = if (lent == .ref) "&[" else "[", .domain = .{ .lo = 0, .hi = Input.longest, .boolean = false } };
+            for (slots[used + 1 ..][0..Input.longest], 0..) |*slot, j| slot.* = .{ .local = local, .field = j, .part = .element, .domain = domain };
+            used += Input.longest + 1;
+            continue;
+        }
         if (Domain.of(v)) |d| {
             slots[used] = .{ .local = local, .domain = d };
             used += 1;
@@ -697,8 +993,10 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
     for (args) |*p| {
         const d = p.domain;
         total = @min(budget + 1, total * @as(usize, @intCast(@min(budget + 1, d.hi - d.lo + 1))));
+        // Longer slices are never tried, so these inputs prove nothing.
+        if (p.part != .whole) total = budget + 1;
     }
-    var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t };
+    var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t, .measure = q.lang(.slice_len_fn) };
     for (b.contracts, 0..) |clause, index_of_clause| {
         if (!clause.law and (!clause.native or !clause.ensures)) continue;
         var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
@@ -727,12 +1025,16 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
             if (model.edges.len == 0) model.edges = try scratch.alloc(u2, b.exprs.len);
             @memset(model.edges, 0);
         }
-        if (supported) for (finding.seed..@min(total, budget)) |k| {
-            var index = k;
-            for (args, 0..) |*p, i| {
+        const grid: Grid = if (supported) .of(args) else .{};
+        if (supported) for (finding.seed..grid.count + @min(total, budget)) |round| {
+            const k = round -| grid.count;
+            if (round < grid.count) {
+                if (!grid.set(args, round)) continue;
+            } else for (args, 0..) |*p, i| {
+                var index = k;
+                for (args[0..i]) |before| index /= before.len;
                 const digit = if (total <= budget) index % p.len else if (k < 3) k % p.len else (k * (2 * i + 1) + i * (k / 4)) % p.len;
                 p.value = p.values[digit];
-                index /= p.len;
             }
             if (k >= 32 and count != 0 and k % 2 == 1 and args.len > 1) {
                 const seed = &seeds[(k / 2) % count];
