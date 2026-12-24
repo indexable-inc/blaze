@@ -503,6 +503,28 @@ test "wasm an atomic value widens to its word without a sign and a word narrows 
     try std.testing.expectEqualSlices(u8, &.{ 0xad, 0xa7, 0xad }, out.bytes.items);
 }
 
+test "wasm converts comparison results and unsigned narrow words directly to floats" {
+    const a = std.testing.allocator;
+    for ([_]ssa.IrType{ .f32, .f64 }) |result| {
+        for ([_]bool{ false, true }) |signed| {
+            var b = try ssa.SsaBuilder.init(a, "score", &.{.u32}, result);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const word = try b.param(0);
+            const nonzero = try b.cmp(.cmp_ne, word, try b.constU64(0));
+            const flag = try b.convertFloat(nonzero, result, signed);
+            try b.ret(try b.fadd(flag, try b.convertFloat(word, result, signed)));
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            _ = try m.addFunction(a, try b.finish());
+            const bytes = try emit(a, &m, &.{"score"});
+            defer a.free(bytes);
+            // Neither input can have the sign bit of an SSA word set.
+            try std.testing.expectEqual(2, std.mem.countScalar(u8, bytes, if (result == .f32) 0xb3 else 0xb8));
+        }
+    }
+}
+
 test "wasm module exports an i32 wrapper over wide slots with both extensions" {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "sum", &.{ .u64, .u64 }, .u64);
