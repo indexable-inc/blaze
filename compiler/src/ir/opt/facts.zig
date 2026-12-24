@@ -734,7 +734,7 @@ pub fn transfer(s: *const Store, id: Id) Range {
     const x = s.f.insts.get(id);
     switch (x.op) {
         .const_u64 => return .exact(x.constVal()),
-        .param => return s.written(id),
+        .param => return s.written(id).meet(.upTo(s.elements(x))),
         .copy => return s.of(x.lhs).meet(s.written(id)),
         .load8 => return .upTo(0xff),
         .load16 => return .upTo(0xffff),
@@ -751,6 +751,7 @@ pub fn transfer(s: *const Store, id: Id) Range {
         .add, .sub, .mul, .umulh, .udiv, .urem, .sdiv, .bit_and, .bit_or, .bit_xor, .lsr, .asr, .shl => {},
         // The object is somewhere, and nothing is at address zero.
         .stack_alloc, .global_addr, .str_ptr => return .{ .umin = 1 },
+        .gep => return if (s.within(x.lhs, x.rhs, x.aux)) .{ .umin = 1 } else .top,
         else => return .top,
     }
     if (x.ty != .u64 and x.ty != .i1 and x.ty != .ptr) return .top;
@@ -761,9 +762,38 @@ pub fn transfer(s: *const Store, id: Id) Range {
         if (by == 56 and pattern.source(id, u64) != null) r.umax = @min(r.umax, 64);
         if (by == 24 and pattern.source(id, u32) != null) r.umax = @min(r.umax, 32);
     };
+    if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
     if (x.op == .sub and s.ordered(x.rhs, x.lhs, 0, false)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
     r.tighten();
     return r;
+}
+
+/// Whether `base + at * size` is the address of an element of a slice that the caller lent. Such an address is not zero:
+/// the elements lie one after the other below the end of memory, and nothing is at zero.
+fn within(s: *const Store, base: Id, at: Id, size: u32) bool {
+    if (base >= s.f.insts.len or s.f.insts.items(.op)[base] != .param) return false;
+    const proof = s.f.borrow(base) orelse return false;
+    if (!proof.counted or proof.bytes != size) return false;
+    const count = s.input(@as(u32, proof.input) + 1) orelse return false;
+    return s.bounded(at, count, -1);
+}
+
+/// How many elements there are at most in the slice whose length the parameter is: no value is larger than half of memory.
+fn elements(s: *const Store, x: ssa.Inst) u64 {
+    if (x.aux == 0) return full;
+    const proof = s.f.borrow(s.input(x.aux - 1) orelse return full) orelse return full;
+    return if (proof.counted) @as(u64, highest) / proof.bytes else full;
+}
+
+/// The parameter with this index, if anything reads it.
+fn input(s: *const Store, index: u32) ?Id {
+    const start = s.f.blocks.items[0];
+    for (start.inst_start + 1..start.inst_end) |i| {
+        const x = s.f.insts.get(i);
+        if (x.op != .param) break;
+        if (x.aux == index) return @intCast(i);
+    }
+    return null;
 }
 
 /// Nothing is known of a phi before every way into its block was seen, unless a proof by induction settled it.

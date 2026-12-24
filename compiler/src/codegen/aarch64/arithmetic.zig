@@ -130,7 +130,13 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
         return cond;
     }
-    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
+    const lhs = locs[lhss[i]];
+    if (lhs.tag == .remat and rhs.tag != .remat and func.constValueAt(lhs.val) <= 4095) {
+        const other = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR0);
+        try code.append(allocator, enc.cmpImm(other, @intCast(func.constValueAt(lhs.val))));
+        return cond.swap();
+    }
+    const ra = try emitLoadFromLoc(allocator, code, func, mode, lhs, SCR0);
     if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
         try code.append(allocator, enc.cmpImm(ra, @intCast(func.constValueAt(rhs.val))));
     } else {

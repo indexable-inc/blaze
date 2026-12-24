@@ -1,5 +1,6 @@
-//! `lab PROGRAM OUT [--without PASS,...] [--choices FILE] [--left FILE] [--panics end]`: optimizes a program that
+//! `lab PROGRAM OUT [--without PASS,...] [--choices FILE] [--left FILE] [--panics end] [--show NUMBER,FILE]`: optimizes a program that
 //! `blaze build --opt speed --freeze PROGRAM` wrote, and makes its executable. `--left` writes why each call is still one.
+//! `--show NUMBER,FILE` writes one function as each pass left it.
 //! `lab names PROGRAM` prints the functions by number. Nothing before the optimizer is in this program, so building it takes seconds.
 const std = @import("std");
 const frozen = @import("codegen/frozen.zig");
@@ -7,6 +8,8 @@ const native = @import("codegen/native.zig");
 const opt = @import("ir/opt.zig");
 const choices = opt.choices;
 const passes = opt.passes;
+const ssa = @import("ir/ssa/mod.zig");
+const Trace = @import("ir/explain.zig").Trace;
 const symbols = @import("rust/mono/symbols.zig");
 
 pub fn main(init: std.process.Init) !u8 {
@@ -22,12 +25,13 @@ pub fn main(init: std.process.Init) !u8 {
     }
     var left: ?[]const u8 = null;
     var ends = false;
+    var show: ?struct { function: usize, path: []const u8 } = null;
     var found: std.ArrayList(choices.Left) = .empty;
     var i: usize = 3;
     while (i < args.len) : (i += 2) {
         if (i + 1 == args.len) return usage();
         const value = args[i + 1];
-        switch (std.meta.stringToEnum(enum { @"--without", @"--choices", @"--left", @"--panics" }, args[i]) orelse return usage()) {
+        switch (std.meta.stringToEnum(enum { @"--without", @"--choices", @"--left", @"--panics", @"--show" }, args[i]) orelse return usage()) {
             .@"--without" => passes.left_out = passes.parse(value) orelse return error.UnknownPass,
             .@"--choices" => {
                 var bad: []const u8 = "";
@@ -37,6 +41,10 @@ pub fn main(init: std.process.Init) !u8 {
                 };
             },
             .@"--panics" => ends = std.mem.eql(u8, value, "end") or return usage(),
+            .@"--show" => {
+                const comma = std.mem.findScalar(u8, value, ',') orelse return usage();
+                show = .{ .function = std.fmt.parseInt(usize, value[0..comma], 10) catch return usage(), .path = value[comma + 1 ..] };
+            },
             .@"--left" => {
                 left = value;
                 choices.left = &found;
@@ -46,6 +54,15 @@ pub fn main(init: std.process.Init) !u8 {
     const program = try load(init.io, a, args[1]);
     // The columns are the file's: an arena never gives them back.
     if (ends) try opt.dropPads(init.arena.allocator(), &program.module);
+    if (show) |one| {
+        if (one.function >= program.module.functions.items.len) return usage();
+        // Passes that make variants of a function add to the list.
+        const traces = try a.alloc(Trace, program.module.functions.items.len * 4);
+        @memset(traces, .{ .enabled = false });
+        traces[one.function].enabled = true;
+        program.module.traces = traces;
+        try traces[one.function].record(&program.module.functions.items[one.function], "start");
+    }
     var hits: usize = 0;
     var image = try native.build(a, init.io, null, program.target, &program.module, &hits, .{ .goal = .speed, .name = program.name });
     switch (image) {
@@ -53,6 +70,19 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (image == .aarch64_macos) image.aarch64_macos.libraries = program.libraries;
     try image.write(a, init.io, args[2], program.entry, program.name);
+    if (show) |one| {
+        const trace = &program.module.traces.?[one.function];
+        var out: std.Io.Writer.Allocating = .init(a);
+        for (trace.states.items) |*state| {
+            try out.writer.print("== {s}\n", .{state.pass});
+            try text(&out.writer, &state.f);
+        }
+        if (trace.lowered) |*f| {
+            try out.writer.writeAll("== lowered\n");
+            try text(&out.writer, f);
+        }
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = one.path, .data = out.written() });
+    }
     if (left) |path| {
         var out: std.Io.Writer.Allocating = .init(a);
         for (found.items) |c| try out.writer.print("{d}\t{d}\t{t}\t{d}\t{d}\n", .{ c.caller, c.callee, c.why, c.cost, c.limit });
@@ -62,7 +92,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: lab PROGRAM OUT [--without PASS,...] [--choices FILE] [--left FILE] [--panics end]\n       lab names PROGRAM\n", .{});
+    std.debug.print("usage: lab PROGRAM OUT [--without PASS,...] [--choices FILE] [--left FILE] [--panics end] [--show NUMBER,FILE]\n       lab names PROGRAM\n", .{});
     return 2;
 }
 
@@ -71,4 +101,31 @@ fn load(io: std.Io, a: std.mem.Allocator, path: []const u8) !*frozen.Program {
         if (err == error.OtherImage) std.debug.print("{s} is from a compiler with other instructions: write it again\n", .{path});
         return err;
     };
+}
+
+/// A line for each instruction of a block that runs, with its own number.
+fn text(w: *std.Io.Writer, f: *const ssa.Function) !void {
+    for (f.blocks.items, 0..) |info, b| {
+        if (b != 0 and info.preds_len == 0) continue;
+        try w.print("b{d}: from", .{b});
+        for (f.predsOf(@intCast(b))) |from| try w.print(" b{d}", .{from});
+        try w.writeByte('\n');
+        for (info.inst_start + 1..info.inst_end) |i| {
+            const x = f.insts.get(i);
+            if (x.op == .nop) continue;
+            try w.print("  %{d} = {t} {t}", .{ i, x.op, x.ty });
+            switch (x.op) {
+                .const_u64 => try w.print(" {d}", .{f.constValueAt(@intCast(i))}),
+                .phi => for (f.phiArgsOf(i)) |arg| try w.print(" b{d}:%{d}", .{ arg.block, arg.value }),
+                .jump => try w.print(" b{d}", .{x.aux}),
+                .branch => try w.print(" %{d} b{d} b{d}", .{ x.lhs, x.rhs, x.aux }),
+                else => {
+                    var inputs = f.operands(@intCast(i));
+                    while (inputs.next()) |input| try w.print(" %{d}", .{input.value});
+                    try w.print(" ({d} {d} {d})", .{ @as(i32, @bitCast(x.lhs)), @as(i32, @bitCast(x.rhs)), @as(i32, @bitCast(x.aux)) });
+                },
+            }
+            try w.writeByte('\n');
+        }
+    }
 }

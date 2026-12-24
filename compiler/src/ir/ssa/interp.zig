@@ -343,6 +343,8 @@ const Frame = struct {
                 };
                 return v[x.lhs];
             },
+            // Nothing here has an address outside of the program, but a program may name one and not use it.
+            .extern_addr => return .unknown,
             .param => return if (x.aux < c.params.len) c.params[x.aux] else error.Unknown,
             .stack_alloc => {
                 if (x.aux != NONE) return error.Unknown;

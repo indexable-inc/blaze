@@ -125,16 +125,25 @@ fn match(f: *const F, facts: *const loops.Facts, h: Block) ?Checked {
         k.var_count += 1;
     }
     var size: usize = 0;
+    var loads: usize = 0;
+    var bytes: usize = 0;
     for (k.path[0 .. k.count + 1], 0..) |b, n| {
         const info = f.blocks.items[b];
         const start = if (b == h) first else info.inst_start + 1;
         size += info.inst_end - 1 - start;
         if (size > cost.checked_insts) return null;
-        for (start..info.inst_end - 1) |i| if (!k.total(f, facts, b, f.insts.get(i))) return null;
+        for (start..info.inst_end - 1) |i| {
+            const x = f.insts.get(i);
+            if (!k.total(f, facts, b, x)) return null;
+            loads += @intFromBool(x.op.isLoad());
+            bytes += @intFromBool(x.op == .load8);
+        }
         if (n != 0 and b != h) if (k.upper(f, n)) |length| {
             _ = k.below(f, facts, length);
         };
     }
+    // It only looks for a byte. Four turns at once take as many instructions, and `byte_search` would not know it again.
+    if (k.var_count == 1 and loads == 1 and bytes == 1) return null;
     return if (k.room < cost.checked_turns) null else k;
 }
 
@@ -536,4 +545,17 @@ test "checks are joined only where the memory is known to be there and a turn wr
         other.insts.items(.rhs)[i] = @bitCast(proof);
     };
     try t.expect(!try run(a, &other, a));
+}
+
+test "a loop that only looks for a byte is left to the search" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |single| {
+        var f = try probe(a, .mismatch, true);
+        defer f.deinit(a);
+        const load = std.mem.findScalarLast(ssa.Op, f.insts.items(.op), .load8).?;
+        if (single) f.insts.set(load, ssa.Inst.makeConst(.u64, 7));
+        try t.expectEqual(!single, try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+    }
 }
