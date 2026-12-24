@@ -3,7 +3,7 @@
 use blaze_own::planted::Planted;
 
 use super::{Mode, StatusDisplay, Terminal};
-use crate::page::Wide;
+use crate::page::{Text, Wide};
 use crate::plant::VtPlant;
 
 /// What a codepoint joined to a grapheme does to its width (ghostty's `graphemeWidthEffect`).
@@ -91,7 +91,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         if s.cursor.pending_wrap {
             return 0;
         }
-        if !s.print_plain(run) {
+        if !s.print_plain(Text::Ascii(run)) {
             // A wide character at the far end would otherwise make us look through
             // every suffix of this row before reaching it.
             for &byte in run {
@@ -188,13 +188,18 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             self.insert_blanks(width);
         }
         let s = self.scr();
-        s.mark_cursor_dirty();
-        if wide {
-            s.print_cell(c, Wide::Wide);
-            s.cursor.x += 1;
-            s.print_cell(0, Wide::SpacerTail);
+        let cp = if wide || width == 1 { c } else { 0 };
+        if s.print_plain(Text::Glyph(cp, wide)) {
+            s.cursor.x += usize::from(wide);
         } else {
-            s.print_cell(if width == 1 { c } else { 0 }, Wide::Narrow);
+            s.mark_cursor_dirty();
+            if wide {
+                s.print_cell(c, Wide::Wide);
+                s.cursor.x += 1;
+                s.print_cell(0, Wide::SpacerTail);
+            } else {
+                s.print_cell(cp, Wide::Narrow);
+            }
         }
         s.cursor.pending_wrap = s.cursor.x == right_limit - 1;
         if !s.cursor.pending_wrap {

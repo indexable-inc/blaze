@@ -1310,10 +1310,10 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
     }
 
-    /// Writes a run of printable ASCII at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
+    /// Writes text at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
     /// characters one by one. Does nothing and says so with false where that takes more than one look at the run: a
     /// character set that maps it, an open link, a wide character in the way, the row's end.
-    pub(crate) fn print_plain(&mut self, run: &[u8]) -> bool {
+    pub(crate) fn print_plain(&mut self, run: crate::page::Text<'_>) -> bool {
         let Some(set) = self.charset.sets.get(self.charset.gl.index()) else { return false };
         if self.charset.single_shift.is_some()
             || !matches!(set, Charset::Utf8 | Charset::Ascii)

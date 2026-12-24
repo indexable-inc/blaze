@@ -66,6 +66,22 @@ pub enum SemanticContent {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cell(u64);
 
+/// Text that fits in a single row with one set of attributes, after charset mapping.
+#[derive(Clone, Copy)]
+pub(crate) enum Text<'a> {
+    Ascii(&'a [u8]),
+    Glyph(u32, bool),
+}
+
+impl Text<'_> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Text::Ascii(bytes) => bytes.len(),
+            Text::Glyph(_, wide) => 1 + usize::from(wide),
+        }
+    }
+}
+
 const CP_BITS: u32 = 21;
 const STYLE_SHIFT: u32 = 21;
 const WIDE_SHIFT: u32 = 37;
@@ -590,10 +606,10 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
     }
 
-    /// Writes ASCII `text` into row `r` from column `x` with the attributes in `like` and marks the row dirty. `gone`
+    /// Writes `text` into row `r` from column `x` with the attributes in `like` and marks the row dirty. `gone`
     /// is told as by [`fill`](Self::fill). Nothing is done, and the answer is false, if the row ends before the text or
     /// a part of a wide character is in the way.
-    pub(crate) fn write(&mut self, r: usize, x: usize, text: &[u8], like: Cell, gone: impl FnMut(Cell, u32)) -> bool {
+    pub(crate) fn write(&mut self, r: usize, x: usize, text: Text<'_>, like: Cell, gone: impl FnMut(Cell, u32)) -> bool {
         let (row, cells) = self.parts_mut(r);
         let used = row.written(cells.len());
         let end = x.saturating_add(text.len());
@@ -607,8 +623,24 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         if any.held() != 0 {
             tell_held(old, gone);
         }
-        for (slot, &byte) in cells.iter_mut().zip(text) {
-            *slot = Cell(like.0 | u64::from(byte));
+        match text {
+            Text::Ascii(bytes) => {
+                for (slot, &byte) in cells.iter_mut().zip(bytes) {
+                    *slot = Cell(like.0 | u64::from(byte));
+                }
+            }
+            Text::Glyph(cp, wide) => {
+                if let Some((first, rest)) = cells.split_first_mut() {
+                    *first = like;
+                    first.set_codepoint(cp);
+                    if wide && let Some(second) = rest.first_mut() {
+                        first.set_wide(Wide::Wide);
+                        *second = like;
+                        second.set_wide(Wide::SpacerTail);
+                    }
+                    if cp == 0x10EEEE { row.kitty_placeholder = true; }
+                }
+            }
         }
         row.used = row.used.max(columns(end));
         row.dirty = true;
