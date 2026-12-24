@@ -179,6 +179,29 @@ fn an_ordered_set_keeps_insertion_order() {
     assert_eq!(set.insert_full("c"), (0, true));
 }
 
+struct CountHashes<'a>(&'a Cell<usize>);
+
+impl crate::KeyHash<u32> for CountHashes<'_> {
+    fn hash_key(&self, key: &u32) -> u64 {
+        self.0.set(self.0.get() + 1);
+        u64::from(*key)
+    }
+}
+
+#[test]
+fn ordered_insertion_hashes_once_even_when_growing() {
+    let calls = Cell::new(0);
+    let mut map = OrderMap::with_hasher_in(CountHashes(&calls), Global); // alloc: a test's map
+    for key in 0..128u32 {
+        assert_eq!(map.insert_full(key, key), (key as usize, None));
+        assert_eq!(calls.replace(0), 1);
+        let room = map.capacity();
+        assert_eq!(map.insert_full(key, key + 1), (key as usize, Some(key)));
+        assert_eq!(map.capacity(), room);
+        assert_eq!(calls.replace(0), 1);
+    }
+}
+
 /// A table made with room for what it will hold allocates when it is made and never after:
 /// once for a hash map, twice for an ordered one (its entries and its table of indices). One
 /// made empty allocates nothing until its first insert.
