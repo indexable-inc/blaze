@@ -43,6 +43,16 @@ the refinement is equality.
   is written as the proof says, that a pass uses a rule of words only on words, and that the generated machine code
   does what the operations mean.
 
+A rule that is not in a table yet can be asked about in a file, one on each line, in the notation of
+[`tried.zig`](/compiler/src/ir/opt/tried.zig). The answer is `proved` for all words of 64 bits, `refuted` with values,
+or `open` with what is left to prove. 50 rules take 5 s.
+
+```sh
+(cd packages/proofs && lake build BlazeIr.Commands && lake env lean --run BlazeIr/Trials.lean FILE)
+```
+
+That Lean reads this notation as `tried.zig` does is known by reading both, not by a comparison.
+
 `bv_decide` proved 93 of the first 101 lines for words at 64 bits without help. We do not use it: it adds an axiom
 that trusts compiled code, and its proofs hold at one width.
 

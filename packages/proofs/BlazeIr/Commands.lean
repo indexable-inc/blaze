@@ -26,9 +26,9 @@ def Rule.refutes (r : Rule) (e : Env w) : Bool :=
     | none => false
     | some v => r.rhs.eval e != some v
 
-/-- Values among the corners for which the right side is not what the left side was. -/
-def Rule.refuted (r : Rule) (w : Nat) : Option (Env w) := Id.run do
-  let of := fun l => if r.lhs.uses l then corners w else [0#w]
+/-- Values among the corners and those `near` for which the right side is not what the left side was. -/
+def Rule.refuted (r : Rule) (w : Nat) (near : List Nat := []) : Option (Env w) := Id.run do
+  let of := fun l => if r.lhs.uses l then corners w ++ near.map (BitVec.ofNat w) else [0#w]
   for A in of .A do for B in of .B do for C in of .C do
     for z in of .z do for y in of .y do for x in of .x do
       let e : Env w := ⟨x, y, z, A, B, C⟩
@@ -65,6 +65,28 @@ theorem Rule.not_holds {r : Rule} (e : Env w) (h : r.refutes e = true) : ¬ r.Ho
   split at h
   · cases h
   · next v l => simp [holds e g v l] at h
+
+/-- Proves `r.Holds 64` where `rule` cannot, because the rule has numbers in it. With the width known `omega` can work
+with sums and comparisons, and the facts about two constants are computed. -/
+macro "rule_64" : tactic => `(tactic| (
+  intro e g v h
+  obtain ⟨x, y, z, A, B, C⟩ := e
+  have g := Guard.says_of_holds word_64 g
+  simp only [Guard.says] at g
+  try simp only [Term.eval, Leaf.eval, Op.eval, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some,
+    Option.getD_some, ne_eq, flag_and, flag_holds word_64, Decidable.not_not] at g
+  simp only [Term.eval, Leaf.eval, Op.eval, field, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some,
+    Option.bind_eq_some_iff, Option.ite_none_left_eq_some, Option.ite_none_right_eq_some, Option.some.injEq] at h ⊢
+  try simp only [and_assoc, exists_and_left, exists_eq_left'] at h
+  try obtain ⟨_, h⟩ := h
+  first
+  | (simp_all [and_lt, and_le, not_lt_and, or_apart, lsr_drops, shl_drops, lsr_lt, lsr_zero _ word_64, asr_lt,
+      or_and_apart, xor_and_apart, and_or_whole, shl_twice, lsr_twice, asr_twice]; done)
+  | (subst h; bv_omega)
+  | (subst h; split <;> split <;> first | rfl | bv_omega)
+  | (subst h; simp only [BitVec.lt_def, BitVec.le_def, BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat, shl_twice,
+      lsr_twice, asr_twice] at *; congr 1; omega)
+  | grind))
 
 /-! ### The commands -/
 

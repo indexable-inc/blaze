@@ -185,6 +185,10 @@ theorem and_lt (x : BitVec w) {a b : BitVec w} (h : a.toNat < b.toNat) : x &&& a
 theorem and_le (x : BitVec w) {a b : BitVec w} (h : a.toNat ≤ b.toNat) : x &&& a ≤ b := by
   rw [BitVec.le_def, BitVec.toNat_and]; exact Nat.le_trans Nat.and_le_right h
 
+/-- A mask that is no greater than `a` leaves nothing above it. -/
+theorem not_lt_and (x : BitVec w) {a b : BitVec w} (h : b ≤ a) : (a < x &&& b) = False := by
+  simpa using BitVec.not_lt.2 (and_le x h)
+
 theorem low_mask (n : Nat) (x : BitVec w) : (x.setWidth n).setWidth w = x &&& BitVec.ofNat w (2 ^ n - 1) := by
   ext i hi
   rw [BitVec.getElem_and, ← BitVec.getLsbD_eq_getElem (x := BitVec.ofNat w _), BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
@@ -221,10 +225,263 @@ theorem sub_and (x A : BitVec w) : x - (x &&& A) = x &&& ~~~A := by
 /-- A field that is taken out and put back where it was. -/
 theorem put_back (x B : BitVec w) (n : Nat) : (x >>> n &&& B) <<< n = x &&& B <<< n := by
   ext i hi
-  simp only [BitVec.getElem_shiftLeft, BitVec.getElem_and, BitVec.getLsbD_ushiftRight]
+  simp only [BitVec.getElem_shiftLeft, BitVec.getElem_and]
   by_cases low : i < n
   · simp [low]
   · simp [low, show n + (i - n) = i by omega, hi]
+
+/-! ### Conditions that are terms -/
+
+/-- A comparison that is not 0 holds. -/
+theorem flag_holds (W : Word w) (p : Prop) [Decidable p] : ((if p then 1#w else 0#w) = 0#w) = ¬p := by
+  by_cases h : p <;> simp [h, one_ne W]
+
+/-- Both hold where `bit_and` of two comparisons is not 0. -/
+theorem flag_and (p q : Prop) [Decidable p] [Decidable q] :
+    (if p then 1#w else 0#w) &&& (if q then 1#w else 0#w) = if p ∧ q then 1#w else 0#w := by
+  by_cases h : p <;> by_cases k : q <;> simp [h, k]
+
+theorem toNat_last (a : BitVec w) (W : Word w) : (a &&& BitVec.ofNat w (w - 1)).toNat = a.toNat % w := by
+  rw [BitVec.toNat_and, BitVec.toNat_ofNat, last_fits W]
+  obtain ⟨k, rfl⟩ := W.pow
+  exact Nat.and_two_pow_sub_one_eq_mod ..
+
+/-- A sum of words is cut at a multiple of the width. -/
+theorem count_cut (W : Word w) (n : Nat) : n % 2 ^ w % w = n % w := by
+  obtain ⟨k, e⟩ := W.pow
+  refine Nat.mod_mod_of_dvd _ ?_
+  have : k < w := by rw [e]; exact Nat.lt_two_pow_self
+  conv => lhs; rw [e]
+  exact Nat.pow_dvd_pow 2 (by omega)
+
+theorem counts_fit (W : Word w) (a b : Nat) : (a % w + b % w) % 2 ^ w = a % w + b % w := by
+  have least := W.least
+  have := Nat.mod_lt a (show 0 < w by omega); have := Nat.mod_lt b (show 0 < w by omega)
+  have : 2 * w < 2 ^ w := by
+    obtain ⟨k, rfl⟩ : ∃ k, w = k + 4 := ⟨w - 4, by omega⟩
+    have := @width_fits k; rw [Nat.pow_add]; omega
+  exact Nat.mod_eq_of_lt (by omega)
+
+/-- The sum of two counts that fits is the count of the sum. -/
+theorem sum_count {a b : Nat} (h : a % w + b % w < w) : (a + b) % w = a % w + b % w := by
+  rw [Nat.add_mod, Nat.mod_eq_of_lt h]
+
+theorem lt_width (a : BitVec w) : (a < BitVec.ofNat w w) = (a.toNat < w) := by
+  rw [BitVec.lt_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt width_fits]
+theorem width_le (a : BitVec w) : (BitVec.ofNat w w ≤ a) = (w ≤ a.toNat) := by
+  rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt width_fits]
+theorem last_le (W : Word w) (a b : BitVec w) :
+    (a &&& BitVec.ofNat w (w - 1) ≤ b &&& BitVec.ofNat w (w - 1)) = (a.toNat % w ≤ b.toNat % w) := by
+  rw [BitVec.le_def, toNat_last a W, toNat_last b W]
+theorem asr_over (x : BitVec w) (W : Word w) {n : Nat} (h : w ≤ n) :
+    x.sshiftRight n = if x.msb then BitVec.allOnes w else 0#w := asr_all x W (by omega)
+
+/-! ### Comparisons of sums, all said as: does the sum fit? -/
+
+theorem add_lt (x y : BitVec w) : (x + y < x) = (2 ^ w ≤ x.toNat + y.toNat) := by
+  have := x.isLt; have := y.isLt
+  rw [BitVec.lt_def, BitVec.toNat_add, eq_iff_iff]
+  by_cases h : x.toNat + y.toNat < 2 ^ w
+  · rw [Nat.mod_eq_of_lt h]; omega
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]; omega
+theorem add_lt' (x y : BitVec w) : (y + x < x) = (2 ^ w ≤ x.toNat + y.toNat) := by rw [BitVec.add_comm, add_lt]
+theorem le_add (x y : BitVec w) : (x ≤ x + y) = (x.toNat + y.toNat < 2 ^ w) := by
+  rw [← BitVec.not_lt, add_lt, Nat.not_le]
+theorem not_lt (x y : BitVec w) : (~~~y < x) = (2 ^ w ≤ x.toNat + y.toNat) := by
+  have := x.isLt; have := y.isLt
+  rw [BitVec.lt_def, BitVec.toNat_not, eq_iff_iff]; omega
+theorem le_not (x y : BitVec w) : (x ≤ ~~~y) = (x.toNat + y.toNat < 2 ^ w) := by
+  rw [← BitVec.not_lt, not_lt, Nat.not_le]
+theorem ne_zero_pos {y : BitVec w} (h : ¬ y = 0#w) : 0 < y.toNat := by
+  have : y.toNat ≠ 0 := fun z => h (BitVec.eq_of_toNat_eq (by simpa using z))
+  omega
+theorem lt_add (x : BitVec w) {y : BitVec w} (h : ¬ y = 0#w) : (x < x + y) = (x.toNat + y.toNat < 2 ^ w) := by
+  have := ne_zero_pos h; have := x.isLt; have := y.isLt
+  rw [BitVec.lt_def, BitVec.toNat_add, eq_iff_iff]
+  by_cases h : x.toNat + y.toNat < 2 ^ w
+  · rw [Nat.mod_eq_of_lt h]; omega
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]; omega
+theorem add_le (x : BitVec w) {y : BitVec w} (h : ¬ y = 0#w) : (x + y ≤ x) = (2 ^ w ≤ x.toNat + y.toNat) := by
+  rw [← BitVec.not_lt, lt_add x h, Nat.not_lt]
+theorem ones_sub (x : BitVec w) : BitVec.allOnes w - x = ~~~x := by
+  apply BitVec.eq_of_toNat_eq
+  have := x.isLt
+  rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def, BitVec.toNat_allOnes]; omega), BitVec.toNat_not, BitVec.toNat_allOnes]
+theorem lt_sub (x y : BitVec w) : (x < x - y) = (x < y) := by
+  have := x.isLt; have := y.isLt
+  rw [BitVec.lt_def, BitVec.lt_def, BitVec.toNat_sub, eq_iff_iff]
+  by_cases h : x.toNat < y.toNat
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]; omega
+theorem sub_le (x y : BitVec w) : (x - y ≤ x) = (y ≤ x) := by
+  rw [← BitVec.not_lt, lt_sub, BitVec.not_lt]
+
+/-! ### Comparisons of quotients and of high halves -/
+
+theorem div_zero {x y : BitVec w} (h : ¬ y = 0#w) : (x / y = 0#w) = (x < y) := by
+  have := ne_zero_pos h
+  rw [← BitVec.toNat_inj, BitVec.toNat_udiv, BitVec.lt_def, eq_iff_iff]
+  simp [Nat.div_eq_zero_iff]; omega
+
+theorem umulh_eq_zero (x y : BitVec w) :
+    (((x.setWidth (2 * w) * y.setWidth (2 * w)) >>> w).setWidth w = 0#w) = (x.toNat * y.toNat < 2 ^ w) := by
+  have wide : 2 ^ (2 * w) = 2 ^ w * 2 ^ w := by rw [← Nat.pow_add]; congr 1; omega
+  have pos := Nat.two_pow_pos w
+  have product : x.toNat * y.toNat < 2 ^ w * 2 ^ w := Nat.mul_lt_mul'' x.isLt y.isLt
+  have fits : ∀ z : BitVec w, z.toNat % 2 ^ (2 * w) = z.toNat := fun z =>
+    Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le z.isLt (Nat.pow_le_pow_right (by omega) (by omega)))
+  rw [← BitVec.toNat_inj, eq_iff_iff]
+  simp only [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, BitVec.toNat_mul, fits, BitVec.toNat_ofNat, Nat.zero_mod,
+    Nat.shiftRight_eq_div_pow]
+  rw [wide, Nat.mod_eq_of_lt product, Nat.mod_eq_of_lt (Nat.div_lt_of_lt_mul product), Nat.div_eq_zero_iff]
+  omega
+
+theorem le_ones_div (x : BitVec w) {y : BitVec w} (h : ¬ y = 0#w) :
+    (x ≤ BitVec.allOnes w / y) = (x.toNat * y.toNat < 2 ^ w) := by
+  have := ne_zero_pos h; have pos := Nat.two_pow_pos w
+  rw [BitVec.le_def, BitVec.toNat_udiv, BitVec.toNat_allOnes, Nat.le_div_iff_mul_le this, eq_iff_iff]; omega
+theorem ones_div_lt (x : BitVec w) {y : BitVec w} (h : ¬ y = 0#w) :
+    (BitVec.allOnes w / y < x) = (2 ^ w ≤ x.toNat * y.toNat) := by
+  rw [← BitVec.not_le, le_ones_div x h, Nat.not_lt]
+
+/-! ### Comparisons of shifts -/
+
+/-- The bits that a shift there and back keeps were not cut. -/
+theorem shl_exact {b : BitVec w} {n : Nat} (h : b <<< n >>> n = b) : (b <<< n).toNat = b.toNat * 2 ^ n := by
+  have h := congrArg BitVec.toNat h
+  simp only [BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow] at h ⊢
+  refine Nat.le_antisymm (Nat.mod_le ..) ?_
+  calc b.toNat * 2 ^ n = b.toNat * 2 ^ n % 2 ^ w / 2 ^ n * 2 ^ n := by rw [h]
+    _ ≤ _ := Nat.div_mul_le_self ..
+
+theorem lsr_lt (x : BitVec w) {b : BitVec w} {n : Nat} (h : b <<< n >>> n = b) : (x >>> n < b) = (x < b <<< n) := by
+  rw [BitVec.lt_def, BitVec.lt_def, shl_exact h, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+    Nat.div_lt_iff_lt_mul (Nat.two_pow_pos n)]
+
+theorem lsr_zero (x : BitVec w) (W : Word w) {n : Nat} (h : n < w) : (x >>> n = 0#w) = (x < 1#w <<< n) := by
+  have := W.least
+  have small : 1 % 2 ^ w = 1 := Nat.mod_eq_of_lt (Nat.one_lt_two_pow (by omega))
+  have fits : 2 ^ n < 2 ^ w := Nat.pow_lt_pow_right (by decide) h
+  rw [← BitVec.toNat_inj, BitVec.lt_def, eq_iff_iff]
+  simp only [BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow, small,
+    Nat.shiftLeft_eq, Nat.one_mul, Nat.zero_mod, Nat.mod_eq_of_lt fits]
+  exact Nat.div_eq_zero_iff_lt (Nat.two_pow_pos n)
+
+/-- The same with a sign. -/
+theorem shl_exact_int {b : BitVec w} {n : Nat} (low : n < w) (h : (b <<< n).sshiftRight n = b) :
+    (b <<< n).toInt = b.toInt * 2 ^ n := by
+  have h := congrArg BitVec.toInt h
+  rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow] at h
+  have whole : ((2 ^ n : Nat) : Int) ∣ (b <<< n).toInt := by
+    have cut : (2 ^ n : Nat) ∣ (2 ^ w : Nat) := Nat.pow_dvd_pow 2 (by omega)
+    have nat : (2 ^ n : Nat) ∣ (b <<< n).toNat := by
+      rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+      exact (Nat.dvd_mod_iff cut).2 (Nat.dvd_mul_left ..)
+    rw [BitVec.toInt_eq_toNat_cond]
+    split
+    · exact Int.ofNat_dvd.2 nat
+    · exact Int.dvd_sub (Int.ofNat_dvd.2 nat) (Int.ofNat_dvd.2 cut)
+  have := Int.ediv_mul_cancel whole
+  rw [h] at this
+  simpa using this.symm
+
+theorem asr_lt (x : BitVec w) {b : BitVec w} {n : Nat} (low : n < w) (h : (b <<< n).sshiftRight n = b) :
+    (x.sshiftRight n).slt b = x.slt (b <<< n) := by
+  have pos : (0 : Int) < 2 ^ n := by exact_mod_cast Nat.two_pow_pos n
+  rw [BitVec.slt_eq_decide, BitVec.slt_eq_decide, shl_exact_int low h, BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow]
+  simpa using Int.ediv_lt_iff_lt_mul pos
+
+/-! ### Bits -/
+
+theorem ones_bits (n : Nat) : (BitVec.allOnes w >>> n).toNat = 2 ^ (w - n) - 1 := by
+  rw [BitVec.toNat_ushiftRight, BitVec.toNat_allOnes, Nat.shiftRight_eq_div_pow]
+  have pos := Nat.two_pow_pos n
+  by_cases h : n ≤ w
+  · have e : 2 ^ w = 2 ^ (w - n) * 2 ^ n := by rw [← Nat.pow_add]; congr 1; omega
+    have one := Nat.two_pow_pos (w - n)
+    rw [e]
+    refine Nat.div_eq_of_lt_le ?_ ?_
+    · rw [Nat.sub_mul]; omega
+    · rw [Nat.sub_add_cancel one]
+      have := Nat.mul_pos one pos
+      omega
+  · rw [show w - n = 0 by omega, Nat.div_eq_of_lt]
+    have := Nat.pow_lt_pow_right (a := 2) (by omega) (show w < n by omega)
+    have := Nat.two_pow_pos w
+    omega
+
+/-- A number below 2^(w-n) has no bit from there on. -/
+theorem no_high {b : BitVec w} {n i : Nat} (h : b ≤ BitVec.allOnes w >>> n) (high : w - n ≤ i) : b.getLsbD i = false := by
+  rw [BitVec.le_def, ones_bits] at h
+  have := Nat.two_pow_pos (w - n)
+  exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by omega) high))
+
+/-- Shifts there and back that a mask follows. -/
+theorem lsr_and_shl (x b : BitVec w) (n : Nat) : (x <<< n &&& b) >>> n = x &&& b >>> n := by
+  ext i hi
+  simp only [BitVec.getElem_ushiftRight, BitVec.getElem_and, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft]
+  by_cases top : n + i < w
+  · simp [top, show ¬ n + i < n by omega, BitVec.getLsbD_eq_getElem hi]
+  · simp [BitVec.getLsbD_of_ge b (n + i) (by omega)]
+
+theorem asr_shl_and (x : BitVec w) {b : BitVec w} {n : Nat} (h : b ≤ BitVec.allOnes w >>> n) :
+    (x <<< n).sshiftRight n &&& b = x &&& b := by
+  ext i hi
+  rw [BitVec.getElem_and, BitVec.getElem_and, BitVec.getElem_sshiftRight]
+  by_cases top : n + i < w
+  · simp [top, show ¬ n + i < n by omega]
+  · have := no_high h (show w - n ≤ i by omega)
+    rw [BitVec.getLsbD_eq_getElem hi] at this
+    simp [this]
+
+theorem shl_asr_shl (x : BitVec w) {n m : Nat} (h : n ≤ m) : (x <<< n).sshiftRight n <<< m = x <<< m := by
+  ext i hi
+  rw [BitVec.getElem_shiftLeft, BitVec.getElem_shiftLeft]
+  by_cases low : i < m
+  · simp [low]
+  · simp only [low, decide_false, Bool.not_false, Bool.true_and]
+    simp [BitVec.getElem_sshiftRight, show n + (i - m) < w by omega, show ¬ n + (i - m) < n by omega]
+
+theorem shl_asr (x : BitVec w) (n : Nat) : x.sshiftRight n <<< n = x &&& BitVec.allOnes w <<< n := by
+  ext i hi
+  rw [BitVec.getElem_shiftLeft, BitVec.getElem_and, BitVec.getElem_shiftLeft]
+  by_cases low : i < n
+  · simp [low]
+  · simp [low, BitVec.getElem_sshiftRight, show n + (i - n) = i by omega, hi]
+
+theorem and_and_not (x a : BitVec w) : x &&& a &&& ~~~a = 0#w := by
+  ext i hi; simp
+
+theorem lsr_keeps (x : BitVec w) {b : BitVec w} {n : Nat} (h : b &&& BitVec.allOnes w >>> n = BitVec.allOnes w >>> n) :
+    x >>> n &&& b = x >>> n := by
+  have : x >>> n = x >>> n &&& BitVec.allOnes w >>> n := by rw [← BitVec.ushiftRight_and_distrib, BitVec.and_allOnes]
+  rw [this, BitVec.and_assoc, BitVec.and_comm _ b, h]
+theorem shl_keeps (x : BitVec w) {b : BitVec w} {n : Nat} (h : b &&& BitVec.allOnes w <<< n = BitVec.allOnes w <<< n) :
+    x <<< n &&& b = x <<< n := by
+  have : x <<< n = x <<< n &&& BitVec.allOnes w <<< n := by rw [← BitVec.shiftLeft_and_distrib, BitVec.and_allOnes]
+  rw [this, BitVec.and_assoc, BitVec.and_comm _ b, h]
+theorem shl_clears (x : BitVec w) {b : BitVec w} {n : Nat} (h : b &&& BitVec.allOnes w <<< n = 0#w) :
+    x <<< n &&& b = 0#w := by
+  have : x <<< n = x <<< n &&& BitVec.allOnes w <<< n := by rw [← BitVec.shiftLeft_and_distrib, BitVec.and_allOnes]
+  rw [this, BitVec.and_assoc, BitVec.and_comm _ b, h, BitVec.and_zero]
+
+theorem or_and_apart (x : BitVec w) {a b : BitVec w} (h : a &&& b = 0#w) : (x ||| a) &&& b = x &&& b := by
+  have : (x ||| a) &&& b = (x &&& b) ||| (a &&& b) := by
+    ext i hi; simp; cases x[i] <;> cases a[i] <;> cases b[i] <;> rfl
+  rw [this, h, BitVec.or_zero]
+theorem xor_and_apart (x : BitVec w) {a b : BitVec w} (h : a &&& b = 0#w) : (x ^^^ a) &&& b = x &&& b := by
+  have : (x ^^^ a) &&& b = (x &&& b) ^^^ (a &&& b) := by
+    ext i hi; simp; cases x[i] <;> cases a[i] <;> cases b[i] <;> rfl
+  rw [this, h, BitVec.xor_zero]
+/-- Where no bit is in both, nothing is carried. -/
+theorem or_apart (x : BitVec w) {a b : BitVec w} (h : a &&& b = 0#w) : x &&& a ||| b = (x &&& a) + b := by
+  rw [BitVec.add_eq_or_of_and_eq_zero]
+  rw [BitVec.and_assoc, h, BitVec.and_zero]
+theorem and_or_whole (x : BitVec w) {a b : BitVec w} (h : a ||| b = BitVec.allOnes w) : x &&& a ||| b = x ||| b := by
+  ext i hi
+  have := congrArg (·.getLsbD i) h
+  simp [hi] at this ⊢
+  cases x[i] <;> simp_all
 
 /-! ### Guards -/
 
@@ -294,6 +551,8 @@ macro "rule" : tactic => `(tactic| (
   have one := one_ne W; have ones := ones_ne W; have top := ones_msb W
   have g := Guard.says_of_holds W g
   simp only [Guard.says] at g
+  try simp only [Term.eval, Leaf.eval, Op.eval, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some, Option.getD_some, ne_eq,
+    flag_and, flag_holds W, Decidable.not_not] at g
   -- The counts of the guard are below the width.
   try have a_lt : A.toNat < w := by omega
   try have b_lt : B.toNat < w := by omega
@@ -301,8 +560,16 @@ macro "rule" : tactic => `(tactic| (
     BitVec.ushiftRight_eq', BitVec.sshiftRight', toNat_count, bind, pure,
     Option.bind_some, Option.bind_eq_some_iff, Option.ite_none_left_eq_some, Option.ite_none_right_eq_some,
     Option.some.injEq] at h ⊢
+  -- What the left side needs to have a value, such as a divisor that is not 0.
+  try simp only [and_assoc, exists_and_left, exists_eq_left'] at h
+  try obtain ⟨_, h⟩ := h
   try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
-    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le,
+    toNat_last _ W, count_cut W, counts_fit W, sum_count, lt_width, width_le, last_le W, asr_over _ W,
+    add_lt, add_lt', le_add, not_lt, le_not, lt_add, add_le, ones_sub, lt_sub, sub_le,
+    div_zero, umulh_eq_zero, le_ones_div, ones_div_lt, lsr_lt, lsr_zero _ W, asr_lt,
+    lsr_and_shl, asr_shl_and, shl_asr_shl, shl_asr, and_and_not, lsr_keeps, shl_keeps, shl_clears,
+    or_and_apart, xor_and_apart, and_or_whole,
+    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le, not_lt_and,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]
   try grind))
