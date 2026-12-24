@@ -88,7 +88,7 @@ test "rust.check a package for another system has the macros of this one and not
         .{ "app", "[dependencies]\nmade={path='../made'}\nboth={path='../both'}\n", "use made::{Give, at}; use both::THERE; struct Give;" },
         // The library of its dependency writes one of its macros.
         .{ "made", "[lib]\nproc-macro=true\n[dependencies]\nboth={path='../both'}\n", "use both::HERE; both::made!(at); #[proc_macro_derive(Give, attributes(give))] pub fn give(i: u8) -> u8 { i }" },
-        .{ "both", "", "#[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro] pub fn $n(i: u8) -> u8 { i } } } #[cfg(target_os = \"macos\")] pub const HERE: u8 = 1; #[cfg(target_os = \"linux\")] pub const THERE: u8 = 1;" },
+        .{ "both", "", "#[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro] pub fn $n(i: u8) -> u8 { i } } } #[cfg(target_os = \"macos\")] pub const HERE: u8 = 1; #[cfg(not(target_os = \"macos\"))] pub const THERE: u8 = 1;" },
     }) |crate| {
         try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ crate[0], "src" }));
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ crate[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='1.0.0'\nedition='2021'\n{s}", .{ crate[0], crate[1] }) });
