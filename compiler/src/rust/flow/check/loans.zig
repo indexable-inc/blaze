@@ -962,7 +962,7 @@ fn Analysis(comptime Q: type) type {
                 const k = w.ts.get(t);
                 if (k != .re_infer) return fold.mapChildren(w.ts, t, w);
                 const n = k.re_infer.id;
-                if (n == constrain.static) return .re_static;
+                std.debug.assert(n != constrain.static);
                 for (w.s.c.rigid.items, 0..) |r, i| {
                     if (r.subject != null or r.node != n and (!try w.s.leads(n, r.node) or !try w.s.leads(r.node, n))) continue;
                     const e = try w.s.outside(i) orelse continue;
