@@ -1,4 +1,4 @@
-//! Joined comparisons against the interpreter: `joined.zig`.
+//! Comparisons whose readers ask the flags, against the interpreter: `joined.zig`, and `share` in `selection.zig`.
 const std = @import("std");
 const ssa = @import("../../../ir/ssa/mod.zig");
 const aarch64 = @import("../../aarch64.zig");
@@ -61,7 +61,7 @@ fn count(image: *const aarch64.CompiledModule, k: usize) usize {
 }
 
 fn same(m: *const ssa.Module, run: Fn, k: u32, args: [4]u64) !void {
-    var vm = ssa.Interp.init(t.allocator, m, .{ .fuel = 200, .depth = 1 });
+    var vm = ssa.Interp.init(t.allocator, m, .{ .fuel = 1000, .depth = 4 });
     const want = try (try vm.call(k, &.{ .{ .word = args[0] }, .{ .word = args[1] }, .{ .word = args[2] }, .{ .word = args[3] } })).bits();
     const got = run(args[0], args[1], args[2], args[3]);
     if (want == got) return;
@@ -142,6 +142,112 @@ test "joined comparisons: random trees say what the interpreter says" {
             var args: [4]u64 = undefined;
             for (&args) |*v| v.* = edges[r.uintLessThan(usize, edges.len)];
             try same(&m, run, @intCast(k), args);
+        }
+    }
+}
+
+/// How many words of function `k` make a truth value out of flags: `cset`.
+fn values(image: *const aarch64.CompiledModule, k: usize) usize {
+    const from = image.fn_byte_offsets.items[k] / 4;
+    const to = if (k + 1 < image.fn_byte_offsets.items.len) image.fn_byte_offsets.items[k + 1] / 4 else image.code_words;
+    var n: usize = 0;
+    for (image.words.items[from..to]) |w| n += @intFromBool(w & 0xFFFF_0FE0 == 0x9A9F_07E0);
+    return n;
+}
+
+test "shared comparisons: several selects and a branch ask one compare, whatever stands between them" {
+    const Between = enum { nothing, sum, comparison, borrow, call };
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for (std.enums.values(Between)) |between| for (compares) |op| for ([_]bool{ false, true }) |branches| for ([_]bool{ false, true }) |constant| {
+        var b = try start();
+        defer b.deinit();
+        const p = [4]u32{ try b.param(0), try b.param(1), try b.param(2), try b.param(3) };
+        const c = try b.cmp(op, p[0], if (constant) try b.constU64(7) else p[1]);
+        const one = try b.select(.u64, c, p[2], p[3]);
+        const mixed = switch (between) {
+            .nothing => one,
+            .sum => try b.add(one, try b.bitXor(p[2], p[1])),
+            .comparison => try b.select(.u64, try b.cmp(.cmp_ult, p[2], p[3]), one, p[0]),
+            .borrow => try b.add(one, try b.subsB(p[2], p[3])),
+            .call => try b.call(0, .u64, &.{ p[0], one, p[2], p[3] }),
+        };
+        const two = try b.select(.u64, c, mixed, p[1]);
+        const three = try b.select(.u64, c, p[3], try b.add(two, one));
+        const sum = try b.bitXor(try b.add(one, two), three);
+        if (branches) {
+            const yes = try b.createBlock();
+            const no = try b.createBlock();
+            try b.branch(c, yes, no);
+            for ([_]u32{ yes, no }, [_]u64{ 1, 2 }) |block, k| {
+                b.switchToBlock(block);
+                try b.sealBlock(block);
+                try b.ret(try b.add(sum, try b.constU64(k)));
+            }
+        } else try b.ret(sum);
+        // The first function calls nobody, so the others can call it.
+        try add(&m, &b);
+    };
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    const each = m.functions.items.len / std.enums.values(Between).len;
+    // A call takes the operands away, and only then a register holds the answer.
+    for (0..each * @backingInt(Between.borrow)) |k| try t.expectEqual(0, values(&image, k));
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    for (0..m.functions.items.len) |k| {
+        const run = try arena.getFn(Fn, @intCast(k));
+        for (sides) |l| for (sides) |r| try same(&m, run, @intCast(k), .{ l[0], l[1], r[0], r[1] });
+    }
+}
+
+test "shared comparisons: random straight code with many readers of few conditions" {
+    var prng = std.Random.DefaultPrng.init(0x666c6167);
+    const r = prng.random();
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for (0..1500) |_| {
+        var b = try start();
+        defer b.deinit();
+        var words: [48]u32 = undefined;
+        for (words[0..4], 0..) |*w, k| w.* = try b.param(@intCast(k));
+        var n: usize = 4;
+        var asked: [4]u32 = undefined;
+        for (&asked) |*c| c.* = try b.cmp(compares[r.uintLessThan(usize, compares.len)], words[r.uintLessThan(usize, 4)], words[r.uintLessThan(usize, 4)]);
+        while (n < 4 + r.uintLessThan(usize, 40)) : (n += 1) {
+            const x = words[n - 1 - r.uintLessThan(usize, @min(n, 6))];
+            const y = words[r.uintLessThan(usize, n)];
+            const c = &asked[r.uintLessThan(usize, asked.len)];
+            words[n] = switch (r.uintLessThan(u8, 12)) {
+                0...6 => try b.select(.u64, c.*, x, y),
+                7 => try b.add(x, y),
+                8 => try b.shl(x, try b.constU64(1 + r.uintLessThan(u64, 60))),
+                9 => try b.subsB(x, y),
+                10 => try b.mul(x, y),
+                else => blk: {
+                    const d = try b.cmp(compares[r.uintLessThan(usize, compares.len)], x, y);
+                    c.* = if (r.boolean()) d else if (r.boolean()) try b.bitAnd(c.*, d) else try b.bitOr(c.*, d);
+                    break :blk x;
+                },
+            };
+        }
+        var sum = words[n - 1];
+        for (words[4..n]) |w| sum = try b.add(try b.mul(sum, try b.constU64(3)), w);
+        try b.ret(sum);
+        try add(&m, &b);
+    }
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    for (0..m.functions.items.len) |k| {
+        const run = try arena.getFn(Fn, @intCast(k));
+        for (0..60) |_| {
+            const l = sides[r.uintLessThan(usize, sides.len)];
+            const q = sides[r.uintLessThan(usize, sides.len)];
+            try same(&m, run, @intCast(k), .{ l[0], l[1], q[0], q[1] });
         }
     }
 }

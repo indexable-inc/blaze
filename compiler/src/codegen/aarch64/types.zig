@@ -42,6 +42,16 @@ pub const CodegenError = error{
     OutOfMemory,
 };
 
+/// Where a branch or a select finds what it asks.
+pub const Asked = union(enum) {
+    /// The truth value is in the place of its value.
+    value,
+    /// The comparison, or the tree of comparisons, is made here.
+    comparison: u32,
+    /// An earlier instruction left the flags.
+    flags: Cond,
+};
+
 // AArch64 condition codes
 pub const Cond = enum(u4) {
     eq = 0x0,

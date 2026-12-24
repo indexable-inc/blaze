@@ -282,13 +282,98 @@ fn joinConditions(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, sca
         }
     }
     if (!joined.possible(f, root)) return false;
-    const u = a.single_user[root];
-    const fused = a.use_count[root] == 1 and u > root and u < end and lhs[u] == root and
-        (ops[u] == .branch or ops[u] == .select) and lasts(m, f, a, nodes[0..n], u);
-    if (!fused and !lasts(m, f, a, nodes[0..n], root)) return false;
-    for (nodes[0..n]) |v| m.set(v, .{ .op = .folded });
-    if (fused) m.set(u, .{ .op = if (ops[u] == .branch) .cmp_branch else .cmp_select, .lhs = reg(root) }) else m.set(root, .{ .op = .cmp_value });
+    if (share(m, f, a, scalars, nodes[0..n], end)) return true;
+    if (!lasts(m, f, a, nodes[0..n], root)) return false;
+    for (nodes[1..n]) |v| m.set(v, .{ .op = .folded });
+    m.set(root, .{ .op = .cmp_value });
     return true;
+}
+
+/// How far a comparison looks for its readers, and how many it can have.
+const reader_distance = 256;
+const most_readers = 16;
+
+/// If only selects and branches of this block read `nodes[0]`, they ask the flags, and its truth value needs no register.
+/// The comparison is made at the first reader, and again at one before which the flags were lost. If its operands are gone
+/// by the first reader, it is made where it stands.
+fn share(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, nodes: []const u32, end: u32) bool {
+    const root = nodes[0];
+    const ops = f.insts.items(.op);
+    const uses = a.use_count[root];
+    if (uses == 0 or uses > most_readers) return false;
+    var readers: [most_readers]struct { row: u32, compares: bool } = undefined;
+    var n: usize = 0;
+    var made: usize = 0;
+    var early = false;
+    var kept = true;
+    var u = root;
+    while (n < uses) {
+        u += 1;
+        if (u >= end or u - root > reader_distance) return false;
+        if (!reads(f, scalars, u, root)) {
+            kept = kept and keepsFlags(m, f, scalars, u);
+            continue;
+        }
+        var compares = false;
+        if (!kept or n == 0) {
+            compares = lasts(m, f, a, nodes, u);
+            if (!compares and (!kept or !lasts(m, f, a, nodes, root))) return false;
+            early = early or !compares;
+            made += 1;
+        }
+        readers[n] = .{ .row = u, .compares = compares };
+        n += 1;
+        kept = true;
+    }
+    // Asking a register costs one compare too, so another comparison may not be more than that.
+    if (made > 1 and !(nodes.len == 1 and oneWord(f, a, root))) return false;
+    for (nodes) |v| m.set(v, .{ .op = .folded });
+    if (early) m.set(root, .{ .op = .cmp_flags });
+    for (readers[0..n]) |r| m.set(r.row, .{
+        .op = if (ops[r.row] == .branch) (if (r.compares) .cmp_branch else .flag_branch) else if (r.compares) .cmp_select else .flag_select,
+        .lhs = reg(root),
+    });
+    return true;
+}
+
+/// Whether `u` takes `v` as its condition and as nothing else.
+fn reads(f: *const Function, scalars: []const Scalar, u: u32, v: u32) bool {
+    const x = f.insts.get(u);
+    if (x.lhs != v or (scalars.len != 0 and scalars[u] != .ordinary)) return false;
+    return x.op == .branch or (x.op == .select and x.rhs != v and x.aux != v);
+}
+
+/// Whether the comparison `v` is a single instruction where its operands are.
+fn oneWord(f: *const Function, a: regalloc.Allocation, v: u32) bool {
+    var constants: usize = 0;
+    for ([_]u32{ f.insts.items(.lhs)[v], f.insts.items(.rhs)[v] }) |x| switch (a.locs[x].tag) {
+        .reg => {},
+        .remat => {
+            if (f.constValueAt(x) > @import("arithmetic.zig").compare_limit) return false;
+            constants += 1;
+        },
+        else => return false,
+    };
+    return constants < 2;
+}
+
+/// Whether the flags are after row `i` what they were before it. A select or a branch that asks is not in question here.
+pub fn keepsFlags(m: *const mir.MFunc, f: *const Function, scalars: []const Scalar, i: u32) bool {
+    if (scalars.len != 0) switch (scalars[i]) {
+        .ordinary => {},
+        .dead => return true,
+        else => return false,
+    };
+    return switch (m.op(i)) {
+        .folded, .add, .sub, .and_, .orr, .eor, .ubfx, .extr, .ldr_index, .str_index, .fp => true,
+        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_adc, .subs_sbc => false,
+        .expand => switch (f.insts.items(.op)[i]) {
+            .nop, .const_u64, .stack_alloc, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .copy, .reinterpret => true,
+            .add, .sub, .mul, .umulh, .smulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => true,
+            .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => true,
+            else => false,
+        },
+    };
 }
 
 /// Whether both sides of every comparison among `nodes` are still there at `u`.
@@ -453,9 +538,10 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 continue;
             },
             .expand => {},
-            .folded, .cmp_branch, .cmp_select, .cmp_value, .ldr_index, .str_index, .ubfx, .extr, .adds_adc, .subs_sbc => continue,
+            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .extr, .adds_adc, .subs_sbc => continue,
         }
         if (joinConditions(m, f, a, scalars, first, i, end)) continue;
+        if (joined.isComparison(ops[i]) and share(m, f, a, scalars, &.{i}, end)) continue;
         if (extract(f, a, i, end)) |x| {
             m.set(i, .{ .op = .extr, .lhs = reg(x.hi), .rhs = reg(x.lo), .result = reg(x.last), .shift = .{ .amount = x.amount } });
             i = x.last;

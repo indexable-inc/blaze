@@ -162,7 +162,8 @@ pub fn integerFlags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), fu
     return cond;
 }
 
-pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!void {
+/// The truth value of `i` in its place. Natively the flags say it too, under the condition that comes back.
+pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!Cond {
     const dst = locs[i];
     const rd = dstRegOr(dst, SCR0);
     const cond = try flags(allocator, code, func, mode, locs, i);
@@ -175,6 +176,7 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
         try code.append(allocator, enc.cset(rd, cond));
     }
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+    return cond;
 }
 
 const mir = @import("../mfunc.zig");
@@ -309,7 +311,9 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     }
 }
 
-pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, cpu: types.CpuFeatures, locs: []const Loc, i: u32, fused: ?u32, byte_only: bool) CodegenError!void {
+/// `extrema`: the least and the greatest are one instruction. Returns the condition under which the flags say afterwards
+/// what this asked. Null: they do not.
+pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, extrema: bool, locs: []const Loc, i: u32, asked: types.Asked, byte_only: bool) CodegenError!?Cond {
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
@@ -317,10 +321,14 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     const rd = dstRegOr(dst, SCR0);
     const t = locs[rhss[i]];
     const f = locs[auxs[i]];
-    const fused_cond: ?Cond = if (fused) |cmp| blk: {
-        if (cpu.cssc and try extremum(allocator, code, func, locs, i, cmp)) return;
+    if (extrema and asked == .comparison and try extremum(allocator, code, func, locs, i, asked.comparison)) return null;
+    const held: ?Cond = switch (asked) {
+        .value => null,
+        .comparison => |cmp| try flags(allocator, code, func, mode, locs, cmp),
+        .flags => |cond| cond,
+    };
+    if (held) |cond| {
         std.debug.assert(mode == .native);
-        const cond = try flags(allocator, code, func, mode, locs, cmp);
         if (t.tag == .remat and f.tag == .remat) {
             const tv = func.constValueAt(t.val);
             const fv = func.constValueAt(f.val);
@@ -330,16 +338,15 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
                 const cc = if (tv == 0) cond.invert() else cond;
                 try code.append(allocator, if (mask) enc.csetm(rd, cc) else enc.cset(rd, cc));
                 if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
-                return;
+                return cond;
             }
         }
-        break :blk cond;
-    } else null;
+    }
     // Reloads preserve NZCV but can use SCR2 for addresses, so load
     // the unfused condition into SCR2 only after both arms are ready.
     const rt = try emit.emitLoadFromLocZero(allocator, code, func, mode, t, SCR0);
     const rf = try emit.emitLoadFromLocZero(allocator, code, func, mode, f, SCR1);
-    if (fused_cond) |cond| {
+    if (held) |cond| {
         try code.append(allocator, enc.csel(rd, rt, rf, cond));
     } else {
         const rc = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
@@ -354,6 +361,7 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
         }
     }
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+    return held orelse if (mode == .native) .ne else null;
 }
 
 pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, inst: mir.Inst, i: u32) CodegenError!void {

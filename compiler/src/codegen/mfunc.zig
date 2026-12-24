@@ -23,6 +23,9 @@ pub const Op = enum(u8) {
     cmp_branch,
     cmp_select,
     cmp_value, // joined comparisons whose truth value is the result
+    cmp_flags, // no result but the flags, which every reader still finds
+    flag_branch, // asks the flags that an earlier row left
+    flag_select,
     ldr_index,
     str_index,
     add,

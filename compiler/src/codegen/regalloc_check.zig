@@ -57,7 +57,8 @@ pub const Step = struct {
 };
 
 /// `own` is the one constant that the code of `inst` brings along and that no operand of it holds.
-pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE, own: ?u64 = null };
+/// `flags`: it asks the flags for its condition, not the place of it.
+pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE, own: ?u64 = null, flags: bool = false };
 pub const Jump = struct { pos: u32, target: u32 };
 pub const Patch = struct { pos: u32, rd: u8 = NO, value: u32 };
 pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{}, thread_addr: []const Patch = &.{} };
@@ -352,6 +353,9 @@ pub fn For(comptime Isa: type) type {
         stored: usize = 0,
         halves: u4 = 0,
         own_consts: bool = false,
+        from_flags: bool = false,
+        /// What the condition of the last member depends on.
+        asked: u28 = 0,
         own: ?u64 = null,
         returned: bool = false,
         /// The bound that a byte fill reads although it is no operand.
@@ -679,7 +683,7 @@ pub fn For(comptime Isa: type) type {
         fn operand(c: *Self, v: u32) Error!u28 {
             if (v >= c.ops.len) return c.fail(.unsupported, NONE, v, .junk);
             if (v >= c.first and v < c.last) return c.group_deps[v];
-            if (c.deferred[v]) {
+            if (c.deferred[v] and !(c.from_flags and v == c.lhs[c.last - 1])) {
                 const l = try c.operand(c.lhs[v]);
                 const r = switch (c.ops[v].operands()) {
                     .lhs => 0,
@@ -747,6 +751,7 @@ pub fn For(comptime Isa: type) type {
                 return;
             }
             const l = try c.operand(c.lhs[i]);
+            c.asked = l;
             const r: u28 = if (op.operands() == .lhs) 0 else try c.operand(c.rhs[i]);
             const x: u28 = if (op.operands() == .triple) try c.operand(c.aux[i]) else 0;
             c.group_deps[i] = l | r | x;
@@ -1413,6 +1418,7 @@ pub fn For(comptime Isa: type) type {
                 const last = if (more) c.in.marks[mark.*].inst else blk.inst_end;
                 const until = if (more) c.in.marks[mark.*].pos else stop;
                 c.own = m.own;
+                c.from_flags = m.flags;
                 try c.group(i, last, until, m.extra);
                 i = last;
             }
@@ -1557,6 +1563,7 @@ pub fn For(comptime Isa: type) type {
                 written |= @as(u28, 1) << @intCast(k);
             };
 
+            const compared = c.last == c.first + 1 and c.answers();
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
@@ -1565,12 +1572,29 @@ pub fn For(comptime Isa: type) type {
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
-                if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1) return c.fail(.result_not_in_home, loc, i, cell);
+                if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
                 if (op == .load64) loads += 1;
             }
             const plain = c.last != c.first + 1 or !c.ops[c.first].producesValue() or c.ops[c.first].operands() == .arguments or c.ops[c.first].isSideEffecting();
             if (plain and missing & ~written != 0 and c.n_stores == 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing & ~written)], .junk);
             if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) return c.fail(.operand_not_read, NONE, c.first, .junk);
+        }
+
+        /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on they are
+        /// a place of that value.
+        fn answers(c: *Self) bool {
+            const i = c.first;
+            const v = switch (c.ops[i]) {
+                .select => c.lhs[i],
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .bit_and, .bit_or => i,
+                else => return false,
+            };
+            const cell = c.s.regs[FLAGS];
+            if (cell.tag != .temp or cell.val < c.begin * 2) return false;
+            const asks = (if (v == i) c.group_deps[i] else c.asked) & ~c.const_leaves;
+            if (cell.deps & ~c.const_leaves != asks) return false;
+            c.s.regs[FLAGS] = id(v);
+            return true;
         }
 
         /// Whether a vector operation of the group writes slot `v`. Its register may be that of an operand.
