@@ -75,3 +75,39 @@ fn a_long_match_can_overlap_itself() {
     assert_eq!(out.len(), 100000);
     assert!(out.iter().all(|&v| v == b'A'));
 }
+
+#[test]
+fn tree_selection_checks_every_context_in_each_block() {
+    assert!(matches!(Selection::new(&[0, 0, 0, 0], 2, 1), Selection::Single));
+    assert!(matches!(Selection::new(&[0, 0, 1, 1], 2, 2), Selection::Block));
+    assert!(matches!(Selection::new(&[0, 0, 1, 0], 2, 2), Selection::Context(_)));
+    assert!(matches!(Selection::new(&[1, 1, 0, 0], 2, 2), Selection::Context(_)));
+}
+
+#[test]
+fn short_and_long_prefixes_consume_only_available_bits() {
+    // A single symbol consumes no bits, even at the end of an empty input.
+    let zero = Code::build(&[1]).unwrap();
+    let mut empty = Bits::new(&[]).unwrap();
+    assert_eq!(zero.read(mut empty), Ok(0));
+    assert_eq!(empty.take(0), Ok(0));
+    assert_eq!(empty.at, 0);
+    let code = Code::build(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 9]).unwrap();
+    let mut short = Bits::new(&[0]).unwrap();
+    assert_eq!(code.read(mut short), Ok(0));
+    assert_eq!(short.at, 1);
+    let mut long = Bits::new(&[255, 1]).unwrap();
+    assert_eq!(code.read(mut long), Ok(9));
+    assert_eq!(long.at, 9);
+    let mut truncated = Bits::new(&[255]).unwrap();
+    assert_eq!(code.read(mut truncated), Err(Error::Truncated));
+    assert_eq!(truncated.at, 0);
+}
+
+#[test]
+fn commands_cover_zero_extra_bits_and_the_largest_length_fields() {
+    let first = COMMANDS[0];
+    assert_eq!((first.insert, first.copy, first.insert_bits, first.copy_bits), (0, 2, 0, 0));
+    let last = COMMANDS[703];
+    assert_eq!((last.insert, last.copy, last.insert_bits, last.copy_bits), (22594, 2118, 24, 24));
+}
