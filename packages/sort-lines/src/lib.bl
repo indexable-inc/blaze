@@ -66,10 +66,7 @@ impl Sorter {
             while !run.fill(mut file, &self.order, self.last, limit)? {
                 let mut file = self.temporary(runs.len())?;
                 let mut out = pieces::Gather::new(&mut file);
-                run.give(&self.order, self.threads, self.unique, mut |line: &[u8]| {
-                    out.put(line)?;
-                    out.put(&[self.last])
-                })?;
+                run.give(&self.order, self.threads, self.unique, mut |line: &[u8]| out.put_ended(line, self.last))?;
                 out.finish()?;
                 file.rewind()?;
                 runs.push(move file);
@@ -149,10 +146,7 @@ impl Sorter {
                 }
                 let mut file = self.temporary(merged.len())?;
                 let mut out = pieces::Gather::new(&mut file);
-                merge::merge(self.streams(move group)?, &self.order, self.unique, mut |line: &[u8]| {
-                    out.put(line)?;
-                    out.put(&[self.last])
-                })?;
+                merge::merge(self.streams(move group)?, &self.order, self.unique, mut |line: &[u8]| out.put_ended(line, self.last))?;
                 out.finish()?;
                 file.rewind()?;
                 merged.push(move file);

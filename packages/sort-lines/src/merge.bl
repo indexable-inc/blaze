@@ -73,7 +73,7 @@ pub(crate) fn merge<S: Source>(move sources: Vec<S>, order: &Order, unique: bool
     let mut heads: Vec<(u64, usize)> = Vec::new();
     for (at, source) in sources.iter().enumerate() {
         if let Some(line) = source.line() {
-            heads.push((order.image(line), at));
+            heads.push((order.image(line).key, at));
         }
     }
     let before = |a: &(u64, usize), b: &(u64, usize), sources: &[S]| {
@@ -110,7 +110,7 @@ pub(crate) fn merge<S: Source>(move sources: Vec<S>, order: &Order, unique: bool
         }
         source.advance()?;
         match source.line() {
-            Some(line) => heads[0].0 = order.image(line),
+            Some(line) => heads[0].0 = order.image(line).key,
             None => {
                 heads.swap_remove(0);
             },

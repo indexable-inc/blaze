@@ -15,6 +15,8 @@ pub(crate) type Run(
     lines: Vec<Keyed<Span>>,
     /// Where the line begins whose end was not read yet.
     open: usize,
+    /// Lines whose keys are not exact: see [`Order::image`].
+    inexact: usize,
 )
 
 impl Run {
@@ -60,7 +62,13 @@ impl Run {
             let start = u32::try_from(self.open).map_err(long)?;
             let len = u32::try_from(line.len()).map_err(long)?;
             // Sorting by bytes makes keys of its own.
-            let key = if order.is_plain() { 0 } else { order.image(line) };
+            let key = if order.is_plain() {
+                0
+            } else {
+                let image = order.image(line);
+                self.inexact += usize::from(!image.exact);
+                image.key
+            };
             self.lines.push(Keyed { key, value: Span { start, len } });
             self.open = from + at + 1;
         }
@@ -71,6 +79,7 @@ impl Run {
     pub(crate) fn clear(mut self) {
         self.text.drain(..self.open);
         self.lines.clear();
+        self.inexact = 0;
         self.open = 0;
     }
 
@@ -94,6 +103,7 @@ impl Run {
     /// Sorts the lines on `threads` threads, each of which gives a list in order.
     pub(crate) fn sort(mut self, order: &Order, threads: usize) -> Result<Vec<Listed<'_>>> {
         let text = &self.text[..];
+        let known = usize::from(self.inexact == 0);
         let mut spare = Vec::new();
         spare.try_reserve_exact(self.lines.len()).map_err(Error::other)?;
         spare.extend_from_slice(&self.lines);
@@ -104,8 +114,8 @@ impl Run {
             let mut parts = parts;
             // This thread does the first part itself.
             let first = parts.next();
-            let others: Vec<_> = parts.map(|(lines, spare)| scope.spawn(move || sort_lines(text, mut lines, mut spare, order))).collect();
-            let first = first.map_or(Ok(()), |(lines, spare)| sort_lines(text, mut lines, mut spare, order));
+            let others: Vec<_> = parts.map(|(lines, spare)| scope.spawn(move || sort_lines(text, mut lines, mut spare, order, known))).collect();
+            let first = first.map_or(Ok(()), |(lines, spare)| sort_lines(text, mut lines, mut spare, order, known));
             others.into_iter().fold(first, |so_far, other| {
                 let other = other.join().unwrap_or_else(|panic| std::panic::resume_unwind(move panic));
                 so_far.and(other)
@@ -116,7 +126,8 @@ impl Run {
     }
 }
 
-fn sort_lines(text: &[u8], lines: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], order: &Order) -> core::result::Result<(), NoRoom> {
+/// `known`: lines with the same key are equal by so many of the keys of `order`.
+fn sort_lines(text: &[u8], lines: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], order: &Order, known: usize) -> core::result::Result<(), NoRoom> {
     if order.is_plain() {
         sort_spans(text, mut lines, mut spare)?;
         if order.reverse {
@@ -127,12 +138,21 @@ fn sort_lines(text: &[u8], lines: &mut [Keyed<Span>], spare: &mut [Keyed<Span>],
     }
     sort_keyed(mut lines, mut spare)?;
     for group in lines.chunk_by_mut(|a, b| a.key == b.key) {
-        if group.len() > 1 {
-            // A line that starts earlier came in earlier.
-            group.sort_unstable_by(|a, b| {
-                order.compare(a.value.of(text), b.value.of(text)).then(a.value.start.cmp(&b.value.start))
-            });
+        if group.len() == 1 {
+            continue;
         }
+        if order.is_plain_after(known) {
+            let room = group.len();
+            sort_spans(text, mut group, spare.get_mut(..room).unwrap_or_default())?;
+            if order.reverse {
+                group.reverse();
+            }
+            continue;
+        }
+        // A line that starts earlier came in earlier.
+        group.sort_unstable_by(|a, b| {
+            order.compare_after(known, a.value.of(text), b.value.of(text)).then(a.value.start.cmp(&b.value.start))
+        });
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! What to compare of two lines, and how.
 
-use crate::number::{self, Human, Number, blank, unblank};
+use crate::number::{self, Human, Image, Number, blank, unblank};
 use sort_records::head;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -84,7 +84,11 @@ impl Key {
     }
 
     /// The bytes of a line that it is about.
+    #[inline]
     pub fn part<'a>(self, line: &'a [u8], separator: Option<u8>) -> &'a [u8] {
+        if self.to.is_none() && self.from == Key::line().from {
+            return line;
+        }
         let start = self.from.find(line, separator, true);
         let end = match &self.to {
             None => line.len(),
@@ -111,8 +115,9 @@ impl Key {
     }
 
     /// A number whose order never contradicts that of [`Key::compare`].
-    fn image(self, part: &[u8]) -> u64 {
-        let image = match &self.kind {
+    fn image(self, part: &[u8]) -> Image {
+        let mut exact = false;
+        let key = match &self.kind {
             .Text if self.filter.is_none() => head(part),
             .Text => {
                 let mut first = [0; 8];
@@ -121,14 +126,24 @@ impl Key {
                 }
                 u64::from_be_bytes(first)
             },
-            .Numeric => number::numeric_image(part),
+            .Numeric => {
+                let image = number::numeric_image(part);
+                exact = image.exact;
+                image.key
+            },
             .Human => Human::read(part).image(),
-            .General => number::general_image(part),
-            .Month => number::month(part),
+            .General => {
+                exact = true;
+                number::general_image(part)
+            },
+            .Month => {
+                exact = true;
+                number::month(part)
+            },
             .Version => 0,
             .Random(state) => state.hash_one(self.filter.text(part)),
         };
-        if self.reverse { !image } else { image }
+        Image { key: if self.reverse { !key } else { key }, exact }
     }
 }
 
@@ -178,7 +193,12 @@ pub type Order(
 
 impl Order {
     pub fn compare(self, a: &[u8], b: &[u8]) -> Ordering {
-        for key in &self.keys {
+        self.compare_after(0, a, b)
+    }
+
+    /// Of lines that are equal by the first `keys` keys.
+    pub(crate) fn compare_after(self, keys: usize, a: &[u8], b: &[u8]) -> Ordering {
+        for key in self.keys.iter().skip(keys) {
             let order = key.compare(key.part(a, self.separator), key.part(b, self.separator));
             if order != .Equal {
                 return order;
@@ -188,6 +208,11 @@ impl Order {
             return .Equal;
         }
         if self.reverse { b.cmp(a) } else { a.cmp(b) }
+    }
+
+    /// Whether nothing but the bytes of lines orders those that are equal by the first `keys` keys.
+    pub(crate) fn is_plain_after(self, keys: usize) -> bool {
+        self.keys.len() <= keys && (self.last_resort || self.keys.is_empty())
     }
 
     /// Whether [`Order::compare`] finds them equal.
@@ -200,11 +225,12 @@ impl Order {
         self.keys.is_empty()
     }
 
-    /// A number whose order never contradicts that of [`Order::compare`].
-    pub fn image(self, line: &[u8]) -> u64 {
+    /// A number whose order never contradicts that of [`Order::compare`]. If it is exact, lines with the same one
+    /// are equal by the first key.
+    pub(crate) fn image(self, line: &[u8]) -> Image {
         match self.keys.first() {
             Some(key) => key.image(key.part(line, self.separator)),
-            None => if self.reverse { !head(line) } else { head(line) },
+            None => Image { key: if self.reverse { !head(line) } else { head(line) }, exact: false },
         }
     }
 }
