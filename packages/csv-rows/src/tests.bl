@@ -93,6 +93,7 @@ fn plain_and_general_scans_agree_at_every_boundary() {
         for width in 0..=65 {
             text.push_str(&"x".repeat(width));
             text.push('\n');
+            text.push_str("a,bb,ccc,dddd,eeeee\n,b,,d,\n");
             text.push_str(&char::from(dialect.delimiter).to_string().repeat(width));
             text.push_str("\n,é,\t\n");
         }
