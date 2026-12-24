@@ -21,8 +21,8 @@ pub enum DeflatePlant {
     DistanceOffByOne,
     /// The gzip reader takes any CRC-32 in a trailer.
     GzipCrcUnchecked,
-    /// The fast loop copies every match from one byte farther back than its distance says.
-    FastDistanceOffByOne,
+    /// The inflater copies every match from one byte farther back than its distance says.
+    MatchOffByOne,
 }
 
 impl Plants for DeflatePlant {}
