@@ -205,7 +205,9 @@ fn choose(a: Allocator, l: *Lent, often: []const u32, home: []const ssa.BlockId)
         defer first = end;
         const overlaps = (reach.slot == x.slot and x.offset < reach.end) or
             (end < uses.len and uses[end].slot == x.slot and uses[end].offset < x.offset + x.width);
-        reach = .{ .slot = x.slot, .end = @max(x.offset + x.width, if (reach.slot == x.slot) reach.end else 0) };
+        // The slot is written before the end is computed if both are in one literal.
+        const before = if (reach.slot == x.slot) reach.end else 0;
+        reach = .{ .slot = x.slot, .end = @max(x.offset + x.width, before) };
         if (overlaps or l.kept.isSet(x.slot)) continue;
         // A local that no call borrows is for `sroa` alone.
         const copies = cost.get(x.slot) orelse if (outlives) 0 else continue;
@@ -364,6 +366,9 @@ test "a field behind an exclusive input is read once and again where a call may 
         const rare = try b.createBlock();
         const exit = try b.createBlock();
         b.switchToBlock(entry);
+        // Its end is no end of the fields behind it.
+        const other = try b.stackAlloc(64, 8);
+        try b.store64(other, try b.constU64(0), 56);
         const cursor = try b.param(0);
         b.insts.items(.rhs)[cursor] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8, .bytes = if (case == .short) 16 else 24 });
         const bytes = try b.param(1);
@@ -374,7 +379,8 @@ test "a field behind an exclusive input is read once and again where a call may 
         try b.branch(try b.cmp(.cmp_ult, now, end), body, exit);
         b.switchToBlock(body);
         const byte = try b.load8(try b.add(bytes, now), 0);
-        try b.store64(cursor, try b.add(try b.load64(cursor, 16), try b.constU64(1)), 16);
+        const step = try b.load64(cursor, 8);
+        try b.store64(cursor, try b.add(try b.load64(cursor, 16), step), 16);
         try b.branch(byte, head, rare);
         b.switchToBlock(rare);
         _ = try b.call(0, .void, &.{if (case == .elsewhere) bytes else cursor});
@@ -396,7 +402,8 @@ test "a field behind an exclusive input is read once and again where a call may 
         try t.expect(try @import("sroa.zig").runSroa(a, &f));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        try t.expectEqual(@as(usize, 1) + @intFromBool(case == .writes), std.mem.countScalar(ssa.Op, ops, .load64));
+        // Two fields.
+        try t.expectEqual(2 * (@as(usize, 1) + @intFromBool(case == .writes)), std.mem.countScalar(ssa.Op, ops, .load64));
         // The caller finds it where it was.
         try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .store64));
     }
