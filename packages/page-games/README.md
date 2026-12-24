@@ -30,7 +30,9 @@ Pass `true` to press and `false` to release. Call `reset` with the game ID to st
 Call `clear_input` on blur to release the controls. When `lost` is true, use `record`
 to distinguish a new high score from a tie. The `best` score survives a restart.
 Drift reports hundredths of a second, showing elapsed time until a lap is complete and then the best lap.
-`lap_complete` tells the score panel when to make this change.
+`lap_complete` tells the score panel when to make this change. The best lap's
+[recording](/packages/replay/src/lib.bl) holds 1,024 samples at 20 Hz. The ghost
+disappears after the last available sample on a longer lap.
 
 To inspect the same frame from every tile without opening a browser, run these commands from the repository root.
 
