@@ -86,6 +86,35 @@ fn plop_warms_up_once_and_redrawing_the_same_instant_does_not_move_the_pile() {
 }
 
 #[test]
+fn plop_opens_with_the_same_merges_as_the_canvas_preview() {
+    // Count the falling pile plus the next ball, after the same 900 steps.
+    for (visit, count) in [(1798130134008u64, 10), (1798130134012, 8), (1798130134024, 8)] {
+        let mut games = gallery();
+        seed(mut games, visit);
+        let mut image = std::string::String::new();
+        draw(mut games,&mut image,0,3.0,390.0/450.0,true).unwrap();
+        assert_eq!(games.balls[1].len + 1, count, "visit {visit}");
+    }
+}
+
+#[test]
+fn a_preview_uses_one_random_stream_even_if_the_round_ends_during_warmup() {
+    // This visit loses the first round after 694 ticks. The canvas uses
+    // 102 draws in that round and another eight before its first paint.
+    let visit = 1798130134004u64;
+    for idle in [false, true] {
+        let mut games = gallery();
+        seed(mut games, visit);
+        if idle {
+            while !prepare(mut games,0,1.0) {}
+        }
+        let mut image = std::string::String::new();
+        draw(mut games,&mut image,0,3.0,1.0,true).unwrap();
+        assert_eq!(games.games[1][0].seed, rng::mix(visit ^ 1).wrapping_add(110));
+    }
+}
+
+#[test]
 fn plop_only_warns_when_a_settled_ball_stays_above_the_rim() {
     let mut games = gallery();
     let mut image = std::string::String::new();

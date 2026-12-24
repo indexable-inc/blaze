@@ -173,9 +173,11 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
     }
     for step in 0..steps {
         if first {
-            // Each preview and playable round has its own stream. Scrolling
-            // past one game must not change the opening of another.
-            s.seed = rng::mix(g.visit.wrapping_add(s.seed) ^ (2 * id as u64 + side as u64));
+            // A preview keeps drawing from the same stream across automatic
+            // restarts, even if a round ends before its first paint.
+            if !demo || s.over == 0.0 {
+                s.seed = rng::mix(g.visit.wrapping_add(s.seed) ^ (2 * id as u64 + side as u64));
+            }
             s.points = 0;
             s.record = false;
             s.over = 0.0;
