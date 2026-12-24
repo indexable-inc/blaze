@@ -57,10 +57,13 @@ that the loader looks for and the oldest version that is promised. Zig does the 
 - A library whose name or meaning changes between systems gets no row. It is compiled along or written in Blaze.
 - A program of ours that is confined needs the right to the device: `--grant audio`, with sound as an effect of its own.
 
-`--grant audio` is the right to *play*. No program has it without a word, and nothing of it records.
+`--grant audio` is the right to *play*. No program has it without a word, and none gets the microphone with it.
 
 - macOS: the two services `com.apple.audio.audiohald` and `com.apple.audio.AudioComponentRegistrar`. Without `device-microphone`
-  the system gives silence to a program that records.
+  the system gives silence to a program that records. The program is started as its own responsible program, so no right of
+  the terminal counts for it. It may ask you, under its own name, for the right to hear other programs, and has it only if you
+  say yes. macOS may remember the answer for the program's path, where a later build lies too. It may also ask anew for
+  folders such as Documents. A macOS that cannot start a program so refuses the grant (`GapAudioResponsibility`).
 - Linux: `/etc/alsa` and `/etc/asound.conf`, and in `/dev/snd` the control device and the playing devices of each card that is
   there at the start. The filter names each request: none that reads samples or changes a volume.
 - Not the socket of PulseAudio or PipeWire: such a server does more for its clients than play. So a program plays only

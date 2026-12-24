@@ -2601,6 +2601,38 @@ test "rust.check a test starts its package's programs, and they are as confined 
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
 }
 
+test "rust.check run makes a program responsible for itself with the grant of audio, and only then" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" { fn getpid() -> i32; fn responsibility_get_pid_responsible_for_pid(pid: i32) -> i32; }
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 {
+        \\    unsafe {
+        \\        let one = responsibility_get_pid_responsible_for_pid(getpid());
+        \\        if one <= 0 { 1 } else if one == getpid() { 42 } else { 41 }
+        \\    }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    // An own package, and one of others.
+    for ([_]bool{ false, true }) |restricted| for ([_]bool{ false, true }) |audio| {
+        const o: RunOptions = .{ .build = .{ .dir = root }, .restricted = restricted, .audio = audio };
+        try t.expectEqual(@as(u8, if (audio) 42 else 41), try run(t.io, o, &.{}, &out.writer));
+    };
+}
+
 test "rust.check run builds a program and confines it" {
     confined.supported() catch return error.SkipZigTest;
     // Its program knows POSIX only. rust/host/windows_acts.zig tries the same there.

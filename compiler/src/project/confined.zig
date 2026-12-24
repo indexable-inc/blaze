@@ -45,7 +45,7 @@ pub const May = struct {
     write: []const S = &.{},
     /// Addresses of the internet and of this machine, never a socket that is a file.
     net: bool = false,
-    /// To play sound, not to record any.
+    /// To play sound, and no microphone. macOS judges such a program by its own rights, not by those of the terminal.
     audio: bool = false,
     /// The variables of this process that the program also has. Null: all of them, or none when isolated. Unless it has
     /// all, it cannot read them from this process either.
@@ -678,6 +678,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     try policy.writer.writeAll(no_foreign_rights);
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
+    if (may.audio) return spawnOwn(a, may, home, words.items, env, input, "responsibility_spawnattrs_setdisclaim");
     return std.process.spawn(io, .{
         .stdout = if (may.output) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
         .stderr = if (may.errors) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
@@ -689,6 +690,48 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
         .cwd = if (home) |p| .{ .path = p } else .inherit,
         .environ_map = env,
     });
+}
+
+/// Starts a program that is responsible for itself. macOS asks for some rights by the responsible program, which is
+/// otherwise the terminal, and the terminal may have more than this program was granted. Without `call`, which no header
+/// of Apple's has, nothing starts.
+fn spawnOwn(a: A, may: May, home: ?S, words: []const S, env: *const std.process.Environ.Map, input: c_int, call: [*:0]const u8) !std.process.Child {
+    if (builtin.os.tag != .macos) unreachable;
+    const c = std.c;
+    const failed = error.GapAudioResponsibility;
+    const everywhere: *anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))); // RTLD_DEFAULT
+    const Disclaim = *const fn (*c.posix_spawnattr_t, c_int) callconv(.c) c_int;
+    const disclaim: Disclaim = @ptrCast(@alignCast(c.dlsym(everywhere, call) orelse return failed));
+    var attr: c.posix_spawnattr_t = undefined;
+    if (c.posix_spawnattr_init(&attr) != 0) return failed;
+    defer _ = c.posix_spawnattr_destroy(&attr);
+    if (disclaim(&attr, 1) != 0) return failed;
+    if (c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true }) != 0) return failed;
+
+    var actions: c.posix_spawn_file_actions_t = undefined;
+    if (c.posix_spawn_file_actions_init(&actions) != 0) return error.ConfinedSpawn;
+    defer _ = c.posix_spawn_file_actions_destroy(&actions);
+    const streams = [3]?c_int{
+        if (input >= 0) input else 0,
+        if (may.output) |file| file.handle else if (may.quiet) null else 1,
+        if (may.errors) |file| file.handle else if (may.quiet) null else 2,
+    };
+    for (streams, 0..) |from, i| {
+        const to: c_int = @intCast(i);
+        const status = if (from) |fd| status: {
+            // A stream that is closed here stays closed there.
+            if (fd == to and c.fcntl(fd, c.F.GETFD) < 0) continue;
+            break :status if (fd == to) c.posix_spawn_file_actions_addinherit_np(&actions, fd) else c.posix_spawn_file_actions_adddup2(&actions, fd, to);
+        } else c.posix_spawn_file_actions_addopen(&actions, to, "/dev/null", @bitCast(c.O{ .ACCMODE = .WRONLY }), 0);
+        if (status != 0) return error.ConfinedSpawn;
+    }
+    if (home) |p| if (c.posix_spawn_file_actions_addchdir_np(&actions, try a.dupeSentinel(u8, p, 0)) != 0) return error.ConfinedSpawn;
+    const argv = try a.allocSentinel(?[*:0]const u8, words.len, null);
+    for (argv, words) |*to, word| to.* = try a.dupeSentinel(u8, word, 0);
+    const block = try env.createPosixBlock(a, .{});
+    var pid: c.pid_t = undefined;
+    if (c.posix_spawn(&pid, argv[0].?, &actions, &attr, argv.ptr, block.slice.ptr) != 0) return error.ConfinedSpawn;
+    return .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
 }
 
 const rules = @import("../rust/host/linux_rules.zig");
@@ -980,6 +1023,16 @@ test "rust.check the grant of audio reaches the two services that play, and neve
         for ([_][:0]const u8{ "device-microphone", "device-camera", "iokit-open" }) |right|
             try t.expect(sandbox.sandbox_check(pid, right.ptr, no_report) > 0);
     };
+}
+
+test "rust.check a macOS that cannot make a program responsible for itself starts none with the grant of audio" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    try t.expectError(error.GapAudioResponsibility, spawnOwn(a, .{ .package = null }, null, &.{"/usr/bin/true"}, &env, -1, "blaze_no_such_call"));
 }
 
 fn waitLinux(pid: linux.pid_t) !u8 {
