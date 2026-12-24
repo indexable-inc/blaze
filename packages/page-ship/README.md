@@ -25,6 +25,10 @@ paused, wind at 18 m/s, crew at 24 and physics enabled. Use the original
   sample from 0 through 477. Prefix the concatenated buffers with their
   160 byte offsets and one end offset as little-endian unsigned 32-bit
   integers relative to the start of the poses. Save this as `crew.bin`.
+* At each saved pose, record how much each call to `body(q, dt)` adds to
+  `many`. Write one unsigned byte per sailor in crew order to `sailors.bin`,
+  using zero for sailors below deck. The crew control can then show fewer
+  than the original 24 sailors without cutting through a person.
 
 Run `blaze test packages/page-ship` to check draw ranges, the crew loop,
 sail states and continuity of the ship's motion. The crew clip replays the

@@ -41,13 +41,28 @@ fn word(bytes: &[u8], index: usize) -> u32 {
     u32::from_le_bytes(words[index % words.len()])
 }
 
+const POSES: usize = 160;
+
+fn pose(time: f32) -> usize {
+    (time * 10.0) as usize % POSES
+}
+
+/// Each sailor contributes a different number of limbs and props to the draw.
+/// Sailors below deck have no visible parts.
+pub fn limbs(time: f32, sailors: u32) -> usize {
+    const CREW: usize = 24;
+    let parts: &[u8; POSES * CREW] = include_bytes!("sailors.bin");
+    let start = pose(time) * CREW;
+    let end = start + (sailors as usize).min(CREW);
+    parts[start..end].iter().map(|n| *n as usize).sum()
+}
+
 /// The number of visible limbs changes when a sailor climbs below deck.
 /// The clip starts with 161 byte offsets relative to the first of 160 poses.
 pub fn crew(time: f32) -> &'static [u8] {
-    const POSES: usize = 160;
     const FIRST: usize = (POSES + 1) * 4;
     let clip: &'static [u8] = include_bytes!("crew.bin");
-    let i = (time * 10.0) as usize % POSES;
+    let i = pose(time);
     let start = FIRST + word(clip, i) as usize;
     let end = FIRST + word(clip, i + 1) as usize;
     &clip[start..end]
@@ -118,5 +133,19 @@ fn keeps_sailing_through_the_join() {
             assert!((after[k] - before[k]).abs() < 0.03);
         }
         assert!(after[3] < before[3]);
+    }
+}
+
+#[test]
+fn crew_control_draws_whole_people() {
+    assert_eq!(limbs(0.0, 0), 0);
+    assert_eq!(limbs(0.0, 1), 21);
+    assert_eq!(limbs(0.0, 4), 78);
+    // The sixth sailor is below deck at the start of the voyage.
+    assert_eq!(limbs(0.0, 5), limbs(0.0, 6));
+    for i in 0..160 {
+        let t = i as f32 / 10.0;
+        assert_eq!(limbs(t, 24) * 64, crew(t).len());
+        assert_eq!(limbs(t, 40), limbs(t, 24));
     }
 }
