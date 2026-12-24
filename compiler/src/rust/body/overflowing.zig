@@ -23,7 +23,7 @@ pub fn said(symbols: *const Symbols, tokens: *const Tokens, t: *const tree.Tree,
             .deny, .forbid => false,
         };
         for (@backingInt(attr.args.start)..@backingInt(attr.args.end)) |i| {
-            if (std.mem.eql(u8, symbols.get(tokens.text.at(i)), "overflowing_literals")) out = allows;
+            if (std.mem.eql(u8, symbols.get(tokens.text.at(i)), @import("../package/model.zig").overflowing_lint)) out = allows;
         }
     }
     return out;

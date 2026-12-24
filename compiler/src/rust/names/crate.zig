@@ -171,6 +171,8 @@ pub const Crate = struct {
     found_paths: Map(Place, Str) = .empty,
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
+    /// An active Rust attribute asks for a lint error we cannot yet report.
+    unchecked_lints: bool = false,
     /// It declares `blaze_code_of`, which reads the bodies of closures when instances are made.
     quotes: bool = false,
     bytes: usize = 0,
