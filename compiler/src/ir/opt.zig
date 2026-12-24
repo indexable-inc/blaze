@@ -26,7 +26,7 @@ pub const finish = driver.finish;
 pub const optimizeModule = driver.optimizeModule;
 pub const optimizeModuleWithOptions = driver.optimizeModuleWithOptions;
 pub const rounds = driver.rounds;
-pub const max_clones = @import("opt/specialize.zig").max_clones;
+pub const max_clones = driver.max_clones;
 
 // Single steps, for builds that take no more than these.
 pub const inlineSingle = @import("opt/inliner.zig").inlineSingle;

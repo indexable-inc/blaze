@@ -13,7 +13,7 @@ use blaze_ecs::{EcsError, Entity, World};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, FixedString, String as OwnString};
 
-const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
+use site_web::INSTALL_UNIX;
 const INSTALL_WIN: &str = "irm https://ix.dev/blaze/install.ps1 | iex";
 const SCALE_MS: u64 = 22_810;
 

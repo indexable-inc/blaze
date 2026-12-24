@@ -47,7 +47,7 @@ const BAYER: [[u8; 4]; 4] = [
     [15, 7, 13, 5],
 ];
 
-const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
+use site_web::INSTALL_UNIX;
 const INSTALL_WIN: &str = "irm https://ix.dev/blaze/install.ps1 | iex";
 
 struct SpeedRow {
@@ -657,4 +657,20 @@ pub(crate) fn render_charter<'a>(
     doc.raw("\">Paper</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></footer>\n</main>\n</body>\n</html>\n");
 
     Ok(doc.finish()?)
+}
+
+#[test]
+fn unix_installer_matches_the_first_command_in_the_guide() {
+    let install = site_web::GUIDES.iter().find(|g| g.1 == "/install").unwrap().3;
+    let (_, fence) = install.split_once("```sh\n").unwrap();
+    let (command, _) = fence.split_once("\n```").unwrap();
+    let storage = blaze_own::Inline::<8192>::new();
+    let heap = blaze_own::Erased::new(&storage);
+    let mut out = RenderBuffer::new_in(8192, heap.handle());
+    write_install_block(&mut out, Served { origin: "", base: "/blaze" }, "top");
+    let html = out.as_str().unwrap();
+    for marker in ["data-cmd=\"", "data-copy=\"", "class=\"cmd-line\">"] {
+        let (_, text) = html.split_once(marker).unwrap();
+        assert_eq!(text.split(['"', '<']).next(), Some(command), "{marker}");
+    }
 }
