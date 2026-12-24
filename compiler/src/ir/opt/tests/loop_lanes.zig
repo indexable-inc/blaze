@@ -313,6 +313,57 @@ fn compare(a: A, first: u64, number: usize, optimized: bool) !Count {
     return n;
 }
 
+test "lanes reuse vector accumulators across a long stream and its tail" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    const entry = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const data = try b.param(0);
+    const n = try b.param(3);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, try b.param(4));
+    try b.branch(try b.cmp(.cmp_eq, n, zero), done, body);
+    b.switchToBlock(body);
+    const index = try b.readVar(0, body);
+    const sum = try b.readVar(1, body);
+    const item = try b.load64(try b.gep(data, index, 8), 0);
+    const next = try b.add(index, one);
+    try b.writeVar(0, body, next);
+    try b.writeVar(1, body, try b.add(sum, item));
+    try b.branch(try b.cmp(.cmp_ne, next, n), body, done);
+    try b.sealBlock(body);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.ret(try b.readVar(1, done));
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[0];
+    try std.testing.expect(try loop_lanes.run(a, f, a));
+    try ssa.validateModule(a, &m);
+    var largest: usize = 0;
+    for (f.blocks.items) |block| {
+        const ops = f.insts.items(.op)[block.inst_start..block.inst_end];
+        largest = @max(largest, std.mem.countScalar(Op, ops, .load128));
+    }
+    try std.testing.expect(largest > 8);
+    for (0..4 * largest + 4) |n_words| {
+        const in: Input = .{ .p = 0, .q = 0, .n = n_words, .x = std.math.maxInt(u64) - 7, .fill = 17 };
+        const mem = in.memory();
+        var want = in.x;
+        for (0..n_words) |k| want +%= std.mem.readInt(u64, mem[k * 8 ..][0..8], .little);
+        const got = (try outcome(a, &m, in)).?;
+        try std.testing.expectEqual(want, got.returned);
+    }
+}
+
 test "random loops do in lanes what they do turn by turn" {
     const a = std.testing.allocator;
     const more = try random.number("BLAZE_RANDOM_SEEDS") orelse 0;
