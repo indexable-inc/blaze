@@ -182,7 +182,7 @@ fn show(m: *const ssa.Module, when: []const u8) void {
             if (x.op == .const_u64) std.debug.print(" {d}", .{x.constVal()}) else for ([_]Id{ x.lhs, x.rhs, x.aux }) |field| {
                 if (field == ssa.NONE) std.debug.print(" -", .{}) else std.debug.print(" {d}", .{field});
             }
-            if (ssa.Known.decode(x)) |k| std.debug.print(" (below {d}, nonzero {})", .{ k.below, k.nonzero });
+            if (ssa.Known.decode(x)) |k| std.debug.print(" (at most {d}, nonzero {})", .{ k.greatest(), k.nonzero });
             if (x.op == .phi) for (f.phiArgsOf(i)) |arg| std.debug.print(" [{d}: %{d}]", .{ arg.block, arg.value });
             if (x.op == .call) for (f.callArgsOf(i)) |arg| std.debug.print(" %{d}", .{arg});
             std.debug.print("\n", .{});
@@ -623,16 +623,20 @@ const Generator = struct {
         const b = g.b;
         const zero = try b.constU64(0);
         const word = try g.read(g.operand());
-        const below_: u22 = @intCast(if (g.below(3) == 0) 1 + g.below(9) else 0);
+        const below_: u16 = @intCast(if (g.below(3) == 0) 1 + g.below(9) else 0);
         const answer: u32 = @intCast(g.below(variables));
         const some = try b.createBlock();
         const both = try b.createBlock();
         const otherwise = if (g.below(2) == 0) both else try b.createBlock();
         try b.writeVar(answer, g.block, zero);
+        // The claim stands on the load that reads the word, too.
+        const place = if (g.below(3) == 0) try b.stackAlloc(8, 8) else ssa.NONE;
+        if (place != ssa.NONE) try b.store64(place, word, 0);
         const holds = if (below_ != 0) try b.cmp(.cmp_ult, word, try b.constU64(below_)) else try b.cmp(.cmp_ne, word, zero);
         try b.branch(holds, some, otherwise);
         g.enter(some);
-        const known = try b.know(word, if (below_ != 0) .{ .below = below_ } else .{ .nonzero = true });
+        const said: ssa.Known = if (below_ != 0) .{ .below = below_ } else .{ .nonzero = true };
+        const known = if (place != ssa.NONE) try b.loadKnown(place, 0, said) else try b.know(word, said);
         try b.writeVar(answer, g.block, if (g.below(3) == 0) try b.add(known, try b.constU64(1)) else known);
         try b.jump(both);
         if (otherwise != both) {

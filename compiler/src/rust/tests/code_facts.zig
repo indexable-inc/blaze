@@ -159,3 +159,29 @@ test "rust.code facts the tag of an enum is below its number of variants" {
         };
     }
 }
+
+test "rust.code facts the length of a slice in memory is at most what half of memory holds" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const half = std.math.maxInt(i64);
+    const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{";
+    for ([_]struct { []const u8, ?u64 }{
+        .{ "struct Piece<'a>{of:&'a [u8]} fn probe(x:&Piece<'_>)->usize{len(x.of)}" ++ main ++ "probe(&Piece{of:&[1,2]}) as i32}", half },
+        .{ "struct Piece<'a>{of:&'a [u64]} fn probe(x:&Piece<'_>)->usize{len(x.of)}" ++ main ++ "probe(&Piece{of:&[1,2]}) as i32}", half / 8 },
+        // Elements without bytes take no room, so there may be any number of them, and nobody checks a raw pointer.
+        .{ "struct Piece<'a>{of:&'a [()]} fn probe(x:&Piece<'_>)->usize{len(x.of)}" ++ main ++ "probe(&Piece{of:&[(),()]}) as i32}", null },
+        .{ "struct Piece{of:*const [u8]} fn probe(x:&Piece)->usize{len(x.of)}" ++ main ++ "probe(&Piece{of:&[1,2]}) as i32}", null },
+    }) |row| {
+        const f = try probe(a, "#[rustc_intrinsic] const fn ptr_metadata<P:?Sized,M>(p:*const P)->M; fn len<T>(x:*const [T])->usize{ptr_metadata(x)} " ++ row[0]);
+        const said: ?u64 = for (0..f.insts.len) |i| {
+            if (f.insts.items(.op)[i] != .load64) continue;
+            break (ssa.Known.decode(f.insts.get(i)) orelse continue).greatest();
+        } else null;
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        if (row[1]) |most| {
+            // A bound that has no place of its own is the next one above it.
+            try t.expect(said != null and said.? >= most and said.? - most <= most / 16384);
+        } else try t.expectEqual(null, said);
+    }
+}

@@ -130,6 +130,18 @@ pub fn store(m: *Interp, ptr: Value, off: u32, width: u32, v: Value) Error!void 
     m.written.setRangeValue(.{ .start = at, .end = at + width }, true);
 }
 
+/// The value, if it is what `x` says of it. Else it was moved to where that does not hold, or got a value that it was not
+/// said of.
+fn claimed(m: *Interp, f: *const ssa.Function, i: u32, x: ssa.Inst, value: Value) Error!Value {
+    const known = ssa.Known.decode(x) orelse return value;
+    if (value != .word) return value;
+    if (known.nonzero and value.word == 0 or value.word > known.greatest()) {
+        m.lie = .{ .in = f.name, .copy = i, .of = x.lhs, .known = known, .word = value.word };
+        return error.FalseClaim;
+    }
+    return value;
+}
+
 pub fn load(m: *const Interp, ptr: Value, off: u32, width: u32) Error!Value {
     if (width == 16) {
         const low = try m.load(ptr, off, 8);
@@ -332,17 +344,7 @@ const Frame = struct {
             .nop => {},
             .const_u64 => return .{ .word = x.constVal() },
             .str_ptr => return .{ .rodata = x.lhs },
-            .copy => {
-                // It was moved to where that does not hold, or got a value that it was not said of.
-                if (ssa.Known.decode(x)) |k| if (v[x.lhs] == .word) {
-                    const w = v[x.lhs].word;
-                    if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) {
-                        m.lie = .{ .in = c.f.name, .copy = i, .of = x.lhs, .known = k, .word = w };
-                        return error.FalseClaim;
-                    }
-                };
-                return v[x.lhs];
-            },
+            .copy => return m.claimed(c.f, i, x, v[x.lhs]),
             // Nothing here has an address outside of the program, but a program may name one and not use it.
             .extern_addr => return .unknown,
             .param => return if (x.aux < c.params.len) c.params[x.aux] else error.Unknown,
@@ -355,7 +357,7 @@ const Frame = struct {
             },
             .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
             .v128 => return packet(x.aux, v[x.lhs], v[x.rhs]),
-            .load8, .load16, .load32, .load64, .load128 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
+            .load8, .load16, .load32, .load64, .load128 => return m.claimed(c.f, i, x, try m.load(v[x.lhs], x.rhs, x.op.accessWidth())),
             .store8, .store16, .store32, .store64, .store128 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
             .global_addr => return m.global(x.lhs),
             .atomic_fence => {},
@@ -384,7 +386,7 @@ test "a copy that says what is not so stops the run and is named" {
     defer arena.deinit();
     const a = arena.allocator();
     const module: ssa.Module = .{};
-    for ([_]ssa.Known{ .{ .nonzero = true }, .{ .below = 8 } }, [_]u64{ 0, 8 }) |known, word| {
+    for ([_]ssa.Known{ .{ .nonzero = true }, .{ .below = 8 }, .upTo(std.math.maxInt(i64)) }, [_]u64{ 0, 8, 1 << 63 }) |known, word| {
         var b = try ssa.SsaBuilder.init(a, "claim", &.{.u64}, .u64);
         b.switchToBlock(try b.createBlock());
         try b.ret(try b.know(try b.param(0), known));

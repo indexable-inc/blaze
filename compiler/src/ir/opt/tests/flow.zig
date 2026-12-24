@@ -317,10 +317,42 @@ test "the address of an element that is there is not tested, and of one past the
     };
 }
 
+test "what a branch says of a word holds for every copy of it" {
+    const t = std.testing;
+    // Two copies of `n` say something of it. `at < n` asked of one answers the question of the other.
+    for ([_]bool{ true, false }) |same| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "copies", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const inside = try b.createBlock();
+        const again = try b.createBlock();
+        const none = try b.createBlock();
+        b.switchToBlock(entry);
+        const at = try b.param(0);
+        const n = try b.param(1);
+        const other = try b.param(2);
+        try b.branch(try b.cmp(.cmp_ult, at, try b.know(n, .upTo(1000))), inside, none);
+        b.switchToBlock(inside);
+        try b.branch(try b.cmp(.cmp_ult, at, try b.know(if (same) n else other, .{ .nonzero = true })), again, none);
+        b.switchToBlock(again);
+        try b.ret(try b.add(at, n));
+        b.switchToBlock(none);
+        try b.ret(try b.constU64(3000));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (same) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+    }
+}
+
 test "a place in a slice and a byte's worth more is a sum that fits" {
     const t = std.testing;
     // `at.checked_add(n)?`. A pointer and a number that belong to no slice say nothing of the number.
-    for ([_]bool{ true, false }) |slice| {
+    // The length of a slice in memory says it on the load, and any other word in memory does not.
+    for ([_]enum { lent, stored, word, other }{ .lent, .stored, .word, .other }) |kind| {
+        const slice = kind == .lent or kind == .stored;
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -331,8 +363,12 @@ test "a place in a slice and a byte's worth more is a sum that fits" {
         const none = try b.createBlock();
         b.switchToBlock(entry);
         const xs = try b.param(0);
-        if (slice) b.insts.items(.rhs)[xs] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 1, .bytes = 1, .counted = true });
-        const len = try b.param(1);
+        if (kind == .lent) b.insts.items(.rhs)[xs] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 1, .bytes = 1, .counted = true });
+        const len = switch (kind) {
+            .lent, .other => try b.param(1),
+            .stored => try b.loadKnown(xs, 8, .upTo(std.math.maxInt(i64))),
+            .word => try b.load64(xs, 8),
+        };
         const at = try b.param(2);
         const more = try b.bitAnd(try b.param(3), try b.constU64(0xff));
         try b.branch(try b.cmp(.cmp_ult, at, len), inside, none);

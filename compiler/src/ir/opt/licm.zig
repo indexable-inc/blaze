@@ -135,6 +135,8 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     }
                     continue;
                 }
+                // What it says of its word holds only where the program reads it.
+                if (b != mandatory) ssa.unsay(func, i);
                 try instructions.moveToEnd(pre);
             }
             if (mandatory == b) {
@@ -310,5 +312,42 @@ test "LICM leaves what is known behind a branch behind it" {
         try ssa.validateFunc(a, &f, null);
         const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), .copy).?;
         try std.testing.expectEqual(always, at < f.blocks.items[entry].inst_end);
+    }
+}
+
+test "LICM takes a load from behind a branch without what it says of its word" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |always| {
+        // slot = p; loop { if p != 0 { *slot is not zero } }
+        var b = try ssa.SsaBuilder.init(a, "said", &.{ .u64, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const out = try b.param(1);
+        const slot = try b.stackAlloc(8, 8);
+        try b.store64(slot, p, 0);
+        try b.jump(header);
+        b.switchToBlock(header);
+        const early = if (always) try b.loadKnown(slot, 0, .{ .nonzero = true }) else p;
+        try b.branch(p, body, latch);
+        b.switchToBlock(body);
+        try b.store64(out, if (always) early else try b.loadKnown(slot, 0, .{ .nonzero = true }), 0);
+        try b.jump(latch);
+        b.switchToBlock(latch);
+        try b.branch(try b.load8(out, 8), header, exit);
+        b.switchToBlock(exit);
+        try b.ret(p);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try std.testing.expect(try runLicm(a, &f));
+        try ssa.validateFunc(a, &f, null);
+        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
+        try std.testing.expect(at < f.blocks.items[entry].inst_end);
+        try std.testing.expectEqual(always, ssa.Known.decode(f.insts.get(at)) != null);
     }
 }

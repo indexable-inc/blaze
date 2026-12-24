@@ -112,7 +112,7 @@ fn composite(ts: ty.Types, t: ty.Ty) bool {
 
 pub fn load(c: *C, t: ty.Ty, base: V) !Value {
     if (!composite(c.ts, t)) {
-        if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) return .{ .pair = .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) } };
+        if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) return .{ .pair = try slices.load(c, t, base) };
         return .{ .word = try (try places.Home.init(c, t, base, 0)).load(c.b) };
     }
     if (c.ts.tag(t) == .tuple) {

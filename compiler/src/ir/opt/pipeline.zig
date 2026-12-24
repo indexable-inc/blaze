@@ -95,8 +95,13 @@ pub fn forget(f: *Function) bool {
     const ops = f.insts.items(.op);
     const values = f.insts.items(.lhs);
     var any = false;
-    for (0..ops.len) |i| any = any or ssa.Known.decode(f.insts.get(i)) != null;
-    if (!any) return false;
+    var copied = false;
+    for (0..ops.len) |i| {
+        if (ssa.Known.decode(f.insts.get(i)) == null) continue;
+        any = true;
+        if (ops[i] == .copy) copied = true else ssa.unsay(f, @intCast(i));
+    }
+    if (!copied) return any;
     for (0..ops.len) |user| {
         var inputs = f.operands(user);
         while (inputs.next()) |input| {

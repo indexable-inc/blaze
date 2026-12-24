@@ -46,12 +46,32 @@ pub fn fat(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool {
     return m == .length or m == .vtable;
 }
 
+/// The two words of a value of type `t` in memory. A reference to a slice says of its length that the elements take no
+/// more than half of memory. A raw pointer says nothing. Of a parameter `Borrow` says this.
+pub fn load(c: *C, t: ty.Ty, base: V) !lower.Pair {
+    const lo = try c.b.load64(base, 0);
+    const known = longest(c, t) orelse return .{ .lo = lo, .hi = try c.b.load64(base, 8) };
+    return .{ .lo = lo, .hi = try c.b.loadKnown(base, 8, .upTo(known)) };
+}
+
+/// The most elements that a reference of type `t` can have behind it.
+fn longest(c: *C, t: ty.Ty) ?u64 {
+    if (c.ts.tag(t) != .ref) return null;
+    const whole = c.ts.get(t).ref.ty;
+    const size = if (whole == ty.Ty.prim(.str)) 1 else if (c.ts.tag(whole) == .slice) size: {
+        const layout = values.layoutOf(c.ts, c.records, c.ts.get(whole).slice.elem) catch return null;
+        break :size layout.size;
+    } else return null;
+    // Any number of elements without bytes fits.
+    return if (size == 0) null else std.math.maxInt(i64) / size;
+}
+
 /// Both words of a wide pointer.
 pub fn pair(c: *C, op: g.Operand) !lower.Pair {
     switch (op) {
         .copy, .move => |p| {
             const s = try c.slot(p);
-            if (fat(c.ts, c.records, s.t)) return s.readPair(c);
+            if (fat(c.ts, c.records, s.t)) return if (s.projected()) load(c, s.t, try s.address(c)) else s.readPair(c);
         },
         .constant => |k| if (fat(c.ts, c.records, k.ty)) return lower.constants.literalSlice(c, k),
     }

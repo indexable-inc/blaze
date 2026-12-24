@@ -277,18 +277,41 @@ pub const Borrow = packed struct(u32) {
 /// whole ones of this size, so what lies in one of these lies in one page everywhere.
 pub const smallest_page = 4096;
 
-/// What the front end knows of a word because of its type, in the rhs of a copy like a borrow.
+/// What the front end knows of a word because of its type: in the rhs of a copy like a borrow, or in the aux of the load
+/// that reads the word, which needs no second name for it.
 pub const Known = packed struct(u32) {
-    /// The word is less than this. Zero: no such bound.
-    below: u22 = 0,
+    /// The word is less than this, times two to the power of `shift`. Zero: no such bound.
+    below: u16 = 0,
+    shift: u6 = 0,
     nonzero: bool = false,
     tag: u9 = marker,
 
     const marker = 0x10c;
 
+    /// The word is at most `most`, or at most the next number above it that has a place here.
+    pub fn upTo(most: u64) Known {
+        const shift: u6 = @intCast(64 - @as(u7, @clz(most)) -| 15);
+        const known: Known = .{ .below = @intCast((most >> shift) + 1), .shift = shift };
+        std.debug.assert(known.greatest() >= most);
+        return known;
+    }
+
+    pub fn greatest(k: Known) u64 {
+        if (k.below == 0) return std.math.maxInt(u64);
+        return @intCast(@min((@as(u128, k.below) << k.shift) - 1, std.math.maxInt(u64)));
+    }
+
     pub fn decode(inst: Inst) ?Known {
-        if (inst.op != .copy) return null;
-        const known: Known = @bitCast(inst.rhs);
+        return switch (inst.op) {
+            .copy => of(inst.rhs),
+            .load64 => of(inst.aux),
+            else => null,
+        };
+    }
+
+    /// What this operand says.
+    pub fn of(operand: u32) ?Known {
+        const known: Known = @bitCast(operand);
         return if (known.tag == marker) known else null;
     }
 };
@@ -297,7 +320,11 @@ pub const Known = packed struct(u32) {
 /// moves one to where its branch is not yet taken must take that away first, and is left with the word.
 /// It speaks of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
 pub fn unsay(f: *Function, id: ValueId) void {
-    if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
+    switch (f.insts.items(.op)[id]) {
+        .copy => f.insts.items(.rhs)[id] = NONE,
+        .load64 => f.insts.items(.aux)[id] = NONE,
+        else => {},
+    }
 }
 
 /// Whether a copied block may hold a second one of `inst`, where control gets to one or the other. A copy that says what a

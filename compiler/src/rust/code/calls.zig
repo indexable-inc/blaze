@@ -534,8 +534,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         for (0..plan.registers.len) |i| try aggregate.store(b, plan.registers, @intCast(i), size, base, if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v);
         if (landing) |from| if (place != ssa.NONE) try values.store(c, dest.t, place, 0, .{ .memory = from }) else try values.put(c, dest, try values.load(c, dest.t, from));
     } else if (pair_slot != ssa.NONE) {
-        const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
-        try values.put(c, dest, .{ .pair = pair });
+        try values.put(c, dest, .{ .pair = try slices.load(c, dest.t, pair_slot) });
     } else if (is_c and !plan.indirect and plan.result != 0 and records_api.nominal(c.ts, dest.t)) {
         try (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(b, v, .u64));
     } else if (plan.result == 1 and !plan.indirect and records_api.nominal(c.ts, dest.t)) {

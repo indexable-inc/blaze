@@ -414,6 +414,13 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .copy, .ty = self.insts.items(.ty)[v], .lhs = v, .rhs = @bitCast(known) });
     }
 
+    /// The word at an address, with what its type says of it whenever it is read.
+    pub fn loadKnown(self: *SsaBuilder, ptr: ValueId, offset: u32, known: ssa.Known) !ValueId {
+        const v = try self.load64(ptr, offset);
+        self.insts.items(.aux)[v] = @bitCast(known);
+        return v;
+    }
+
     pub fn reinterpret(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
         return self.emitBody(.{ .op = .reinterpret, .ty = to, .lhs = self.resolve(value) });
     }
