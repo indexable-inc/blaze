@@ -50,10 +50,15 @@ const Node = struct {
     consumes_fields: bool = false,
     /// Its own `Drop` or `End` takes over what its fields carry. That body is then judged: flow/linear.zig.
     takes: bool = false,
+    /// Marked itself, and its own `Drop` ends all that its fields hold. So whoever may leave it to that `Drop` owes nothing
+    /// for the fields. An error in a field, and what a type argument owes, stay with the caller.
+    ends_held: bool = false,
     parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     /// What its marks and parts were read from, then those of its parts.
     from: reads.Ref = .none,
-    fn inherit(n: *Node, part: Bits, field: bool) bool {
+    fn inherit(n: *Node, from: Bits, field: bool) bool {
+        var part = from;
+        if (field and n.ends_held and !part.must_handle) part.bound = false;
         // The destructor cannot answer for a caller's type argument or ignore an error.
         if (field and n.consumes_fields and !part.must_handle) return false;
         if (field and n.takes and !part.loose) return false;
@@ -177,6 +182,10 @@ pub const Holding = struct {
                 h.nodes.items[id].consumes_fields = consumes;
                 const takes = plain and !info.flags.phantom_data and try reach.ends(q, v.def);
                 h.nodes.items[id].takes = takes;
+                h.nodes.items[id].ends_held = mark.linear and !mark.bound and !mark.must_handle and
+                    for (ts.items(v.args)) |arg| {
+                        if (arg.sort == .ty) break false;
+                    } else try reach.consumesFields(q, v.def);
                 if (info.flags.phantom_data or consumes) {
                     for (ts.items(v.args)) |arg| if (arg.sort == .ty) try h.part(solver, arg.term(), 0, whole, false);
                 }

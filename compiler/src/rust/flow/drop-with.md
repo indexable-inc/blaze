@@ -75,6 +75,11 @@ goes through the usual move and loan checks, including on unwind.
 - With no eligible provider, a value that goes out of scope is refused. If only
   a panic loses it, it leaks: `fn new() -> Self { Self { list: Vec::new(), n: count() } }`
   has nothing that could end the list when `count` panics.
+- In an instance of generic code, `x: T` can hold a lifetime that nobody there
+  can write to be the one of `alloc: Alloc<'_>`. Where that cannot be proved,
+  `alloc` is no provider for `x`, and the rule above holds: refused where the
+  scope ends `x`, a leak where only a panic does. Code that names the type can
+  name the lifetime, so there it is refused in both.
 - Two names do not prove two providers. `arena.alloc()` called twice gives
   two handles to one arena, and so does a copy or a shared borrow. Only two
   `&mut` borrows of different storage prove it, and only then is a program

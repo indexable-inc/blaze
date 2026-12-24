@@ -134,6 +134,8 @@ uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return
   to end the linear fields of an unmarked owner without `DropWith`, including
   on error exits. This is trusted. Type arguments and `must_handle` errors
   keep their obligations. Overwriting a field bypasses the destructor.
+  An [owner marked `#[blaze::linear]`](tests/linear.zig) with such a destructor is
+  owed itself, but an error exit may leave it, with its fields, to the destructor.
 - [`#[blaze::consumes]` on a field](tests/linear_library.zig) says that unsafe code can
   end the value through a borrow of the field. The value stays owed: a type with such a
   field is owed while the field holds a linear value. The debt ends when the field is

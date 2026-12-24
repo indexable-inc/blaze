@@ -808,6 +808,26 @@ pub fn settle(a: A, b: *const g.Body, plan: @import("linear.zig").Plan) !g.Body 
     return out;
 }
 
+/// Leaves out the contextual ends on a panic's way that `f` says cannot be proved to live long enough, and says whether
+/// there was one. Only for an instance: its generic body has `x: T` and `alloc: A`, and nobody there can write that a
+/// lifetime in `T` is the one in `A`. So `alloc` is no provider for `x`, and a value that no binding could end leaks
+/// where a panic alone loses it (see `choose`). An end on a normal exit stays, and so does its fault. Each time one
+/// end fewer is left, so asking again comes to an end.
+pub fn unprovable(a: A, b: *g.Body, plan: @import("linear.zig").Plan, f: Fault) !bool {
+    if (f.code != .lifetime and f.code != .unproved_lifetime) return false;
+    var blocks: ?[]g.BlockInfo = null;
+    for (b.blocks, 0..) |block, i| {
+        if (!block.cleanup or block.terminator != .drop) continue;
+        const drop = block.terminator.drop;
+        // `forLoans` gives the call the origin of the value that it ends.
+        if (drop.with == null or !std.meta.eql(b.locals[@backingInt(drop.place.local)].origin, f.origin)) continue;
+        if (blocks == null) blocks = try a.dupe(g.BlockInfo, b.blocks);
+        if (i < plan.glue.len and plan.glue[i]) blocks.?[i].terminator.drop.with = null else blocks.?[i].terminator = .{ .goto = drop.target };
+    }
+    b.blocks = blocks orelse return false;
+    return true;
+}
+
 pub fn unwindOf(t: g.Terminator) ?g.Block {
     return switch (t) {
         inline .drop, .call, .assert, .false_unwind => |v| if (v.unwind == .cleanup) v.unwind.cleanup else null,

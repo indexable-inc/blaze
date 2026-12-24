@@ -26,6 +26,18 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
 ;
 const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 
+const holder =
+    \\#[blaze::linear] struct Holder(Token, i32);
+    \\impl D for Holder { #[blaze::consumes] fn drop(&mut self) {} }
+    \\#[blaze::consumes] fn shut(_h: Holder) {}
+    \\#[blaze::linear] struct Silent(Token, i32);
+    \\impl D for Silent { fn drop(&mut self) {} }
+    \\#[blaze::consumes] fn hush(_s: Silent) {}
+    \\#[blaze::linear] struct Of<T>(T, i32);
+    \\impl<T> D for Of<T> { #[blaze::consumes] fn drop(&mut self) {} }
+    \\#[blaze::consumes] fn part<T>(_o: Of<T>) {}
+    \\
+;
 const either = "enum B { P(Token, bool), Q(Token, bool) } ";
 
 /// Null accepts every instance. A name is the one fault or error reported.
@@ -84,6 +96,14 @@ const cases = [_]Case{
     .{ null, "fn f(b: bool)->Result<(), i32> { let g = Guard(1); if b { return Err(1); } close(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
     .{ "linear_drop", "fn f(b: bool)->Result<(), i32> { let g = Guard(1); if b { return Ok(()); } close(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
     .{ "linear_drop", "fn f(b: bool)->Result<(), i32> { let g = Token(1); if b { return Err(1); } consume(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
+    // The destructor ends what it holds too, so such an error exit owes nothing for the fields. Any other exit still does.
+    .{ null, holder ++ "fn f(b: bool)->Result<(), i32> { let g = Holder(open(), 1); if b { return Err(1); } shut(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
+    .{ null, holder ++ "fn f(b: bool)->Result<(), i32> { let g = (Holder(open(), 1), 2); if b { return Err(1); } shut(g.0); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
+    .{ "linear_drop", holder ++ "fn f(b: bool)->Result<(), i32> { let g = Holder(open(), 1); if b { return Ok(()); } shut(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
+    .{ "linear_drop", holder ++ "fn f(b: bool)->Result<(), i32> { let g = (Holder(open(), 1), open()); if b { return Err(1); } shut(g.0); consume(g.1); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
+    // It says nothing about the fields, or it is of a type whose argument the caller chose.
+    .{ "linear_drop", holder ++ "fn f(b: bool)->Result<(), i32> { let g = Silent(open(), 1); if b { return Err(1); } hush(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
+    .{ "linear_drop", holder ++ "fn f(b: bool)->Result<(), i32> { let g = Of(open(), 1); if b { return Err(1); } part(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
     // A place that does not own its contents would lose the value.
     .{ "linear_drop", "", "let _k = Keep { value: open() }; 0" },
     .{ "linear_overwrite", "fn set(p: &mut Token) { *p = Token(2); }", "let mut t = open(); set(&mut t); end(t)" },
@@ -114,6 +134,12 @@ const instances = [_]Case{
     // The function around the closure proved `&'a &'b i32` well formed for it, and the impl of `Show` asks that.
     .{ null, contexts ++ calls ++ "fn go<T: Show>(x: T) -> i32 { text(|| { let _y = x; }) }", "let n = 1; go(&&n)" },
     .{ null, contexts ++ calls ++ "fn item<T: Show>() {} fn go<T: Show>(_x: T) -> i32 { text(item::<T>) }", "let n = 1; go(&&n)" },
+    // Nobody in `keep` can write that the lifetime in `T` is the one of `h`. A panic alone loses `x` there, so `h` is no provider
+    // and `x` leaks, but where `lose` ends it nothing excuses that.
+    .{ null, contexts ++ alike ++ held ++ "fn keep<T>(x: T, h: &Heap) -> T { may(); x }", "let h = Heap(0); let n = 1; let r = &n; keep(Mem(&raw const r as *mut &i32), &h).end(&h); 0" },
+    .{ "lifetime", contexts ++ alike ++ held ++ "fn lose<T>(x: T, h: &Heap) { may(); }", "let h = Heap(0); let n = 1; let r = &n; lose(Mem(&raw const r as *mut &i32), &h); 0" },
+    // Written out, the author can name the lifetime, so the panic is refused as before.
+    .{ "lifetime", contexts ++ alike ++ held ++ "fn keep<'a>(x: Mem<'a>, h: &Heap) -> Mem<'a> { may(); x }", "let h = Heap(0); let n = 1; let r = &n; keep(Mem(&raw const r as *mut &i32), &h).end(&h); 0" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
@@ -169,6 +195,7 @@ const contexts =
 ;
 const pool = "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } ";
 const brands = "struct Dev<'a>(*mut &'a i32); #[blaze::linear] struct Mem<'a>(*mut &'a i32); ";
+const held = brands ++ "impl<'a> With<&'a Heap> for Mem<'a> { fn end(self, _h: &'a Heap) { let Mem(_) = self; } } ";
 const bounded = brands ++ "impl<'a: 'b, 'b> With<&Dev<'b>> for Mem<'a> { fn end(self, _d: &Dev<'b>) { let Mem(_) = self; } } ";
 const lent = "#[blaze::linear] struct Lent<'a>(&'a i32); impl<'a> With<&Heap> for Lent<'a> { fn end(self, _h: &Heap) { let Lent(_) = self; } } fn more(n: &mut i32) -> bool { *n += 1; *n > 9 } ";
 const teardowns = [_]Case{

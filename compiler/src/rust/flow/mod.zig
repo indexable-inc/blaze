@@ -274,7 +274,10 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = try judged(ts, q, f) };
     var settled = try teardown.settle(a, built, plan);
     const b = &settled;
-    if (needsCheck(proven, plan.reached)) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
+    if (needsCheck(proven, plan.reached)) while (try checked(a, ts, b, q, proven)) |f| {
+        if (proven.part == .instance and try teardown.unprovable(a, b, plan, f)) continue;
+        return .{ .fault = try judged(ts, q, f) };
+    };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
     var facts = proven;
     if (facts.cache) |c| facts.cache = c.proved orelse c;

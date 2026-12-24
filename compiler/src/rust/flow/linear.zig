@@ -368,12 +368,28 @@ pub const Plan = struct {
     /// An error exit ends what a panic would end: values whose author wrote a `Drop`.
     fn abandon(p: *const Plan, state: anytype) void {
         for (p.roots) |id| {
-            if (id == none) continue;
-            const n = p.nodes[id];
-            for (n.lo..n.hi) |i| {
-                if (p.slots[i].bits.bound and p.first(state, @intCast(i), @intCast(i + 1)) != null) break;
-            } else p.fill(state, n.lo, n.hi, false);
+            if (id != none and !p.stuck(state, id, false)) p.fill(state, p.nodes[id].lo, p.nodes[id].hi, false);
         }
+    }
+    /// Whether something in `id` is owed that no `Drop` ends. With `covered`, the `Drop` of an owner around it ends what it
+    /// holds. That one runs only while the owner is whole: one that was taken apart lost its mark, and its fields are on
+    /// their own.
+    fn stuck(p: *const Plan, state: anytype, id: u32, covered: bool) bool {
+        const n = p.nodes[id];
+        if (p.first(state, n.lo, n.hi) == null) return false;
+        var under = covered;
+        if (n.self != none and p.first(state, n.self, n.self + 1) != null) {
+            const bits = p.slots[n.self].bits;
+            if (bits.bound and (!covered or bits.must_handle)) return true;
+            under = under or !bits.bound and p.types.nodes.items[n.type].ends_held;
+        }
+        if (n.rest != none and p.first(state, n.rest, n.rest + 1) != null) {
+            const bits = p.slots[n.rest].bits;
+            if (bits.bound and (!under or bits.must_handle)) return true;
+        }
+        var c = n.first;
+        while (c != none) : (c = p.nodes[c].next) if (p.stuck(state, c, under)) return true;
+        return false;
     }
 
     pub fn arrive(p: *const Plan, state: anytype, arg: g.Local) void {
