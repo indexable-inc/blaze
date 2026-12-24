@@ -32,7 +32,8 @@ pub const Inventory = saved.Inventory;
 
 pub fn measured(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, inventory: ?*Inventory) !Image {
     hits.* = 0;
-    if (home == null) return generate(a, target, input, options.goal, null, null);
+    // Its functions are quick to write and name each other by number, so none are kept.
+    if (home == null or target == .wasm32) return generate(a, target, input, options.goal, null, null);
     const dir = home.?;
     var session: Session = .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options };
     defer session.deinit();
@@ -82,10 +83,12 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
         .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
         .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, store) },
         .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, store) },
+        .wasm32 => .{ .wasm32 = try @import("wasm.zig").compileModule(a, &module) },
     };
     if (ex) |log| {
         try explain.Trace.capture(&module, "native");
         switch (image) {
+            .wasm32 => return error.GapExplainTarget,
             inline else => |machine| {
                 try @import("explain_module.zig").check(scratch, input, machine);
                 try explain.write(a, &out, log, &module, @tagName(goal), target.triple(), machine);
@@ -206,7 +209,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
     var rows: Rows = .{};
     const options: saved.Options = .{ .name = "module" };
     var inventory: Inventory = .{ .a = a, .stream = .{ .context = &rows, .emit = Rows.emit } };
-    for (std.enums.values(executable.Target)) |target| {
+    for (executable.Target.systems) |target| {
         rows = .{};
         const first = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(0, hits);
@@ -487,7 +490,7 @@ test "explain filtered caller includes the leaf before inlining and follows join
     try caller.ret(v);
     _ = try m.addFunction(a, try caller.finish());
     var hits: usize = 0;
-    for (std.enums.values(executable.Target)) |target| {
+    for (executable.Target.systems) |target| {
         const opts: saved.Options = .{ .name = "caller", .goal = .size };
         var log = Explanation{ .entry = 1, .symbols = &.{ "twice", "caller" }, .filter = "caller" };
         const plain = try build(a, t.io, null, target, &m, &hits, opts);
@@ -543,7 +546,7 @@ test "explain includes vector stack homes in the allocation input" {
     try b.ret(try b.load64(ptr, 0));
     _ = try m.addFunction(a, try b.finish());
     var hits: usize = 0;
-    for (std.enums.values(executable.Target)) |target| {
+    for (executable.Target.systems) |target| {
         var log = Explanation{ .symbols = &.{"vector"} };
         _ = try buildExplained(a, t.io, null, target, &m, &hits, .{ .name = "vector", .goal = .build }, &log);
         const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
@@ -671,6 +674,7 @@ test "explain replays every data byte and relocation into Mach-O and Arm ELF" {
         wrong.globals = .fromOwnedSlice(try a.dupe(u8, m.globals.items));
         wrong.globals.items[counter] ^= 1;
         switch (image) {
+            .wasm32 => unreachable,
             inline else => |machine| try t.expectError(error.GlobalLayoutMismatch, @import("explain_module.zig").check(a, &wrong, machine)),
         }
     }

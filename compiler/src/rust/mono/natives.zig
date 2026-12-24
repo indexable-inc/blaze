@@ -113,6 +113,7 @@ pub const Natives = struct {
             .sysv, .aapcs64 => .elf,
             .win64 => .coff,
             .apple_arm64 => .macho,
+            .wasm32 => return n.refuse(queue, error.GapObjectFormat, m.name, "for another system"),
         };
         if (o.format != format) return n.refuse(queue, error.GapObjectFormat, m.name, "for another system");
         const number: u32 = @intCast(n.loaded.items.len);

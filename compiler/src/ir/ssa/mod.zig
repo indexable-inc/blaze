@@ -358,10 +358,10 @@ pub const Machine = struct {
     frame: u32,
     /// Where the code is that a text in the source stands for, without what the compiler put around it.
     text: [2]u32 = @splat(0),
-    /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
+    /// The compiler chose the instruction, for a vendor intrinsic.
     vendor: bool = false,
-    /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
-    register_only: bool = false,
+    /// What the instruction can touch beyond its arguments. Unclassified instructions can even do IO.
+    touches: enum(u8) { unknown, registers, state, storage } = .unknown,
     /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
     one: ?One = null,
 
@@ -837,8 +837,18 @@ pub const Module = struct {
     /// What the outside calls. The optimizer drops what these do not reach. Null where someone asks for functions by
     /// number later.
     entries: ?[]const FnId = null,
+    /// The functions that the host of a library calls, for a target where the image has their names.
+    exports: []const Export = &.{},
     /// What `rodata` and `globals` consist of, for `ir/opt/reach.zig`. Thread-locals are not here.
     pieces: std.ArrayListUnmanaged(Piece) = .empty,
+
+    pub const Export = struct {
+        name: []const u8,
+        function: FnId,
+        /// What the host sees. In the function every whole number is a word.
+        params: []const IrType,
+        result: IrType,
+    };
 
     pub const Piece = struct {
         at: u32,

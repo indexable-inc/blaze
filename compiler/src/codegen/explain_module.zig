@@ -43,6 +43,7 @@ pub fn write(a: A, w: *W, ex: *const Explanation, m: *const Module, target: Targ
         .aarch64_macos => "LC_MAIN",
         .aarch64_linux, .x86_64_linux => if (linked != 0) "__libc_start_main" else if (m.threads.offsets.len != 0) "tls_main_exit_group" else "main_exit_group",
         .x86_64_windows => "main_exit",
+        .wasm32 => return error.GapExplainTarget,
     };
     try line(w, .{ .entry = ex.entry, .startup = start });
     try calls(a, w, m, spans, slots, target, ex.libraries);
@@ -296,7 +297,7 @@ fn calls(a: A, w: *W, m: *const Module, spans: []const Span, slots: []const ssa.
         const library: ?S = if (def != null or sym.library != null) sym.library else switch (target) {
             .aarch64_macos => if (libraries.len == 0) @import("macho_layout.zig").LIBSYSTEM_PATH else null,
             .x86_64_windows => (try @import("pe_coff.zig").Import.of(sym)).library,
-            .aarch64_linux, .x86_64_linux => null,
+            .aarch64_linux, .x86_64_linux, .wasm32 => null,
         };
         try line(w, .{ .import = id, .name = sym.name, .library = library, .weak = sym.weak, .signatures = list.items, .definition = def });
     }

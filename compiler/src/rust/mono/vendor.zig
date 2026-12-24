@@ -50,6 +50,20 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
             try slots.append(a, try assembly.slot(queue, t, @intCast(i)));
         }
     };
+    if (row == .wasm) {
+        if (shapes.len == 0 or shapes[0].constant != 0) return refuse(queue, link, " needs memory zero");
+        if (slots.items.len != 1) return refuse(queue, link, " needs one result");
+        const places = try a.alloc(maker.Slot, inputs.items.len);
+        for (places, 0..) |*to, i| to.* = try assembly.slot(queue, in.?, @intCast(i));
+        const body = vendor.wasm.body(a, row.wasm, places, slots.items[0]) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.InvalidVendorIntrinsic => return refuse(queue, link, " with these types"),
+        };
+        return assembly.invoke(queue, r, block, .{ .code = body, .refs = &.{}, .frame = 0, .vendor = true, .touches = switch (row.wasm) {
+            .size => .state,
+            .grow => .storage,
+        } }, inputs.items, in, out, depth);
+    }
     // Only the function around the call says which processor it is for.
     const vex = if (row.older()) |feature| blk: {
         if (processor.has(queue.q, r.owner, feature)) break :blk true;
@@ -70,14 +84,14 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
     const register_only = switch (row) {
         .arm => |arm| arm.registerOnly(),
-        .x86 => false,
+        .x86, .wasm => false,
     };
     var one = if (register_only) try vendor.single(a, target, made) else null;
     if (one) |*x| {
         for (x.in[0..x.count], 0..) |*part, i| part.* = try piece(assembly.slot(queue, in.?, @intCast(i)));
         x.out = try piece(slots.items[0]);
     }
-    try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = function.frame, .text = function.text, .vendor = true, .register_only = register_only, .one = one }, inputs.items, in, out, depth);
+    try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = function.frame, .text = function.text, .vendor = true, .touches = if (register_only) .registers else .unknown, .one = one }, inputs.items, in, out, depth);
 }
 
 fn piece(slot: anyerror!maker.Slot) !ssa.Machine.One.Part {

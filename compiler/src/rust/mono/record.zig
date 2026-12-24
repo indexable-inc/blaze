@@ -539,6 +539,7 @@ pub const Lane = struct {
     fn start(l: *Lane) !void {
         const v = l.variant;
         l.out = .{ .target = v.options.target };
+        l.out.module.word = l.worker.types.global.word;
         const a = l.arena.allocator();
         try l.local.init(a);
         l.asks = .{ .a = a };

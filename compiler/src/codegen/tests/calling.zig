@@ -53,6 +53,7 @@ pub fn callerConvention(comptime target: Target) std.lang.CallingConvention {
         .win64 => .{ .x86_64_win = .{} },
         .apple_arm64 => .{ .aarch64_aapcs_darwin = .{} },
         // Zig has no AAPCS call on Darwin. The two agree while every stack argument is 8 bytes wide.
+        .wasm32 => @compileError("no machine calls WebAssembly"),
         .aapcs64 => if (host.os.tag.isDarwin()) .c else .{ .aarch64_aapcs = .{} },
     };
 }

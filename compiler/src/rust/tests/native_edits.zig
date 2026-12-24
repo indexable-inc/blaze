@@ -91,6 +91,7 @@ fn sequence(fault: bool) !void {
         if (!std.mem.eql(u8, want, got)) return error.DifferentProgram;
         var code = switch (hot) {
             inline .aarch64_macos, .aarch64_linux, .x86_64_linux, .x86_64_windows => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(a, compiled),
+            .wasm32 => unreachable,
         };
         defer code.deinit();
         const run = try code.getFn(*const fn () callconv(.c) i32, at);
