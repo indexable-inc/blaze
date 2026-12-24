@@ -138,11 +138,3 @@ fn handle(sig: p.SIG, _: *const p.siginfo_t, raw: ?*anyopaque) callconv(.c) void
     // RESETHAND selected SIG_DFL. Queue delivery even for advancing traps.
     if (std.c.raise(sig) != 0) std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
 }
-pub noinline fn printCurrentBacktrace(reason: []const u8) void {
-    if (!enabled) return;
-    const t = active.load(.acquire) orelse return;
-    write("blaze panic: ");
-    write(reason);
-    write("\n");
-    walk(t.*, site(@returnAddress()), @frameAddress(), @frameAddress(), 0);
-}
