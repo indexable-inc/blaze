@@ -48,7 +48,7 @@ pub fn read(a: A, line: []const u8) error{ NoChoice, OutOfMemory }!Rule {
     leaves(rule.lhs, &bound);
     // One instruction replaces one, and it reads what the left side has found.
     if (!isConstant(rule.rhs) and rule.rhs == .node) switch (rule.rhs.node.head) {
-        .op => |op| if (op == .select or op == .gep) return error.NoChoice,
+        .op => |op| if (op == .gep) return error.NoChoice,
         .address => if (rule.lhs.node.head != .address or rule.rhs.node.args[0] != .leaf or rule.rhs.node.args[0].leaf != .x) return error.NoChoice,
         else => return error.NoChoice,
     };
@@ -285,7 +285,12 @@ pub fn rewrite(facts: *const Facts, head: Head, args: [3]u32) ?Replacement {
             else => unreachable,
         };
         return switch (to.head) {
-            .op => |op| .{ .op = .{ .op = op, .l = m.operand(to.args[0]) orelse continue, .r = m.operand(to.args[1]) orelse continue } },
+            .op => |op| .{ .op = .{
+                .op = op,
+                .l = m.operand(to.args[0]) orelse continue,
+                .r = m.operand(to.args[1]) orelse continue,
+                .third = if (op == .select) m.operand(to.args[2]) orelse continue else null,
+            } },
             .address => .{ .address = .{ .base = m.v[0], .disp = std.math.cast(u32, m.word(to.args[1]) orelse continue) orelse continue } },
             else => unreachable,
         };
@@ -445,7 +450,7 @@ test "a rule from a file is read, matched and doubted like one of the table" {
         errdefer std.debug.print("{s}\n", .{line});
         if (reads) try t.expect(wrong(try read(a, line), 20_000) == null) else try t.expectError(error.NoChoice, read(a, line));
     }
-    for ([_][]const u8{ "", "x => x", "(add x W) => x", "(add x A) => x if x", "(add x A) => (add x B)", "(add x A) => (add x (add A B))", "(add x y)", "(add x) => x", "(add x y) => z", "(add x y) => A", "(add x y) => (add x (add x y))", "(add x y) => x if pow2(A)", "(call x y) => x", "(add x y) => x if maybe", "(op x y) => x", "(add x y)) => x", "(gep x y z) => x", "(add (low8 x) y) => x", "(add x A+B) => x", "(select x y z) => (select x y z)" }) |line| {
+    for ([_][]const u8{ "", "x => x", "(add x W) => x", "(add x A) => x if x", "(add x A) => (add x B)", "(add x A) => (add x (add A B))", "(add x y)", "(add x) => x", "(add x y) => z", "(add x y) => A", "(add x y) => (add x (add x y))", "(add x y) => x if pow2(A)", "(call x y) => x", "(add x y) => x if maybe", "(op x y) => x", "(add x y)) => x", "(gep x y z) => x", "(add (low8 x) y) => x", "(add x A+B) => x", "(add x y) => (gep x y 1)" }) |line| {
         errdefer std.debug.print("{s}\n", .{line});
         try t.expectError(error.NoChoice, read(a, line));
     }
@@ -468,4 +473,24 @@ test "a function is rewritten by a rule from a file" {
         _ = try @import("pipeline.zig").optimizeFunc(t.allocator, &f);
         try t.expectEqual(with, std.mem.findScalar(Op, f.insts.items(.op), .sub) != null);
     }
+}
+
+test "a rule from a file makes a select of a word and of another select" {
+    const t = std.testing;
+    const choices = @import("choices.zig");
+    defer choices.forget(t.allocator);
+    var bad: []const u8 = "";
+    try choices.read(t.allocator, "rule (add x (sub 0 y)) => (select y x 3)\nrule (select (cmp_ult x y) z x) => (select x y z)\n", &bad);
+    var b = try ssa.SsaBuilder.init(t.allocator, "f", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x, const y, const z = .{ try b.param(0), try b.param(1), try b.param(2) };
+    const sum = try b.add(x, try b.sub(try b.constU64(0), y));
+    try b.ret(try b.mul(sum, try b.select(.u64, try b.cmp(.cmp_ult, x, y), z, x)));
+    var f = try b.finish();
+    defer f.deinit(t.allocator);
+    _ = try @import("pipeline.zig").optimizeFunc(t.allocator, &f);
+    var count: std.EnumArray(Op, u32) = .initFill(0);
+    for (f.insts.items(.op)) |op| count.getPtr(op).* += 1;
+    try t.expectEqual([4]u32{ 2, 0, 0, 0 }, .{ count.get(.select), count.get(.sub), count.get(.add), count.get(.cmp_ult) });
 }

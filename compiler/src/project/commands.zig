@@ -2983,6 +2983,77 @@ test "project.world a crate that does no input or output can be tested" {
     try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 
+test "project.world loops in a function that must not panic" {
+    // A loop kind, the function with it, its call, what that gives, and else where the panic comes from. The real library
+    // decides this: `for` over a slice goes through functions of it, and an assertion there that holds always must not count.
+    const Loop = struct { S, S, S, union(enum) { gives: S, panics: S } };
+    const loops = [_]Loop{
+        .{ "slice", "(l: &[u32]) -> u32 { let mut n = 0; for x in l { n ^= x; } n }", "(&[1, 6])", .{ .gives = "7" } },
+        .{ "empty", "(l: &[()]) -> u32 { let mut n = 0; for _ in l { n ^= 3; } n }", "(&[(), (), ()])", .{ .gives = "3" } },
+        .{ "given", "<T: Copy + PartialEq>(l: &[T], t: T) -> bool { for &x in l { if x == t { return true; } } false }", "(&[1, 2], 2)", .{ .gives = "true" } },
+        .{ "array", "(l: [u32; 3]) -> u32 { let mut n = 0; for x in l { n ^= x; } n }", "([1, 2, 4])", .{ .gives = "7" } },
+        .{ "vec", "(l: &Vec<u32>) -> u32 { let mut n = 0; for x in l { n ^= x; } n }", "(&vec![1, 6])", .{ .gives = "7" } },
+        .{ "iter", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter() { n ^= x; } n }", "(&[1, 6])", .{ .gives = "7" } },
+        .{ "iter_mut", "(l: &mut [u32]) -> u32 { for x in l.iter_mut() { *x ^= 1; } let mut n = 0; for x in l { n ^= *x; } n }", "(&mut [1, 6, 8])", .{ .gives = "14" } },
+        .{ "rev", "(l: &[u32]) -> u32 { let mut n = 0u32; for x in l.iter().rev() { n = n.wrapping_mul(3) ^ x; } n }", "(&[1, 2])", .{ .gives = "7" } },
+        .{ "copied", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().copied() { n ^= x; } n }", "(&[1, 6])", .{ .gives = "7" } },
+        .{ "map", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().map(|x| x ^ 8) { n ^= x; } n }", "(&[1, 2, 4])", .{ .gives = "15" } },
+        .{ "filter", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().filter(|x| **x > 1) { n ^= x; } n }", "(&[1, 6])", .{ .gives = "6" } },
+        .{ "take", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().take(1) { n ^= x; } n }", "(&[1, 6])", .{ .gives = "1" } },
+        .{ "skip", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().skip(1) { n ^= x; } n }", "(&[1, 6])", .{ .gives = "6" } },
+        .{ "chain", "(l: &[u32], r: &[u32]) -> u32 { let mut n = 0; for x in l.iter().chain(r) { n ^= x; } n }", "(&[1, 2], &[4])", .{ .gives = "7" } },
+        .{ "zip", "(l: &[u32], r: &[u32]) -> u32 { let mut n = 0; for (x, y) in l.iter().zip(r) { n ^= x & y; } n }", "(&[1, 6], &[3, 4])", .{ .gives = "5" } },
+        .{ "chars", "(l: &str) -> u32 { let mut n = 0; for x in l.chars() { n ^= x as u32; } n }", "(\"abc\")", .{ .gives = "96" } },
+        .{ "char_indices", "(l: &str) -> usize { let mut n = 0; for (i, x) in l.char_indices() { n ^= i ^ x as usize; } n }", "(\"abc\")", .{ .gives = "99" } },
+        .{ "bytes", "(l: &str) -> u32 { let mut n = 0; for x in l.bytes() { n ^= x as u32; } n }", "(\"abc\")", .{ .gives = "96" } },
+        .{ "split", "(l: &str) -> usize { let mut n = 0; for x in l.split(|c| c == ',') { n ^= x.len(); } n }", "(\"a,bc\")", .{ .gives = "3" } },
+        .{ "range", "(l: u32) -> u32 { let mut n = 0; for x in 0..l { n ^= x; } n }", "(3)", .{ .gives = "3" } },
+        .{ "range_to", "(l: u32) -> u32 { let mut n = 0; for x in 0..=l { n ^= x; } n }", "(4)", .{ .gives = "4" } },
+        .{ "range_rev", "(l: u32) -> u32 { let mut n = 0; for x in (0..l).rev() { n ^= x; } n }", "(3)", .{ .gives = "3" } },
+        // Without a `for`, by the same length.
+        .{ "any", "(l: &[u32]) -> bool { l.iter().any(|x| *x == 2) }", "(&[1, 2])", .{ .gives = "true" } },
+        .{ "position", "(l: &[u32]) -> Option<usize> { l.iter().position(|x| *x == 2) }", "(&[1, 2])", .{ .gives = "Some(1)" } },
+        .{ "len", "(l: &[u32]) -> usize { l.iter().len() }", "(&[1, 2])", .{ .gives = "2" } },
+        .{ "max", "(l: &[u32]) -> Option<&u32> { l.iter().max() }", "(&[1, 2])", .{ .gives = "Some(&2)" } },
+        // The count can go over, a size of 0 panics, and the search for a character expects its bytes to fit.
+        .{ "enumerate", "(l: &[u32]) -> usize { let mut n = 0; for (i, x) in l.iter().enumerate() { n ^= i ^ *x as usize; } n }", "(&[1, 2])", .{ .panics = "add" } },
+        .{ "chunks", "(l: &[u32]) -> usize { let mut n = 0; for x in l.chunks(2) { n ^= x.len(); } n }", "(&[1, 2])", .{ .panics = "chunks" } },
+        .{ "chunks_exact", "(l: &[u32]) -> usize { let mut n = 0; for x in l.chunks_exact(2) { n ^= x.len(); } n }", "(&[1, 2])", .{ .panics = "chunks_exact" } },
+        .{ "windows", "(l: &[u32]) -> usize { let mut n = 0; for x in l.windows(2) { n ^= x.len(); } n }", "(&[1, 2])", .{ .panics = "windows" } },
+        .{ "step_by", "(l: u32) -> u32 { let mut n = 0; for x in (0..l).step_by(2) { n ^= x; } n }", "(4)", .{ .panics = "step_by" } },
+        .{ "split_char", "(l: &str) -> usize { let mut n = 0; for x in l.split(',') { n ^= x.len(); } n }", "(\"a,bc\")", .{ .panics = "split" } },
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const head = "#![feature(register_tool)] #![register_tool(blaze)]\n";
+    var good: std.ArrayList(u8) = .empty;
+    try good.appendSlice(a, head);
+    for (loops) |loop| {
+        const function = try std.fmt.allocPrint(a, "#[blaze::limit(panic, alloc, block)] fn {s}{s}\n", .{ loop[0], loop[1] });
+        switch (loop[3]) {
+            .gives => |value| try good.print(a, "{s}#[test] fn t_{s}() {{ assert_eq!({s}{s}, {s}); }}\n", .{ function, loop[0], loop[0], loop[2], value }),
+            // One refusal hides the next, so each has a build.
+            .panics => |from| {
+                var said = Io.Writer.Allocating.init(a);
+                errdefer std.debug.print("{s}: {s}\n", .{ loop[0], said.written() });
+                try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.fmt.allocPrint(a, "{s}{s}#[test] fn t() {{ {s}{s}; }}\n", .{ head, function, loop[0], loop[2] }) });
+                const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &said.writer);
+                try t.expect(made.status != 0);
+                try t.expect(std.mem.find(u8, said.written(), try std.fmt.allocPrint(a, "Forbidden effect panic in {s} -> {s}", .{ loop[0], from })) != null);
+            },
+        }
+    }
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}\n", .{out.written()});
+    const made = try trial.build(good.items, &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+}
+
 /// A package whose tests are built and run here, with the library open for all its builds.
 const Trial = struct {
     a: A,

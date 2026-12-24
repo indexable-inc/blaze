@@ -29,6 +29,8 @@ pub const Pass = enum {
     disjoint,
     facts,
     threading,
+    /// Ways that meet twice in a row meet once.
+    joins,
     sinking,
     wanted_bits,
     private_layout,
