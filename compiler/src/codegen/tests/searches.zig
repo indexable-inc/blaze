@@ -217,9 +217,9 @@ test "a search in vectors gives what the loop gives, for every length, place and
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
         var made = try opt.lowerLoops(a, &f);
-        defer made.function.?.deinit(a);
-        try ssa.validateFunc(a, &made.function.?, null);
-        try std.testing.expect(vectors(&made.function.?));
+        defer made.?.deinit(a);
+        try ssa.validateFunc(a, &made.?, null);
+        try std.testing.expect(vectors(&made.?));
         if (!runs_here) continue;
         const code = try Code.init(a, &f);
         defer code.deinit();
@@ -334,9 +334,9 @@ test "a search inside a loop over lines leaves the outer loop its values" {
     defer f.deinit(a);
     _ = try opt.optimizeFunc(a, &f);
     var made = try opt.lowerLoops(a, &f);
-    defer made.function.?.deinit(a);
-    try ssa.validateFunc(a, &made.function.?, null);
-    try std.testing.expect(vectors(&made.function.?));
+    defer made.?.deinit(a);
+    try ssa.validateFunc(a, &made.?, null);
+    try std.testing.expect(vectors(&made.?));
     if (!runs_here) return;
     const code = try Code.init(a, &f);
     defer code.deinit();
@@ -365,8 +365,7 @@ test "a loop that writes, calls, or leaves for another reason than its byte stay
         defer f.deinit(a);
         // The way back that is there twice would be joined before the search saw it.
         if (why != .second_way_back) _ = try opt.optimizeFunc(a, &f);
-        const made = try opt.lowerLoops(a, &f);
-        var out = made.function orelse continue;
+        var out = try opt.lowerLoops(a, &f) orelse continue;
         defer out.deinit(a);
         try std.testing.expect(!vectors(&out));
     }

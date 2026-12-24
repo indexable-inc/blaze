@@ -46,7 +46,7 @@ fn vectors(source: []const u8) !usize {
     for (product.module.functions.items) |*f| {
         if (f.attrs.inlining != .never) continue;
         const lowered = try opt.lowerLoops(a, f);
-        const g = if (lowered.function) |*g| g else f;
+        const g = if (lowered) |*g| g else f;
         var count: usize = 0;
         for (g.insts.items(.op)) |op| count += @intFromBool(op == .v128 or op == .vector);
         return count;

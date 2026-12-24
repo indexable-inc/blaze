@@ -12,8 +12,6 @@ pub const Pass = enum {
     /// Two locals in memory have one place.
     shared_places,
     // One function.
-    loop_kernels,
-    vector_maps,
     diamonds,
     aligned_slots,
     /// A local that calls borrow now and then is values between them.
@@ -41,10 +39,7 @@ pub const Pass = enum {
     short_loops,
     /// The turns of a loop that do not touch each other are done several at once.
     loop_lanes,
-    periodic,
     unroll,
-    /// One branch asks about the checks of four turns.
-    joined_checks,
     /// Several tests of what is left, one behind the other, are one test for all of it.
     one_test,
     scalar_evolution,
@@ -70,7 +65,6 @@ pub const Pass = enum {
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
     proofs,
     // A function that is about to be emitted.
-    reductions,
     rotations,
     /// A mask as part of the operation that makes the word.
     low_parts,

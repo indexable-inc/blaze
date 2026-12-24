@@ -5,7 +5,6 @@ comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/cfg.zig");
-    _ = @import("ir/opt/checked.zig");
     _ = @import("ir/opt/choices.zig");
     _ = @import("ir/opt/dce_layout.zig");
     _ = @import("ir/opt/devirt.zig");
@@ -29,12 +28,10 @@ comptime {
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
     _ = @import("ir/opt/one_test.zig");
-    _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/pointer_walks.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/reach.zig");
-    _ = @import("ir/opt/reductions.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rotate.zig");
     _ = @import("ir/opt/rules.zig");

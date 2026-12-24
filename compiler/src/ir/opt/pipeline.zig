@@ -215,15 +215,8 @@ const Passes = struct {
         return std.mem.findScalar(ssa.Op, p.func.insts.items(.op), .stack_alloc) != null;
     }
 
-    /// Known kernels, then values, blocks and stack slots for the first time.
+    /// Values, blocks and stack slots for the first time.
     fn straighten(p: *Passes) !void {
-        p.begin();
-        const kernels = if (runs(.loop_kernels)) try @import("loop_egraph.zig").run(p.scratch.allocator(), p.func, p.callees) else 0;
-        try p.done("loop_egraph", kernels != 0);
-        p.stats.strength_reduced += kernels;
-        p.begin();
-        const mapped = runs(.vector_maps) and @import("autovec.zig").run(p.func);
-        try p.done("autovec", mapped);
         if (p.func.insts.len > 32768) {
             p.stats.merge(try optimizePass(.dev, p.allocator, p.func, p.scratch.allocator(), p.callees, false, p.trace));
             p.scratch.reset();
@@ -341,23 +334,12 @@ const Passes = struct {
         if (wide) try p.scalar();
         if (p.func.blocks.items.len < 4) return laid or wide;
         p.begin();
-        const repeated = runs(.periodic) and try @import("periodic.zig").runWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
-        try p.done("periodic", repeated);
-        if (repeated) {
-            try p.scalar();
-            _ = try p.select();
-        }
-        p.begin();
         const unrolled = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator());
         try p.done("autovec", unrolled);
         p.begin();
-        const joined = runs(.joined_checks) and try @import("checked.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("checked", joined);
-        if (joined) try p.scalar();
-        p.begin();
         const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("scev", evolved);
-        return laid or wide or repeated or unrolled or joined or evolved;
+        return laid or wide or unrolled or evolved;
     }
 
     fn divisions(p: *Passes) !bool {

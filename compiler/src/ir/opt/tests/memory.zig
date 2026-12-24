@@ -435,33 +435,15 @@ test "byte search and sum reject loop-carried stores" {
             var f = try b.finish();
             defer f.deinit(a);
             try ssa.validateFunc(a, &f, null);
-            if (bounded) {
-                _ = try opt.optimizeFunc(a, &f);
-                try ssa.validateFunc(a, &f, null);
-                try std.testing.expectEqual(!write, std.mem.findScalar(Op, f.insts.items(.op), .memchr) != null);
-                continue;
-            }
-            const reductions = @import("../reductions.zig");
-            const changed = if (search) blk: {
-                try std.testing.expect(!@import("../autovec.zig").run(&f));
-                break :blk @import("../autovec.zig").runPageSafe(&f);
-            } else if (try reductions.lower(a, &f)) |result| blk: {
-                f.deinit(a);
-                f = result;
-                break :blk true;
-            } else false;
-            try std.testing.expectEqual(!write, changed);
-            try ssa.validateFunc(a, &f, null);
-            const ops = f.insts.items(.op);
+            _ = try opt.optimizeFunc(a, &f);
+            var lowered = try opt.lowerLoops(a, &f);
+            defer if (lowered) |*g| g.deinit(a);
+            const made = if (lowered) |*g| g else &f;
+            try ssa.validateFunc(a, made, null);
+            const ops = made.insts.items(.op);
             try std.testing.expectEqual(write, std.mem.findScalar(Op, ops, .store8) != null);
-            if (!write) {
-                if (search) {
-                    try std.testing.expect(std.mem.findScalar(Op, ops, .memchr) != null);
-                } else {
-                    const site = std.mem.findScalar(Op, ops, .vector) orelse return error.MissingReduction;
-                    try std.testing.expect(ssa.VectorOp.decode(f.insts.items(.aux)[site]) == .vsum_u8x16);
-                }
-            }
+            const vectors = std.mem.findScalar(Op, ops, .v128) != null or std.mem.findScalar(Op, ops, .vector) != null;
+            try std.testing.expectEqual(!write, vectors);
         }
     }
 }

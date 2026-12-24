@@ -220,28 +220,19 @@ pub fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32
     });
 }
 
-pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page_safe: bool) !void {
+pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32)) !void {
     try code.appendSlice(allocator, &.{
         enc.andByteW(1, 1),
         enc.movReg(3, 0),
         enc.movReg(4, 2),
         enc.dup16B(4, 1),
     });
-    const retry = code.items.len;
-    var crossings: [2]usize = undefined;
     var hits: [2]usize = undefined;
     inline for (.{ 64, 16 }, 0..) |width, idx| {
         const scan = code.items.len;
         try code.append(allocator, enc.cmpImm(4, width));
         const tail = code.items.len;
         try code.append(allocator, enc.NOP);
-        // An early return proves readability only through the first hit.
-        // Peel at page boundaries before issuing any speculative load.
-        if (page_safe) {
-            try code.appendSlice(allocator, &.{ enc.ubfx(9, 3, comptime enc.BitRange.init(0, 12).?), enc.cmpImm(9, 4096 - width) });
-            crossings[idx] = code.items.len;
-            try code.append(allocator, enc.NOP);
-        }
         if (width == 64) try code.append(allocator, enc.prfm(enc.PLDL1STRM, 3, 64));
         inline for (0..width / 16) |v| try code.append(allocator, enc.ldrQ(v, 3, v));
         inline for (0..width / 16) |v| try code.append(allocator, enc.cmeq16B(v, v, 4));
@@ -263,9 +254,6 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
     }
 
     const scalar = code.items.len;
-    if (page_safe) {
-        for (crossings) |cross| code.items[cross] = enc.bCond(.hi, @intCast(scalar - cross));
-    }
     try code.appendSlice(allocator, &.{
         enc.NOP,
         enc.ldrbImm(9, 3, 0),
@@ -277,7 +265,7 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
         enc.addImm(3, 3, 1, false),
         enc.subImm(4, 4, 1, false),
     });
-    try code.append(allocator, enc.b(-@as(i26, @intCast(code.items.len - (if (page_safe) retry else scalar)))));
+    try code.append(allocator, enc.b(-@as(i26, @intCast(code.items.len - scalar))));
     code.items[scalar] = enc.cbz(4, @intCast(code.items.len - scalar));
     try code.append(allocator, enc.movn(3, 0, 0));
     const miss = code.items.len;

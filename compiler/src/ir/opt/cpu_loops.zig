@@ -11,31 +11,20 @@ const sets = @import("sets.zig");
 const pipeline = @import("pipeline.zig");
 const runs = @import("../passes.zig").runs;
 
-pub const Lowered = struct {
-    /// None if the function stays as it is.
-    function: ?Function = null,
-    /// It reads past the end of an array, but never into the next page.
-    page_safe: bool = false,
-};
-
-/// For one function that is about to be emitted. `f` may belong to someone else.
-pub fn lower(a: Allocator, f: *const Function) !Lowered {
-    var made: Lowered = .{ .function = if (runs(.reductions)) try @import("reductions.zig").lower(a, f) else null };
-    errdefer if (made.function) |*g| g.deinit(a);
-    if (runs(.byte_search) and autovec.searchCandidate(if (made.function) |*g| g else f)) {
-        if (made.function == null) made.function = try f.clone(a);
-        made.page_safe = autovec.runPageSafe(&made.function.?);
+/// For one function that is about to be emitted. `f` may belong to someone else. None if it stays as it is.
+pub fn lower(a: Allocator, f: *const Function) !?Function {
+    var made: ?Function = null;
+    errdefer if (made) |*g| g.deinit(a);
+    if (runs(.sets) and sets.candidate(if (made) |*g| g else f)) {
+        if (made == null) made = try f.clone(a);
+        _ = try sets.run(a, &made.?, a);
     }
-    if (runs(.sets) and sets.candidate(if (made.function) |*g| g else f)) {
-        if (made.function == null) made.function = try f.clone(a);
-        _ = try sets.run(a, &made.function.?, a);
-    }
-    const f_now = if (made.function) |*g| g else f;
+    const f_now = if (made) |*g| g else f;
     const search = runs(.byte_search) and byte_search.candidate(f_now);
     const bounds = runs(.sets) and sets.bounded(f_now);
     if (!search and !bounds and (!runs(.rotation) or !rotate.candidate(f_now.*))) return made;
-    if (made.function == null) made.function = try f.clone(a);
-    const g = &made.function.?;
+    if (made == null) made = try f.clone(a);
+    const g = &made.?;
     // The top asks once now, so its phis are copies. Each would be a move of its own in front of the loop.
     if (runs(.rotation) and try rotate.run(a, g, a)) try pipeline.unname(g, a);
     if (search) _ = try byte_search.run(a, g, a);

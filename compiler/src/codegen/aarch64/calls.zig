@@ -184,10 +184,10 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
     try self.result(i, 0);
 }
 
-pub fn memchr(self: Calls, i: ValueId, page_safe: bool) CodegenError!void {
+pub fn memchr(self: Calls, i: ValueId) CodegenError!void {
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
     try self.arguments(&.{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] }, null);
-    try emitMemchr(self.allocator, self.code, page_safe);
+    try emitMemchr(self.allocator, self.code);
     try self.result(i, 3);
 }
 
