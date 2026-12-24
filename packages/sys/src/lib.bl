@@ -60,6 +60,28 @@ mod header_errno;
 
 #[cfg(test)]
 mod test_support {
+    #[test]
+    fn errno_debug_keeps_variant_and_number() {
+        use crate::Errno;
+        use core::fmt::{self, Write};
+
+        struct Refuse;
+        impl Write for Refuse {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+
+        assert_eq!(format!("{:?}", Errno::NoEnt), "NoEnt");
+        assert_eq!(format!("{:?}", Errno::Unlisted(0)), "Unlisted(0)");
+        assert_eq!(format!("{:?}", Errno::Unlisted(u16::MAX)), "Unlisted(65535)");
+        assert_eq!(format!("{:x?}", Errno::Unlisted(255)), "Unlisted(ff)");
+        assert_eq!(format!("{:X?}", Errno::Unlisted(255)), "Unlisted(FF)");
+        assert_eq!(format!("{:*^7?}", Errno::Unlisted(10)), "Unlisted(**10***)");
+        assert_eq!(format!("{:+#06x?}", Errno::Unlisted(10)), "Unlisted(\n    +0x00a,\n)");
+        assert!(write!(&mut Refuse, "{:?}", Errno::Unlisted(1)).is_err());
+    }
+
     #[track_caller]
     pub(crate) fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
         match result {
