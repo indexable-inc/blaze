@@ -2259,6 +2259,13 @@ test "rust.flow a guard in a closure relies on a pointer that the closure did no
         .{ "fn f(o:&mut [i32],l:i32)->i32 {let g=|i:usize|match o[i] {0=>1,c if c<l=>2,_=>3}; 1}", 0 },
         .{ "fn f(mut o:[i32;2],l:i32)->i32 {let g=|i:usize|match o[1] {0=>1,_ if {o[1]=2; true}=>2,_=>3}; 1}", 510 },
         .{ "fn f(o:&mut [i32;2],l:i32)->i32 {let g=|i:usize|match o[1] {0=>1,_ if {o[1]=2; true}=>2,_=>3}; 1}", 510 },
+        // Through more than one pointer, of which the closure captured only what the last one points at.
+        .{ "fn f(o:&&V,l:i32)->i32 {let g=||match o.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&&&V,l:i32)->i32 {let g=||match o.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&mut &mut V,l:i32)->i32 {let g=||match o.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&(&V,u8),l:i32)->i32 {let g=||match o.0.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&mut &mut V,l:i32)->i32 {let mut g=||match o.a {Cmd::Go{to} if {o.a=Cmd::Stop; true}=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 506 },
+        .{ "fn f<'a>(o:&mut &'a V,n:&'a V)->i32 {let mut g=||match o.a {Cmd::Go{to} if {*o=n; true}=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 510 },
     });
 }
 
