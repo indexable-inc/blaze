@@ -67,7 +67,8 @@ fn all(sink: anytype, whole: ty.Ty, comptime what: enum { addressless, still }) 
         if ((try seen.getOrPut(a, t)).found_existing) continue;
         if (seen.count() > types_max) return false;
         switch (ts.get(t)) {
-            .prim => {},
+            .prim, .arbitrary_int => {},
+            .pattern => |x| try open.append(a, x.ty),
             inline .array, .slice => |x| try open.append(a, x.elem),
             .tuple => |x| for (ts.items(x.elems)) |e| try open.append(a, e.term()),
             .adt => |x| if (what == .still and sink.isCell(x.def) or !try sink.fields(t, &open)) return false,
