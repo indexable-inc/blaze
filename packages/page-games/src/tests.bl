@@ -32,6 +32,68 @@ fn each_tile_plays_and_its_own_game_survives_a_change_of_tile() {
 }
 
 #[test]
+fn space_is_a_button_and_never_a_pointer_at_the_top_left() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    key(mut games,0,5,false);
+    draw(mut games,&mut image,0,0.0,1.5,false).unwrap();
+    assert_eq!(games.balls[0].len,0);
+    for id in [1,4,5,6] {
+        key(mut games,id,5,true);
+        for t in [0.0,0.016] {
+            image.clear();
+            draw(mut games,&mut image,id,t,1.5,false).unwrap();
+        }
+    }
+    assert_eq!(games.crowds[0].vx,0.0);
+    assert_eq!(games.crowds[0].vy,0.0);
+    assert!(!games.boxes[0].drawing);
+    assert_eq!(games.tracks[0].spin,0.0);
+    let me = &games.snakes[0].worms[0];
+    assert!(me.len < 18.0);
+    assert_eq!(me.angle,me.want);
+}
+
+#[test]
+fn other_snakes_keep_moving_while_the_camera_waits_for_restart() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games,&mut image,6,0.0,1.5,false).unwrap();
+    games.games[0][6].over = 0.01;
+    let before = games.snakes[0].worms[1].at(0);
+    let camera = games.snakes[0].cx;
+    draw(mut games,&mut image,6,0.016,1.5,false).unwrap();
+    let after = games.snakes[0].worms[1].at(0);
+    assert!(norm(after.x-before.x,after.y-before.y) > 0.1);
+    assert_eq!(camera,games.snakes[0].cx);
+}
+
+#[test]
+fn plop_waits_over_the_last_drop_then_merges_in_draw_order() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games,&mut image,0,0.0,1.5,true).unwrap();
+    games.balls[1].wait = 0.4;
+    games.balls[1].aim = 0.0;
+    games.balls[1].at = -2.0;
+    draw(mut games,&mut image,0,0.016,1.5,true).unwrap();
+    assert_eq!(games.balls[1].at,-2.0);
+    draw(mut games,&mut image,0,0.0,1.5,false).unwrap();
+    let b = &mut games.balls[0];
+    b.add(-2.0,0.0,0,0.0);
+    b.add(-1.5,0.0,0,0.0);
+    b.add(2.0,0.0,2,0.0);
+    b.all[0].age = 0.1;
+    b.all[1].age = 0.1;
+    draw(mut games,&mut image,0,0.016,1.5,false).unwrap();
+    assert_eq!(games.balls[0].len,2);
+    assert_eq!(games.balls[0].all[0].kind,2);
+    assert_eq!(games.balls[0].all[1].kind,1);
+    assert_eq!(score(games,0),1);
+    assert_eq!(games.balls[0].sparks.count,9);
+}
+
+#[test]
 fn inputs_drive_the_player_and_restart_consumes_the_tap() {
     let mut games = gallery();
     let mut image = std::string::String::new();
@@ -193,6 +255,43 @@ fn overhang_perfect_drop_and_record_survive_a_restart() {
     assert!(!record(games, 3));
     assert_eq!(score(games, 3), 0);
     assert_eq!(best(games, 3), 1);
+}
+
+#[test]
+fn drift_interpolates_between_ghost_samples_and_holds_the_finish() {
+    let mut games = gallery();
+    let track = &mut games.tracks[0];
+    track.best = 0.1;
+    assert!(track.ghost.record(0, drift::Pose(x:2.0,y:-1.0,angle:0.0)));
+    assert!(track.ghost.record(1, drift::Pose(x:4.0,y:3.0,angle:1.0)));
+    track.elapsed = 0.025;
+    let p = track.shadow().unwrap();
+    assert_eq!((p.x,p.y,p.angle),(3.0,1.0,0.5));
+    track.elapsed = 0.2;
+    assert_eq!(track.shadow().unwrap().x,4.0);
+}
+
+#[test]
+fn swarm_retargets_when_firing_and_expired_shots_cannot_hit() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games,&mut image,1,0.0,1.5,false).unwrap();
+    let crowd = &mut games.crowds[0];
+    crowd.fire = 0.1;
+    crowd.aim = 0.0;
+    let foe = &mut crowd.foes[0][0];
+    foe.x = 0.0;
+    foe.y = 4.0;
+    let shot = &mut crowd.shots[0][0];
+    shot.x = 0.0;
+    shot.y = 4.0;
+    shot.time = 0.005;
+    draw(mut games,&mut image,1,0.016,1.5,false).unwrap();
+    assert_eq!(score(games,1),0);
+    assert_eq!(games.crowds[0].aim,0.0);
+    games.crowds[0].fire = 0.0;
+    draw(mut games,&mut image,1,0.032,1.5,false).unwrap();
+    assert!((games.crowds[0].aim-TAU/4.0).abs() < 1e-8);
 }
 
 #[test]

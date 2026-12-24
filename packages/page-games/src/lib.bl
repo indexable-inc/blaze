@@ -30,12 +30,13 @@ type Arcade(
 #[derive(Default, Clone, Copy)]
 type Turn(
     prepared: usize, aspect: f64, ready: bool, last: f64, t: f64, over: f64, points: u32, best: u32, record: bool, seed: u64,
-    u: f64, v: f64, moved: bool, hit: bool, held: bool, up: bool, keys: u32, brush: u8,
+    u: f64, v: f64, moved: bool, hit: bool, space: bool, held: bool, up: bool, keys: u32, brush: u8,
 )
 
 impl Turn {
     fn horizontal(self) -> f64 { ((self.keys >> 2) & 1) as f64 - ((self.keys >> 1) & 1) as f64 }
     fn vertical(self) -> f64 { ((self.keys >> 4) & 1) as f64 - ((self.keys >> 3) & 1) as f64 }
+    fn tap(self) -> bool { self.hit || self.space }
     fn down(self) -> bool { self.held || self.keys & 32 != 0 }
     fn random(mut self) -> f64 {
         self.seed = self.seed.wrapping_add(1);
@@ -79,6 +80,7 @@ fn clear_input(mut g: Arcade, id: u32) {
     s.held = false;
     s.up = false;
     s.hit = false;
+    s.space = false;
 }
 
 fn reset(mut g: Arcade, id: u32) {
@@ -105,12 +107,12 @@ fn key(mut g: Arcade, id: u32, code: u32, down: bool) {
     if id >= 7 || code > 11 { return; }
     let s = &mut g.games[0][id as usize];
     if down {
-        if code == 5 && s.keys & 32 == 0 { s.hit = true; }
+        if code == 5 && s.keys & 32 == 0 { s.space = true; }
         if code >= 6 { s.brush = (code - 5) as u8; }
         s.keys |= 1 << code;
         s.moved = false;
     } else {
-        if code == 5 { s.up = true; }
+        if code == 5 && s.keys & 32 != 0 { s.up = true; }
         s.keys &= !(1 << code);
     }
 }
@@ -154,10 +156,10 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
     } else { 1 };
     let remaining = if warming { warm - s.prepared } else { ticks };
     let steps = if painting { remaining } else { batch.min(remaining-1) };
-    let restart = s.over > 0.8 && s.hit;
+    let restart = s.over > 0.8 && s.tap();
     let mut first = if s.prepared > 0 { s.over > 0.0 }
         else { !s.ready || (demo && s.over > 1.4) || restart };
-    if restart { s.hit = false; s.up = false; s.held = false; s.keys = 0; s.moved = false; }
+    if restart { s.hit = false; s.space = false; s.up = false; s.held = false; s.keys = 0; s.moved = false; }
     let dt = if first || !s.ready { 0.016 } else { (elapsed/ticks as f64).min(0.034) };
     if painting {
         s.last = t;
@@ -188,6 +190,7 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
         }
         s.up = false;
         s.hit = false;
+        s.space = false;
         s.brush = 0;
         if !demo && !done && s.over > 0.0 {
             s.record = s.points > s.best;

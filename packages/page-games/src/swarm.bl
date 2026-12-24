@@ -4,7 +4,7 @@ use super::*;
 const GAIN: [&str;6] = ["One more barrel","Faster","Moons","Through and through","Harder","A longer reach"];
 
 #[derive(Default, Clone, Copy)]
-type Foe(x: f64, y: f64, r: f64, hp: i32, speed: f64, flash: f64)
+type Foe(x: f64, y: f64, r: f64, hp: i32, speed: f64, flash: f64, phase: f64)
 
 #[derive(Default, Clone, Copy)]
 type Shot(x: f64, y: f64, vx: f64, vy: f64, left: i32, time: f64, hits: [u64;9])
@@ -47,13 +47,13 @@ impl Crowd {
                     y += dy/d/d*0.8;
                 }
             }
-        } else if x == 0.0 && y == 0.0 && (s.moved || s.down()) {
+        } else if x == 0.0 && y == 0.0 && (s.moved || s.held) {
             let d = norm(f.x,f.y);
             if d > 0.8 { x = f.x/d.max(4.0); y = f.y/d.max(4.0); }
         }
         let speed = 8.4/norm(x,y).max(1.0);
-        self.vx += (x*speed-self.vx)*(1.0-math::exp(-f.dt*10.0));
-        self.vy += (y*speed-self.vy)*(1.0-math::exp(-f.dt*10.0));
+        self.vx += (x*speed-self.vx)*physics::response(10.0,f.dt);
+        self.vy += (y*speed-self.vy)*physics::response(10.0,f.dt);
         self.x += self.vx*f.dt;
         self.y += self.vy*f.dt;
     }
@@ -72,7 +72,7 @@ impl Crowd {
             let hp = (if big { 12 } else { 1 })+(s.t/40.0) as i32;
             let r = if big { 1.05 } else if quick { 0.34 } else { 0.48 };
             let speed = if big { 2.0 } else if quick { 5.2 } else { 3.0+s.random()*0.6 };
-            self.foes[i/26%20][i%26] = Foe(x:self.x+math::cos(a)*d,y:self.y+math::sin(a)*d,r:r,hp:hp,speed:speed,flash:0.0);
+            self.foes[i/26%20][i%26] = Foe(x:self.x+math::cos(a)*d,y:self.y+math::sin(a)*d,r:r,hp:hp,speed:speed,flash:0.0,phase:s.random()*TAU);
             self.end = self.end.max(i+1);
             // A new enemy can reuse a slot while an old shot is still in flight.
             for row in &mut self.shots {
@@ -101,7 +101,6 @@ impl Crowd {
         self.safe -= f.dt;
         self.fire -= f.dt;
         self.noted -= f.dt;
-        let mut closest = 13.0;
         let mut hurt = false;
         for i in 0..self.end {
             let mut p = self.foes[i/26%20][i%26];
@@ -124,8 +123,7 @@ impl Crowd {
                     p.y += y/dist*(r-dist)*0.3;
                 }
             }
-            if d < p.r+0.5 && self.safe <= 0.0 { hurt = true; }
-            if d < closest { closest = d; self.aim = math::atan2(-dy,-dx); }
+            if d < p.r+0.5 && self.safe < 0.0 { hurt = true; }
             if d > 60.0 { p.hp = 0; }
             self.foes[i/26%20][i%26] = p;
         }
@@ -143,7 +141,20 @@ impl Crowd {
                 if d < 4.5 { p.x += dx/d*2.4; p.y += dy/d*2.4; }
             }
         }
-        if self.fire <= 0.0 && closest < 13.0 {
+        // Lock onto the closest live target at the instant the barrel fires,
+        // after all motion and knockback for this step have been applied.
+        let mut closest = 13.0;
+        if self.fire < 0.0 {
+            for i in 0..self.end {
+                let p = self.foes[i/26%20][i%26];
+                if p.hp <= 0 { continue; }
+                let dx = p.x-self.x;
+                let dy = p.y-self.y;
+                let d = norm(dx,dy);
+                if d < closest { closest = d; self.aim = math::atan2(dy,dx); }
+            }
+        }
+        if closest < 13.0 {
             self.fire = self.rate;
             for k in 0..self.barrels {
                 let a = self.aim+(k as f64-(self.barrels-1) as f64*0.5)*0.17;
@@ -160,6 +171,10 @@ impl Crowd {
             b.x += b.vx*f.dt;
             b.y += b.vy*f.dt;
             b.time -= f.dt;
+            if b.time <= 0.0 {
+                self.shots[j/32%2][j%32] = b;
+                continue;
+            }
             for i in 0..self.end {
                 let p = self.foes[i/26%20][i%26];
                 if p.hp <= 0 || b.hits[i/64%9] & (1_u64 << (i%64)) != 0 || norm(p.x-b.x,p.y-b.y) >= p.r+0.28 { continue; }
@@ -178,7 +193,7 @@ impl Crowd {
             let y = self.y+math::sin(a)*2.7;
             for i in 0..self.end {
                 let p = self.foes[i/26%20][i%26];
-                if p.hp > 0 && p.flash <= 0.0 && norm(p.x-x,p.y-y) < p.r+0.4 { self.hurt(mut s,i,hit); }
+                if p.hp > 0 && p.flash < 0.0 && norm(p.x-x,p.y-y) < p.r+0.4 { self.hurt(mut s,i,hit); }
             }
         }
         for i in 0..256 {
@@ -229,7 +244,7 @@ impl Crowd {
         let shake = self.shake*0.4;
         write!(out,r#"<g transform="translate({:.2} {:.2})">"#,shake*math::sin(s.t*94.0),shake*math::cos(s.t*123.0))?;
         let id = if f.demo { "preview-grid" } else { "grid" };
-        write!(out,r##"<defs><pattern id="{id}" x="{:.2}" y="{:.2}" width="3" height="3" patternUnits="userSpaceOnUse"><path d="M1.32 1.5h.36M1.5 1.32v.36" stroke="#d9d3c6" stroke-width=".06"/></pattern></defs><rect x="-80" y="-90" width="160" height="180" fill="url(#{id})"/>"##,-self.x,-self.y)?;
+        write!(out,r##"<defs><pattern id="{id}" x="{:.2}" y="{:.2}" width="3" height="3" patternUnits="userSpaceOnUse"><path d="M1.32 1.5h.36M1.5 1.32v.36" stroke="#d9d3c6" stroke-width=".06"/></pattern></defs><rect x="-80" y="-90" width="160" height="180" fill="url(#{id})"/>"##,-self.x-1.5,-self.y-1.5)?;
         for i in 0..256 {
             let g = self.gems[i/32][i%32];
             if g.value > 0 {
@@ -244,7 +259,7 @@ impl Crowd {
             let y = p.y-self.y;
             if x.abs() > f.w*0.5+p.r || y.abs() > f.h*0.5+p.r { continue; }
             let c = if p.flash > 0.0 { "white" } else if p.r > 0.7 { PLUM } else if p.r < 0.4 { PETROL } else { INK };
-            dot(mut out,x,y,p.r*(1.0+math::sin(s.t*9.0+i as f64)*0.06),c)?;
+            dot(mut out,x,y,p.r*(1.0+math::sin(s.t*9.0+p.phase)*0.06),c)?;
             for e in [-0.5,0.5] {
                 let a = math::atan2(-y,-x)+e;
                 dot(mut out,x+math::cos(a)*p.r*0.55,y+math::sin(a)*p.r*0.55,p.r*0.17,if p.flash > 0.0 { INK } else { "white" })?;
@@ -271,7 +286,7 @@ impl Crowd {
         for k in 0..5 {
             dot(mut out,-1.4+k as f64*0.7,y-0.7,0.22,if k < self.hp { ORANGE } else { "#15151518" })?;
         }
-        if self.noted > 0.0 { write!(out,r#"<text y="{:.2}" opacity="{:.2}" text-anchor="middle" font-size="1.3">{}</text>"#,-f.h*0.24-(1.8-self.noted)*0.4,(self.noted*2.0).min(1.0),GAIN[self.note%6])?; }
+        if self.noted > 0.0 { write!(out,r#"<text y="{:.2}" opacity="{:.2}" text-anchor="middle" font-size="1.3" fill="{INK}">{}</text>"#,-f.h*0.24-(1.8-self.noted)*0.4,(self.noted*2.0).min(1.0),GAIN[self.note%6])?; }
         Ok(())
     }
 }
