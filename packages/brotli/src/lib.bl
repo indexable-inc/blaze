@@ -152,10 +152,29 @@ fn compressed<A: Allocator + Copy>(
     for _ in 0..nlit { trees.push(b.code(256)?); }
     for _ in 0..cmd.types { trees.push(b.code(704)?); }
     for _ in 0..ndist { trees.push(b.code(16 + direct + (48 << postfix))?); }
+    let (literal, rest) = trees.split_at(nlit);
+    let (command, distance) = rest.split_at(cmd.types);
+    let tables = Tables { literal, command, distance, modes: &modes, literals: &literals, distances: &distances, direct, postfix };
+    decode_body(mut b, mut out, mut recent, window, end, mut lit, mut cmd, mut dist, tables)
+}
+
+type Tables<'a>(
+    literal: &'a [Code], command: &'a [Code], distance: &'a [Code],
+    modes: &'a [u8; 256], literals: &'a [u8; 16384], distances: &'a [u8; 1024],
+    direct: usize, postfix: usize,
+)
+
+// Keep the large context maps and prefix-code construction scratch out of the
+// decoder's stack frame. Only the selected blocks change during a meta-block.
+#[inline(never)]
+fn decode_body<A: Allocator>(
+    mut b: Bits, mut out: own::Vec<u8,A>, mut recent: [usize; 4], window: usize, end: usize,
+    mut lit: Blocks, mut cmd: Blocks, mut dist: Blocks, tables: Tables<'_>,
+) -> Result<(), Error> {
     while out.len() < end {
         let start = b.at;
         let before = out.len();
-        let symbol = trees[nlit + cmd.next(mut b)?].read(mut b)?;
+        let symbol = tables.command.get(cmd.next(mut b)?).ok_or(Error::Invalid)?.read(mut b)?;
         let group = symbol >> 6;
         if group >= CMD_INSERT_BASE.len() { return Err(Error::Invalid); }
         let ins = CMD_INSERT_BASE[group] as usize + ((symbol >> 3) & 7);
@@ -167,19 +186,19 @@ fn compressed<A: Allocator + Copy>(
         out.try_reserve(insert).map_err(|_| Error::Allocation)?;
         for _ in 0..insert {
             let kind = lit.next(mut b)?;
-            let index = if nlit == 1 { 0 } else {
-                let mode = *modes.get(kind).ok_or(Error::Invalid)?;
-                *literals.get(kind * 64 + context(mode, out.as_slice())).ok_or(Error::Invalid)? as usize
+            let index = if tables.literal.len() == 1 { 0 } else {
+                let mode = *tables.modes.get(kind).ok_or(Error::Invalid)?;
+                *tables.literals.get(kind * 64 + context(mode, out.as_slice())).ok_or(Error::Invalid)? as usize
             };
-            out.push(trees[index].read(mut b)? as u8);
+            out.push(tables.literal.get(index).ok_or(Error::Invalid)?.read(mut b)? as u8);
         }
         if out.len() == end { break; }
         let code = if symbol < 128 { 0 } else {
             let kind = dist.next(mut b)?;
-            let index = *distances.get(kind * 4 + (copy - 2).min(3)).ok_or(Error::Invalid)? as usize;
-            trees[nlit + cmd.types + index].read(mut b)?
+            let index = *tables.distances.get(kind * 4 + (copy - 2).min(3)).ok_or(Error::Invalid)? as usize;
+            tables.distance.get(index).ok_or(Error::Invalid)?.read(mut b)?
         };
-        let back = distance(mut b, code, recent, direct, postfix)?;
+        let back = distance(mut b, code, recent, tables.direct, tables.postfix)?;
         let available = out.len().min(window);
         if back > available {
             dictionary(mut out, copy, back - available - 1, end)?;
