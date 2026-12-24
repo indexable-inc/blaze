@@ -1,0 +1,151 @@
+//! A map whose keys are short texts, for a lookup in each of many small records.
+//!
+//! A [`Short`] is a text of up to 15 bytes in one number, so two of them are compared in one step
+//! and no key is followed through a pointer. Longer keys belong in another map: [`Short::new`]
+//! gives `None` for them. [`Short::until`] reads one directly from the text of a record:
+//!
+//! ```ignore
+//! let ahead = record.first_chunk().unwrap();
+//! let key = Short::until(ahead, b';').unwrap();
+//! if let Some(count) = counts.get_mut(key) { *count += 1 }
+//! ```
+
+/// A text of at most 15 bytes.
+///
+/// The bytes stand in the low places in their order, and the length plus one in the highest, which
+/// is never 0. So `"a"` and `"a\0"` differ.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Short(u128)
+
+const ONES: u128 = u128::from_le_bytes([1; 16]);
+const HIGH: u128 = u128::from_le_bytes([0x80; 16]);
+
+impl Short {
+    /// The most bytes in one.
+    pub const MOST: usize = 15;
+
+    /// `text`, if it is not too long.
+    pub fn new(text: &[u8]) -> Option<Short> {
+        let mut bytes = [0; 16];
+        bytes.get_mut(..text.len()).filter(|_| text.len() <= Short::MOST)?.copy_from_slice(text);
+        Some(Short::of(u128::from_le_bytes(bytes), text.len()))
+    }
+
+    /// The text before the first `end` in `ahead`. `None` if there is no `end`.
+    pub fn until(ahead: &[u8; 16], end: u8) -> Option<Short> {
+        let word = u128::from_le_bytes(*ahead);
+        // The lowest marked byte is the first `end`: only bytes above one can be marked by mistake.
+        let other = word ^ ONES * u128::from(end);
+        let found = other.wrapping_sub(ONES) & !other & HIGH;
+        if found == 0 {
+            return None;
+        }
+        let len = found.trailing_zeros() / 8;
+        Some(Short::of(word & (1 << len * 8) - 1, len as usize))
+    }
+
+    fn of(bytes: u128, len: usize) -> Short {
+        Short(bytes | (len as u128 + 1) << 120)
+    }
+
+    /// Number of bytes.
+    pub fn len(self) -> usize {
+        (self.0 >> 120) as usize - 1
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// The text is the first [`len`](Short::len) of these.
+    pub fn bytes(self) -> [u8; 16] {
+        let mut bytes = self.0.to_le_bytes();
+        bytes[15] = 0;
+        bytes
+    }
+
+    /// Where in a table of `1 << bits` places the search for it starts.
+    fn home(self, bits: u32) -> usize {
+        // Both halves of a product depend on all bits of one factor each.
+        let mixed = (self.0 as u64 ^ 0x9e37_79b9_7f4a_7c15) as u128 * ((self.0 >> 64) as u64 ^ 0xd1b5_4a32_d192_ed03) as u128;
+        let mixed = (mixed as u64 ^ (mixed >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> (64 - bits)) as usize
+    }
+}
+
+/// A map from [`Short`] texts to values. Its order says nothing, but is the same in each run.
+///
+/// The hash is fixed and public, so who chooses the keys can make lookups slow.
+#[derive(Clone, Debug)]
+pub type ShortMap<V>(places: Vec<Option<(Short, V)>>, bits: u32, used: usize)
+
+impl<V> ShortMap<V> {
+    /// An empty map with room for `count` keys.
+    pub fn with_capacity(count: usize) -> ShortMap<V> {
+        let bits = (count.max(4) * 2).next_power_of_two().trailing_zeros();
+        ShortMap { places: (0..1usize << bits).map(|_| None).collect(), bits, used: 0 }
+    }
+
+    /// The number of keys.
+    pub fn len(self) -> usize {
+        self.used
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.used == 0
+    }
+
+    /// The place of `key`, or the free one where it would go.
+    fn find(self, key: Short) -> usize {
+        let last = self.places.len() - 1;
+        let mut at = key.home(self.bits);
+        while let Some((other, _)) = &self.places[at] {
+            if *other == key {
+                break;
+            }
+            at = at + 1 & last;
+        }
+        at
+    }
+
+    pub fn get(self, key: Short) -> Option<&V> {
+        self.places[self.find(key)].as_ref().map(|(_, value)| value)
+    }
+
+    pub fn get_mut(mut self, key: Short) -> Option<&mut V> {
+        let at = self.find(key);
+        self.places[at].as_mut().map(|(_, value)| value)
+    }
+
+    /// The value of `key`, made by `make` if there is none.
+    pub fn get_or_insert_with(mut self, key: Short, move make: impl FnOnce() -> V) -> &mut V {
+        let mut at = self.find(key);
+        if self.places[at].is_none() {
+            // One half stays free, so that a search is short.
+            if self.used * 2 >= self.places.len() {
+                self.grow();
+                at = self.find(key);
+            }
+            self.used += 1;
+        }
+        &mut self.places[at].get_or_insert_with(|| (key, make())).1
+    }
+
+    fn grow(mut self) {
+        let mut larger = ShortMap::with_capacity(self.places.len());
+        for (key, value) in self.places.drain(..).flatten() {
+            let at = larger.find(key);
+            larger.places[at] = Some((key, value));
+        }
+        larger.used = self.used;
+        self = larger;
+    }
+
+    /// Each key with its value.
+    pub fn iter(self) -> impl Iterator<Item = (Short, &V)> {
+        self.places.iter().flatten().map(|(key, value)| (*key, value))
+    }
+}
+
+#[cfg(test)]
+mod tests;

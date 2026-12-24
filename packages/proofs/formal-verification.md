@@ -12,6 +12,50 @@ can check proof terms independently of the search that found them.
 The longer-term targets include separation logic, weak memory and crash
 recovery, which need more than first-order arithmetic.
 
+## The optimizer's rewrites
+
+[`rules.zig`](/compiler/src/ir/opt/rules.zig) for words and [`vector_rules.zig`](/compiler/src/ir/opt/vector_rules.zig)
+for the lanes of vectors are the only places where a rewrite is written. Lean reads their lines and proves each one
+for all values at 8, 16, 32 and 64 bits. The compiler applies those of words at 64.
+
+```sh
+(cd packages/proofs && lake build BlazeIr)
+(cd compiler && zig run samples.zig) | (cd packages/proofs && lake env lean --run BlazeIr/Compare.lean)
+```
+
+From the root of the repository. The first takes 15 s and names a line that is wrong, with values that refute it,
+or that it cannot prove. Most new lines need nothing else. For the others add a fact to
+[Lemmas.lean](BlazeIr/Lemmas.lean).
+
+A rewrite is a refinement: where the left side is allowed and gives a value, the right side is allowed and gives
+the same. `udiv`, `sdiv` and `urem` are partial (a zero divisor, and the least number by -1), and so is a number
+in a field of half a word, or a shift of vectors by a number that is 0 or the width. All else is total, and there
+the refinement is equality.
+
+- **Proved**: every line under its guard, the guard as the compiler tests it. The operations whose operands the
+  matcher swaps are commutative, and those whose results count as 0 or 1 give nothing else. What `mask` in
+  `vector_rules.zig` takes for a mask is one. The wrong rules that the tests beside the tables plant are refuted.
+- **Tested**: that [Meaning.lean](BlazeIr/Meaning.lean) means what `meaning.zig` and the two tables compute. Both run on
+  some 8 million values: every pair of bytes for each operation, and chosen words at the other widths. The run also
+  compares the rules as each side read them, and has to find every planted mistake.
+- **Trusted**: Lean's kernel with `propext`, `Classical.choice` and `Quot.sound`. The matchers and the
+  builders beside the tables, with the facts about constants and flags that the pass gives them. That Zig's `mask`
+  is written as the proof says, that a pass uses a rule of words only on words, and that the generated machine code
+  does what the operations mean.
+
+A rule that is not in a table yet can be asked about in a file, one on each line, in the notation of
+[`tried.zig`](/compiler/src/ir/opt/tried.zig). The answer is `proved` for all words of 64 bits, `refuted` with values,
+or `open` with what is left to prove. 50 rules take 5 s.
+
+```sh
+(cd packages/proofs && lake build BlazeIr.Commands && lake env lean --run BlazeIr/Trials.lean FILE)
+```
+
+That Lean reads this notation as `tried.zig` does is known by reading both, not by a comparison.
+
+`bv_decide` proved 93 of the first 101 lines for words at 64 bits without help. We do not use it: it adds an axiom
+that trusts compiled code, and its proofs hold at one width.
+
 ## Connect each instance
 
 1. Translate borrow-checked control flow before optimization. Start with

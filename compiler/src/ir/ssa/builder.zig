@@ -721,6 +721,11 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .load128, .ty = t, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
+    pub fn peek128(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .peek128, .ty = .u8x16, .lhs = self.resolve(ptr), .rhs = offset });
+    }
+
     pub fn store128(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
         self.flushPendingStores();
         const v = self.resolve(val);
@@ -765,14 +770,28 @@ pub const SsaBuilder = struct {
     pub fn turned(self: *SsaBuilder, op: VectorOp, x: ValueId, by: VectorOp.Turn) !ValueId {
         const a = self.resolve(x);
         const t = self.insts.items(.ty)[a];
-        if (!op.immediate() or !t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
+        if (!op.immediate() or op.binary() or !t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
         return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = a, .aux = by.encode(op) });
     }
 
     /// The same from the memory at `x` to that at `dest`.
     pub fn turnedAt(self: *SsaBuilder, op: VectorOp, x: ValueId, by: VectorOp.Turn, dest: ValueId) !void {
-        if (!op.immediate()) return error.InvalidNeonOperands;
+        if (!op.immediate() or op.binary()) return error.InvalidNeonOperands;
         _ = try self.emitCall(.vector, by.encode(op), .void, &.{ x, dest });
+    }
+
+    /// The 16 bytes from byte `by` of x on, with y behind x.
+    pub fn window(self: *SsaBuilder, x: ValueId, y: ValueId, by: u4) !ValueId {
+        const sides = [2]ValueId{ self.resolve(x), self.resolve(y) };
+        for (sides) |v| if (!self.insts.items(.ty)[v].isVector() or self.insts.items(.ty)[v].byteWidth() != 16) return error.InvalidNeonOperands;
+        const at: VectorOp.Turn = .{ .width = 16, .by = by };
+        return self.emitBody(.{ .op = .v128, .ty = .u8x16, .lhs = sides[0], .rhs = sides[1], .aux = at.encode(.vwindow) });
+    }
+
+    /// The same from the memory at x and y to that at `dest`.
+    pub fn windowAt(self: *SsaBuilder, x: ValueId, y: ValueId, by: u4, dest: ValueId) !void {
+        const at: VectorOp.Turn = .{ .width = 16, .by = by };
+        _ = try self.emitCall(.vector, at.encode(.vwindow), .void, &.{ x, y, dest });
     }
 
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {

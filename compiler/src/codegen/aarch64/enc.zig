@@ -179,9 +179,13 @@ pub inline fn stlxp(rs: u5, rt: u5, rt2: u5, rn: u5) u32 {
     return 0xC820_8000 | (@as(u32, rs) << 16) | (@as(u32, rt2) << 10) | (@as(u32, rn) << 5) | rt;
 }
 
-/// Compares when the flags say equal, else leaves them unequal.
-pub inline fn ccmpEq(rn: u5, rm: u5) u32 {
-    return 0xFA40_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5);
+/// Compares where `cond` holds, else makes the flags `nzcv`.
+pub inline fn ccmpReg(rn: u5, rm: u5, cond: Cond, nzcv: u4) u32 {
+    return 0xFA40_0000 | (@as(u32, rm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | nzcv;
+}
+
+pub inline fn ccmpImm(rn: u5, imm: u5, cond: Cond, nzcv: u4) u32 {
+    return 0xFA40_0800 | (@as(u32, imm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | nzcv;
 }
 
 pub inline fn clrex() u32 {
@@ -293,6 +297,16 @@ pub inline fn cset(rd: u5, cond: Cond) u32 {
 
 pub inline fn csel(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
     return 0x9A80_0000 | (@as(u32, rm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | rd;
+}
+
+/// `cond ? rn : rm + 1`.
+pub inline fn csinc(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
+    return csel(rd, rn, rm, cond) | 0x400;
+}
+
+/// `cond ? rn : ~rm`.
+pub inline fn csinv(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
+    return csel(rd, rn, rm, cond) | 0x4000_0000;
 }
 
 pub inline fn csneg(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
@@ -417,7 +431,7 @@ pub inline fn fcvtzsD(rd: u5, vn: u5) u32 {
     return 0x9E78_0000 | (@as(u32, vn) << 5) | rd;
 }
 
-// Pair displacements count eight-byte elements, including for writeback.
+// Pair displacements count elements, including for writeback.
 fn Pair(comptime opcode: u32) type {
     return struct {
         pub inline fn encode(rt: u5, rt2: u5, rn: u5, offset: i7) u32 {
@@ -428,6 +442,10 @@ fn Pair(comptime opcode: u32) type {
 }
 pub const stp64 = Pair(0xA900_0000).encode;
 pub const ldp64 = Pair(0xA940_0000).encode;
+pub const stp32 = Pair(0x2900_0000).encode;
+pub const ldp32 = Pair(0x2940_0000).encode;
+pub const stpQ = Pair(0xAD00_0000).encode;
+pub const ldpQ = Pair(0xAD40_0000).encode;
 pub const stpPre = Pair(0xA980_0000).encode;
 pub const ldpPost = Pair(0xA8C0_0000).encode;
 
@@ -695,6 +713,8 @@ test "aarch64 multiply and conditional negate instruction words" {
     try expectEqual(@as(u32, 0x9B43_7C41), smulhReg(1, 2, 3));
     try expectEqual(@as(u32, 0x9BC3_7C41), umulhReg(1, 2, 3));
     try expectEqual(@as(u32, 0xDA83_B441), csneg(1, 2, 3, .lt));
+    try expectEqual(@as(u32, 0x9A83_B441), csinc(1, 2, 3, .lt));
+    try expectEqual(@as(u32, 0xDA9F_3041), csinv(1, 2, 31, .cc));
 }
 
 /// NEON has no 64-bit lane multiply. Compute the cross terms modulo 2^32,

@@ -302,7 +302,8 @@ fn word(w: u32, pos: u32) ?Step {
         };
     }
     if (w & 0x1FE0FC00 == 0x1A000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 30 & 1 == 1) .arith else .none, .flags_in = true, .flags_out = w >> 29 & 1 == 1 };
-    // Conditional compare of two registers.
+    // Conditional compare of a register with five bits, then of two registers.
+    if (w & 0x7FE00C10 == 0x7A400800) return .{ .kind = .op, .a = gpr(n), .flags_in = true, .flags_out = true };
     if (w & 0x7FE00C10 == 0x7A400000) return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
     if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {
@@ -325,9 +326,11 @@ fn memory(w: u32) ?Step {
     const size: u2 = @intCast(w >> 30);
     const width = @as(u8, 1) << size;
     const rn = base(w >> 5);
-    if (w & 0xFF800000 == 0xA9000000) {
-        var s = Step{ .kind = if (load) .load else .store, .base = rn, .disp = 8 * signed(7, w >> 15) };
-        const t = [2]u8{ gpr(w), gpr(w >> 10) };
+    const wide = w & 0xFF800000 == 0xAD000000;
+    if (w & 0x7F800000 == 0x29000000 or wide) {
+        const each: u8 = if (wide) 16 else if (w >> 31 == 1) 8 else 4;
+        var s = Step{ .kind = if (load) .load else .store, .base = rn, .disp = each * signed(7, w >> 15), .width = each };
+        const t = if (wide) [2]u8{ vec(w), vec(w >> 10) } else [2]u8{ gpr(w), gpr(w >> 10) };
         if (load) {
             s.rd, s.rd2 = t;
         } else s.a, s.b = t;
@@ -433,6 +436,8 @@ fn lanes(w: u32) ?Step {
     if (w & 0xFFFFFC00 == 0x4E181C00) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith };
     if (w & 0xFFE0FC00 == 0x4E001C00) return .{ .kind = .op, .rd = d, .a = gpr(w >> 5), .c = d };
     if (w & 0xFFE08400 == 0x6E000400) return onto;
+    // EXT.
+    if (w & 0xBFE08400 == 0x2E000000) return joined;
     if (w & 0x9F200400 == 0x0E200400) return switch (w & 0xFFE0FC00) {
         0x4EA09400, 0x4E60CC00 => accumulate,
         // BSL, BIT and BIF.
@@ -440,6 +445,8 @@ fn lanes(w: u32) ?Step {
         else => switch (w >> 11 & 31) {
             // SUB and CMTST share an opcode, as FADD and FSUB, FDIV and FRECPS do.
             0x05, 0x06, 0x07, 0x08 => joined,
+            // ADDP.
+            0x17 => joined,
             0x10 => if (w >> 29 & 1 == 1) joined else two,
             0x1A => if (w >> 23 & 1 == 1) joined else two,
             0x1F => joined,

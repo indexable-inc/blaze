@@ -57,7 +57,8 @@ pub const Step = struct {
 };
 
 /// `own` is the one constant that the code of `inst` brings along and that no operand of it holds.
-pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE, own: ?u64 = null };
+/// `flags`: it asks the flags for its condition, not the place of it.
+pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE, own: ?u64 = null, flags: bool = false };
 pub const Jump = struct { pos: u32, target: u32 };
 pub const Patch = struct { pos: u32, rd: u8 = NO, value: u32 };
 pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{}, thread_addr: []const Patch = &.{} };
@@ -341,7 +342,7 @@ pub fn For(comptime Isa: type) type {
         const_leaves: u28 = 0,
         must: u28 = 0,
         seen: u28 = 0,
-        pairs: [8]struct { order: Order, l: u28, r: u28 } = undefined,
+        pairs: [8]struct { order: Order, l: u28, r: u28, either: bool } = undefined,
         n_pairs: usize = 0,
         stores: [4]struct { l: u28, r: u28 } = undefined,
         n_stores: usize = 0,
@@ -352,6 +353,9 @@ pub fn For(comptime Isa: type) type {
         stored: usize = 0,
         halves: u4 = 0,
         own_consts: bool = false,
+        from_flags: bool = false,
+        /// What the condition of the last member depends on.
+        asked: u28 = 0,
         own: ?u64 = null,
         returned: bool = false,
         /// The bound that a byte fill reads although it is no operand.
@@ -635,17 +639,23 @@ pub fn For(comptime Isa: type) type {
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    if (!c.own_consts and c.own != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
+                    if (!c.own_consts and c.own != c.consts.items[cell.val] and c.farOffset() != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
                 },
                 .addr => blk: {
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    return c.fail(.wrong_value, r, NONE, cell);
+                    break :blk c.addressOf(cell) orelse return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .undef, .junk, .entry, .arg, .joined => return c.fail(.wrong_value, r, NONE, cell),
             };
             c.seen |= deps;
             return deps;
+        }
+
+        /// The offset of an access where no instruction has the bits for it, so it is in a register.
+        fn farOffset(c: *const Self) ?u64 {
+            const op = c.ops[c.first];
+            const offset = if (op.isLoad()) c.rhs[c.first] else if (op.isStore()) c.aux[c.first] else return null;
+            return if (offset >> 24 != 0) offset else null;
         }
 
         /// SSE2 widens with a zero vector and counts bits with broadcast masks.
@@ -679,7 +689,7 @@ pub fn For(comptime Isa: type) type {
         fn operand(c: *Self, v: u32) Error!u28 {
             if (v >= c.ops.len) return c.fail(.unsupported, NONE, v, .junk);
             if (v >= c.first and v < c.last) return c.group_deps[v];
-            if (c.deferred[v]) {
+            if (c.deferred[v] and !(c.from_flags and v == c.lhs[c.last - 1])) {
                 const l = try c.operand(c.lhs[v]);
                 const r = switch (c.ops[v].operands()) {
                     .lhs => 0,
@@ -707,7 +717,7 @@ pub fn For(comptime Isa: type) type {
 
         fn pair(c: *Self, order: Order, l: u28, r: u28) Error!void {
             if (c.n_pairs == c.pairs.len) return c.fail(.unsupported, NONE, NONE, .junk);
-            c.pairs[c.n_pairs] = .{ .order = order, .l = l, .r = r };
+            c.pairs[c.n_pairs] = .{ .order = order, .l = l, .r = r, .either = false };
             c.n_pairs += 1;
         }
 
@@ -748,6 +758,7 @@ pub fn For(comptime Isa: type) type {
                 return;
             }
             const l = try c.operand(c.lhs[i]);
+            c.asked = l;
             const r: u28 = if (op.operands() == .lhs) 0 else try c.operand(c.rhs[i]);
             const x: u28 = if (op.operands() == .triple) try c.operand(c.aux[i]) else 0;
             c.group_deps[i] = l | r | x;
@@ -760,9 +771,15 @@ pub fn For(comptime Isa: type) type {
             switch (c.ops[i]) {
                 .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .ror, .ror32, .fsub, .fdiv => try c.pair(.arith, l, r),
                 .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try c.pair(.compare, l, r),
+                // Beside comparisons that do have an order.
+                .cmp_eq, .cmp_ne => {
+                    try c.pair(.compare, l, r);
+                    c.pairs[c.n_pairs - 1].either = true;
+                },
                 // x86 compares the other way round so that NaN fails.
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
-                .select => try c.pair(.choose, r, x),
+                // The instruction changes its second register, so a value that it computes itself comes last.
+                .select => if (c.deferred[c.rhs[i]]) try c.pair(.choose, x, r) else try c.pair(.choose, r, x),
                 .gep => if (c.aux[i] != 1) try c.pair(.arith, l, r),
                 .add, .bit_and, .bit_or, .bit_xor => {
                     const ls = c.shiftOperand(c.lhs[i]);
@@ -805,7 +822,7 @@ pub fn For(comptime Isa: type) type {
             var any = false;
             for (c.pairs[0..c.n_pairs]) |p| {
                 if (p.order != order) continue;
-                if (d0 & ~p.l == 0 and d1 & ~p.r == 0) return;
+                if (d0 & ~p.l == 0 and d1 & ~p.r == 0 or p.either and d1 & ~p.l == 0 and d0 & ~p.r == 0) return;
                 any = true;
             }
             if (any) return c.fail(.operands_swapped, NONE, NONE, .junk);
@@ -1182,6 +1199,13 @@ pub fn For(comptime Isa: type) type {
             return v < blk.inst_start or v >= blk.inst_end or c.ops[v] == .param or c.ops[v] == .phi;
         }
 
+        /// The operand that is the address `cell`. A place in the frame that lives now has one owner.
+        fn addressOf(c: *const Self, cell: Cell) ?u28 {
+            return for (c.ids[0..c.n], 0..) |v, k| {
+                if (c.holds(cell, id(v)) == true) break @as(u28, 1) << @intCast(k);
+            } else null;
+        }
+
         /// Dependencies when any path may supply the value, null when unusable.
         fn known(c: *Self, cell: Cell) Error!?u28 {
             return switch (cell.tag) {
@@ -1190,7 +1214,8 @@ pub fn For(comptime Isa: type) type {
                 .mem => cell.deps,
                 .res => if (cell.val >> 4 < c.begin) null else FROM_CALL,
                 .constant => if (cell.val < c.const_begin) null else 0,
-                .addr => 0,
+                // One that only this code uses, such as the base of a table, belongs to no operand.
+                .addr => c.addressOf(cell) orelse 0,
                 .in => blk: {
                     for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val and c.entered(v)) {
                         try c.need(c.block, cell.val, id(v));
@@ -1427,6 +1452,7 @@ pub fn For(comptime Isa: type) type {
                 const last = if (more) c.in.marks[mark.*].inst else blk.inst_end;
                 const until = if (more) c.in.marks[mark.*].pos else stop;
                 c.own = m.own;
+                c.from_flags = m.flags;
                 try c.group(i, last, until, m.extra);
                 i = last;
             }
@@ -1488,6 +1514,15 @@ pub fn For(comptime Isa: type) type {
             switch (op) {
                 .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
                 .thread_addr => {
+                    // What the call loses may be saved first.
+                    const list = c.in.patches.thread_addr;
+                    const k = c.used[std.meta.fieldIndex(Patches, "thread_addr").?];
+                    while (k < list.len and c.pos < @min(until, list[k].pos)) {
+                        const s = try c.next();
+                        if (s.kind != .store) return c.fail(.unsupported, NONE, NONE, .junk);
+                        try c.step(s);
+                        c.pos = s.next;
+                    }
                     c.clobber(c.in.abi.thread);
                     try c.patched("thread_addr", c.lhs[first]);
                 },
@@ -1571,6 +1606,7 @@ pub fn For(comptime Isa: type) type {
                 written |= @as(u28, 1) << @intCast(k);
             };
 
+            const compared = c.answers();
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
@@ -1579,12 +1615,32 @@ pub fn For(comptime Isa: type) type {
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
-                if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1) return c.fail(.result_not_in_home, loc, i, cell);
+                if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
                 if (op == .load64) loads += 1;
             }
             const plain = c.last != c.first + 1 or !c.ops[c.first].producesValue() or c.ops[c.first].operands() == .arguments or c.ops[c.first].isSideEffecting();
             if (plain and missing & ~written != 0 and c.n_stores == 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing & ~written)], .junk);
             if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) return c.fail(.operand_not_read, NONE, c.first, .junk);
+        }
+
+        /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on they are
+        /// a place of that value.
+        fn answers(c: *Self) bool {
+            const i = c.last - 1;
+            // A sum and its carry are one instruction.
+            if (c.first != i and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub))) return false;
+            const v = switch (c.ops[i]) {
+                .adds_c, .subs_b => i,
+                .select => c.lhs[i],
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .bit_and, .bit_or => i,
+                else => return false,
+            };
+            const cell = c.s.regs[FLAGS];
+            if (cell.tag != .temp or cell.val < c.begin * 2) return false;
+            const asks = (if (v == i) c.group_deps[i] else c.asked) & ~c.const_leaves;
+            if (cell.deps & ~c.const_leaves != asks) return false;
+            c.s.regs[FLAGS] = id(v);
+            return true;
         }
 
         /// Whether a vector operation of the group writes slot `v`. Its register may be that of an operand.

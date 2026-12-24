@@ -33,7 +33,7 @@ impl Tool<'_> {
         let args: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
         let done = match cli::parse_in(&self.spec, &args, own::Alloc::global()) {
             Ok(cli::ParseOutcome::Matched(matches)) => run(self, &matches),
-            Ok(cli::ParseOutcome::Help { .. }) => match cli::format_help_in(&self.spec, false, own::Alloc::global()) {
+            Ok(cli::ParseOutcome::Help { command, path }) => match cli::format_help_with_path_in(command, &path, false, own::Alloc::global()) {
                 Ok(help) => print(help.as_str()),
                 Err(error) => return self.refuse(&error.to_string()),
             },

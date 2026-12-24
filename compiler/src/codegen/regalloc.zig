@@ -13,7 +13,7 @@ const alignUp = common.alignUp;
 const alive_ = @import("alive.zig");
 const Alive = alive_.Alive;
 const webs_ = @import("webs.zig");
-const frequency = @import("frequency.zig");
+const frequency = @import("../ir/ssa/mod.zig").frequency;
 
 const mir = @import("mfunc.zig");
 const fp_base = @import("regalloc_check.zig").FP;
@@ -234,7 +234,7 @@ pub fn For(comptime Config: type) type {
             const locs = try scratch.alloc(Loc, func.insts.len);
             @memset(locs, .{});
             const frame = try Frame.init(func, mode, locs);
-            const often = try frequency.run(scratch, func, callee_clobbers orelse &.{});
+            const often = try frequency.run(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
             const alive = try scratch.create(Alive);
             alive.* = try Alive.init(scratch, func);
             const loose = try scratch.alloc(bool, func.insts.len);

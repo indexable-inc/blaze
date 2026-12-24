@@ -48,6 +48,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Postfix match | `x.match { ... }` | pending | — |
 | Row shorthand | `f(.a > .b)` means `f(\|row\| row.a > row.b)` in every edition; not as a macro's `$e:expr` | syntax, body, flow, code | [rust.ext_row argument closures and omitted types run natively](tests/row.zig) |
 | Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | syntax, names, items, body, code | [rust.ext_types scaled literals run natively](tests/body/integers.zig) |
+| What code does, as a number | `blaze_code_digest::<F>()` gives 32 bytes over the instance and all that it reaches. A call that can run unknown code is refused | code | [rust.digest](tests/code_digest.zig) |
 | Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | code | [rust.code blaze_code_of names typed expressions and trait calls](tests/quote.zig) |
 | Borrowed text | `f"{x}"` for a text parameter in `blaze-2027` | pending verification | [rust.ownership text keeps typed holes and a constant template without allocation](tests/ownership.zig) |
 | Code parameters | `fn once(code check: fn() -> bool)` | pending verification | [rust.ownership a code argument runs once and exposes its expression](tests/ownership.zig) |

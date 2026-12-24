@@ -1087,31 +1087,13 @@ const One = struct {
     /// What the table of the object has: the methods for the type behind it, and its end.
     fn object(o: *One, from: T, to: T) !void {
         const ts = o.e.ts;
-        const ends = o.behind(from, to) orelse return;
+        const ends = behind(ts, from, to) orelse return;
         for ((try types.select.vtable(&o.solver, o.a, ends.object)).methods) |m| {
             const args = try o.a.dupe(ty.Arg, ts.items(m.args));
             args[0] = .of(.ty, ends.value);
             try o.edge(m.def, try ts.list(args));
         }
         try o.ended(ends.value, .whole);
-    }
-
-    /// The type that `from` shows and the object that `to` has in its place. Null where no object is new.
-    fn behind(o: *One, from: T, to: T) ?struct { value: T, object: T } {
-        const ts = o.e.ts;
-        if (from == to) return null;
-        if (ts.tag(to) == .dynamic) return if (ts.tag(from) == .dynamic) null else .{ .value = from, .object = to };
-        const a, const b = switch (ts.get(to)) {
-            inline .ref, .ptr => |y| return switch (ts.get(from)) {
-                inline .ref, .ptr => |x| o.behind(x.ty, y.ty),
-                else => null,
-            },
-            .adt => |y| if (ts.tag(from) == .adt) .{ ts.get(from).adt.args, y.args } else return null,
-            .tuple => |y| if (ts.tag(from) == .tuple) .{ ts.get(from).tuple.elems, y.elems } else return null,
-            else => return null,
-        };
-        for (ts.items(a), ts.items(b)) |x, y| if (x.sort == .ty) if (o.behind(x.term(), y.term())) |found| return found;
-        return null;
     }
 
     /// Whether a value of type `t` or what it points at can hold a function without a name. One that a type parameter
@@ -1202,7 +1184,7 @@ const One = struct {
                 if (ts.tag(words) != .tuple) return o.callableEdge(words);
                 for (ts.items(ts.get(words).tuple.elems)) |word| try o.callableEdge(word.term());
             },
-            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .module_type, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .pointer_equal, .raw_equal, .va_arg => {},
+            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .code_digest, .module_type, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .pointer_equal, .raw_equal, .va_arg => {},
             // The code of a program has a cast or a copy in place of each, and `flow.zig` counts those.
             .vector, .vendor, .box_write, .mask, .type_id, .metadata, .copy, .three_way => if (o.e.question == .contract) {
                 o.own.bits |= row.bit(.state);
@@ -1218,7 +1200,11 @@ const One = struct {
                 const calls: Calls = .{ .one = o, .args = T.no_args };
                 if (!same or !try flow.shows(calls, from, to)) o.own.bits |= row.bit(.state);
             },
-            .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
+            .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .atomic => {
+                o.own.bits |= row.bit(.state);
+            },
+            // An append asks for no more than `.copy` does.
+            .transfer => |x| if (!x.room or o.e.question == .contract) {
                 o.own.bits |= row.bit(.state);
             },
             .valid => |need| switch (if (need == .inhabited) try o.inhabited(o.e.ts.items(args)[0].term(), 0) else .no) {
@@ -1244,6 +1230,23 @@ const One = struct {
         }
     }
 };
+
+/// The type that `from` shows and the object that `to` has in its place. Null where no object is new.
+pub fn behind(ts: ty.Types, from: T, to: T) ?struct { value: T, object: T } {
+    if (from == to) return null;
+    if (ts.tag(to) == .dynamic) return if (ts.tag(from) == .dynamic) null else .{ .value = from, .object = to };
+    const a, const b = switch (ts.get(to)) {
+        inline .ref, .ptr => |y| return switch (ts.get(from)) {
+            inline .ref, .ptr => |x| behind(ts, x.ty, y.ty),
+            else => null,
+        },
+        .adt => |y| if (ts.tag(from) == .adt) .{ ts.get(from).adt.args, y.args } else return null,
+        .tuple => |y| if (ts.tag(from) == .tuple) .{ ts.get(from).tuple.elems, y.elems } else return null,
+        else => return null,
+    };
+    for (ts.items(a), ts.items(b)) |x, y| if (x.sort == .ty) if (behind(ts, x.term(), y.term())) |found| return found;
+    return null;
+}
 
 /// An item of the trait that `def`, a `blaze_code_run`, asks of its second type parameter.
 pub fn programItem(q: anytype, ts: ty.Types, def: Def, kind: @import("../../names/defs.zig").Kind, name: []const u8) !?Def {

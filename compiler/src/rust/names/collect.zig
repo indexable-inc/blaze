@@ -762,7 +762,7 @@ const Walk = struct {
         const x = bang(c, p);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
         if (try c.macroPathRefused(p, x.path, d, false)) return true;
-        if (c.options.expander != null and proc.of(c, d, .function)) {
+        if (c.unkeyed.expander != null and proc.of(c, d, .function)) {
             try w.calls.append(c.work, .{ .snapshot = call.snapshot, .ctx = call.ctx, .call = try proc.function(c, d, p, x.args) });
             return true;
         }
@@ -806,7 +806,7 @@ const Walk = struct {
 
     fn batch(w: *Walk) anyerror!void {
         const c = w.c;
-        const x = c.options.expander.?;
+        const x = c.unkeyed.expander.?;
         const queued = w.calls.items;
         w.calls = .empty;
         const calls = try c.work.alloc(proc.Call, queued.len);
@@ -823,7 +823,7 @@ const Walk = struct {
     }
 };
 fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
-    if (c.options.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
+    if (c.unkeyed.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
     return invoke(c, d, p, args, scope) catch |err| {
         try rejected(c, d, p, err);
         return null;

@@ -4,11 +4,12 @@ const lexer = @import("../rust/syntax/lexer.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
 const S = []const u8;
 
-pub const Grant = union(enum) { net, stdin, read: S, write: S, env: S };
+pub const Grant = union(enum) { net, stdin, audio, read: S, write: S, env: S };
 
 pub fn parse(text: S) ?Grant {
     if (std.mem.eql(u8, text, "net")) return .net;
     if (std.mem.eql(u8, text, "stdin")) return .stdin;
+    if (std.mem.eql(u8, text, "audio")) return .audio;
     for (text) |c| if (std.ascii.isControl(c)) return null;
     if (std.mem.cutPrefix(u8, text, "fs=ro:")) |p| return if (p.len == 0) null else .{ .read = p };
     if (std.mem.cutPrefix(u8, text, "fs=rw:")) |p| return if (p.len == 0) null else .{ .write = p };
@@ -56,7 +57,7 @@ pub fn select(a: std.mem.Allocator, bytes: S, name: S, source: S, bin: S) ![]con
         if (!remote.isCommit(spec.ref)) return error.ExpectedPinnedSource;
         const grant = parse(allow) orelse return error.InvalidGrant;
         switch (grant) {
-            .net, .stdin, .env => {},
+            .net, .stdin, .audio, .env => {},
             .read, .write => |path| if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteGrantPath,
         }
         if (std.mem.eql(u8, package, name) and std.mem.eql(u8, pin, source) and std.mem.eql(u8, binary, bin)) try selected.append(a, grant);
@@ -75,6 +76,7 @@ test "pkgs: grant paths cannot be empty or contain control bytes" {
     try t.expectEqualStrings(".", parse("fs=ro:.").?.read);
     try t.expectEqualStrings("my files", parse("fs=rw:my files").?.write);
     try t.expectEqualStrings("TOKEN", parse("env=TOKEN").?.env);
+    try t.expect(parse("audio").? == .audio and parse("audio=in") == null);
     for ([_]S{ "", "all", "env", "env=", "env=A=b", "env=A\n", "fs=ro:", "fs=rw:", "fs=rw:/ok\x00more", "fs=ro:a\nb", "fs=rw:\x7f" }) |bad| try t.expect(parse(bad) == null);
 }
 

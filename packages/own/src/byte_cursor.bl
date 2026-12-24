@@ -55,6 +55,14 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         Self { vec }
     }
 
+    /// The same cursor for a callee to use up, which this one goes on from. By value it is one pointer that nobody
+    /// else uses, so what the vector holds can stay in registers there.
+    #[inline(always)]
+    #[must_use]
+    pub fn reborrow(&mut self) -> ByteCursor<'_, A> {
+        ByteCursor { vec: self.vec }
+    }
+
     /// Number of initialized bytes currently in the underlying vector.
     #[inline(always)]
     #[must_use]
@@ -154,9 +162,6 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// Returns `false` if `literals` or spare capacity is insufficient.
     #[inline(always)]
     pub fn write_lits_wild(&mut self, literals: &[u8], lit_pos: usize, lit_len: usize) -> bool {
-        if lit_len == 0 {
-            return true;
-        }
         let Some(end) = lit_pos.checked_add(lit_len) else {
             return false;
         };

@@ -10,6 +10,7 @@ const sroa = @import("sroa.zig");
 const optimizePass = @import("pass.zig").optimizePass;
 const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 
 pub const OptLevel = enum { dev, release };
 
@@ -79,33 +80,68 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (try passes.short()) try passes.narrow(5);
     if (try passes.select()) try passes.narrow(5);
     const loops = try passes.loops();
+    // Nothing makes more of these after this, and nobody has to look at the copies again.
+    if (to.last and try passes.once()) try passes.narrow(2);
     const cheaper = to.last and try passes.divisions();
+    if (cheaper) {
+        // A way that got its own copy of a block may have read the same word before, and says more of what follows it.
+        try passes.scalar();
+        if (try passes.loads()) try passes.scalar();
+        _ = try passes.divisions();
+    }
     passes.begin();
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
     try passes.done("licm", moved);
     passes.begin();
-    const told = to.last and forget(func);
+    const told = to.last and forget(func, .everything);
     try passes.before.check(func, "forget", told);
     if (moved or loops or cheaper or told) try passes.scalar();
+    // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
+    if (told) try passes.narrow(3);
     return passes.stats;
 }
 
-/// Nobody asks any more what the front end knew of a word, so the copies that say it have no readers.
-pub fn forget(f: *Function) bool {
+/// A phi that gets another name of a constant gets the constant, which needs no register of its own on the way.
+pub fn unname(f: *Function, scratch: Allocator) !void {
+    const ops = f.insts.items(.op);
+    for (ops, 0..) |op, phi| if (op == .phi) {
+        for (f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..f.insts.items(.rhs)[phi]]) |*arg| {
+            var v = arg.value;
+            while (ops[v] == .copy) v = f.insts.items(.lhs)[v];
+            if (ops[v] == .const_u64) arg.value = v;
+        }
+    };
+    // Dead code went before this. A name that nobody reads would still be written to a register.
+    var read = try Bitset.init(scratch, f.insts.len);
+    defer read.deinit(scratch);
+    for (0..ops.len) |user| {
+        var inputs = f.operands(user);
+        while (inputs.next()) |input| if (input.value < ops.len) read.set(input.value);
+    }
+    for (ops, 0..) |op, i| if (op == .copy and !read.get(i)) f.insts.set(i, .{ .op = .nop, .ty = .void });
+}
+
+/// Nobody asks any more what the front end knew of a word, so the copies that say it have no readers. At the very end
+/// nobody asks either which accesses go through one borrow.
+pub fn forget(f: *Function, what: enum { words, everything }) bool {
     const ops = f.insts.items(.op);
     const values = f.insts.items(.lhs);
     var any = false;
-    for (0..ops.len) |i| any = any or ssa.Known.decode(f.insts.get(i)) != null;
+    for (0..ops.len) |i| any = any or says(f.insts.get(i), what == .everything);
     if (!any) return false;
     for (0..ops.len) |user| {
         var inputs = f.operands(user);
         while (inputs.next()) |input| {
             var v = input.value;
-            while (v < ops.len and ops[v] == .copy and ssa.Known.decode(f.insts.get(v)) != null) v = values[v];
+            while (v < ops.len and says(f.insts.get(v), what == .everything)) v = values[v];
             if (v != input.value) input.set(f, @intCast(user), v);
         }
     }
     return true;
+}
+
+fn says(x: ssa.Inst, borrows: bool) bool {
+    return x.op == .copy and (ssa.Known.decode(x) != null or borrows and ssa.Borrow.decode(x) != null);
 }
 
 const Passes = struct {
@@ -138,18 +174,29 @@ const Passes = struct {
     fn blocks(p: *Passes) !bool {
         defer p.scratch.reset();
         p.begin();
+        const joined = runs(.joins) and try @import("joins.zig").run(p.allocator, p.func, p.scratch.allocator());
         const changed = try cfg.simplify(p.allocator, p.func, p.scratch.allocator(), p.trace);
-        try p.before.check(p.func, "cfg", changed);
-        return changed;
+        try p.before.check(p.func, "cfg", joined or changed);
+        return joined or changed;
     }
 
     fn slots(p: *Passes) !bool {
         defer p.scratch.reset();
         if (!runs(.slots)) return false;
         p.begin();
+        const lent = runs(.lent) and try @import("lent.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        try p.done("lent", lent);
+        p.begin();
+        const kept = runs(.loop_fields) and try @import("loop_fields.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
+        try p.done("loop_fields", kept);
+        p.begin();
         const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
-        try p.before.check(p.func, "sroa", changed);
-        return changed;
+        try p.done("sroa", changed);
+        // A slot of this round, or a body that was just inlined, may hold what a value of an earlier one does.
+        p.begin();
+        const joined = runs(.twins) and try @import("twins.zig").run(p.func, p.scratch.allocator());
+        try p.done("twins", joined);
+        return lent or kept or changed or joined;
     }
 
     fn hasSlots(p: *const Passes) bool {
@@ -189,7 +236,7 @@ const Passes = struct {
         var any = false;
         for (0..3) |_| {
             p.begin();
-            const changed = try @import("short_loops.zig").run(p.allocator, p.func, p.scratch.allocator());
+            const changed = try @import("short_loops.zig").run(p.allocator, p.func, p.module, p.scratch.allocator());
             try p.done("short_loops", changed);
             if (!changed) break;
             any = true;
@@ -201,6 +248,16 @@ const Passes = struct {
             }
         }
         return any;
+    }
+
+    fn once(p: *Passes) !bool {
+        p.begin();
+        const joined = runs(.one_test) and try @import("one_test.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        try p.done("one_test", joined);
+        if (!joined) return false;
+        try p.scalar();
+        if (try p.blocks()) try p.scalar();
+        return true;
     }
 
     /// Before anything is asked of a loop.
@@ -232,7 +289,8 @@ const Passes = struct {
             if (!try p.blocks()) continue;
             if (p.hasSlots()) _ = try p.slots();
             try p.scalar();
-            _ = try p.blocks();
+            // A phi with one way in is a copy now, which would be a move of its own in front of the next phi.
+            if (try p.blocks()) try p.scalar();
         }
     }
 
@@ -240,7 +298,10 @@ const Passes = struct {
         p.begin();
         const known = runs(.loads) and try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
         try p.done("loads", known);
-        return known;
+        p.begin();
+        const lanes = if (p.module) |m| runs(.first_lanes) and try @import("first_lane.zig").run(p.allocator, p.func, m, p.scratch.allocator()) else false;
+        try p.done("first_lane", lanes);
+        return known or lanes;
     }
 
     fn diamonds(p: *Passes) !bool {

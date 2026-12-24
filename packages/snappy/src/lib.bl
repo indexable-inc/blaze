@@ -576,7 +576,7 @@ fn decompress_raw_into<A: Allocator>(
                 }
                 let new_dst = dst + lit_len;
                 if cur.spare() < lit_len.saturating_add(32) {
-                    reserve_for_decode(cur, base_len, new_dst, target_end)?;
+                    reserve_for_decode(cur.reborrow(), base_len, new_dst, target_end)?;
                 }
                 if !cur.write_lits_wild(input, pos, lit_len) {
                     return Err(SnappyError::Truncated);
@@ -617,7 +617,7 @@ fn decompress_raw_into<A: Allocator>(
         }
         let new_dst = dst + copy_len;
         if cur.spare() < copy_len.saturating_add(16) {
-            reserve_for_decode(cur, base_len, new_dst, target_end)?;
+            reserve_for_decode(cur.reborrow(), base_len, new_dst, target_end)?;
         }
         if !cur.copy_match_within_cap(offset, copy_len) {
             return Err(SnappyError::InvalidOffset { offset, available });

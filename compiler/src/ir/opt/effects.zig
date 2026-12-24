@@ -2,6 +2,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Attrs = ssa.Attributes;
+const derived = @import("derived.zig");
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
@@ -15,10 +16,15 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     const Frame = struct { id: usize, next: usize = 0 };
     const stack = try a.alloc(Frame, funcs.len);
     defer a.free(stack);
+    var most: usize = 0;
+    for (funcs) |*f| most = @max(most, f.insts.len);
+    const from = try a.alloc(derived.Mask, most);
+    defer a.free(from);
     for (funcs, facts) |*f, *out| out.* = .{
         .cold = f.attrs.cold,
         .noreturn_ = f.attrs.noreturn_,
         .inlining = f.attrs.inlining,
+        .made = made(f),
     };
     for (funcs, 0..) |_, root| {
         if (seen[root]) continue;
@@ -38,11 +44,22 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
                 break;
             } else {
                 facts[frame.id] = analyze(f, facts, facts[frame.id]);
+                borrows(f, module, facts, from[0..f.insts.len], &facts[frame.id]);
                 depth -= 1;
             }
         }
     }
     return facts;
+}
+
+fn made(f: *const ssa.Function) u7 {
+    if (f.param_count == 0 or f.convention != .system or f.ret_type.isPair()) return 0;
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, index, i| {
+        if (op != .param or index != 0) continue;
+        const claim = f.borrow(@intCast(i)) orelse return 0;
+        return if (claim.made) @intCast(@min(claim.whole(), 127)) else 0;
+    }
+    return 0;
 }
 
 const PtrOrigin = enum { local, arg0, other };
@@ -209,6 +226,21 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
     }
     written.tell(&out);
     return out;
+}
+
+/// `Attributes.lent` and `Attributes.unwritten`.
+fn borrows(f: *const ssa.Function, module: *const ssa.Module, facts: ssa.CalleeFacts, from: []derived.Mask, out: *Attrs) void {
+    if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return;
+    // A parameter without an instruction is one that nobody reads, such as the `&self` of an allocator without fields.
+    const all: derived.Mask = (@as(derived.Mask, 1) << @min(f.param_count, 32)) - 1;
+    for (f.insts.items(.op), f.insts.items(.aux), from) |op, aux, *mask| {
+        if (op == .argument_area) return;
+        mask.* = if (op == .param and aux < 32) @as(derived.Mask, 1) << @intCast(aux) else 0;
+    }
+    derived.spread(f, module, from);
+    const fate = derived.fate(f, module, facts, from);
+    out.lent = @truncate(all & ~fate.kept);
+    out.unwritten = @truncate(all & ~fate.kept & ~fate.written);
 }
 
 const Access = @import("memory_ssa.zig").Access;
@@ -395,5 +427,55 @@ test "a function tells which bytes behind its first argument it writes" {
     for (facts, [_][2]u8{ .{ 8, 24 }, .{ 40, 56 }, .{ 0, 0 } }) |fact, range| {
         try t.expect(fact.writes_only_arg0);
         try t.expectEqual(range, [2]u8{ fact.written_first, fact.written_end });
+    }
+}
+
+test "a function tells which addresses it does not keep" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    // Reads one, stores the other's address, returns the last; then gives all three to that function; then a loop.
+    for (0..3) |k| {
+        var b = try ssa.SsaBuilder.init(a, "keeps", &.{ .ptr, .ptr, .ptr }, .ptr);
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const p = [_]ssa.ValueId{ try b.param(0), try b.param(1), try b.param(2) };
+        switch (k) {
+            0 => {
+                try b.store64(p[0], try b.add(p[1], try b.load64(p[0], 8)), 0);
+                try b.ret(try b.gep(p[2], try b.load64(p[0], 0), 8));
+            },
+            1 => try b.ret(try b.call(0, .ptr, &.{ p[1], p[2], p[0] })),
+            else => {
+                const head = try b.createBlock();
+                const exit = try b.createBlock();
+                try b.writeVar(0, entry, p[0]);
+                try b.jump(head);
+                b.switchToBlock(head);
+                const at = try b.readVar(0, head);
+                try b.writeVar(0, head, try b.add(at, try b.load64(p[1], 0)));
+                try b.branch(try b.cmp(.cmp_ult, at, p[1]), head, exit);
+                try b.sealBlock(head);
+                b.switchToBlock(exit);
+                try b.sealBlock(exit);
+                try b.ret(try b.readVar(0, exit));
+            },
+        }
+        try m.functions.append(a, try b.finish());
+    }
+    // One that does not look at what it gets.
+    var idle = try ssa.SsaBuilder.init(a, "idle", &.{ .ptr, .ptr, .ptr }, .ptr);
+    const only = try idle.createBlock();
+    idle.switchToBlock(only);
+    try idle.sealBlock(only);
+    try idle.ret(try idle.param(1));
+    try m.functions.append(a, try idle.finish());
+    // The third one loses its first parameter, which it returns, and only reads by way of the others.
+    for (try infer(a, &m), [_]u16{ 0b001, 0b010, 0b110, 0b101 }, [_]u16{ 0, 0, 0b110, 0b101 }) |fact, kept, read| {
+        try t.expectEqual(kept, fact.lent);
+        try t.expectEqual(read, fact.unwritten);
     }
 }

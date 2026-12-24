@@ -233,12 +233,31 @@ const terminal = [_]u32{
 /// Names, numbers and addresses of the network's devices.
 const devices = [_]u32{ 0x8905, 0x8910, 0x8912, 0x8913, 0x8915, 0x8921, 0x8933 }; // SIOCATMARK SIOCGIFNAME SIOCGIFCONF SIOCGIFFLAGS SIOCGIFADDR SIOCGIFMTU SIOCGIFINDEX
 
+/// What ALSA asks of a device to play: Linux's `sound/asound.h`, version 2.0.18 of PCM and 2.0.9 of the control. All that
+/// read samples, link two streams, or change, add or lock a setting of the card are left out.
+const speaker = [_]u32{
+    0x80044100, 0x81204101, 0x40044102, 0x40044103, 0x40044104, // PVERSION INFO TSTAMP TTSTAMP USER_PVERSION
+    0xC2604110, 0xC2604111, 0x00004112, 0xC0884113, // HW_REFINE HW_PARAMS HW_FREE SW_PARAMS
+    0x80984120, 0x80084121, 0x00004122, 0xC0884123, 0xC0984124, 0x80184132, // STATUS DELAY HWSYNC SYNC_PTR STATUS_EXT CHANNEL_INFO
+    0x00004140, 0x00004141, 0x00004142, 0x00004143, 0x00004144, // PREPARE RESET START DROP DRAIN
+    0x40044145, 0x40084146, 0x00004147, 0x40084149, 0x40184150, 0x40184152, // PAUSE REWIND RESUME FORWARD WRITEI WRITEN
+    0x80045500, 0x81785501, 0xC0505510, 0xC1105511, 0xC4C85512, 0xC0045516, // PVERSION CARD_INFO ELEM_LIST ELEM_INFO ELEM_READ SUBSCRIBE_EVENTS
+    0xC008551A, 0x80045530, 0xC1205531, 0x40045532, 0x800455D1, // TLV_READ PCM_NEXT_DEVICE PCM_INFO PCM_PREFER_SUBDEVICE POWER_STATE
+};
+
+/// What a program reaches beside files.
+pub const Reach = struct { net: bool = false, audio: bool = false };
+
 /// What a program that `blaze run` or `blaze test` started does with a file, beside reading and writing it.
-pub fn descriptors(a: A, out: *std.ArrayList(Filter), net: bool) !void {
+pub fn descriptors(a: A, out: *std.ArrayList(Filter), may: Reach) !void {
     try each(a, out, changes, .ask);
     try opening(a, out, .allow);
     try quiet(a, out);
-    if (net) try requests(a, out, &(questions ++ terminal ++ devices)) else try requests(a, out, &(questions ++ terminal));
+    var list: std.ArrayList(u32) = .empty;
+    try list.appendSlice(a, &(questions ++ terminal));
+    if (may.net) try list.appendSlice(a, &devices);
+    if (may.audio) try list.appendSlice(a, &speaker);
+    try requests(a, out, list.items);
 }
 
 /// No list names a socket, a trace, a key, a mount, a namespace, a file in memory, or a ring of requests, which would

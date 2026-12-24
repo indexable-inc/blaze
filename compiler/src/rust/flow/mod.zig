@@ -340,7 +340,11 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @i
         if (proof.refuted) |why| switch (why) {
             inline else => |f| return f,
         };
-        if (proof.loans == .gap) return proof.loans.gap;
+        switch (proof.loans) {
+            .unproved => |f| return f,
+            .gap => |err| return err,
+            .accepted, .fault => {},
+        }
     } else {
         // Fixtures without items.
         if (b.annotations.len != 0) return error.GapRegionSignature;

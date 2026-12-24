@@ -319,6 +319,15 @@ pub fn encoded(self: Calls, i: ValueId) CodegenError!void {
     try emitStoreToLoc(self.allocator, self.code, dst, rd);
 }
 
+/// The address of the 16 bytes `at` times 16 behind `v`. A home on the stack takes no instruction for it.
+fn home(self: Calls, v: ValueId, at: u12) CodegenError!struct { base: u5, at: u12 } {
+    const loc = self.locs[v];
+    if (loc.tag == .stack_obj and loc.val % 16 == 0) {
+        if (std.math.cast(u12, loc.val / 16 + at)) |all| return .{ .base = types.SP, .at = all };
+    }
+    return .{ .base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, loc, SCR0), .at = at };
+}
+
 pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) CodegenError!void {
     const plan = inst_mir.vector;
     const neon = plan.op;
@@ -336,7 +345,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             enc.ldp64(4, 5, 0, 2),
             enc.ldaxp(6, 7, 1),
             enc.cmpReg(6, 2),
-            enc.ccmpEq(7, 3),
+            enc.ccmpReg(7, 3, .eq, 0),
             enc.csel(9, 4, 6, .eq),
             enc.csel(10, 5, 7, .eq),
             enc.stlxp(8, 9, 10, 1),
@@ -357,8 +366,8 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         try self.code.append(self.allocator, 0x9e670000 | (@as(u32, low) << 5) | out_reg);
         try self.code.append(self.allocator, 0x4e181c00 | (@as(u32, high) << 5) | out_reg);
         if (out_reg != 0) return;
-        const out = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[2]], SCR0);
-        return self.code.append(self.allocator, enc.strQ(0, out, 0));
+        const out = try self.home(args[2], 0);
+        return self.code.append(self.allocator, enc.strQ(0, out.base, out.at));
     }
     if (neon == .vword0 or neon == .vword1) {
         const high = neon == .vword1;
@@ -384,19 +393,20 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             const folded_base = if (j == 0) inst_mir.lhs else inst_mir.rhs;
             const addr_v = if (!scalar and folded_base != .zero) folded_base.id() else v;
             const imm12: u12 = if (!scalar and folded_base != .zero) (if (j == 0) plan.lhs_off else plan.rhs_off) else 0;
-            const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
             if (neon == .load or neon == .vload128) reg.* = out_reg;
-            if (scalar) {
-                const dup = enc.dup16B(out_reg, base);
-                const size: u32 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
-                try self.code.append(self.allocator, dup + ((size - 1) << 16));
-                if (neon == .viota64) {
-                    try self.code.append(self.allocator, enc.addImm(SCR1, base, 1, false));
-                    try self.code.append(self.allocator, 0x4e181c00 | (@as(u32, SCR1) << 5) | out_reg);
-                }
+            if (!scalar) {
+                const from = try self.home(addr_v, imm12);
+                try self.code.append(self.allocator, enc.ldrQ(reg.*, from.base, from.at));
                 continue;
             }
-            try self.code.append(self.allocator, enc.ldrQ(reg.*, base, imm12));
+            const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
+            const dup = enc.dup16B(out_reg, base);
+            const size: u32 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
+            try self.code.append(self.allocator, dup + ((size - 1) << 16));
+            if (neon == .viota64) {
+                try self.code.append(self.allocator, enc.addImm(SCR1, base, 1, false));
+                try self.code.append(self.allocator, 0x4e181c00 | (@as(u32, SCR1) << 5) | out_reg);
+            }
         }
     }
     const n = inputs[0];
@@ -404,12 +414,12 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     var third = plan.third;
     if (neon == .vcode3 and third == 0) {
         third = 2;
-        const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[2]], SCR0);
-        try self.code.append(self.allocator, enc.ldrQ(third, base, 0));
+        const from = try self.home(args[2], 0);
+        try self.code.append(self.allocator, enc.ldrQ(third, from.base, from.at));
     }
     if (load_acc) {
-        const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[count - 1]], SCR0);
-        try self.code.append(self.allocator, enc.ldrQ(0, base, 0));
+        const from = try self.home(args[count - 1], 0);
+        try self.code.append(self.allocator, enc.ldrQ(0, from.base, from.at));
     }
     const inst: ?u32 = switch (neon) {
         .load, .vload128 => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
@@ -419,8 +429,8 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             } else {
                 const addr_v = if (inst_mir.rhs != .zero) inst_mir.rhs.id() else args[1];
                 const imm12: u12 = if (inst_mir.rhs != .zero) plan.rhs_off else 0;
-                const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
-                try self.code.append(self.allocator, enc.strQ(n, base, imm12));
+                const to = try self.home(addr_v, imm12);
+                try self.code.append(self.allocator, enc.strQ(n, to.base, to.at));
             }
             return;
         },
@@ -439,7 +449,9 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vsub_u16x8 => enc.neonBinary(0x6e608400, out_reg, n, m),
         .vsub_u32x4 => enc.neonBinary(0x6ea08400, out_reg, n, m),
         .vsub_u64x2 => enc.neonBinary(0x6ee08400, out_reg, n, m),
+        .vmul_u8x16 => enc.neonBinary(0x4e209c00, out_reg, n, m),
         .vmul_u16x8 => enc.neonBinary(0x4e609c00, out_reg, n, m),
+        .vmul_u32x4 => enc.neonBinary(0x4ea09c00, out_reg, n, m),
         .veq_u8x16 => enc.neonBinary(0x6e208c00, out_reg, n, m),
         .veq_u16x8 => enc.neonBinary(0x6e608c00, out_reg, n, m),
         .veq_u32x4 => enc.neonBinary(0x6ea08c00, out_reg, n, m),
@@ -469,11 +481,21 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vhigh_u16x8 => enc.neonBinary(0x4e407800, out_reg, n, m),
         .vhigh_u32x4 => enc.neonBinary(0x4e807800, out_reg, n, m),
         .vhigh_u64x2 => enc.neonBinary(0x4ec07800, out_reg, n, m),
+        .veven_u8x16 => enc.neonBinary(0x4e001800, out_reg, n, m), // UZP1
+        .veven_u16x8 => enc.neonBinary(0x4e401800, out_reg, n, m),
+        .veven_u32x4 => enc.neonBinary(0x4e801800, out_reg, n, m),
+        .vodd_u8x16 => enc.neonBinary(0x4e005800, out_reg, n, m), // UZP2
+        .vodd_u16x8 => enc.neonBinary(0x4e405800, out_reg, n, m),
+        .vodd_u32x4 => enc.neonBinary(0x4e805800, out_reg, n, m),
+        .vpairs_u8x16 => enc.neonBinary(0x4e20bc00, out_reg, n, m), // ADDP
+        .vpairs_u16x8 => enc.neonBinary(0x4e60bc00, out_reg, n, m),
+        .vpairs_u32x4 => enc.neonBinary(0x4ea0bc00, out_reg, n, m),
         .vadd_u64x2 => enc.neonBinary(0x4ee08400, out_reg, n, m),
         .vadd_u32x4 => enc.neonBinary(0x4ea08400, out_reg, n, m),
         .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
         .vadd_f64x2 => enc.neonBinary(0x4e60d400, out_reg, n, m),
         .vmla_f64x2 => enc.neonBinary(0x4e60cc00, out_reg, n, m),
+        .vwindow => @as(u32, 0x6e000000) | @as(u32, m) << 16 | @as(u32, ssa.VectorOp.turn(self.func.insts.items(.aux)[i]).?.by) << 11 | @as(u32, n) << 5 | out_reg, // EXT
         .vshli, .vshri, .vsari, .vroli => turn: {
             const by = ssa.VectorOp.turn(self.func.insts.items(.aux)[i]).?;
             const left = @as(u32, by.width + by.by) << 16;
@@ -562,8 +584,8 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     if (inst) |word| try self.code.append(self.allocator, word);
     if (out_reg != 0) return;
     if (neon.vectorResult()) {
-        const out = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[count - 1]], SCR0);
-        try self.code.append(self.allocator, enc.strQ(0, out, 0));
+        const out = try self.home(args[count - 1], 0);
+        try self.code.append(self.allocator, enc.strQ(0, out.base, out.at));
     } else if (dst.tag != .none) {
         const rd = dstRegOr(dst, SCR0);
         try self.code.append(self.allocator, switch (neon) {

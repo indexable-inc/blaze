@@ -21,7 +21,7 @@ const enc = @import("enc.zig");
 const unwind_tables = @import("../unwind_tables.zig");
 
 const regalloc = @import("regalloc.zig");
-const frequency = @import("../frequency.zig");
+const frequency = @import("../../ir/ssa/mod.zig").frequency;
 const Clobbers = regalloc.Clobbers;
 
 // x18 belongs to the platform. Nothing may keep a value in it across a call.
@@ -92,7 +92,7 @@ const FnCompiled = struct {
         if (r.words.items.len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
         // A return through a landing pad passed the unwinder, which keeps none of them.
         if (r.unwind.landings.items.len != 0) return FULL_CALLER_SAVED;
-        var mask = computeArm64ClobberMask(r.words.items);
+        var mask = computeArm64ClobberMask(r.words.items[0 .. r.words.items.len - r.unwind.literals]);
         // Before relocation direct BLs and address materializations are NOPs.
         // Real BLR and SVC instructions already saturate the decoder's mask.
         for (r.calls.items) |call| mask |= masks[call.callee];
@@ -152,7 +152,8 @@ const CompileBatch = struct {
             };
             if (found) return;
         }
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, trace) catch |err| {
+        const wanted = @import("../../ir/explain.zig").Trace.code(batch.module, idx);
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, wanted) catch |err| {
             // A partial instruction stream cannot describe the callee's clobbers.
             result.frame = err;
             return;

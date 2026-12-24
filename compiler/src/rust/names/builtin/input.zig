@@ -311,7 +311,7 @@ pub const Variable = struct {
 
     pub fn required(v: Variable, c: *Crate, p: Place) !Str {
         if (v.value) |value| return value;
-        if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
+        if (c.unkeyed.without.len != 0) return error.UndefinedEnvironmentVariable;
         const reason = v.diagnostic orelse try std.fmt.allocPrint(c.a, "environment variable `{s}` is not defined", .{v.key});
         try c.fault(p, .missing_env, reason);
         return error.BuiltinReported;
@@ -328,7 +328,7 @@ pub fn variable(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end
         if (optional or try delimiter(v, stop + 1, last) != last) return error.ExpectedLiteral;
         diagnostic = try part(c, scope, p, v, stop + 1, last, depth, false);
     }
-    const value = for (c.options.env) |entry| {
+    const value = for (c.unkeyed.env) |entry| {
         if (std.mem.eql(u8, key, entry.key)) break entry.value;
     } else null;
     return .{ .key = key, .value = value, .diagnostic = diagnostic };
@@ -353,9 +353,9 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
     if (name.len == 0 or std.mem.eql(u8, name, "cfg_select") or (scalar and std.mem.eql(u8, name, "cfg"))) {
         var needs: @import("../cfg.zig").Needs = .{};
         const out = if (name.len != 0)
-            try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.options.cfg, .needs = &needs })
+            try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.unkeyed.cfg, .needs = &needs })
         else if (proc.of(c, d, .function))
-            try proc.nested(c, c.options.expander orelse return error.MissingMacroOutput, d, p, v, first, begin, stop) orelse return error.BuiltinReported
+            try proc.nested(c, c.unkeyed.expander orelse return error.MissingMacroOutput, d, p, v, first, begin, stop) orelse return error.BuiltinReported
         else
             try @import("../collect.zig").declarative(c, d, v, begin, stop);
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.

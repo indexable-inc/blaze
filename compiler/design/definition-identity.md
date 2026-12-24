@@ -18,6 +18,9 @@ Paths below start at compiler/src. See also [builds](builds.md) and
   words to targets, including declarations, and marks uncertain words.
   rust/world/digest.zig:33 hashes head and body tokens, member addresses
   and used names. Ordinary comments and space disappear, docs remain.
+- rust/mono/code_digest.zig hashes what an instance and all that it reaches do. It is
+  the one `CodeDigest`. `blaze_function_digest` (rust/mono/quote.zig) is something else:
+  how one item is written, for a session to find the same text again.
 - codegen/optimized.zig drops the function name and reads callee attributes.
   codegen/native_store.zig:58 drops the name and reads register masks.
   Both hash instruction columns including numeric callees (ir/ssa/digest.zig:54).

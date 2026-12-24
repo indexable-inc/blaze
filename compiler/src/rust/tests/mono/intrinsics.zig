@@ -145,6 +145,10 @@ test "rust.code fills, overlapping copies and volatile accesses" {
         "let mut a=[0u8;24]; let p=&raw mut a[3]; unaligned_volatile_store(p as *mut u32,70000); unaligned_volatile_store(&raw mut a[7] as *mut u64,1<<40); if a[2]==0&&a[3]==112&&a[12]==1&&unaligned_volatile_load(p as *const u32)==70000&&unaligned_volatile_load(&raw const a[7] as *const u64)==1<<40 {37} else {0}",
         // More units than are written out one by one.
         "let mut a=[1u32;100]; let mut b=a; b[99]=36; volatile_store(&raw mut a,b); let c=volatile_load(&raw const a); (c[0]+c[99]) as i32",
+        // Down, onto itself, and up.
+        "let mut to=0usize; let mut good=37; while to<7 { let mut a=[0u32;80]; let mut i=0usize; while i<80 {a[i]=i as u32; i+=1;} copy(&raw const a[3],&raw mut a[to],70); i=0; while i<80 { let want=if i>=to&&i<to+70 {i+3-to} else {i}; if a[i]!=want as u32 {good=0;} i+=1; } to+=1; } good",
+        "let mut to=0usize; let mut good=37; while to<7 { let mut a=[0u32;80]; let mut i=0usize; while i<80 {a[i]=i as u32; i+=1;} volatile_copy_memory(&raw mut a[to],&raw const a[3],70); i=0; while i<80 { let want=if i>=to&&i<to+70 {i+3-to} else {i}; if a[i]!=want as u32 {good=0;} i+=1; } to+=1; } good",
+        "let mut a=[1u64;40]; a[0]=30; a[39]=7; let p=&raw mut a; let q=p; *p=*q; let b=a; (b[0]+b[39]) as i32",
         "let mut x=1u128<<100; volatile_store(&raw mut x,1u128<<90|37); let y=volatile_load(&raw const x); if (y>>90) as i32==1 {y as i32} else {0}",
     }) |case| {
         dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
@@ -153,6 +157,35 @@ test "rust.code fills, overlapping copies and volatile accesses" {
         };
     }
     try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code a copy into room moves the values, and a constant refuses room that is not there" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn copy_into_room<T>(s:*const T,d:*mut T,n:usize,room:usize);
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = "const fn run(n:usize,room:usize)->i32{unsafe{let s=[7u16,8,9]; let mut d=[1u16;20]; copy_into_room(&raw const s[0],&raw mut d[2],n,room); (d[0]+d[1]+d[2]+d[3]) as i32}} ";
+    for ([_]struct { []const u8, ?i32 }{
+        .{ "2,18", 17 },   .{ "3,3", 17 },   .{ "2,2", 17 },                     .{ "3,18", 17 },
+        // One more than the array has, fewer than there are values, and more bytes than an address can say.
+        .{ "2,19", null }, .{ "3,2", null }, .{ "2,9223372036854775809", null },
+    }) |case| {
+        errdefer std.debug.print("copy {s}\n", .{case[0]});
+        const source = try std.mem.concat(a, u8, &.{ prelude, start, "const K:i32=run(", case[0], "); fn f()->i32{K}" });
+        if (case[1]) |want| {
+            try dispatch.expectSource(source, want);
+            // The same in the program.
+            try dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, start, "fn f()->i32{run(", case[0], ")}" }), want);
+        } else {
+            var product: @import("../../mono/mod.zig").Product = .{};
+            try std.testing.expectError(error.OutOfBounds, @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ dispatch.items, source, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" }), null, &product));
+        }
+    }
 }
 
 test "rust.code copies and fills of every short length, at every distance, touch their range alone" {

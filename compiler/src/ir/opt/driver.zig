@@ -198,9 +198,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
     // now. What stands for a division comes last, when no pass wants to read the division any more.
     var again = false;
+    var copies: @import("short_copies.zig") = .{};
     for (module.functions.items, 0..) |*f, i| {
         if (runs(.local_slots)) sroa.promoteLocal(f, module.functions.items);
-        _ = pipeline.forget(f);
+        _ = pipeline.forget(f, .words);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
         const claimed: Before = .of(f);
@@ -219,6 +220,13 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         const gathered = runs(.gather) and try @import("gather.zig").run(allocator, f, local.allocator());
         try apart.check(f, "gather", gathered);
         if (gathered) {
+            changes[i] = true;
+            again = true;
+        }
+        const called: Before = .of(f);
+        const written = runs(.short_copies) and try copies.run(allocator, module, i, local.allocator());
+        try called.check(f, "short_copies", written);
+        if (written) {
             changes[i] = true;
             again = true;
         }

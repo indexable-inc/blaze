@@ -1,0 +1,53 @@
+# Runs some tests of a branch on systems that you do not have, in minutes. The label ci:linux runs every test, in 45.
+#   gh workflow run some-tests.yml --ref BRANCH -f filters='rust.host,a block for Linux' -f systems=linux
+name: some tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      filters:
+        description: Parts of test names, with commas between them
+        required: true
+      systems:
+        description: What the name of each system starts with (linux, linux-arm64, macos, windows)
+        default: linux
+
+permissions:
+  contents: read
+
+concurrency:
+  group: some-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+          - { system: linux-arm64, runner: ubuntu-24.04-arm }
+          - { system: macos-arm64, runner: macos-15 }
+          - { system: windows-x86_64, runner: windows-2025 }
+    runs-on: ${{ startsWith(matrix.system, inputs.systems) && matrix.runner || 'ubuntu-24.04' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: compiler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: startsWith(matrix.system, inputs.systems)
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+        if: startsWith(matrix.system, inputs.systems)
+      - uses: ./.github/actions/library
+        if: startsWith(matrix.system, inputs.systems)
+      - if: startsWith(matrix.system, inputs.systems)
+        env:
+          FILTERS: ${{ inputs.filters }}
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
+          IFS=, read -ra names <<< "$FILTERS"
+          zig build test --summary all "${names[@]/#/-Dfilter=}"

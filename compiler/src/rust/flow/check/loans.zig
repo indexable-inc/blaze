@@ -32,7 +32,8 @@ pub const Proof = struct {
 /// Every proof that does not hold says where. `unproved`: the constraint is stricter than the language there, so the
 /// body may be right.
 pub const Reason = union(enum) { fault: Fault, unproved: Fault };
-pub const Loans = union(enum) { accepted, fault: Fault, gap: anyerror };
+/// `unproved`: as for a `Reason`.
+pub const Loans = union(enum) { accepted, fault: Fault, unproved: Fault, gap: anyerror };
 
 const Node = constrain.Node;
 const Origin = @FieldType(Fault, "origin");
@@ -75,8 +76,10 @@ const Event = struct {
     replaced: bool = false,
     /// The borrow of a `unique` loan that a closure captures.
     capture: bool = false,
-    /// The end of what the local itself owns: a drop, or the move into the call that `forLoans` puts in place of one.
+    /// A drop of what the local itself owns.
     owned: bool = false,
+    /// A drop by a call that gets all of the value, not only what a destructor looks at.
+    whole: bool = false,
     use_ends: bool = false,
     use_starts: bool = false,
     drop_ends: bool = false,
@@ -87,8 +90,7 @@ const Event = struct {
     }
     fn uses(ev: Event) bool {
         return switch (ev.access) {
-            .read, .peek, .length, .shared, .reserve, .exclusive, .use, .returned => true,
-            .move => !ev.owned,
+            .read, .peek, .length, .move, .shared, .reserve, .exclusive, .use, .returned => true,
             .write, .live, .dead, .drop, .activate, .issue, .unwound, .suspended => false,
         };
     }
@@ -630,13 +632,14 @@ fn Analysis(comptime Q: type) type {
                 },
                 .call => |v| {
                     const args = s.b.operands[v.args.start..][0..v.args.len];
-                    const events = s.events.items.len;
-                    try s.call(v.callee, args);
-                    // The end of a scope reaches its call also where the value has moved, and there a flag skips it. So as
-                    // for a drop, the value holds its loans on the way there only while it can still be owed.
-                    if (@backingInt(v.dest.local) >= s.b.owing) for (s.events.items[events..]) |*ev| {
-                        if (ev.access == .move and ev.local == args[0].move.local) ev.owned = !s.derefs(ev.place);
-                    };
+                    // A value that its context ends is dropped here: one that has moved holds nothing, and the
+                    // way out of a function passes the ends of all.
+                    if (@backingInt(v.dest.local) >= s.b.owing) {
+                        const ev = try s.finish(args[0].move);
+                        ev.whole = true;
+                        if (v.target) |to| ev.replaced = ev.place.path.len != 0 or s.assigned(ev.place, to);
+                        try s.call(v.callee, args[1..]);
+                    } else try s.call(v.callee, args);
                     const panic = s.edges.items.len;
                     try s.unwind(v.unwind);
                     if (s.edges.items.len != panic and v.dest.path.len == 0) s.edges.items[panic].unwritten = v.dest.local;
@@ -645,11 +648,7 @@ fn Analysis(comptime Q: type) type {
                 },
                 .drop => |v| {
                     std.debug.assert(v.with == null);
-                    const at = try s.path(v.place);
-                    const derefs_any = s.derefs(v.place);
-                    if (derefs_any) try s.event(v.place, .use);
-                    const ev = try s.append(v.place, .drop, at);
-                    ev.owned = !derefs_any;
+                    const ev = try s.finish(v.place);
                     ev.replaced = v.place.path.len != 0 or s.assigned(v.place, v.target);
                     try s.edge(v.target);
                     try s.unwind(v.unwind);
@@ -675,6 +674,14 @@ fn Analysis(comptime Q: type) type {
                 },
                 .tail_call => s.refuse(error.GapSuspendedLoan),
             }
+        }
+        fn finish(s: *S, p: g.Place) !*Event {
+            const at = try s.path(p);
+            const derefs_any = s.derefs(p);
+            if (derefs_any) try s.event(p, .use);
+            const ev = try s.append(p, .drop, at);
+            ev.owned = !derefs_any;
+            return ev;
         }
         /// Whether `to` starts by filling the place again.
         fn assigned(s: *S, p: g.Place, to: g.Block) bool {
@@ -1126,13 +1133,15 @@ fn Analysis(comptime Q: type) type {
 
         fn ends(s: *S) !void {
             if (s.loans.items.len == 0) return;
-            for (s.events.items) |ev| if (ev.owned) {
+            for (s.events.items) |ev| if (ev.whole and ev.owned) {
                 const entry = try s.ended.getOrPut(s.a, ev.local);
-                // A call that ends the value gets all of it.
-                if (entry.found_existing and ev.access == .drop) continue;
-                const t = s.c.locals[@backingInt(ev.local)];
+                if (!entry.found_existing) entry.value_ptr.* = try s.a.dupe(T, &.{s.c.locals[@backingInt(ev.local)]});
+            };
+            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
+                const entry = try s.ended.getOrPut(s.a, ev.local);
+                if (entry.found_existing) continue;
                 var seen: std.ArrayList(T) = .empty;
-                if (ev.access == .drop) try reach.local(&s.c, t, &seen) else try seen.append(s.a, t);
+                try reach.local(&s.c, s.c.locals[@backingInt(ev.local)], &seen);
                 entry.value_ptr.* = seen.items;
             };
         }
@@ -1269,7 +1278,7 @@ fn Analysis(comptime Q: type) type {
                     }
                 }
                 if (d != none) {
-                    if (ev.owned) {
+                    if (ev.access == .drop and ev.owned) {
                         ev.drop_ends = !live.has(d);
                         live.put(d, true);
                     } else if (ev.kills()) {
@@ -1744,7 +1753,8 @@ fn Analysis(comptime Q: type) type {
             } else if (!s.reached(constrain.unknown)) return .{ .fault = found };
             s.held = try s.grid(rows, s.loans.items.len);
             try s.carry(false);
-            return if (try s.decide()) |f| .{ .fault = f } else .{ .gap = error.GapLoanGuess };
+            if (try s.decide()) |f| return .{ .fault = f };
+            return .{ .unproved = .{ .code = .unproved_loan, .origin = found.origin, .related = found.related } };
         }
         /// Brings each loan to the nodes that it reaches.
         fn carry(s: *S, guesses: bool) !void {

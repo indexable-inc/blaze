@@ -93,6 +93,7 @@ const Emitter = struct {
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
     landings: *std.ArrayListUnmanaged(types.Landing),
+    literals: u32 = 0,
     last_use: std.ArrayListUnmanaged(u32) = .empty,
     branch_patches: std.ArrayListUnmanaged(BranchPatch) = .empty,
     div_trap_patches: std.ArrayListUnmanaged(u32) = .empty,
@@ -100,7 +101,10 @@ const Emitter = struct {
     phi_moves: std.ArrayListUnmanaged(Move) = .empty,
     marks: std.ArrayListUnmanaged(check.Mark) = .empty,
 
-    const Selected = union(enum) { done: u32, expand: ?u32 };
+    /// What the flags say: whether `value` is true, under `cond`. Row `at` found or left that.
+    flags: ?struct { value: u32, cond: types.Cond, at: u32 } = null,
+
+    const Selected = union(enum) { done: u32, expand: types.Asked };
 
     fn emitBlock(e: *Emitter, b_idx: BlockId, blk: ssa.BlockInfo) CodegenError!void {
         const rhss = e.func.insts.items(.rhs);
@@ -113,7 +117,12 @@ const Emitter = struct {
         }
         if (e.mode == .native) selection.block(e.machine, e.func, e.allocation, e.scalars, e.vectors, i, blk.inst_end);
         var held: mir.VReg = .zero;
+        e.flags = null;
         while (i < blk.inst_end) : (i += 1) {
+            const first = i;
+            defer if (e.flags) |s| if (s.at != first and !selection.keepsFlags(e.machine, e.func, e.scalars, first)) {
+                e.flags = null;
+            };
             if (check.on and held == .zero) try e.marks.append(e.scratch, .{ .inst = i, .pos = @intCast(e.code.items.len) });
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
@@ -125,10 +134,9 @@ const Emitter = struct {
             };
             const saves = e.allocation.savesAt(i);
             for (saves) |x| if (x.store and x.place.tag == .spill) try emitStoreToLoc(e.allocator, e.code, x.place, x.register);
-            const first = i;
             switch (try e.emitSelected(e.machine.get(i), i, blk.inst_end, &held)) {
                 .done => |last| i = last,
-                .expand => |fused| i = try e.emitInst(b_idx, i, blk.inst_end, fused),
+                .expand => |asked| i = try e.emitInst(b_idx, i, blk.inst_end, asked),
             }
             if (saves.len == 0) continue;
             // What loses registers is one instruction of its own.
@@ -148,9 +156,21 @@ const Emitter = struct {
         const locs = e.allocation.locs;
         const dst = locs[i];
         switch (inst.op) {
-            .expand => return .{ .expand = null },
+            .expand => return .{ .expand = .value },
             .folded => return .{ .done = i },
-            .cmp_branch, .cmp_select => return .{ .expand = inst.lhs.id() },
+            .cmp_branch, .cmp_select => return .{ .expand = .{ .comparison = inst.lhs.id() } },
+            .flag_branch, .flag_select => {
+                std.debug.assert(e.flags.?.value == inst.lhs.id());
+                return .{ .expand = e.asksFlags() };
+            },
+            .cmp_value => {
+                e.says(i, i, try arithmetic.compare(e.allocator, e.code, e.func, e.mode, locs, i));
+                return .{ .done = i };
+            },
+            .cmp_flags => {
+                e.says(i, i, try arithmetic.flags(e.allocator, e.code, e.func, e.mode, locs, i));
+                return .{ .done = i };
+            },
             .neon => {
                 try e.calls.vector(i, inst);
                 return .{ .done = i };
@@ -180,6 +200,23 @@ const Emitter = struct {
                 try emitStoreToLoc(e.allocator, e.code, locs[inst.result.id()], rd);
                 return .{ .done = inst.result.id() };
             },
+            .adds_flags, .subs_flags => {
+                const sub = inst.op == .subs_flags;
+                const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
+                const rd = dstRegOr(dst, SCR0);
+                const other = locs[rhss[i]];
+                if (other.tag == .remat and e.func.constValueAt(other.val) <= arithmetic.compare_limit) {
+                    const k: u12 = @intCast(e.func.constValueAt(other.val));
+                    try e.code.append(e.allocator, if (sub) enc.subsImm(rd, a, k) else enc.addsImm(rd, a, k, false));
+                } else {
+                    const b = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, other, SCR1);
+                    try e.code.append(e.allocator, if (sub) enc.subsReg(rd, a, b) else enc.addsReg(rd, a, b));
+                }
+                if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
+                // A sum that wraps has a carry. A difference that wraps has none.
+                e.says(i, i + 1, if (sub) .cc else .cs);
+                return .{ .done = i + 1 };
+            },
             .adds_adc, .subs_sbc => {
                 const sub = inst.op == .subs_sbc;
                 const last = inst.result.id();
@@ -187,9 +224,15 @@ const Emitter = struct {
                 // that result itself). Commit it before reusing scratch.
                 // All spill and rematerialization sequences preserve NZCV.
                 const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
-                const b = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[rhss[i]], SCR1);
                 const lo = dstRegOr(dst, SCR0);
-                try e.code.append(e.allocator, if (sub) enc.subsReg(lo, a, b) else enc.addsReg(lo, a, b));
+                const b = locs[rhss[i]];
+                const small: ?u12 = if (b.tag == .remat) std.math.cast(u12, e.func.constValueAt(b.val)) else null;
+                if (small) |c| {
+                    try e.code.append(e.allocator, if (sub) enc.subsImm(lo, a, c) else enc.addsImm(lo, a, c, false));
+                } else {
+                    const from = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, b, SCR1);
+                    try e.code.append(e.allocator, if (sub) enc.subsReg(lo, a, from) else enc.addsReg(lo, a, from));
+                }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, lo);
 
                 // A final carry or high sum takes at most two more rows.
@@ -213,6 +256,9 @@ const Emitter = struct {
                     try e.code.append(e.allocator, enc.subReg(hi, XZR, SCR2));
                 } else {
                     try e.code.append(e.allocator, if (sub) enc.sbcReg(hi, rx, ry) else enc.adcReg(hi, rx, ry));
+                    // The check of a sum: nobody but the branch behind it asks for the carry.
+                    if (!sub and last == i + 1 and e.allocation.use_count[last] == 1 and last + 1 < blk_end and ops[last + 1] == .branch and lhss[last + 1] == last)
+                        try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
                 }
                 if (locs[last].tag != .reg) try emitStoreToLoc(e.allocator, e.code, locs[last], hi);
                 return .{ .done = last };
@@ -220,7 +266,18 @@ const Emitter = struct {
         }
     }
 
-    fn emitInst(e: *Emitter, b_idx: BlockId, i: u32, blk_end: u32, fused: ?u32) CodegenError!u32 {
+    /// Row `at` leaves flags that say whether `value` is true.
+    fn says(e: *Emitter, at: u32, value: u32, cond: types.Cond) void {
+        e.flags = .{ .value = value, .cond = cond, .at = at };
+    }
+
+    /// For the row that was marked last, which reads the flags instead of its condition.
+    fn asksFlags(e: *Emitter) types.Asked {
+        if (check.on) e.marks.items[e.marks.items.len - 1].flags = true;
+        return .{ .flags = e.flags.?.cond };
+    }
+
+    fn emitInst(e: *Emitter, b_idx: BlockId, i: u32, blk_end: u32, asked: types.Asked) CodegenError!u32 {
         const ops = e.func.insts.items(.op);
         const lhss = e.func.insts.items(.lhs);
         const rhss = e.func.insts.items(.rhs);
@@ -251,12 +308,23 @@ const Emitter = struct {
                     if (is_madd or is_narrow32) try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
                 }
             },
-            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.compare(e.allocator, e.code, e.func, e.mode, locs, i),
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
+                const cond = try arithmetic.compare(e.allocator, e.code, e.func, e.mode, locs, i);
+                if (e.mode == .native) e.says(i, i, cond);
+            },
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => try arithmetic.emitFloat(e.allocator, e.code, e.func, e.mode, locs, i, selection.float(e.func, i).?, .zero),
             .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(e.allocator, e.code, e.func, e.mode, locs, i),
             .select => {
                 const user = if (e.mode == .native and e.allocation.use_count[i] == 1) e.allocation.single_user[i] else NONE;
-                try arithmetic.select(e.allocator, e.code, e.func, e.mode, e.cpu, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                const c = lhss[i];
+                const known = if (e.flags) |s| s.value == c else false;
+                // With more readers than this one the comparison has to leave its flags.
+                const extrema = e.cpu.cssc and e.allocation.use_count[c] == 1;
+                const folded: ?u32 = if (e.mode != .native) null else for ([_]u32{ rhss[i], auxs[i] }) |v| {
+                    if (e.machine.get(v).op == .folded) break v;
+                } else null;
+                const cond = try arithmetic.select(e.allocator, e.code, e.func, e.mode, extrema, locs, i, if (asked == .value and known) e.asksFlags() else asked, folded, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                if (cond) |s| e.says(i, c, s) else e.flags = null;
             },
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),
             .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
@@ -267,7 +335,7 @@ const Emitter = struct {
             .memchr => try e.calls.memchr(i, e.page_safe),
             // The unwinder put it in x0, which nothing before this has written.
             .caught => if (dst.tag != .none) try emitStoreToLoc(e.allocator, e.code, dst, 0),
-            .jump, .unwind, .branch, .trap, .ret => try e.emitControl(b_idx, i, fused),
+            .jump, .unwind, .branch, .trap, .ret => try e.emitControl(b_idx, i, asked),
         }
         return i;
     }
@@ -280,7 +348,8 @@ const Emitter = struct {
                 if (e.mode == .sc_sfi_guard4g) return error.UnsupportedOp;
                 const fence = ssa.Barrier.decode(e.func.insts.items(.aux)[i]) orelse return error.UnsupportedOp;
                 switch (fence.kind) {
-                    .compiler => {},
+                    // The peephole moves plain loads past each other, and stops at a word that is none.
+                    .compiler => try e.code.append(e.allocator, enc.NOP),
                     // All threads of one program are in the inner shareable domain.
                     .full => try e.code.append(e.allocator, (ssa.Barrier{ .kind = .dmb, .option = 11 }).aarch64().?),
                     .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence, .breakpoint => try e.code.append(e.allocator, fence.aarch64() orelse return error.UnsupportedOp),
@@ -335,7 +404,7 @@ const Emitter = struct {
                 if (e.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                 const rd = dstRegOr(dst, SCR0);
                 const patch_idx: u32 = @intCast(e.code.items.len);
-                try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP });
                 if (op == .extern_addr) {
                     try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd });
                 } else {
@@ -434,7 +503,7 @@ const Emitter = struct {
         return i;
     }
 
-    fn emitControl(e: *Emitter, b_idx: BlockId, i: u32, fused: ?u32) CodegenError!void {
+    fn emitControl(e: *Emitter, b_idx: BlockId, i: u32, asked: types.Asked) CodegenError!void {
         const op = e.func.insts.items(.op)[i];
         const lhs = e.func.insts.items(.lhs)[i];
         const rhs = e.func.insts.items(.rhs)[i];
@@ -452,7 +521,7 @@ const Emitter = struct {
                 }
                 if (aux != b_idx + 1) try e.appendBranch(aux, .b, 0);
             },
-            .branch => try e.emitBranch(b_idx, i, lhs, rhs, aux, fused),
+            .branch => try e.emitBranch(b_idx, i, lhs, rhs, aux, asked),
             .trap => try e.code.append(e.allocator, enc.brk(3)),
             .ret => try e.emitRet(lhs),
             else => unreachable,
@@ -465,7 +534,7 @@ const Emitter = struct {
         try e.branch_patches.append(e.scratch, .{ .word_idx = patch_idx, .target_block = target, .kind = kind, .rt = rt });
     }
 
-    fn emitBranch(e: *Emitter, b_idx: BlockId, i: u32, cond: u32, t_blk: BlockId, f_blk: BlockId, fused: ?u32) CodegenError!void {
+    fn emitBranch(e: *Emitter, b_idx: BlockId, i: u32, cond: u32, t_blk: BlockId, f_blk: BlockId, asked: types.Asked) CodegenError!void {
         const locs = e.allocation.locs;
         var t_moves: std.ArrayListUnmanaged(Move) = .empty;
         var f_moves: std.ArrayListUnmanaged(Move) = .empty;
@@ -473,7 +542,7 @@ const Emitter = struct {
         try collectPhiMoves(e.scratch, e.func, b_idx, f_blk, locs, &f_moves);
 
         if (e.mode == .native) {
-            return @import("branch.zig").native(e.cold, e.allocator, e.code, e.scratch, &e.branch_patches, e.func, locs, i, b_idx + 1, t_moves.items, f_moves.items, fused);
+            return @import("branch.zig").native(e.cold, e.allocator, e.code, e.scratch, &e.branch_patches, e.func, locs, i, b_idx + 1, t_moves.items, f_moves.items, asked);
         }
         const cond_reg = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[cond], SCR2);
         const direct = t_moves.items.len == 0 and f_moves.items.len == 0;
@@ -550,7 +619,8 @@ const Emitter = struct {
 
         const old: []const u32 = if (check.on) try e.scratch.dupe(u32, e.code.items) else &.{};
         const old_landings: []const types.Landing = if (check.on) try e.scratch.dupe(types.Landing, e.landings.items) else &.{};
-        const cuts: []u32 = if (check.on) try e.scratch.alloc(u32, old.len) else &.{};
+        const placed = if (trace) |t| t.loops != null else false;
+        const cuts: []u32 = if (check.on or placed) try e.scratch.alloc(u32, e.code.items.len) else &.{};
         if (e.cold.len != 0) @import("branch.zig").hintCold(e.cold, e.code.items, e.branch_patches.items);
         const relocations: @import("peephole.zig").Patches = .{
             .last_use = e.last_use.items,
@@ -561,6 +631,7 @@ const Emitter = struct {
             .externs = e.extern_patches.items,
             .landings = e.landings.items,
             .cuts = cuts,
+            .literals = &e.literals,
         };
         e.code.items.len = try @import("peephole.zig").optimize(e.scratch, e.code.items, .strict, relocations);
         const patches = if (check.on) try check.relocations(e.scratch, relocations) else {};
@@ -571,10 +642,27 @@ const Emitter = struct {
             .returned = check.returned(proved),
             .cuts = cuts,
         });
-        if (trace) |t| {
+        if (placed) try e.writeLoops(trace.?, block_word_off, cuts);
+        if (trace) |t| if (t.enabled) {
             try @import("../explain.zig").save(t, proved, check.Decoder{ .words = old }, old, cuts, patches);
             t.length = e.code.items.len;
+        };
+    }
+
+    fn writeLoops(e: *Emitter, t: *Trace, before: []const u32, cuts: []const u32) CodegenError!void {
+        const starts = try e.scratch.alloc(u32, before.len + 1);
+        starts[before.len] = @intCast(e.code.items.len);
+        var k = before.len;
+        while (k != 0) {
+            k -= 1;
+            // A word that the peephole took out or drew into another one has no place. The next one that is left has.
+            var at = before[k];
+            while (at < cuts.len and cuts[at] == std.math.maxInt(u32)) at += 1;
+            starts[k] = if (at < cuts.len) @min(cuts[at], starts[k + 1]) else starts[k + 1];
         }
+        var out: std.Io.Writer.Allocating = .init(t.arena.allocator());
+        @import("../../ir/opt.zig").writeLoops(&out.writer, e.scratch, e.func, t.loops.?.callees, starts) catch return error.OutOfMemory;
+        t.loops.?.text = out.written();
     }
 };
 
@@ -608,6 +696,10 @@ pub fn compileFunction(
     const looped = if (loops.function) |*f| f else source;
     var homes = try @import("../vector_homes.zig").lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
+    if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.vector_splits)) if (try @import("../vector_homes.zig").split(scratch, scratch, h, callee_clobbers orelse &.{})) |parted| {
+        h.deinit(scratch);
+        h.* = parted;
+    };
     const original = if (homes) |*h| h else looped;
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;
@@ -617,10 +709,12 @@ pub fn compileFunction(
     var lowered: ?Function = null;
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
-    if (trace) |t| if (func != source) try t.lower(func);
+    if (trace) |t| if (t.enabled and func != source) try t.lower(func);
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);
@@ -664,6 +758,7 @@ pub fn compileFunction(
         try emitter.emitBlock(@intCast(b_idx), blk);
     }
     try emitter.finalize(block_word_off, trace);
+    unwind.literals = emitter.literals;
     return allocation.frame_size;
 }
 

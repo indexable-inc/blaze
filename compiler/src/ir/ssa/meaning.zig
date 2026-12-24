@@ -143,6 +143,10 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
     const op = ssa.VectorOp.decode(aux) orelse return null;
     if (op.immediate()) {
         const by = ssa.VectorOp.turn(aux).?;
+        if (op == .vwindow) {
+            const both: [32]u8 = @bitCast([4]u64{ x[0], x[1], y[0], y[1] });
+            return @bitCast(both[by.by..][0..16].*);
+        }
         return switch (by.width) {
             inline 8, 16, 32, 64 => |w| turned(@Int(.unsigned, w), op, x, @intCast(by.by)),
             else => null,
@@ -161,6 +165,20 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vshr_i16x8 => shifted(i16, .right, x, y),
         .vshr_i32x4 => shifted(i32, .right, x, y),
         .vshr_i64x2 => shifted(i64, .right, x, y),
+        .veven_u8x16 => .{ even(u8, x), even(u8, y) },
+        .veven_u16x8 => .{ even(u16, x), even(u16, y) },
+        .veven_u32x4 => .{ even(u32, x), even(u32, y) },
+        .vodd_u8x16 => .{ odd(u8, x), odd(u8, y) },
+        .vodd_u16x8 => .{ odd(u16, x), odd(u16, y) },
+        .vodd_u32x4 => .{ odd(u32, x), odd(u32, y) },
+        inline .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => |pairs| blk: {
+            const T = switch (pairs) {
+                .vpairs_u8x16 => u8,
+                .vpairs_u16x8 => u16,
+                else => u32,
+            };
+            break :blk @bitCast(split(T, .{ even(T, x), even(T, y) }) +% split(T, .{ odd(T, x), odd(T, y) }));
+        },
         .vand128 => .{ x[0] & y[0], x[1] & y[1] },
         .vor128 => .{ x[0] | y[0], x[1] | y[1] },
         .vxor128 => .{ x[0] ^ y[0], x[1] ^ y[1] },
@@ -172,7 +190,9 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vsub_u16x8 => wrapping(u16, .sub, x, y),
         .vsub_u32x4 => wrapping(u32, .sub, x, y),
         .vsub_u64x2 => wrapping(u64, .sub, x, y),
+        .vmul_u8x16 => wrapping(u8, .mul, x, y),
         .vmul_u16x8 => wrapping(u16, .mul, x, y),
+        .vmul_u32x4 => wrapping(u32, .mul, x, y),
         .vmul_u64x2 => wrapping(u64, .mul, x, y),
         .vqadd_u8x16 => @bitCast(split(u8, x) +| split(u8, y)),
         .vqadd_u16x8 => @bitCast(split(u16, x) +| split(u16, y)),
@@ -247,6 +267,14 @@ fn wrapping(comptime T: type, comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
 fn ones(comptime T: type, yes: @Vector(16 / @sizeOf(T), bool)) [2]u64 {
     const V = @Vector(16 / @sizeOf(T), T);
     return @bitCast(@select(T, yes, @as(V, @splat(std.math.maxInt(T))), @as(V, @splat(0))));
+}
+fn even(comptime T: type, x: [2]u64) u64 {
+    const V = @Vector(8 / @sizeOf(T), T);
+    return @bitCast(@as(V, @truncate(split(@Int(.unsigned, 2 * @bitSizeOf(T)), x))));
+}
+fn odd(comptime T: type, x: [2]u64) u64 {
+    const Wide = @Int(.unsigned, 2 * @bitSizeOf(T));
+    return even(T, @bitCast(split(Wide, x) >> @splat(@bitSizeOf(T))));
 }
 fn interlaced(comptime T: type, x: u64, y: u64) [2]u64 {
     const V = @Vector(8 / @sizeOf(T), T);

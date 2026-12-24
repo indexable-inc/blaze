@@ -16,6 +16,8 @@ pub const Package = struct {
     default: []const S = &.{},
     /// Features that a build of tests turns on too, also where the tests are of a package that uses this one.
     @"test": []const S = &.{},
+    /// Where its tests write in the project beside their own folders: `test_writes.zig`.
+    test_writes: []const S = &.{},
     /// For a package that starts programs: its trait of grants and the type of its context, for `blaze call`.
     call_grant: ?S = null,
     call_context: ?S = null,
@@ -53,6 +55,7 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
             .features => out.features = try features(&r),
             .default => out.default = try r.strings(),
             .@"test" => out.@"test" = try r.strings(),
+            .test_writes => out.test_writes = try r.strings(),
             .call_grant => out.call_grant = try r.string(),
             .call_context => out.call_context = try r.string(),
         }

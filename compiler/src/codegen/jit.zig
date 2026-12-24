@@ -99,6 +99,17 @@ const Arm = struct {
             enc.addRegLsl(0, 0, 16, 0),
         }, word_idx..) |word, at| std.mem.writeInt(u32, buf[at * 4 ..][0..4], word, .little);
     }
+    /// Loads what the slot holds, which lies in the image: an address of its own can be any distance away. `at` and
+    /// `slot` count from the start of a page.
+    fn load(words: *[2]u32, at: usize, rd: u5, slot: usize) error{OutOfRange}!void {
+        const pages = @as(i64, @intCast(slot >> 12)) - @as(i64, @intCast(at >> 12));
+        words.* = .{ enc.adrp(rd, std.math.cast(i21, pages) orelse return error.OutOfRange), enc.ldr64Imm(rd, rd, @intCast((slot & 0xfff) / 8)) };
+    }
+    fn indirect(image: []u8, word_idx: u32, rd: u5, slot: usize, to: u64) error{OutOfRange}!void {
+        const at = @as(usize, word_idx) * 4;
+        try load(@ptrCast(@alignCast(image[at..][0..8])), at, rd, slot);
+        std.mem.writeInt(u64, image[slot..][0..8], to, .little);
+    }
     fn address(words: []u32, base: usize, idx: u32, rd: u5, target: usize) void {
         const pages = @as(i64, @intCast(target >> 12)) - @as(i64, @intCast((base + @as(usize, idx) * 4) >> 12));
         words[idx] = enc.adrp(rd, @intCast(pages));
@@ -258,7 +269,11 @@ pub const JitArena = struct {
         return std.c.dlopen(name.ptr, .{ .NOW = true }) orelse error.LibraryOpenFailed;
     }
 
+    /// The name of an import that whoever made the image already knows the address of, in the eight bytes behind this.
+    pub const known = "\x00addr";
+
     fn lookup(allocator: Allocator, sym: []const u8) JitError!usize {
+        if (sym.len == known.len + 8 and std.mem.startsWith(u8, sym, known)) return std.mem.readInt(usize, sym[known.len..][0..8], .little);
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
         const import = ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
@@ -301,11 +316,13 @@ pub const JitArena = struct {
         if (compiled.unwind.pads) return error.NoUnwindTables;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
-        const slots = if (x86) std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory else 0;
-        const extra = std.math.mul(usize, slots, 8) catch return error.OutOfMemory;
+        // One for each address that a site asks for.
+        const slots = std.mem.alignForward(usize, raw_bytes.len, 8);
+        const slot_count = std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory;
+        const slots_end = std.math.add(usize, slots, std.math.mul(usize, slot_count, 8) catch return error.OutOfMemory) catch return error.OutOfMemory;
         const threads: ssa.Threads = compiled.threads;
-        const thunk = std.mem.alignForward(usize, std.math.add(usize, raw_bytes.len, extra) catch return error.OutOfMemory, 16);
-        const image_size = if (threads.offsets.len == 0) raw_bytes.len + extra else thunk + jit_threads.thunk_len;
+        const thunk = std.mem.alignForward(usize, slots_end, 16);
+        const image_size = if (threads.offsets.len == 0) slots_end else thunk + jit_threads.thunk_len;
         const mem = try executable.map(if (lazy != null) Lazy.capacity else image_size, .image);
         errdefer std.heap.PageAllocator.unmap(mem);
 
@@ -322,7 +339,7 @@ pub const JitArena = struct {
         const names: []const []u8 = compiled.extern_syms.items;
         for (ep_list) |ep| {
             if (ep.part != .site) return error.UnresolvedExternSymbol;
-            if ((!x86 and (@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len) or ep.sym_id >= names.len) return error.FnOutOfBounds;
+            if ((!x86 and (@as(usize, ep.word_idx) + ep.words()) * 4 > raw_bytes.len) or ep.sym_id >= names.len) return error.FnOutOfBounds;
         }
         for (patches) |p| switch (p.target) {
             .global => |i| size = @max(size, @as(usize, i) + 64),
@@ -330,7 +347,7 @@ pub const JitArena = struct {
         };
         for (gp_list) |gp| {
             if (gp.part != .site) return error.UnresolvedExternSymbol;
-            if (!x86 and (@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
+            if (!x86 and (@as(usize, gp.word_idx) + gp.words()) * 4 > raw_bytes.len) return error.FnOutOfBounds;
             switch (gp.target) {
                 .global => |offset| size = @max(size, std.math.add(usize, offset, 64) catch return error.OutOfMemory),
                 .thread => |number| _ = try threads.offset(number),
@@ -366,14 +383,16 @@ pub const JitArena = struct {
             @memcpy(mem[0..raw_bytes.len], raw_bytes);
             if (x86) try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
             for (gp_list, 0..) |gp, i| {
+                const slot = slots + i * 8;
                 switch (gp.target) {
-                    .global => |offset| if (x86) try X86.indirect(X86.own, mem, code_len, gp.word_idx, raw_bytes.len + (i) * 8, @intFromPtr(globals.ptr) + offset) else Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + offset),
+                    .global => |offset| if (x86) try X86.indirect(X86.own, mem, code_len, gp.word_idx, slot, @intFromPtr(globals.ptr) + offset) else try Arm.indirect(mem, gp.word_idx, gp.rd, slot, @intFromPtr(globals.ptr) + offset),
                     .thread => |number| if (x86) try X86.thread(mem, code_len, gp.word_idx, thunk, try threads.offset(number)) else try Arm.patchThread(mem, 0, gp.word_idx, thunk, try threads.offset(number)),
                 }
             }
             if (blocks) |b| try b.thunk(mem[thunk..][0..jit_threads.thunk_len]);
             for (ep_list, 0..) |ep, i| {
-                if (x86) try X86.indirect(X86.import, mem, code_len, ep.word_idx, raw_bytes.len + (gp_list.len + i) * 8, addresses[ep.sym_id]) else Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
+                const slot = slots + (gp_list.len + i) * 8;
+                if (x86) try X86.indirect(X86.import, mem, code_len, ep.word_idx, slot, addresses[ep.sym_id]) else try Arm.indirect(mem, ep.word_idx, ep.rd, slot, addresses[ep.sym_id]);
             }
         }
         try executable.seal(mem, image_size);
@@ -629,6 +648,14 @@ pub const Lazy = struct {
         try Arm.patchThread(std.mem.sliceAsBytes(words), base, word_idx, self.thunk, try self.module.threads.offset(number));
     }
 
+    /// The slot follows the function, whose words go to `base` in the image.
+    fn loadAddress(a: Allocator, words: *std.ArrayList(u32), base: usize, word_idx: u32, rd: u5, to: u64) !void {
+        while ((base + words.items.len * 4) % 8 != 0) try words.append(a, 0);
+        const slot = base + words.items.len * 4;
+        try words.appendSlice(a, &.{ @truncate(to), @intCast(to >> 32) });
+        try Arm.load(words.items[word_idx..][0..2], base + @as(usize, word_idx) * 4, rd, slot);
+    }
+
     fn patch(self: *Lazy, site: usize, target: usize, kind: enum { call, stub }) void {
         const delta: i26 = @intCast(@divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(site)), 4));
         const bytes = self.mem[site..][0..4];
@@ -665,8 +692,6 @@ pub const Lazy = struct {
         _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind, null);
         if (unwind.landings.items.len != 0) return error.NoUnwindTables;
         const base = std.mem.alignForward(usize, self.cursor, if (self.module.functions.items[id].machine) |m| @max(4, m.alignment) else 4);
-        const bytes = std.mem.sliceAsBytes(words.items);
-        if (bytes.len > data_base - base) return error.BranchOutOfRange;
         for (globals.items) |p| switch (p.target) {
             .global => |offset| if (offset > self.globals.len - 64) return error.FnOutOfBounds,
             .thread => |number| _ = try self.module.threads.offset(number),
@@ -683,10 +708,12 @@ pub const Lazy = struct {
         for (pointers.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, self.slots.items[p.target_fn].stub);
         for (constants.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, data_base + p.rodata_offset);
         for (globals.items) |p| switch (p.target) {
-            .global => |offset| Arm.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + offset),
+            .global => |offset| try loadAddress(a, &words, base, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + offset),
             .thread => |number| try self.patchThread(words.items, base, p.word_idx, number),
         };
-        for (externs.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
+        for (externs.items) |p| try loadAddress(a, &words, base, p.word_idx, p.rd, self.externs[p.sym_id]);
+        const bytes = std.mem.sliceAsBytes(words.items);
+        if (bytes.len > data_base - base) return error.BranchOutOfRange;
         const dest = self.mem[base..][0..bytes.len];
         executable.publish(dest, bytes);
         self.cursor = base + dest.len;

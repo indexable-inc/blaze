@@ -52,6 +52,15 @@ written: std.StaticBitSet(memory_bytes) = .empty,
 pointers: [memory_bytes / 8]Value = @splat(.unknown),
 /// Where `mem` lies in its page, a multiple of 64. Without it a program learns nothing of the bits of an address.
 place: ?u64 = null,
+watch: ?*Watch = null,
+
+/// Is told what a run does, for a test that compares it with what was claimed of the function.
+pub const Watch = struct {
+    /// Control came to `block`, and its phis have their values.
+    came: *const fn (w: *Watch, f: *const Function, values: []const Value, block: ssa.BlockId, from: ssa.BlockId) void,
+    /// The instruction has run. A store has no value.
+    did: *const fn (w: *Watch, f: *const Function, values: []const Value, inst: ssa.ValueId) void,
+};
 
 pub fn init(a: std.mem.Allocator, module: *const ssa.Module, limits: Limits) Interp {
     return .{ .module = module, .a = a, .fuel = limits.fuel, .depth = limits.depth };
@@ -185,15 +194,20 @@ fn packet(aux: u32, l: Value, r: Value) Error!Value {
 
 /// The bytes that the program may not read are other ones each time.
 fn peek(m: *const Interp, ptr: Value, off: u32) Error!Value {
+    // Constants may be read, so there it is a load.
+    if (ptr == .rodata) return m.load(ptr, off, 16);
     if (ptr != .slot) return error.Unknown;
     const object = ptr.slot;
     const place = m.place orelse return error.Unknown;
     const low = (place +% object.base +% object.off) % smallest_page;
-    if (object.off >= object.size or low + off + 16 > smallest_page) return error.FalseClaim;
+    // The offset may lie before the object, as far as the page goes.
+    const ahead = 0 -% object.off;
+    const shares = if (object.off < object.size) true else ahead <= smallest_page and object.size != 0 and low + ahead < smallest_page;
+    if (!shares or low + off + 16 > smallest_page) return error.FalseClaim;
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u128, &bytes, @as(u128, m.fuel + 1) *% 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835, .little);
     for (&bytes, 0..) |*byte, k| {
-        const at = object.off + off + k;
+        const at = object.off +% off +% k;
         if (at < object.size and m.written.isSet(@intCast(object.base + at))) byte.* = m.mem[@intCast(object.base + at)];
     }
     return .{ .packet = @bitCast(bytes) };
@@ -295,6 +309,7 @@ const Frame = struct {
     fn body(c: *const Frame, block: ssa.BlockId, from: ssa.BlockId) Error!Inst {
         const b = c.f.blocks.items[block];
         var i = try c.phis(b.inst_start + 1, from);
+        if (c.m.watch) |w| w.came(w, c.f, c.vals, block, from);
         while (i < b.inst_end - 1) : (i += 1) {
             if (c.m.fuel == 0) return error.Unknown;
             c.m.fuel -= 1;
@@ -302,6 +317,7 @@ const Frame = struct {
                 c.m.stopped = c.f.insts.items(.op)[i];
             };
             c.vals[i] = try c.inst(i);
+            if (c.m.watch) |w| w.did(w, c.f, c.vals, i);
         }
         if (c.m.fuel == 0) return error.Unknown;
         c.m.fuel -= 1;

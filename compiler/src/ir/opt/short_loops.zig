@@ -1,9 +1,10 @@
 //! Writes out a loop that takes a few turns, when their number is known. A rehearsal runs the loop on what is known of
-//! its counters, a constant or a distance from a value, until a test that every turn makes says to leave. As many
+//! its counters, a constant or a distance from a value, and of constant data, until the way back is closed. As many
 //! copies of a turn then stand before the loop, each with the answers of its own turn, so nobody comes to the loop.
 //!
 //! Two digits, the fields of an array, the rounds of a hash: written as loops, they become straight code, and what one
-//! turn stores the next one knows.
+//! turn stores the next one knows. An interpreter whose program is a constant becomes what the program says: so
+//! `f"{x}\n"` is a call that writes `x` and one that writes the end of the line.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cost = @import("cost.zig");
@@ -21,13 +22,22 @@ const Loop = struct {
     /// The one edge into the loop starts here, and the one back.
     pre: Block,
     latch: Block,
-    /// In an order in which each comes after the blocks that dominate it.
+    /// In an order in which each comes after the blocks that dominate it. The pads of its calls come last: the unwinder
+    /// goes to a pad from one call only, so each copy of a call has a copy of its pad.
     blocks: []const Block,
-    /// For each turn, what the branch at the end of each block says.
-    turns: []const []const ?bool,
+    turns: []const Turn,
 };
 
-pub fn run(a: A, f: *F, scratch: A) !bool {
+const Turn = struct {
+    /// What the branch at the end of each block says.
+    says: []const ?bool,
+    /// What the loads of constant data give.
+    reads: []const Read,
+};
+
+const Read = struct { id: Id, word: u64 };
+
+pub fn run(a: A, f: *F, module: ?*const ssa.Module, scratch: A) !bool {
     if (f.blocks.items.len < 2 or f.insts.len > cost.flow_insts) return false;
     // A function without a phi of two ways has no counter.
     if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi) == null) return false;
@@ -37,7 +47,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     const tree = try ssa.computeDominators(s, f);
     var budget = cost.shortLoopGrowth(f.insts.len);
     var found: std.ArrayList(Loop) = .empty;
-    for (tree.rpo_order) |h| if (try match(s, f, &tree, h, &budget)) |loop| try found.append(s, loop);
+    for (tree.rpo_order) |h| if (try match(s, f, module, &tree, h, &budget)) |loop| try found.append(s, loop);
     var copies: std.ArrayList(repair.Copy) = .empty;
     var scopes: u32 = 0;
     for (f.insts.items(.op), 0..) |op, i| {
@@ -60,7 +70,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     return true;
 }
 
-fn match(s: A, f: *const F, tree: *const ssa.DomInfo, h: Block, budget: *usize) !?Loop {
+fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo, h: Block, budget: *usize) !?Loop {
     const preds = f.predsOf(h);
     if (h == 0 or preds.len != 2) return null;
     const back = [2]bool{ tree.dominates(h, preds[0]), tree.dominates(h, preds[1]) };
@@ -87,21 +97,28 @@ fn match(s: A, f: *const F, tree: *const ssa.DomInfo, h: Block, budget: *usize) 
             return t.rpo_num[x] < t.rpo_num[y];
         }
     }.less);
-    var size: usize = 0;
-    for (blocks.items) |b| {
+    const turning = blocks.items.len;
+    for (0..turning) |k| {
+        const end = f.terminator(blocks.items[k]);
+        if (end.op == .unwind and std.mem.findScalar(Block, blocks.items[0..turning], end.rhs) == null) try blocks.append(s, end.rhs);
+    }
+    const sizes = try s.alloc(usize, blocks.items.len);
+    for (blocks.items, sizes) |b, *size| {
+        size.* = 0;
         const info = f.blocks.items[b];
         if (double(f.terminator(b))) return null;
         for (info.inst_start + 1..info.inst_end) |i| switch (f.insts.items(.op)[i]) {
-            .phi, .const_u64, .copy, .nop, .jump => {},
-            // One slot serves all turns, and an edge of the unwinder is no edge of a copy.
-            .stack_alloc, .unwind, .caught, .argument_area, .param => return null,
-            .call, .call_indirect, .syscall => size += cost.short_loop_call,
-            else => size += 1,
+            .phi, .const_u64, .copy, .nop, .jump, .unwind, .caught => {},
+            // One slot serves all turns.
+            .stack_alloc, .argument_area, .param => return null,
+            .call, .call_indirect, .syscall => size.* += cost.short_loop_call,
+            else => size.* += 1,
         };
     }
-    const most = @min(cost.short_loop_turns, @min(budget.*, cost.short_loop_insts) / @max(size, 1));
-    const turns = try rehearse(s, f, tree, h, latch, blocks.items, most) orelse return null;
-    budget.* -= turns.len * size;
+    var left: usize = @min(budget.*, cost.short_loop_insts);
+    const before = left;
+    const turns = try rehearse(s, f, module, h, latch, blocks.items, sizes, &left) orelse return null;
+    budget.* -= before - left;
     return .{ .header = h, .pre = pre, .latch = latch, .blocks = blocks.items, .turns = turns };
 }
 
@@ -110,9 +127,11 @@ fn double(end: ssa.Inst) bool {
     return end.op == .branch and end.rhs == end.aux;
 }
 
-/// `from + by`, or the constant `by`.
+/// `from + also + by`, `from + by`, or the constant `by`. Two sums are the same in whichever order they were made.
 const Known = struct {
     from: Id,
+    /// The larger number of two.
+    also: Id = NONE,
     by: u64,
 
     fn constant(c: u64) Known {
@@ -120,7 +139,18 @@ const Known = struct {
     }
 
     fn plus(x: Known, by: u64) Known {
-        return .{ .from = x.from, .by = x.by +% by };
+        return .{ .from = x.from, .also = x.also, .by = x.by +% by };
+    }
+
+    fn sum(x: Known, y: Known) ?Known {
+        if (y.from == NONE) return x.plus(y.by);
+        if (x.from == NONE) return y.plus(x.by);
+        if (x.also != NONE or y.also != NONE) return null;
+        return .{ .from = @min(x.from, y.from), .also = @max(x.from, y.from), .by = x.by +% y.by };
+    }
+
+    fn near(x: Known, y: Known) bool {
+        return x.from == y.from and x.also == y.also;
     }
 
     fn word(x: ?Known) ?u64 {
@@ -129,9 +159,8 @@ const Known = struct {
     }
 };
 
-/// Null when the loop takes more than `most` turns, or nobody can tell.
-fn rehearse(s: A, f: *const F, tree: *const ssa.DomInfo, h: Block, latch: Block, blocks: []const Block, most: usize) !?[]const []const ?bool {
-    if (most == 0) return null;
+/// Null when the turns together compute more than `left`, or nobody can tell when the last one is over.
+fn rehearse(s: A, f: *const F, module: ?*const ssa.Module, h: Block, latch: Block, blocks: []const Block, sizes: []const usize, left: *usize) !?[]const Turn {
     var known: std.AutoHashMapUnmanaged(Id, ?Known) = .empty;
     const head = f.blocks.items[h];
     var phis: std.ArrayList(struct { start: Id, again: Id, value: ?Known }) = .empty;
@@ -139,30 +168,44 @@ fn rehearse(s: A, f: *const F, tree: *const ssa.DomInfo, h: Block, latch: Block,
     while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
         const args = f.phiArgsOf(phi);
         const again = @intFromBool(args[1].block == latch);
-        try phis.append(s, .{ .start = args[1 - again].value, .again = args[again].value, .value = outside(f, args[1 - again].value, 4) });
+        try phis.append(s, .{ .start = args[1 - again].value, .again = args[again].value, .value = outside(f, args[1 - again].value) });
     }
     if (phis.items.len == 0) return null;
-    var turns: std.ArrayList([]const ?bool) = .empty;
-    while (turns.items.len < most) {
+    var turns: std.ArrayList(Turn) = .empty;
+    var ways: Ways = .{ .f = f, .blocks = blocks, .says = &.{}, .reached = try s.alloc(bool, blocks.len) };
+    while (turns.items.len < cost.short_loop_turns) {
         for (phis.items, head.inst_start + 1..) |p, id| try known.put(s, @intCast(id), p.value);
         const says = try s.alloc(?bool, blocks.len);
-        var leaves = false;
-        for (blocks, says) |b, *said| {
+        var reads: std.ArrayList(Read) = .empty;
+        @memset(says, null);
+        @memset(ways.reached, false);
+        ways.says = says;
+        for (blocks, says, sizes, 0..) |b, *said, size, k| {
             const info = f.blocks.items[b];
+            ways.reached[k] = b == h or for (f.predsOf(b)) |from| {
+                if (ways.open(from, b)) break true;
+            } else false;
+            if (!ways.reached[k]) continue;
+            if (size > left.*) return null;
+            left.* -= size;
             for (info.inst_start + 1..info.inst_end - 1) |i| {
-                if (b == h and f.insts.items(.op)[i] == .phi) continue;
-                try known.put(s, @intCast(i), value(f, &known, @intCast(i)));
+                const id: Id = @intCast(i);
+                const op = f.insts.items(.op)[i];
+                if (op == .phi) {
+                    if (b != h) try known.put(s, id, ways.phi(&known, id));
+                    continue;
+                }
+                const read = if (op.isLoad()) constantAt(f, module, &known, id) else null;
+                if (read) |word| try reads.append(s, .{ .id = id, .word = word });
+                try known.put(s, id, if (read) |word| .constant(word) else value(f, &known, id));
             }
             const end = f.terminator(b);
-            said.* = null;
             if (end.op != .branch) continue;
             const c = Known.word(of(f, &known, end.lhs)) orelse continue;
             said.* = c != 0;
-            const to = if (c != 0) end.rhs else end.aux;
-            if (std.mem.findScalar(Block, blocks, to) == null and tree.dominates(b, latch)) leaves = true;
         }
-        try turns.append(s, says);
-        if (leaves) return turns.items;
+        try turns.append(s, .{ .says = says, .reads = reads.items });
+        if (!ways.open(latch, h)) return turns.items;
         // All of them step at once.
         for (phis.items) |*p| p.value = of(f, &known, p.again);
         // Without a counter that moves, the next turn tells no more than this one.
@@ -174,38 +217,111 @@ fn rehearse(s: A, f: *const F, tree: *const ssa.DomInfo, h: Block, latch: Block,
     return null;
 }
 
-/// What an operand in the loop is in this turn.
-fn of(f: *const F, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id) ?Known {
-    return if (known.get(id)) |k| k else outside(f, id, 4);
+/// Where one turn can go.
+const Ways = struct {
+    f: *const F,
+    blocks: []const Block,
+    says: []const ?bool,
+    /// Of the blocks so far.
+    reached: []bool,
+
+    fn open(w: Ways, from: Block, to: Block) bool {
+        const k = std.mem.findScalar(Block, w.blocks, from) orelse return false;
+        if (!w.reached[k]) return false;
+        const end = w.f.terminator(from);
+        const said = w.says[k] orelse return true;
+        return (if (said) end.rhs else end.aux) == to;
+    }
+
+    fn phi(w: Ways, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id) ?Known {
+        var all: ?Known = null;
+        for (w.f.phiArgsOf(id)) |arg| {
+            if (!w.open(arg.block, w.f.insts.items(.aux)[id])) continue;
+            const one = of(w.f, known, arg.value) orelse return null;
+            if (all) |x| if (!x.near(one) or x.by != one.by) return null;
+            all = one;
+        }
+        return all;
+    }
+};
+
+/// What a load gives, if the data is constant and the image knows it already.
+fn constantAt(f: *const F, module: ?*const ssa.Module, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id) ?u64 {
+    const m = module orelse return null;
+    const x = f.insts.get(id);
+    const width = x.op.accessWidth();
+    if (width == 0 or width > 8 or !x.ty.isInt()) return null;
+    const at = of(f, known, x.lhs) orelse return null;
+    if (at.from == NONE or at.also != NONE) return null;
+    var place = f.insts.get(at.from);
+    const offset = at.by +% x.rhs;
+    if (place.op == .str_ptr) {
+        if (offset > place.rhs or width > place.rhs - offset) return null;
+        place.rhs = width;
+    } else if (place.op != .global_addr or offset > std.math.maxInt(u32) - place.lhs) return null;
+    place.lhs += @intCast(offset);
+    const there = m.constant(place);
+    // What the loader fills in, nobody knows.
+    if (there.bytes.len < width) return null;
+    for (there.pointers) |p| if (p.at < place.lhs + width) return null;
+    const bytes = there.bytes[0..width];
+    var word: u64 = 0;
+    for (bytes, 0..) |byte, k| word |= @as(u64, byte) << @intCast(8 * k);
+    return word;
 }
 
-fn outside(f: *const F, id: Id, depth: u32) ?Known {
-    const x = f.insts.get(id);
-    const own: Known = .{ .from = id, .by = 0 };
-    if (x.op == .const_u64) return .constant(x.constVal());
-    if (depth == 0) return own;
-    switch (x.op) {
-        .copy => return outside(f, x.lhs, depth - 1),
-        .add, .sub => {
-            const c = f.insts.get(x.rhs);
-            if (c.op != .const_u64) return own;
-            const from = outside(f, x.lhs, depth - 1) orelse return own;
-            return from.plus(if (x.op == .add) c.constVal() else -%c.constVal());
-        },
-        .gep => {
-            const c = f.insts.get(x.rhs);
-            if (c.op != .const_u64) return own;
-            const from = outside(f, x.lhs, depth - 1) orelse return own;
-            return from.plus(c.constVal() *% x.aux);
-        },
-        else => return own,
+/// What an operand in the loop is in this turn.
+fn of(f: *const F, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id) ?Known {
+    return if (known.get(id)) |k| k else outside(f, id);
+}
+
+/// A sum of two values gives those two, a number added to either or to both counted apart. The two themselves are not
+/// taken apart further, so the same sum gives the same pair wherever it is asked for.
+fn outside(f: *const F, id: Id) Known {
+    const all = peeled(f, id);
+    if (all.from == NONE) return all;
+    const x = f.insts.get(all.from);
+    if (x.op != .add) return all;
+    return (peeled(f, x.lhs).sum(peeled(f, x.rhs)) orelse return all).plus(all.by);
+}
+
+/// Without the numbers that are added to it.
+fn peeled(f: *const F, id: Id) Known {
+    var k: Known = .{ .from = id, .by = 0 };
+    // Chains of these are folded, so few are left in one.
+    for (0..16) |_| {
+        const x = f.insts.get(k.from);
+        switch (x.op) {
+            .const_u64 => return .constant(x.constVal() +% k.by),
+            .copy => k.from = x.lhs,
+            .reinterpret => if (address(f, x)) {
+                k.from = x.lhs;
+            } else return k,
+            .add, .sub, .gep => {
+                const c = f.insts.get(x.rhs);
+                if (c.op != .const_u64) return k;
+                k = .{ .from = x.lhs, .by = k.by +% switch (x.op) {
+                    .add => c.constVal(),
+                    .sub => -%c.constVal(),
+                    else => c.constVal() *% x.aux,
+                } };
+            },
+            else => return k,
+        }
     }
+    return k;
+}
+
+/// A pointer read as a word, or the other way round.
+fn address(f: *const F, x: ssa.Inst) bool {
+    const from = f.insts.items(.ty)[x.lhs];
+    return (x.ty == .u64 or x.ty == .ptr) and (from == .u64 or from == .ptr);
 }
 
 fn value(f: *const F, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id) ?Known {
     const x = f.insts.get(id);
     if (x.op == .const_u64) return .constant(x.constVal());
-    if (x.op == .copy) return of(f, known, x.lhs);
+    if (x.op == .copy or x.op == .reinterpret and address(f, x)) return of(f, known, x.lhs);
     if (x.op == .select) {
         const c = Known.word(of(f, known, x.lhs)) orelse return null;
         return of(f, known, if (c != 0) x.rhs else x.aux);
@@ -221,10 +337,10 @@ fn value(f: *const F, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id
         return .constant(ssa.meaning.typed(x.op, f.insts.items(.ty)[x.lhs], l.by, r.by) orelse return null);
     }
     return switch (x.op) {
-        .add => if (r.from == NONE) l.plus(r.by) else if (l.from == NONE) r.plus(l.by) else null,
-        .sub => if (r.from == NONE) l.plus(-%r.by) else if (l.from == r.from) .constant(l.by -% r.by) else null,
-        .cmp_eq => if (l.from == r.from) .constant(@intFromBool(l.by == r.by)) else null,
-        .cmp_ne => if (l.from == r.from) .constant(@intFromBool(l.by != r.by)) else null,
+        .add => l.sum(r),
+        .sub => if (r.from == NONE) l.plus(-%r.by) else if (l.near(r)) .constant(l.by -% r.by) else null,
+        .cmp_eq => if (l.near(r)) .constant(@intFromBool(l.by == r.by)) else null,
+        .cmp_ne => if (l.near(r)) .constant(@intFromBool(l.by != r.by)) else null,
         else => null,
     };
 }
@@ -236,7 +352,8 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *std.ArrayList(repair.Copy), sco
     const head = f.blocks.items[loop.header];
     const first: Block = @intCast(f.blocks.items.len);
     var before = loop.pre;
-    for (loop.turns, 0..) |says, turn| {
+    for (loop.turns, 0..) |now, turn| {
+        const says = now.says;
         // Two borrows of one scope are apart, and those of two turns need not be. So each turn has scopes of its own.
         const outer = scopes.*;
         for (to, 0..) |*b, i| b.* = @intCast(i);
@@ -279,6 +396,9 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *std.ArrayList(repair.Copy), sco
                         if (x.aux == NONE) x.rhs = NONE;
                     }
                 }
+                for (now.reads) |read| if (read.id == i) {
+                    x = .makeConst(x.ty, read.word);
+                };
                 std.debug.assert(map[i] == f.insts.len);
                 try f.insts.append(a, x);
                 if (x.op != .block) try copies.append(s, .{ .value = @intCast(i), .block = new, .copy = map[i] });
@@ -356,7 +476,7 @@ test "digits that a loop writes from the last to the first need no loop" {
     try b.ret(try b.readVar(1, exit));
     var f = try b.finish();
     defer f.deinit(a);
-    try t.expect(try run(a, &f, a));
+    try t.expect(try run(a, &f, null, a));
     try ssa.validateFunc(a, &f, null);
     _ = try @import("cfg.zig").simplify(a, &f, a, null);
     try ssa.validateFunc(a, &f, null);
@@ -364,6 +484,38 @@ test "digits that a loop writes from the last to the first need no loop" {
     try t.expectEqual(1, f.blocks.items.len);
     try t.expectEqual(3, std.mem.countScalar(ssa.Op, ops, .store8));
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, .phi));
+}
+
+test "the ends of a loop are as far apart as the numbers in their sums, however those are written" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |far| {
+        var b = try ssa.SsaBuilder.init(a, "sums", &.{ .u64, .u64, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x, const y = .{ try b.param(0), try b.param(1) };
+        // y + (x + 8), and (x + y) + 11 or another sum.
+        try b.writeVar(0, entry, try b.add(y, try b.add(x, try b.constU64(8))));
+        const end = try b.add(try b.add(x, if (far) try b.param(2) else y), try b.constU64(11));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const place = try b.readVar(0, header);
+        try b.store8(try b.reinterpret(place, .ptr), x, 0);
+        const next = try b.add(place, try b.constU64(1));
+        try b.writeVar(0, header, next);
+        try b.branch(try b.cmp(.cmp_eq, next, end), exit, header);
+        b.switchToBlock(exit);
+        try b.ret(ssa.NONE);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expectEqual(!far, try run(a, &f, null, a));
+        try ssa.validateFunc(a, &f, null);
+        _ = try @import("cfg.zig").simplify(a, &f, a, null);
+        try t.expectEqual(@as(usize, if (far) 1 else 3), std.mem.countScalar(ssa.Op, f.insts.items(.op), .store8));
+    }
 }
 
 test "a loop whose length only the caller knows stays" {
@@ -385,7 +537,7 @@ test "a loop whose length only the caller knows stays" {
     try b.ret(next);
     var f = try b.finish();
     defer f.deinit(a);
-    try t.expect(!try run(a, &f, a));
+    try t.expect(!try run(a, &f, null, a));
 }
 
 test "the borrows of one turn say nothing of those of another" {
@@ -417,7 +569,7 @@ test "the borrows of one turn say nothing of those of another" {
     try b.ret(null);
     var f = try b.finish();
     defer f.deinit(a);
-    try t.expect(try run(a, &f, a));
+    try t.expect(try run(a, &f, null, a));
     try ssa.validateFunc(a, &f, null);
     _ = try @import("cfg.zig").simplify(a, &f, a, null);
     var named: std.ArrayList(Id) = .empty;
@@ -427,4 +579,75 @@ test "the borrows of one turn say nothing of those of another" {
     for (named.items, 0..) |x, n| for (named.items[n + 1 ..], n + 1..) |y, m| {
         try t.expectEqual(n / 2 == m / 2, f.separate(x, y));
     };
+}
+
+test "an interpreter with a constant program becomes what the program says" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ true, false }) |given| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        for ([_][]const u8{ "first", "second" }) |name| {
+            var g = try ssa.SsaBuilder.init(a, name, &.{.u64}, .void);
+            defer g.deinit();
+            g.switchToBlock(try g.createBlock());
+            try g.ret(null);
+            _ = try m.addFunction(a, try g.finish());
+        }
+        const program = try m.addRodata(a, &.{ 1, 2, 2, 1, 0 });
+        var b = try ssa.SsaBuilder.init(a, "runs", &.{.ptr}, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const which = try b.createBlock();
+        const calls = [2]Block{ try b.createBlock(), try b.createBlock() };
+        const pads = [2]Block{ try b.createBlock(), try b.createBlock() };
+        const latch = try b.createBlock();
+        const cleanup = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.writeVar(0, entry, try b.reinterpret(if (given) try b.strPtr(program, 5) else try b.param(0), .u64));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const at = try b.readVar(0, header);
+        const op = try b.load8(at, 0);
+        try b.branch(try b.cmp(.cmp_eq, op, try b.constU64(0)), exit, which);
+        b.switchToBlock(which);
+        try b.branch(try b.cmp(.cmp_eq, op, try b.constU64(1)), calls[0], calls[1]);
+        for (calls, pads, 0..) |block, pad, callee| {
+            b.switchToBlock(block);
+            _ = try b.call(@intCast(callee), .void, &.{try b.readVar(1, block)});
+            try b.unwind(latch, pad);
+            b.switchToBlock(pad);
+            try b.writeVar(2, pad, try b.caught(.cleanup));
+            try b.jump(cleanup);
+        }
+        b.switchToBlock(latch);
+        try b.writeVar(0, latch, try b.add(at, try b.constU64(1)));
+        try b.writeVar(1, latch, try b.add(try b.readVar(1, latch), try b.constU64(1)));
+        try b.jump(header);
+        b.switchToBlock(cleanup);
+        const panic = try b.readVar(2, cleanup);
+        _ = try b.call(0, .void, &.{try b.reinterpret(panic, .u64)});
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(null);
+        const id = try m.addFunction(a, try b.finish());
+        try ssa.validateModule(a, &m);
+        const f = &m.functions.items[id];
+        try t.expectEqual(given, try run(a, f, &m, a));
+        if (!given) continue;
+        try ssa.validateModule(a, &m);
+        _ = try @import("cfg.zig").simplify(a, f, a, null);
+        try ssa.validateModule(a, &m);
+        var order: std.ArrayList(u32) = .empty;
+        defer order.deinit(a);
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            try t.expect(!x.op.isLoad());
+            if (x.op == .call and f.unwinds(i)) try order.append(a, x.aux);
+        }
+        try t.expectEqualSlices(u32, &.{ 0, 1, 1, 0 }, order.items);
+    }
 }

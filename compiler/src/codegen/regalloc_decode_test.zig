@@ -126,9 +126,9 @@ const outside = .{ "adr", "adrp", "bl", "br", "retReg", "clrex", "stpPre", "ldpP
 fn armUse(comptime name: []const u8) Use {
     // A prefetch from a wrong address changes no result.
     if (named(name, .{"prfm"})) return "";
-    return if (named(name, .{ "ldp64", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp" }))
+    return if (named(name, .{ "ldp64", "ldp32", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp32", "stp" }))
         "rrr"
-    else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }))
+    else if (named(name, .{"ldpQ"})) "WWr" else if (named(name, .{"stpQ"})) "RRr" else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }))
         "rrr"
     else if (named(name, .{"movk"})) "u" else if (named(name, .{"fmovGprToHigh"})) "Ur" else if (named(name, .{ "fmovGprToD", "ucvtfD", "scvtfD", "dup16B" })) "Wr" else if (named(name, .{ "fmovDToGpr", "fmovHighToGpr", "fcvtzuD", "fcvtzsD", "umovW_B0", "umovX_D1" })) "wR" else if (named(name, .{"fcmpD"})) "RR" else if (name[0] == 'f' or named(name, .{ "orr16B", "eor16B", "cmeq16B", "umaxv16B" })) "WRRR" else "wrrr";
 }
@@ -152,8 +152,8 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
             var given: [4]u8 = undefined;
             var n: usize = 0;
             inline for (params, 0..) |T, k| switch (T.?) {
-                // ROR W takes a five-bit immediate after its two registers.
-                u5 => if (comptime k == 2 and named(name, .{"rorW"})) {
+                // ROR W takes a five-bit immediate after its two registers, CCMP one after its first.
+                u5 => if (comptime (k == 2 and named(name, .{"rorW"})) or (k == 1 and named(name, .{"ccmpImm"}))) {
                     args[k] = if (flag) 31 else 0;
                 } else {
                     args[k] = regs[n];
@@ -360,7 +360,7 @@ fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrTyp
         const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
         const out = if (lanes.immediate()) turned: {
-            try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
+            if (lanes == .vwindow) try b.windowAt(try in.p(0), second, 5, to) else try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
             break :turned to;
         } else if (lanes.sources()) |n| coded: {
             // CNT, UZP1, EOR3, AESE and SHA256H.
@@ -389,7 +389,10 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
-    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null or op.sources() != null;
+    return switch (op) {
+        .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => true,
+        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() and op != .vwindow or op.shifts() != null or op.sources() != null,
+    };
 }
 
 /// Both sides of every bound of an immediate field, and the shapes that have a shorter form.
@@ -471,6 +474,34 @@ test "an instruction of the processor passes the allocation check on words" {
     try compile(a, &m, 0);
     try testing.expectEqual(0, planter.unread);
     try testing.expectError(error.UnsupportedOp, compile(a, &m, 1));
+}
+
+test "a register is saved in front of the address of a thread's own data" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The input stays in the register that it comes in and that the call wants, but on one way the address comes there.
+    var m = ssa.Module{};
+    var b = try ssa.SsaBuilder.init(a, "counted", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const again = try b.createBlock();
+    const x = try b.param(0);
+    // Seldom.
+    for (1..6) |bit| {
+        const next = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, try b.bitAnd(x, try b.constU64(@as(u64, 1) << @intCast(bit))), try b.constU64(0)), again, next);
+        b.switchToBlock(next);
+    }
+    const own = try b.threadAddr(0);
+    // The input is wanted more in a register than the address, which waits.
+    var sum = x;
+    for (0..64) |k| sum = try b.bitXor(try b.mul(sum, x), try b.constU64(k));
+    try b.store64(own, sum, 0);
+    try b.jump(again);
+    b.switchToBlock(again);
+    try b.ret(try b.call(0, .u64, &.{x}));
+    _ = try m.addFunction(a, try b.finish());
+    for ([_]u32{ 0, 1 }) |processor| try compile(a, &m, processor);
 }
 
 test "every operation passes the allocation check with every kind of constant" {
@@ -595,7 +626,9 @@ test "the allocation check reads every instruction and the order of every lane o
                 std.debug.print("{t}: {t}\n", .{ op, err });
                 continue;
             };
-            if (planter.unread == 0 and (!op.ordered() or planter.refused != 0 and planter.missed == 0)) continue;
+            // On x86-64 a shift of each input makes a window, and what joins them has no order.
+            const ordered = op.ordered() and !(op == .vwindow and isa == 1);
+            if (planter.unread == 0 and (!ordered or planter.refused != 0 and planter.missed == 0)) continue;
             bad += 1;
             std.debug.print("{t}: {d} instructions unread, {d} exchanged inputs pass\n", .{ op, planter.unread, planter.missed });
         }

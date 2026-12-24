@@ -1,0 +1,47 @@
+//! A long manual: headings, prose with every kind of emphasis and link, lists in lists, quotes, code and raw HTML.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(6);
+    let mut out = String::new();
+    for i in 0..scale * 8_000 {
+        out.push_str(&format!("{} Section {i}: what \"it\" does\n\n", "#".repeat(1 + rng.index(4))));
+        for _ in 0..1 + rng.below(3) {
+            for n in 0..20 + rng.below(60) {
+                if n > 0 { out.push_str(if n % 14 == 0 { "\n" } else { " " }); }
+                prose(mut rng, mut out);
+            }
+            out.push_str(".\n\n");
+        }
+        match rng.below(6) {
+            0 => for n in 0..3 + rng.below(6) {
+                out.push_str("- ");
+                for _ in 0..4 + rng.below(9) { prose(mut rng, mut out); out.push(' '); }
+                out.push_str(&format!("\n  1. inner {n}\n  2. another *one*\n"));
+            },
+            1 => out.push_str(&format!("```rust\nfn section_{i}(x: &str) -> bool {{\n    x.len() < {} && x != \"&amp;\"\n}}\n```\n", rng.below(900))),
+            2 => out.push_str("> A quote with `code`,\n> more of it\nand a lazy line.\n>\n> > and one inside\n"),
+            3 => out.push_str("    indented <code>\n    & more\n"),
+            4 => out.push_str("<div class=\"note\">\n*raw* text\n</div>\n"),
+            _ => out.push_str(&format!("[ref-{i}]: <https://example.org/manual/{i}> \"The manual\"\n")),
+        }
+        out.push('\n');
+    }
+    out.push_str("The end.\n");
+    out.into_bytes()
+}
+
+fn prose(mut rng: rng::SplitMix64, mut out: String) {
+    let words = ["memory", "the", "of", "allocator", "borrows", "a", "value", "and", "returns", "it", "when", "each", "block", "ends", "naïve", "R&D"];
+    let word = rng.pick(&words).copied().unwrap_or("");
+    match rng.below(40) {
+        0 => out.push_str(&format!("*{word}*")),
+        1 => out.push_str(&format!("**{word} {word}**")),
+        2 => out.push_str(&format!("`{word}()`")),
+        3 => out.push_str(&format!("[{word}](https://example.org/{}?a=1&b=2)", rng.below(900))),
+        4 => out.push_str(&format!("[{word}][ref-{}]", rng.below(2_000))),
+        5 => out.push_str("<https://example.org>"),
+        6 => out.push_str(&format!("![{word}](/img/{}.png \"{word}\")", rng.below(90))),
+        7 => out.push_str("&copy; \\*not\\*"),
+        8 => out.push_str(&format!("_{word}_ snake_case_{word}")),
+        _ => out.push_str(word),
+    }
+}

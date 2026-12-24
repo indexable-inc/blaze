@@ -12,8 +12,10 @@ const gvnLookup = @import("gvn.zig").gvnLookup;
 const gvnInsert = @import("gvn.zig").gvnInsert;
 const GvnKey = @import("gvn.zig").GvnKey;
 const GvnSlot = @import("gvn.zig").GvnSlot;
-/// Constants that one pass can add. They get the ids after the last instruction.
-pub const max_hoisted = 128;
+/// Instructions that one pass can add. They get the ids after the last one of the function.
+pub const max_added = 128;
+/// A constant stands at the start of the function, any other instruction before the one it was made for.
+pub const Added = struct { inst: Inst, before: ValueId = NONE };
 const rules = @import("rules.zig");
 const vector_rules = @import("vector_rules.zig");
 const passes = @import("../passes.zig");
@@ -35,7 +37,9 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         canonical: []ValueId,
         is_const: Bitset,
         const_val: []u64,
-        hoisted: *std.ArrayListUnmanaged(Inst),
+        added: *std.ArrayListUnmanaged(Added),
+        /// How many read each value, counted when a rule asks for the first time.
+        uses: *[]u32,
         stats: *OptStats,
         gvn: if (release) struct {
             slots: []GvnSlot,
@@ -73,6 +77,12 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             const map = try a.alloc(ValueId, n);
             for (map, 0..) |*id, i| id.* = @intCast(i);
             return map;
+        }
+
+        /// Of the function, or added.
+        fn at(self: *const Self, id: ValueId) Inst {
+            const n = self.func.insts.len;
+            return if (id < n) self.func.insts.get(id) else self.added.items[id - n].inst;
         }
 
         fn alias(self: *const Self, i: ValueId, id: ValueId) void {
@@ -197,7 +207,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         /// Select and gep: three operands, of which gep's last is its scale.
-        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) !void {
+        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) std.mem.Allocator.Error!void {
             const insts = &self.func.insts;
             var a = if (op == .gep) self.plain(insts.items(.lhs)[i]) else self.canonical[insts.items(.lhs)[i]];
             if (op == .gep) {
@@ -213,7 +223,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             insts.items(.aux)[i] = c;
             const known = self.facts();
             var proof: explain.Rule = undefined;
-            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| {
+            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| replaced: {
                 switch (found) {
                     .value => |v| {
                         if (tracing) try self.log.rule(i, insts.get(i), proof, v);
@@ -228,13 +238,15 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     // One instruction takes the place of one, so an address stays as it is.
                     .address => unreachable,
                     .op => |to| {
-                        if (try self.materialize(to.r)) |r| {
-                            if (tracing) try self.log.rule(i, insts.get(i), proof, null);
-                            self.stats.folded += 1;
-                            const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
-                            insts.set(i, .{ .op = to.op, .ty = result, .lhs = to.l.value, .rhs = r });
-                            return self.binary(i, to.op, result);
-                        }
+                        if (!try self.worth(to)) break :replaced;
+                        const l = try self.materialize(i, to.l) orelse break :replaced;
+                        const r = try self.materialize(i, to.r) orelse break :replaced;
+                        const third = if (to.third) |operand| try self.materialize(i, operand) orelse break :replaced else NONE;
+                        if (tracing) try self.log.rule(i, insts.get(i), proof, null);
+                        self.stats.folded += 1;
+                        const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
+                        insts.set(i, .{ .op = to.op, .ty = result, .lhs = l, .rhs = r, .aux = third });
+                        return if (to.third == null) self.binary(i, to.op, result) else self.ternary(i, .select, result);
                     },
                 }
             }
@@ -296,6 +308,14 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     self.stats.folded += 1;
                     return false;
                 },
+                .joined => |joined| {
+                    insts.items(.aux)[i] = joined.op.encode();
+                    insts.items(.ty)[i] = joined.op.valueType();
+                    insts.items(.lhs)[i] = self.canonical[joined.x];
+                    insts.items(.rhs)[i] = self.canonical[joined.y];
+                    self.stats.folded += 1;
+                    return false;
+                },
                 .zeros, .ones => {
                     const same = vector_rules.spelled(found);
                     insts.items(.aux)[i] = same.encode();
@@ -305,7 +325,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     return false;
                 },
             };
-            const from = insts.get(x.lhs);
+            const from = self.at(x.lhs);
             switch (op) {
                 .vword0, .vword1 => {
                     if (from.op != .v128) return false;
@@ -314,11 +334,11 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                         .vsplat64 => from.lhs,
                         else => return false,
                     };
-                    if (insts.items(.ty)[word] != .u64) return false;
+                    if (self.at(word).ty != .u64) return false;
                     self.alias(i, self.canonical[word]);
                 },
                 .vwords => {
-                    const other = insts.get(x.rhs);
+                    const other = self.at(x.rhs);
                     if (from.op == .v128 and other.op == .v128 and from.lhs == other.lhs and
                         from.aux == ssa.VectorOp.vword0.encode() and other.aux == ssa.VectorOp.vword1.encode())
                     {
@@ -342,7 +362,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 self.stats.folded += 1;
                 return;
             }
-            const from = insts.items(.ty)[v];
+            const from = self.at(v).ty;
             if (from != ty and (from.isFloat() or ty.isFloat())) {
                 // The same bits in the other file of registers. A mask is for words alone.
                 insts.items(.op)[i] = .reinterpret;
@@ -373,6 +393,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 const mask = switch (to.r) {
                     .value => |id| self.const_val[id],
                     .constant => |c| c,
+                    .inner => unreachable,
                 };
                 const new = ssa.meaning.binary(to.op, old, mask).?;
                 if (new != old) return self.constant(i, ty, new);
@@ -380,7 +401,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 self.stats.folded += 1;
                 return;
             }
-            const mask = try self.materialize(to.r) orelse return;
+            const mask = try self.materialize(i, to.r) orelse return;
             insts.items(.op)[i] = to.op;
             insts.items(.lhs)[i] = v;
             insts.items(.rhs)[i] = mask;
@@ -526,8 +547,16 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     return self.constant(i, ty, v);
                 },
                 .op => |to| {
-                    const l = try self.materialize(to.l) orelse break;
-                    const r = try self.materialize(to.r) orelse break;
+                    if (!try self.worth(to)) break;
+                    const l = try self.materialize(i, to.l) orelse break;
+                    const r = try self.materialize(i, to.r) orelse break;
+                    if (to.third) |operand| {
+                        const third = try self.materialize(i, operand) orelse break;
+                        if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
+                        func.insts.set(i, .{ .op = .select, .ty = ty, .lhs = l, .rhs = r, .aux = third });
+                        stats.strength_reduced += 1;
+                        return self.ternary(i, .select, ty);
+                    }
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
                     cur_op = to.op;
                     a = l;
@@ -545,24 +574,74 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             _ = try self.intern(i, .{ .op = @backingInt(cur_op), .ty = @backingInt(tys[i]), .lhs = a, .rhs = b, .aux = NONE });
         }
 
-        /// Null when the pass has no room for another constant.
-        fn materialize(self: *const Self, operand: rules.Replacement.Operand) !?ValueId {
-            const v = switch (operand) {
-                .value => |id| return id,
-                .constant => |v| v,
+        /// Two instructions for one are worth it if one of those that the old one read goes with it.
+        fn worth(self: *const Self, to: @FieldType(rules.Replacement, "op")) !bool {
+            if (to.l != .inner and to.r != .inner and (to.third orelse to.l) != .inner) return true;
+            const f = self.func;
+            if (self.uses.len == 0) {
+                self.uses.* = try self.scratch.alloc(u32, f.insts.len);
+                @memset(self.uses.*, 0);
+                for (0..f.insts.len) |i| {
+                    var inputs = f.operands(i);
+                    while (inputs.next()) |input| if (input.value < f.insts.len) {
+                        self.uses.*[input.value] += 1;
+                    };
+                }
+            }
+            for (to.freed) |id| if (id < f.insts.len and self.uses.*[id] <= 1) return true;
+            return false;
+        }
+
+        /// What instruction `i` can read. Null when the pass has no room for another one.
+        fn materialize(self: *const Self, i: ValueId, operand: rules.Replacement.Operand) Allocator.Error!?ValueId {
+            return switch (operand) {
+                .value => |id| id,
+                .constant => |v| self.shared(v),
+                .inner => |to| self.before(i, to),
             };
-            const base = self.canonical.len - max_hoisted;
-            const hoisted = self.hoisted;
+        }
+
+        fn room(self: *const Self) ?ValueId {
+            return if (self.added.items.len < max_added) @intCast(self.func.insts.len + self.added.items.len) else null;
+        }
+
+        fn shared(self: *const Self, v: u64) !?ValueId {
             const small = release and v < 64;
             if (small and self.gvn.small[@intCast(v)] != NONE) return self.gvn.small[@intCast(v)];
-            // At most max_hoisted words, so this scan is of bounded cost.
-            if (std.mem.findScalar(u64, self.const_val[base..][0..hoisted.items.len], v)) |k| return @intCast(base + k);
-            if (hoisted.items.len >= max_hoisted) return null;
-            const id: ValueId = @intCast(base + hoisted.items.len);
-            try hoisted.append(self.scratch, Inst.makeConst(.u64, v));
+            // At most max_added of them, so this scan is of bounded cost.
+            const base = self.func.insts.len;
+            for (self.added.items, base..) |x, id| if (x.before == NONE and self.const_val[id] == v) return @intCast(id);
+            const id = self.room() orelse return null;
+            try self.added.append(self.scratch, .{ .inst = Inst.makeConst(.u64, v) });
             self.is_const.set(id);
             self.const_val[id] = v;
             if (small) self.gvn.small[@intCast(v)] = id;
+            return id;
+        }
+
+        /// The inner instruction of a rule: one of the same value that stands above `i`, or a new one before it.
+        fn before(self: *const Self, i: ValueId, to: rules.Replacement.Inner) !?ValueId {
+            var sides: [2]ValueId = undefined;
+            for (&sides, [_]rules.Replacement.Plain{ to.l, to.r }) |*id, side| {
+                id.* = try self.materialize(i, .of(side)) orelse return null;
+                // The rules are about words. A pointer or a float is not one.
+                if (!self.is_const.get(id.*) and self.at(id.*).ty != .u64) return null;
+            }
+            if (to.op.isCommutative() and (self.is_const.get(sides[0]) or !self.is_const.get(sides[1]) and sides[0] > sides[1])) std.mem.swap(ValueId, &sides[0], &sides[1]);
+            const x: Inst = .{ .op = to.op, .ty = if (to.op.isCompare()) .i1 else .u64, .lhs = sides[0], .rhs = sides[1] };
+            const key: GvnKey = .{ .op = @backingInt(x.op), .ty = @backingInt(x.ty), .lhs = x.lhs, .rhs = x.rhs, .aux = NONE };
+            if (release) {
+                const same = gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, key);
+                if (same != NONE) return same;
+            }
+            // The table has twice the places that the function's own values need. It must not fill up.
+            if (release and self.added.items.len >= self.gvn.slots.len / 2) return null;
+            const id = self.room() orelse return null;
+            try self.added.append(self.scratch, .{ .inst = x, .before = i });
+            if (release) {
+                try gvnInsert(self.gvn.slots, self.gvn.slots.len - 1, self.gvn.undo, self.scratch, key, id);
+                if (x.op.isCompare()) self.gvn.is_bool.set(id);
+            }
             return id;
         }
 
@@ -783,4 +862,54 @@ test "a remainder plus an offset fits only up to the last slot" {
         try std.testing.expectEqual(if (len == 11) Op.const_u64 else Op.cmp_ult, result.op);
         if (len == 11) try std.testing.expectEqual(@as(u64, 1), result.constVal());
     }
+}
+
+/// Whether `x` is from 48 to 57, with `more` of the two comparisons read by something else as well. `again` asks for the
+/// distance from 48 a second time, and keeps it in memory on the way if `kept`.
+fn digit(a: Allocator, more: u2, again: bool, kept: bool) !Function {
+    var b = try ssa.SsaBuilder.init(a, "digit", &.{ .u64, .ptr }, .u64);
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const low = try b.constU64(48);
+    const sides = [_]ValueId{ try b.cmp(.cmp_ule, low, x), try b.cmp(.cmp_ule, x, try b.constU64(57)) };
+    const inside = try b.reinterpret(try b.bitAnd(sides[0], sides[1]), .u64);
+    for (sides, 0..) |side, i| if (i < more) try b.store64(try b.param(1), try b.reinterpret(side, .u64), @intCast(8 * i));
+    if (!again) {
+        try b.ret(inside);
+        return b.finish();
+    }
+    var distance = try b.sub(x, low);
+    if (kept) {
+        const slot = try b.stackAlloc(8, 8);
+        try b.store64(slot, distance, 0);
+        distance = try b.load64(slot, 0);
+    }
+    const lanes = try b.v128(.vsplat64, distance, NONE);
+    try b.ret(try b.add(inside, try b.v128(.vword0, lanes, NONE)));
+    return b.finish();
+}
+
+test "an inner instruction of a rule is a value like any other" {
+    const t = std.testing;
+    for (0..3) |more| for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |way| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var f = try digit(a, @intCast(more), way[0], way[1]);
+        _ = try @import("pass.zig").optimizePass(.release, a, &f, a, &.{}, false, null);
+        try ssa.validateFunc(a, &f, null);
+        var count: std.EnumArray(Op, u32) = .initFill(0);
+        for (f.insts.items(.op)) |op| count.getPtr(op).* += 1;
+        // Where both comparisons stay, the new form would be one instruction more.
+        const both = more == 2;
+        try t.expectEqual(@as(u32, @intFromBool(!both)) + @as(u32, @intCast(more)), count.get(.cmp_ule));
+        // The distance is computed once, whoever asked for it.
+        try t.expectEqual(@intFromBool(!both or way[0]), count.get(.sub));
+        const m: ssa.Module = .{};
+        if (more == 0) for ([_]u64{ 0, 47, 48, 57, 58, std.math.maxInt(u64) }) |x| {
+            var i = ssa.Interp.init(a, &m, .{});
+            const inside = @intFromBool(x >= 48 and x <= 57);
+            try t.expectEqual(if (way[0]) inside +% (x -% 48) else inside, try (try i.run(&f, &.{ .{ .word = x }, .unknown })).bits());
+        };
+    };
 }

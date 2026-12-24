@@ -51,6 +51,9 @@ const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 pub const Archive = @import("natives.zig").Archive;
+/// How many constants, or types with constants in them, may wait for each other: rustc has no limit of its own here.
+/// One takes the stack of eight steps of another stage at most.
+const constants_deep = @import("../nesting.zig").limit / 8;
 pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
@@ -277,7 +280,7 @@ const Constants = struct {
             const a = q.ts.get(t).alias;
             if (a.kind == .projection and @import("../types/query.zig").describes(q.q, a.def)) return t;
         }
-        if (self.depth >= 128) return error.ConstantDepth;
+        if (self.depth >= constants_deep) return error.ConstantDepth;
         self.depth += 1;
         defer self.depth -= 1;
         const value = try fold.mapChildren(q.ts, t, self);
@@ -419,7 +422,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "forwarded", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -482,8 +485,6 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
-    /// How many of them wait only for the impl's constant that they stand for.
-    forwarded: u32 = 0,
     /// Of the question that `constant` answers now.
     bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
@@ -833,8 +834,7 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
-        // A trait's constant and the impl's that it stands for are one level.
-        if (self.evaluating.count() - self.forwarded >= 128) return error.ConstantDepth;
+        if (self.evaluating.count() >= constants_deep) return error.ConstantDepth;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
         const parent = self.q.parent(key.def);
@@ -853,17 +853,13 @@ pub const Queue = struct {
             };
             // The trait's own default stays under this key.
             if (item.def != key.def) {
-                {
-                    self.forwarded += 1;
-                    defer self.forwarded -= 1;
-                    try self.evaluate(item);
-                }
+                try self.evaluate(item);
                 const value = self.pool.items.get(item).?;
                 return self.pool.item(key, value.t, value.image);
             }
         }
         const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
-        const image = try self.run(generic, key.args, self.evaluating.count() - self.forwarded);
+        const image = try self.run(generic, key.args, self.evaluating.count());
         const t = try self.represent(generic.head.locals[0].ty, key.args);
         try self.pool.item(key, t, try self.valid(image, t, .constant));
     }
@@ -934,7 +930,7 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
-        if (depth >= 128) return error.ConstantDepth;
+        if (depth >= constants_deep) return error.ConstantDepth;
         const source = self.q.fact(d, .shell);
         if (source.metadata.items[d.index].link_section) |s| {
             if (thread) return error.GapLinkSection;
@@ -981,6 +977,22 @@ pub const Queue = struct {
         if (self.ts.tag(t) == .prim) return true;
         const lang = self.q.lang(.freeze) orelse return if (self.q.lang(.unsafe_cell) == null) true else error.GapFreezeTrait;
         return self.hasAuto(lang, t);
+    }
+
+    /// What `t` borrows for itself alone, if it is a `&mut` or a struct that is nothing but one, as a cursor is.
+    fn unique(self: *Queue, t: T) !?T {
+        var at = t;
+        while (self.ts.tag(at) == .adt) {
+            const info = try self.q.adt(self.ts.get(at).adt.def);
+            // The last two may outlive what they point to.
+            if (info.kind != .struct_ or info.flags.manually_drop or info.flags.maybe_dangling) return null;
+            const shape = self.records.get(at) orelse return null;
+            if (shape.refused != null) return null;
+            at = self.ts.bare(try @import("../code/abi.zig").wrapped(self.ts, &self.records, shape) orelse return null);
+        }
+        if (self.ts.tag(at) != .ref) return null;
+        const ref = self.ts.get(at).ref;
+        return if (ref.mutability == .mut) ref.ty else null;
     }
 
     /// Whether a mutable reference to a value of `t` is the only way to it. A value that must not move may hold
@@ -1720,16 +1732,19 @@ pub const Queue = struct {
         // Record trait dependencies before parallel lowering. An ambiguous
         // Freeze goal gives the optimizer no permission to move loads.
         for (g.locals[1..][0..@min(g.args, ssa.MAX_PARAMS)], 0..) |arg, index| {
-            if (self.ts.tag(arg.ty) != .ref) continue;
-            const ref = self.ts.get(arg.ty).ref;
-            if (ref.mutability == .mut) {
-                const alone = self.movable(ref.ty) catch |err| switch (err) {
+            if (try self.unique(arg.ty)) |target| {
+                const alone = self.movable(target) catch |err| switch (err) {
                     error.GapFreezeTrait => false,
                     else => return err,
                 };
-                if (alone) self.workOf(i).exclusive_inputs |= @as(u32, 1) << @intCast(index);
+                if (!alone) continue;
+                // Behind a wrapper nothing else asks how large it is. Without an answer the promise has no size.
+                code.records_api.remember(&self.records, self.a, &self.layout, target) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                self.workOf(i).exclusive_inputs |= @as(u32, 1) << @intCast(index);
                 continue;
             }
+            if (self.ts.tag(arg.ty) != .ref) continue;
+            const ref = self.ts.get(arg.ty).ref;
             const tag = self.ts.tag(ref.ty);
             if (tag != .adt and tag != .tuple) continue;
             const stable = self.frozen(ref.ty) catch |err| switch (err) {
@@ -2102,7 +2117,7 @@ pub const Queue = struct {
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spend(self.a, d, prices[count]);
-                    try coverage.failedFor(self, i, err);
+                    try coverage.failed(self, d, err);
                     continue;
                 };
                 if (self.workOf(i).linked != null) {
@@ -2130,8 +2145,9 @@ pub const Queue = struct {
                 if (coverage.digests) |all| try all.code.append(all.a, self.workOf(idx).digest);
                 try coverage.spend(self.a, self.ts.get(job.key).fn_def.def, price);
                 if (self.workOf(idx).failure) |err| {
+                    const d = self.ts.get(self.jobs.items[self.howOf(job).bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(idx, arena.allocator()) else null;
-                    try coverage.failedFor(self, self.howOf(job).bounds orelse idx, err);
+                    try coverage.failed(self, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
@@ -2239,7 +2255,6 @@ pub const Queue = struct {
         if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
-            try @import("slice_iteration.zig").lower(self, f);
             const key = self.jobs.items[index].key;
             if (self.dispatch.default_alloc == key) f.heap = .allocate;
             if (self.dispatch.default_free == key) f.heap = .release;
@@ -2283,8 +2298,8 @@ pub const Coverage = struct {
         }
     };
 
-    /// `why`: the fault of the item that is the cause. `chosen`: the types of the instance and who asked for it, for messages.
-    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null, chosen: []const u8 = "" };
+    /// `why`: the fault of the item that is the cause.
+    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
     const Fault = @import("../types/cache.zig").Fault;
     root: ids.Crate,
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
@@ -2327,29 +2342,6 @@ pub const Coverage = struct {
         const slot = try c.texts.getOrPut(a, s);
         if (!slot.found_existing) slot.value_ptr.* = s;
         return slot.value_ptr.*;
-    }
-
-    /// The same for the instance that job `i` is, whose types it keeps: another instance of the function may compile.
-    fn failedFor(c: *Coverage, q: *Queue, i: usize, err: anyerror) !void {
-        const f = q.ts.get(q.jobs.items[i].key).fn_def;
-        const n = c.failures.items.len;
-        try c.failed(q, f.def, err);
-        if (c.failures.items.len == n) return;
-        var names_: std.ArrayList(u8) = .empty;
-        for (q.ts.items(f.args)) |arg| if (arg.sort == .ty)
-            try names_.print(q.a, "{s}`{s}`", .{ if (names_.items.len == 0) "" else ", ", try @import("intrinsics.zig").typeName(q, arg.term()) });
-        if (names_.items.len == 0) return;
-        // The nearest callers. The one whose own text chose the types is most often among them.
-        var at = i;
-        for (0..6) |k| {
-            const up = q.jobs.items[at].parent;
-            if (up == at) break;
-            at = up;
-            const caller = q.ts.get(q.jobs.items[at].key).fn_def.def;
-            const name = if (caller.isMade()) "<made>" else if (q.q.kind(caller) == .closure) "<closure>" else q.q.text(q.q.name(caller));
-            try names_.print(q.a, "{s}{s}", .{ if (k == 0) ", asked for by " else " <- ", name });
-        }
-        c.failures.items[n].chosen = names_.items;
     }
 
     pub fn failed(c: *Coverage, q: *Queue, d: Def, err: anyerror) !void {
@@ -2404,7 +2396,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic(), .root = root };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.panics(), .root = root };
     if (out.kept) |k| {
         q.reads = k.main;
         queue.solve_cache.sources = try .create(a, .wide);

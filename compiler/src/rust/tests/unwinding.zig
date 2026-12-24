@@ -79,9 +79,11 @@ const Machine = struct {
                     .select => v[i] = if (l != 0) r else v[x.aux],
                     .stack_alloc => v[i] = @intFromPtr((try s.a.alignedAlloc(u8, .@"16", x.lhs)).ptr),
                     .load8 => v[i] = at8(u8, l, x.rhs).*,
+                    .load16 => v[i] = at8(u16, l, x.rhs).*,
                     .load32 => v[i] = at8(u32, l, x.rhs).*,
                     .load64 => v[i] = at8(u64, l, x.rhs).*,
                     .store8 => at8(u8, l, x.aux).* = @truncate(r),
+                    .store16 => at8(u16, l, x.aux).* = @truncate(r),
                     .store32 => at8(u32, l, x.aux).* = @truncate(r),
                     .store64 => at8(u64, l, x.aux).* = r,
                     .call, .call_indirect => {

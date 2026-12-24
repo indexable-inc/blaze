@@ -564,6 +564,8 @@ const Scope = struct {
     fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
         var proof = f.borrow(@intCast(ci)) orelse return arg;
         if (s.id == NONE) return arg;
+        // The place may hold a value of the caller's by now.
+        proof.made = false;
         // The next input of the caller is not the length.
         if (proof.counted) {
             proof.counted = false;
@@ -686,6 +688,23 @@ fn tracePlan(t: *Trace, module: *const Module, plan: *const Plan, eligible: Bits
 fn borrows(f: *const ssa.Function) bool {
     for (f.insts.items(.op), 0..) |op, i| if (op == .param and f.borrow(@intCast(i)) != null) return true;
     return false;
+}
+
+/// Puts `body` in the place of the calls at `sites`, which go up, and whose arguments are those of `body`. None has a pad.
+pub fn splice(allocator: Allocator, scratch: Allocator, f: *ssa.Function, body: ssa.Function, sites: []const u16) !void {
+    var both = [_]ssa.Function{ f.*, body };
+    var pair: Module = .{};
+    pair.functions.items = &both;
+    for (sites) |i| {
+        std.debug.assert(!f.unwinds(i));
+        f.insts.items(.op)[i] = .call;
+        f.insts.items(.aux)[i] = 1;
+    }
+    const none = try Bitset.init(scratch, both.len);
+    const graphs = try scratch.alloc(Graph, both.len);
+    @memset(graphs, .{});
+    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, sites, .owned);
+    f.* = both[0];
 }
 
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: Bitset, graphs: []const Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
@@ -850,8 +869,10 @@ pub const Decision = struct {
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > choices.limits.graph or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
-    const args = c.caller.callArgsOf(c.site);
+    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
+    const args = c.caller.physicalArgs(c.site);
+    // Two words come back in registers. The slot that says so is not there after the call is gone.
+    const result = if (f.ret_type.isPair()) resultSlot(f) else NONE;
     var known: [choices.most]?u64 = undefined;
     @memset(known[0..f.insts.len], null);
     var pending: u64 = 1;
@@ -898,15 +919,32 @@ fn estimate(c: Call, d: *Decision) void {
             for (v.targets()) |target| if (target) |t| {
                 pending |= (@as(u64, 1) << @intCast(t.*)) & ~seen;
             };
+            if (i == result or v.op.isStore() and v.lhs == result) continue;
             if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
         }
     }
+}
+
+/// The slot that every return names, if there is one.
+fn resultSlot(f: *const ssa.Function) ValueId {
+    var slot: ValueId = NONE;
+    for (f.blocks.items) |b| {
+        const end = f.insts.get(b.inst_end - 1);
+        if (end.op != .ret) continue;
+        if (slot != NONE and slot != end.lhs) return NONE;
+        slot = end.lhs;
+    }
+    return slot;
 }
 
 /// The speed pass calls this after proving the body can be relocated.
 pub fn why_inlined(c: Call) Decision {
     return decide(c, c.callee.attrs.inlining);
 }
+
+/// Code that seldom runs is there to be small. A helper that is hardly longer than a call of it is smaller in place, as
+/// most of it goes away with the slots around the call.
+const cold_growth = 4;
 
 /// The decision if the source asked for `asked`.
 fn decide(c: Call, asked: Inlining) Decision {
@@ -934,7 +972,7 @@ fn decide(c: Call, asked: Inlining) Decision {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
-    } else if (asked != .always and (c.caller.attrs.cold or f.attrs.cold)) {
+    } else if (asked != .always and (f.attrs.cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
         d.refused = .cold;
     } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, choices.limits.graph) * d.callee_samples) {
         d.refused = .rare;
@@ -969,7 +1007,7 @@ fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, 
     if (!f.ret_type.isPair()) return if (ty.isPair()) .signature else null;
     const args = caller.callArgsOf(site);
     if (ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return .signature;
-    for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return .signature;
+    for (args[1..], 0..) |arg, i| if (!caller.insts.items(.ty)[arg].sameRegister(f.param_types[i])) return .signature;
     return null;
 }
 
@@ -1246,10 +1284,23 @@ test "inliner inlines branching pair64 callee preserving aliasing and dissolves 
     try caller_b.ret(try caller_b.add(tag, val));
     const caller_id = try m.addFunction(a, try caller_b.finish());
 
-    try std.testing.expectEqual(@as(u32, 1), try inlineSmallFunctions(a, &m, 64));
+    // A question is a word too, and a `bool` is passed as one. A float in its place is not.
+    for ([_]bool{ true, false }) |question| {
+        var other_b = try ssa.SsaBuilder.init(a, "asks", &.{ .u64, .f64 }, .u64);
+        defer other_b.deinit();
+        other_b.switchToBlock(try other_b.createBlock());
+        const word = try other_b.param(0);
+        const place = try other_b.stackAlloc(16, 16);
+        const given = if (question) try other_b.cmp(.cmp_ne, word, try other_b.constU64(0)) else try other_b.param(1);
+        _ = try other_b.call(callee_id, .pair64, &.{ place, given });
+        try other_b.ret(try other_b.load64(place, 8));
+        _ = try m.addFunction(a, try other_b.finish());
+    }
+
+    try std.testing.expectEqual(@as(u32, 2), try inlineSmallFunctions(a, &m, 64));
     try ssa.validateModule(a, &m);
-    for (m.functions.items[caller_id].insts.items(.op)) |op| {
-        try std.testing.expect(op != .call);
+    for ([_]usize{ 0, 0, 1 }, m.functions.items[caller_id..]) |calls, *f| {
+        try std.testing.expectEqual(calls, std.mem.countScalar(ssa.Op, f.insts.items(.op), .call));
     }
 }
 
@@ -1315,7 +1366,6 @@ test "inliner separates exclusive inputs only within the same call" {
     const caller = try m.addFunction(a, try b.finish());
     try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     const f = &m.functions.items[caller];
-    _ = try pipeline.optimizeFunc(a, f);
     try ssa.validateModule(a, &m);
     var copies: [4]ValueId = undefined;
     var count: usize = 0;
@@ -1458,6 +1508,32 @@ test "inliner admits a two-word conditional update with a zero result" {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(pairLeaf(&f));
+}
+
+test "a cold caller takes in what is hardly longer than its call" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]usize{ 1, 12 }) |length| for ([_]bool{ false, true }) |cold| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "helper", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        var x = try b.param(0);
+        for (0..length) |_| x = try b.mul(x, try b.add(x, x));
+        try b.ret(x);
+        const target = try m.addFunction(a, try b.finish());
+        for (0..2) |_| {
+            var c = try ssa.SsaBuilder.init(a, "report", &.{.u64}, .u64);
+            defer c.deinit();
+            c.switchToBlock(try c.createBlock());
+            try c.ret(try c.call(target, .u64, &.{try c.param(0)}));
+            const caller = try m.addFunction(a, try c.finish());
+            m.functions.items[caller].attrs.cold = cold;
+        }
+        try t.expectEqual(@as(u32, if (cold and length != 1) 0 else 2), try inlineSmallFunctions(a, &m, 155));
+        try ssa.validateModule(a, &m);
+    };
 }
 
 test "native samples limit automatic inline growth but preserve explicit and unmeasured calls" {

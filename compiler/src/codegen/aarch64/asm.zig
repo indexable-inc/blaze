@@ -300,9 +300,7 @@ pub const Target = struct {
             if (after(s, ":lo12:")) |x| s = x else if (std.mem.endsWith(u8, s, "@pageoff")) s = s[0 .. s.len - 8] else return error.InvalidOperands;
             if (asmr.marked(s, asmr.symbol_mark) != page.symbol or try wide(ops[0]) != page.rd or try wide(ops[1]) != page.rd) return error.InvalidOperands;
             try o.refs.append(o.a, .{ .at = o.here() - 4, .symbol = page.symbol, .kind = .{ .address = page.rd } });
-            // A loader may write a whole address here, which takes four instructions.
-            t.addressed = true;
-            for (0..3) |_| try o.word(0xd503201f);
+            try o.word(0xd503201f);
             return;
         }
         if (try t.branch(o, name, ops, written)) return;
@@ -360,7 +358,7 @@ pub const Target = struct {
                 // The label of a module's text can start another function, which lies anywhere: then this becomes an address.
                 if (o.global != null) {
                     t.addressed = true;
-                    for (0..3) |_| try o.word(0xd503201f);
+                    try o.word(0xd503201f);
                 }
             }
             return true;
@@ -1427,13 +1425,17 @@ test "codegen.aarch64.asm branches, symbols and refusals" {
     try asmr.assemble(&o, "2: cbz x0, 3f // no\n b.ne 2b\n tbnz w1, #3, 3f\n adr x2, 2b\n b Done\n 3: bl \x011\n adrp x3, \x017\n add x3, x3, :lo12:\x017\nDone:", Target.comments, &target);
     try target.end();
     try o.finish();
-    const words = [_]u32{ 0xb40000a0, 0x54ffffe1, 0x37180061, 0x10ffffa2, 0x14000006, 0x94000000, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f };
+    const words = [_]u32{ 0xb40000a0, 0x54ffffe1, 0x37180061, 0x10ffffa2, 0x14000004, 0x94000000, 0xd503201f, 0xd503201f };
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&words), o.bytes.items);
     try t.expectEqual(2, o.refs.items.len);
     try t.expectEqual(asmr.Ref{ .at = 20, .symbol = 1, .kind = .call }, o.refs.items[0]);
     try t.expectEqual(asmr.Ref{ .at = 24, .symbol = 7, .kind = .{ .address = 3 } }, o.refs.items[1]);
-    // The address moves what a distance in bytes counts.
+    // An address takes the two instructions that a distance in bytes counts.
     try asmr.assemble(&o, "adr x2, #12\n adrp x3, \x017\n add x3, x3, :lo12:\x017", Target.comments, &target);
+    try target.end();
+    // One that was a single instruction takes one more.
+    o.global = .empty;
+    try asmr.assemble(&o, "1: adr x2, #12\n adr x3, 1b", Target.comments, &target);
     try t.expectError(error.InvalidOperands, target.end());
     inline for (.{
         .{ "frobnicate x0", error.UnknownInstruction },  .{ "add x0, w1, x2", error.InvalidOperands }, .{ "mov x0, #0x12345", error.ImmediateRange },

@@ -1,0 +1,82 @@
+//! Texts searched and checked, and values written as bytes and read again.
+use crate::data::{Batch, SEED, WORDS, fold, mix};
+use std::fmt::Write;
+
+/// How often each word occurs and where, for the first eight and for all.
+pub fn find_words(text: [u8]) -> u64 {
+    let find = |words: &[&str]| {
+        let (mut count, mut sum) = (0u64, 0u64);
+        for (id, word) in words.iter().enumerate() {
+            for at in memchr::memmem::find_iter(text, word) {
+                count += 1;
+                sum = sum.wrapping_add(mix((at as u64) << 8 | id as u64));
+            }
+        }
+        (count, sum)
+    };
+    let (few, all) = (find(&WORDS[..8]), find(&WORDS));
+    [few.0, few.1, all.0, all.1].into_iter().fold(SEED, fold)
+}
+
+/// A byte that continues nothing, two that are too long, a surrogate, one too large, two cut off, one that no text has.
+const WRONG: [&[u8]; 8] = [
+    b"ok_prefix_\x80", b"ok_prefix_\xc0\xaf", b"ok_prefix_\xe0\x80\xaf", b"ok_prefix_\xed\xa0\x80",
+    b"ok_prefix_\xf4\x90\x80\x80", b"ok_prefix_\xc3", b"ok_prefix_\xf0\x9f\x98", b"ok_prefix_\xff",
+];
+
+pub fn check_utf8(text: [u8]) -> u64 {
+    let len = std::str::from_utf8(text).map_or(0, |text| text.len());
+    let wrong = WRONG.iter().enumerate().fold(0, |mask, (at, text)| mask | u64::from(std::str::from_utf8(text).is_err()) << at);
+    fold(fold(SEED, len as u64), wrong)
+}
+
+/// The shortest text of each number, read again.
+pub fn floats_there_and_back(numbers: [f64]) -> u64 {
+    let mut text = String::with_capacity(64);
+    numbers.iter().fold(SEED, |sum, number| {
+        text.clear();
+        let again: Option<f64> = write!(text, "{number}").ok().and_then(|()| text.parse().ok());
+        fold(sum, again.unwrap_or(0.0).to_bits())
+    })
+}
+
+/// All records written one behind the other, and read again.
+pub fn wire(batch: Batch) -> u64 {
+    let mut out = own::Vec::with_capacity_in(batch.records.len() * 20, own::Heap::process().shared());
+    for record in &batch.records {
+        out.push(record.tag);
+        for number in &record.numbers {
+            leb128::write_u64_in(mut out, *number);
+        }
+        leb128::write_u64_in(mut out, u64::from(record.len));
+        out.extend_from_slice(&batch.payload[record.at as usize..][..usize::from(record.len)]);
+    }
+    read(out.as_slice(), batch.records.len()).unwrap_or(0)
+}
+
+fn read(bytes: [u8], records: usize) -> Option<u64> {
+    let mut at = 0;
+    let mut sum = fold(SEED, bytes.len() as u64);
+    for _ in 0..records {
+        let tag = u64::from(*bytes.get(at)?);
+        at += 1;
+        let mut number = || leb128::read_u64(bytes, mut at).ok();
+        let (a, b, c, len) = (number()?, number()?, number()?, number()?);
+        let payload = bytes.get(at..)?.get(..len as usize)?;
+        let ends = match (payload.first(), payload.last()) {
+            (Some(first), Some(last)) => u64::from(*first) ^ u64::from(*last) << 8,
+            _ => 0,
+        };
+        at += payload.len();
+        sum = fold(sum, tag ^ a ^ b ^ c ^ len << 16 ^ ends);
+    }
+    Some(fold(sum, at as u64))
+}
+
+pub fn unpack(frame: [u8], most: usize) -> u64 {
+    let limits = zstd::ZstdLimits { most_output_bytes: most, ..zstd::ZstdLimits::SHIPPED };
+    let Ok(text) = zstd::decompress_in(frame, limits, own::Heap::process().shared()) else { return 0 };
+    let (words, rest) = text.as_chunks();
+    let sum = words.iter().fold(fold(SEED, text.len() as u64), |sum, word| fold(sum, u64::from_le_bytes(*word)));
+    rest.iter().fold(sum, |sum, byte| fold(sum, u64::from(*byte)))
+}

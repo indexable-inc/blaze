@@ -318,7 +318,17 @@ const Nothing = struct {
     }
 };
 
-fn storeOp(width: u8) ssa.Op {
+pub fn loadOp(width: u8) ssa.Op {
+    return switch (width) {
+        1 => .load8,
+        2 => .load16,
+        4 => .load32,
+        8 => .load64,
+        else => unreachable,
+    };
+}
+
+pub fn storeOp(width: u8) ssa.Op {
     return switch (width) {
         1 => .store8,
         2 => .store16,

@@ -16,7 +16,13 @@ pub const Pass = enum {
     vector_maps,
     diamonds,
     aligned_slots,
+    /// A local that calls borrow now and then is values between them.
+    lent,
     slots,
+    /// A field that a loop changes in every turn is a value while the loop runs.
+    loop_fields,
+    /// Two phis that are equal because each other pair of them is become one.
+    twins,
     halves,
     /// A word of a slot that some take by parts is one value.
     slot_words,
@@ -25,6 +31,8 @@ pub const Pass = enum {
     disjoint,
     facts,
     threading,
+    /// Ways that meet twice in a row meet once.
+    joins,
     sinking,
     wanted_bits,
     private_layout,
@@ -35,11 +43,15 @@ pub const Pass = enum {
     unroll,
     /// One branch asks about the checks of four turns.
     joined_checks,
+    /// Several tests of what is left, one behind the other, are one test for all of it.
+    one_test,
     scalar_evolution,
     divisions,
     hoisting,
     /// `vector_rules`: what is known of vectors, above all of masks.
     masks,
+    /// `first_lane`: the number of the first lane that a mask has, by the bits of a word.
+    first_lanes,
     // A module.
     reach,
     settled,
@@ -51,21 +63,29 @@ pub const Pass = enum {
     local_slots,
     heap_layout,
     gather,
+    /// A copy of a few bytes to where there is room for 32 writes all 32.
+    short_copies,
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
     proofs,
     // A function that is about to be emitted.
     reductions,
     rotations,
+    /// A mask as part of the operation that makes the word.
+    low_parts,
     byte_search,
     /// One of many small constants is a bit of a mask.
     sets,
     rotation,
+    /// One branch asks two questions, where a target compares under a condition.
+    joined_branches,
     /// The exchange of bytes that a target has one instruction for.
     byte_order,
     renames,
     register_wishes,
     /// `vector_homes`: a choice by a mask as one instruction.
     picks,
+    /// `vector_homes`: a vector that lives across a call has a register where no call is.
+    vector_splits,
 };
 
 pub const Set = std.EnumSet(Pass);
