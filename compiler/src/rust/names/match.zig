@@ -622,7 +622,8 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
         .expr, .expr_2021, .stmt, .block, .item => projection.tokens_.editionAt(start),
         else => edition,
     };
-    projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, writer);
+    // A block ends at its own brace, so no reading of its text moves its end. The text is read again as any other.
+    projection.tokens_.extensions = kind == .block or @import("../edition.zig").enabled(.macro_extensions, writer);
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
     whole.remainder = parsed.remainder;

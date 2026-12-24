@@ -86,11 +86,13 @@ test "rust.names a captured path needs no `::` before its arguments, also after 
 }
 
 test "rust.names an argument of a macro is read in the edition of the crate that wrote it" {
-    const dep = "#[macro_export] macro_rules! join { ($l:expr, $r:expr $(,)?) => { $l | $r } } #[macro_export] macro_rules! either { ($a:ty | $b:ty) => { 1 } }";
+    const dep = "#[macro_export] macro_rules! join { ($l:expr, $r:expr $(,)?) => { $l | $r } } #[macro_export] macro_rules! either { ($a:ty | $b:ty) => { 1 } } #[macro_export] macro_rules! under { ($n:ident, $v:expr, $b:block) => { $crate::run!({ with $n = $v { $b } }) } } #[macro_export] macro_rules! run { ($b:block) => { $b } }";
     const caller = items ++ "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Rate(i32); fn paid(n: i32) -> i32 using rate: &Rate { n | rate.0 } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { let four = Rate(4); ";
     for ([_]@import("../ids.zig").Edition{ .rust2018, .rust2021, .rust2024, .blaze }) |writer| {
         try expectAcross(dep, caller ++ "dep::join!(with rate = &four { paid(32) }, 1) }", .{ writer, .blaze }, 37);
         try expectAcross(dep, caller ++ "dep::join!({ with rate = &four { paid(1) } }, with rate = &four { paid(32) }) }", .{ writer, .blaze }, 37);
+        // A block is read whole, whoever wrote it: its end is its own brace.
+        try expectAcross(dep, caller ++ "dep::under!(rate, &four, { paid(33) }) }", .{ writer, .blaze }, 37);
     }
     // After a type the `|` belongs to the older macro.
     try expectAcross(dep, caller ++ "four.0 | 32 | dep::either!(i32 | u32) }", .{ .rust2024, .blaze }, 37);
