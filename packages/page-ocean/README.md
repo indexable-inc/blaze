@@ -7,6 +7,20 @@ uniforms. A resumed tab advances at most 100 ms. The display flags select night
 with bit 0 and reduced motion with bit 1. The module mask disables the sea,
 physics and crew motion with bits 0, 1 and 2 respectively.
 
+`Surface` takes the CSS layout size, transformed canvas rectangle, viewport
+height, last pointer coordinate, device pixel ratio and renderbuffer limit.
+It projects the pointer and scroll position in CSS pixels. The drawing buffer
+uses at most 1.6 device pixels per CSS pixel. The reflection uses half its
+resolution and the silhouette uses a quarter, each at least 32 pixels wide
+and high.
+
+[The graph](/packages/page-ocean/src/graph.bl) declares texture formats,
+samplers, optional second attachments, layer and mip counts, and depth
+buffers. Each draw range names a vertex stream, primitive, start and count.
+The count can come from the frame for changing geometry. A swap exchanges
+textures while the second attachment stays with the output slot. Recreate
+the graph and replay the opening passes when the WebGL context returns.
+
 [physics](/packages/physics/src/lib.bl) advances the three damped springs and
 eases the camera toward its target. [npc](/packages/npc/src/lib.bl) ranks
 available jobs for each sailor. The ship supplies the work to do, the cost
@@ -28,6 +42,8 @@ render targets. With 18 m/s wind the frigate starts with all sails set. Set
 wave crests and spray when the bow plunges. Go aboard and check that the
 camera follows the helm. Disable physics and verify the deck levels out.
 With reduced motion the view changes immediately and the clock stays still.
+Switch from light to dark and back without scrolling. Check the ship shadow
+and linen on the first frame after each change, then resize the window.
 
 Hover over a sailor to highlight their entire body. Click the sailor to
 follow their station and read their three highest-ranked jobs. Click the
