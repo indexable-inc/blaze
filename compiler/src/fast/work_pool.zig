@@ -6,41 +6,6 @@ const Atomic = std.atomic.Value;
 /// Source nests deep and each stage recurses over it, see rust/nesting.zig. Only touched pages cost memory.
 /// build.zig and compiler/tools/dev/fast.zig give a program's first thread the same.
 pub const stack_bytes = 256 * 1024 * 1024;
-pub const DEFAULT_ARENA_BYTES: usize = 4 * 1024 * 1024;
-
-pub const BumpArena = struct {
-    buf: []align(64) u8,
-    offset: usize = 0,
-    pub fn init(allocator: A, capacity: usize) !BumpArena {
-        return .{ .buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), capacity) };
-    }
-    pub fn deinit(self: *BumpArena, allocator: A) void {
-        allocator.free(self.buf);
-        self.* = undefined;
-    }
-    pub inline fn reset(self: *BumpArena) void {
-        self.offset = 0;
-    }
-    pub inline fn alloc(self: *BumpArena, comptime T: type, count: usize) error{OutOfMemory}![]T {
-        const len = std.math.mul(usize, count, @sizeOf(T)) catch return error.OutOfMemory;
-        const bytes = try self.allocBytes(len, @alignOf(T));
-        const ptr: [*]T = @ptrCast(bytes.ptr);
-        return ptr[0..count];
-    }
-    pub inline fn allocBytes(self: *BumpArena, len: usize, comptime alignment: usize) error{OutOfMemory}![]align(alignment) u8 {
-        const pad = (0 -% @intFromPtr(self.buf.ptr + self.offset)) & (alignment - 1);
-        if (pad > self.remaining() or len > self.remaining() - pad) return error.OutOfMemory;
-        const start = self.offset + pad;
-        self.offset = start + len;
-        return @alignCast(self.buf[start..self.offset]);
-    }
-    pub inline fn used(self: *const BumpArena) usize {
-        return self.offset;
-    }
-    pub inline fn remaining(self: *const BumpArena) usize {
-        return self.buf.len - self.offset;
-    }
-};
 
 const sync = @import("sync.zig");
 const chase = @import("chase_lev.zig");
@@ -50,10 +15,7 @@ pub const CoreScratch = chase.CoreScratch;
 pub const WorkStealingScheduler = chase.WorkStealingScheduler;
 pub const runDynamicDag = chase.runDynamicDag;
 
-pub const WorkerCtx = struct { worker_id: usize, arena: *BumpArena };
-const WorkerSlot = struct {
-    arena: BumpArena align(64),
-};
+pub const WorkerCtx = struct { worker_id: usize };
 
 // QoS is a scheduling preference. The kernel retains core placement.
 fn workerQos(id: usize, fast_count: usize) std.c.qos_class_t {
@@ -88,7 +50,8 @@ const CallerQos = struct {
 pub const WorkPool = struct {
     allocator: A,
     io: std.Io,
-    slots: []WorkerSlot,
+    /// The caller is one of them.
+    workers: usize,
     wait_policy: chase.WaitPolicy,
     fast_count: usize,
     threads: [63]std.Thread = undefined,
@@ -104,24 +67,11 @@ pub const WorkPool = struct {
     };
 
     pub fn init(allocator: A, io: std.Io, num_threads: usize) !*WorkPool {
-        return initWithArena(allocator, io, num_threads, DEFAULT_ARENA_BYTES);
-    }
-
-    /// Set arena_bytes to zero when callbacks provide their own scratch storage.
-    pub fn initWithArena(allocator: A, io: std.Io, num_threads: usize, arena_bytes: usize) !*WorkPool {
         const requested = if (num_threads == 0) std.Thread.getCpuCount() catch 4 else num_threads;
         const n = std.math.clamp(requested, 1, 64);
         const self = try allocator.create(WorkPool);
         errdefer allocator.destroy(self);
-        const slots = try allocator.alloc(WorkerSlot, n);
-        errdefer allocator.free(slots);
-        self.* = .{ .allocator = allocator, .io = io, .slots = slots, .wait_policy = .detect(), .fast_count = @min(n, chase.WaitPolicy.hostValue("hw.perflevel0.physicalcpu")) };
-        var ready: usize = 0;
-        errdefer for (slots[0..ready]) |*s| s.arena.deinit(allocator);
-        for (slots) |*s| {
-            s.* = .{ .arena = try BumpArena.init(allocator, arena_bytes) };
-            ready += 1;
-        }
+        self.* = .{ .allocator = allocator, .io = io, .workers = n, .wait_policy = .detect(), .fast_count = @min(n, chase.WaitPolicy.hostValue("hw.perflevel0.physicalcpu")) };
         var spawned: usize = 0;
         errdefer self.stop(spawned);
         while (spawned < n - 1) : (spawned += 1) {
@@ -135,17 +85,11 @@ pub const WorkPool = struct {
         for (self.threads[0..n]) |thread| thread.join();
     }
     pub fn deinit(self: *WorkPool) void {
-        self.stop(self.slots.len - 1);
-        const allocator = self.allocator;
-        for (self.slots) |*s| s.arena.deinit(allocator);
-        allocator.free(self.slots);
-        allocator.destroy(self);
+        self.stop(self.workers - 1);
+        self.allocator.destroy(self);
     }
     pub fn threadCount(self: *const WorkPool) usize {
-        return self.slots.len;
-    }
-    pub fn resetAllArenas(self: *WorkPool) void {
-        for (self.slots) |*s| s.arena.reset();
+        return self.workers;
     }
     fn publish(self: *WorkPool) void {
         // Strengthen release/acquire to SC so neither side can miss both announcements.
@@ -174,7 +118,7 @@ pub const WorkPool = struct {
         }
     }
     fn execute(self: *WorkPool, job: Job, id: usize) void {
-        var wc = WorkerCtx{ .worker_id = id, .arena = &self.slots[id].arena };
+        var wc = WorkerCtx{ .worker_id = id };
         job.run(self, job.context, &wc, job.count);
     }
 
@@ -188,29 +132,15 @@ pub const WorkPool = struct {
         self.dispatch(count, ctx, func, .steal);
     }
 
-    /// A single-thread pool performs both roles in order.
-    pub fn dispatchSplit(self: *WorkPool, ctx: anytype, comptime worker0_fn: fn (@TypeOf(ctx), *WorkerCtx) void, comptime peer_fn: fn (@TypeOf(ctx), usize, usize, *WorkerCtx) void) void {
-        const Runner = struct {
-            fn run(_: *WorkPool, raw: *const anyopaque, wc: *WorkerCtx, peers: usize) void {
-                const arg: *const @TypeOf(ctx) = @ptrCast(@alignCast(raw));
-                if (wc.worker_id == 0) {
-                    worker0_fn(arg.*, wc);
-                    if (peers == 0) peer_fn(arg.*, 0, 1, wc);
-                } else peer_fn(arg.*, wc.worker_id - 1, peers, wc);
-            }
-        };
-        self.runJob(.{ .context = @ptrCast(&ctx), .run = Runner.run, .count = self.slots.len - 1 });
-    }
-
     const Schedule = enum { static, steal, lpt };
 
     fn dispatch(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void, comptime schedule: Schedule) void {
         if (count == 0) return;
-        const n = self.slots.len;
+        const n = self.workers;
         if (count == 1 or n == 1) {
             const old = CallerQos.elevate(self.fast_count);
             defer if (old) |q| q.restore();
-            var wc = WorkerCtx{ .worker_id = 0, .arena = &self.slots[0].arena };
+            var wc = WorkerCtx{ .worker_id = 0 };
             for (0..count) |i| func(ctx, i, &wc);
             return;
         }
@@ -219,7 +149,7 @@ pub const WorkPool = struct {
         const Runner = struct {
             fn run(pool: *WorkPool, raw: *const anyopaque, wc: *WorkerCtx, total: usize) void {
                 const arg: *const @TypeOf(ctx) = @ptrCast(@alignCast(raw));
-                const workers = pool.slots.len;
+                const workers = pool.workers;
                 if (schedule == .static) {
                     const id = wc.worker_id;
                     if (total <= workers) {
@@ -253,7 +183,7 @@ pub const WorkPool = struct {
     fn runJob(self: *WorkPool, job: Job) void {
         const old = CallerQos.elevate(self.fast_count);
         defer if (old) |q| q.restore();
-        const expected_done = self.slots.len - 1;
+        const expected_done = self.workers - 1;
         if (expected_done == 0) return self.execute(job, 0);
         self.job = job;
         self.completion.reset(@intCast(expected_done));
@@ -309,7 +239,7 @@ pub fn requestedJobs() !?u32 {
 pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
         return .{
-            .pool = try WorkPool.initWithArena(general, io, jobs, 0),
+            .pool = try WorkPool.init(general, io, jobs),
             .from = .own,
         };
     }
@@ -324,7 +254,7 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
         const cpus = try requestedJobs() orelse std.Thread.getCpuCount() catch 4;
-        shared_pool_instance = try WorkPool.initWithArena(general, parking, @min(6, cpus), 0);
+        shared_pool_instance = try WorkPool.init(general, parking, @min(6, cpus));
     }
     shared_pool_holder.store(me, .monotonic);
     return .{ .pool = shared_pool_instance.?, .from = .shared };
@@ -336,28 +266,15 @@ pub fn acquireSharedPool() !SharedPoolLease {
 
 pub const MappedFile = struct {
     data: []const u8,
-    mapping: if (darwin) []align(std.heap.page_size_min) const u8 else std.Io.File.MemoryMap = undefined,
-    backing: Backing = .empty,
-    pub const Backing = enum { empty, mmap, arena, heap };
-    pub fn deinit(self: *MappedFile, allocator: A) void {
-        switch (self.backing) {
-            .mmap => if (darwin) @import("os_fast.zig").munmap(self.mapping) else self.mapping.destroy(std.Io.Threaded.global_single_threaded.io()),
-            .heap => allocator.free(self.data),
-            .empty, .arena => {},
-        }
-        self.* = .{ .data = "" };
+    mapping: if (darwin) []align(std.heap.page_size_min) const u8 else std.Io.File.MemoryMap,
+
+    pub fn deinit(self: *MappedFile) void {
+        if (self.data.len != 0) if (darwin) @import("os_fast.zig").munmap(self.mapping) else self.mapping.destroy(std.Io.Threaded.global_single_threaded.io());
+        self.data = "";
     }
 };
-pub const ReadMode = enum { mmap, pread_arena, auto };
 
 pub fn readFileMmap(path: []const u8) !MappedFile {
-    return readFile(path, .mmap, null, null);
-}
-pub fn readFilePreadArena(path: []const u8, arena: *BumpArena, fallback_alloc: A) !MappedFile {
-    return readFile(path, .pread_arena, arena, fallback_alloc);
-}
-
-fn readFile(path: []const u8, mode: ReadMode, arena: ?*BumpArena, allocator: ?A) !MappedFile {
     const io = std.Io.Threaded.global_single_threaded.io();
     const file = if (darwin)
         try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)
@@ -379,69 +296,12 @@ fn readFile(path: []const u8, mode: ReadMode, arena: ?*BumpArena, allocator: ?A)
         break :blk st.size;
     };
     const len = std.math.cast(usize, size) orelse return error.FileTooBig;
-    if (len == 0) return .{ .data = "" };
-    // Auto avoids mappings for small files while bounding arena consumption.
-    if (mode == .mmap or (mode == .auto and (len >= 64 * 1024 or len > arena.?.remaining()))) {
-        const map = if (darwin)
-            try @import("os_fast.zig").mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0)
-        else
-            try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true, .write = false } });
-        return .{ .data = if (darwin) map else map.memory, .mapping = map, .backing = .mmap };
-    }
-    const scratch = arena.?;
-    const mark = scratch.used();
-    const heap = len > scratch.remaining();
-    const buf = if (heap) try allocator.?.alloc(u8, len) else try scratch.allocBytes(len, 1);
-    errdefer if (heap) {
-        allocator.?.free(buf);
-    } else {
-        scratch.offset = mark;
-    };
-    if (darwin) {
-        var off: usize = 0;
-        while (off < len) {
-            const rc = @import("os_fast.zig").pread(file, buf.ptr + off, @min(len - off, 1 << 30), @intCast(off));
-            if (rc < 0) {
-                if (std.c.errno(rc) == .INTR) continue;
-                return error.ReadFailed;
-            }
-            if (rc == 0) return error.UnexpectedEndOfFile;
-            off += @intCast(rc);
-        }
-    } else if (try file.readPositionalAll(io, buf, 0) != len) return error.UnexpectedEndOfFile;
-    return .{ .data = buf, .backing = if (heap) .heap else .arena };
-}
-
-/// The fallback allocator must support concurrent allocation. Arena-backed
-/// results borrow storage until resetAllArenas or pool teardown.
-pub fn readFilesParallel(pool: *WorkPool, allocator: A, paths: []const []const u8, mode: ReadMode) ![]MappedFile {
-    const Batch = struct {
-        paths: []const []const u8,
-        files: []MappedFile,
-        allocator: A,
-        mode: ReadMode,
-        errors: [64]?anyerror = @splat(null),
-        fn read(batch: *@This(), i: usize, wc: *WorkerCtx) void {
-            if (batch.errors[wc.worker_id] != null) return;
-            batch.files[i] = readFile(batch.paths[i], batch.mode, wc.arena, batch.allocator) catch |err| {
-                batch.errors[wc.worker_id] = err;
-                return;
-            };
-        }
-    };
-    const files = try allocator.alloc(MappedFile, paths.len);
-    @memset(files, .{ .data = "" });
-    var marks: [64]usize = undefined;
-    for (pool.slots, 0..) |*s, i| marks[i] = s.arena.used();
-    errdefer {
-        for (files) |*file| file.deinit(allocator);
-        allocator.free(files);
-        for (pool.slots, 0..) |*s, i| s.arena.offset = marks[i];
-    }
-    var batch = Batch{ .paths = paths, .files = files, .allocator = allocator, .mode = mode };
-    pool.parallelFor(paths.len, &batch, Batch.read);
-    for (batch.errors) |failure| if (failure) |err| return err;
-    return files;
+    if (len == 0) return .{ .data = "", .mapping = undefined };
+    const map = if (darwin)
+        try @import("os_fast.zig").mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0)
+    else
+        try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true, .write = false } });
+    return .{ .data = if (darwin) map else map.memory, .mapping = map };
 }
 
 test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {
@@ -456,7 +316,7 @@ test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {
         }
     };
     var batch: Batch = .{};
-    const team = try WorkPool.initWithArena(std.testing.allocator, std.testing.io, 18, 0);
+    const team = try WorkPool.init(std.testing.allocator, std.testing.io, 18);
     defer team.deinit();
     if (chase.apple_arm and team.fast_count != 0) {
         const before = CallerQos.read() orelse return error.MissingQos;

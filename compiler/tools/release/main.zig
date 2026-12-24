@@ -577,9 +577,13 @@ fn withProgram(a: A, io: Io, packages: S) ![]const S {
 
 /// Packages with a program that cannot be built yet, and why. A name goes as soon as its programs are built on the Mac.
 const waiting = [_][2]S{
+    .{ "bfind", "a pointer inside the formatting of a panic counts as state" },
+    .{ "bgit", "slices made inside derived formatting count as state" },
     .{ "fmt", "or_insert of own's BTreeMap drops a value that has to be used up" },
     .{ "gpu", "casts of pointers inside iterators count as state" },
     .{ "shell", "sorting values that have to be used up" },
+    .{ "site-gen", "free_in of own's IndexedVec drops values that have to be used up" },
+    .{ "std-convert", "the formatting of an error number in sys may panic" },
 };
 
 fn whyNot(name: S) ?S {

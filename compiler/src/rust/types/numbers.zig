@@ -18,14 +18,16 @@ pub const Span = struct {
     }
 };
 
+/// `p` is not a word: `Types.fixed` says which type it is.
 pub fn width(p: ty.Prim) u8 {
     return switch (p) {
         .u8, .i8 => 8,
         .u16, .i16 => 16,
         .u32, .i32 => 32,
-        .u64, .i64, .usize, .isize => 64,
+        .u64, .i64 => 64,
         .u128, .i128 => 128,
         .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => 0,
+        .usize, .isize => unreachable,
     };
 }
 
@@ -52,8 +54,8 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
     if (k == .arbitrary_int) return .{ .bits = k.arbitrary_int.value.bits, .signed = k.arbitrary_int.value.signed };
     if (k != .prim) return null;
     return switch (k.prim) {
-        .u8, .u16, .u32, .u64, .u128, .usize => .{ .bits = width(k.prim), .signed = false },
-        .i8, .i16, .i32, .i64, .i128, .isize => .{ .bits = width(k.prim), .signed = true },
+        .u8, .u16, .u32, .u64, .u128, .usize => .{ .bits = width(ts.fixed(k.prim)), .signed = false },
+        .i8, .i16, .i32, .i64, .i128, .isize => .{ .bits = width(ts.fixed(k.prim)), .signed = true },
         .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => null,
     };
 }

@@ -61,6 +61,10 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
                 return p.add(at, .{ .expr_become = .{ .value = try expr.rhs(p, restricted, 0) } });
             }
             if (atWith(p)) return withExpr(p);
+            if (atFail(p)) {
+                _ = p.bump();
+                return p.add(at, .{ .expr_fail = .{ .value = try expr.rhs(p, restricted, 0) } });
+            }
             if (p.word("do") and p.wordAt(1, "yeet")) {
                 _ = p.bump();
                 _ = p.bump();
@@ -76,6 +80,17 @@ pub fn atWith(p: *P) bool {
     return p.tokens.extensions and p.word("with") and switch (p.peek(1)) {
         .kw_mut, .kw_crate, .kw_super, .kw_self, .kw_Self => true,
         else => |next| next != .kw_try and next != .kw_gen and @import("tokens.zig").isIdentLike(next),
+    };
+}
+
+/// `fail e`. `fail` stays a name wherever one can stand: before a call, a field, an operator or an end.
+pub fn atFail(p: *const P) bool {
+    if (!p.word("fail") or !@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) return false;
+    return switch (p.peek(1)) {
+        .kw_Self, .kw_self, .kw_crate, .kw_super, .kw_match, .kw_if, .kw_unsafe => true,
+        // `fail .Missing` names a variant, and `fail.x` or a chain on the next line a field.
+        .dot => p.identAt(2) and p.tokens.blankAfter(p.pos),
+        else => |next| P.isLiteral(next) or (p.identAt(1) and !p.wordAt(1, "is")),
     };
 }
 
@@ -119,11 +134,8 @@ fn ifExpr(p: *P) E!t.Index {
     return p.add(at, .{ .expr_if = .{ .cond = cond, .then = then, .else_ = other } });
 }
 
-fn matchExpr(p: *P) E!t.Index {
-    const at = try p.expect(.kw_match);
-    const value = try expr.marked(p, true, 0);
-    _ = try p.expect(.l_brace);
-    const inner = try attrs.attrs(p, true);
+/// The arms up to the brace that ends them.
+fn armList(p: *P) E!t.List {
     const mark = p.mark();
     while (p.tag() != .r_brace) {
         const start = p.at();
@@ -137,7 +149,42 @@ fn matchExpr(p: *P) E!t.Index {
             return p.fail("expected comma after match arm");
     }
     _ = p.bump();
-    const node = try p.add(at, .{ .expr_match = .{ .value = value, .arms = try p.finish(mark) } });
+    return p.finish(mark);
+}
+
+/// Whether an `else` after an expression handles its errors. `let` has a block there, whose statements have no `=>`.
+pub fn handles(p: *const P) bool {
+    if (p.peek(1) != .l_brace or !@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) return false;
+    var depth: u32 = 0;
+    var i: u32 = 2;
+    while (true) : (i += 1) switch (p.peek(i)) {
+        .l_brace, .l_paren, .l_bracket, .open_none => depth += 1,
+        .r_brace, .r_paren, .r_bracket, .close_none => {
+            if (depth == 0) return false;
+            depth -= 1;
+        },
+        .fat_arrow => if (depth == 0) return true,
+        .semi => if (depth == 0) return false,
+        .eof => return false,
+        else => {},
+    };
+}
+
+/// `value else { Missing => 0 }?` from its `else` on.
+pub fn handle(p: *P, at: t.Token, value: t.Index) E!t.Index {
+    _ = try p.expect(.kw_else);
+    _ = try p.expect(.l_brace);
+    const arms = try armList(p);
+    return p.add(at, .{ .expr_handle = .{ .value = value, .arms = arms, .rest = if (p.eat(.question)) .yes else .no } });
+}
+
+fn matchExpr(p: *P) E!t.Index {
+    const at = try p.expect(.kw_match);
+    const value = try expr.marked(p, true, 0);
+    _ = try p.expect(.l_brace);
+    const inner = try attrs.attrs(p, true);
+    const arms = try armList(p);
+    const node = try p.add(at, .{ .expr_match = .{ .value = value, .arms = arms } });
     if (inner.len == 0) return node;
     return p.add(at, .{ .expr_attrs = .{ .attrs = inner, .value = node } });
 }

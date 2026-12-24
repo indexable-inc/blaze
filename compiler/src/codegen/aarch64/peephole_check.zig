@@ -50,6 +50,8 @@ const Tag = enum(u32) {
     sub,
     mul,
     shl,
+    /// The low `k` bytes with their sign above them.
+    extend,
     band,
     zero,
     zero32,
@@ -302,16 +304,16 @@ const Check = struct {
                     const t = try c.term(.{ .tag = .carry_add, .a = @min(f.b, kc), .b = @max(f.b, kc) });
                     return .{ .term = t, .is = !is };
                 }
-                if (lhs.tag == .add) {
-                    if (lhs.b != NONE and (lhs.a == f.b or lhs.b == f.b)) {
-                        const t = try c.term(.{ .tag = .carry_add, .a = lhs.a, .b = lhs.b });
-                        return .{ .term = t, .is = !is };
-                    }
-                    if (lhs.b == NONE and c.valueOf(f.b) == lhs.k) {
-                        const kc = try c.constant(lhs.k);
-                        const t = try c.term(.{ .tag = .carry_add, .a = @min(lhs.a, kc), .b = @max(lhs.a, kc) });
-                        return .{ .term = t, .is = !is };
-                    }
+                if (lhs.tag == .add and lhs.b != NONE and (lhs.a == f.b or lhs.b == f.b)) {
+                    const t = try c.term(.{ .tag = .carry_add, .a = lhs.a, .b = lhs.b });
+                    return .{ .term = t, .is = !is };
+                }
+                // Any word is some word and `k`, and it is below `k` exactly where that sum carries. How the first word was
+                // made does not matter, so a sum of several constants needs no case of its own.
+                if (c.valueOf(f.b)) |k| {
+                    const rest = try c.plus(f.a, 0 -% k);
+                    const t = try c.term(.{ .tag = .carry_add, .a = @min(rest, f.b), .b = @max(rest, f.b) });
+                    return .{ .term = t, .is = !is };
                 }
             }
         }
@@ -459,7 +461,12 @@ const Check = struct {
             .jump => s.pos = try c.target(new, x),
             .cond => {
                 const when = if (x.flags_in) try c.condition(s.r[FLAGS], w & 15) else blk: {
-                    var z = try c.isZero(try c.get(s, x.a), wide);
+                    const tested = try c.get(s, x.a);
+                    // TBZ asks what AND with the one bit leaves.
+                    var z = if (w & 0x7E000000 == 0x36000000) z: {
+                        const asked = w >> 31 << 5 | (w >> 19 & 31);
+                        break :z try c.isZero(try c.term(.{ .tag = .band, .a = tested, .k = 0x1000 | (64 - asked & 63) << 6 }), true);
+                    } else try c.isZero(tested, wide);
                     z.is = z.is == (w >> 24 & 1 == 0);
                     break :blk z;
                 };
@@ -534,6 +541,11 @@ const Check = struct {
             const last = w >> 10 & 63;
             if (last != 63 and turn == last + 1) return set(s, x.rd, try c.shifted(l, @intCast(63 - last)));
         }
+        // SBFM from bit 0: SXTB, SXTH and SXTW.
+        if (w & 0xFFFF0000 == 0x93400000) switch (w >> 10 & 63) {
+            7, 15, 31 => |last| return set(s, x.rd, try c.term(.{ .tag = .extend, .a = l, .k = (last + 1) / 8 })),
+            else => {},
+        };
         // CSEL, CSINC, CSINV and CSNEG.
         if (w & 0xBFE00800 == 0x9A800000) {
             const when = try c.condition(s.r[FLAGS], w >> 12 & 15);
@@ -569,7 +581,8 @@ const Check = struct {
             if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), v[1], x.width);
             return;
         }
-        const first = try c.load(s, at, x.width);
+        const plain = try c.load(s, at, x.width);
+        const first = if (x.signed) try c.term(.{ .tag = .extend, .a = plain, .k = x.width }) else plain;
         const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, x.width), x.width) else NONE;
         set(s, x.rd, first);
         set(s, x.rd2, second);

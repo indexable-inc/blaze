@@ -27,7 +27,7 @@ pub const Image = struct {
     alignment: u32,
     /// Ranges without a value, in order.
     undef: []const Contents.Span = &.{},
-    /// In order of offset. The eight bytes at an offset say where in the target the pointer is.
+    /// In order of offset. The word at an offset says where in the target the pointer is.
     pointers: []const Link = &.{},
     state: State = .loose,
     /// The program may write to it: a `static mut`, or one with interior mutability.
@@ -35,6 +35,8 @@ pub const Image = struct {
     is: Kind = .data,
     /// It is a static, so `writable` is known from the start, whoever points at it.
     static: bool = false,
+    /// Bytes of a pointer in it.
+    unit: u8 = 8,
     /// It is a `static mut`, so what it alone points at can be written to as well.
     mutable: bool = false,
     /// It is the text of a literal, or memory made global. Nothing may write to that, also where a static that can be written to points at it.
@@ -70,7 +72,7 @@ pub const Image = struct {
     pub const Home = struct { offset: u32, global: bool = false };
 
     fn placedAlignment(it: Image) u32 {
-        return if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
+        return if (it.pointers.len != 0) @max(it.alignment, it.unit) else it.alignment;
     }
 
     pub fn placement(it: Image) anyerror!Home {
@@ -85,8 +87,8 @@ pub const Image = struct {
         return if (it.is == .function) it.is.function else null;
     }
     pub fn word(image: Image, at: usize) !u64 {
-        if (at + 8 > image.bytes.len) return error.InvalidConstantImage;
-        return std.mem.readInt(u64, image.bytes[at..][0..8], .little);
+        if (at + image.unit > image.bytes.len) return error.InvalidConstantImage;
+        return @import("memory.zig").Memory.readWord(image.bytes[at..][0..image.unit], image.link(at) != null);
     }
     /// The pointers and gaps that start before `at`.
     fn before(list: anytype, comptime field: []const u8, at: u64) usize {
@@ -110,7 +112,7 @@ pub const Image = struct {
     pub fn pointed(image: Image, at: u64, len: u64) bool {
         if (len == 0) return false;
         const i = before(image.pointers, "offset", at +| len);
-        return i != 0 and image.pointers[i - 1].offset + @as(u64, 8) > at;
+        return i != 0 and image.pointers[i - 1].offset + @as(u64, image.unit) > at;
     }
     /// Whether all of these bytes are there, and are numbers.
     pub fn whole(image: Image, at: u64, len: u64) bool {
@@ -264,6 +266,7 @@ pub const Pool = struct {
     fn add(pool: *Pool, value: Image) !ImageId {
         const id = std.math.cast(u32, pool.images.items.len) orelse return error.TooManyConstantImages;
         try pool.images.append(pool.allocator, value);
+        pool.images.items[id].unit = pool.module.word;
         return @fromBackingInt(id);
     }
     /// One image a function, so that equal pointers stay equal.
@@ -413,7 +416,7 @@ pub const Pool = struct {
             to.* = from.pointer;
             to.at += block.at + block.offsets[from.number];
             // The writer of the image adds nothing to what is there.
-            @memset(pool.module.globals.items[to.at..][0..8], 0);
+            @memset(pool.module.globals.items[to.at..][0..pool.module.word], 0);
         }
         std.mem.sortUnstable(ssa.DataPointer, out, {}, struct {
             fn less(_: void, x: ssa.DataPointer, y: ssa.DataPointer) bool {
@@ -671,7 +674,7 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
 pub fn literalSlice(c: *lower.Context, k: g.Constant) !@import("wide.zig").Pair {
     if (try find(c.pool, k)) |value| {
         const it = c.pool.?.image(value.image);
-        return .{ .lo = try part(c, it, 0), .hi = try part(c, it, 8) };
+        return .{ .lo = try part(c, it, 0), .hi = try part(c, it, it.unit) };
     }
     const id = try target(c.pool, k);
     return .{ .lo = try address(c.pool.?, c.b, id), .hi = try c.b.constU64(try literalLength(c.ts, c.records, c.pool.?, k, id)) };
@@ -719,7 +722,7 @@ pub const Loaded = struct {
     pub fn threadAddressEval(state: *Loaded, frame: *eval.Frame, dst: eval.Slot, def: ids.Def) !void {
         const info = try threadInfo(state.pool, frame.ts, dst.t, def);
         // One evaluation is one thread.
-        try frame.mem.writePointer(dst.address, dst.by(8), try state.load(frame, info.initial));
+        try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), try state.load(frame, info.initial));
     }
 
     pub fn load(state: *Loaded, frame: *eval.Frame, id: ImageId) anyerror!memory.Pointer {
@@ -794,9 +797,9 @@ pub const Loaded = struct {
             return frame.mem.copy(dst.address, try state.load(frame, value.image), size, 1, false);
         }
         const id = try target(state.pool, k);
-        try frame.mem.writePointer(dst.address, dst.by(8), try state.load(frame, id));
+        try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), try state.load(frame, id));
         if (slices.fat(frame.ts, frame.table, k.ty)) {
-            try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, dst.by(8), try literalLength(frame.ts, frame.table, state.pool.?, k, id));
+            try frame.mem.write(try frame.mem.offset(dst.address, frame.mem.word), frame.mem.word, dst.by(frame.mem.word), try literalLength(frame.ts, frame.table, state.pool.?, k, id));
         }
     }
 };

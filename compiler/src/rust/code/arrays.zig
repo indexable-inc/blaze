@@ -146,6 +146,7 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             // The first element, copied forward over the rest. The range runs into itself, so what is loaded late must be
             // what was stored early: this is no `transferBytes`.
             try values.store(c, arr.elem, base, 0, v);
+            if (n == 1) return;
             if (n * size <= short) {
                 for (1..n) |i| try moveBytes(c, try b.add(base, try b.constU64(i * size)), base, size);
             } else try loopBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true });
@@ -428,21 +429,24 @@ pub fn offsetPointer(c: *C, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) !V {
     const elem = try element(c.ts, c.records, t);
     if (try c.operandType(lhs) != t or !counts(try c.operandType(rhs))) return error.PointerTypeMismatch;
     const size = try c.b.constU64((try values.layoutOf(c.ts, c.records, elem)).size);
-    return c.b.add(try c.operand(lhs), try c.b.mul(size, try c.operand(rhs)));
+    const int = try c.integer(rhs);
+    const to = try c.b.add(try c.operand(lhs), try c.b.mul(size, try int.extend(c.b, try c.operand(rhs))));
+    // `arith_offset` may wrap around the end of a memory of four gigabytes.
+    return if (c.ts.word() == 4) c.b.bitAnd(to, try c.b.constU64(std.math.maxInt(u32))) else to;
 }
 pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Operand, inside: bool) !void {
     const elem = try element(frame.ts, frame.table, dst.t);
     const src = try frame.pointerOperand(lhs);
     if (src.t != dst.t) return error.PointerTypeMismatch;
-    const base = try frame.mem.readPointer(src.address, src.by(8));
+    const base = try frame.mem.readPointer(src.address, src.by(frame.mem.word));
     try frame.consume(lhs, src);
     const index = try frame.operand(rhs);
     if (!counts(index.t)) return error.PointerTypeMismatch;
     const word: u64 = @truncate(index.bits);
-    const n: i128 = if (index.t == ty.Ty.prim(.isize)) @as(i64, @bitCast(word)) else word;
+    const n: i128 = if (index.t != ty.Ty.prim(.isize)) word else if (frame.mem.word == 4) @as(i32, @bitCast(@as(u32, @truncate(word)))) else @as(i64, @bitCast(word));
     const bytes = n * (try frame.shape(elem)).size;
     const to = if (inside and bytes != 0) try frame.mem.offset(base, std.math.cast(i64, bytes) orelse return error.OutOfBounds) else base.wrapping(@truncate(bytes));
-    try frame.mem.writePointer(dst.address, dst.by(8), to);
+    try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), to);
 }
 
 fn copyType(ts: ty.Types, table: ?*const places.records_api.Table, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {
@@ -465,10 +469,10 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);
-    const from = try frame.mem.readPointer(src.address, src.by(8));
+    const from = try frame.mem.readPointer(src.address, src.by(frame.mem.word));
     try frame.consume(op.from, src);
     const dst = try frame.pointerOperand(op.to);
-    const to = try frame.mem.readPointer(dst.address, dst.by(8));
+    const to = try frame.mem.readPointer(dst.address, dst.by(frame.mem.word));
     try frame.consume(op.to, dst);
     const n = try frame.operand(op.count);
     const elem = try copyType(frame.ts, frame.table, src.t, dst.t, n.t);

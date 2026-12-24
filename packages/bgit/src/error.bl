@@ -93,6 +93,8 @@ pub(crate) enum BgitError {
     UnsafeTreeEntry { tree: Oid, name: String },
     /// A blob that is checked out as a symlink but whose target bytes are not UTF-8.
     NonUtf8SymlinkTarget { path: PathBuf },
+    /// A blob that is checked out as a symlink whose target could be outside of the worktree. The object is fine.
+    SymlinkLeavesWorktree { path: PathBuf },
     MonitorLockPoisoned { lock: MonitorLock, cause: String },
     OutsideRepository { path: String, root: PathBuf, source: std::path::StripPrefixError },
     /// The OS trust store returned a certificate `blaze-tls` refuses (`index` in the store's order).
@@ -116,6 +118,7 @@ impl BgitError {
             | BgitError::NonUtf8TreeEntry { .. }
             | BgitError::UnsafeTreeEntry { .. }
             | BgitError::NonUtf8SymlinkTarget { .. }
+            | BgitError::SymlinkLeavesWorktree { .. }
             | BgitError::RootCertificate { .. }
             | BgitError::VfsDirtyStatus { .. } => io::ErrorKind::InvalidData,
             BgitError::MonitorLockPoisoned { .. } => io::ErrorKind::Other,
@@ -157,6 +160,9 @@ impl fmt::Display for BgitError {
             BgitError::NonUtf8SymlinkTarget { path } => {
                 write!(f, "bgit: symlink target for `{}` is not UTF-8", path.display())
             }
+            BgitError::SymlinkLeavesWorktree { path } => {
+                write!(f, "bgit: symlink `{}` is not written, because its target could be outside of the worktree", path.display())
+            }
             BgitError::MonitorLockPoisoned { lock, cause } => {
                 write!(f, "bgit fsmonitor: the {lock:?} lock was poisoned by a panic: {cause}")
             }
@@ -192,6 +198,7 @@ impl StdError for BgitError {
             | BgitError::NonUtf8TreeEntry { .. }
             | BgitError::UnsafeTreeEntry { .. }
             | BgitError::NonUtf8SymlinkTarget { .. }
+            | BgitError::SymlinkLeavesWorktree { .. }
             | BgitError::MonitorLockPoisoned { .. }
             | BgitError::VfsDirtyStatus { .. } => None,
         }

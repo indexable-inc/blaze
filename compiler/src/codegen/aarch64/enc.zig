@@ -2,24 +2,18 @@
 const types = @import("types.zig");
 pub const Cond = types.Cond;
 const SFI_BASE_REG = types.SFI_BASE_REG;
-const Neon = @import("../neon_kernels.zig").NeonEnc;
-pub const andByteW = Neon.andByteW;
-pub const prfm = Neon.prfm;
-pub const PLDL1STRM = Neon.PLDL1STRM;
-pub const ldrQ = Neon.ldrQ;
-pub const dup16B = Neon.dup16B;
-pub const cmeq16B = Neon.cmeq16B;
-pub const orr16B = Neon.orr16B;
-pub const umaxv16B = Neon.umaxv16B;
-pub const umovW_B0 = Neon.umovW_B0;
-pub const umovX_D1 = Neon.umovX_D1;
-pub const rbit = Neon.rbit;
+pub const andByteW = TwoRegisters(0x1200_1C00).encode;
+pub const dup16B = TwoRegisters(0x4E01_0C00).encode;
+pub const umaxv16B = TwoRegisters(0x6E30_A800).encode;
+pub const umovW_B0 = TwoRegisters(0x0E01_3C00).encode;
+pub const umovX_D1 = TwoRegisters(0x4E18_3C00).encode;
+pub const rbit = TwoRegisters(0xDAC0_0000).encode;
 pub inline fn rbitW(rd: u5, rn: u5) u32 {
     return rbit(rd, rn) & 0x7FFF_FFFF;
 }
 pub const rev = TwoRegisters(0xDAC0_0C00).encode;
 pub const revW = TwoRegisters(0x5AC0_0800).encode;
-pub const clz = Neon.clz;
+pub const clz = TwoRegisters(0xDAC0_1000).encode;
 pub inline fn clzW(rd: u5, rn: u5) u32 {
     return clz(rd, rn) & 0x7FFF_FFFF;
 }
@@ -532,8 +526,13 @@ pub const BitRange = struct {
     }
 };
 
+/// A range whose first bit comes after its last one means the field that starts at bit 0, moved up over zeros.
 pub inline fn ubfx(rd: u5, rn: u5, range: BitRange) u32 {
     return 0xD340_0000 | (@as(u32, range.first) << 16) | (@as(u32, range.last) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn sbfx(rd: u5, rn: u5, range: BitRange) u32 {
+    return ubfx(rd, rn, range) & ~@as(u32, 1 << 30);
 }
 
 pub const LogicalImm64 = struct {
@@ -550,6 +549,40 @@ pub const LogicalImm64 = struct {
         return (@as(u32, self.n) << 22) | (@as(u32, self.immr) << 16) | (@as(u32, self.imms) << 10);
     }
 };
+
+/// The low `size` bytes of `value` in every lane of that size, if one MOVI or MVNI makes them: the same byte everywhere,
+/// bytes that are 0 or 255, or one byte of a half or whole word with zeros, or with ones, around it.
+pub fn moviSplat(rd: u5, value: u64, size: u7) ?u32 {
+    const all: u64 = switch (size) {
+        1 => (value & 0xff) * 0x0101_0101_0101_0101,
+        2 => (value & 0xffff) * 0x0001_0001_0001_0001,
+        4 => (value & 0xffff_ffff) * 0x0000_0001_0000_0001,
+        else => value,
+    };
+    const word = struct {
+        fn of(inverted: u1, cmode: u4, byte: u8, to: u5) u32 {
+            return 0x4f00_0400 | @as(u32, inverted) << 29 | @as(u32, byte >> 5) << 16 | @as(u32, cmode) << 12 | @as(u32, byte & 31) << 5 | to;
+        }
+    }.of;
+    const low: u8 = @truncate(all);
+    if (all == @as(u64, low) * 0x0101_0101_0101_0101) return word(0, 0xe, low, rd);
+    var mask: u8 = 0;
+    for (0..8) |i| switch (@as(u8, @truncate(all >> @intCast(8 * i)))) {
+        0 => {},
+        0xff => mask |= @as(u8, 1) << @intCast(i),
+        else => break,
+    } else return word(1, 0xe, mask, rd);
+    for ([_]u64{ all, ~all }, 0..) |x, inverted| {
+        const whole: u32 = @truncate(x);
+        if (x >> 32 != whole) return null;
+        for (0..4) |i| if (whole & ~(@as(u32, 0xff) << @intCast(8 * i)) == 0)
+            return word(@intCast(inverted), @intCast(2 * i), @truncate(whole >> @intCast(8 * i)), rd);
+        const lane: u16 = @truncate(x);
+        if (whole >> 16 == lane) for (0..2) |i| if (lane & ~(@as(u16, 0xff) << @intCast(8 * i)) == 0)
+            return word(@intCast(inverted), @intCast(8 + 2 * i), @truncate(lane >> @intCast(8 * i)), rd);
+    }
+    return null;
+}
 
 pub fn encodeLogicalImm64(val: u64) ?LogicalImm64 {
     const std = @import("std");
@@ -594,6 +627,19 @@ pub inline fn andRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u3
 
 pub inline fn eorRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u32 {
     return eorReg(rd, rn, rm) | (@as(u32, @backingInt(how)) << 22) | (@as(u32, amount) << 10);
+}
+
+/// AND, ORR and EOR with the inverse of the second register.
+pub inline fn bicReg(rd: u5, rn: u5, rm: u5) u32 {
+    return andReg(rd, rn, rm) | 1 << 21;
+}
+
+pub inline fn ornReg(rd: u5, rn: u5, rm: u5) u32 {
+    return orrReg(rd, rn, rm) | 1 << 21;
+}
+
+pub inline fn eonReg(rd: u5, rn: u5, rm: u5) u32 {
+    return eorReg(rd, rn, rm) | 1 << 21;
 }
 
 pub inline fn andImm(rd: u5, rn: u5, imm: LogicalImm64) u32 {
@@ -681,8 +727,27 @@ pub inline fn strbReg(rt: u5, rn: u5, rm: u5) u32 {
     return 0x3820_0000 | indexed(rt, rn, rm, false);
 }
 
-pub const strQ = Neon.strQ;
-pub const eor16B = Neon.eor16B;
+pub const PLDL1STRM: u5 = 0b00001;
+/// The offset counts 8 bytes.
+pub fn prfm(op: u5, rn: u5, offset: u12) u32 {
+    return 0xF980_0000 | (@as(u32, offset) << 10) | (@as(u32, rn) << 5) | op;
+}
+/// The offset counts 16 bytes.
+pub fn ldrQ(d: u5, n: u5, offset: u12) u32 {
+    return 0x3DC0_0000 | (@as(u32, offset) << 10) | (@as(u32, n) << 5) | d;
+}
+pub fn strQ(d: u5, n: u5, offset: u12) u32 {
+    return 0x3D80_0000 | (@as(u32, offset) << 10) | (@as(u32, n) << 5) | d;
+}
+pub fn cmeq16B(d: u5, n: u5, m: u5) u32 {
+    return neonBinary(0x6E20_8C00, d, n, m);
+}
+pub fn orr16B(d: u5, n: u5, m: u5) u32 {
+    return neonBinary(0x4EA0_1C00, d, n, m);
+}
+pub fn eor16B(d: u5, n: u5, m: u5) u32 {
+    return neonBinary(0x6E20_1C00, d, n, m);
+}
 
 pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
     const Fields = packed struct(u32) { rd: u5, rn: u5, low: u6, rm: u5, high: u11 };
@@ -696,6 +761,12 @@ pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
 /// UMOV Wd, V0.H[0] after UADDLV H0, Vn.16B.
 pub inline fn umovHalf(rd: u5) u32 {
     return 0x0e023c00 | @as(u32, rd);
+}
+
+test "aarch64 prefetch and byte mask instruction words" {
+    const equal = @import("std").testing.expectEqual;
+    for ([_]u12{ 0, 32, 48, 64 }, [_]u32{ 0xf9800061, 0xf9808061, 0xf980c061, 0xf9810061 }) |offset, word| try equal(word, prfm(PLDL1STRM, 3, offset));
+    try equal(0x12001c42, andByteW(2, 2));
 }
 
 test "aarch64 multiply and conditional negate instruction words" {

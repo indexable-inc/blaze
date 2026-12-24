@@ -450,7 +450,7 @@ const Builder = struct {
         const value = b.queue.pool.items.get(item_key).?;
         if (value.t != try b.reference(T.prim(.str))) return b.r.fail("TEXT must be &str");
         const image = b.queue.pool.image(value.image);
-        const len = try image.word(8);
+        const len = try image.word(image.unit);
         if (len == 0) return "";
         const data = b.queue.pool.image(image.link(0) orelse return b.r.fail("missing TEXT data"));
         const start = try image.word(0);

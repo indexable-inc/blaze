@@ -77,6 +77,12 @@ pub const Parser = struct {
     message: []const u8 = undefined,
     current: Tag = .eof,
     depth: u32 = 0,
+    /// Whether the next `|` may belong to what is around the type, as the closing bar of a closure's parameters does.
+    bar: bool = false,
+    /// Whether `before(..)` can stand here: in an `ensures`, and not in another `before(..)`.
+    /// The next type is that of a parameter or an answer, where a range is a condition.
+    bound: bool = false,
+    entry: enum { no, yes, inside } = .no,
     // null outside an argument, true once its own row has been read.
     row: ?bool = null,
 

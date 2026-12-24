@@ -47,7 +47,7 @@ pub const Spec = struct {
         if (elem == ty.Ty.bool or elem == ty.Ty.prim(.char)) return error.GapAtomicType;
         if (places.pointer(ts, elem)) {
             try places.thinWith(ts, elem, table);
-            return .{ .bits = 64 };
+            return .{ .bits = ts.word() * 8 };
         }
         if (@import("soft.zig").within(ts, table, elem)) return error.GapAtomicType;
         const int = try lower.Integer.any(ts, elem);
@@ -197,7 +197,7 @@ pub fn evaluate(f: *eval.Frame, s: Spec, dest: eval.Slot, args: []const g.Operan
     if (places.pointer(f.ts, elem)) return error.GapAtomicPointer;
     const t = try s.integer(f.ts, f.table, elem, dest.t);
     const bytes = t.bits / 8;
-    const address = try f.mem.readPointer(src.address, src.by(8));
+    const address = try f.mem.readPointer(src.address, src.by(f.mem.word));
     try f.consume(args[0], src);
     var values: [2]u128 = .{ 0, 0 };
     for (args[1..], 0..) |arg, i| {

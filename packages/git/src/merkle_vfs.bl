@@ -179,23 +179,7 @@ fn verify_child<'a>(store: &impl DualObjectStore<'a>, entry: B3TreeEntry<'_>) ->
     Err(missing_object())
 }
 
-fn check_link<'a>(
-    store: &impl DualObjectStore<'a>,
-    id: B3Id,
-    parent_depth: usize,
-) -> Result<(), VfsError> using alloc: Alloc<'a> {
-    if store.blob_len_b3(&id).ok_or_else(missing_object)? > crate::offset(crate::MAX_PATH_BYTES) {
-        return Err(VfsError::NameTooLong);
-    }
-    let mut target = Scratch::new();
-    read_blob_into(store, &id, &mut target)?;
-    if !crate::valid_symlink_target(&target, parent_depth) {
-        return Err(VfsError::Inval);
-    }
-    Ok(())
-}
-
-// A move can change both the available path length and how far a link may climb.
+// A move can change the available path length.
 fn check_destination<'a>(
     store: &impl DualObjectStore<'a>,
     tree: B3Id,
@@ -218,8 +202,6 @@ fn check_destination<'a>(
         verify_child(store, e)?;
         if e.is_dir() {
             check_destination(store, e.child_b3, depth + 1, len, remaining)?;
-        } else if e.mode == 0o120000 {
-            check_link(store, e.child_b3, depth)?;
         }
     }
     Ok(())
@@ -384,9 +366,6 @@ impl MerkleVfs {
                     return Ok(None);
                 };
                 verify_child(store, entry)?;
-                if entry.mode == 0o120000 {
-                    (with alloc = alloc { check_link(store, entry.child_b3, i) })?;
-                }
                 (entry.mode, entry.child_b3, entry.child_sha1, entry.is_dir())
             };
             let (mode, b3, sha1, is_dir) = found;
@@ -495,9 +474,6 @@ impl MerkleVfs {
                 return Err(VfsError::NameTooLong);
             }
             verify_child(store, e)?;
-            if e.mode == 0o120000 {
-                check_link(store, e.child_b3, depth)?;
-            }
             let name_str = crate::vfs::component_str(e.name)?;
             let (size, sub_files, sub_bytes) = if e.is_dir() {
                 if e.child_b3 == empty_tree_b3() {
@@ -555,7 +531,6 @@ impl MerkleVfs {
         let (name, parents) = parts.split_last().ok_or(VfsError::IsDir)?;
         if !matches!(mode, 0o100644 | 0o100755 | 0o120000)
             || !crate::git_name_allows_kind(name.as_bytes(), mode != 0o120000)
-            || (mode == 0o120000 && !crate::valid_symlink_target(bytes, parents.len()))
         {
             return Err(VfsError::Inval);
         }
@@ -674,8 +649,6 @@ impl MerkleVfs {
             (with alloc = alloc {
                 check_destination(store, found.b3, dst_parts.len(), dst.len(), &mut remaining)
             })?;
-        } else if found.mode == 0o120000 {
-            (with alloc = alloc { check_link(store, found.b3, dst_parts.len() - 1) })?;
         }
         let after_rm = MerkleVfs::remove_path(store, root, src, true, alloc)?;
         insert_rec_planted(store, after_rm.b3, &dst_parts, leaf, true, alloc, NoPlant)
@@ -1329,9 +1302,6 @@ fn prune_empty_rec<'a>(
         if depth >= MAX_VFS_DEPTH || len > crate::MAX_PATH_BYTES {
             return Err(VfsError::NameTooLong);
         }
-        if e.mode == 0o120000 {
-            (with alloc = alloc { check_link(store, e.child_b3, usize::from(depth)) })?;
-        }
         if e.is_dir() {
             match prune_empty_rec(store, e.child_b3, depth + 1, len, remaining, alloc)? {
                 None => {
@@ -1576,9 +1546,6 @@ fn merge_trees_rec<'a>(
         }
         let mut sides = [None; 3];
         while let Some((side, entry)) = pending.next_if(|(_, e)| e.name.as_slice() == name_sl) {
-            if entry.mode == 0o120000 {
-                check_link(store, entry.child_b3, usize::from(depth))?;
-            }
             *sides.get_mut(side).ok_or(VfsError::Inval)? = Some(entry);
         }
         let [be, oe, te] = sides;

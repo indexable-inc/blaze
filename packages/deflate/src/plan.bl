@@ -1,0 +1,557 @@
+//! Which bytes to send as literals and which as matches: each part of [`PART`] bytes is linked to the bytes before
+//! it, then planned backwards.
+//!
+//! **Links.** A table remembers where each key of three, four or five bytes was last seen, longer keys for longer
+//! inputs. A position gets one link: to the last place of its key, if three bytes or more agree there. Nothing is
+//! searched further, so a position costs the same whatever the input. In a part after others without any link only
+//! every second position is looked at, then every fourth, up to every [`MOST_STRIDE`]th: what cannot be made
+//! smaller is passed over quickly, and the first link found makes the rest of the part dense again. A part without
+//! any link whose bytes also look random ([`looks_random`]) is not even counted: it is sent as it is.
+//!
+//! **Plan.** From the part's last byte to its first, the cheapest way to send the rest is known, so that of one byte
+//! more is the cheaper of a literal and a match. A match that serves one position is a byte longer at the position
+//! before it if one more byte agrees. That finds what the links do not say, with one comparison a byte. A match one
+//! byte shorter is tried too, as a better one may begin at its last byte. The prices are of the codes that the symbols
+//! sent lately would get, in sixteenths of a bit ([`Prices`]).
+
+#![blaze::limit(io)]
+
+use core::hint::select_unpredictable;
+
+use blaze_int::Int;
+use blaze_own::{AllocFailure, cap};
+
+use crate::{
+    simd::match_len,
+    tables::{DIST_EXTRA, DIST_SYMBOLS, LEN_CODE, LEN_EXTRA, LIT_SYMBOLS, MAX_MATCH, MIN_MATCH, WINDOW, dist_code},
+};
+
+/// The bytes linked and planned at a time. No match goes from one part into the next.
+pub(crate) const PART: usize = 1 << 12;
+/// What a position is linked by, so what a part's last one reads of the input after it.
+pub(crate) const KEY: usize = 16;
+
+/// A match as one number, larger if better: `length << 16 | 0x10000 - distance`, so the longer wins, then the nearer.
+/// Below [`BYTE`] a step is not a match but a run of that many literals.
+pub(crate) type Step = u32;
+/// One byte of a match's length.
+pub(crate) const BYTE: Step = 1 << 16;
+/// No match, said so that it is true and can be carried: no byte agrees with those at distance one.
+const NONE: Step = 0xffff;
+/// The shortest match there is.
+const SHORTEST: u32 = 3;
+/// The length that a link tells at most: more has to be compared.
+const TOLD: Step = 16 * BYTE;
+
+/// A stream of so few bytes is planned for the fixed code, as it will not pay for saying its own.
+const FIXED: usize = 512;
+const HASH_BITS: u32 = 16;
+const MOST_STRIDE: usize = 32;
+
+/// The step of a match.
+#[inline(always)]
+fn matched(length: usize, like: Step) -> Step {
+    length.truncate_to::<u32>() << 16 | (like & 0xffff)
+}
+
+/// The length of a match's step.
+#[inline(always)]
+pub(crate) fn length(step: Step) -> usize {
+    (step >> 16).widen_to::<usize>()
+}
+
+/// Its distance less one.
+#[inline(always)]
+pub(crate) fn less_one(step: Step) -> usize {
+    (!step & 0xffff).widen_to::<usize>()
+}
+
+/// The slot of a distance less one: those of up to 256 have their own, the others one for each 128.
+#[inline(always)]
+pub(crate) fn distance_slot(less_one: usize) -> usize {
+    select_unpredictable(less_one < 256, less_one, 256 + (less_one >> 7))
+}
+
+/// How often each symbol was sent.
+#[derive(Clone, Copy)]
+pub(crate) struct Counts {
+    pub(crate) literals: [u32; LIT_SYMBOLS],
+    pub(crate) distances: [u32; DIST_SYMBOLS],
+}
+
+impl Counts {
+    pub(crate) const NONE: Counts = Counts { literals: [0; LIT_SYMBOLS], distances: [0; DIST_SYMBOLS] };
+
+    pub(crate) fn add(&mut self, more: &Counts) {
+        for (sum, more) in self.literals.iter_mut().zip(&more.literals) {
+            *sum += more;
+        }
+        for (sum, more) in self.distances.iter_mut().zip(&more.distances) {
+            *sum += more;
+        }
+    }
+
+    /// How many literals and matches they are.
+    pub(crate) fn symbols(&self) -> usize {
+        self.literals.iter().sum::<u32>().widen_to::<usize>()
+    }
+
+    /// What a block of these costs about, without the extra bits, in 256ths of a bit.
+    pub(crate) fn cost(&self) -> u32 {
+        // What saying a code takes: its fixed fields, and a length for each symbol in use.
+        const HEAD: u32 = 60 * 256;
+        const LENGTH: u32 = 36 * 256 / 10;
+        let of = |counts: &[u32]| {
+            let (mut total, mut own, mut used) = (0, 0, 0);
+            for &count in counts {
+                total += count;
+                own += count * log(count);
+                used += u32::from(count != 0);
+            }
+            (total * log(total)).saturating_sub(own) + LENGTH * used
+        };
+        HEAD + of(&self.literals) + of(&self.distances)
+    }
+
+    #[inline]
+    fn run(&mut self, bytes: &[u8]) {
+        let mut one = |byte: u8| {
+            if let Some(count) = self.literals.get_mut(usize::from(byte)) {
+                *count = count.wrapping_add(1);
+            }
+        };
+        let (eights, rest) = bytes.as_chunks::<8>();
+        for eight in eights {
+            let [a, b, c, d, e, f, g, h] = *eight;
+            one(a);
+            one(b);
+            one(c);
+            one(d);
+            one(e);
+            one(f);
+            one(g);
+            one(h);
+        }
+        for &byte in rest {
+            one(byte);
+        }
+    }
+
+    #[inline(always)]
+    fn matched(&mut self, step: Step) {
+        let length = LEN_CODE.get(length(step) - MIN_MATCH).copied().unwrap_or_default();
+        let distance = DIST_SLOT_CODE.get(distance_slot(less_one(step))).copied().unwrap_or_default();
+        if let Some(count) = self.literals.get_mut(257 + usize::from(length)) {
+            *count += 1;
+        }
+        if let Some(count) = self.distances.get_mut(usize::from(distance)) {
+            *count += 1;
+        }
+    }
+}
+
+/// The code of each [`distance_slot`].
+pub(crate) const DIST_SLOT_CODE: [u8; 512] = {
+    let mut table = [0; 512];
+    let mut rest: &mut [u8] = &mut table;
+    let mut slot = 0;
+    while let [code, after @ ..] = rest {
+        let distance = if slot < 256 { slot + 1 } else { ((slot - 256) << 7) + 1 };
+        [*code, ..] = dist_code(distance).to_le_bytes();
+        rest = after;
+        slot += 1;
+    }
+    table
+};
+
+/// The logarithm of `1 + (slot + 1/2) / 256` to base two, in 256ths.
+const FRACTIONS: [u16; 256] = {
+    let mut table = [0; 256];
+    let mut rest: &mut [u16] = &mut table;
+    let mut slot = 0u64;
+    while let [fraction, after @ ..] = rest {
+        // With 30 bits after the point: each squaring doubles the logarithm, whose next bit is whether that is 2 or more.
+        let (mut power, mut bits, mut turn) = ((513 + 2 * slot) << 21, 0, 0);
+        while turn < 9 {
+            power = (power * power) >> 30;
+            let over = power >> 31;
+            power >>= over;
+            bits = bits << 1 | over;
+            turn += 1;
+        }
+        let [low, high, ..] = ((bits + 1) >> 1).to_le_bytes();
+        *fraction = u16::from_le_bytes([low, high]);
+        rest = after;
+        slot += 1;
+    }
+    table
+};
+
+/// The logarithm of `x`, or of 1 for 0, to base two in 256ths.
+#[inline(always)]
+fn log(x: u32) -> u32 {
+    let zeros = u64::from(x | 1).leading_zeros() - 32;
+    let slot = ((x << (zeros & 31)) >> 23) & 0xff;
+    ((31 - zeros) << 8) + u32::from(FRACTIONS.get(slot.widen_to::<usize>()).copied().unwrap_or_default())
+}
+
+/// Whether a sample of a whole part says that its bytes take 7.8 bits each or more.
+fn looks_random(part: &[u8]) -> bool {
+    // Every fourth 64 bytes of 4096.
+    const SAMPLE: u32 = 1024;
+    if part.len() < PART {
+        return false;
+    }
+    let mut counts = Counts::NONE;
+    for four in part.as_chunks::<256>().0 {
+        if let Some(some) = four.first_chunk::<64>() {
+            counts.run(some);
+        }
+    }
+    // The chance that two of the sample's bytes are the same is this sum less the sample, over the sample squared.
+    // Its logarithm is never more than the entropy in bits, so bytes that a code makes shorter have a larger sum.
+    let same = counts.literals.iter().fold(0u32, |sum, &count| sum.wrapping_add(count.wrapping_mul(count)));
+    same - SAMPLE < SAMPLE * SAMPLE / 223
+}
+
+/// Above any part's cost.
+const NEVER: u32 = 1 << 28;
+
+/// What sending each symbol costs with its extra bits, in sixteenths of a bit.
+struct Prices {
+    literals: [u16; 256],
+    /// By length: that of less than three is above any part's cost.
+    lengths: [u32; MAX_MATCH + 1],
+    /// By [`distance_slot`].
+    distances: [u16; 512],
+}
+
+impl Prices {
+    /// Those of a code made for `counts`.
+    fn set(&mut self, counts: &Counts) {
+        let of = |total: u32, count: u32| {
+            // A code has one bit or more, and fifteen or fewer.
+            ((total - log(8 * count + 3).min(total)) >> 4).clamp(16, 15 * 16).truncate_to::<u16>()
+        };
+        let all = |counts: &[u32]| log(8 * counts.iter().sum::<u32>() + 8);
+        let total = all(&counts.literals);
+        let (literals, rest) = counts.literals.split_at(256);
+        for (price, &count) in self.literals.iter_mut().zip(literals) {
+            *price = of(total, count);
+        }
+        let mut codes = [0u32; 29];
+        for ((price, &count), extra) in codes.iter_mut().zip(rest.iter().skip(1)).zip(LEN_EXTRA) {
+            *price = u32::from(of(total, count)) + 16 * u32::from(extra);
+        }
+        for (price, &code) in self.lengths.iter_mut().skip(MIN_MATCH).zip(&LEN_CODE) {
+            *price = codes.get(usize::from(code)).copied().unwrap_or_default();
+        }
+        let total = all(&counts.distances);
+        let mut codes = [0u16; DIST_SYMBOLS];
+        for ((price, &count), extra) in codes.iter_mut().zip(&counts.distances).zip(DIST_EXTRA) {
+            *price = of(total, count) + 16 * u16::from(extra);
+        }
+        for (price, &code) in self.distances.iter_mut().zip(&DIST_SLOT_CODE) {
+            *price = codes.get(usize::from(code)).copied().unwrap_or_default();
+        }
+    }
+}
+
+/// What the parts leave for the next one: see the module.
+pub(crate) struct Planner {
+    /// Where each key was last, by the low 16 bits of its place in the stream. A place that is too old, or was
+    /// never written, is found out by comparing the bytes.
+    heads: cap::Vec<u16>,
+    /// What to shift eight bytes by to keep a key's, and its product by for its place in the table.
+    key_shift: u32,
+    shift: u32,
+    /// Each position's link: a match of as many of its first bytes as agree, or [`NONE`].
+    links: cap::Vec<Step>,
+    /// The best step at each position.
+    steps: cap::Vec<Step>,
+    /// What it costs to send the part from each position on.
+    costs: cap::Vec<u32>,
+    /// Parts without a link, up to the last.
+    quiet: u32,
+    prices: Prices,
+    /// Counts of the parts before, each part's worth three quarters of the next one's.
+    lately: Counts,
+}
+
+impl Planner {
+    pub(crate) const EMPTY: Planner = Planner {
+        heads: cap::Vec::new(),
+        key_shift: 0,
+        shift: 0,
+        links: cap::Vec::new(),
+        steps: cap::Vec::new(),
+        costs: cap::Vec::new(),
+        quiet: 0,
+        prices: Prices { literals: [0; 256], lengths: [NEVER; MAX_MATCH + 1], distances: [0; 512] },
+        lately: Counts::NONE,
+    };
+
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.heads.is_empty()
+    }
+
+    /// Makes the tables, for a stream that begins with `data` and has `whole` bytes if its length is known.
+    pub(crate) fn prepare(&mut self, data: &[u8], whole: Option<usize>) -> Result<(), AllocFailure>
+    using alloc: blaze_own::Alloc<'_>
+    {
+        let most = whole.unwrap_or(usize::MAX);
+        let mut bits = 9;
+        while bits < HASH_BITS && most >> bits != 0 {
+            bits += 1;
+        }
+        let part = most.min(PART);
+        self.shift = 64 - bits;
+        let key = match most {
+            0..=0x800 => 3,
+            0x801..=0x4000 => 4,
+            _ => 5,
+        };
+        self.key_shift = 64 - 8 * key;
+        self.links.try_reserve(part)?;
+        self.links.resize(part, 0);
+        self.steps.try_reserve(part)?;
+        self.steps.resize(part, 0);
+        self.costs.try_reserve(part + 1)?;
+        self.costs.resize(part + 1, 0);
+        self.heads.try_reserve(1 << bits)?;
+        self.heads.resize(1 << bits, 0);
+        if most <= FIXED {
+            for (symbol, count) in self.lately.literals.iter_mut().enumerate() {
+                *count = match symbol {
+                    0..144 => 32,
+                    144..256 => 16,
+                    _ => 64,
+                };
+            }
+            self.lately.distances = [1; DIST_SYMBOLS];
+        } else {
+            // Before anything was sent: the literals as the input has them, half of all symbols, and few long matches.
+            let sample = data.get(..PART).unwrap_or(data);
+            self.lately.run(sample);
+            let scale = sample.len().widen_to::<u64>().max(1);
+            for (symbol, count) in self.lately.literals.iter_mut().enumerate() {
+                *count = match symbol {
+                    0..256 => (u64::from(*count) * 600 / scale).truncate_to::<u32>() + 1,
+                    256 => 0,
+                    257..265 => 60,
+                    _ => 10,
+                };
+            }
+            for (code, count) in (2u32..).zip(&mut self.lately.distances) {
+                *count = code;
+            }
+        }
+        self.prices.set(&self.lately);
+        Ok(())
+    }
+
+    #[blaze::consumes]
+    pub(crate) fn free(self)
+    using alloc: blaze_own::Alloc<'_>
+    {
+        let Planner { heads, links, steps, costs, .. } = self;
+        heads.free();
+        links.free();
+        steps.free();
+        costs.free();
+    }
+
+    /// Plans the part `data[from..to]`, `base` being the stream's place of `data[0]`: hands each step in turn to
+    /// `send` and gives the counts of its symbols. None, with nothing sent, if no code would make the part shorter.
+    pub(crate) fn part(
+        &mut self,
+        data: &[u8],
+        from: usize,
+        to: usize,
+        base: u64,
+        greedy: bool,
+        mut send: impl FnMut(Step) -> Result<(), AllocFailure>,
+    ) -> Result<Option<Counts>, AllocFailure> {
+        let mut counts = Counts::NONE;
+        let part = data.get(from..to).unwrap_or_default();
+        if !self.link(data, from, to, base) {
+            self.quiet = self.quiet.saturating_add(1);
+            if looks_random(part) {
+                return Ok(None);
+            }
+            counts.run(part);
+            send(part.len().saturate::<u32>())?;
+            return Ok(Some(counts));
+        }
+        self.quiet = 0;
+        if greedy {
+            self.take_each(data, from, part.len());
+        } else {
+            self.plan(data, from, part);
+        }
+        let mut at = 0;
+        while let Some(&step) = self.steps.get(at) && at < part.len() {
+            send(step)?;
+            if step < BYTE {
+                let end = at + step.widen_to::<usize>();
+                counts.run(part.get(at..end).unwrap_or_default());
+                at = end;
+            } else {
+                counts.matched(step);
+                at += length(step);
+            }
+        }
+        if !greedy {
+            for (sum, &count) in self.lately.literals.iter_mut().zip(&counts.literals) {
+                *sum = *sum * 3 / 4 + count;
+            }
+            for (sum, &count) in self.lately.distances.iter_mut().zip(&counts.distances) {
+                *sum = *sum * 3 / 4 + count;
+            }
+            self.prices.set(&self.lately);
+        }
+        Ok(Some(counts))
+    }
+
+    /// Links the part's positions, and says whether any has a link. If none has, the links are not written.
+    #[inline(never)]
+    fn link(&mut self, data: &[u8], from: usize, to: usize, base: u64) -> bool {
+        let (heads, key_shift, shift) = (self.heads.as_mut_slice(), self.key_shift, self.shift);
+        let place = base.wrapping_add(from.widen_to::<u64>()).truncate_to::<u16>();
+        // The link of the position `at` places into the part, which is its key's last place from now on.
+        let mut look = |at: usize, key: &[u8; KEY]| -> Step {
+            let bytes = u128::from_le_bytes(*key);
+            let (low, high) = (bytes.truncate_to::<u64>(), (bytes >> 64).truncate_to::<u64>());
+            let slot = (low << key_shift).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift;
+            let Some(head) = heads.get_mut(slot.saturate::<usize>()) else { return NONE };
+            let here = place.wrapping_add(at.truncate_to::<u16>());
+            let near = head.wrapping_sub(here);
+            *head = here;
+            let there = (from + at + usize::from(near)).wrapping_sub(1 << 16);
+            let Some(there) = data.get(there..).and_then(|rest| rest.first_chunk::<KEY>()) else { return NONE };
+            let there = u128::from_le_bytes(*there);
+            let (low, high) = (low ^ there.truncate_to::<u64>(), high ^ (there >> 64).truncate_to::<u64>());
+            let agree = select_unpredictable(low == 0, 64 + high.trailing_zeros(), low.trailing_zeros()) / 8;
+            let agree = agree.min((to - from - at).truncate_to::<u32>());
+            // The farthest that a match may reach back is half of what 16 bits tell apart.
+            select_unpredictable((usize::from(near) >= WINDOW) & (agree >= SHORTEST), agree << 16 | u32::from(near), NONE)
+        };
+        let rest = data.get(from..).unwrap_or_default();
+        // The bytes at a position, with zeros after the input's end. A match ends with its part, so it has none of them.
+        let key = |at: usize| match rest.get(at..).and_then(|rest| rest.first_chunk::<KEY>()) {
+            Some(key) => *key,
+            None => {
+                let mut key = [0; KEY];
+                for (to, &byte) in key.iter_mut().zip(rest.get(at..).unwrap_or_default()) {
+                    *to = byte;
+                }
+                key
+            }
+        };
+        let stride = (1usize << self.quiet.min(MOST_STRIDE.trailing_zeros())).min(MOST_STRIDE);
+        let mut at = 0;
+        let mut found = NONE;
+        while at < to - from {
+            found = look(at, &key(at));
+            if found != NONE {
+                break;
+            }
+            at += stride;
+        }
+        if found == NONE {
+            return false;
+        }
+        let Some((before, links)) = self.links.get_mut(..to - from).and_then(|links| links.split_at_mut_checked(at)) else { return false };
+        before.fill(NONE);
+        for (at, link) in (at..).zip(links) {
+            *link = if found != NONE { found } else { look(at, &key(at)) };
+            found = NONE;
+        }
+        true
+    }
+
+    /// Writes the steps of the cheapest way to send `part`, which is at `from` in `data`.
+    #[inline(never)]
+    fn plan(&mut self, data: &[u8], from: usize, part: &[u8]) {
+        let prices = &self.prices;
+        let costs = self.costs.as_mut_slice();
+        if let Some(end) = costs.get_mut(part.len()) {
+            *end = 0;
+        }
+        // The rest's cost, and the literals that it begins with.
+        let (mut rest, mut run) = (0u32, 0u32);
+        // The longest match known for the byte after this one, then for this one.
+        let mut best = NONE;
+        let links = self.links.get(..part.len()).unwrap_or_default();
+        let steps = self.steps.get_mut(..part.len()).unwrap_or_default();
+        for (((at, &byte), &link), step) in part.iter().enumerate().zip(links).zip(steps).rev() {
+            let there = (from + at).wrapping_sub(1 << 16).wrapping_add((best & 0xffff).widen_to::<usize>());
+            let before = data.get(there).copied().unwrap_or(!byte);
+            best = select_unpredictable(before == byte, best.wrapping_add(BYTE), NONE);
+            if link >= TOLD && less_one(link) != less_one(best) {
+                best = best.max(longer(data, from + at, link, part.len() - at));
+            }
+            best = best.max(link);
+            // A way to go on, after its cost: the least is the cheapest.
+            let way = |cost: u32, step: Step| u64::from(cost) << 32 | u64::from(step);
+            let after = |step: Step| {
+                let length = length(step);
+                // What is too short to send need not wait for the costs that were written last.
+                let after = costs.get(at.wrapping_add(length.max(MIN_MATCH))).copied().unwrap_or_default();
+                way(after.wrapping_add(prices.lengths.get(length).copied().unwrap_or(NEVER)), step)
+            };
+            let distance = |step: Step| {
+                u64::from(prices.distances.get(distance_slot(less_one(step))).copied().unwrap_or_default()) << 32
+            };
+            let whole = matched(length(best).min(MAX_MATCH), best);
+            let literal = u32::from(prices.literals.get(usize::from(byte)).copied().unwrap_or_default());
+            let least = way(rest.wrapping_add(literal), run.wrapping_add(1))
+                .min(after(whole).min(after(whole.saturating_sub(BYTE))).wrapping_add(distance(whole)))
+                .min(after(link).wrapping_add(distance(link)));
+            let cheapest = least.truncate_to::<u32>();
+            *step = cheapest;
+            rest = (least >> 32).truncate_to::<u32>();
+            run = select_unpredictable(cheapest < BYTE, cheapest, 0);
+            if let Some(cost) = costs.get_mut(at) {
+                *cost = rest;
+            }
+        }
+    }
+
+    /// Writes the steps that take each link met on the way, but one if the next two positions have none that reaches
+    /// further.
+    #[inline(never)]
+    fn take_each(&mut self, data: &[u8], from: usize, len: usize) {
+        let mut at = 0;
+        // Where the literals before `at` begin.
+        let mut run = 0;
+        while at < len {
+            let link = self.links.get(at).copied().unwrap_or(NONE);
+            let next = self.links.get(at + 1).copied().unwrap_or(NONE);
+            let after = self.links.get(at + 2).copied().unwrap_or(NONE);
+            let free = link == NONE || at + 2 < len && link < TOLD && (next >= link + BYTE || after >= link + 2 * BYTE);
+            if free {
+                at += 1;
+                continue;
+            }
+            if run != at && let Some(step) = self.steps.get_mut(run) {
+                *step = (at - run).saturate::<u32>();
+            }
+            let taken = if link < TOLD { link } else { longer(data, from + at, link, len - at) };
+            if let Some(step) = self.steps.get_mut(at) {
+                *step = taken;
+            }
+            at += length(taken);
+            run = at;
+        }
+        if run != len && let Some(step) = self.steps.get_mut(run) {
+            *step = (len - run).saturate::<u32>();
+        }
+    }
+}
+
+/// `link` at `here` with its whole length, of `most` bytes or fewer.
+#[inline]
+fn longer(data: &[u8], here: usize, link: Step, most: usize) -> Step {
+    matched(match_len(data, here - less_one(link) - 1, here, KEY, most.min(MAX_MATCH)), link)
+}

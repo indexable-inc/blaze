@@ -1,4 +1,4 @@
-//! Test handover. BZJIT03 already carries relative vtables inside rodata.
+//! Test handover. An image already carries relative vtables inside rodata.
 //! All child allocations live until process exit.
 const std = @import("std");
 const builtin = @import("builtin");

@@ -85,7 +85,7 @@ pub const Functions = struct {
             if (frame.loaded.stage == .running) return error.GapConstPureFunctionPointer;
             try f.pure.put(frame.a, ptr.id, {});
         }
-        try frame.mem.writePointer(dst.address, dst.by(8), ptr);
+        try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), ptr);
     }
     pub fn address(f: *Functions, frame: *eval.Frame, item: ty.Ty) !memory.Pointer {
         if (f.by_type.get(item)) |known| return known;
@@ -108,7 +108,7 @@ pub const Functions = struct {
             return src.t;
         }
         if (frame.ts.tag(src.t) != .fn_ptr) return error.GapCallee;
-        const ptr = try frame.mem.readPointer(src.address, src.by(8));
+        const ptr = try frame.mem.readPointer(src.address, src.by(frame.mem.word));
         if (ptr.offset != 0) return error.NotAFunction;
         try frame.consume(op, src);
         return f.by_address.get(ptr.id) orelse error.NotAFunction;
@@ -133,7 +133,7 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
     const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(6), .args = .no_args } });
     const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, receiver), .of(.ty, .unit) }), .abi = .empty, .flags = .{} } });
     var records: calls.records_api.Table = .{};
-    try records.put(a, record, .{ .info = try layout.held(a, try layout.record(a, &.{ layout.pointer(false, .none), layout.primitive(.u64) }, .{ .c = true })), .fields = &.{ ptr, word }, .c = true });
+    try records.put(a, record, .{ .info = try layout.held(a, try layout.record(a, &.{ layout.pointer(false, .none, 8), layout.primitive(.u64, 8) }, .{ .c = true })), .fields = &.{ ptr, word }, .c = true });
     var caller = try native.parse(a, "2 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 2; goto 1; 0 copy 1; ret");
     const locals = try a.dupe(g.LocalInfo, caller.locals);
     caller.locals = locals;

@@ -76,6 +76,9 @@ const rewrites = [_]Rewrite{
     .{ .name = "add32 imm", .old = &.{ enc.addImm(0, 1, 13, false), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
     .{ .name = "mul32", .old = &.{ enc.mulReg(0, 1, 2), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
     .{ .name = "madd32", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(9, 3, 9), enc.andImm(0, 9, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
+    .{ .name = "ldrsb", .old = &.{ enc.ldrbImm(9, 1, 3), enc.sbfx(0, 9, .{ .first = 0, .last = 7 }), enc.RET } },
+    .{ .name = "ldursh", .old = &.{ 0x785f_e020, enc.sbfx(0, 0, .{ .first = 0, .last = 15 }), enc.RET } },
+    .{ .name = "ldrsw with a register", .old = &.{ enc.ldrWRegShift(9, 1, 2, true), enc.sbfx(0, 9, .{ .first = 0, .last = 31 }), enc.RET } },
     // AND; CBZ; ADD shifted; ADD; MOV; B; LSR; MOV in a counted loop.
     // Where word 3 counts, word 2 has just made both of its sources equal.
     .{ .name = "shifted diamond", .live = returned | 3 << 9, .same = 0x9100_054b, .old = &.{
@@ -240,6 +243,39 @@ test "a carry that only a branch reads is the condition of the branch" {
     };
 }
 
+test "a bit that only a branch reads is asked by the branch" {
+    const a = std.testing.allocator;
+    for ([_]u6{ 0, 5, 31, 32, 63 }) |k| for ([_]bool{ false, true }) |nonzero| for ([_]u5{ 9, 1 }) |t| for ([_]bool{ false, true }) |once| {
+        const mask = enc.encodeLogicalImm64(@as(u64, 1) << k).?;
+        const old = [_]u32{ enc.andImm(t, 1, mask), if (nonzero) enc.cbnz(t, 3) else enc.cbz(t, 3), enc.addImm(2, 2, 1, false), if (once) enc.addImm(2, 2, 4, false) else enc.addReg(2, 2, t), enc.movReg(0, 2), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{0}, .cuts = &cuts });
+        try std.testing.expectEqual(old.len - 1, n);
+        // From the manual: b5 0110110 b40 imm14 Rt, and the next bit says which way.
+        const want = @as(u32, k >> 5) << 31 | 0x3600_0000 | @as(u32, @intFromBool(nonzero)) << 24 | @as(u32, k & 31) << 19 | 3 << 5 | 1;
+        try std.testing.expectEqual(want, words[0]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        if (!once) {
+            try std.testing.expect(try refused(in));
+            continue;
+        }
+        try proof.prove(a, in);
+        for (0..32) |bit| {
+            words[0] = want ^ @as(u32, 1) << @intCast(bit);
+            try std.testing.expect(try refused(in));
+        }
+    };
+    // A target that is too far for the field, and a mask of two bits.
+    var far: [8300]u32 = @splat(enc.NOP);
+    far[0] = enc.andImm(9, 1, enc.encodeLogicalImm64(4).?);
+    far[1] = enc.cbz(9, 8200);
+    far[8299] = enc.RET;
+    try std.testing.expectEqual(far.len, try ph.optimize(a, &far, .strict, .{ .last_use = &.{0} }));
+    var two = [_]u32{ enc.andImm(9, 1, enc.encodeLogicalImm64(6).?), enc.cbz(9, 2), enc.movReg(0, 2), enc.RET };
+    try std.testing.expectEqual(two.len, try ph.optimize(a, &two, .strict, .{ .last_use = &.{0} }));
+}
+
 test "a sum with nothing is compared with what it was made of" {
     const a = std.testing.allocator;
     for (0..2) |k| {
@@ -253,6 +289,33 @@ test "a sum with nothing is compared with what it was made of" {
         words[2] = enc.cset(0, if (k == 0) .cc else .eq);
         try std.testing.expect(try refused(in));
     }
+}
+
+test "a sum is compared with its last constant, after another one was added" {
+    // What the check says of a word below a constant, for all bytes.
+    for (0..256) |x| for (1..256) |k| {
+        const rest = @as(u8, @intCast(x)) -% @as(u8, @intCast(k));
+        try std.testing.expectEqual(x < k, @addWithOverflow(rest, @as(u8, @intCast(k)))[1] == 1);
+    };
+    const a = std.testing.allocator;
+    for ([_]u12{ 2, 8, 300 }) |first| for (0..4) |fault| {
+        const old = [_]u32{ enc.addImm(9, 11, first, false), enc.addImm(10, 9, 8, false), enc.cmpImm(10, 8), enc.csel(0, 3, 10, .cc), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqualSlices(u32, &.{ old[0], enc.addsImm(10, 9, 8, false), enc.csel(0, 3, 10, .cs), enc.RET }, words[0..n]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        // The other way around, another condition, and the carry of another sum with the same result.
+        switch (fault) {
+            0 => words[2] = enc.csel(0, 3, 10, .cc),
+            1 => words[2] = enc.csel(0, 3, 10, .eq),
+            2 => words[1] = enc.addsImm(10, 11, first + 8, false),
+            3 => words[1] = enc.addsImm(10, 9, 9, false),
+            else => unreachable,
+        }
+        try std.testing.expect(try refused(in));
+    };
 }
 
 test "a sum is compared with a part that is a sum itself" {
@@ -278,6 +341,16 @@ test "peephole integer, shift and explicitly contracted FP words" {
         .{ .name = "shift add", .first = enc.lslImm(0, 2, 5), .second = enc.addReg(0, 1, 0), .fused = 0x8b02_1420 },
         .{ .name = "shift subtract", .first = enc.lslImm(0, 2, 63), .second = enc.subReg(0, 1, 0), .fused = 0xcb02_fc20 },
     };
+    // The words are from LLVM's assembler. One of another width, or with the narrow value read again, stays.
+    const byte, const half, const word = .{ enc.sbfx(0, 9, .{ .first = 0, .last = 7 }), enc.sbfx(0, 9, .{ .first = 0, .last = 15 }), enc.sbfx(0, 9, .{ .first = 0, .last = 31 }) };
+    try expectStream(&.{ enc.ldrbImm(9, 1, 3), byte, enc.RET }, &.{ 0x3980_0c20, enc.RET });
+    try expectStream(&.{ 0x785f_e029, half, enc.RET }, &.{ 0x789f_e020, enc.RET });
+    try expectStream(&.{ enc.ldrWRegShift(9, 1, 2, true), word, enc.RET }, &.{ 0xb8a2_7820, enc.RET });
+    for ([_][3]u32{
+        .{ enc.ldrbImm(9, 1, 3), half, enc.RET },
+        .{ enc.ldr64Imm(9, 1, 3), word, enc.RET },
+        .{ enc.ldrbImm(9, 1, 3), byte, enc.strbImm(9, 1, 4) },
+    }) |stays| try expectStream(&(stays ++ .{enc.RET}), &(stays ++ .{enc.RET}));
     for (cases) |case| {
         errdefer std.debug.print("peephole {s}\n", .{case.name});
         try expectStream(&.{ case.first, case.second, enc.RET }, &.{ case.fused, enc.RET });

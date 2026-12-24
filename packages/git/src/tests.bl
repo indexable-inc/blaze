@@ -1129,6 +1129,13 @@ fn rebase_progress_and_symlinks_and_bare_repo() {
     assert_eq!(st.state, RepoState::Rebase { interactive: true, step: Some(3), total: Some(7) });
     assert_eq!(st.counts.modified, 1);
 
+    // A link on disk may have any target, and is only compared.
+    for target in crate::engine_tests::ONLY_OBJECTS {
+        repo.put_link("sym", target, 60, 42);
+        let st = repo.drive(StatusOpts::STARSHIP, alloc, NoPlant).expect("any target");
+        assert_eq!(st.counts.modified, 1);
+    }
+
     // Bare repository skips worktree & index completely.
     let mut bare = MemRepo::new();
     bare.worktree_kind = WorktreeKind::Bare;

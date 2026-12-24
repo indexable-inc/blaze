@@ -44,7 +44,7 @@ pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void 
 pub fn width(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !u8 {
     if (pointer(ts, t)) {
         try thinWith(ts, t, table);
-        return 8;
+        return ts.word();
     }
     if (floats.kind(t)) |f| return f.byteWidth();
     const int = try lower.Integer.of(ts, t);
@@ -89,6 +89,22 @@ pub const Home = struct {
         };
     }
 };
+
+/// Both words of a wide pointer, or both halves of an integer that is two registers. Each has `size` bytes.
+pub fn loadPair(b: *B, base: V, at: u32, size: u8) !@import("wide.zig").Pair {
+    return .{ .lo = try loadWord(b, base, at, size), .hi = try loadWord(b, base, at + size, size) };
+}
+pub fn storePair(b: *B, base: V, at: u32, size: u8, pair: @import("wide.zig").Pair) !void {
+    try (Home{ .base = base, .offset = at, .size = size }).store(b, pair.lo);
+    try (Home{ .base = base, .offset = at + size, .size = size }).store(b, pair.hi);
+}
+pub fn loadWord(b: *B, base: V, at: u32, size: u8) !V {
+    return (Home{ .base = base, .offset = at, .size = size }).load(b);
+}
+/// The bytes of one word of `t`, which has two.
+pub fn half(c: *const C, t: ty.Ty) u8 {
+    return if (slices.fat(c.ts, c.records, t)) c.ts.word() else 8;
+}
 
 fn partOffset(c: *C, t: ty.Ty, sub: @FieldType(g.Projection, "subslice")) !u32 {
     const size = (try values.layoutOf(c.ts, c.records, c.ts.get(t).array.elem)).size;
@@ -232,7 +248,7 @@ pub const Slot = struct {
 
         pub fn length(l: Length, c: *C) !V {
             if (l.trim) |sub| if (!sub.from_end) return c.b.constU64(sub.to - sub.from);
-            const len = if (l.beside) |ptr| try c.b.load64(ptr, 8) else try c.read(l.word);
+            const len = if (l.beside) |ptr| try loadWord(c.b, ptr, c.ts.word(), c.ts.word()) else try c.read(l.word);
             return if (l.trim) |sub| c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to)) else len;
         }
     };
@@ -273,7 +289,7 @@ pub const Slot = struct {
             },
             .deref => {
                 len = .{ .beside = ptr };
-                ptr = try c.b.load64(ptr, 0);
+                ptr = try loadWord(c.b, ptr, 0, c.ts.word());
                 t = try pointee(c.ts, t);
             },
             .downcast => |index| variant = index,
@@ -306,22 +322,19 @@ pub const Slot = struct {
             return c.b.constU64((try values.layoutOf(c.ts, c.records, t)).alignment);
         }
         var ptr = try c.read(s.id);
-        for (1..depth) |_| ptr = try c.b.load64(ptr, 0);
+        for (1..depth) |_| ptr = try loadWord(c.b, ptr, 0, c.ts.word());
         return ptr;
     }
     pub fn readPair(s: Slot, c: *C) !@import("wide.zig").Pair {
         if (!s.projected()) return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
-        const base = try s.address(c);
-        return .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) };
+        return loadPair(c.b, try s.address(c), 0, half(c, s.t));
     }
     pub fn writePair(s: Slot, c: *C, pair: @import("wide.zig").Pair) !void {
         if (!s.projected()) {
             try c.write(s.id, pair.lo);
             return c.write(s.id + 1, pair.hi);
         }
-        const base = try s.address(c);
-        try c.b.store64(base, pair.lo, 0);
-        return c.b.store64(base, pair.hi, 8);
+        return storePair(c.b, try s.address(c), 0, half(c, s.t), pair);
     }
     fn scalarHome(s: Slot, c: *C) !Home {
         // Only a final static projection can move into the load/store displacement.
@@ -426,9 +439,10 @@ fn scalarHomes(c: *C, homes: []Home, id: u32, t: ty.Ty, supplied: ?V) !void {
         // Even a zero-sized borrow requires a non-null address.
         homes[id].base = supplied orelse try c.b.stackAlloc(1, 1);
     } else if (lower.wide(c.ts, t) or slices.fat(c.ts, c.records, t)) {
-        const base = supplied orelse try c.b.stackAlloc(16, if (lower.wide(c.ts, t)) 16 else 8);
-        homes[id] = .{ .base = base, .size = 8 };
-        homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
+        const size = half(c, t);
+        const base = supplied orelse try c.b.stackAlloc(2 * size, if (lower.wide(c.ts, t)) 16 else size);
+        homes[id] = .{ .base = base, .size = size };
+        homes[id + 1] = .{ .base = base, .size = size, .offset = size };
     } else if (records_api.nominal(c.ts, t)) {
         const info = try records_api.lookup(c.records, t);
         if (info.emptyRecord()) {
@@ -491,8 +505,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 break :blk try @import("dispatch.zig").pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {
-                if (lower.wide(c.ts, src)) break :blk (try c.pair(x.value)).lo;
-                break :blk try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
+                const n = if (lower.wide(c.ts, src)) (try c.pair(x.value)).lo else try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
+                break :blk if (c.ts.word() == 4) try c.b.bitAnd(n, try c.b.constU64(std.math.maxInt(u32))) else n;
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
             if (x.kind == .ptr_to_ptr and slices.fat(c.ts, c.records, src)) break :blk (try slices.pair(c, x.value)).lo;

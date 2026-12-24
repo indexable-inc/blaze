@@ -74,6 +74,9 @@ fn a_gather_writes_everything_in_order() {
         for (i, line) in TEXT.split(|&b| b == b'\n').enumerate() {
             out.put(line).unwrap();
             want.extend_from_slice(line);
+            out.put_ended(line, b';').unwrap();
+            want.extend_from_slice(line);
+            want.push(b';');
             if i % 3 == 0 {
                 out.flush().unwrap();
             }

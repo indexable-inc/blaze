@@ -11,6 +11,21 @@ const I = t.Index;
 pub fn expr(p: *P) E!I {
     return rhs(p, false, 0);
 }
+/// `before(e)` in an `ensures`. The words around it are those of the condition, so a call of the program's own
+/// `before` there needs its path.
+fn before(p: *P) E!I {
+    if (p.entry == .inside) return p.fail("`before(..)` is what holds on entry already: write it once");
+    const at = p.bump();
+    p.entry = .inside;
+    defer p.entry = .yes;
+    _ = try p.expect(.l_paren);
+    if (p.tag() == .r_paren) return p.fail("`before(..)` takes the expression to read on entry, as in `before(list.len())`");
+    const value = try expr(p);
+    if (p.tag() != .r_paren) return p.fail("`before(..)` takes one expression, as in `before(list.len())`");
+    _ = p.bump();
+    return p.add(at, .{ .expr_before = .{ .value = value } });
+}
+
 pub fn condition(p: *P) E!I {
     return rhs(p, true, 0);
 }
@@ -184,8 +199,9 @@ fn prefix(p: *P, r: bool) E!I {
         _ = p.bump();
         return p.add(at, .{ .expr_infer = .{} });
     }
+    if (p.entry != .no and p.word("before") and p.peek(1) == .l_paren) return before(p);
     if (p.word("inline") and p.peek(1) == .kw_for) return control.loop(p);
-    if (p.word("yield") or p.word("become") or p.word("do") or control.atWith(p)) return control.atom(p, r);
+    if (p.word("yield") or p.word("become") or p.word("do") or control.atWith(p) or control.atFail(p)) return control.atom(p, r);
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
         _ = p.bump();
@@ -319,6 +335,10 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
                 if (atDefault(p)) return lhs;
                 _ = p.bump();
                 lhs = try p.add(at, .{ .expr_try = .{ .value = lhs } });
+            },
+            .kw_else => {
+                if (!control.handles(p)) return lhs;
+                lhs = try control.handle(p, at, lhs);
             },
             .l_paren => lhs = try p.add(at, .{ .expr_call = .{ .callee = lhs, .args = try arguments(p) } }),
             .l_bracket => {

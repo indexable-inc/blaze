@@ -267,7 +267,7 @@ fn buildBlaze(b: *std.Build) void {
             quick.dependOn(&smoke_run.step);
         }
         // Without a filter test_runner.zig leaves the hardware tests out.
-        const selected: []const []const u8 = if (filters.len != 0 or !bench) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
+        const selected: []const []const u8 = if (filters.len != 0 or !bench) filters else &.{ "accel.", "codegen.sfi.", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
             .root_module = tests,

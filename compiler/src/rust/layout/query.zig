@@ -45,12 +45,12 @@ pub const Normalizer = struct {
 fn integer(n: anytype) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
 }
-pub fn signedInteger(n: anytype) !i128 {
-    const shift: u7 = switch (n.ty) {
+pub fn signedInteger(ts: ty.Types, n: anytype) !i128 {
+    const shift: u7 = switch (if (ty.primOf(n.ty)) |p| ty.Ty.prim(ts.fixed(p)) else n.ty) {
         ty.Ty.prim(.i8) => 120,
         ty.Ty.prim(.i16) => 112,
         ty.Ty.prim(.i32) => 96,
-        ty.Ty.prim(.i64), ty.Ty.prim(.isize) => 64,
+        ty.Ty.prim(.i64) => 64,
         ty.Ty.prim(.i128) => 0,
         else => return std.math.cast(i128, integer(n)) orelse error.GapWideDiscriminant,
     };
@@ -88,7 +88,7 @@ pub fn Cache(comptime Q: type) type {
 
         /// The answer stays where it is as long as the cache's memory.
         pub fn get(self: *Self, t: ty.Ty) anyerror!*const Layout {
-            if (self.types.tag(t) == .prim) return layout.known(self.types.get(t).prim);
+            if (self.types.tag(t) == .prim) return layout.known(self.types.get(t).prim, self.types.word());
             if (self.depth >= 256) return error.GapLayoutDepth;
             const r = reads.from(self.items);
             const entry = try self.answers.getOrPut(self.arena, t);
@@ -123,10 +123,10 @@ pub fn Cache(comptime Q: type) type {
         fn compute(self: *Self, scratch: std.mem.Allocator, t: ty.Ty) anyerror!Layout {
             const ts = self.types;
             switch (ts.get(t)) {
-                .prim => |p| return layout.primitive(p),
-                .ref => |r| return layout.pointer(true, try self.metadata(r.ty)),
-                .ptr => |p| return layout.pointer(false, try self.metadata(p.ty)),
-                .fn_ptr => return layout.pointer(true, .none),
+                .prim => |p| return layout.primitive(p, ts.word()),
+                .ref => |r| return layout.pointer(true, try self.metadata(r.ty), ts.word()),
+                .ptr => |p| return layout.pointer(false, try self.metadata(p.ty), ts.word()),
+                .fn_ptr => return layout.pointer(true, .none, ts.word()),
                 .fn_def => return .{},
                 .array => |a| return layout.array((try self.get(a.elem)).*, try length(ts, a.len)),
                 .slice => |s| {
@@ -187,7 +187,11 @@ pub fn Cache(comptime Q: type) type {
                 const lanes = self.types.get(field).array;
                 return layout.vector((try self.get(lanes.elem)).*, try length(self.types, lanes.len), repr.pack != null);
             }
-            if (def.kind == .enum_) return layout.enumeration(scratch, try self.variantsOf(scratch, def, args), repr);
+            if (def.kind == .enum_) {
+                var own = repr;
+                if (own.int) |p| own.int = self.types.fixed(p);
+                return layout.enumeration(scratch, try self.variantsOf(scratch, def, args), own);
+            }
             const fields = try self.fieldLayouts(scratch, def.variants[0].fields, args);
             if (def.kind == .union_) return layout.unionLayout(fields, repr);
             var result = try (if (fields.len > 1 and try self.items.unsizedTail(id)) layout.unsizable(scratch, fields, repr) else layout.record(scratch, fields, repr));
@@ -246,7 +250,7 @@ pub fn Cache(comptime Q: type) type {
                     const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = .no_args } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
-                    next = try signedInteger(self.types.get(value).ct_int);
+                    next = try signedInteger(self.types, self.types.get(value).ct_int);
                 }
                 out.* = next;
                 next = try std.math.add(i128, next, 1);
@@ -260,7 +264,7 @@ pub fn Cache(comptime Q: type) type {
             if (p.kind == .non_null) {
                 const base = self.types.get(p.ty);
                 if (base != .ptr) return error.InvalidPatternBase;
-                return layout.pointer(true, try self.metadata(base.ptr.ty));
+                return layout.pointer(true, try self.metadata(base.ptr.ty), self.types.word());
             }
             if (self.types.tag(p.ty) != .prim or out.size == 0) return error.InvalidPatternBase;
             const range = if (p.kind == .alternatives) try self.widest(p.alternatives, out) else try self.interval(t, out);

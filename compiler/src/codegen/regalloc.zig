@@ -133,6 +133,7 @@ pub threadlocal var withheld: u32 = 0;
 
 pub fn For(comptime Config: type) type {
     return struct {
+        pub const MAX_REGS = Config.MAX_REGS;
         const CodegenMode = Config.CodegenMode;
         const CodegenError = Config.CodegenError;
         const arg_regs: []const u5 = Config.ARG_REGS;
@@ -231,32 +232,21 @@ pub fn For(comptime Config: type) type {
         /// free at all of them. A register that a call loses is not forbidden: the value is saved before the call and
         /// loaded behind it, which costs little where the call is rare.
         pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
+            const plan = try Plan.init(scratch, func, mode, callee_clobbers, &.{});
+            return settle(scratch, &plan, mode);
+        }
+
+        /// The frame and the places of `plan`.
+        pub fn settle(scratch: Allocator, plan: *const Plan, mode: CodegenMode) CodegenError!Allocation {
+            const func = plan.func;
             const locs = try scratch.alloc(Loc, func.insts.len);
             @memset(locs, .{});
             const frame = try Frame.init(func, mode, locs);
-            const often = try frequency.run(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
-            const alive = try scratch.create(Alive);
-            alive.* = try Alive.init(scratch, func);
-            const loose = try scratch.alloc(bool, func.insts.len);
-            const worth = try worths(scratch, func, mode, alive, often, loose);
-            const alone = try scratch.alloc(bool, func.insts.len);
-            for (alone, func.insts.items(.op)) |*x, op| x.* = Config.REMAT_CONSTANTS and mode == .native and op == .const_u64;
-            var wishes: std.ArrayListUnmanaged(webs_.Wish) = .empty;
-            const webs = try webs_.build(scratch, func, alive, often, alone, &wishes);
-            for (worth, loose, 0..) |w, l, v| {
-                if (!l) webs.web[webs.find(@intCast(v))].worth += w;
+            for (locs, 0..) |*loc, i| {
+                if (plan.alive.of(i).len != 0) loc.* = plan.at(@intCast(i));
             }
-            if (mode == .native) try fixedPlaces(scratch, func, alive, often, &wishes);
-
-            var p = try Placing.init(scratch, func, mode, alive, often, webs, wishes.items, callee_clobbers);
-            const order = try p.byWorth(loose);
-            for (order) |w| try p.place(w);
-            for (locs, loose, 0..) |*loc, l, i| {
-                if (alive.of(i).len == 0) continue;
-                loc.* = if (l) .{ .tag = .remat, .val = @intCast(i) } else p.where[webs.find(@intCast(i))];
-            }
-            const saves = try p.saves(order);
-            var result = try finish(mode, p.kept, p.used, frame.has_calls, frame.outgoing, frame.locals, @intCast(p.slots.items.len), locs, saves, alive);
+            const p = &plan.placing;
+            var result = try finish(mode, p.kept, p.used, frame.has_calls, frame.outgoing, frame.locals, @intCast(p.slots.items.len), locs, plan.saves, plan.alive);
             if (frame.has_area) for (func.insts.items(.op), 0..) |op, i| {
                 if (op != .argument_area) continue;
                 const incoming = func.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming);
@@ -265,6 +255,134 @@ pub fn For(comptime Config: type) type {
             result.locs = locs;
             return result;
         }
+
+        /// Where each value goes, before the frame has its layout.
+        pub const Plan = struct {
+            func: *const Function,
+            often: []const u32,
+            alive: *const Alive,
+            loose: []const bool,
+            worth: []const u64,
+            wishes: []const webs_.Wish,
+            placing: Placing,
+            saves: []Save,
+
+            /// `given`: empty, or what `splits.zig` decided for each value.
+            pub fn init(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32, given: []const webs_.Given) CodegenError!Plan {
+                const often = try frequency.run(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
+                const alive = try scratch.create(Alive);
+                alive.* = try Alive.init(scratch, func);
+                const loose = try scratch.alloc(bool, func.insts.len);
+                const worth = try worths(scratch, func, mode, alive, often, loose);
+                const alone = try scratch.alloc(bool, func.insts.len);
+                for (alone, func.insts.items(.op)) |*x, op| x.* = Config.REMAT_CONSTANTS and mode == .native and op == .const_u64;
+                var wishes: std.ArrayListUnmanaged(webs_.Wish) = .empty;
+                const webs = try webs_.build(scratch, func, alive, often, alone, given, &wishes);
+                for (worth, loose, 0..) |w, l, v| {
+                    if (!l) webs.web[webs.find(@intCast(v))].worth += w;
+                }
+                inside(func, alive, often, webs);
+                if (mode == .native) try fixedPlaces(scratch, func, alive, often, &wishes);
+                var self: Plan = .{
+                    .func = func,
+                    .often = often,
+                    .alive = alive,
+                    .loose = loose,
+                    .worth = worth,
+                    .wishes = wishes.items,
+                    .placing = try Placing.init(scratch, func, mode, alive, often, webs, wishes.items, callee_clobbers),
+                    .saves = &.{},
+                };
+                const order = try self.placing.byWorth(loose);
+                for (order) |w| {
+                    if (given.len == 0 or !try self.placing.put(w, given[w].place)) try self.placing.place(w);
+                }
+                self.saves = try self.placing.saves(order);
+                return self;
+            }
+
+            /// A phi was counted as a store, and what comes to it as a load. In one web that is no move, wherever it is.
+            fn inside(func: *const Function, alive: *const Alive, often: []const u32, webs: webs_.Webs) void {
+                for (func.insts.items(.op), 0..) |op, i| {
+                    if (op != .phi or alive.of(i).len == 0) continue;
+                    const web = webs.find(@intCast(i));
+                    const here = often[alive.home[i]];
+                    var stored: u64 = 0;
+                    var loaded: u64 = 0;
+                    for (func.phiArgsOf(i)) |inc| {
+                        if (webs.find(inc.value) == web) loaded += often[inc.block] else stored += @min(here, often[inc.block]);
+                    }
+                    webs.web[web].worth = webs.web[web].worth - loaded - here + @min(here, stored);
+                }
+            }
+
+            /// The place of a value that is alive somewhere.
+            pub fn at(self: *const Plan, v: ValueId) Loc {
+                return if (self.loose[v]) .{ .tag = .remat, .val = v } else self.placing.where[self.placing.webs.find(v)];
+            }
+
+            /// How often an instruction runs that is only there because of the places: loads, stores and moves. Two
+            /// plans of one function compare by it.
+            pub fn cost(self: *const Plan) u64 {
+                var sum: u64 = 0;
+                for (self.parts()) |x| sum += x;
+                return sum;
+            }
+
+            /// phi moves, copies, constants, stores, loads, saves, kept, fixed
+            pub fn parts(self: *const Plan) [8]u64 {
+                const f = self.func;
+                const ops = f.insts.items(.op);
+                var sum: [8]u64 = @splat(0);
+                for (f.blocks.items, self.often, 0..) |block, here, b| for (block.inst_start..block.inst_end) |i| {
+                    const v: ValueId = @intCast(i);
+                    const lives = self.alive.of(i).len != 0;
+                    switch (ops[i]) {
+                        .phi => {
+                            if (lives) for (f.phiArgsOf(i)) |inc| {
+                                sum[0] += self.move(v, inc.value) * @min(self.often[inc.block], here);
+                            };
+                            continue;
+                        },
+                        .copy => {
+                            if (lives) sum[1] += self.move(v, f.insts.items(.lhs)[i]) * here;
+                            continue;
+                        },
+                        .const_u64 => if (lives and self.at(v).tag == .remat) {
+                            sum[2] += self.worth[i];
+                            continue;
+                        },
+                        else => {},
+                    }
+                    if (lives and self.at(v).tag == .spill) sum[3] += here;
+                    var inputs = f.operands(i);
+                    while (inputs.next()) |x| {
+                        if (self.alive.of(x.value).len != 0 and self.at(x.value).tag == .spill) sum[4] += self.often[x.block orelse b];
+                    }
+                };
+                for (self.saves) |x| sum[5] += @as(u64, @intFromBool(x.store and x.place.tag == .spill)) * self.often[self.alive.home[x.at]] + @as(u64, @intFromBool(x.load)) * self.often[self.alive.home[x.at]];
+                for (self.placing.kept) |r| {
+                    if (self.placing.used >> r & 1 != 0) sum[6] += kept_price;
+                }
+                for (self.wishes) |x| if (x.other >= webs_.Wish.fixed) {
+                    const loc = self.at(x.value);
+                    if (loc.tag == .reg and loc.val != x.other - webs_.Wish.fixed) sum[7] += x.often;
+                };
+                return sum;
+            }
+
+            fn move(self: *const Plan, to: ValueId, from: ValueId) u64 {
+                const x = self.at(to);
+                const y = self.at(from);
+                if (x.tag == y.tag and x.val == y.val) return 0;
+                // A constant that is made where it is read has that read in its worth.
+                return @as(u64, @intFromBool(x.tag == .spill)) + @as(u64, @intFromBool(y.tag == .spill)) + @intFromBool(x.tag == .reg and y.tag == .reg);
+            }
+        };
+
+        /// For the caller's value in a register: once for all that will be there, and a little less than around a call,
+        /// as two are saved together.
+        const kept_price = 2 * frequency.once - 1;
 
         /// What the frame holds whatever the values do.
         const Frame = struct {
@@ -362,25 +480,26 @@ pub fn For(comptime Config: type) type {
             var wide = false;
             for (func.insts.items(.op), 0..) |op, i| {
                 const v: u32 = @intCast(i);
-                const here = often[alive.home[i]];
+                const home = alive.home[i];
+                const here = often[home];
                 switch (op) {
-                    .thread_addr => try wishes.append(scratch, .{ .value = v, .other = result, .often = here }),
+                    .thread_addr => try wishes.append(scratch, .{ .value = v, .other = result, .often = here, .at = home, .other_at = home }),
                     .ret => {
                         const x = func.insts.items(.lhs)[i];
-                        if (x < tys.len and tys[x].isIntOrPtr()) try wishes.append(scratch, .{ .value = x, .other = result, .often = here });
+                        if (x < tys.len and tys[x].isIntOrPtr()) try wishes.append(scratch, .{ .value = x, .other = result, .often = here, .at = home, .other_at = home });
                     },
                     .call, .call_indirect => {
                         for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
                             if (k == arg_regs.len or !tys[arg].isIntOrPtr()) break;
-                            try wishes.append(scratch, .{ .value = arg, .other = result + arg_regs[k], .often = here });
+                            try wishes.append(scratch, .{ .value = arg, .other = result + arg_regs[k], .often = here, .at = home, .other_at = home });
                         }
-                        if (tys[i].isIntOrPtr()) try wishes.append(scratch, .{ .value = v, .other = result, .often = here });
+                        if (tys[i].isIntOrPtr()) try wishes.append(scratch, .{ .value = v, .other = result, .often = here, .at = home, .other_at = home });
                     },
                     .param => {
                         if (wide or func.insts.items(.aux)[i] != next) continue;
                         wide = next == arg_regs.len or !tys[i].isIntOrPtr();
                         if (wide) continue;
-                        try wishes.append(scratch, .{ .value = v, .other = result + arg_regs[next], .often = often[0] });
+                        try wishes.append(scratch, .{ .value = v, .other = result + arg_regs[next], .often = often[0], .at = 0, .other_at = 0 });
                         next += 1;
                     },
                     else => {},
@@ -390,7 +509,7 @@ pub fn For(comptime Config: type) type {
 
         const Call = struct { at: u32, often: u32, lost: u16, pad: u32 };
 
-        const Placing = struct {
+        pub const Placing = struct {
             a: Allocator,
             func: *const Function,
             alive: *const Alive,
@@ -476,7 +595,7 @@ pub fn For(comptime Config: type) type {
                     first[x + 1] += 1;
                     if (m.other >= webs_.Wish.fixed) continue;
                     const y = self.webs.find(m.other);
-                    wishes[first[y + 1]] = .{ .value = m.other, .other = m.value, .often = m.often };
+                    wishes[first[y + 1]] = .{ .value = m.other, .other = m.value, .often = m.often, .at = m.other_at, .other_at = m.at };
                     first[y + 1] += 1;
                 }
                 self.wishes = wishes;
@@ -533,7 +652,7 @@ pub fn For(comptime Config: type) type {
                 k: usize = 0,
                 call: u32 = 0,
 
-                fn next(self: *Crossed) ?*const Call {
+                pub fn next(self: *Crossed) ?*const Call {
                     while (self.k < self.spans.len) : (self.k += 1) {
                         const s = self.spans[self.k];
                         self.call = @max(self.call, self.p.first_call[s.chunk]);
@@ -553,26 +672,31 @@ pub fn For(comptime Config: type) type {
                 }
             };
 
-            fn crossed(self: *const Placing, web: u32) Crossed {
+            pub fn crossed(self: *const Placing, web: u32) Crossed {
                 return .{ .p = self, .web = web, .spans = self.webs.web[web].spans };
             }
 
-            const never = std.math.maxInt(i64) / 2;
+            pub const never = std.math.maxInt(i64) / 2;
 
-            fn place(self: *Placing, web: u32) !void {
-                const w = self.webs.web[web];
+            /// What each register costs a value of `web` for `spans`, apart from moves.
+            pub fn prices(self: *const Placing, web: u32, spans: []const alive_.Span) [Config.MAX_REGS]i64 {
                 var cost: [Config.MAX_REGS]i64 = @splat(0);
-                var calls = self.crossed(web);
+                var calls: Crossed = .{ .p = self, .web = web, .spans = spans };
                 while (calls.next()) |c| {
                     const price: i64 = if (self.saveable(c)) 2 * @as(i64, c.often) else never;
                     for (self.pool) |r| {
                         if (c.lost >> @intCast(r) & 1 != 0) cost[r] = @min(never, cost[r] + price);
                     }
                 }
-                // Once for all that will be there, and a little less than around a call, as two are saved together.
                 for (self.kept) |r| {
-                    if (self.used >> r & 1 == 0) cost[r] = 2 * frequency.once - 1;
+                    if (self.used >> r & 1 == 0) cost[r] = kept_price;
                 }
+                return cost;
+            }
+
+            fn place(self: *Placing, web: u32) !void {
+                const w = self.webs.web[web];
+                var cost = self.prices(web, w.spans);
                 for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
                     const r = if (x.other >= webs_.Wish.fixed) x.other - webs_.Wish.fixed else r: {
                         const loc = self.where[self.webs.find(x.other)];
@@ -587,11 +711,25 @@ pub fn For(comptime Config: type) type {
                     best = r;
                     least = cost[r];
                 };
-                if (best) |r| {
-                    self.where[web] = .{ .tag = .reg, .val = r };
-                    self.used |= @as(u32, 1) << r;
-                    for (w.spans) |s| self.taken[@as(usize, r) * self.chunks + s.chunk] |= s.bits;
-                } else self.where[web] = try self.memory(web);
+                if (best) |r| self.take(web, r) else self.where[web] = try self.memory(web);
+            }
+
+            fn take(self: *Placing, web: u32, r: u5) void {
+                self.where[web] = .{ .tag = .reg, .val = r };
+                self.used |= @as(u32, 1) << r;
+                for (self.webs.web[web].spans) |s| self.taken[@as(usize, r) * self.chunks + s.chunk] |= s.bits;
+            }
+
+            /// Whether `web` could go where it was wanted.
+            fn put(self: *Placing, web: u32, wanted: u8) !bool {
+                if (wanted == webs_.Given.memory) {
+                    self.where[web] = try self.memory(web);
+                    return true;
+                }
+                const r: u5 = @intCast(wanted);
+                if (!self.free(r, self.webs.web[web].spans)) return false;
+                self.take(web, r);
+                return true;
             }
 
             /// Where a value is while no register has it. A constant is made again.
@@ -600,7 +738,7 @@ pub fn For(comptime Config: type) type {
                 return if (constant) .{ .tag = .remat, .val = web } else .{ .tag = .spill, .val = 8 * try self.slot(web) };
             }
 
-            fn free(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
+            pub fn free(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
                 if (@import("builtin").is_test and withheld >> r & 1 != 0) return false;
                 const row = self.taken[@as(usize, r) * self.chunks ..][0..self.chunks];
                 for (spans) |s| if (row[s.chunk] & s.bits != 0) return false;

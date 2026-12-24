@@ -14,18 +14,18 @@ pub fn int(ts: ty.Types, t: T) !Int {
         return .{ .bits = v.bits, .signed = v.signed, .unsigned = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = v.bits, .signed = false } } }) };
     }
     if (ts.tag(t) != .prim) return error.GapNonInteger;
-    return switch (ts.get(t).prim) {
+    return switch (ts.fixed(ts.get(t).prim)) {
         .u8 => .{ .bits = 8, .signed = false, .unsigned = t },
         .u16 => .{ .bits = 16, .signed = false, .unsigned = t },
         .u32 => .{ .bits = 32, .signed = false, .unsigned = t },
-        .u64, .usize => .{ .bits = 64, .signed = false, .unsigned = t },
+        .u64 => .{ .bits = 64, .signed = false, .unsigned = t },
         .u128 => .{ .bits = 128, .signed = false, .unsigned = t },
         .i8 => .{ .bits = 8, .signed = true, .unsigned = .prim(.u8) },
         .i16 => .{ .bits = 16, .signed = true, .unsigned = .prim(.u16) },
         .i32 => .{ .bits = 32, .signed = true, .unsigned = .prim(.u32) },
-        .i64, .isize => .{ .bits = 64, .signed = true, .unsigned = .prim(.u64) },
+        .i64 => .{ .bits = 64, .signed = true, .unsigned = .prim(.u64) },
         .i128 => .{ .bits = 128, .signed = true, .unsigned = .prim(.u128) },
-        .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => error.GapNonInteger,
+        .bool, .char, .str, .never, .f16, .f32, .f64, .f128, .isize, .usize => error.GapNonInteger,
     };
 }
 

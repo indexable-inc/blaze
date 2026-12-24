@@ -40,8 +40,10 @@ fn domain(ts: ty.Types, t: ty.Ty) ?Span {
         .never => .{ .lo = 0, .end = 0 },
         .u8, .u16, .u32, .u64, .u128 => integers(numbers.width(k.prim), false),
         .i8, .i16, .i32, .i64, .i128 => integers(numbers.width(k.prim), true),
-        .usize => .{ .lo = 0, .end = (1 << 64) + 1 },
-        .isize => .{ .lo = -(1 << 63) - 1, .end = (1 << 63) + 1 },
+        .usize, .isize => |p| open: {
+            const n = numbers.span(ts.word() * 8, p == .isize);
+            break :open .{ .lo = if (p == .isize) n.lo - 1 else 0, .end = n.end + 1 };
+        },
         .str, .f16, .f32, .f64, .f128 => null,
     };
 }

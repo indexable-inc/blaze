@@ -1,18 +1,19 @@
-//! Deflate (RFC 1951): LZ77 over a 32 KiB window with hash chains, each block sent as stored,
-//! fixed or dynamic Huffman, whichever is fewest bits.
+//! Deflate (RFC 1951): LZ77 over a 32 KiB window, planned part by part ([`crate::plan`]), each block sent
+//! as stored, fixed or dynamic Huffman, whichever is fewest bits.
 //!
-//! **Levels.** [`Level::Store`] sends stored blocks only. [`Level::Fast`] matches greedily with
-//! chains of 4 (zlib's level 1 shape). [`Level::Default`] defers a match by one byte when the
-//! next is longer (zlib's lazy matching, its level 6 parameters: chains of 128, `nice` 128,
-//! `lazy` 16, `good` 8).
+//! **Levels.** [`Level::Store`] sends stored blocks only. [`Level::Fast`] takes each match that it meets.
+//! [`Level::Default`] plans each part of the input backwards for the fewest bits.
+//!
+//! **Blocks.** The steps are gathered into groups of about [`GROUP`] symbols. A group joins the block before it
+//! while one code for both is no dearer than two. Parts that no code makes shorter are in blocks of their own.
 //!
 //! **Deterministic.** The output is a function of the whole input and the level alone: never of
 //! how the input was split among [`Deflate::write`] calls, the machine or a clock. Input is
-//! encoded in chunks whose ends are fixed by position (each chunk is encoded once its 262 bytes
-//! of lookahead are in), blocks end by symbol count and span, and Huffman lengths come from the
-//! counts with ties broken by symbol. The tests check a split never changes a byte.
+//! encoded in chunks whose ends are fixed by position (each chunk is encoded once the
+//! lookahead of its last key is in), blocks end where the counts of their symbols say, and Huffman lengths
+//! come from the counts with ties broken by symbol. The tests check a split never changes a byte.
 //!
-//! **Memory.** The buffer of input, the hash heads and chains and the block's symbols are in the
+//! **Memory.** The buffer of input, the planner's tables and the block's steps are in the
 //! caller's allocator; the buffer slides, so it holds at most a few windows and one block's span.
 //!
 //! The Huffman lengths are the minimum-redundancy lengths of Moffat and Katajainen's in-place
@@ -27,16 +28,18 @@
 
 use core::{alloc::Allocator, fmt};
 
+use blaze_int::Int;
 use blaze_own::{
     AllocFailure, Erased, Vec, cap, replace_linear,
     planted::{NoPlant, Planted},
 };
 
 use crate::{
+    plan::{BYTE, Counts, DIST_SLOT_CODE, KEY, PART, Planner, Step, distance_slot, length, less_one},
     plant::DeflatePlant,
     tables::{
         DIST_BASE, DIST_EXTRA, DIST_SYMBOLS, FIXED_DIST_LENS, FIXED_LIT_LENS, LEN_BASE, LEN_CODE,
-        LEN_EXTRA, LIT_SYMBOLS, MAX_MATCH, MIN_MATCH, PRECODE_ORDER, WINDOW, dist_code, reverse,
+        LEN_EXTRA, LIT_SYMBOLS, MIN_MATCH, PRECODE_ORDER, WINDOW, reverse,
     },
 };
 
@@ -68,22 +71,14 @@ impl fmt::Display for DeflateError {
 
 impl core::error::Error for DeflateError {}
 
-const WMASK: usize = WINDOW - 1;
-const HASH_BITS: u32 = 15;
-const HASH_SIZE: usize = 1 << HASH_BITS;
-/// No position: an empty chain.
-const NONE: u32 = u32::MAX;
-/// The input encoded at a time, once its lookahead is in.
+/// The input encoded at a time, once its lookahead is in: whole parts.
 const CHUNK: usize = 1 << 16;
-/// What a chunk's last position may read past it: a match, and the lazy look one byte on.
-const LOOKAHEAD: usize = MAX_MATCH + MIN_MATCH + 1;
-/// A block ends at this many symbols or this many bytes of input.
-const BLOCK_SYMBOLS: usize = 16_383;
+/// The symbols of a group, or as many more as its last part has: a block is made of whole groups.
+const GROUP: usize = 4096;
+/// The most input of a block.
 const BLOCK_SPAN: usize = 1 << 17;
 /// The most bytes of one stored block.
 const STORED_MOST: usize = 65_535;
-/// A symbol that is a match: `MATCH | (length - 3) << 16 | (distance - 1)`; else a literal.
-const MATCH: u32 = 1 << 31;
 
 /// A full scratch table cannot grow. As with a failed reservation, the stream
 /// cannot resume once a symbol has been partially processed.
@@ -107,54 +102,74 @@ fn word(value: usize) -> Result<u32, AllocFailure> {
     Ok(word)
 }
 
+/// The bits not yet whole bytes, lowest first: seven or fewer.
 #[derive(Clone, Copy)]
-struct Params {
-    chain: u32,
-    nice: usize,
-    lazy: usize,
-    good: usize,
-}
-
-const fn params(level: Level) -> Params {
-    match level {
-        Level::Store => Params { chain: 0, nice: 0, lazy: 0, good: 0 },
-        Level::Fast => Params { chain: 4, nice: 16, lazy: 0, good: 4 },
-        Level::Default => Params { chain: 128, nice: 128, lazy: 16, good: 8 },
-    }
-}
-
-/// The bits not yet whole bytes, lowest first.
 struct Bits {
     value: u64,
     n: u32,
 }
 
-impl Bits {
-    /// `n` bits (at most 32) of `value`. The caller has reserved room in `out`.
-    fn put<B: Allocator>(&mut self, out: &mut Vec<u8, B>, value: u32, n: u32) -> Result<(), AllocFailure> {
-        self.value |= u64::from(value) << self.n;
-        self.n += n;
-        if self.n >= 32 {
-            let [a, b, c, d, ..] = self.value.to_le_bytes();
-            out.try_extend_from_slice(&[a, b, c, d])?;
-            self.value >>= 32;
-            self.n -= 32;
-        }
-        Ok(())
+/// Where a block goes: room made for all of it.
+struct Writer<'a> {
+    out: &'a mut [u8],
+    /// The bytes written.
+    len: usize,
+    bits: Bits,
+}
+
+/// What a writer needs behind the bytes that it is known to write.
+const SLACK: usize = 8;
+
+impl Writer<'_> {
+    /// The low `n` bits of `value`, whose other bits are 0. At most 56 before a [`Writer::flush`].
+    #[inline(always)]
+    fn add(&mut self, value: u64, n: u32) {
+        self.bits.value |= value << (self.bits.n & 63);
+        self.bits.n += n;
     }
 
-    /// Zeros to the next byte, and every whole byte out.
-    fn align<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
-        let pad = (8 - self.n % 8) % 8;
-        self.put(out, 0, pad)?;
-        while self.n >= 8 {
-            let [byte, ..] = self.value.to_le_bytes();
-            out.try_extend_from_slice(&[byte])?;
-            self.value >>= 8;
-            self.n -= 8;
+    /// Every whole byte out.
+    #[inline(always)]
+    fn flush(&mut self) {
+        if let Some(to) = self.out.get_mut(self.len..).and_then(|out| out.first_chunk_mut::<8>()) {
+            *to = self.bits.value.to_le_bytes();
         }
-        Ok(())
+        self.len += (self.bits.n >> 3).widen_to::<usize>();
+        self.bits.value >>= self.bits.n & 56;
+        self.bits.n &= 7;
     }
+
+    /// A `code | bits << 24`.
+    #[inline(always)]
+    fn send(&mut self, code: u32) {
+        self.add(u64::from(code & 0xff_ffff), code >> 24);
+    }
+
+    fn put(&mut self, value: u32, n: u32) {
+        self.add(u64::from(value), n);
+        self.flush();
+    }
+
+    /// Zeros to the next byte.
+    fn align(&mut self) {
+        self.bits.n = self.bits.n.next_multiple_of(8);
+        self.flush();
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        if let Some(to) = self.out.get_mut(self.len..self.len + bytes.len()) {
+            to.copy_from_slice(bytes);
+        }
+        self.len += bytes.len();
+    }
+}
+
+/// What was planned after the block at hand and has not joined it yet.
+struct Group {
+    /// Where it begins: in the steps, and in the input kept.
+    steps: usize,
+    start: usize,
+    counts: Counts,
 }
 
 /// Whether a deflater still takes input.
@@ -171,21 +186,23 @@ enum Stream {
 /// (D165): shipped code names [`Deflate`], this with [`NoPlant`].
 pub struct PlantedDeflate<A: Allocator, P> {
     level: Level,
-    params: Params,
     /// The input kept: the window behind `pos`, the block's span and what is not yet encoded.
     data: cap::Vec<u8>,
-    head: cap::Vec<u32>,
-    prev: cap::Vec<u32>,
+    /// The stream's bytes before `data`.
+    base: u64,
+    planner: Planner,
     storage: Erased<A>,
     /// The next position to encode.
     pos: usize,
     /// Where the block being gathered starts.
     block_start: usize,
-    /// A match already found at `pos`, whose position is already hashed (lazy matching).
-    carry: Option<(usize, usize)>,
-    syms: cap::Vec<u32>,
-    lit_freq: [u32; LIT_SYMBOLS],
-    dist_freq: [u32; DIST_SYMBOLS],
+    /// The steps of the block and of the group after it, and the counts of the block's symbols.
+    steps: cap::Vec<Step>,
+    /// None if the block is of bytes that no code makes shorter. It has no steps then, and no group follows it.
+    counts: Option<Counts>,
+    /// What [`Counts::cost`] says of the block's.
+    cost: u32,
+    group: Group,
     bits: Bits,
     stream: Stream,
     plant: P,
@@ -196,9 +213,8 @@ impl<A: Allocator, P> Drop for PlantedDeflate<A, P> {
     fn drop(&mut self) {
         with alloc = self.storage.handle() {
             replace_linear(&mut self.data, cap::Vec::new()).free();
-            replace_linear(&mut self.head, cap::Vec::new()).free();
-            replace_linear(&mut self.prev, cap::Vec::new()).free();
-            replace_linear(&mut self.syms, cap::Vec::new()).free();
+            replace_linear(&mut self.planner, Planner::EMPTY).free();
+            replace_linear(&mut self.steps, cap::Vec::new()).free();
         }
     }
 }
@@ -218,17 +234,16 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     pub fn new_planted(level: Level, alloc: A, plant: P) -> PlantedDeflate<A, P> {
         PlantedDeflate {
             level,
-            params: params(level),
             data: cap::Vec::new(),
-            head: cap::Vec::new(),
-            prev: cap::Vec::new(),
+            base: 0,
+            planner: Planner::EMPTY,
             storage: Erased::new(alloc),
             pos: 0,
             block_start: 0,
-            carry: None,
-            syms: cap::Vec::new(),
-            lit_freq: [0; LIT_SYMBOLS],
-            dist_freq: [0; DIST_SYMBOLS],
+            steps: cap::Vec::new(),
+            counts: if level == Level::Store { None } else { Some(Counts::NONE) },
+            cost: 0,
+            group: Group { steps: 0, start: 0, counts: Counts::NONE },
             bits: Bits { value: 0, n: 0 },
             stream: Stream::Open,
             plant,
@@ -264,219 +279,138 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
         // Bound the tail moved by slide even on a single multi-gigabyte write.
         for chunk in input.chunks(CHUNK) {
             with alloc = self.storage.handle() { self.data.try_extend_from_slice(chunk)?; }
-            while self.data.len() - self.pos >= CHUNK + LOOKAHEAD {
+            while self.data.len() - self.pos >= CHUNK + KEY {
                 let limit = self.pos + CHUNK;
-                self.encode(limit, out)?;
+                self.encode(limit, None, out)?;
                 self.slide()?;
             }
         }
         if last {
-            self.encode(self.data.len(), out)?;
-            self.emit_block(true, out)?;
-            // emit_block's spare 64 bytes cover the pending word and alignment.
-            self.bits.align(out)?;
+            self.encode(self.data.len(), Some(self.data.len()), out)?;
+            self.end_group(out)?;
+            self.emit_block(self.pos, true, out)?;
             self.stream = Stream::Finished;
             self.data.clear();
         }
         Ok(())
     }
 
-    fn hash(&self, pos: usize) -> Result<usize, AllocFailure> {
-        let Some(&[a, b, c, ..]) = self.data.get(pos..) else {
-            return Err(overflow("deflate hash input", self.data.len()));
-        };
-        let v = u32::from_le_bytes([a, b, c, 0]);
-        let Ok(hash) = usize::try_from(v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) else {
-            return Err(overflow("deflate hash", HASH_SIZE));
-        };
-        Ok(hash)
-    }
-
-    /// `pos` added to its chain, if three bytes start there.
-    fn insert(&mut self, pos: usize) -> Result<(), AllocFailure> {
-        if pos + MIN_MATCH > self.data.len() {
-            return Ok(());
-        }
-        let h = self.hash(pos)?;
-        let head = slot(&mut self.head, h)?;
-        *slot(&mut self.prev, pos & WMASK)? = *head;
-        *head = word(pos)?;
-        Ok(())
-    }
-
-    /// The longest match at `pos` longer than `prev_len`, as (length, distance), or (0, 0).
-    /// Searched before `pos` is inserted, so every chain entry it follows is in the window.
-    fn find(&self, pos: usize, prev_len: usize) -> Result<(usize, usize), AllocFailure> {
-        let data = self.data.as_slice();
-        let avail = data.len() - pos;
-        if avail < MIN_MATCH {
-            return Ok((0, 0));
-        }
-        let most = avail.min(MAX_MATCH);
-        let mut best = prev_len.max(MIN_MATCH - 1);
-        if best >= most {
-            return Ok((0, 0));
-        }
-        let mut chain = self.params.chain;
-        if prev_len >= self.params.good {
-            chain >>= 2;
-        }
-        let mut cand = at(&self.head, self.hash(pos)?)?;
-        let mut best_dist = 0;
-        while cand != NONE && chain > 0 {
-            let Ok(c) = usize::try_from(cand) else {
-                return Err(overflow("deflate chain", data.len()));
-            };
-            if c >= pos || pos - c > WINDOW {
-                break;
-            }
-            if at(data, c + best)? == at(data, pos + best)?
-                && at(data, c)? == at(data, pos)?
-                && at(data, c + 1)? == at(data, pos + 1)?
-            {
-                let l = crate::simd::match_len(data, c, pos, 2, most);
-                if l > best {
-                    best = l;
-                    best_dist = pos - c;
-                    if l >= self.params.nice || l >= most {
-                        break;
-                    }
-                }
-            }
-            cand = at(&self.prev, c & WMASK)?;
-            chain -= 1;
-        }
-        Ok(match best_dist {
-            0 => (0, 0),
-            _ => (best, best_dist),
-        })
-    }
-
-    fn literal(&mut self, pos: usize) -> Result<(), AllocFailure> {
-        let byte = at(&self.data, pos)?;
-        with alloc = self.storage.handle() { self.syms.push(u32::from(byte)); }
-        *slot(&mut self.lit_freq, usize::from(byte))? += 1;
-        Ok(())
-    }
-
-    fn matched(&mut self, length: usize, distance: usize) -> Result<(), AllocFailure> {
-        let distance = match self.plant.has(DeflatePlant::DistanceOffByOne) && distance < WINDOW {
-            true => distance + 1,
-            false => distance,
-        };
-        let symbol = MATCH | (word(length - MIN_MATCH)? << 16) | word(distance - 1)?;
-        with alloc = self.storage.handle() { self.syms.push(symbol); }
-        *slot(&mut self.lit_freq, 257 + usize::from(at(&LEN_CODE, length - MIN_MATCH)?))? += 1;
-        *slot(&mut self.dist_freq, dist_code(distance))? += 1;
-        Ok(())
-    }
-
-    /// Positions up to `limit` encoded (a match may end past it).
-    fn encode<B: Allocator>(&mut self, limit: usize, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
-        if self.level == Level::Store {
-            self.pos = self.pos.max(limit);
-            if self.pos - self.block_start >= BLOCK_SPAN {
-                self.emit_block(false, out)?;
-            }
-            return Ok(());
-        }
-        if self.head.is_empty() && self.pos < limit {
-            with alloc = self.storage.handle() {
-                self.head.try_reserve(HASH_SIZE)?;
-                self.prev.try_reserve(WINDOW)?;
-                self.syms.try_reserve(BLOCK_SYMBOLS)?;
-                self.head.resize(HASH_SIZE, NONE);
-                self.prev.resize(WINDOW, NONE);
-            }
-        }
-        let lazy = self.params.lazy;
+    /// Positions up to `limit` encoded, which are `whole` bytes if the stream has no more and this is its first call.
+    fn encode<B: Allocator>(&mut self, limit: usize, whole: Option<usize>, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
         while self.pos < limit {
-            let pos = self.pos;
-            let (len, dist) = match self.carry.take() {
-                Some(found) => found,
-                None => {
-                    let found = self.find(pos, 0)?;
-                    self.insert(pos)?;
-                    found
+            let to = (self.pos + PART).min(limit);
+            let counts = if self.level == Level::Store { None } else { with alloc = self.storage.handle() {
+                if !self.planner.is_ready() {
+                    self.planner.prepare(&self.data, whole)?;
                 }
+                // Two steps for three bytes are the most: a literal, then a match.
+                self.steps.try_reserve(PART)?;
+                let (steps, plant) = (&mut self.steps, &self.plant);
+                let greedy = self.level == Level::Fast;
+                self.planner.part(&self.data, self.pos, to, self.base, greedy, |step| {
+                    let off = step >= BYTE && less_one(step) + 1 < WINDOW && plant.has(DeflatePlant::DistanceOffByOne);
+                    steps.push(step - u32::from(off));
+                    Ok(())
+                })?
+            } };
+            let Some(counts) = counts else {
+                self.add_plain(to, out)?;
+                continue;
             };
-            if len >= MIN_MATCH {
-                let mut from = pos + 1;
-                if len < lazy && pos + 1 < self.data.len() {
-                    let next = self.find(pos + 1, len)?;
-                    self.insert(pos + 1)?;
-                    if next.0 > len {
-                        self.literal(pos)?;
-                        self.pos = pos + 1;
-                        self.carry = Some(next);
-                        self.check_block(out)?;
-                        continue;
-                    }
-                    from = pos + 2;
-                }
-                self.matched(len, dist)?;
-                for q in from..pos + len {
-                    self.insert(q)?;
-                }
-                self.pos = pos + len;
-            } else {
-                self.literal(pos)?;
-                self.pos = pos + 1;
+            if self.counts.is_none() {
+                self.emit_block(self.pos, false, out)?;
+                self.counts = Some(Counts::NONE);
             }
-            self.check_block(out)?;
+            self.group.counts.add(&counts);
+            self.pos = to;
+            if self.group.counts.symbols() >= GROUP || self.pos - self.block_start >= BLOCK_SPAN {
+                self.end_group(out)?;
+            }
         }
         Ok(())
     }
 
-    fn check_block<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
-        if self.syms.len() >= BLOCK_SYMBOLS || self.pos - self.block_start >= BLOCK_SPAN {
-            self.emit_block(false, out)?;
+    /// The input up to `to` taken as it is, into a block of such bytes.
+    fn add_plain<B: Allocator>(&mut self, to: usize, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
+        self.end_group(out)?;
+        if self.counts.is_some() {
+            if self.block_start < self.pos {
+                self.emit_block(self.pos, false, out)?;
+            }
+            self.counts = None;
+        }
+        self.pos = to;
+        self.group.start = to;
+        while self.pos - self.block_start > STORED_MOST {
+            self.emit_block(self.block_start + STORED_MOST, false, out)?;
         }
         Ok(())
     }
 
-    fn emit_block<B: Allocator>(&mut self, last: bool, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
-        let span = self.data.get(self.block_start..self.pos).ok_or_else(|| overflow("deflate block", self.data.len()))?;
-        let bound = span.len() + 5 * stored_blocks(span.len()) + 64;
-        out.try_reserve(bound)?;
-        let block = Block { span, syms: &self.syms, lit_freq: &self.lit_freq, dist_freq: &self.dist_freq };
-        block.write(&mut self.bits, out, self.level, last)?;
-        self.syms.clear();
-        self.lit_freq = [0; LIT_SYMBOLS];
-        self.dist_freq = [0; DIST_SYMBOLS];
-        self.block_start = self.pos;
+    /// The group joined to the block, or the block sent and the group made the next one.
+    fn end_group<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
+        let Some(mut both) = self.counts else { return Ok(()) };
+        both.add(&self.group.counts);
+        let (alone, joined) = (self.group.counts.cost(), both.cost());
+        let apart = self.pos - self.block_start > BLOCK_SPAN || joined > self.cost + alone;
+        if apart && self.group.start > self.block_start {
+            self.emit_block(self.group.start, false, out)?;
+            (self.counts, self.cost) = (Some(self.group.counts), alone);
+        } else {
+            (self.counts, self.cost) = (Some(both), joined);
+        }
+        self.group = Group { steps: self.steps.len(), start: self.pos, counts: Counts::NONE };
         Ok(())
     }
 
-    /// The buffer's front dropped, a multiple of the window at a time (so a chain's slot is
-    /// unchanged), keeping the window behind `pos` and the block's span.
+    /// The block sent, which ends at `end` and has the steps before the group's.
+    fn emit_block<B: Allocator>(&mut self, end: usize, last: bool, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
+        let span = self.data.get(self.block_start..end).ok_or_else(|| overflow("deflate block", self.data.len()))?;
+        let bound = span.len() + 5 * stored_blocks(span.len()) + 2 * SLACK;
+        let start = out.len();
+        out.try_extend_zeroed(bound)?;
+        let steps = self.steps.get(..self.group.steps).ok_or_else(|| overflow("deflate steps", self.steps.len()))?;
+        let block = Block { span, steps, counts: self.counts.as_ref() };
+        let mut w = Writer { out: out.as_mut_slice().get_mut(start..).unwrap_or_default(), len: 0, bits: self.bits };
+        block.write(&mut w, last)?;
+        if last {
+            w.align();
+        }
+        self.bits = w.bits;
+        let written = start + w.len;
+        out.truncate(written);
+        let rest = self.steps.len() - self.group.steps;
+        self.steps.copy_within(self.group.steps.., 0);
+        self.steps.truncate(rest);
+        self.group.steps = 0;
+        self.counts = self.counts.map(|_| Counts::NONE);
+        self.block_start = end;
+        Ok(())
+    }
+
+    /// The buffer's front dropped, keeping the window behind `pos` and the block's span.
     fn slide(&mut self) -> Result<(), AllocFailure> {
-        let keep = self.pos.saturating_sub(WINDOW).min(self.block_start) & !WMASK;
+        let keep = self.pos.saturating_sub(WINDOW).min(self.block_start);
         if keep < 2 * WINDOW {
             return Ok(());
         }
         let len = self.data.len();
         self.data.copy_within(keep.., 0);
         self.data.truncate(len - keep);
-        let k = word(keep)?;
-        for h in self.head.iter_mut().chain(self.prev.iter_mut()) {
-            *h = match *h == NONE || *h < k {
-                true => NONE,
-                false => *h - k,
-            };
-        }
         self.pos -= keep;
         self.block_start -= keep;
+        self.group.start = self.group.start.saturating_sub(keep);
+        self.base += keep.widen_to::<u64>();
         Ok(())
     }
 }
 
-/// One block's input and symbols.
+/// One block's input, the steps that send it, and their symbols' counts.
 struct Block<'a> {
     span: &'a [u8],
-    syms: &'a [u32],
-    lit_freq: &'a [u32; LIT_SYMBOLS],
-    dist_freq: &'a [u32; DIST_SYMBOLS],
+    steps: &'a [Step],
+    /// None if the bytes are to be sent as they are.
+    counts: Option<&'a Counts>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -487,18 +421,17 @@ enum Kind {
 }
 
 impl Block<'_> {
-    fn write<B: Allocator>(&self, w: &mut Bits, out: &mut Vec<u8, B>, level: Level, last: bool) -> Result<(), AllocFailure> {
-        let mut lit = *self.lit_freq;
+    fn write(&self, w: &mut Writer<'_>, last: bool) -> Result<(), AllocFailure> {
+        let Some(counts) = self.counts else { return self.write_stored(w, last) };
+        let mut lit = counts.literals;
+        let dist = &counts.distances;
         *slot(&mut lit, 256)? = 1;
-        let stored = stored_bits(self.span.len(), w.n)?;
-        if level == Level::Store {
-            return self.write_stored(w, out, last);
-        }
+        let stored = stored_bits(self.span.len(), w.bits.n)?;
         // The dynamic code.
         let mut lit_lens = [0u8; LIT_SYMBOLS];
         code_lengths(&lit, 15, &mut lit_lens)?;
         let mut dist_lens = [0u8; DIST_SYMBOLS];
-        code_lengths(self.dist_freq, 15, &mut dist_lens)?;
+        code_lengths(dist, 15, &mut dist_lens)?;
         let hlit = lit_lens.iter().rposition(|&l| l != 0).map_or(257, |i| (i + 1).max(257));
         let hdist = dist_lens.iter().rposition(|&l| l != 0).map_or(1, |i| i + 1);
         let mut all = [0u8; LIT_SYMBOLS + DIST_SYMBOLS];
@@ -523,89 +456,116 @@ impl Block<'_> {
         for &(s, _) in items {
             header += u64::from(at(&pre_lens, usize::from(s))?) + u64::from(repeat_bits(s));
         }
-        let dynamic = 3 + header + data_bits(&lit, self.dist_freq, &lit_lens, &dist_lens);
-        let fixed = 3 + data_bits(&lit, self.dist_freq, &FIXED_LIT_LENS, &FIXED_DIST_LENS);
+        let dynamic = 3 + header + data_bits(&lit, dist, &lit_lens, &dist_lens);
+        let fixed = 3 + data_bits(&lit, dist, &FIXED_LIT_LENS, &FIXED_DIST_LENS);
         let kind = match () {
             () if dynamic <= fixed && dynamic < stored => Kind::Dynamic,
             () if fixed < stored => Kind::Fixed,
             () => Kind::Stored,
         };
         match kind {
-            Kind::Stored => self.write_stored(w, out, last)?,
+            Kind::Stored => self.write_stored(w, last)?,
             Kind::Fixed => {
-                w.put(out, u32::from(last) | (1 << 1), 3)?;
+                w.put(u32::from(last) | (1 << 1), 3);
                 let mut lit_codes = [0u16; 288];
                 canonical(&FIXED_LIT_LENS, &mut lit_codes)?;
                 let mut dist_codes = [0u16; 32];
                 canonical(&FIXED_DIST_LENS, &mut dist_codes)?;
-                self.write_symbols(w, out, &FIXED_LIT_LENS, &lit_codes, &FIXED_DIST_LENS, &dist_codes)?;
+                self.write_symbols(w, &FIXED_LIT_LENS, &lit_codes, &FIXED_DIST_LENS, &dist_codes)?;
             }
             Kind::Dynamic => {
-                w.put(out, u32::from(last) | (2 << 1), 3)?;
-                w.put(out, word(hlit - 257)?, 5)?;
-                w.put(out, word(hdist - 1)?, 5)?;
-                w.put(out, word(hclen - 4)?, 4)?;
+                w.put(u32::from(last) | (2 << 1), 3);
+                w.put(word(hlit - 257)?, 5);
+                w.put(word(hdist - 1)?, 5);
+                w.put(word(hclen - 4)?, 4);
                 for &symbol in PRECODE_ORDER.iter().take(hclen) {
-                    w.put(out, u32::from(at(&pre_lens, symbol)?), 3)?;
+                    w.put(u32::from(at(&pre_lens, symbol)?), 3);
                 }
                 let mut pre_codes = [0u16; 19];
                 canonical(&pre_lens, &mut pre_codes)?;
                 for &(symbol, extra) in items {
                     let s = usize::from(symbol);
-                    w.put(out, u32::from(at(&pre_codes, s)?), u32::from(at(&pre_lens, s)?))?;
-                    w.put(out, u32::from(extra), repeat_bits(symbol))?;
+                    w.put(u32::from(at(&pre_codes, s)?), u32::from(at(&pre_lens, s)?));
+                    w.put(u32::from(extra), repeat_bits(symbol));
                 }
                 let mut lit_codes = [0u16; LIT_SYMBOLS];
                 canonical(&lit_lens, &mut lit_codes)?;
                 let mut dist_codes = [0u16; DIST_SYMBOLS];
                 canonical(&dist_lens, &mut dist_codes)?;
-                self.write_symbols(w, out, &lit_lens, &lit_codes, &dist_lens, &dist_codes)?;
+                self.write_symbols(w, &lit_lens, &lit_codes, &dist_lens, &dist_codes)?;
             }
         }
         Ok(())
     }
 
-    fn write_symbols<B: Allocator>(
+    fn write_symbols(
         &self,
-        w: &mut Bits,
-        out: &mut Vec<u8, B>,
+        w: &mut Writer<'_>,
         lit_lens: &[u8],
         lit_codes: &[u16],
         dist_lens: &[u8],
         dist_codes: &[u16],
     ) -> Result<(), AllocFailure> {
-        let lit = |w: &mut Bits, out: &mut Vec<u8, B>, s: usize| -> Result<(), AllocFailure> {
-            w.put(out, u32::from(at(lit_codes, s)?), u32::from(at(lit_lens, s)?))?;
-            Ok(())
-        };
-        for &sym in self.syms {
-            let [lo, hi, delta, _] = sym.to_le_bytes();
-            if sym & MATCH == 0 {
-                lit(w, out, usize::from(lo))?;
-                continue;
-            }
-            let length = usize::from(delta) + MIN_MATCH;
-            let distance = usize::from(u16::from_le_bytes([lo, hi])) + 1;
-            let lc = usize::from(at(&LEN_CODE, usize::from(delta))?);
-            lit(w, out, 257 + lc)?;
-            w.put(out, word(length - usize::from(at(&LEN_BASE, lc)?))?, u32::from(at(&LEN_EXTRA, lc)?))?;
-            let dc = dist_code(distance);
-            w.put(out, u32::from(at(dist_codes, dc)?), u32::from(at(dist_lens, dc)?))?;
-            w.put(out, word(distance - usize::from(at(&DIST_BASE, dc)?))?, u32::from(at(&DIST_EXTRA, dc)?))?;
+        // Each byte's code, each length's with its extra bits, each distance code's without: `code | bits << 24`.
+        let sent = |code: u32, bits: u32| code | bits << 24;
+        let mut literals = [0u32; 256];
+        for ((to, &code), &len) in literals.iter_mut().zip(lit_codes).zip(lit_lens) {
+            *to = sent(u32::from(code), u32::from(len));
         }
-        lit(w, out, 256)
+        let mut lengths = [0u32; 256];
+        for ((less, to), &code) in (0u32..).zip(&mut lengths).zip(&LEN_CODE) {
+            let code = usize::from(code);
+            let len = u32::from(at(lit_lens, 257 + code)?);
+            let extra = less + 3 - u32::from(at(&LEN_BASE, code)?);
+            *to = sent(u32::from(at(lit_codes, 257 + code)?) | extra << len, len + u32::from(at(&LEN_EXTRA, code)?));
+        }
+        let mut distances = [0u32; DIST_SYMBOLS];
+        for ((to, &code), &len) in distances.iter_mut().zip(dist_codes).zip(dist_lens) {
+            *to = sent(u32::from(code), u32::from(len));
+        }
+        let mut rest = self.span;
+        for &step in self.steps {
+            if step < BYTE {
+                let Some((run, after)) = rest.split_at_checked(step.widen_to::<usize>()) else {
+                    return Err(overflow("deflate run", rest.len()));
+                };
+                rest = after;
+                let (threes, last) = run.as_chunks::<3>();
+                for three in threes {
+                    for &byte in three {
+                        w.send(literals.get(usize::from(byte)).copied().unwrap_or_default());
+                    }
+                    w.flush();
+                }
+                for &byte in last {
+                    w.send(literals.get(usize::from(byte)).copied().unwrap_or_default());
+                }
+                w.flush();
+            } else {
+                rest = rest.get(length(step)..).unwrap_or_default();
+                w.send(lengths.get(length(step) - MIN_MATCH).copied().unwrap_or_default());
+                let less_one = less_one(step);
+                let code = usize::from(DIST_SLOT_CODE.get(distance_slot(less_one)).copied().unwrap_or_default());
+                w.send(distances.get(code).copied().unwrap_or_default());
+                let extra = (less_one + 1).wrapping_sub(usize::from(at(&DIST_BASE, code)?));
+                w.add(extra.widen_to::<u64>(), u32::from(at(&DIST_EXTRA, code)?));
+                w.flush();
+            }
+        }
+        w.put(u32::from(at(lit_codes, 256)?), u32::from(at(lit_lens, 256)?));
+        Ok(())
     }
 
-    fn write_stored<B: Allocator>(&self, w: &mut Bits, out: &mut Vec<u8, B>, last: bool) -> Result<(), AllocFailure> {
+    fn write_stored(&self, w: &mut Writer<'_>, last: bool) -> Result<(), AllocFailure> {
         let count = stored_blocks(self.span.len());
         for i in 0..count {
             let end = ((i + 1) * STORED_MOST).min(self.span.len());
             let piece = self.span.get(i * STORED_MOST..end).ok_or_else(|| overflow("stored block", self.span.len()))?;
-            w.put(out, u32::from(last && i == count - 1), 3)?;
-            w.align(out)?;
+            w.put(u32::from(last && i == count - 1), 3);
+            w.align();
             let len = word(piece.len())?;
-            w.put(out, len | ((!len & 0xffff) << 16), 32)?;
-            out.try_extend_from_slice(piece)?;
+            w.put(len | ((!len & 0xffff) << 16), 32);
+            w.bytes(piece);
         }
         Ok(())
     }

@@ -197,9 +197,13 @@ const Projections = struct {
             .variant => |x| if (v.c.active(.{ .buffer = v.e.v.buffer, .node = n })) try v.node(x.data),
             inline .data_record, .data_tuple => |x| try v.list(x.fields),
             .field => |x| if (v.c.active(.{ .buffer = v.e.v.buffer, .node = n })) try v.node(x.ty),
-            inline .ty_ref, .ty_ptr, .ty_paren, .ty_pattern, .ty_unsafe_binder, .param => |x| try v.node(x.ty),
+            inline .ty_ref, .ty_ptr, .ty_paren, .ty_maybe, .ty_pattern, .ty_unsafe_binder, .param => |x| try v.node(x.ty),
             inline .ty_slice, .ty_array => |x| try v.node(x.elem),
             inline .ty_record, .ty_tuple, .ty_union => |x| try v.list(x.elems),
+            .ty_fails => |x| {
+                try v.node(x.ok);
+                try v.node(x.err);
+            },
             .ty_fn => |x| {
                 try v.list(x.params);
                 try v.node(x.ret);

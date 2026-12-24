@@ -331,6 +331,79 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a square root is one operation, and nothing but its body for a float of another size" {
+    const dispatch = @import("../programs.zig");
+    // The body for `u8` stands for those that call the C library.
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} impl Duplicable for f32 {} impl Duplicable for f64 {} impl Duplicable for u8 {}
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\trait Float: Duplicable { fn other(self)->Self; } impl Float for f32 { fn other(self)->f32{1.0} } impl Float for f64 { fn other(self)->f64{1.0} } impl Float for u8 { fn other(self)->u8{37} }
+        \\#[rustc_intrinsic] fn sqrt<T:Float>(x:T)->T { x.other() }
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "sqrt(1225.0f64) as i32+sqrt(4.0f32) as i32",
+        "sqrt(9u8) as i32",
+        // The nearest numbers to the roots of 2, and a zero keeps its sign.
+        "if transmute::<f64,u64>(sqrt(2.0f64))==0x3ff6a09e667f3bcd&&transmute::<f32,u32>(sqrt(2.0f32))==0x3fb504f3&&transmute::<f64,u64>(sqrt(-0.0f64))==1<<63 {37} else {0}",
+        "let x=sqrt(-1.0f64); if x!=x {37} else {0}",
+    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
+        std.debug.print("root case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code a square root has the bits of the C library's" {
+    // Called through a pointer that nobody knows, or Zig would write the instruction itself.
+    const C = struct {
+        const library = @import("../../../fast/os_fast.zig");
+        var double: *const fn (f64) callconv(.c) f64 = &library.sqrt;
+        var single: *const fn (f32) callconv(.c) f32 = &library.sqrtf;
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mono = @import("../../mono/mod.zig");
+    inline for (.{ f32, f64 }) |E| {
+        const Bits = @Int(.unsigned, @bitSizeOf(E));
+        var product: mono.Product = .{};
+        try @import("../../compile.zig").single(a, try std.fmt.allocPrint(a,
+            \\{0s}
+            \\#[lang="copy"] trait Duplicable {{}} impl Duplicable for {1s} {{}}
+            \\trait Float: Duplicable {{ fn other(self)->Self; }} impl Float for {1s} {{ fn other(self)->{1s}{{1.0}} }}
+            \\#[rustc_intrinsic] fn sqrt<T:Float>(x:T)->T {{ x.other() }}
+            \\#[unsafe(no_mangle)] pub extern "C" fn main(_:i32,x:*mut {1s})->i32{{ unsafe{{*x=sqrt(*x)}} 37 }}
+        , .{ mono.fixture_items, @typeName(E) }), null, &product);
+        var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
+        defer code.deinit();
+        const root = try code.getFn(*const fn (i32, *E) callconv(.c) i32, product.entry);
+        const sign = @as(Bits, 1) << (@bitSizeOf(E) - 1);
+        const inf: Bits = @bitCast(std.math.inf(E));
+        const quiet = (inf >> 1) & ~inf;
+        var random = std.Random.DefaultPrng.init(37);
+        // Zero, the least and the greatest that is not normal, the least normal one, the greatest, infinity, and
+        // numbers that are none, one of which is loud.
+        const smallest: Bits = @bitCast(std.math.floatMin(E));
+        for ([_]Bits{ 0, 1, 2, smallest - 1, smallest, inf - 1, inf, inf + 1, inf | quiet, inf | quiet | 5, @bitCast(@as(E, 1)), @bitCast(@as(E, 2)) }) |magnitude| {
+            for ([_]Bits{ 0, sign }) |s| try same(E, root, if (E == f32) C.single else C.double, magnitude | s);
+        }
+        for (0..20_000) |_| try same(E, root, if (E == f32) C.single else C.double, @truncate(random.next()));
+    }
+}
+
+fn same(comptime E: type, root: *const fn (i32, *E) callconv(.c) i32, wanted: *const fn (E) callconv(.c) E, bits: @Int(.unsigned, @bitSizeOf(E))) !void {
+    errdefer std.debug.print("root of {s} 0x{x}\n", .{ @typeName(E), bits });
+    const Bits = @TypeOf(bits);
+    var got = bits;
+    try std.testing.expectEqual(37, root(0, @ptrCast(&got)));
+    try std.testing.expectEqual(@as(Bits, @bitCast(wanted(@bitCast(bits)))), got);
+}
+
 test "rust.code half vectors round once, as Zig's halves do" {
     if (!fused_halves) return error.SkipZigTest;
     const n = 256;

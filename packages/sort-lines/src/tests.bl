@@ -1,4 +1,5 @@
 use crate::{Filter, Key, Kind, Order, Ordering, Place, Sorter, key};
+use crate::number::{Number, numeric_image};
 use std::fs::File;
 use std::io::{Seek, Write};
 
@@ -45,6 +46,34 @@ fn orders_of_a_line() {
     assert_eq!(by("V", "a1.10\na1.9\na1.9.tar.gz\n.b\n"), ".b\na1.9\na1.9.tar.gz\na1.10\n");
     assert_eq!(by("fr", "a\nB\nc\n"), "c\nB\na\n");
     assert_eq!(by("d", "-b\na\n"), "a\n-b\n");
+}
+
+#[test]
+fn numbers_are_ordered_by_their_keys_as_by_their_digits() {
+    let nines = "9".repeat(17);
+    let long = ["9".repeat(62), "9".repeat(63), "1".to_owned() + &"0".repeat(63), "9".repeat(100)];
+    let short = [
+        "", "x", "-", "-x", "0", "-0", "00", "-0.0", ".", "-.", ".5", "0.5", "-.5", "0.05", "1", "01", "1.", "1.0", "1.5", "1.50", "1.5.7",
+        "10", "9", "12", "123456", "100000000000000000", "100000000000000001", "0.00000000000000001", "0.000000000000000001",
+        "0.0000000000000000010", "12345678901234567", "12345678901234567.0", "12345678901234567.1", "123456789012345678", "1-2", "--1",
+    ];
+    let mut texts: Vec<String> = short.iter().map(|text| text.to_string()).collect();
+    texts.extend([format!("{nines}.0"), format!("{nines}.000001")]);
+    texts.push(move nines);
+    texts.extend(move long);
+    for at in 0..texts.len() {
+        texts.push(format!(" \t-{}", texts[at]));
+    }
+    for a in &texts {
+        for b in &texts {
+            let (left, right) = (numeric_image(a.as_bytes()), numeric_image(b.as_bytes()));
+            let order = Number::read(a.as_bytes()).0.compare(&Number::read(b.as_bytes()).0);
+            let keys = left.key.cmp(&right.key);
+            assert!(keys == .Equal || keys == order, "{a} and {b}: the keys say {keys:?}, the digits {order:?}");
+            assert!(keys != .Equal || order == .Equal || !(left.exact && right.exact), "{a} and {b} have one key and are not equal");
+        }
+    }
+    assert!(numeric_image(b"-12345678901234567").exact && !numeric_image(b"123456789012345678").exact);
 }
 
 #[test]

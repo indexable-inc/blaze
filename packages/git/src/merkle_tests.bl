@@ -130,7 +130,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         let mut git_src = MemStore::new(alloc);
         let mut all_src_oids = with alloc = alloc { Scratch::new() };
 
-        // Build tricky blobs (empty, text, binary).
+        // Build tricky blobs (empty, text, binary, link target).
         let n_blobs = tape.int_in(3usize..=6, "blobs");
         let mut blob_oids = with alloc = alloc { Scratch::new() };
         let mut blob_bodies = with alloc = alloc { Scratch::new() };
@@ -147,10 +147,6 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
                 all_src_oids.push(oid);
             }
         }
-        // A link has a target that a worktree may have. A commit refuses others, and a drawn body
-        // can be one: it can end in a space or have a backslash.
-        let link_oid = git_src.write_object(ObjectKind::Blob, b"a/run.sh").expect("write link");
-        with alloc = alloc { all_src_oids.push(link_oid); }
 
         // Build nested subdirectory `a/` with tricky sibling names `a-b` and `a.txt` so
         // `git_tree_name_cmp` puts `a-b` BEFORE dir `a` (since '-' = 0x2d < '/' = 0x2f)!
@@ -175,7 +171,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
                 &[
                     TreeBuildEntry { mode: 0o100644, name: b"a-b", oid: blob_oids[0] },
                     TreeBuildEntry { mode: 0o040000, name: b"a", oid: sub_tree_oid },
-                    TreeBuildEntry { mode: 0o120000, name: b"link", oid: link_oid },
+                    TreeBuildEntry { mode: 0o120000, name: b"link", oid: blob_oids[1] },
                     TreeBuildEntry { mode: 0o160000, name: b"submod", oid: submod_oid },
                 ],
                 &mut root_tree_buf,
@@ -732,16 +728,37 @@ fn merkle_dual_write_validates_both_ids_and_commit_headers_before_deduplication(
 }
 
 #[test]
-fn merkle_symlinks_resolve_relative_to_their_containing_directory() {
+fn a_tree_takes_any_link_target_and_an_archive_only_those_inside() {
     let alloc = test_alloc();
     let mut store = SimDualStore::new(alloc);
-    let root = MerkleVfs::put_file(&mut store, empty_tree_b3(), "link", 0o120000, b"./README", alloc).unwrap();
-    let nested = MerkleVfs::put_file(&mut store, root.b3, "dir/link", 0o120000, b"../README", alloc).unwrap();
-    assert!(MerkleVfs::rename_path(&mut store, nested.b3, "dir/link", "escape", alloc).is_err());
-    assert!(MerkleVfs::lookup(&store, nested.b3, "dir/link", alloc).unwrap().is_some());
-    assert!(MerkleVfs::put_file(&mut store, root.b3, "link", 0o120000, b"../README", alloc).is_err());
-    // The first component may resolve to the root, even from a nested directory.
-    assert!(MerkleVfs::put_file(&mut store, root.b3, "dir/link", 0o120000, b"alias/../x", alloc).is_err());
+    let empty = empty_tree_b3();
+    for target in crate::engine_tests::ONLY_OBJECTS {
+        let nested = MerkleVfs::put_file(&mut store, empty, "dir/link", 0o120000, target, alloc).unwrap();
+        let root = MerkleVfs::rename_path(&mut store, nested.b3, "dir/link", "link", alloc).unwrap();
+        assert!(MerkleVfs::lookup(&store, root.b3, "link", alloc).unwrap().is_some());
+        let listed = with alloc = alloc {
+            let mut out = Scratch::new();
+            MerkleVfs::list_dir(&store, root.b3, "", &mut out).unwrap();
+            out.len()
+        };
+        assert_eq!(listed, 1);
+        let moved = MerkleVfs::rename_path(&mut store, nested.b3, "dir", "up", alloc).unwrap();
+        assert!(MerkleVfs::lookup(&store, moved.b3, "up/link", alloc).unwrap().is_some());
+        MerkleVfs::sync_path_between_trees(&mut store, moved.b3, empty, "", alloc).unwrap();
+        MerkleVfs::prune_empty_dirs(&mut store, root.b3, alloc).unwrap();
+        let file = MerkleVfs::put_file(&mut store, empty, "file", 0o100644, b"x", alloc).unwrap();
+        let merged = MerkleVfs::merge_trees(&mut store, empty, root.b3, file.b3, MergeOpts::DEFAULT, alloc).unwrap();
+        assert!(MerkleVfs::lookup(&store, merged.tree.b3, "link", alloc).unwrap().is_some());
+        let mut tar = Scratch::new_in(alloc);
+        with alloc = alloc { assert!(MerkleVfs::export_tar(&store, merged.tree.b3, &mut tar).is_err()); }
+    }
+    // A step up is fine as long as it ends inside.
+    let nested = MerkleVfs::put_file(&mut store, empty, "dir/link", 0o120000, b"../README", alloc).unwrap();
+    let root = MerkleVfs::rename_path(&mut store, nested.b3, "dir/link", "link", alloc).unwrap();
+    for (tree, inside) in [(nested, true), (root, false)] {
+        let mut tar = Scratch::new_in(alloc);
+        with alloc = alloc { assert_eq!(MerkleVfs::export_tar(&store, tree.b3, &mut tar).is_ok(), inside); }
+    }
 }
 
 #[test]
