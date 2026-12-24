@@ -78,12 +78,15 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     const loops = try passes.loops();
     const cheaper = to.last and try passes.divisions();
     passes.begin();
+    const gathered = to.last and runs(.gather) and try @import("gather.zig").run(allocator, func, scratch.allocator());
+    try passes.done("gather", gathered);
+    passes.begin();
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
     try passes.done("licm", moved);
     passes.begin();
     const told = to.last and forget(func);
     try passes.before.check(func, "forget", told);
-    if (moved or loops or cheaper or told) try passes.scalar();
+    if (moved or loops or cheaper or gathered or told) try passes.scalar();
     return passes.stats;
 }
 

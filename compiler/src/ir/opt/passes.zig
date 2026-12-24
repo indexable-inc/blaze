@@ -27,6 +27,7 @@ pub const Pass = enum {
     joined_checks,
     scalar_evolution,
     divisions,
+    gather,
     hoisting,
     /// `vector_rules`: what is known of vectors, above all of masks.
     masks,
@@ -46,6 +47,8 @@ pub const Pass = enum {
     reductions,
     byte_search,
     rotation,
+    /// The exchange of bytes that a target has one instruction for.
+    byte_order,
     renames,
     register_wishes,
     /// `vector_homes`: a choice by a mask as one instruction.
