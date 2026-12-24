@@ -968,7 +968,8 @@ fn a_document_releases_its_tree_on_success_and_error() {
 
 #[test]
 fn duplicate_keys_around_the_index_boundary_keep_their_first_position() {
-    for fields in 14..=18 {
+    let boundary = crate::document::INDEX_AT;
+    for fields in (14..=18).chain(boundary - 2..=boundary + 2) {
         let mut text = String::from_str_in(r#"[[],{"first":0"#, heap());
         for i in 1..fields {
             blaze_own::format_into(&mut text, core::format_args!(r#","k{i}":[{i}]"#));
@@ -983,6 +984,31 @@ fn duplicate_keys_around_the_index_boundary_keep_their_first_position() {
         assert_eq!(ok(doc.get("/1")), Some(crate::Node::Map(fields)));
         assert_eq!(ok(doc.get("/1/first/0")), Some(crate::Node::Number("1.2500")));
         assert_eq!(doc.nodes_in(heap()).nth(3), Some((Some("first"), crate::Node::List(1))));
+    }
+}
+
+#[test]
+fn a_key_filter_hit_still_checks_the_whole_decoded_key() {
+    let input = r#"{"":0,"aaa":1,"aba":{"aba":2},"aca":3,"\u0061ba":4}"#;
+    let refused = err(crate::Document::read_in(input.as_bytes(), Limits::SHIPPED, heap()).map(drop));
+    assert_eq!(refused, Error { at: input.find(r#""\u0061ba""#).unwrap(), what: What::DuplicateKey });
+    let limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+    let doc = ok(crate::Document::read_in(input.as_bytes(), limits, heap()));
+    assert_eq!(ok(doc.get("/")), Some(crate::Node::Number("0")));
+    assert_eq!(ok(doc.to_string_in(WriteOptions::COMPACT, heap())).as_str(), r#"{"":0,"aaa":1,"aba":4,"aca":3}"#);
+}
+
+#[test]
+fn documents_escape_decoded_keys_and_values_just_once() {
+    let input = r#"{"晴":"Ω","a\u0022b":"\\\u000a","":"\u0000","a":"\"","x\\y":"\/"}"#;
+    let doc = ok(crate::Document::read_in(input.as_bytes(), Limits::SHIPPED, heap()));
+    let value = ok(read_in(input.as_bytes(), Limits::SHIPPED, heap()));
+    for layout in [WriteOptions::COMPACT, WriteOptions::PRETTY] {
+        for keys in [KeyOrder::Sorted, KeyOrder::Insertion] {
+            let options = WriteOptions { keys, ..layout };
+            let expected = ok(to_string_in(&value, options, heap()));
+            assert_eq!(ok(doc.to_string_in(options, heap())), expected);
+        }
     }
 }
 
