@@ -90,10 +90,10 @@ macro "rule_64" : tactic => `(tactic| (
 
 /-! ### The commands -/
 
-private def lines (path start stop : String) : CommandElabM (List Line) := do
+private def lines (path key : String) : CommandElabM (List Line) := do
   let file := System.FilePath.mk (← getFileName)
   let here ← IO.FS.realPath (file.parent.getD ".")
-  match linesBetween (← source here path) start stop with
+  match linesOf (← source here path) key with
   | .ok found => return found
   | .error e => throwError "{path}: {e}"
 
@@ -109,10 +109,9 @@ def failure (command : Syntax) : CommandElabM (Option MessageData) := do
 private def after (name : Ident) (part : String) := mkIdent (name.getId.appendAfter part)
 def quoted (r : Rule) := liftTermElabM (PrettyPrinter.delab (toExpr r))
 
-/-- `prove_rules NAME PATH START STOP`: `def NAME`, the lines of the file between the two that start so, and
-`theorem NAME_holds`. -/
-elab "prove_rules" table:ident path:str start:str stop:str : command => do
-  let found ← lines path.getString start.getString stop.getString
+/-- `prove_rules NAME PATH KEY`: `def NAME`, the lines of the file that start with the key, and `theorem NAME_holds`. -/
+elab "prove_rules" table:ident path:str key:str : command => do
+  let found ← lines path.getString key.getString
   let mut holds ← `(fun _ h => nomatch h)
   let mut bad := false
   for (line, i) in found.zipIdx.reverse do
@@ -130,9 +129,9 @@ elab "prove_rules" table:ident path:str start:str stop:str : command => do
   elabCommand (← `(command| theorem $(after table "_holds") : ∀ r ∈ $table, ∀ w, Word w → r.Holds w := $holds))
   logInfo m!"{found.length} rules hold for all values at {widths} bits"
 
-/-- `refuse_rules NAME PATH START STOP`: `def NAME` as above, and `theorem NAME_refused`, that each is wrong. -/
-elab "refuse_rules" planted:ident path:str start:str stop:str : command => do
-  let found ← lines path.getString start.getString stop.getString
+/-- `refuse_rules NAME PATH KEY`: `def NAME` as above, and `theorem NAME_refused`, that each is wrong. -/
+elab "refuse_rules" planted:ident path:str key:str : command => do
+  let found ← lines path.getString key.getString
   let mut refused ← `(fun _ h => nomatch h)
   let mut shown := []
   let mut bad := false

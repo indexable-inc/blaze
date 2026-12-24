@@ -1,5 +1,34 @@
-//! The text of a side of a rewrite rule: a name, or `(head argument..)`. `rules.zig` and `vector_rules.zig` say what
-//! the names are. Lean reads the same text (`packages/proofs/BlazeIr/Table.lean`).
+//! The text of rewrite rules, in the files of `learned/`. A line is a key and `LEFT => RIGHT`, with ` if GUARD` behind it
+//! where the rule does not always hold, and `#` starts a remark. A side is a name, or `(head argument..)`. `rules.zig` and
+//! `vector_rules.zig` say what the names are. Lean reads the same text (`packages/proofs/BlazeIr/Table.lean`).
+const std = @import("std");
+
+/// `inverse` is a form of `(not x)`, and `wrong` a mistake that the tests and Lean must find.
+pub const Key = enum { rule, inverse, wrong };
+
+/// `text` is all that stands behind the key.
+pub const Line = struct { text: []const u8, lhs: []const u8, rhs: []const u8, when: []const u8 };
+
+/// The lines of a file with this key, in their order.
+pub fn lines(comptime file: []const u8, comptime key: Key) []const Line {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var out: []const Line = &.{};
+        var rest = std.mem.splitScalar(u8, file, '\n');
+        while (rest.next()) |line| {
+            if (line.len == 0 or line[0] == '#') continue;
+            const space = std.mem.findScalar(u8, line, ' ') orelse @compileError("a line has a key and a rule: " ++ line);
+            if (@field(Key, line[0..space]) != key) continue;
+            const text = line[space + 1 ..];
+            const arrow = std.mem.find(u8, text, " => ") orelse @compileError("no => in " ++ line);
+            const right = text[arrow + 4 ..];
+            const guard = std.mem.find(u8, right, " if ");
+            out = out ++ .{Line{ .text = text, .lhs = text[0..arrow], .rhs = right[0 .. guard orelse right.len], .when = if (guard) |at| right[at + 4 ..] else "always" }};
+        }
+        if (out.len == 0) @compileError("no line starts with " ++ @tagName(key));
+        return out;
+    }
+}
 
 /// `Head` has `parse`, from its name, and `arity`.
 pub fn Text(comptime Leaf: type, comptime Head: type) type {

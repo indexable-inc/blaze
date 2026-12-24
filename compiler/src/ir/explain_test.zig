@@ -182,18 +182,12 @@ const Checker = struct {
     }
 
     fn rule(c: *Checker, x: V, y: V, text: S, b: V) Error!void {
-        var lines = std.mem.splitScalar(u8, @embedFile("opt/rules.zig"), '\n');
+        var lines = std.mem.splitScalar(u8, @embedFile("../learned/words.rules"), '\n');
         while (lines.next()) |line| {
-            if (eq(std.mem.trim(u8, line, " "), "};")) return error.InvalidProof;
-            if (eq(std.mem.trim(u8, line, " "), text) and std.mem.startsWith(u8, text, ".{ \"")) break;
+            if (std.mem.startsWith(u8, line, "rule ") and eq(line["rule ".len..], text)) break;
         } else return error.InvalidProof;
-        var parts = std.mem.splitScalar(u8, text, '"');
-        _ = parts.next();
-        const lhs = parts.next() orelse return error.InvalidProof;
-        _ = parts.next();
-        const rhs = parts.next() orelse return error.InvalidProof;
-        _ = parts.next();
-        const guard = parts.next() orelse "";
+        const lhs, const right = std.mem.cut(u8, text, " => ") orelse return error.InvalidProof;
+        const rhs, const guard = std.mem.cut(u8, right, " if ") orelse .{ right, "" };
         const a = if (field(b, "A") == .null) 0 else try number(field(b, "A"));
         const d = if (field(b, "B") == .null) 0 else try number(field(b, "B"));
         try require(allowed(guard, a, d));

@@ -4,8 +4,8 @@ import BlazeIr.Meaning
 /-!
 # The compiler's table of rewrites, read from its source
 
-`compiler/src/ir/opt/rules.zig`, and `vector_rules.zig` beside it for vectors, are the only places where a rule is
-written. This file reads their lines.
+`compiler/src/learned/words.rules`, and `vectors.rules` beside it for vectors, are the only places where a rule is
+written. This file reads their lines, as `compiler/src/ir/opt/rule_text.zig` does.
 A name or a shape that `Meaning.lean` does not have is an error.
 -/
 
@@ -93,33 +93,36 @@ def Term.parse (text : String) (other : String → Option Leaf := fun _ => none)
   | (term, []) => pure term
   | (_, rest) => throw s!"`{" ".intercalate rest}` is left over"
 
-/-- A line as it stands in the source, and what it says. -/
+/-- What stands behind the key of a line, and what it says. -/
 structure Line where
   text : String
   rule : Rule
 
-/-- `.{ "left", "right" },` or with a guard, as a string in the table and as an enum literal in the tests. -/
-def Line.parse (line : String) : Except String Line := do
-  let bad := throw s!"not a rule: {line}"
-  let (lhs, rhs, guard) ← match line.splitOn "\"" with
-    | [_, l, _, r, ""] => pure (l, r, "always")
-    | [_, l, _, r, " },"] => pure (l, r, "always")
-    | [_, l, _, r, ", .always },"] => pure (l, r, "always")
-    | [_, l, _, r, _, g, " },"] => pure (l, r, g)
+/-- `LEFT => RIGHT`, with ` if GUARD` behind it where it does not always hold. -/
+def Line.parse (text : String) : Except String Line := do
+  let bad {α : Type} : Except String α := throw s!"not a rule: {text}"
+  let [lhs, rest] := text.splitOn " => " | bad
+  let (rhs, guard) ← match rest.splitOn " if " with
+    | [rhs] => pure (rhs, "always")
+    | [rhs, guard] => pure (rhs, guard)
     | _ => bad
   match Guard.named guard with
   | none => throw s!"the guard `{guard}` has no meaning in Meaning.lean"
-  | some guard => pure ⟨line, ⟨← Term.parse lhs, ← Term.parse rhs, guard⟩⟩
+  | some guard => pure ⟨text, ⟨← Term.parse lhs, ← Term.parse rhs, guard⟩⟩
 
-/-- The lines of rules between the line that starts with `start` and the one that starts with `stop`. -/
-def linesBetween (text start stop : String) : Except String (List Line) := do
-  let lines := (text.splitOn "\n").map (·.trimAscii.toString)
-  let body := ((lines.dropWhile (!·.startsWith start)).drop 1).takeWhile (!·.startsWith stop)
-  let body := body.filter fun l => l ≠ "" && !l.startsWith "//" && l != "inline for (.{"
-  if body.isEmpty then throw s!"no rules after `{start}`"
-  body.mapM fun l => match Line.parse l with
-    | .ok r => .ok r
-    | .error e => .error s!"{l}\n  {e}"
+/-- The lines of a file with this key. `#` starts a remark. -/
+def linesOf (file key : String) : Except String (List Line) := do
+  let mut found := #[]
+  for line in file.splitOn "\n" do
+    if line == "" || line.startsWith "#" then continue
+    let first :: rest := line.splitOn " " | throw s!"a line has a key and a rule: {line}"
+    unless ["rule", "inverse", "wrong"].contains first do throw s!"`{first}` is no key: {line}"
+    if first == key then
+      match Line.parse (" ".intercalate rest) with
+      | .ok r => found := found.push r
+      | .error e => throw s!"{line}\n  {e}"
+  if found.isEmpty then throw s!"no line starts with `{key}`"
+  return found.toList
 
 /-- The file at `path` from the root of the repository, which is the first folder above `here` that has it. -/
 partial def source (here : System.FilePath) (path : String) : IO String := do

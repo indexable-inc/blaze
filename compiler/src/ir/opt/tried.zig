@@ -1,5 +1,5 @@
 //! Rewrite rules that a file of choices brings along (`choices.zig`), so that a new one is tried without a build. A line
-//! says what a line of the table in `rules.zig` says:
+//! says what a line of `learned/words.rules` says:
 //!
 //!     rule (add (sub x y) y) => x
 //!     rule (mul x A) => (shl x log2A) if pow2(A)
@@ -432,10 +432,9 @@ test "a rule from a file is read, matched and doubted like one of the table" {
     defer arena.deinit();
     const a = arena.allocator();
     // The whole table can be written in this way, and none of it is found wrong.
-    inline for (table.table) |line| {
-        const text = comptime line[0] ++ " => " ++ line[1] ++ (if (line.len == 3) " if " ++ line[2] else "");
-        errdefer std.debug.print("{s}\n", .{text});
-        try t.expect(wrong(try read(a, text), 300) == null);
+    inline for (table.rules) |rule| {
+        errdefer std.debug.print("{s}\n", .{rule.text});
+        try t.expect(wrong(try read(a, rule.text), 300) == null);
     }
     for ([_][]const u8{
         "(mul x A) => (shl x A-1) if pow2(A)",

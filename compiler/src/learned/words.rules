@@ -1,0 +1,183 @@
+# Every algebraic rewrite of the scalar pass. The left side is the matcher and the right side the builder of what takes its
+# place, so a rewrite that is not here has no code: `rule LEFT => RIGHT`, and ` if GUARD` where it does not always hold.
+# `ir/opt/rules.zig` makes the matcher of these lines while the compiler is compiled, and tests both sides with many
+# values. Lean reads the same lines and proves them for all values (`packages/proofs/BlazeIr`).
+#
+# `x y` any value, `f` an `x` known to be 0 or 1, `A B C` constants. Lower
+# lines see what an upper line left. Guards name the words' width W.
+# `(gep p i S)` is p + i * S. Two forms are no instruction of their own:
+# `(address p D)` is where a load or store at displacement D goes, and
+# `(low8 x)` is what an 8-bit load reads back after a store of x.
+# The scale S and the displacement D are fields of half a word, not values.
+
+rule (sub x x) => 0
+rule (subs_b x x) => 0
+rule (bit_xor x x) => 0
+rule (bit_and x x) => x
+rule (bit_or x x) => x
+rule (add (shl x A) (shl x A)) => (shl x A+1) if A+1<W
+rule (add x x) => (shl x 1)
+
+rule (add x 0) => x
+rule (sub x 0) => x
+rule (bit_or x 0) => x
+rule (bit_xor x 0) => x
+rule (shl x 0) => x
+rule (lsr x 0) => x
+rule (asr x 0) => x
+rule (bit_and x 0) => 0
+rule (bit_and x ones) => x
+rule (mul x 0) => 0
+rule (smulh x 0) => 0
+rule (umulh x 0) => 0
+rule (umulh x 1) => 0
+rule (mul x 1) => x
+rule (mul x A) => (shl x log2A) if pow2(A)
+rule (udiv x 1) => x
+rule (udiv x A) => (lsr x log2A) if pow2(A)
+rule (sdiv x 1) => x
+rule (urem x 1) => 0
+rule (urem x A) => (bit_and x A-1) if pow2(A)
+
+rule (bit_and (bit_and x A) B) => (bit_and x A&B)
+rule (add (add x A) B) => (add x A+B)
+rule (sub (sub x A) B) => (sub x A+B)
+rule (sub (sub A x) B) => (sub A-B x)
+rule (sub (add x A) B) => (add x A-B)
+rule (add (sub x A) B) => (sub x A-B)
+rule (add (sub A x) B) => (sub A+B x)
+# The number comes last: accesses at several distances from x + y then share that sum, and it goes into each of them.
+rule (add y (add x A)) => (add (add x y) A)
+rule (add (add x A) y) => (add (add x y) A)
+# Ring cancellation for wrapping addition and subtraction.
+rule (add (sub x y) y) => x
+rule (add y (sub x y)) => x
+rule (sub (add x y) y) => x
+rule (sub (add y x) y) => x
+rule (sub x (sub x y)) => y
+rule (add (sub x y) (add y z)) => (add x z)
+rule (add (sub x y) (add z y)) => (add x z)
+rule (shl (shl x A) B) => (shl x A+B) if A+B<W
+rule (lsr (lsr x A) B) => (lsr x A+B) if A+B<W
+rule (shl (shl x A) B) => 0 if A,B<W<=A+B
+rule (lsr (lsr x A) B) => 0 if A,B<W<=A+B
+# Hardware shifts wrap the count modulo the word width.
+rule (shl x (bit_and y A)) => (shl x y) if A=W-1
+rule (lsr x (bit_and y A)) => (lsr x y) if A=W-1
+rule (asr x (bit_and y A)) => (asr x y) if A=W-1
+# Opposite rotations.
+rule (bit_or (shl (bit_or (shl x A) (lsr x B)) B) (lsr (bit_or (shl x A) (lsr x B)) A)) => x if A+B=W
+# A shift there and back is a mask, and two masks of one value are one.
+rule (lsr (shl x A) A) => (bit_and x ones>>A) if A<W
+rule (shl (lsr x A) A) => (bit_and x ones<<A) if A<W
+# A field that is taken out and put back where it was.
+rule (shl (bit_and (lsr x A) B) A) => (bit_and x B<<A) if A<W
+rule (bit_or (bit_and x A) (bit_and x B)) => (bit_and x A|B)
+rule (sub x (bit_and x A)) => (bit_and x ~A)
+# A mask of bits that the shift drops anyway.
+rule (lsr (bit_and x A) B) => (lsr x B) if B<W,A>>B=ones>>B
+rule (shl (bit_and x A) B) => (shl x B) if B<W,A<<B=ones<<B
+# Bits that a sign was not copied to.
+rule (bit_and (asr (shl x A) A) B) => (bit_and x B) if A<W,B<=ones>>A
+
+# A test of the top bit is a signed comparison with zero.
+rule (cmp_ne (bit_and x sign) 0) => (cmp_lt x 0)
+rule (cmp_eq (bit_and x sign) 0) => (cmp_le 0 x)
+# Arithmetic right shift by W-1 yields 0 or all-ones (sign extension).
+rule (cmp_eq (asr x A) ones) => (cmp_lt x 0) if A=W-1
+rule (cmp_eq (asr x A) 0) => (cmp_le 0 x) if A=W-1
+rule (cmp_lt (asr x A) ones) => 0 if A=W-1
+rule (cmp_lt 0 (asr x A)) => 0 if A=W-1
+rule (cmp_ult x sign) => (cmp_le 0 x)
+rule (cmp_ult smax x) => (cmp_lt x 0)
+# Every set bit of x & A also occurs in A.
+rule (cmp_ult (bit_and x A) B) => 1 if A<B
+rule (cmp_ule (bit_and x A) B) => 1 if A<=B
+rule (cmp_ult x 0) => 0
+rule (cmp_ule 0 x) => 1
+rule (cmp_ult 0 x) => (cmp_ne x 0)
+rule (cmp_ule x 0) => (cmp_eq x 0)
+rule (cmp_eq f 1) => f
+rule (cmp_ne f 0) => f
+rule (bit_xor f 1) => (cmp_eq f 0)
+# Floating-point comparisons have no such complements: NaN.
+rule (cmp_eq (cmp_eq x y) 0) => (cmp_ne x y)
+rule (cmp_eq (cmp_ne x y) 0) => (cmp_eq x y)
+rule (cmp_eq (cmp_lt x y) 0) => (cmp_le y x)
+rule (cmp_eq (cmp_le x y) 0) => (cmp_lt y x)
+rule (cmp_eq (cmp_ult x y) 0) => (cmp_ule y x)
+rule (cmp_eq (cmp_ule x y) 0) => (cmp_ult y x)
+rule (cmp_ne (cmp_eq x y) 1) => (cmp_ne x y)
+rule (cmp_ne (cmp_ne x y) 1) => (cmp_eq x y)
+rule (cmp_ne (cmp_lt x y) 1) => (cmp_le y x)
+rule (cmp_ne (cmp_le x y) 1) => (cmp_lt y x)
+rule (cmp_ne (cmp_ult x y) 1) => (cmp_ule y x)
+rule (cmp_ne (cmp_ule x y) 1) => (cmp_ult y x)
+rule (cmp_eq (bit_xor x y) 0) => (cmp_eq x y)
+rule (cmp_ne (bit_xor x y) 0) => (cmp_ne x y)
+rule (cmp_eq x x) => 1
+# A distance other than zero leads to another word, however the sum wraps.
+rule (cmp_eq (add x A) x) => 0 if A!=0
+rule (cmp_eq x (add x A)) => 0 if A!=0
+rule (cmp_ne (add x A) x) => 1 if A!=0
+rule (cmp_ne x (add x A)) => 1 if A!=0
+rule (cmp_le x x) => 1
+rule (cmp_ule x x) => 1
+rule (cmp_ne x x) => 0
+rule (cmp_lt x x) => 0
+rule (cmp_ult x x) => 0
+# From B to A, both included. Below B the difference wraps to more than A-B.
+rule (bit_and (cmp_ule B x) (cmp_ule x A)) => (cmp_ule (sub x B) A-B) if B<=A
+rule (bit_or (cmp_ult x B) (cmp_ult A x)) => (cmp_ult A-B (sub x B)) if B<=A
+
+# All or nothing of a value, as a sum or a difference that saturates is written.
+rule (bit_or y (sub 0 f)) => (select f ones y)
+rule (bit_or (sub 0 f) y) => (select f ones y)
+rule (bit_and y (sub 0 f)) => (select f y 0)
+rule (bit_and (sub 0 f) y) => (select f y 0)
+rule (bit_and y (sub f 1)) => (select f 0 y)
+rule (bit_and (sub f 1) y) => (select f 0 y)
+rule (select 0 x y) => y
+rule (select A x y) => x if A!=0
+rule (select x y y) => y
+rule (select f 1 0) => f
+rule (select f 0 1) => (cmp_eq f 0)
+rule (select f (add y 1) y) => (add y f)
+rule (select f (sub y 1) y) => (sub y f)
+rule (select (cmp_lt x 0) (cmp_le 0 x) 0) => 0
+rule (select (cmp_le 0 x) (cmp_lt x 0) 0) => 0
+rule (gep x 0 A) => x
+rule (address (gep x A B) C) => (address x A*B+C) if A*B+C<2^(W/2)
+rule (address (add x A) C) => (address x A+C) if A+C<2^(W/2)
+rule (low8 x) => (bit_and x 0xff)
+rule (low16 x) => (bit_and x 0xffff)
+rule (low32 x) => (bit_and x 0xffffffff)
+rule (low64 x) => x
+
+# Mistakes that the test and Lean must find.
+wrong (mul x A) => (shl x A-1) if pow2(A)
+wrong (udiv x A) => (lsr x A) if pow2(A)
+wrong (shl (shl x A) B) => (shl x A+B)
+wrong (shl (shl x A) B) => 0 if A+B<W
+wrong (add x x) => (shl x 0)
+wrong (urem x A) => (bit_and x A) if pow2(A)
+wrong (cmp_eq (cmp_lt x y) 0) => (cmp_lt y x)
+wrong (cmp_eq (bit_and x sign) 0) => (cmp_lt 0 x)
+wrong (cmp_ult (bit_and x A) B) => 1 if A<=B
+wrong (cmp_eq x 1) => x
+wrong (bit_or (shl (bit_or (shl x A) (lsr x B)) B) (lsr (bit_or (shl x A) (lsr x B)) A)) => x if A+B<W
+wrong (select A x y) => y if A!=0
+wrong (select A x y) => x
+wrong (select x (add y 1) y) => (add y x)
+wrong (gep x 1 A) => x
+wrong (address (gep x A B) C) => (address x A*B+C) if A!=0
+wrong (low16 x) => (bit_and x 0xff)
+wrong (shl (bit_and (lsr x A) B) A) => (bit_and x B) if A<W
+wrong (sub x (sub x y)) => x
+wrong (low32 x) => x
+wrong (add y (add x A)) => (add (sub x y) A)
+wrong (bit_and (asr (shl x A) A) B) => (bit_and x B) if A<W
+wrong (bit_and (cmp_ule B x) (cmp_ule x A)) => (cmp_ule (sub x B) A-B)
+wrong (bit_and (cmp_ule B x) (cmp_ule x A)) => (cmp_ult (sub x B) A-B) if B<=A
+wrong (bit_or (cmp_ult x B) (cmp_ult A x)) => (cmp_ule A-B (sub x B)) if B<=A
+wrong (bit_and (cmp_ule B x) (cmp_ule x A)) => (cmp_ule (sub B x) A-B) if B<=A

@@ -19,7 +19,7 @@ All three, measured in turns on one machine, and shown again for every release:
 | | |
 |---|---|
 | One fact store, with a reason for each fact | there: `facts.zig`, `flow.zig` |
-| Scalar rules are data, each proved for all values | there: `rules.zig`, `vector_rules.zig`, proofs in `packages/proofs` |
+| Scalar rules are data, each proved for all values | there: `src/learned/*.rules`, proofs in `packages/proofs` |
 | Control flow is data flow: `Option`, `match` and drop flags dissolve | there: `thread.zig`, `joins.zig` |
 | The front end hands over a loop with its body in it | there for `yields`: [loops](/compiler/design/loops.md) |
 | **One loop form** | **no.** `autovec`, `periodic`, `reductions`, `scev`, `byte_search`, `checked`, `loop_egraph` and `fusion` each match loops of their own shape, more than 6,000 lines |

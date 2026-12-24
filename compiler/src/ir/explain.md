@@ -85,8 +85,8 @@ instruction array for extra constants and the inputs of chained rules.
 Each stage reserves the local indices immediately following its instructions
 for these extra terms. Use the explicit IDs, including for operand lookup.
 
-* ["rule",text,bindings] names a complete trimmed tuple line of
-  [the table](opt/rules.zig), including punctuation. Match the left and
+* ["rule",text,bindings] names a line of [the table](../learned/words.rules):
+  all that stands behind the word `rule`. Match the left and
   right trees and check the guard with W=64. x,y,f are IDs, A,B,C unsigned
   constants (including gep scale). Unused bindings are null. Require a
   proof that f is boolean. Allow reversal at commutative operations.
