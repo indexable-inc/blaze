@@ -193,3 +193,10 @@ fn signed(queue: anytype, t: T, bits: u128) !?i128 {
     const unused: u7 = @intCast(128 - @as(u32, x.bits));
     return if (x.signed) @as(i128, @bitCast(bits << unused)) >> unused else @bitCast(bits << unused >> unused);
 }
+
+/// Use the IR meaning when it is known so vector optimizations see the operands.
+pub fn instruction(b: *ssa.SsaBuilder, x: ssa.Machine.One, args: []const ssa.ValueId) !ssa.ValueId {
+    if (vendor.binaryVector(x)) |op| return b.v128(op, args[0], args[1]);
+    const word: ssa.IrType = if (x.out.size == 8) .u64 else .u32;
+    return b.encoded(x.code, if (x.words) word else .u8x16, args);
+}
