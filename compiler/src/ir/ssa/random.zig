@@ -52,7 +52,8 @@ pub fn program(a: Allocator, seed: u64) !ssa.Module {
 }
 
 /// Null when the program does what the interpreter cannot follow, such as a loop for longer than its fuel.
-pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u64) Allocator.Error!?Outcome {
+/// `lie` is the claim of error.FalseClaim.
+pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u64, lie: *?ssa.Interp.Lie) error{ FalseClaim, OutOfMemory }!?Outcome {
     var i = ssa.Interp.init(a, m, .{ .fuel = steps });
     const array = i.allocate(array_bytes, 8) catch unreachable;
     const object = i.allocate(array_bytes, 8) catch unreachable;
@@ -73,6 +74,10 @@ pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u
         error.Unknown => {
             std.log.debug("stopped at {?}", .{i.stopped});
             return null;
+        },
+        error.FalseClaim => {
+            lie.* = i.lie;
+            return error.FalseClaim;
         },
         error.OutOfMemory => return error.OutOfMemory,
     }
@@ -96,43 +101,74 @@ fn inputs(seed: u64) [8][words]u64 {
     return all;
 }
 
-/// error.Different when a program returns, stores or stops differently after `change`, and error.NotFollowed when
-/// the interpreter cannot say, though it could before.
+/// Programs that once came out wrong, each with what was wrong then.
+const again = [_]u64{
+    604, // Threading cut both entries of a loop, and whoever asked for a value in it never came to an end.
+    1358, // A copy that says something of its value got another one that agrees only in the bits that are read.
+};
+
+/// error.Different when a program returns, stores or stops differently after `change`, error.FalseClaim when a copy says
+/// of its value what is not so, and error.NotFollowed when the interpreter cannot say, though it could before.
 /// `change` keeps the number of the last function, and leaves a valid module.
-/// BLAZE_RANDOM_SEEDS asks for more programs than `least`. BLAZE_RANDOM_PROGRAM names one, which alone runs and is
-/// printed before and after `change`.
+///
+/// Runs the programs from 0 to `least`, and those of `again`. The environment asks for others:
+/// BLAZE_RANDOM_SEEDS for more than `least`, BLAZE_SEED for a stretch of programs of its own instead of those from 0,
+/// and BLAZE_RANDOM_PROGRAM for one alone, which is printed before and after `change`.
 pub fn check(a: Allocator, least: usize, change: anytype) !void {
-    const seeds = @max(least, try number("BLAZE_RANDOM_SEEDS") orelse 0);
-    const alone = try number("BLAZE_RANDOM_PROGRAM");
-    var compared: usize = 0;
-    for (alone orelse 0..if (alone) |seed| seed + 1 else seeds) |seed| {
-        errdefer std.debug.print("random program {d}\n", .{seed});
-        var m = try program(a, seed);
-        defer m.deinit(a);
-        try ssa.validateModule(a, &m);
-        const id: ssa.FnId = functions - 1;
-        const all = inputs(seed);
-        var before: [all.len]?Outcome = undefined;
-        for (all, &before) |input, *o| o.* = try outcome(a, &m, id, input);
-        if (alone != null) show(&m, "before");
-        try change(a, &m);
-        if (alone != null) show(&m, "after");
-        try ssa.validateModule(a, &m);
-        for (all, before) |input, o| {
-            const want = o orelse continue;
-            errdefer std.debug.print("with {any}\n", .{input});
-            const got = try outcome(a, &m, id, input) orelse return error.NotFollowed;
-            if (!std.meta.eql(want, got)) return error.Different;
-            compared += 1;
-        }
+    if (try number("BLAZE_RANDOM_PROGRAM")) |seed| {
+        _ = try single(a, seed, change, true);
+        return;
     }
+    const count = @max(least, try number("BLAZE_RANDOM_SEEDS") orelse 0);
+    const start = (try number("BLAZE_SEED") orelse 0) *% stretch;
+    var compared: usize = 0;
+    for (0..count) |k| compared += try single(a, start +% k, change, false);
     // Most of the programs must say something.
-    if (alone == null) try std.testing.expect(compared >= seeds * 4);
+    try std.testing.expect(compared >= count * 4);
+    for (again) |seed| _ = try single(a, seed, change, false);
+}
+/// Two values of BLAZE_SEED have no program in common, up to this many programs each.
+const stretch = 100_000;
+
+/// For how many inputs program `seed` could be compared.
+fn single(a: Allocator, seed: u64, change: anytype, loud: bool) !usize {
+    // A crash says no more than what the runner knows.
+    const runner = @import("root");
+    if (@hasDecl(runner, "program")) runner.program.store(seed, .monotonic);
+    defer if (@hasDecl(runner, "program")) runner.program.store(runner.no_program, .monotonic);
+    errdefer std.debug.print("random program {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
+    var m = try program(a, seed);
+    defer m.deinit(a);
+    try ssa.validateModule(a, &m);
+    const id: ssa.FnId = functions - 1;
+    const all = inputs(seed);
+    var before: [all.len]?Outcome = undefined;
+    var lie: ?ssa.Interp.Lie = null;
+    errdefer if (lie) |x| {
+        std.debug.print("false claim: %{d} of {s} says", .{ x.copy, x.in });
+        if (x.known.nonzero) std.debug.print(" not zero", .{});
+        if (x.known.below != 0) std.debug.print(" below {d}", .{x.known.below});
+        std.debug.print(" of %{d}, which is {d}\n", .{ x.of, x.word });
+    };
+    for (all, &before) |input, *o| o.* = try outcome(a, &m, id, input, &lie);
+    if (loud) show(&m, "before");
+    try change(a, &m);
+    if (loud) show(&m, "after");
+    try ssa.validateModule(a, &m);
+    var compared: usize = 0;
+    for (all, before) |input, o| {
+        const want = o orelse continue;
+        errdefer std.debug.print("with {any}\n", .{input});
+        const got = try outcome(a, &m, id, input, &lie) orelse return error.NotFollowed;
+        if (!std.meta.eql(want, got)) return error.Different;
+        compared += 1;
+    }
+    return compared;
 }
 
-fn number(name: [:0]const u8) !?usize {
+fn number(name: [:0]const u8) !?u64 {
     if (@import("builtin").os.tag == .windows) return null;
-    return try std.fmt.parseInt(usize, std.testing.environ.getPosix(name) orelse return null, 10);
+    return try std.fmt.parseInt(u64, std.testing.environ.getPosix(name) orelse return null, 10);
 }
 
 /// One line for each instruction, with its fields as they are.
@@ -705,8 +741,9 @@ test "a random program does the same each time, and a wrong change of one is fou
         defer m.deinit(a);
         const all = inputs(seed);
         var before: [all.len]?Outcome = undefined;
+        var lie: ?ssa.Interp.Lie = null;
         for (all, &before) |input, *o| {
-            o.* = try outcome(a, &m, functions - 1, input);
+            o.* = try outcome(a, &m, functions - 1, input, &lie);
         }
         // Every comparison with a bound lets one more through.
         for (m.functions.items) |*f| for (f.insts.items(.op)) |*op| {
@@ -714,8 +751,11 @@ test "a random program does the same each time, and a wrong change of one is fou
         };
         for (all, before) |input, o| {
             const want = o orelse continue;
-            const got = try outcome(a, &m, functions - 1, input) orelse continue;
-            if (std.meta.eql(want, got)) continue;
+            // Some of those bounds are what a copy then says of the word.
+            if (outcome(a, &m, functions - 1, input, &lie)) |after| {
+                const got = after orelse continue;
+                if (std.meta.eql(want, got)) continue;
+            } else |err| if (err != error.FalseClaim) return err;
             found += 1;
             break;
         }

@@ -172,6 +172,8 @@ pub const Signature = struct {
     /// A parameter or the result has the length of a slice as its limit, as in `i: 0..xs.len()`.
     /// A caller asks here, so that the rest of the declaration's text is none of its business.
     measured: bool = false,
+    /// A parameter or the result names a length, as in `ys: [T; n]`. Asked here for the same reason.
+    named: bool = false,
     /// Of a closure whose types come from a bound with a binder: its inputs and result
     /// again, with the lifetimes that the binder names. `sig` has them erased.
     bound: ty.List = .no_args,

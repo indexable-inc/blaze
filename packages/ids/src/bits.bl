@@ -818,7 +818,7 @@ impl<I: BitIndex> Iterator for Ones<'_, I> {
 
 /// A word at a time.
 impl<I: BitIndex> Walk for Ones<'_, I> {
-    fn run(self) yields I {
+    gen fn run(self) -> I {
         for bit in set_bits(self.front) {
             yield I::from_bit(self.front_at + bit);
         }
@@ -836,7 +836,7 @@ impl<I: BitIndex> Walk for Ones<'_, I> {
 }
 
 /// The set bits of `word`, lowest first.
-fn set_bits(word: u64) yields usize {
+gen fn set_bits(word: u64) -> usize {
     let mut left = word;
     while left != 0 {
         yield left.trailing_zeros().widen_to::<usize>();

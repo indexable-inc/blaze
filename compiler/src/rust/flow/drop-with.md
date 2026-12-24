@@ -72,6 +72,9 @@ goes through the usual move and loan checks, including on unwind.
   its `using` parameter where the value was bound: the innermost `with` that
   has an eligible provider, then the `using` clause. A plain `let` never
   counts here. A value that came in as an argument is not of this kind.
+- With no eligible provider, a value that goes out of scope is refused. If only
+  a panic loses it, it leaks: `fn new() -> Self { Self { list: Vec::new(), n: count() } }`
+  has nothing that could end the list when `count` panics.
 - Two names do not prove two providers. `arena.alloc()` called twice gives
   two handles to one arena, and so does a copy or a shared borrow. Only two
   `&mut` borrows of different storage prove it, and only then is a program
@@ -80,6 +83,23 @@ goes through the usual move and loan checks, including on unwind.
   still owed (9010).
 - When different origins reach one end, finish the values on their
   separate paths before joining. Flow never inserts a runtime selector.
+
+## What generic code does not end
+
+A body is checked once for all its instances, and it does not know that a
+type parameter owes an end. So a `T` that such a body drops is dropped, and
+its `End` never runs, with a context or without one:
+
+```rust
+fn forget<T>(move x: T) {}   // forget(ticket) neither ends nor abandons it
+impl<T> End for Vec<T> { .. { let item = unsafe(contract) { take(self.0) }; } .. }
+```
+
+Nothing refuses this. Until a bound can say it, a container ends its items
+only where their type is written, and by hand: the body of an `end` or an
+`abandon` is refused (`GapTeardownPart`) if a value with a context of its own
+is still owed where it goes out of scope. The receiver is discharged there
+already, and one flag cannot tell the two apart after a join.
 
 ## What is not proved
 

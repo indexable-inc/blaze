@@ -300,9 +300,10 @@ fn checkEnd(library: []const u8, src: []const u8, want: u64) !void {
     try std.testing.expectEqual(want, try machine.call(product.entry, &.{}));
 }
 
-test "rust.ownership nested Vec uses the End provider at the brace, return and panic" {
-    // Two one-slot allocations in a stack arena. Only the vectors own the
+test "rust.ownership a one-slot list in another uses the End provider at the brace, return and panic" {
+    // Two one-slot allocations in a stack arena. Only the lists own the
     // initialized slots. The allocator records one digit per returned slot.
+    // The outer one ends its item by hand, and knows the type of it: `flow/drop-with.md` says why.
     const library = @import("ownership.zig").provided ++ panicSupport ++
         \\#[rustc_intrinsic] unsafe fn read_via_copy<T>(p:*const T)->T;
         \\#[rustc_intrinsic] unsafe fn write_via_move<T>(p:*mut T,v:T);
@@ -311,25 +312,33 @@ test "rust.ownership nested Vec uses the End provider at the brace, return and p
     ;
     const src =
         \\#![no_main] use dep::*;
-        \\type Vec<T>(*mut T,usize,usize)
-        \\impl<T> End for Vec<T> {
+        \\type One(*mut i32,usize,usize)
+        \\impl End for One {
+        \\    type With=*mut i32;
+        \\    fn end(move self,move a:*mut i32)->Result<(),!>{record(a,1);Ok(())}
+        \\    fn abandon(move self,move a:*mut i32){record(a,2);}
+        \\}
+        \\type Nest(*mut One,usize,usize)
+        \\impl End for Nest {
         \\    type With=*mut i32;
         \\    fn end(move self,move a:*mut i32)->Result<(),!>{
-        \\        {let item=unsafe(contract){take(self.0)};}
+        \\        let item=unsafe(contract){take(self.0)};
+        \\        match move item.end(a){Ok(())=>{},Err(e)=>e}
         \\        record(a,1); Ok(())
         \\    }
         \\    fn abandon(move self,move a:*mut i32){
-        \\        {let item=unsafe(contract){take(self.0)};}
+        \\        let item=unsafe(contract){take(self.0)};
+        \\        match move item.end(a){Ok(())=>{},Err(e)=>e}
         \\        record(a,2);
         \\    }
         \\}
         \\fn work(move a:*mut i32,move route:i32){
         \\    let mut cell=7i32;
         \\    let mut storage=(0usize,0usize,0usize);
-        \\    let slot=&raw mut storage as *mut Vec<i32>;
-        \\    let inner=Vec(&raw mut cell,1,1);
+        \\    let slot=&raw mut storage as *mut One;
+        \\    let inner=One(&raw mut cell,1,1);
         \\    unsafe(contract){put(slot,move inner);}
-        \\    let outer=Vec(slot,1,1);
+        \\    let outer=Nest(slot,1,1);
         \\    if route==1 {return;}
         \\    if route==2 {raise()}
         \\    record(a,3);

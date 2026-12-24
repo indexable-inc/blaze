@@ -321,7 +321,7 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
 
     /// The elements of either.
     #[inline]
-    pub fn union<'a>(&'a self, other: &'a Self) yields &'a T {
+    pub gen fn union<'a>(&'a self, other: &'a Self) -> &'a T {
         // The larger first, so the rest walked against it is the smaller.
         let (larger, smaller) = if self.len() >= other.len() { (self, other) } else { (other, self) };
         for it in larger {
@@ -334,7 +334,7 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
 
     /// The elements of both, walking the smaller.
     #[inline]
-    pub fn intersection<'a>(&'a self, other: &'a Self) yields &'a T {
+    pub gen fn intersection<'a>(&'a self, other: &'a Self) -> &'a T {
         let (smaller, larger) = if self.len() <= other.len() { (self, other) } else { (other, self) };
         for it in smaller {
             if larger.contains(it) {
@@ -345,7 +345,7 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
 
     /// The elements of this one not in `other`.
     #[inline]
-    pub fn difference<'a>(&'a self, other: &'a Self) yields &'a T {
+    pub gen fn difference<'a>(&'a self, other: &'a Self) -> &'a T {
         for it in self {
             if !other.contains(it) {
                 yield it;
@@ -355,7 +355,7 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
 
     /// The elements of exactly one.
     #[inline]
-    pub fn symmetric_difference<'a>(&'a self, other: &'a Self) yields &'a T {
+    pub gen fn symmetric_difference<'a>(&'a self, other: &'a Self) -> &'a T {
         for it in self.difference(other) {
             yield it;
         }

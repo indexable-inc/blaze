@@ -333,6 +333,73 @@ test "rust.ext_safe only what is not proved keeps a check" {
     }
 }
 
+test "rust.ext_safe an older edition keeps the check of what may have changed or wrapped" {
+    const cell = "#[lang=\"unsafe_cell\"] struct Hole<T> { v: T } struct Cell<T> { v: Hole<T> } fn poke<T>(_: &T) {} fn read(_: &Cell<usize>) -> usize { 0 } ";
+    const calls = "fn set(_: *mut usize) {} struct Keep { p: *mut usize } impl Keep { fn write(&self) { unsafe { *self.p = 9 } } } static mut N: usize = 0; fn other() {} ";
+    const rows = [_]struct { []const u8, usize }{
+        // A raw pointer made from a `&mut` that lives on.
+        .{ calls ++ "fn f(a: &[u8; 4], mut n: usize) -> u8 { let r = &mut n; let p = r as *mut usize; if *r < 4 { set(p); a[*r] } else { 0 } }", 1 },
+        .{ calls ++ "fn f(a: &[u8; 4], mut n: usize) -> u8 { let r = &mut n; let p = r as *mut usize; if *r < 4 { unsafe { *p = 9 }; a[*r] } else { 0 } }", 1 },
+        .{ calls ++ "fn f(a: &[u8; 4], r: &mut usize) -> u8 { let p = r as *mut usize; if *r < 4 { unsafe { *p = 9 }; a[*r] } else { 0 } }", 1 },
+        .{ calls ++ "fn f(a: &[u8; 4], mut n: usize) -> u8 { let r = &mut n; let k = Keep { p: r as *mut usize }; if *r < 4 { k.write(); a[*r] } else { 0 } }", 1 },
+        .{ calls ++ "fn f(a: &[u8; 4], mut n: usize) -> u8 { let k = Keep { p: &raw mut n }; if n < 4 { k.write(); a[n] } else { 0 } }", 1 },
+        .{ calls ++ "fn f(a: &[u8; 4], mut n: usize) -> u8 { let k = Keep { p: &raw mut n }; if n < 4 { unsafe { *k.p = 9 }; a[n] } else { 0 } }", 1 },
+        .{ calls ++ "fn f(a: &[u8; 4], mut n: usize) -> u8 { let r = &mut n; let p = r as *mut usize; if *r < 4 { a[*r] } else { 0 } }", 0 },
+        // The same of a slice. Its elements are not followed, so the first subscript has its check as well.
+        .{ calls ++ "fn ptr(_: &mut [usize]) -> *mut usize { loop {} } fn f(a: &[u8; 4], s: &mut [usize]) -> u8 { let p = ptr(s); if s[0] < 4 { unsafe { *p = 9 }; a[s[0]] } else { 0 } }", 3 },
+        .{ calls ++ "fn ptr(_: &mut [usize]) -> *mut usize { loop {} } fn f(a: &[u8; 4], s: &mut [usize; 2]) -> u8 { let p = ptr(s); if s[0] < 4 { unsafe { *p = 9 }; a[s[0]] } else { 0 } }", 1 },
+        // A static that anyone may write.
+        .{ calls ++ "fn f(a: &[u8; 4]) -> u8 { unsafe { if N < 4 { other(); a[N] } else { 0 } } }", 1 },
+        .{ calls ++ "fn f(a: &[u8; 4]) -> u8 { unsafe { if N < 4 { let p = &raw mut N; *p = 9; a[N] } else { 0 } } }", 1 },
+        // A cell deeper in.
+        .{ cell ++ "fn f(a: &[u8; 4], x: &Hole<usize>) -> u8 { if x.v < 4 { poke(x); a[x.v] } else { 0 } }", 1 },
+        .{ cell ++ "fn f(a: &[u8; 4], x: &(Cell<usize>, usize)) -> u8 { if x.0.v.v < 4 { poke(x); a[x.0.v.v] } else { 0 } }", 1 },
+        .{ cell ++ "fn f(a: &[u8; 4], x: &(Cell<usize>, usize)) -> u8 { if x.1 < 4 { poke(x); a[x.1] } else { 0 } }", 0 },
+        .{ cell ++ "fn f(a: &[u8; 4], x: &[Cell<usize>; 2]) -> u8 { if x[0].v.v < 4 { poke(x); a[x[0].v.v] } else { 0 } }", 1 },
+        .{ cell ++ "enum E { A(Cell<usize>), B } fn f(a: &[u8; 4], x: &E) -> u8 { match x { E::A(c) => if c.v.v < 4 { poke(x); a[c.v.v] } else { 0 }, E::B => 0 } }", 1 },
+        // A `&usize` into a cell, which only the source that declares the cell can make: nothing may write there while it is used.
+        .{ cell ++ "enum E { A(Hole<usize>), B } fn f(a: &[u8; 4], x: &E) -> u8 { match x { E::A(Hole { v }) => if *v < 4 { poke(x); a[*v] } else { 0 }, E::B => 0 } }", 0 },
+        .{ cell ++ "fn f(a: &[u8; 4], x: &Cell<usize>) -> u8 { if read(x) < 4 { poke(x); a[read(x)] } else { 0 } }", 1 },
+        // A distance of 64 is one of 0.
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { let m = (1usize << n) - 1; a[m] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n < 2 { return 0; } if n > 64 { return 0; } let m = 1usize << n; if m > 7 { return 0; } a[m - 4] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n < 2 { return 0; } if n > 63 { return 0; } let m = 1usize << n; if m > 7 { return 0; } a[m - 4] }", 0 },
+        .{ "fn f(a: &[u8; 1], n: usize) -> u8 { if n > 64 { return 0; } let m = 1usize << n; a[m - 1] }", 1 },
+        .{ "fn f(a: &[u8; 1], n: i32) -> u8 { let m = 1usize << n; a[m - 1] }", 1 },
+        .{ "fn f(a: &[u8; 8], n: usize) -> u8 { if n > 2 { return 0; } a[1usize << n] }", 0 },
+        // What a cast cuts off, and sums that wrap.
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n as u8 as usize > 3 { return 0; } a[n] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { let k = n as u8 as usize; if k > 3 { return 0; } a[k] }", 0 },
+        .{ "fn f(a: &[u8; 4], n: i64) -> u8 { if n > 3 { return 0; } a[n as usize] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: i64) -> u8 { if n > 3 { return 0; } if n < 0 { return 0; } a[n as usize] }", 0 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n < 4 { return 0; } let k = n + 1; if k > 4 { return 0; } a[k] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n + 1 > 4 { return 0; } a[n] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n > 4 { return 0; } a[n - 1] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n > 4 { return 0; } if n == 0 { return 0; } a[n - 1] }", 0 },
+        .{ "fn f(a: &[u8; 4]) -> u8 { let n = 18446744073709551615usize; a[n + 1] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: u8) -> u8 { if n < 253 { return 0; } a[(n + 3) as usize] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { if n * 2 > 6 { return 0; } a[n] }", 1 },
+        // The quotient has a check in every edition. The negation has none.
+        .{ "fn f(a: &[u8; 4], n: i8) -> u8 { let k = n / -1; if k > 3 { return 0; } if k < 0 { return 0; } a[k as usize] }", 1 },
+        .{ "fn f(a: &[u8; 4], n: i32) -> u8 { if n > 0 { return 0; } let k = -n; if k > 3 { return 0; } a[k as usize] }", 1 },
+        // A counter that goes past its end.
+        .{ "impl usize { fn wrapping_add(self, _: usize) -> usize { self } } fn f(a: &[u8; 4], n: usize) { let mut i = 0usize; while i != n { a[i]; i = i.wrapping_add(3); } }", 1 },
+        .{ "fn f(a: &[u8; 4], n: usize) { let mut i = 0usize; while i != n { a[i]; i = i + 3; } }", 1 },
+        .{ "fn f(a: &[u8; 4]) { let mut i = 0usize; while i != 4 { a[i]; i = i + 3; } }", 1 },
+        .{ "fn f(a: &[u8], n: usize) { let mut i = 0usize; while i < n { if i >= a.len() { return; } a[i]; i = i + 3; } }", 0 },
+        .{ "fn f(a: &[u8; 9], n: usize) { let mut i = 5usize; while i > 4 { if i > 8 { return; } a[i]; i = i - 1; } a[i]; }", 0 },
+        .{ "fn f(a: &[u8; 9], n: usize) { let mut i = n; while i < 9 { a[i]; i = i - 1; } a[i]; }", 1 },
+    };
+    for ([_]Edition{ .rust2021, .rust2024 }) |edition| for (rows) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var kept: Kept = .{};
+        errdefer std.debug.print("{t} {s}\n", .{ edition, case[0] });
+        try t.expectEqual(null, try counted(arena.allocator(), case[0], edition, &kept));
+        try t.expectEqual(case[1], kept.checks);
+    };
+}
+
 test "rust.ext_safe a proof that takes too many steps leaves an older edition its checks" {
     for ([_]struct { loops: usize, checks: u32 }{ .{ .loops = 2, .checks = 0 }, .{ .loops = 80, .checks = 240 } }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);

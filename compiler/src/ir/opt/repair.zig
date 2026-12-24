@@ -123,7 +123,10 @@ const Walk = struct {
             }
             if (defs.at(preds[0])) |id| break id;
             at = preds[0];
-        } else unreachable;
+            // More steps than blocks go round a ring, and the one way into each block of it comes from the ring. So
+            // nothing enters it: a loop with two entries lost both. The definition dominates each use that runs, and
+            // would have been met on the way, so this use does not run.
+        } else defs.value;
         var fill = block;
         while (w.here[fill] == NONE) {
             w.here[fill] = found;

@@ -216,6 +216,41 @@ test "CFG drops a dead incoming value when a branch becomes a jump" {
     try std.testing.expectEqual(41, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
 }
 
+test "a shift of every lane by one number, and a vector that is nothing but zeros, have the type of what they became" {
+    const a = std.testing.allocator;
+    const V = ssa.VectorOp;
+    for ([_]struct { V, u64, V }{
+        .{ .vshl_u16x8, 0x0003_0003_0003_0003, .vshli },
+        .{ .vshr_u32x4, 0x0000_0005_0000_0005, .vshri },
+        .{ .vshr_i16x8, 0x0007_0007_0007_0007, .vsari },
+        .{ .vshr_i64x2, 9, .vsari },
+        // Twice, so that no bit is left.
+        .{ .vshl_u16x8, 0x0008_0008_0008_0008, .vxor128 },
+    }) |case| {
+        errdefer std.debug.print("{t}\n", .{case[0]});
+        var b = try ssa.SsaBuilder.init(a, "lanes", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const y = try b.v128(.vsplat64, try b.constU64(case[1]), ssa.NONE);
+        var x = try b.load128(.u8x16, p, 0);
+        if (case[2] == .vxor128) x = try b.v128(case[0], x, y);
+        try b.store128(p, try b.v128(case[0], x, y), 16);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFunc(a, &f);
+        // It refuses a vector whose type is not that of its operation.
+        try ssa.validateFunc(a, &f, null);
+        var found = false;
+        for (f.insts.items(.op), f.insts.items(.aux), f.insts.items(.ty)) |op, aux, ty| if (op == .v128 and V.decode(aux) == case[2]) {
+            found = true;
+            try std.testing.expectEqual(case[2].valueType(), ty);
+        };
+        try std.testing.expect(found);
+    }
+}
+
 test "release bit identities preserve word boundaries after GVN and compaction" {
     const a = std.testing.allocator;
     const Case = enum { masks, shift, discard, rotate, sign, positive, quotient, remainder, signed };

@@ -203,6 +203,9 @@ fn Walk(comptime Q: type) type {
         /// trait may dispatch elsewhere, and a pointer has erased the signature.
         fn namedLengths(w: *W, d: ids.Def) !void {
             if (w.requirements.contains(d)) return;
+            if (w.q.kind(d) != .fn_ and w.q.kind(d) != .assoc_fn) return;
+            // The signature says whether a length is named at all, so that most callers depend on no text of `d`.
+            if (!(try w.q.signature(d)).named) return;
             const item = w.q.node(d);
             if (item != .item_fn or item.item_fn.body == .none) return;
             const tr = &w.q.source(d).tree;
@@ -238,7 +241,7 @@ fn Walk(comptime Q: type) type {
                 const f = w.callee(block.terminator.call.callee) orelse continue;
                 const d = f.def;
                 if (d.isMade()) continue;
-                if (w.q.kind(d) == .fn_ or w.q.kind(d) == .assoc_fn) try w.namedLengths(d);
+                try w.namedLengths(d);
                 if (d.crate != w.b.owner.crate or w.q.kind(d) != .fn_ or w.slots.contains(d)) continue;
                 if (!(try w.q.signature(d)).measured) continue;
                 w.q.read(d, .body);

@@ -232,6 +232,29 @@ test "what a copy says of a masked word is not said of the word without its mask
     }
 }
 
+test "what a copy says of a sum is not said of one of its terms" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    // The low four bits of `16 + x` are those of `x`, which can be zero.
+    const sum = try b.know(try b.add(try b.param(0), try b.constU64(16)), .{ .nonzero = true });
+    try b.ret(try b.bitAnd(sum, try b.constU64(15)));
+    var f = try b.finish();
+    for (0..3) |_| {
+        _ = try @import("flow.zig").run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const module: ssa.Module = .{};
+        for ([_]u64{ 0, 5, 32 }) |x| {
+            var m = ssa.Interp.init(a, &module, .{});
+            const got = try m.run(&f, &.{.{ .word = x }});
+            try t.expectEqual(x & 15, try got.bits());
+        }
+    }
+}
+
 test "the payload that comes with a tag goes when only the tag is read" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

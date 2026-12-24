@@ -2921,7 +2921,7 @@ impl<'a, T> Iterator for DequeIter<'a, T> {
 }
 
 impl<'a, T> Walk for DequeIter<'a, T> {
-    fn run(self) yields &'a T {
+    gen fn run(self) -> &'a T {
         for value in self.front {
             yield value;
         }
@@ -2963,7 +2963,7 @@ impl<'a, T> Iterator for DequeIterMut<'a, T> {
 }
 
 impl<'a, T> Walk for DequeIterMut<'a, T> {
-    fn run(self) yields &'a mut T {
+    gen fn run(self) -> &'a mut T {
         for value in self.front {
             yield value;
         }

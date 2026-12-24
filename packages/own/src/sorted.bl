@@ -81,7 +81,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Iter<'a, K, V> {
-    fn run(self) yields (&'a K, &'a V) {
+    gen fn run(self) -> (&'a K, &'a V) {
         for (k, v) in self.entries {
             yield (k, v);
         }
@@ -122,7 +122,7 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for IterMut<'a, K, V> {
-    fn run(self) yields (&'a K, &'a mut V) {
+    gen fn run(self) -> (&'a K, &'a mut V) {
         for (k, v) in self.entries {
             yield (&*k, v);
         }
