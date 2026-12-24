@@ -2,7 +2,8 @@
 # The left side is the matcher and the right side the builder of what takes its place, so a rewrite that is not here
 # has no code. A condition is a term of constants that must not be 0.
 # `ir/opt/rules.zig` makes the matcher of these lines while the compiler is compiled, and tests both sides with many
-# values. Lean reads the same lines and proves them for all values (`packages/proofs/BlazeIr`).
+# values. Lean reads the same lines and proves them for all values (`packages/proofs/BlazeIr`). `ir/opt/rule_text.zig`
+# says what can stand below a rule.
 #
 # `x y` any value, `f` an `x` known to be 0 or 1, `A B C` constants. Lower lines see what an upper line left.
 # A constant is also a number, `W` for the bits of a word, `ones`, `sign` for the top bit alone, `smax` for all bits but
@@ -50,6 +51,8 @@ rule (add (sub A x) B) => (sub (add A B) x)
 # The number comes last: accesses at several distances from x + y then share that sum, and it goes into each of them.
 rule (add y (add x A)) => (add (add x y) A)
 rule (add (add x A) y) => (add (add x y) A)
+  saves time 2.20 toml 0.04
+  seen all
 # Ring cancellation for wrapping addition and subtraction.
 rule (add (sub x y) y) => x
 rule (add y (sub x y)) => x
@@ -80,6 +83,8 @@ rule (lsr (bit_and x A) B) => (lsr x B) if (bit_and (cmp_ult B W) (cmp_eq (lsr A
 rule (shl (bit_and x A) B) => (shl x B) if (bit_and (cmp_ult B W) (cmp_eq (shl A B) (shl ones B)))
 # Bits that a sign was not copied to.
 rule (bit_and (asr (shl x A) A) B) => (bit_and x B) if (bit_and (cmp_ult A W) (cmp_ule B (lsr ones A)))
+  saves time 0.10
+  seen all
 
 # A test of the top bit is a signed comparison with zero.
 rule (cmp_ne (bit_and x sign) 0) => (cmp_lt x 0)

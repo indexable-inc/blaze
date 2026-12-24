@@ -116,7 +116,10 @@ elab "prove_rules" table:ident path:str key:str : command => do
   let mut bad := false
   for (line, i) in found.zipIdx.reverse do
     let name := after table s!"_{i}"
-    let some error ← failure (← `(command| theorem $name : ∀ w, Word w → Rule.Holds $(← quoted line.rule) w := by rule))
+    let proof ← match line.proof with
+      | some named => `($(mkIdent (`BlazeIr ++ named.toName)))
+      | none => `(by rule)
+    let some error ← failure (← `(command| theorem $name : ∀ w, Word w → Rule.Holds $(← quoted line.rule) w := $proof))
       | holds ← `(List.forall_mem_cons.2 ⟨$name, $holds⟩)
         continue
     bad := true

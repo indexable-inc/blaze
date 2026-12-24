@@ -129,7 +129,7 @@ def State.take (s : State) (line : String) : Except String State := do
     let line ← Line.parse (" ".intercalate rest)
     pure { s with rule := some (w, line), rules := (w, line.rule) :: s.rules }
   | x :: y :: z :: a :: b :: c :: result =>
-    let some (w, { text, rule }) := s.rule | throw "values without a rule"
+    let some (w, { text, rule, .. }) := s.rule | throw "values without a rule"
     let v (t : String) : Except String (BitVec w) := do pure (BitVec.ofNat w (← hex t))
     let e : Env w := ⟨← v x, ← v y, ← v z, ← v a, ← v b, ← v c⟩
     let r ← match result with

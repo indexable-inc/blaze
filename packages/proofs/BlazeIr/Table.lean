@@ -77,10 +77,11 @@ def Term.parse (text : String) : Except String Term := do
   | (term, []) => pure term
   | (_, rest) => throw s!"`{" ".intercalate rest}` is left over"
 
-/-- What stands behind the key of a line, and what it says. -/
+/-- What stands behind the key of a line, and what it says. `proof` is the theorem that a line below it names. -/
 structure Line where
   text : String
   rule : Rule
+  proof : Option String := none
 
 /-- `LEFT => RIGHT`, with ` if CONDITION` behind it where it does not always hold. -/
 def Line.parse (text : String) : Except String Line := do
@@ -92,14 +93,22 @@ def Line.parse (text : String) : Except String Line := do
     | _ => bad
   pure { text, rule := ⟨← Term.parse lhs, ← Term.parse rhs, condition⟩ }
 
-/-- The lines of a file with this key. `#` starts a remark. -/
+/-- The lines of a file with this key. `#` starts a remark, and what is known about a rule stands below it, two spaces in. -/
 def linesOf (file key : String) : Except String (List Line) := do
   let mut found := #[]
+  let mut mine := false
   for line in file.splitOn "\n" do
     if line == "" || line.startsWith "#" then continue
+    if line.startsWith "  " then
+      match (line.drop 2).toString.splitOn " " with
+      | ["proof", name] => if mine then found := found.modify (found.size - 1) ({ · with proof := some name })
+      | "saves" :: _ :: _ | ["seen", "all"] => pure ()
+      | _ => throw s!"not known below a rule: {line}"
+      continue
     let first :: rest := line.splitOn " " | throw s!"a line has a key and a rule: {line}"
     unless ["rule", "inverse", "wrong"].contains first do throw s!"`{first}` is no key: {line}"
-    if first == key then
+    mine := first == key
+    if mine then
       match Line.parse (" ".intercalate rest) with
       | .ok r => found := found.push r
       | .error e => throw s!"{line}\n  {e}"
