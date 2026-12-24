@@ -168,16 +168,29 @@ fn scan_run(
     vector: impl Fn(ByteChunk) -> ByteChunk,
     scalar: impl Fn(u8) -> bool,
 ) -> usize {
+    scan_blocks::<{ ByteChunk::WIDTH }>(
+        bytes,
+        |block| vector(ByteChunk::load_unaligned(block)?).to_mask().first_unset(ByteChunk::WIDTH),
+        |byte| !scalar(byte),
+    )
+}
+
+/// Look for the first stop in complete blocks, then one byte at a time.
+#[inline]
+fn scan_blocks<const N: usize>(
+    bytes: &[u8],
+    first: impl Fn(&[u8; N]) -> Option<usize>,
+    stop: impl Fn(u8) -> bool,
+) -> usize {
     let mut rest = bytes;
-    while let Some(chunk) = ByteChunk::load_unaligned(rest) {
-        if let Some(lane) = vector(chunk).to_mask().first_unset(ByteChunk::WIDTH) {
+    while let Some((chunk, tail)) = rest.split_first_chunk::<N>() {
+        if let Some(lane) = first(chunk) {
             return bytes.len() - rest.len() + lane;
         }
-        // The load proved the chunk fits.
-        let Some(tail) = rest.get(ByteChunk::WIDTH..) else { break };
         rest = tail;
     }
-    bytes.len() - rest.len() + rest.iter().take_while(|&&byte| scalar(byte)).count()
+    let tail = rest.iter().position(|&b| stop(b));
+    bytes.len() - rest.len() + tail.unwrap_or(rest.len())
 }
 
 #[inline]
@@ -428,23 +441,19 @@ pub fn find_json_string_special(bytes: &[u8]) -> usize {
     use blaze_int::Int;
     use core::simd::{Simd, cmp::{SimdPartialEq, SimdPartialOrd}};
 
-    // A single mask gives the first stop in input order. Only complete
-    // blocks reach the vector load, even when the closing quote is absent.
     type Block = Simd<u8, 16>;
-    let mut rest = bytes;
-    while let Some((&chunk, tail)) = rest.split_first_chunk::<16>() {
-        let v = Block::from_array(chunk);
-        let hit = v.simd_lt(Block::splat(0x20))
-            | v.simd_eq(Block::splat(b'"'))
-            | v.simd_eq(Block::splat(b'\\'));
-        let mask = hit.to_bitmask();
-        if mask != 0 {
-            return bytes.len() - rest.len() + mask.trailing_zeros().widen_to::<usize>();
-        }
-        rest = tail;
-    }
-    let tail = rest.iter().position(|&b| b < 0x20 || b == b'"' || b == b'\\');
-    bytes.len() - rest.len() + tail.unwrap_or(rest.len())
+    scan_blocks::<16>(
+        bytes,
+        |chunk| {
+            let v = Block::from_array(*chunk);
+            let hit = v.simd_lt(Block::splat(0x20))
+                | v.simd_eq(Block::splat(b'"'))
+                | v.simd_eq(Block::splat(b'\\'));
+            let mask = hit.to_bitmask();
+            (mask != 0).then(|| mask.trailing_zeros().widen_to::<usize>())
+        },
+        |b| b < 0x20 || b == b'"' || b == b'\\',
+    )
 }
 
 /// Classifies structural punctuation in up to 64 bytes.
