@@ -267,20 +267,28 @@ impl<T, A: Allocator> Vec<T, A> {
     where
         T: Copy,
     {
+        const BLOCK: usize = 16;
         let at = self.len;
-        // Most copies are short, and what lies behind the length is nobody's: one block does for every length up to its
-        // own. Longer values would cost more than that saves, so this is for bytes.
-        if const { size_of::<T>() == 1 } && (1..=at).contains(&distance) && length <= distance {
+        // Most copies are short, and what lies behind the length is nobody's, so whole blocks do for every length. Longer
+        // values would cost more than that saves: this is for bytes.
+        if const { size_of::<T>() == 1 } && (1..=at).contains(&distance) {
             let room = self.buf.capacity() - at;
-            // SAFETY: the source is `distance <= at` before the end, and there is room for the block behind the end.
-            if length <= 16 && room >= 16 {
-                unsafe { self.copy_block::<16>(distance) };
+            let end = self.buf.ptr().wrapping_add(at);
+            if length <= BLOCK && length <= distance && room >= BLOCK {
+                // SAFETY: the source is `distance <= at` before the end, and there is room for a block behind the end.
+                unsafe { copy_block::<T, BLOCK>(end, distance) };
                 self.len = at + length;
                 return true;
             }
-            // SAFETY: as above.
-            if length <= 32 && room >= 32 {
-                unsafe { self.copy_block::<32>(distance) };
+            // Each block reads what was there or what the blocks before it wrote, as it starts its own size before its
+            // place. A longer copy is faster in one call.
+            if distance >= BLOCK && length <= 8 * BLOCK && room >= length + BLOCK {
+                let mut done = 0;
+                while done < length {
+                    // SAFETY: as above, for the place `done` behind the end: `done < length`, and a block more has room.
+                    unsafe { copy_block::<T, BLOCK>(end.wrapping_add(done), distance) };
+                    done += BLOCK;
+                }
                 self.len = at + length;
                 return true;
             }
@@ -293,18 +301,20 @@ impl<T, A: Allocator> Vec<T, A> {
         self.len = at + length;
         true
     }
+}
 
-    /// Copies the `N` slots that start `distance` before the end to the end. They are read before they are written, so the
-    /// two may overlap, and they may have no value yet.
-    ///
-    /// # Safety
-    ///
-    /// `distance <= len()`, and `capacity() - len() >= N`.
-    #[inline]
-    unsafe fn copy_block<const N: usize>(&mut self, distance: usize) {
-        let end = self.buf.ptr().wrapping_add(self.len).cast::<[MaybeUninit<T>; N]>();
-        // SAFETY: both blocks are in the buffer, as the caller says, and `MaybeUninit` needs no value there.
-        unsafe { end.write(end.cast::<T>().sub(distance).cast::<[MaybeUninit<T>; N]>().read()) };
+/// Copies the `N` slots that start `distance` before `to` there. They are read before they are written, so the two may
+/// overlap, and they may have no value yet.
+///
+/// # Safety
+///
+/// `to` is in a block that has `distance` slots before it and `N` from it on.
+#[inline]
+unsafe fn copy_block<T, const N: usize>(to: *mut T, distance: usize) {
+    // SAFETY: both are in the block, as the caller says, and `MaybeUninit` needs no value there.
+    unsafe {
+        let values = to.sub(distance).cast::<[MaybeUninit<T>; N]>().read();
+        to.cast::<[MaybeUninit<T>; N]>().write(values);
     }
 }
 

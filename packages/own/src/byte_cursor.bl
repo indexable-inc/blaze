@@ -162,9 +162,6 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// Returns `false` if `literals` or spare capacity is insufficient.
     #[inline(always)]
     pub fn write_lits_wild(&mut self, literals: &[u8], lit_pos: usize, lit_len: usize) -> bool {
-        if lit_len == 0 {
-            return true;
-        }
         let Some(end) = lit_pos.checked_add(lit_len) else {
             return false;
         };
