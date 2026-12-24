@@ -34,6 +34,8 @@ pub const CodegenError = error{
     /// place for the tables that lead the unwinder to the pad.
     NoUnwindTables,
     UnallocatedValue,
+    /// A tail call whose jump would need what lies in the frame, or a marked `ret` without its call.
+    TailCallLost,
     WrongAllocation,
     WrongPeephole,
     InvalidRewrite,
@@ -135,6 +137,8 @@ pub const CompiledModule = struct {
     /// What the image loads besides what its imports name: paths for macOS, and for Linux files of
     /// `fast/system_libraries.zig`, of which it names those that it uses. The caller keeps them.
     libraries: []const []const u8 = &.{},
+    /// The libraries of Linux that the image loads besides the C library's. The caller keeps them.
+    needed: []const common.Needed = &.{},
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
     threads: ssa.Threads = .{},

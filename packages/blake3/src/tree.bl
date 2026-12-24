@@ -167,10 +167,8 @@ pub(crate) fn side_by_side_chunks<const N: usize>(
     counter: u64,
     out: &mut [[u32; 8]],
 ) {
-    // On AArch64 keep the batch width for the tree, but feed each chunk straight
-    // to the scalar kernel without first transposing all sixteen blocks.
     let pair = whole.len() == 2 && e.pair == Pair::Interleaved;
-    if N == 1 || whole.len() <= 1 || (cfg!(target_arch = "aarch64") && !pair) {
+    if N == 1 || whole.len() <= 1 {
         for (at, (chunk, slot)) in whole.iter().zip(out.iter_mut()).enumerate() {
             *slot = chunk_cv(e, key, flags, chunk, counter + at.widen_to::<u64>());
         }
@@ -189,6 +187,12 @@ pub(crate) fn side_by_side_chunks<const N: usize>(
 #[inline(always)]
 fn blocks(chunk: &[u8; CHUNK_LEN]) -> impl Iterator<Item = &[u8; BLOCK_LEN]> {
     chunk.chunks_exact(BLOCK_LEN).flat_map(|bytes| <&[u8; BLOCK_LEN]>::try_from(bytes))
+}
+
+/// The block `at` of a chunk, which has sixteen.
+#[inline(always)]
+fn nth_block(chunk: &[u8; CHUNK_LEN], at: usize) -> &[u8; BLOCK_LEN] {
+    chunk.as_chunks::<BLOCK_LEN>().0.get(at).unwrap_or(&[0; BLOCK_LEN])
 }
 
 /// One whole chunk's chaining value, its sixteen blocks compressed where they lie by
@@ -218,10 +222,10 @@ fn parents<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, children: &[[u
     let odd = batch(children, pairs);
     let (slots, tail) = out.split_at_mut(count.min(out.len()));
     let interleaved = count == 2 && e.pair == Pair::Interleaved;
-    if N == 1 || count == 1 || (cfg!(target_arch = "aarch64") && !interleaved) {
+    if N == 1 || count == 1 {
         let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
         for (pair, slot) in pairs.iter().zip(slots.iter_mut()) {
-            *slot = first_8(&single(e, key, &parent_block(pair), 0, full, flags | PARENT));
+            *slot = first_8(&single(e, key, &lanes::parent_block(pair), 0, full, flags | PARENT));
         }
     } else {
         match &*pairs {
@@ -237,14 +241,6 @@ fn parents<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, children: &[[u
         return count + 1;
     }
     count
-}
-
-/// A parent's block: its left child's eight words, then its right child's.
-#[inline(always)]
-pub(crate) fn parent_block([left, right]: &[[u32; 8]; 2]) -> [u32; 16] {
-    let [l0, l1, l2, l3, l4, l5, l6, l7] = *left;
-    let [r0, r1, r2, r3, r4, r5, r6, r7] = *right;
-    [l0, l1, l2, l3, l4, l5, l6, l7, r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
 /// [`chunks_of`] at `L` lanes on the instructions `isa` proves.
@@ -275,11 +271,11 @@ fn parents_lanes<const L: usize>(isa: Isa, key: &[u32; 8], flags: u32, pairs: &[
 
 #[inline(always)]
 fn splat_key<const L: usize>(key: &[u32; 8]) -> [Simd<u32, L>; 8] {
-    let mut cv = [Simd::<u32, L>::splat(0); 8];
-    for (slot, &word) in cv.iter_mut().zip(key) {
-        *slot = Simd::<u32, L>::splat(word);
-    }
-    cv
+    let [k0, k1, k2, k3, k4, k5, k6, k7] = *key;
+    [
+        Simd::splat(k0), Simd::splat(k1), Simd::splat(k2), Simd::splat(k3),
+        Simd::splat(k4), Simd::splat(k5), Simd::splat(k6), Simd::splat(k7),
+    ]
 }
 
 /// The chaining values of one to `L` whole chunks at `L` lanes, a chunk a lane: a lane past
@@ -304,19 +300,14 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u
     }
     let counter_low = Simd::<u32, L>::from_array(low);
     let counter_high = Simd::<u32, L>::from_array(high);
-    // Transpose references once, so no block selection or byte slicing is needed
-    // between compressions. Inactive lanes point to a single static zero block.
+    // Inactive lanes read one static chunk of zeros.
     const BLOCKS: usize = CHUNK_LEN / BLOCK_LEN;
-    let mut by_block = [[&[0u8; BLOCK_LEN]; L]; BLOCKS];
-    for (lane, chunk) in whole.iter().enumerate() {
-        for (inputs, bytes) in by_block.iter_mut().zip(blocks(chunk)) {
-            if let Some(slot) = inputs.get_mut(lane) {
-                *slot = bytes;
-            }
-        }
+    let mut lanes = [&[0u8; CHUNK_LEN]; L];
+    for (lane, chunk) in lanes.iter_mut().zip(whole) {
+        *lane = *chunk;
     }
-    for (block, inputs) in by_block.iter().enumerate() {
-        let message = lanes::message_columns::<L>(inputs);
+    for block in 0..BLOCKS {
+        let message = lanes::message_columns::<L>(&lanes.map(|chunk| nth_block(chunk, block)));
         let mut block_flags = flags;
         if block == 0 {
             block_flags |= CHUNK_START;
@@ -367,7 +358,7 @@ fn chunks_pair(key: &[u32; 8], flags: u32, [left, right]: [&[u8; CHUNK_LEN]; 2],
 /// The chaining values of two parents, by [`pair::compress`] ([`Pair::Interleaved`]).
 fn parents_pair(key: &[u32; 8], flags: u32, [left, right]: [&[[u32; 8]; 2]; 2], out: &mut [[u32; 8]]) {
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
-    let mut message = [parent_block(left), parent_block(right)];
+    let mut message = [lanes::parent_block(left), lanes::parent_block(right)];
     // Parents always count 0 (the BLAKE3 paper, section 2.5).
     let mut cv = pair::compress([key, key], message.each_ref(), [0, 0], full, flags | PARENT);
     for (slot, row) in out.iter_mut().zip(&cv) {
@@ -385,11 +376,11 @@ fn parents_pair(key: &[u32; 8], flags: u32, [left, right]: [&[[u32; 8]; 2]; 2], 
 #[inline(always)]
 pub(crate) fn parents_of<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[&[[u32; 8]; 2]], out: &mut [[u32; 8]]) {
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
-    let mut rows = [[0u32; 16]; L];
-    for (row, pair) in rows.iter_mut().zip(pairs) {
-        *row = parent_block(pair);
+    let mut lanes = [&[[0u32; 8]; 2]; L];
+    for (lane, pair) in lanes.iter_mut().zip(pairs) {
+        *lane = *pair;
     }
-    let mut message = lanes::vectors::<L, 16>(&lanes::columns::<L>(&rows));
+    let mut message = lanes::child_columns::<L>(&lanes, flags);
     // Parents always count 0 (the BLAKE3 paper, section 2.5). Splats, not `[x; L]` arrays,
     // which LLVM built by a `memset_pattern16` call (`lanes::compress_in_registers`).
     let zero = Simd::<u32, L>::splat(0);
@@ -406,7 +397,6 @@ pub(crate) fn parents_of<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[&[
         *slot = *row;
     }
     if flags != 0 {
-        crate::scrub(&mut rows, [0; 16]);
         crate::scrub(&mut message, zero);
         crate::scrub(&mut cv, zero);
         crate::scrub(&mut results, [0; 8]);

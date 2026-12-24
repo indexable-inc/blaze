@@ -909,6 +909,19 @@ pub const SsaBuilder = struct {
         });
     }
 
+    /// `ret` of the call just emitted, as `become` asks: the function's frame is gone when the callee runs.
+    pub fn tailRet(self: *SsaBuilder, val: ?ValueId) !void {
+        self.flushPendingStores();
+        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{
+            .op = .ret,
+            .ty = .void,
+            .lhs = if (val) |v| self.resolve(v) else NONE,
+            .rhs = ssa.TAIL,
+        });
+    }
+
     /// Finalizes the Braun SSA graph into a dense, contiguous, block-ordered `Function`.
     /// All trivial phis are stripped and all operand `ValueId`s are densely remapped in O(n).
     pub fn finish(self: *SsaBuilder) !Function {

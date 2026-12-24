@@ -27,6 +27,13 @@ use crate::IV;
 
 type Row = Simd<u32, 4>;
 
+/// The words of a round, in the order that the next one reads them ([`crate::SCHEDULE`]).
+#[inline(always)]
+fn permute(words: [u32; 16]) -> [u32; 16] {
+    let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = words;
+    [m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8]
+}
+
 #[inline(always)]
 pub(crate) fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
     let [v0, v1, v2, v3, v4, v5, v6, v7] = *cv;
@@ -58,7 +65,7 @@ pub(crate) fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len
         if remaining == 0 {
             break;
         }
-        message = crate::permute(message);
+        message = permute(message);
     }
     let [r0, r1, r2, r3] = (a ^ c).to_array();
     let [r4, r5, r6, r7] = (b ^ d).to_array();

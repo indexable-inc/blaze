@@ -1077,8 +1077,19 @@ pub const Queue = struct {
     pub fn fnShape(self: *Queue, sig: T, args: T) anyerror!tys.FnShape {
         var s = self.ts.get(sig).sig;
         s.tys = try self.represent(s.tys, args);
-        if (s.abi == self.tupled) s.abi = .empty;
+        if (self.rusts(s.abi)) s.abi = .empty;
         return .of(self.ts, s);
+    }
+
+    /// Whether code passes arguments as Rust's own convention does. `rust-call` does, as its last parameter is one
+    /// tuple here. `rust-cold` and `rust-preserve-none` only ask LLVM to save fewer registers in the callee, or to
+    /// place it far away. Only Rust calls them, and only blaze writes both sides, so its own convention keeps every
+    /// promise that Rust makes of them. Their types stay apart until here.
+    fn rusts(self: *const Queue, abi: ids.Symbol) bool {
+        if (abi == .empty) return false;
+        if (abi == self.tupled) return true;
+        const name = self.q.text(abi);
+        return std.mem.eql(u8, name, "rust-cold") or std.mem.eql(u8, name, "rust-preserve-none");
     }
 
     fn form(self: *Queue, closed: T) anyerror!T {
@@ -1093,7 +1104,7 @@ pub const Queue = struct {
                     .sig => |sig| {
                         var s = sig;
                         s.tys = try w.visit(sig.tys);
-                        if (s.abi == w.queue.tupled) s.abi = .empty;
+                        if (w.queue.rusts(s.abi)) s.abi = .empty;
                         return w.queue.ts.make(.{ .sig = s });
                     },
                     .ref, .ptr, .slice, .array, .tuple, .list, .fn_ptr => fold.mapChildren(w.queue.ts, x, w),
