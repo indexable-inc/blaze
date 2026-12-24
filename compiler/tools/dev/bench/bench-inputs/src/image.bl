@@ -1,0 +1,16 @@
+//! A PNG of 2,048 pixels a row in three colours: slopes, edges and a little noise.
+fn make(scale: u64) -> Vec<u8> {
+    let heap = own::Heap::process().shared();
+    let mut rng = rng::SplitMix64::new(4);
+    let (width, height) = if scale == 0 { (1, 1) } else { (2_048, scale * 1_024) };
+    let mut pixels = own::Vec::new_in(heap);
+    for y in 0..height {
+        for x in 0..width {
+            let edge = if (x / 128 + y / 96) % 2 == 0 { 40 } else { 0 };
+            let noise = rng.below(4);
+            for part in [x / 16 + edge, y / 8 % 128 + noise, (x + y) / 24 % 160 + edge] { pixels.push(part as u8); }
+        }
+    }
+    let picture = image::Image::new(width as u32, height as u32, image::Color::Rgb, image::Depth::Eight, move pixels).unwrap();
+    image::encode(&picture, heap).unwrap().to_vec()
+}

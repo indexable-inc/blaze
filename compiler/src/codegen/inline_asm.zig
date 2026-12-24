@@ -5,7 +5,7 @@ const std = @import("std");
 const asmr = @import("assembler.zig");
 const arm = @import("aarch64/asm.zig");
 const x86 = @import("x86_64/asm.zig");
-const convention = @import("../ir/ssa/convention.zig");
+const convention = @import("../ir/ssa/mod.zig").convention;
 const A = std.mem.Allocator;
 
 pub const Error = asmr.Error || error{

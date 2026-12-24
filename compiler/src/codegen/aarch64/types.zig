@@ -36,6 +36,7 @@ pub const CodegenError = error{
     UnallocatedValue,
     WrongAllocation,
     WrongPeephole,
+    InvalidRewrite,
     WorkerPoolUnavailable,
     InvalidFunctionReference,
     OutOfMemory,
@@ -95,7 +96,8 @@ pub const CompiledModule = struct {
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
     /// One for each function, or none at all. The caller keeps them.
     names: []const []const u8 = &.{},
-    /// Paths of what the image loads besides what its imports name. Only a macOS image has them. The caller keeps them.
+    /// What the image loads besides what its imports name: paths for macOS, and for Linux files of
+    /// `fast/system_libraries.zig`, of which it names those that it uses. The caller keeps them.
     libraries: []const []const u8 = &.{},
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,

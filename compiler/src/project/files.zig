@@ -12,25 +12,28 @@ const Team = @import("../fast/team.zig").Team;
 const os_fast = @import("../fast/os_fast.zig");
 const below = @import("../rust/paths.zig").below;
 
-/// A single invocation may share a directory of its workspace with the target compiler.
-pub const SharedSource = struct {
-    dir: S,
+pub const Reach = @import("../rust/package/reach.zig").Reach;
 
-    pub fn open(a: A, io: Io, workspace: S, given: S) !SharedSource {
-        const dir = try Io.Dir.cwd().openDir(io, given, .{});
-        defer dir.close(io);
-        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const real = buf[0..try dir.realPath(io, &buf)];
-        if (!std.mem.eql(u8, workspace, real) and below(workspace, real) == null) return error.SourceOutsideWorkspace;
-        return .{ .dir = try a.dupe(u8, real) };
+/// What the sources of each unit may name.
+pub fn reaches(a: A, io: Io, units: []const @import("../rust/package/units.zig").Unit) ![]const Reach {
+    const out = try a.alloc(Reach, units.len);
+    for (units, out, 0..) |u, *to, i| {
+        if (i != 0 and std.mem.eql(u8, units[i - 1].package.dir, u.package.dir)) {
+            to.* = out[i - 1];
+            continue;
+        }
+        to.* = .{ .dirs = try a.dupe(S, &.{try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a)}), .workspace = u.package.workspace };
     }
-};
+    return out;
+}
 
 pub const Reader = struct {
     io: Io,
-    /// Directories that sources may lie in. Files that build scripts generated have one too.
+    /// Directories that any source may lie in, such as those with what build scripts generated.
     roots: []const S,
-    shared_source: ?SharedSource = null,
+    /// By unit of the plan. `build` gives each crate a reader with its own `reach`.
+    units: []const Reach = &.{},
+    reach: Reach = .{},
     transform: ?*const fn (A, S, S) anyerror!S = null,
     seen: ?*Seen = null,
     witness: ?*Witness = null,
@@ -39,26 +42,69 @@ pub const Reader = struct {
     pub const Seen = struct { a: A, dir: S, lock: Io.Mutex = .init, files: std.StringArrayHashMapUnmanaged(void) = .empty };
 
     pub fn contains(self: Reader, file: []const u8) bool {
-        for (self.roots) |dir| {
-            if (below(dir, file) != null) return true;
-        }
-        if (self.shared_source) |root| return below(root.dir, file) != null;
-        return false;
+        return if (self.around(file)) |_| true else |_| false;
     }
 
-    /// Whether the path says that it is below a root.
+    /// The directory that lets this reader have `file`.
+    fn around(self: Reader, file: []const u8) !S {
+        for (self.roots) |dir| if (below(dir, file) != null) return dir;
+        return self.reach.check(file);
+    }
+
+    pub fn of(self: Reader, unit: usize) Reader {
+        var out = self;
+        if (unit < self.units.len) out.reach = self.units[unit];
+        return out;
+    }
+
+    /// Whether the path as it is written may be read.
     fn named(self: Reader, a: A, file: []const u8) !void {
         if (std.mem.indexOfScalar(u8, file, 0) != null or !path.isAbsolute(file)) return error.InvalidPath;
         const clean = try path.resolveAlloc(a, &.{file});
         defer a.free(clean);
-        if (!self.contains(clean)) return error.OutsideSourceRoot;
+        _ = try self.around(clean);
     }
 
     pub fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
         try self.named(a, file);
         const real = try Io.Dir.cwd().realPathFileAlloc(self.io, file, a);
-        if (!self.contains(real)) return error.OutsideSourceRoot;
+        errdefer a.free(real);
+        _ = try self.around(real);
         return real;
+    }
+
+    /// Opens a file by its canonical path and follows no link, so that it lies there whatever changes meanwhile.
+    fn plain(self: Reader, real: S) !Io.File {
+        const root = try self.around(real);
+        var dir = try Io.Dir.cwd().openDir(self.io, root, .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        var parts = std.mem.tokenizeScalar(u8, real[root.len..], path.sep);
+        while (parts.next()) |name| {
+            if (parts.peek() == null) return dir.openFile(self.io, name, .{ .follow_symlinks = false }) catch |err| moved(err);
+            const next = dir.openDir(self.io, name, .{ .follow_symlinks = false }) catch |err| return moved(err);
+            dir.close(self.io);
+            dir = next;
+        }
+        return error.NotRegularFile;
+    }
+
+    fn moved(err: anyerror) anyerror {
+        return if (err == error.SymLinkLoop or err == error.NotDir or err == error.FileNotFound) error.SourceChanged else err;
+    }
+
+    /// Reads a file of a crate that is not known: the path and the place have to be in the reach of one package.
+    pub fn ofAny(self: Reader, a: A, file: S) ![]const u8 {
+        if (self.units.len == 0) return self.bytes(a, file);
+        var last: anyerror = error.OutsideSourceRoot;
+        for (self.units, 0..) |r, i| {
+            if (i != 0 and r.dirs.ptr == self.units[i - 1].dirs.ptr) continue;
+            return self.of(i).bytes(a, file) catch |err| {
+                if (@import("../rust/package/reach.zig").why(err) == null) return err;
+                last = err;
+                continue;
+            };
+        }
+        return last;
     }
 
     pub fn read(a: A, file: []const u8) anyerror![]const u8 {
@@ -81,25 +127,28 @@ pub const Reader = struct {
             _ = try self.canonical(a, file);
             return error.NotRegularFile;
         }
-        const it = try cwd.openFile(self.io, file, .{});
+        var it = try cwd.openFile(self.io, file, .{});
         defer it.close(self.io);
-        const stat = try it.stat(self.io);
-        if (stat.kind != .file) return error.NotRegularFile;
-        // The system knows where an open file lies, which is far cheaper than following its path. A file with several
-        // names can have one of the others there.
+        // The system knows where an open file lies, which is far cheaper than following its path, and nobody can change it
+        // between the check and the read.
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const needs_handle = self.seen == null or self.shared_source != null;
-        const inside = !needs_handle or self.contains(buf[0..try it.realPath(self.io, &buf)]);
-        // A second lookup can follow a different symlink. For a shared tree the open handle must agree.
-        if (self.shared_source != null and !inside) return error.OutsideSourceRoot;
+        const inside = self.contains(buf[0..try it.realPath(self.io, &buf)]);
         if (self.seen != null or !inside) {
             const real = try self.canonical(a, file);
-            if (self.seen) |seen| if (@import("../rust/paths.zig").below(seen.dir, real) != null) {
+            // A file with several names can lie at one of the others.
+            if (!inside) {
+                const found = try self.plain(real);
+                it.close(self.io);
+                it = found;
+            }
+            if (self.seen) |seen| if (below(seen.dir, real) != null) {
                 try seen.lock.lock(self.io);
                 defer seen.lock.unlock(self.io);
                 if (!seen.files.contains(real)) try seen.files.put(seen.a, try seen.a.dupe(u8, real), {});
             };
         }
+        const stat = try it.stat(self.io);
+        if (stat.kind != .file) return error.NotRegularFile;
         // Before the bytes, so that what changes meanwhile differs from what is noted.
         if (self.witness) |w| try w.found(file, .of(stat));
         if (stat.size > 64 << 20) return error.StreamTooLong;
@@ -316,8 +365,8 @@ threadlocal var current: ?Reader = null;
 /// Readies a thread of `Plan.all`.
 const Entry = struct {
     reader: Reader,
-    pub fn enter(e: Entry) void {
-        current = e.reader;
+    pub fn enter(e: Entry, unit: usize) void {
+        current = e.reader.of(unit);
     }
     pub fn leave(_: Entry) void {
         current = null;
@@ -338,12 +387,12 @@ pub fn build(plan: *Front.Plan, front: anytype, reader: Reader, pool: ?*WorkPool
     defer current = previous;
     if (pool) |p| {
         try plan.all(front, p, Reader.read, Entry{ .reader = reader }, null);
-        // This thread took part too, and left with no reader.
-        current = reader;
     }
     while (true) {
         const start = now();
         const meter = Meter.start(.thread);
+        while (plan.cursor < plan.units.len and !plan.needed[plan.cursor]) plan.cursor += 1;
+        current = reader.of(plan.cursor);
         _ = try plan.next(front, Reader.read) orelse return total.spent();
         const ns = &plan.ns[plan.cursor - 1];
         if (ns.* != 0) continue;
@@ -391,7 +440,7 @@ test "rust.names reads only below the given roots" {
     try t.expectError(error.FileNotFound, Reader.read(a, try path.join(a, &.{ base, "missing.rs" })));
 }
 
-test "rust.names source root refuses escapes through directory and file links" {
+test "rust.names a file that changes between the check and the read is refused" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -399,19 +448,50 @@ test "rust.names source root refuses escapes through directory and file links" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "ws/app");
     try tmp.dir.createDirPath(t.io, "ws/shared");
-    try tmp.dir.createDirPath(t.io, "ws-other");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "ws-other/value.rs", .data = "" });
-    const ws = try tmp.dir.realPathFileAlloc(t.io, "ws", a);
-    const outside = try tmp.dir.realPathFileAlloc(t.io, "ws-other", a);
-    try tmp.dir.symLink(t.io, outside, "ws/other", .{ .is_directory = true });
-    try t.expectError(error.SourceOutsideWorkspace, SharedSource.open(a, t.io, ws, try path.join(a, &.{ ws, "other" })));
-    const shared = try SharedSource.open(a, t.io, ws, try path.join(a, &.{ ws, "shared" }));
-    const reader: Reader = .{ .io = t.io, .roots = &.{}, .shared_source = shared };
-    const target = try path.join(a, &.{ outside, "value.rs" });
-    try tmp.dir.symLink(t.io, target, "ws/shared/value.rs", .{});
-    try t.expectError(error.OutsideSourceRoot, reader.bytes(a, target));
-    try t.expectError(error.OutsideSourceRoot, reader.bytes(a, try path.join(a, &.{ shared.dir, "value.rs" })));
+    try tmp.dir.createDirPath(t.io, "away");
+    for ([_][2]S{ .{ "ws/shared/a", "ours" }, .{ "ws/shared/b", "ours" }, .{ "away/a", "secret" } }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const reader: Reader = .{ .io = t.io, .roots = &.{}, .reach = .{ .dirs = &.{try path.join(a, &.{ root, "ws", "app" })}, .workspace = try path.join(a, &.{ root, "ws" }) } };
+    const file = try path.join(a, &.{ root, "ws", "shared", "a" });
+    // Where the check ends. What `plain` opens then is where the check said, or nothing.
+    const real = try reader.canonical(a, file);
+    (try reader.plain(real)).close(t.io);
+    try tmp.dir.deleteFile(t.io, "ws/shared/a");
+    try t.expectError(error.SourceChanged, reader.plain(real));
+    try tmp.dir.symLink(t.io, "../../away/a", "ws/shared/a", .{});
+    try t.expectError(error.SourceChanged, reader.plain(real));
+    try t.expectError(error.OutsideWorkspace, reader.bytes(a, file));
+    try tmp.dir.rename("ws/shared", tmp.dir, "ws/before", t.io);
+    try tmp.dir.symLink(t.io, "../away", "ws/shared", .{ .is_directory = true });
+    try t.expectError(error.SourceChanged, reader.plain(real));
+    try t.expectError(error.OutsideWorkspace, reader.bytes(a, file));
+    // The system may name an open file by another of its names.
+    try tmp.dir.hardLink("ws/before/b", tmp.dir, "away/b", t.io, .{});
+    try t.expectEqualStrings("ours", try reader.bytes(a, try path.join(a, &.{ root, "ws", "before", "b" })));
+    try t.expectError(error.OutsideWorkspace, reader.bytes(a, try path.join(a, &.{ root, "away", "b" })));
+}
+
+test "rust.names a file read again without its crate has to be in the reach of one package" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{ "ws/app", "away" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_]S{ "ws/a", "ws/app/a", "away/a" }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = file });
+    try tmp.dir.symLink(t.io, "../ws/a", "away/link", .{});
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const reader: Reader = .{ .io = t.io, .roots = &.{}, .units = &.{
+        .{ .dirs = &.{try path.join(a, &.{ root, "ws", "app" })}, .workspace = try path.join(a, &.{ root, "ws" }) },
+        .{ .dirs = &.{try path.join(a, &.{ root, "away" })} },
+    } };
+    for ([_]S{ "ws/a", "ws/app/a", "away/a" }) |file| try t.expectEqualStrings(file, try reader.ofAny(a, try path.join(a, &.{ root, file })));
+    // Its text would be that of a file which this package may not name.
+    try t.expectError(error.OutsideSourceRoot, reader.ofAny(a, try path.join(a, &.{ root, "away", "link" })));
 }
 
 test "rust.names a source is read again by any path that led to it" {

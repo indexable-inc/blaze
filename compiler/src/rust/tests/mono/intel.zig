@@ -3,7 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mono = @import("../../mono/mod.zig");
-const native = @import("../../code/native_test.zig");
+const native = @import("../../../codegen/tests/calling.zig");
 const Value = @import("../../names/cfg.zig").Value;
 
 const intel = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;

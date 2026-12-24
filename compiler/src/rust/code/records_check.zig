@@ -6,6 +6,7 @@ const lower = @import("lower.zig");
 const floats = @import("floats.zig");
 const records = @import("records.zig");
 const native = @import("native_test.zig");
+const calling = @import("../../codegen/tests/calling.zig");
 
 pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usize, n: u32, kinds: [2]ty.Prim) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -59,9 +60,9 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = .of(@fromBackingInt(1)) }, .args = .{ .start = 2, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
     var module: @import("../../ir/ssa/mod.zig").Module = .{};
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol, "C"), .target = abi }));
-    var code = try native.publishAbi(a, &module, abi);
+    var code = try calling.publishAbi(a, &module, abi);
     defer code.deinit();
-    const cc = comptime native.callerConvention(abi);
+    const cc = comptime calling.callerConvention(abi);
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u64, id);
     var random = std.Random.DefaultPrng.init(n);
     const rng = random.random();

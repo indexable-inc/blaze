@@ -14,6 +14,7 @@ pub fn globals(b: *const g.Body, r: g.Range) bool {
 
 /// Whether a cast of pointers hides nothing: it does not make a pointer that writes from one that only reads, and it
 /// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
+/// `MaybeUninit<T>` and `ManuallyDrop<T>` show what a `T` does.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
     const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse return false;
@@ -24,7 +25,9 @@ pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) bool {
     const from = pointee(sink, value) orelse return false;
     const to = pointee(sink, made) orelse return false;
     if (to.writes and !from.writes) return false;
-    return element(ts, from.ty) == element(ts, to.ty) or (plain(ts, from.ty) and plain(ts, to.ty));
+    const a = unwrapped(sink, from.ty);
+    const b = unwrapped(sink, to.ty);
+    return element(ts, a) == element(ts, b) or (plain(ts, a) and plain(ts, b));
 }
 /// What a pointer shows. `NonNull<T>` has the bytes and the rights of `*mut T`; no other wrapper says what it holds.
 fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
@@ -34,6 +37,12 @@ fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
         .adt => |x| if (sink.isNonNull(x.def)) .{ .ty = ts.items(x.args)[0].term(), .writes = true } else null,
         else => null,
     };
+}
+fn unwrapped(sink: anytype, t: ty.Ty) ty.Ty {
+    const ts = sink.ts();
+    var x = t;
+    while (ts.tag(x) == .adt and sink.isWrapper(ts.get(x).adt.def)) x = ts.items(ts.get(x).adt.args)[0].term();
+    return x;
 }
 fn element(ts: ty.Types, t: ty.Ty) ty.Ty {
     return switch (ts.get(t)) {
@@ -96,7 +105,9 @@ fn hides(ts: ty.Types, t: ty.Ty, places: bool) bool {
     };
 }
 
-fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
+/// Gives the only way on, where constants decide it. The other ways are in the graph for the optimizer to drop.
+fn visit(b: *const g.Body, id: usize, sink: anytype, filter: ?Filter) !?g.Block {
+    const block = b.blocks[id];
     const r = block.statements;
     // Stored flow retains terminator origins only. An unattributed state access
     // may belong to the selected part, so it must prevent reordering.
@@ -114,7 +125,12 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
             }
         }
     }
-    if (filter) |f| if (!f.contains(block.origin)) return;
+    const on: ?g.Block = switch (block.terminator) {
+        .assert => |c| if (try sink.holds(b, id, c)) c.target else null,
+        .switch_int => |sw| try sink.taken(b, id, sw),
+        else => null,
+    };
+    if (filter) |f| if (!f.contains(block.origin)) return on;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
@@ -124,8 +140,10 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
         },
         .assert => |c| {
             if (global(c.cond)) sink.seed(.state);
-            sink.seed(.panic);
-            try sink.asserted(c.message);
+            if (on == null) {
+                sink.seed(.panic);
+                try sink.asserted(id, c.message);
+            }
         },
         .yield => |y| {
             if (global(y.value)) sink.seed(.state);
@@ -136,6 +154,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
         .drop => |d| try sink.drop(b, d),
         .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
     }
+    return on;
 }
 
 fn cleanup(u: g.Unwind) ?g.Block {
@@ -174,7 +193,7 @@ pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
 /// Keep reachability through the entire body, counting only effects in the selected expression.
 pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filter: ?Filter) !void {
     const Color = enum { unseen, active, done };
-    const Frame = struct { block: g.Block, edge: usize = 0 };
+    const Frame = struct { block: g.Block, edge: usize = 0, on: ?g.Block = null };
     const color = try a.alloc(Color, b.blocks.len);
     @memset(color, .unseen);
     const stack = try a.alloc(Frame, b.blocks.len);
@@ -186,9 +205,9 @@ pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filte
         const info = b.blocks[id];
         if (top.edge == 0) {
             color[id] = .active;
-            try visit(b, info, sink, filter);
+            top.on = try visit(b, id, sink, filter);
         }
-        const dest = successor(b, info.terminator, top.edge) orelse {
+        const dest = (if (top.on) |on| if (top.edge == 0) on else null else successor(b, info.terminator, top.edge)) orelse {
             color[id] = .done;
             depth -= 1;
             continue;

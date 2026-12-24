@@ -181,7 +181,7 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
 }
 
 test "fast_math integer reductions hold for every 8-bit operand and constant" {
-    const value = @import("rules.zig").value;
+    const value = ssa.meaning.lanes;
     const V = @Vector(256, u8);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -220,7 +220,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(1, try run(a, &f, arena.allocator()));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), op) == null);
     const magnitude = if (op == .sdiv and c >> 63 != 0) 0 -% c else c;
     if ((op == .sdiv or op == .udiv or op == .urem) and !std.math.isPowerOfTwo(magnitude)) {
@@ -228,7 +228,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     }
 
     // Execute the actual replacement graph, including remapped IDs.
-    const fold = @import("const_fold.zig").foldBinop;
+    const fold = ssa.meaning.binary;
     const values = try arena.allocator().alloc(u64, f.insts.len);
     for (inputs) |x| {
         for (0..f.insts.len) |i| {
@@ -307,6 +307,11 @@ fn armPureCount(f: *const ssa.Function, blk: ssa.BlockInfo, limit: usize) ?usize
     return count;
 }
 
+/// The arm runs whichever way the branch goes from now on.
+fn always(f: *ssa.Function, arm: ssa.BlockInfo) void {
+    for (arm.inst_start + 1..arm.inst_end - 1) |i| ssa.unsay(f, @intCast(i));
+}
+
 fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
     const blk = f.blocks.items[join];
     var id = blk.inst_start + 1;
@@ -342,7 +347,7 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
 pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 3) return false;
-    var touched = try @import("../../l1_frontier.zig").DenseBitset.init(a, blocks.len);
+    var touched = try @import("../../fast/bitset.zig").Bitset.init(a, blocks.len);
     defer touched.deinit(a);
     var changed = false;
     for (blocks, 0..) |block, bi_usize| {
@@ -368,6 +373,8 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
                     const rc = armPureCount(f, right, 8);
                     if (lc != null and rc != null and lc.? + rc.? <= 12 and canConvertPhis(f, join, left_id, right_id)) {
                         rewriteJoinPhis(f, join, br.lhs, left_id, right_id);
+                        always(f, left);
+                        always(f, right);
                         f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = left_id });
                         f.insts.set(left.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = right_id });
                         touched.set(bi);
@@ -396,6 +403,7 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
             const true_pred = if (tri.arm_true) tri.arm else bi;
             const false_pred = if (tri.arm_true) bi else tri.arm;
             rewriteJoinPhis(f, tri.join, br.lhs, true_pred, false_pred);
+            always(f, arm_blk);
             f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = tri.arm });
             touched.set(bi);
             touched.set(tri.arm);
@@ -436,9 +444,54 @@ test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select di
     defer f.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
     _ = try selectDiamonds(a, &f);
-    _ = try @import("cfg.zig").simplifyCfg(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fmul) != null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .select) != null);
+}
+
+test "a pointer that is not null behind its test may be null before it" {
+    const t = std.testing;
+    // `match p.as_ref() { Some(v) => v, None => made }`, with the arms in both orders and with an arm on either side.
+    for (0..4) |form| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "guarded", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const some = try b.createBlock();
+        const none = try b.createBlock();
+        const join = try b.createBlock();
+        const swapped = form & 1 != 0;
+        const triangle = form & 2 != 0;
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const zero = try b.constU64(0);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, zero);
+        const other = if (triangle) join else none;
+        const empty = try b.cmp(if (swapped) .cmp_ne else .cmp_eq, p, zero);
+        if (swapped) try b.branch(empty, some, other) else try b.branch(empty, other, some);
+        b.switchToBlock(some);
+        try b.writeVar(0, some, try b.know(p, .{ .nonzero = true }));
+        try b.jump(join);
+        b.switchToBlock(none);
+        if (triangle) try b.ret(zero) else {
+            try b.writeVar(0, none, zero);
+            try b.jump(join);
+        }
+        b.switchToBlock(join);
+        const option = try b.readVar(0, join);
+        try b.ret(try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option));
+        var f = try b.finish();
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const m: ssa.Module = .{};
+        for ([_][2]u64{ .{ 0, 7 }, .{ 5, 5 } }) |case| {
+            errdefer std.debug.print("form {d}, {d}\n", .{ form, case[0] });
+            var i = ssa.Interp.init(a, &m, .{});
+            try t.expectEqual(case[1], try (try i.run(&f, &.{.{ .word = case[0] }})).bits());
+        }
+    }
 }

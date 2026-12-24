@@ -1,0 +1,1 @@
+Package { name: "cbor_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "cbor" }] }

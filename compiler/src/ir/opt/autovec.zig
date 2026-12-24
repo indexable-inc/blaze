@@ -305,7 +305,7 @@ fn matchLoop(f: *const F) ?Kernel {
     for (blocks[0 .. pre + 1]) |block| {
         for (block.inst_start + 1..block.inst_end - 1) |id| {
             const x = f.insts.get(id);
-            if (x.op == .copy and x.lhs < id and ssa.Borrow.decode(x) != null) continue;
+            if (x.op == .copy and x.lhs < id and x.rhs != none) continue;
             if (x.op != .param and x.op != .const_u64 and x.op != .bit_and) return null;
         }
     }
@@ -946,7 +946,7 @@ fn innerMap(a: Allocator, f: *F, scratch: Allocator) !bool {
         break;
     } else return false;
 
-    var d = try @import("dom.zig").computeDominators(scratch, f);
+    var d = try ssa.computeDominators(scratch, f);
     defer d.deinit(scratch);
     const tree = try @import("loop_tree.zig").build(scratch, f, &d);
     defer scratch.free(tree);
@@ -976,11 +976,10 @@ fn innerMap(a: Allocator, f: *F, scratch: Allocator) !bool {
 // address and alias proof succeeds.
 pub fn elementMap(a: Allocator, f: *F) !bool {
     const cfg = @import("cfg.zig");
-    try cfg.joinAdjacent(a, f);
+    _ = try cfg.simplify(a, f, a, null);
     if (try scev.run(a, f, a)) {
-        _ = try @import("driver.zig").optimizeFuncDev(a, f);
-        _ = try cfg.simplifyCfg(a, f);
-        try cfg.joinAdjacent(a, f);
+        _ = try @import("pipeline.zig").optimizeFuncDev(a, f);
+        _ = try cfg.simplify(a, f, a, null);
     }
     _ = try @import("fusion.zig").run(a, f);
     const k = matchLoop(f) orelse return innerMap(a, f, a);
@@ -1142,7 +1141,7 @@ fn cloneBody(e: *loops.Emitter, k: EmbeddedUnroll, cur_iv: u32, cur_aux: u32, cu
     return updated;
 }
 fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnroll) Allocator.Error!void {
-    var out = try @import("../verify_packet.zig").cloneFunction(a, f);
+    var out = try f.clone(a);
     errdefer out.deinit(a);
     const setup: u32 = @intCast(out.blocks.items.len);
     const wide_head = setup + 1;
@@ -1275,7 +1274,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     try e.finishBlock(tail_done_start);
 
     loops.redirect(&out, .{ .pre = k.pre, .header = k.header, .body = k.body, .exit = k.exit, .acc = k.acc, .index = k.iv }, setup, tail_done, acc_t.id, iv_t.id);
-    const removed = try @import("cfg.zig").simplifyCfgWithScratch(a, &out, scratch);
+    const removed = try @import("cfg.zig").simplify(a, &out, scratch, null);
     std.debug.assert(removed);
     f.deinit(a);
     f.* = out;
@@ -1338,7 +1337,7 @@ pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer tmp.deinit(scratch);
-    var out = try @import("../verify_packet.zig").cloneFunction(a, &tmp);
+    var out = try tmp.clone(a);
     out.profile_count = f.profile_count;
     out.inheritInputs(f);
     f.deinit(a);
@@ -1515,9 +1514,9 @@ test "autovec random inlined maps agree with scalar memory and return values" {
         const wrapper = try m.addFunction(a, try c.finish());
         try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 64));
         const vector = &m.functions.items[wrapper];
-        try @import("cfg.zig").joinAdjacent(a, vector);
+        _ = try @import("cfg.zig").simplify(a, vector, a, null);
         try std.testing.expect(try unroll(a, vector, a));
-        try @import("validate.zig").validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         try std.testing.expect(std.mem.findScalar(ssa.Op, vector.insts.items(.op), .vector) != null);
         for ([_]usize{ 0, 15, 16, 17, 33 }) |n| {
             var before: [64]u64 = @splat(seed);
@@ -1583,11 +1582,11 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
     scalar.insts.items(.lhs)[start + 1] = scalar.insts.items(.rhs)[start + 1];
     try std.testing.expect(!try unroll(a, &scalar, a));
     scalar.insts.set(start + 1, address);
-    var vector = try @import("../verify_packet.zig").cloneFunction(a, &scalar);
+    var vector = try scalar.clone(a);
     defer vector.deinit(a);
     try std.testing.expect(try unroll(a, &vector, a));
     for (start..end) |id| try std.testing.expectEqualDeep(scalar.insts.get(id), vector.insts.get(id));
-    try @import("validate.zig").validateFunc(a, &vector, null);
+    try ssa.validateFunc(a, &vector, null);
     var stores: usize = 0;
     for (vector.insts.items(.op), vector.insts.items(.aux)) |op, aux| {
         if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
@@ -1722,17 +1721,17 @@ test "autovec 4-way unrolls embedded counted sum/product/xor/or/and/min loops in
 
         var scalar = try b.finish();
         defer scalar.deinit(a);
-        var unrolled = try @import("../verify_packet.zig").cloneFunction(a, &scalar);
+        var unrolled = try scalar.clone(a);
         defer unrolled.deinit(a);
 
         var module = ssa.Module{};
         defer module.deinit(a);
-        _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &unrolled));
-        _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &callee_fn));
-        try @import("validate.zig").validateFunc(a, &scalar, &module);
+        _ = try module.addFunction(a, try unrolled.clone(a));
+        _ = try module.addFunction(a, try callee_fn.clone(a));
+        try ssa.validateFunc(a, &scalar, &module);
 
         try std.testing.expect(try unroll(a, &unrolled, a));
-        try @import("validate.zig").validateFunc(a, &unrolled, &module);
+        try ssa.validateFunc(a, &unrolled, &module);
         // Must be idempotent on the unrolled wide + scalar tail loops.
         try std.testing.expect(!try unroll(a, &unrolled, a));
 
@@ -1836,10 +1835,10 @@ test "autovec defers embedded NEON reductions and unrolls multiple sequential em
 
         var scalar = try b.finish();
         defer scalar.deinit(a);
-        var unrolled = try @import("../verify_packet.zig").cloneFunction(a, &scalar);
+        var unrolled = try scalar.clone(a);
         defer unrolled.deinit(a);
         try std.testing.expect(try unroll(a, &unrolled, a));
-        try @import("validate.zig").validateFunc(a, &unrolled, null);
+        try ssa.validateFunc(a, &unrolled, null);
         try std.testing.expect(!try unroll(a, &unrolled, a));
         var wide_headers: usize = 0;
         for (unrolled.blocks.items) |blk| {

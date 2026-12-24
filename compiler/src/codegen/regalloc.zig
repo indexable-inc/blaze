@@ -12,128 +12,6 @@ const alignUp = common.alignUp;
 
 const live = @import("live_intervals.zig");
 
-/// A private home preserves all lanes across calls and freezes a load even if
-/// its source is overwritten. neonSlots promotes nonescaping homes on Arm.
-pub fn vectorHomes(a: Allocator, source: *const Function) !?Function {
-    var count: usize = 0;
-    for (source.insts.items(.ty)) |t| count += @intFromBool(t.isVector());
-    if (count == 0) return null;
-    if (source.insts.len + count >= NONE or source.call_args.items.len + 3 * count >= NONE) return error.UnsupportedOp;
-    @import("../ir/opt/validate.zig").validateFunc(a, source, null) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.UnsupportedOp,
-    };
-    var out = source.emptyBody();
-    errdefer out.deinit(a);
-    try out.blocks.appendSlice(a, source.blocks.items);
-    try out.block_preds.appendSlice(a, source.block_preds.items);
-    try out.phi_incomings.appendSlice(a, source.phi_incomings.items);
-    const map = try a.alloc(ValueId, source.insts.len);
-    defer a.free(map);
-    try out.insts.ensureTotalCapacity(a, source.insts.len + count);
-    try out.call_args.ensureTotalCapacity(a, source.call_args.items.len + 3 * count);
-    for (source.blocks.items, out.blocks.items) |block, *to| {
-        to.inst_start = @intCast(out.insts.len);
-        for (block.inst_start..block.inst_end) |id| {
-            var x = source.insts.get(id);
-            map[id] = @intCast(out.insts.len);
-            const start: u32 = @intCast(out.call_args.items.len);
-            if (x.ty.isVector()) {
-                switch (x.op) {
-                    .vector => out.call_args.appendAssumeCapacity(source.callArgsOf(id)[0]),
-                    .v128 => out.call_args.appendSliceAssumeCapacity(&.{ x.lhs, x.rhs }),
-                    else => return error.UnsupportedOp,
-                }
-                out.call_args.appendAssumeCapacity(@intCast(id));
-                out.insts.appendAssumeCapacity(.{ .op = .stack_alloc, .ty = .ptr, .lhs = 16, .rhs = 16 });
-                x = .{ .op = .vector, .ty = .void, .lhs = start, .rhs = @intCast(out.call_args.items.len - start), .aux = x.aux };
-            } else if (x.op.operands() == .arguments or x.op.operands() == .indirect) {
-                try out.call_args.appendSlice(a, source.callArgsOf(id));
-                x.lhs = start;
-            }
-            out.insts.appendAssumeCapacity(x);
-        }
-        to.inst_end = @intCast(out.insts.len);
-    }
-    @import("../ir/opt/remap.zig").values(&out, map);
-    return out;
-}
-
-/// Callee registers need only fit the full 32-bit save mask.
-/// Promote private 16-byte slots only when every address use is a vector
-/// operand. Cross-block slots keep a dedicated register across backedges.
-/// Block-local slots can reuse a register after their last read.
-pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []const u32) ![]const u5 {
-    return neonSlotsFor(scratch, func, counts, false);
-}
-
-/// When `has_calls` is true, only block-local slots whose live range crosses no
-/// call, indirect call, syscall, or thread-local lookup may hold q16..q31.
-pub fn neonSlotsFor(scratch: std.mem.Allocator, func: *const Function, counts: []const u32, has_calls: bool) ![]const u5 {
-    const ops = func.insts.items(.op);
-    const aux = func.insts.items(.aux);
-    const Slot = struct { uses: u32 = 0, first: u32 = NONE, last: u32 = 0, block: u32 = NONE, global: bool = false, defined: bool = false };
-    var slots: []Slot = &.{};
-    for (func.blocks.items) |block| {
-        var i = block.inst_start;
-        while (i < block.inst_end) : (i += 1) {
-            if (ops[i] != .vector and ops[i] != .syscall) continue;
-            const op = ssa.Neon.decode(aux[i]) orelse return &.{};
-            // It works on memory alone.
-            if (ssa.VectorOp.decode(aux[i]) == .cas128) continue;
-            if (slots.len == 0) {
-                slots = try scratch.alloc(Slot, ops.len);
-                @memset(slots, .{});
-            }
-            const args = func.callArgsOf(i);
-            for (args, 0..) |v, j| {
-                if (ops[v] != .stack_alloc or func.insts.items(.lhs)[v] != 16) continue;
-                const output = op.vectorResult() and j + 1 == args.len;
-                if (!output and (if (j == 0)
-                    op == .splat or op == .vsplat32 or op == .vsplat64 or op == .viota64
-                else
-                    !op.binary() or op == .vstore128)) continue;
-                const slot = &slots[v];
-                if (slot.uses == 0) {
-                    slot.first = i;
-                    slot.block = block.inst_start;
-                    slot.defined = output;
-                }
-                slot.global = slot.global or slot.block != block.inst_start;
-                slot.uses += 1;
-                slot.last = i;
-            }
-        }
-    }
-    if (slots.len == 0) return &.{};
-    const regs = try scratch.alloc(u5, ops.len);
-    @memset(regs, 0);
-    var end: [16]u32 = @splat(0);
-    for ([_]bool{ true, false }) |global| {
-        if (has_calls and global) continue;
-        for (slots, 0..) |s, v| {
-            if (!s.defined or s.global != global or counts[v] != s.uses) continue;
-            if (has_calls) {
-                var clobbered = false;
-                for (ops[s.first .. s.last + 1]) |op| {
-                    if (op == .call or op == .call_indirect or op == .syscall or op == .thread_addr) {
-                        clobbered = true;
-                        break;
-                    }
-                }
-                if (clobbered) continue;
-            }
-            for (&end, 0..) |*until, r| {
-                if (until.* >= s.first) continue;
-                regs[v] = @intCast(16 + r);
-                until.* = if (global) NONE else s.last;
-                break;
-            }
-        }
-    }
-    return regs;
-}
-
 const mir = @import("mfunc.zig");
 const fp_base = @import("regalloc_check.zig").FP;
 
@@ -307,6 +185,58 @@ pub fn For(comptime Config: type) type {
             break :blk bits;
         };
 
+        /// The register in which the machine gives a value or wants it: parameters and results arrive in one of the
+        /// calling convention, arguments and returned values leave in one. A value that lives there needs no move.
+        /// These are wishes, so nothing depends on them and a float or a wide argument has none.
+        const Wishes = struct {
+            of: []u8,
+
+            const nothing = 0xff;
+            /// x0, and rax.
+            const result = 0;
+
+            fn init(scratch: Allocator, func: *const Function) !Wishes {
+                const w: Wishes = .{ .of = try scratch.alloc(u8, func.insts.len) };
+                @memset(w.of, nothing);
+                if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return w;
+                const tys = func.insts.items(.ty);
+                for (func.insts.items(.op), 0..) |op, i| switch (op) {
+                    .thread_addr => w.of[i] = result,
+                    .ret => w.set(func.insts.items(.lhs)[i], tys, result),
+                    .call, .call_indirect => {
+                        for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
+                            if (k == arg_regs.len or !whole(tys[arg])) break;
+                            w.set(arg, tys, arg_regs[k]);
+                        }
+                        if (whole(tys[i])) w.of[i] = result;
+                    },
+                    else => {},
+                };
+                // Last, since a parameter that is an argument as well may already be where it has to go.
+                var next: usize = 0;
+                for (func.insts.items(.op), 0..) |op, i| {
+                    if (op != .param or func.insts.items(.aux)[i] != next) continue;
+                    if (next == arg_regs.len or !whole(tys[i])) break;
+                    w.of[i] = arg_regs[next];
+                    next += 1;
+                }
+                return w;
+            }
+
+            fn whole(ty: ssa.IrType) bool {
+                return ty.isIntOrPtr();
+            }
+
+            fn set(w: Wishes, v: ValueId, tys: []const ssa.IrType, r: u8) void {
+                if (v < w.of.len and whole(tys[v])) w.of[v] = r;
+            }
+
+            /// The bit in `native_order`, or 0.
+            fn bit(w: Wishes, v: usize) u32 {
+                return if (w.of[v] == nothing) 0 else preference[w.of[v]];
+            }
+        };
+
         fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
             if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
             const masks = callee_clobbers orelse return 0xffff;
@@ -409,6 +339,7 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
+            const wishes = try Wishes.init(scratch, func);
             var free: u32 = (1 << native_order.len) - 1;
             var saved: u32 = 0;
             var cursor: usize = 0;
@@ -426,29 +357,31 @@ pub fn For(comptime Config: type) type {
                         if (call.pos >= uses.ends[i]) break;
                         allowed &= ~call.killed;
                     }
-                    var available = free & allowed;
-                    // A copy reads before writing. Transfer ownership of the
-                    // dying register, cancelling the old pending expiration.
+                    const available = free & allowed;
+                    var best: u32 = 0;
                     if (op == .copy and lhs[i] < i and uses.ends[lhs[i]] == i and locs[lhs[i]].tag == .reg) {
-                        const partner = preference[locs[lhs[i]].val];
-                        if (allowed & partner != 0) {
-                            available = partner;
-                            free |= partner;
-                            expire[i] &= ~partner;
-                        }
-                    }
-                    if (available == 0) return null;
+                        best = allowed & preference[locs[lhs[i]].val];
+                    } else if (available == 0) return null;
                     // All loop depths are zero, so prefer the first free incoming.
                     if (op == .phi) for (func.phiArgsOf(i)) |inc| {
                         const loc = locs[inc.value];
                         if (loc.tag != .reg) continue;
-                        const partner = preference[loc.val];
-                        if (available & partner != 0) {
-                            available = partner;
-                            break;
-                        }
+                        best = available & preference[loc.val];
+                        if (best != 0) break;
                     };
-                    const chosen_bit = available & (0 -% available);
+                    if (best == 0) {
+                        const wish = allowed & wishes.bit(i);
+                        if (free & wish != 0 or (readsFirst(op) and expire[i] & wish != 0)) best = wish;
+                    }
+                    if (best == 0) best = available;
+                    if (best == 0) return null;
+                    // It reads before it writes. Transfer ownership of the
+                    // dying register, cancelling the old pending expiration.
+                    if (free & best == 0) {
+                        free |= best;
+                        expire[i] &= ~best;
+                    }
+                    const chosen_bit = best & (0 -% best);
                     free ^= chosen_bit;
                     const r = native_order[@ctz(chosen_bit)];
                     saved |= @as(u32, 1) << r;
@@ -551,6 +484,11 @@ pub fn For(comptime Config: type) type {
                 .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .copy => true,
                 else => false,
             };
+        }
+
+        /// Whether the result may go where an operand dies. A call has moved its arguments away before it makes its result.
+        fn readsFirst(op: Op) bool {
+            return op == .call or op == .call_indirect or canReuseDeadOperand(op);
         }
 
         fn instUsesValue(func: *const Function, idx: u32, v: ValueId) bool {
@@ -675,6 +613,7 @@ pub fn For(comptime Config: type) type {
             const native_regs: []const u5 = Config.NATIVE_CALLER_REGS;
             const caller_pool: []const u5 = if (mode == .native) native_regs else Config.CALLER_REGS;
 
+            const wishes: ?Wishes = if (mode == .native) try .init(scratch, func) else null;
             var active_vreg: [Config.MAX_REGS]ValueId = @splat(NONE);
             var pinned_coalesced: u32 = 0;
             const hoist_cost: []const u32 = if (comptime Config.REMAT_CONSTANTS)
@@ -739,6 +678,10 @@ pub fn For(comptime Config: type) type {
                             }
                         }
                     }
+                    if (chosen == null) if (wishes) |w| {
+                        const start = if (cur_start == i and readsFirst(ops[i])) i + 1 else cur_start;
+                        if (w.bit(i) != 0) chosen = freePartner(.{ .tag = .reg, .val = w.of[i] }, start, &reg_free_at, eligible, &.{});
+                    };
                     for ([_][]const u5{ eligible, callee_pool }) |pool| {
                         if (chosen != null) break;
                         for (pool) |r| {
@@ -975,6 +918,38 @@ test "regalloc copy transfers a dying source and retains ownership until last us
     try std.testing.expectEqualDeep(scan.locs, fast.locs);
     try std.testing.expectEqualDeep(scan.locs[source], scan.locs[dest]);
     try std.testing.expect(scan.locs[dest].val != scan.locs[dest + 1].val);
+}
+
+test "regalloc leaves a value where the calling convention has it or wants it" {
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "wishes", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const second = try b.load64(x, 8);
+    const first = try b.sub(y, x);
+    const answer = try b.call(0, .u64, &.{ first, second });
+    try b.ret(try b.add(answer, answer));
+    const func = try b.finish();
+    const scan = try arm.referenceAllocate(a, &func, .native, &.{});
+    const fast = (try arm.tryForward(a, &func, &.{})).?;
+    try std.testing.expectEqualDeep(scan.locs, fast.locs);
+    const ops = func.insts.items(.op);
+    const at = struct {
+        fn at(locs: anytype, list: []const Op, op: Op) u32 {
+            return locs[std.mem.findScalar(Op, list, op).?].val;
+        }
+    }.at;
+    const param = std.mem.findScalar(Op, ops, .param).?;
+    try std.testing.expectEqual(0, scan.locs[param].val);
+    try std.testing.expectEqual(1, scan.locs[param + 1].val);
+    // `y` still is where the second argument goes, and `x` dies in the subtraction.
+    try std.testing.expect(at(scan.locs, ops, .load64) > 1);
+    for ([_]Op{ .sub, .call, .add }) |op| try std.testing.expectEqual(0, at(scan.locs, ops, op));
 }
 
 test "regalloc spills a cold parameter before a longer live loop condition" {

@@ -1,0 +1,12 @@
+//! The content of a framed Snappy file: every chunk decoded, its CRC-32C checked.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: snappy FILE")?;
+    let input = std::fs::read(move name)?;
+    let heap = own::Heap::process().shared();
+    let limits = snappy::SnappyLimits { most_output_bytes: 1 << 30, ..snappy::SnappyLimits::SHIPPED };
+    let output = snappy::decompress_framed_in(&input, limits, heap)?;
+    std::io::Write::write_all(mut std::io::stdout(), output.as_slice())?;
+    Ok(())
+}

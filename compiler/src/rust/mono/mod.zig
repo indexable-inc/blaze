@@ -45,7 +45,7 @@ const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
 pub const loaded = @import("module.zig");
-const digest = @import("../../ir/ssa/digest.zig");
+const digest = ssa.digest;
 pub const footprint = @import("footprint.zig");
 const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
@@ -116,7 +116,7 @@ pub const OrderQuery = struct {
     left: u32,
     right: u32,
     lines: []const u32 = &.{},
-    /// The instance as it was lowered, for `ir/opt/effects.zig` to answer from. Null when the
+    /// The instance as it was lowered, for `opt.explainOrder` to answer from. Null when the
     /// source has no such instance. This file must not reach the optimizer, or each edit of a
     /// pass would empty the caches.
     traced: ?ssa.Function = null,
@@ -244,6 +244,7 @@ pub const Job = struct {
     pub const Work = struct {
         body: ?*const Body = null,
         frozen_inputs: u32 = 0,
+        returns: []const @import("../code/abi.zig").Returns = &.{},
         assertions: ?*const adapters.Assertions = null,
         failure: ?anyerror = null,
         linked: ?*const Linked = null,
@@ -1416,7 +1417,7 @@ pub const Queue = struct {
         var typed = try self.visit(checked.t, instance);
         typed.args = instance;
         const all = try self.unrolled(&checked.h, &typed, base, std.math.maxInt(u32));
-        const fault = switch (try self.flow(key, &all.h, &all.t, .whole)) {
+        const fault = switch (try self.flow(key, &all.h, &all.t, .unrolled)) {
             .family => |f| return f,
             .fault => |f| f,
             .refused => unreachable,
@@ -1428,7 +1429,7 @@ pub const Queue = struct {
             const most = low + (high - low) / 2;
             const some = try self.unrolled(&checked.h, &typed, base, most);
             const step = self.out.step;
-            const same = if (self.flow(key, &some.h, &some.t, .whole)) |r| r == .fault and r.fault.code == fault.code else |_| false;
+            const same = if (self.flow(key, &some.h, &some.t, .unrolled)) |r| r == .fault and r.fault.code == fault.code else |_| false;
             self.out.step = step;
             if (same) high = most else low = most + 1;
         }
@@ -1550,6 +1551,7 @@ pub const Queue = struct {
         return .{
             .assertions = self.workOf(i).assertions,
             .frozen_inputs = self.workOf(i).frozen_inputs,
+            .returns = self.workOf(i).returns,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
             .intrinsics = &self.dispatch.intrinsics,
@@ -1709,7 +1711,25 @@ pub const Queue = struct {
             };
             if (stable) self.workOf(i).frozen_inputs |= @as(u32, 1) << @intCast(index);
         }
+        self.workOf(i).returns = try self.promised(&g);
         try self.locations.body(self, &g, self.options(i));
+    }
+
+    /// What the functions that `g` calls prove of their results. The instance rests on their bodies too, so this
+    /// is asked while its reads are recorded.
+    fn promised(self: *Queue, g: *const Body) ![]const @import("../code/abi.zig").Returns {
+        var list: std.ArrayList(@import("../code/abi.zig").Returns) = .empty;
+        for (g.blocks) |block| {
+            if (block.terminator != .call or block.terminator.call.callee != .constant) continue;
+            const t = block.terminator.call.callee.constant.ty;
+            if (self.ts.tag(t) != .fn_def) continue;
+            const bounds = try @import("../flow/contracts.zig").promised(self.q, self.ts.get(t).fn_def.def);
+            if (bounds.len == 0) continue;
+            for (list.items) |x| {
+                if (x.callee == t) break;
+            } else try list.append(self.scratch, .{ .callee = t, .bounds = bounds });
+        }
+        return list.items;
     }
 
     /// Links the record of job `i`. False: this program makes the instance.
@@ -2156,6 +2176,7 @@ pub const Queue = struct {
             } else false;
         };
         try self.out.module.mergeDataPointers(self.a, held);
+        try self.out.module.mergeDataPointers(self.a, try self.pool.nativePointers(self.a));
         timer.lap("mono data");
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
@@ -2196,7 +2217,12 @@ pub const Queue = struct {
             const key = self.jobs.items[index].key;
             if (self.dispatch.default_alloc == key) f.heap = .allocate;
             if (self.dispatch.default_free == key) f.heap = .release;
-            if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
+            if (d.isMade()) continue;
+            const data = @import("../items/data.zig");
+            if (f.attrs.inlining == .auto) f.attrs.inlining = switch (data.inlining(self.q, d)) {
+                inline else => |asked| @field(@TypeOf(f.attrs.inlining), @tagName(asked)),
+            };
+            if (data.hasAttribute(self.q, d, .cold)) f.attrs.cold = true;
         }
         timer.report("mono slices");
         self.out.at = Def.none;
@@ -2406,7 +2432,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
-            const hook = q.lang(.start) orelse return error.GapStartRuntime;
+            // A program that a test starts looks for the request of its harness first.
+            const hook = (if (out.test_child) q.lang(.blaze_test_start) else null) orelse q.lang(.start) orelse return error.GapStartRuntime;
             const ty = queue.ts;
             const result = params[0].term();
             const generics = try q.generics(hook);

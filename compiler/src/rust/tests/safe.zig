@@ -248,6 +248,30 @@ test "rust.ext_safe arithmetic that may overflow keeps its check unless the func
         .{ "fn f(a: u8, b: u8) -> u8 / {} { if a < 100 && b < 100 { a + b } else { 0 } }", null },
         .{ "fn f(n: usize) / {} { let mut i = 0; while i < n { i += 1; } }", null },
     });
+    // What a reference leads to is never larger than `isize::MAX` bytes. A raw pointer says nothing, no more do
+    // elements without a size or of a type that the caller picks.
+    try each(.blaze2027, &.{
+        .{ "fn f(s: &[u8]) -> usize / {} { s.len() * 2 + 1 }", null },
+        .{ "fn f(s: &[u8], t: &[u8]) -> usize / {} { s.len() + t.len() }", null },
+        .{ "fn f(s: &[u32]) -> usize / {} { s.len() * 8 }", null },
+        .{ "fn f(s: &[(u32, u64)]) -> usize / {} { s.len() * 24 }", null },
+        .{ "type Pair(a: u64, b: &'static u8) fn f(s: &[Pair]) -> usize / {} { s.len() * 32 }", null },
+        .{ "fn f(s: &[u8]) -> usize / {} { s.len() * 3 }", may },
+        .{ "fn f(s: &[u32]) -> usize / {} { s.len() * 9 }", may },
+        .{ "fn f(s: &[()]) -> usize / {} { s.len() + 1 }", may },
+        .{ "fn f<T>(s: &[T]) -> usize / {} { s.len() + 1 }", may },
+        .{ "type Odd<T>(a: T, b: ()) fn f(s: &[Odd<u64>]) -> usize / {} { s.len() + 1 }", may },
+    });
+    // The cast of an enum whose variants count from zero is below their number.
+    const outside = "index_may_be_outside";
+    const plain = "type Plain { A | B | C } impl Copy for Plain {} ";
+    try each(.blaze2027, &.{
+        .{ plain ++ "fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", null },
+        .{ plain ++ "fn f(k: Plain) -> u8 / {} { k as u8 + 253 }", null },
+        .{ plain ++ "fn f(k: Plain, t: &[u8; 2]) -> u8 / {} { t[k as usize] }", outside },
+        .{ plain ++ "fn f(k: Plain) -> u8 / {} { k as u8 + 254 }", may },
+        .{ "type Plain { A = 1 | B = 2 | C = 3 } impl Copy for Plain {} fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", outside },
+    });
     // No value fits, so a row makes no difference.
     const never = [_][]const u8{
         "fn f() -> u8 { 255 + 1 }",
@@ -303,7 +327,10 @@ test "rust.ext_safe short circuit guards constrain the values actually read" {
         .{ "#[blaze::nopanic] fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || b > c { return false; } b - a <= c - b }", null },
         .{ "#[blaze::nopanic] fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || c > b { return false; } b - a <= c - b }", overflow },
         .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i >= s.len() { return 0; } i + 1 }", null },
-        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", overflow },
+        // A slice of bytes is never longer than `isize::MAX`. One of values without a size can be.
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", null },
+        .{ "#[blaze::nopanic] fn f(s: &[()], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", overflow },
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b && i > s.len() { return 0; } i + 1 }", overflow },
         .{ "#[blaze::nopanic] fn f(mut n: usize) { while n != 0 { n -= 1; } }", null },
         .{ "#[blaze::nopanic] fn f(mut n: usize) { while n != 0 { n -= 2; } }", overflow },
         .{ "#[blaze::nopanic] fn f(mut n: u8) -> u8 { if n == 0 || { n = 0; false } { return 0; } n - 1 }", "arithmetic_always_overflows" },
@@ -407,8 +434,8 @@ fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
     try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
-    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt/driver.zig").optimizeFunc(a, f);
-    var code = try @import("../code/native_test.zig").publish(a, &out.module);
+    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt.zig").optimizeFunc(a, f);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, out.entry);
     const pid = fork();

@@ -83,9 +83,9 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const check_usage = "blaze check [--fresh] [DIR | FILE.rs] [--source-root DIR]";
-const opt_usage = " [--source-root DIR] [--opt build|speed|size]";
-const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
+const check_usage = "blaze check [--fresh] [DIR | FILE.rs]";
+const opt_usage = " [--opt build|speed|size]";
+const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--without PASS,...] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]\n  --inventory emits JSON lines before and during execution, --list stops after discovery. Use name filters or --exact. Require finished.complete=true.\nblaze test --weak [--limit N] [DIR]\n  Changes the code in up to N places (default 50), one at a time in a copy, and lists the changes that no test notices.";
 const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
@@ -139,7 +139,6 @@ const protocol = @import("cli/session.zig");
 const cells = @import("cli/session_cmd.zig");
 const help = cells.help ++ protocol.help ++
     check_usage ++ "\n" ++
-    "  --source-root DIR shares sources inside a local workspace for this invocation only. It grants no runtime access.\n" ++
     "blaze lock [DIR]\n" ++
     from_cargo_usage ++ "\n" ++
     merge_usage ++ "\n" ++
@@ -346,7 +345,7 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         else
             try t.expect(std.mem.find(u8, result.diagnostics_text, case.contains) != null);
     }
-    try @import("rust/flow/drops/audit.zig").expect(.{ .states = 3 });
+    try @import("rust/flow/drops/audit.zig").expect(.{});
 }
 
 fn expectCallResult(a: std.mem.Allocator, output: Bytes, variant: Bytes, number: Bytes) !void {

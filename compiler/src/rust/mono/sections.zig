@@ -183,6 +183,8 @@ pub const Sections = struct {
         at: u32,
         count: u32,
         priority: u32,
+        /// Run at the exit, from the last to the first.
+        stop: bool = false,
         pub fn less(_: void, x: Native, y: Native) bool {
             return x.priority < y.priority;
         }
@@ -258,7 +260,11 @@ pub const Sections = struct {
                 try failed(queue, coverage, d, err);
                 continue;
             };
-            queue.placed(1) catch |err| try failed(queue, coverage, d, err);
+            queue.placed(1) catch |err| {
+                try failed(queue, coverage, d, err);
+                continue;
+            };
+            if (data.linkerKeeps(queue.q, d)) try queue.pool.keep(d);
         }
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
     }
@@ -386,6 +392,11 @@ pub const Sections = struct {
             const none = try b.constU64(0);
             _ = try b.callIndirect(register, .u64, &.{ try b.fnPtr(try instance.pointer()), none, none });
         };
+        for (self.natives.items) |s| if (s.stop) for (0..s.count) |i| {
+            const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
+            const none = try b.constU64(0);
+            _ = try b.callIndirect(register, .u64, &.{ try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), none, none });
+        };
         for (self.starts) |s| if (s.spec == .start) for (try self.functions(queue, s.def)) |p| {
             const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
             const count = instance.signature.items(queue.ts).len - 1;
@@ -393,7 +404,7 @@ pub const Sections = struct {
             if (count != 0 and try Os.of(queue.q.db.crates.inReuseKey()[s.def.crate]) == .windows) return error.GapLinkSection;
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
         };
-        for (self.natives.items) |s| for (0..s.count) |i| {
+        for (self.natives.items) |s| if (!s.stop) for (0..s.count) |i| {
             _ = try b.callIndirect(try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), .void, if (queue.out.target == .win64) &.{} else &all);
         };
     }

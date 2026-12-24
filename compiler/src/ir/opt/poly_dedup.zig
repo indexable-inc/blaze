@@ -4,7 +4,7 @@
 //! These IDs are local to a single module, not cross-module cache keys.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Edges = @import("remap.zig").Edges;
+const Edges = ssa.remap.Edges;
 const Allocator = std.mem.Allocator;
 pub const ValId = @import("../../cas.zig").ContentId;
 
@@ -125,7 +125,7 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
         };
     }
 
-    const result = try fold(a, module, pinned, options.code_sizes, null, null, null);
+    const result = try fold(a, module, pinned, options.code_sizes);
     if (module.personality) |*id| id.* = result.aliases[id.*];
     for (module.vtable_entries.items) |*entry| entry.callee = result.aliases[entry.callee];
     for (module.data_pointers.items) |*p| if (p.target == .function) {
@@ -137,43 +137,29 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
     return result;
 }
 
-const pool = @import("../../fast/work_pool.zig");
 const Bodies = struct {
     funcs: []const ssa.Function,
-    keys: ?[]const u64,
     pub fn hash(self: Bodies, i: ssa.FnId) u64 {
-        if (self.keys) |keys| return keys[i];
         const digest = valId(&self.funcs[i]);
         return std.mem.readInt(u64, digest[0..8], .little);
     }
     pub fn eql(self: Bodies, i: ssa.FnId, j: ssa.FnId) bool {
-        if (self.keys) |keys| if (keys[i] != keys[j]) return false;
         return equal(&self.funcs[i], &self.funcs[j]);
     }
 };
 
-/// The graph walk validated every live edge and pinned all address-taken
-/// targets. Keep original indices until the workers finish rewriting calls.
-pub fn foldReachable(a: Allocator, module: *ssa.Module, pinned: []bool, keys: []const u64, owners: []ssa.FnId, team: ?*pool.WorkPool) ![]ssa.FnId {
-    return (try fold(a, module, pinned, null, keys, owners, team)).aliases;
-}
-
-fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const usize, keys: ?[]const u64, owners: ?[]ssa.FnId, team: ?*pool.WorkPool) !Result {
+fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const usize) !Result {
     const funcs = module.functions.items;
     if (funcs.len > ssa.NONE) return error.TooManyFunctions;
     const aliases = try a.alloc(ssa.FnId, funcs.len);
     errdefer a.free(aliases);
     var result = Result{ .aliases = aliases, .code_bytes_saved = if (sizes_opt != null) 0 else null };
-    const ctx = Bodies{ .funcs = funcs, .keys = keys };
+    const ctx = Bodies{ .funcs = funcs };
     var table: std.HashMapUnmanaged(ssa.FnId, void, Bodies, 80) = .empty;
     defer table.deinit(a);
     try table.ensureTotalCapacityContext(a, @intCast(funcs.len), ctx);
     var next: ssa.FnId = 0;
     for (funcs, pinned, 0..) |*f, keep, i| {
-        if (owners) |map| if (map[i] == ssa.NONE) {
-            aliases[i] = ssa.NONE;
-            continue;
-        };
         if (f.param_count > ssa.MAX_PARAMS) return error.InvalidSignature;
         if (!keep and f.insts.len != 0 and !std.mem.eql(u8, f.name, "main") and !std.mem.eql(u8, f.name, "_start")) {
             const entry = table.getOrPutAssumeCapacityContext(@intCast(i), ctx);
@@ -192,30 +178,15 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
         next += 1;
     }
 
-    const Rewrite = struct {
-        funcs: []ssa.Function,
-        ids: []const ssa.FnId,
-        fn one(self: *@This(), i: usize) void {
-            if (self.ids[i] == ssa.NONE) return;
-            const insts = self.funcs[i].insts.slice();
-            var edges = Edges{ .ops = insts.items(.op) };
-            const targets = insts.items(.aux);
-            while (edges.next(true)) |index| targets[index] = self.ids[targets[index]];
-            if (self.funcs[i].machine) |m| for (m.refs) |*r| if (r.target()) |id| {
-                id.* = self.ids[id.*];
-            };
-        }
-        fn run(self: *@This(), i: usize, _: *pool.WorkerCtx) void {
-            self.one(i);
-        }
-    };
-    if (next == funcs.len) {
-        if (owners) |map| @memcpy(map, aliases);
-        return result;
-    }
-    var rewrite = Rewrite{ .funcs = funcs, .ids = aliases };
-    if (team) |t| t.parallelForSteal(funcs.len, &rewrite, Rewrite.run) else {
-        for (0..funcs.len) |i| rewrite.one(i);
+    if (next == funcs.len) return result;
+    for (funcs) |*f| {
+        const insts = f.insts.slice();
+        var edges = Edges{ .ops = insts.items(.op) };
+        const targets = insts.items(.aux);
+        while (edges.next(true)) |index| targets[index] = aliases[targets[index]];
+        if (f.machine) |m| for (m.refs) |*r| if (r.target()) |id| {
+            id.* = aliases[id.*];
+        };
     }
     // Aliases address retained code, but only the first owner contributes
     // debug origins and dirty bits to the compacted module.
@@ -223,13 +194,10 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
     for (funcs, aliases, 0..) |*f, dest, i| {
         if (dest != write) {
             // After the final lookup, aliases name already compacted owners.
-            // Unreachable functions have no owner and contribute no samples.
-            if (dest != ssa.NONE) funcs[dest].profile_count +|= f.profile_count;
-            if (owners) |map| map[i] = ssa.NONE;
+            funcs[dest].profile_count +|= f.profile_count;
             f.deinit(a);
             continue;
         }
-        if (owners) |map| map[i] = dest;
         if (write != i) funcs[write] = f.*;
         write += 1;
     }

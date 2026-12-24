@@ -1,5 +1,6 @@
 //! 16-bit and 128-bit floats. The first travels as its bits in a word, the second as two words
 //! like u128. The machine has few or no instructions for them, so routines of the library compute.
+//! Copies and fills of a length that only the running program knows take the same way, see `transfer.zig`.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const g = @import("../flow/graph.zig");
@@ -47,6 +48,9 @@ pub const Routine = enum {
     __fixunstfdi,
     __fixtfti,
     __fixunstfti,
+    memcpy,
+    memmove,
+    memset,
 
     pub const Signature = struct { args: []const ty.Prim, result: ty.Prim };
     /// A comparison returns an integer whose sign is the answer. The library may make it wider than `i32`.
@@ -70,11 +74,14 @@ pub const Routine = enum {
             .__fixunstfdi => .{ .args = &.{.f128}, .result = .u64 },
             .__fixtfti => .{ .args = &.{.f128}, .result = .i128 },
             .__fixunstfti => .{ .args = &.{.f128}, .result = .u128 },
+            // Pointers travel as words. Each returns its first argument.
+            .memcpy, .memmove => .{ .args = &.{ .usize, .usize, .usize }, .result = .usize },
+            .memset => .{ .args = &.{ .usize, .i32, .usize }, .result = .usize },
         };
     }
     pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol) !ty.FnShape {
         const s = r.signature();
-        var tys: [3]ty.Arg = undefined;
+        var tys: [4]ty.Arg = undefined;
         for (s.args, tys[0..s.args.len]) |arg, *slot| slot.* = .of(.ty, .prim(arg));
         tys[s.args.len] = .of(.ty, .prim(s.result));
         return .of(ts, .{ .tys = try ts.list(tys[0 .. s.args.len + 1]), .abi = c_abi, .flags = .{} });

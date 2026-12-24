@@ -280,6 +280,51 @@ pub fn readsSlot(before: []const u8) bool {
     return last[0] & 0xF8 == 0x48 and last[1] == 0x8B and last[2] & 0xC7 == 0x05;
 }
 
+const BitCount = @import("../ir/opt.zig").BitCount;
+/// What an instruction becomes that is not what its operation says.
+const Scan = union(enum) { ordinary, dead, count: BitCount.Count };
+
+/// Finds the counts of zeros that BSF and BSR answer. They read `src` in place of the sum of bits, and every
+/// x86-64 has them. POPCNT is not in all, so a count of ones stays as it is written.
+fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Function) ![]Scan {
+    const p = BitCount.init(original);
+    var scans: []Scan = &.{};
+    for (p.ops, 0..) |op, i| {
+        if (op != .lsr) continue;
+        const found = p.count(@intCast(i)) orelse continue;
+        if (found.kind == .ones) continue;
+        if (scans.len == 0) {
+            scans = try a.alloc(Scan, p.ops.len);
+            @memset(scans, .ordinary);
+            lowered.* = try original.clone(a);
+        }
+        scans[i] = .{ .count = found };
+        lowered.*.?.insts.set(i, .{ .op = .copy, .ty = original.insts.items(.ty)[i], .lhs = found.src });
+    }
+    return scans;
+}
+
+/// What stands for the count of zero before the last step.
+/// BSR gives the place of the first one: `width - 1 - place` is `place ^ (width - 1)`, and so is `width` from `2 * width - 1`.
+fn countOfZero(x: BitCount.Count) u32 {
+    const width: u32 = if (x.wide) 64 else 32;
+    return if (x.kind == .trailing) width else 2 * width - 1;
+}
+
+/// Leaves the count in rax. Both scans set ZF for zero and then leave no defined result, so that case is chosen after.
+fn emitCount(c: *Lower, x: BitCount.Count) CodegenError!void {
+    const b = c.b;
+    const a = c.a;
+    const width: u8 = if (x.wide) 64 else 32;
+    const last = x.kind == .trailing;
+    try c.read(x.src, .rax);
+    try enc.movImm32(b, a, .r10, countOfZero(x));
+    if (x.wide) try b.append(a, 0x48);
+    try b.appendSlice(a, &.{ 0x0f, if (last) 0xbc else 0xbd, 0xc0 }); // bsf/bsr rax,rax
+    try b.appendSlice(a, &.{ if (x.wide) 0x49 else 0x41, 0x0f, 0x44, 0xc2 }); // cmove rax,r10
+    if (!last) try enc.xorImm64(b, a, .rax, width - 1);
+}
+
 const Bytes = std.ArrayListUnmanaged(u8);
 const Relocation = image.Relocation;
 const patch = image.patch;
@@ -294,12 +339,14 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
             .rodata => |at| .{ .data = .{ .word_idx = r.at, .rodata_offset = at, .rd = 0 } },
             .global => |at| .{ .global = .{ .word_idx = r.at, .target = .{ .global = at }, .rd = 0 } },
             .external => |id| .{ .external = .{ .word_idx = r.at, .sym_id = id, .rd = 0 } },
+            // `Machine.fields` has them.
+            .thread => return error.UnsupportedOp,
         });
         return m.frame;
     }
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    var homes = try @import("regalloc.zig").vectorHomes(scratch.allocator(), f);
+    var homes = try @import("vector_homes.zig").lower(scratch.allocator(), f);
     var c = Lower{
         .a = a,
         .tmp = scratch.allocator(),
@@ -310,7 +357,10 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
         .refs = &result.refs,
         .landings = &result.landings,
     };
-    if (trace) |t| if (homes != null) try t.lower(c.f);
+    var lowered: ?ssa.Function = null;
+    if (!c.strict) c.counts = try countBits(c.tmp, c.f, &lowered);
+    if (lowered) |*l| c.f = l;
+    if (trace) |t| if (homes != null or lowered != null) try t.lower(c.f);
     try c.run(trace);
     if (!c.strict) result.unwinding = c.unwinding();
     return @intCast(c.frame);
@@ -377,6 +427,7 @@ const Lower = struct {
     strict: bool,
     mode: CodegenMode,
     use_count: []const u32 = &.{},
+    counts: []Scan = &.{},
     /// Of the first saved register from RBP, which realigning SP leaves where the unwinder finds it.
     save_base: i32 = 0,
     vector_base: u32 = 0,
@@ -403,6 +454,10 @@ const Lower = struct {
     }
     fn row(c: *const Lower) *const ssa.convention.Convention {
         return ssa.convention.of(c.target());
+    }
+    /// Only a count reads a constant that is no operand of its value.
+    fn ownConstant(c: *const Lower, i: usize) ?u64 {
+        return if (c.counts.len != 0 and c.counts[i] == .count) countOfZero(c.counts[i].count) else null;
     }
     fn plan(c: *Lower) !void {
         for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
@@ -564,6 +619,7 @@ const Lower = struct {
     fn run(c: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
         const machine: mir.MFunc = if (c.strict) .{} else try selectScalar(c.tmp, c.f);
         try c.plan();
+        try BitCount.prune(c.tmp, c.f, c.counts, c.use_count);
         const b = c.b;
         const a = c.a;
         if (!c.strict) {
@@ -601,7 +657,16 @@ const Lower = struct {
             var fused: ?Cond = null;
             for (blk.inst_start..blk.inst_end) |i| {
                 const x = c.f.insts.get(i);
-                if (check.on and fused == null and x.op != .block) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len) });
+                if (check.on and fused == null and x.op != .block) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len), .own = c.ownConstant(i) });
+                if (c.counts.len != 0) switch (c.counts[i]) {
+                    .ordinary => {},
+                    .dead => continue,
+                    .count => |scan| {
+                        try emitCount(c, scan);
+                        try c.emitMove(c.loc[i], register(.rax));
+                        continue;
+                    },
+                };
                 if (x.ty.isVector() or (c.strict and (x.ty == .u16 or x.ty.isFloat()))) return error.UnsupportedOp;
                 if (!c.strict and c.use_count[i] == 1 and i + 1 < blk.inst_end and c.f.insts.items(.op)[i + 1] == .branch and c.f.insts.items(.lhs)[i + 1] == i) {
                     fused = condition(x.op);
@@ -702,7 +767,7 @@ const Lower = struct {
                         try b.appendNTimes(a, 0x90, image.thread_site); // NOP
                         try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
                     },
-                    .v128 => return error.UnsupportedOp,
+                    .v128, .load128, .store128 => return error.UnsupportedOp,
                     .call, .call_indirect, .syscall, .vector => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();
@@ -853,6 +918,91 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
             const neg = try arena.getFn(*const fn (f64) callconv(abi) f64, double);
             for ([_]u64{ 0, 1, std.math.maxInt(u64) }) |v| try t.expectEqual((v -% 1) ^ 0x80000000, run(v));
             try t.expectEqual(@as(f64, -6), neg(9));
+        }
+    }
+}
+
+/// Checks each count again with another constant announced than the code holds.
+const OtherConstant = struct {
+    witness: check.Witness = .{ .see = see },
+    refused: u32 = 0,
+    passed: u32 = 0,
+
+    fn see(w: *check.Witness, in: @import("regalloc_check.zig").Input, isa: check.Decoder) void {
+        const self: *OtherConstant = @fieldParentPtr("witness", w);
+        const marks = std.testing.allocator.dupe(@TypeOf(in.marks[0]), in.marks) catch unreachable;
+        defer std.testing.allocator.free(marks);
+        for (marks) |*m| if (m.own) |*own| {
+            own.* += 1;
+        };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var other = in;
+        other.marks = marks;
+        var fault: @import("regalloc_check.zig").Fault = .{};
+        const answer = @import("regalloc_check.zig").For(check.Decoder).run(arena.allocator(), other, isa, &fault);
+        if (answer) |_| self.passed += 1 else |_| self.refused += 1;
+    }
+};
+
+test "x86 counts zeros with one scan and gives the width for zero" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    const Case = struct { last: bool, wide: bool };
+    const cases = [_]Case{ .{ .last = true, .wide = true }, .{ .last = true, .wide = false }, .{ .last = false, .wide = true }, .{ .last = false, .wide = false } };
+    for (cases) |case| {
+        const ones: u64 = if (case.wide) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const width: u64 = if (case.wide) 64 else 32;
+        var b = try ssa.SsaBuilder.init(a, "count", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const mask = try b.constU64(ones);
+        const cut = struct {
+            fn cut(s: *ssa.SsaBuilder, wide: bool, v: u32, k: u32) !u32 {
+                return if (wide) v else s.bitAnd(v, k);
+            }
+        }.cut;
+        var v = try cut(&b, case.wide, try b.param(0), mask);
+        if (case.last) {
+            v = try b.bitAnd(try b.bitXor(v, mask), try cut(&b, case.wide, try b.sub(v, try b.constU64(1)), mask));
+        } else {
+            var by: u64 = 1;
+            while (by < width) : (by *= 2) v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+            v = try b.bitXor(v, mask);
+        }
+        const pairs = try b.constU64(0x3333333333333333 & ones);
+        v = try cut(&b, case.wide, try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555555555555555 & ones))), mask);
+        v = try cut(&b, case.wide, try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs)), mask);
+        v = try b.bitAnd(try cut(&b, case.wide, try b.add(v, try b.lsr(v, try b.constU64(4))), mask), try b.constU64(0x0f0f0f0f0f0f0f0f & ones));
+        v = try cut(&b, case.wide, try b.mul(v, try b.constU64(0x0101010101010101 & ones)), mask);
+        try b.ret(try b.lsr(v, try b.constU64(width - 8)));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var other = OtherConstant{};
+    var code = blk: {
+        check.witness = &other.witness;
+        defer check.witness = null;
+        break :blk try compileModule(a, &m, .native);
+    };
+    defer code.deinit(a);
+    if (check.on) try t.expectEqual([2]u32{ cases.len, 0 }, .{ other.refused, other.passed });
+    for (cases, 0..) |case, i| {
+        const bytes = code.functionBytes(@intCast(i));
+        const scan = [_]u8{ 0x0f, if (case.last) 0xbc else 0xbd, 0xc0 };
+        try t.expectEqual(1, std.mem.count(u8, bytes, &scan));
+        // No multiplication is left of the sum of bits.
+        try t.expectEqual(0, std.mem.count(u8, bytes, "\x0f\xaf"));
+        if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, @intCast(i));
+            for ([_]u64{ 0, 1, 2, 40, 1 << 31, 1 << 32, 0x12345678_00000000, 1 << 63, std.math.maxInt(u64) }) |v| {
+                const low: u32 = @truncate(v);
+                const expected: u64 = if (case.wide) (if (case.last) @ctz(v) else @clz(v)) else if (case.last) @ctz(low) else @clz(low);
+                try t.expectEqual(expected, run(v));
+            }
         }
     }
 }

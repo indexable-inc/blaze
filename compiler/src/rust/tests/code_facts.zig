@@ -13,9 +13,12 @@ const items = @import("programs.zig").items ++
 
 /// The code of `probe` as the front end writes it. It is the first function that `main` calls.
 fn probe(a: std.mem.Allocator, source: []const u8) !*const ssa.Function {
+    return probeIn(a, .rust2024, source);
+}
+fn probeIn(a: std.mem.Allocator, edition: @import("../ids.zig").Edition, source: []const u8) !*const ssa.Function {
     const product = try a.create(mono.Product);
     product.* = .{};
-    try @import("../compile.zig").single(a, try std.mem.concat(a, u8, &.{ items, source }), null, product);
+    try @import("../compile.zig").singleEdition(a, try std.mem.concat(a, u8, &.{ items, source }), null, product, edition);
     return &product.module.functions.items[1];
 }
 
@@ -37,4 +40,62 @@ test "rust.code facts a match over every variant tests one variant less" {
     // Without `_` the type would have other values. With it, every value that is written has its test.
     const open = try probe(a, "fn probe(x:i32)->i32{match x{1=>1,2=>2,_=>3}}" ++ main ++ "probe(1)+probe(2)+probe(9)}");
     try t.expectEqual(2, count(open, .branch));
+}
+
+/// The ways that the front end proved are never taken.
+fn proofs(f: *const ssa.Function) usize {
+    var n: usize = 0;
+    for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| n += @intFromBool(op == .trap and aux == ssa.proved_away);
+    return n;
+}
+
+test "rust.code facts only a proved condition on a result reaches the optimizer" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const caller = "#[lang=\"panic\"] fn failed(_:&'static str)->!{loop{}} fn probe(x:u64,y:u64)->u64{low(x,y)} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{probe(37,5) as i32}";
+    for ([_]struct { []const u8, usize }{
+        .{ "#[blaze::ensures(|out| *out < 16)] fn low(x:u64,y:u64)->u64{x&15}", 1 },
+        .{ "#[blaze::ensures(|out| *out <= y)] fn low(x:u64,y:u64)->u64{if x<y {x} else {y}}", 1 },
+        // Nobody says it, it is not so, or it was only tried.
+        .{ "fn low(x:u64,y:u64)->u64{x&15}", 0 },
+        .{ "#[blaze::ensures(|out| *out < 16)] fn low(x:u64,y:u64)->u64{x&31}", 0 },
+        .{ "#[blaze::ensures(|out| *out < 2)] fn low(x:u64,y:u64)->u64{let z=x&255;(z*z)&3}", 0 },
+        // The parameter no longer holds what the caller passed.
+        .{ "#[blaze::ensures(|out| *out <= y)] fn low(x:u64,mut y:u64)->u64{y=x;x}", 0 },
+        // The callee checks this one itself, whoever calls.
+        .{ "#[blaze::requires(x < 99)] fn low(x:u64,y:u64)->u64{x}", 0 },
+    }) |row| {
+        const f = try probeIn(a, .blaze, try std.mem.concat(a, u8, &.{ caller, row[0] }));
+        t.expectEqual(row[1], proofs(f)) catch |err| {
+            std.debug.print("{s}\n", .{row[0]});
+            return err;
+        };
+    }
+}
+
+test "rust.code facts the tag of an enum is below its number of variants" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{";
+    for ([_]struct { []const u8, ?u32 }{
+        .{ "fn probe(x:&Three)->i32{*x as i32} impl Copy for Three{}" ++ main ++ "probe(&Three::C)}", 3 },
+        .{ "#[repr(u8)] enum Far{A=3,B=40} impl Copy for Far{} fn probe(x:&Far)->i32{*x as i32}" ++ main ++ "probe(&Far::B)}", 41 },
+        // The width of the tag says as much, or a sign makes the numbers large.
+        .{ "#[repr(u8)] enum Whole{A=3,B=255} impl Copy for Whole{} fn probe(x:&Whole)->i32{*x as i32}" ++ main ++ "probe(&Whole::B)}", null },
+        .{ "#[repr(i8)] enum Below{A= -1,B=2} impl Copy for Below{} fn probe(x:&Below)->i32{*x as i32}" ++ main ++ "probe(&Below::B)}", null },
+        // Nobody says what an ordinary byte is.
+        .{ "fn probe(x:&u8)->i32{*x as i32}" ++ main ++ "probe(&2)}", null },
+    }) |row| {
+        const f = try probe(a, row[0]);
+        const said: ?u32 = for (0..f.insts.len) |i| {
+            const known = ssa.Known.decode(f.insts.get(i)) orelse continue;
+            if (known.below != 0) break known.below;
+        } else null;
+        t.expectEqual(row[1], said) catch |err| {
+            std.debug.print("{s}\n", .{row[0]});
+            return err;
+        };
+    }
 }

@@ -1,0 +1,25 @@
+//! Counting files and streams.
+
+/// Counts everything that `source` still holds.
+pub fn count_stream(move source: impl std::io::Read, want: Want, encoding: Encoding) -> std::io::Result<Counts> {
+    let mut pieces = pieces::Pieces::new(move source);
+    let mut counter = Counter::new(want, encoding);
+    while pieces.more()? {
+        let taken = counter.feed(pieces.held());
+        pieces.take(taken);
+    }
+    Ok(counter.end(pieces.held()))
+}
+
+/// Counts an open file from where it stands. A regular file answers a question about bytes with its size.
+pub fn count_file(move file: std::fs::File, want: Want, encoding: Encoding) -> std::io::Result<Counts> {
+    let mut file = file;
+    let by_size = !want.lines && !want.words && !want.width && (!want.chars || encoding == .Bytes);
+    if by_size && let Ok(facts) = file.metadata() && facts.is_file() && facts.len() > 0 {
+        let from = std::io::Seek::stream_position(mut file)?;
+        let end = std::io::Seek::seek(mut file, .End(0))?;
+        let bytes = end.saturating_sub(from);
+        return Ok(Counts { chars: bytes, bytes, ..Counts::default() });
+    }
+    count_stream(move file, want, encoding)
+}

@@ -18,6 +18,9 @@ pub const CompiledModule = struct {
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
     /// One for each function, or none at all. The caller keeps them.
     names: []const []const u8 = &.{},
+    /// What the image loads besides what its imports name: paths for macOS, and for Linux files of
+    /// `fast/system_libraries.zig`, of which it names those that it uses. The caller keeps them.
+    libraries: []const []const u8 = &.{},
     // Embedders can supply borrowed initializers for externally laid out globals.
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
@@ -121,6 +124,10 @@ const Batch = struct {
     }
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
+        if (self.module.functions.items[i].absent()) {
+            result.frame = 0;
+            return;
+        }
         if (self.store) |store| {
             const found = store.take(a, i, &self.module.functions.items[i], null, result) catch |err| {
                 result.frame = err;
@@ -283,14 +290,15 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     }
     if (m.personality) |id| if (mode == .native and count != 0) {
         if (id >= count) return error.UnsupportedOp;
-        const functions = try a.alloc(tables.Function, count);
-        defer a.free(functions);
-        for (functions, results, out.fn_byte_offsets.items, out.fn_byte_lens.items) |*f, *r, start, len| f.* = .{
+        var list: std.ArrayList(tables.Function) = try .initCapacity(a, count);
+        defer list.deinit(a);
+        for (results, out.fn_byte_offsets.items, out.fn_byte_lens.items) |*r, start, len| if (len != 0) list.appendAssumeCapacity(.{
             .start = start,
             .end = start + len,
             .frame = if (r.unwinding) |*frame| frame else null,
             .landings = r.landings.items,
-        };
+        });
+        const functions = list.items;
         out.unwind = tables.write(a, &out.bytes, 0, .x86_64, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
             error.InvalidLanding => error.WrongAllocation,
             else => |e| e,

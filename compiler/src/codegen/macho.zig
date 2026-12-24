@@ -243,7 +243,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     const pool_size = imports.pool_size;
     const fixups_size = if (has_got) wire.alignUp64(symbols_offset + pool_size, 8) else 0;
     if (compiled.names.len != 0 and compiled.names.len != compiled.fn_byte_offsets.items.len) return error.InvalidSymbol;
-    const names: wire.Names = try .of(wire.alignUp64(fixups_off + fixups_size, 8), compiled.names);
+    const names: wire.Names = try .of(wire.alignUp64(fixups_off + fixups_size, 8), compiled.names, starts_of, code_len);
     const exports_at = wire.alignUp64(names.end(), 8);
     const exports: []const u8 = switch (kind) {
         .program => &.{},
@@ -353,7 +353,8 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
         if (gp.part != .site) {
-            if (gp.target == .thread) return error.UnsupportedThreadLocal;
+            // A descriptor is of a whole thread-local, and its address is all that code can ask for.
+            if (gp.offset != 0 or (gp.part != .page and gp.part != .low)) return error.UnsupportedThreadLocal;
             try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
             continue;
         }
@@ -473,7 +474,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         w.u32Le(aarch64.enc.NOP);
     }
 
-    names.write(img, compiled.names, compiled.fn_byte_offsets.items, code_off);
+    names.write(img, compiled.names, compiled.fn_byte_offsets.items, code_off, code_len);
     @memcpy(img[@intCast(exports_at)..][0..exports.len], exports);
     signature.write(&w, text_seg_size, kind == .program);
 
