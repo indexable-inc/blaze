@@ -1,0 +1,115 @@
+//! What the operations of the IR and the rules of the optimizer give for many values, one record a line, in hex.
+//! `packages/proofs/BlazeIr/Compare.lean` reads it and checks that the meanings, under which Lean proves the rules,
+//! are the meanings that the compiler has. `zig run samples.zig` here; `packages/proofs/formal-verification.md` has
+//! the whole command.
+//!
+//! - `commutative OP` and `boolean OP`: what the matcher relies on.
+//! - `op WIDTH OP b r..`: `a OP b` for 256 values of a, `-` where the operation is not allowed. At 8 bits these are
+//!   all bytes. Wider they are `words WIDTH a..`, which stands before.
+//! - `rule WIDTH LINE`, then `x y z A B C no`, or `x y z A B C left right` where the guard holds.
+const std = @import("std");
+const ssa = @import("src/ir/ssa/mod.zig");
+const rules = @import("src/ir/opt/rules.zig");
+const Op = ssa.Op;
+
+/// Every operation on two words that a rule may name. `ror32` reads half a word whatever the width, and no rule has it.
+const words = blk: {
+    var out: []const Op = &.{};
+    for (std.enums.values(Op)) |op| {
+        if (op.isBinary() and op != .ror32 and @tagName(op)[0] != 'f') out = out ++ .{op};
+    }
+    break :blk out;
+};
+
+const tries = 400;
+/// A rule that its guard admits less often than this is not compared well, so the choice of values below is wrong.
+const admitted_min = 12;
+
+pub fn main(init: std.process.Init) !void {
+    var buffer: [1 << 16]u8 = undefined;
+    var file = std.Io.File.stdout().writer(init.io, &buffer);
+    const out = &file.interface;
+    @setEvalBranchQuota(1_000_000);
+    inline for (words) |op| {
+        if (op.isCommutative()) try out.print("commutative {t}\n", .{op});
+        // The mask 1 beside `and` is a constant, about which `nothing` says nothing.
+        if (op != .bit_and and rules.isBool(&nothing, op, 0, 0)) try out.print("boolean {t}\n", .{op});
+    }
+    inline for (.{ u8, u32, u64 }) |T| {
+        const all = rules.samples(T);
+        try out.print("words {d}", .{@bitSizeOf(T)});
+        for (all) |a| try out.print(" {x}", .{a});
+        try out.writeByte('\n');
+        inline for (words) |op| for (all) |b| {
+            try out.print("op {d} {t} {x}", .{ @bitSizeOf(T), op, b });
+            for (all) |a| if (binary(T, op, a, b)) |r| try out.print(" {x}", .{r}) else try out.writeAll(" -");
+            try out.writeByte('\n');
+        };
+    }
+    var prng = std.Random.DefaultPrng.init(1);
+    inline for (.{ u8, u32, u64 }) |T| {
+        inline for (rules.rules, rules.table) |rule, line| try compare(T, rule, line, prng.random(), out);
+    }
+    try out.writeAll("end\n");
+    try out.flush();
+}
+
+/// At 64 bits the function that the interpreter and the folder call. It refuses what narrower words leave to the caller.
+fn binary(comptime T: type, comptime op: Op, a: T, b: T) ?T {
+    if (T == u64) return ssa.meaning.binary(op, a, b);
+    const least = @as(T, 1) << @bitSizeOf(T) - 1;
+    switch (op) {
+        .udiv, .urem => if (b == 0) return null,
+        .sdiv => if (b == 0 or (a == least and b == std.math.maxInt(T))) return null,
+        else => {},
+    }
+    return ssa.meaning.lanes(T, 1, op, .{a}, .{b})[0];
+}
+
+fn compare(comptime T: type, comptime rule: anytype, comptime line: anytype, random: std.Random, out: *std.Io.Writer) !void {
+    const V = @Vector(256, T);
+    const w = @bitSizeOf(T);
+    try out.print("rule {d} .{{ \"{s}\", \"{s}\"", .{ w, line[0], line[1] });
+    if (line.len == 3) try out.print(", \"{s}\"", .{line[2]});
+    try out.writeAll(" },\n");
+    const all = rules.samples(T);
+    var admitted: u32 = 0;
+    for (0..tries) |_| {
+        const x = pick(T, random, &all) & if (comptime rules.uses(rule.lhs, .f)) 1 else ~@as(T, 0);
+        const y = pick(T, random, &all);
+        const z = pick(T, random, &all);
+        const a = field(T, comptime rules.isField(rule.lhs, .A), pick(T, random, &all));
+        // Often the count that makes a whole turn together with A.
+        const other = if (random.boolean()) w -% a else pick(T, random, &all);
+        const b = field(T, comptime rules.isField(rule.lhs, .B), other);
+        const c = field(T, comptime rules.isField(rule.lhs, .C), pick(T, random, &all));
+        try out.print("{x} {x} {x} {x} {x} {x}", .{ x, y, z, a, b, c });
+        if (rules.allowed(T, rule.when, a, b, c)) {
+            admitted += 1;
+            const l = rules.eval(T, rule.lhs, @as(V, @splat(x)), @splat(y), @splat(z), a, b, c);
+            const r = rules.eval(T, rule.rhs, @as(V, @splat(x)), @splat(y), @splat(z), a, b, c);
+            try out.print(" {x} {x}\n", .{ l[0], r[0] });
+        } else try out.writeAll(" no\n");
+    }
+    if (admitted < admitted_min) std.debug.panic("only {d} values pass the guard of {s}", .{ admitted, line[0] });
+}
+
+/// A count of a shift, a small number, a power of two or its neighbours, or any word.
+fn pick(comptime T: type, random: std.Random, all: *const [256]T) T {
+    const w = @bitSizeOf(T);
+    return switch (random.uintLessThan(u8, 8)) {
+        0, 1 => random.uintLessThan(T, w),
+        2 => w - 1,
+        3 => random.uintLessThan(T, 4),
+        4 => @as(T, 1) << random.int(std.math.Log2Int(T)),
+        5 => random.int(T),
+        else => all[random.int(u8)],
+    };
+}
+
+fn field(comptime T: type, comptime is: bool, v: T) T {
+    return if (is) v & std.math.maxInt(@Int(.unsigned, @bitSizeOf(T) / 2)) else v;
+}
+
+const none = @FieldType(rules.Facts, "is_const"){ .words = &.{}, .bit_len = 0 };
+const nothing = rules.Facts{ .ops = &.{}, .tys = &.{}, .lhs = &.{}, .rhs = &.{}, .aux = &.{}, .is_const = none, .is_bool = none, .values = &.{} };

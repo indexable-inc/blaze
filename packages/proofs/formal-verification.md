@@ -12,6 +12,36 @@ can check proof terms independently of the search that found them.
 The longer-term targets include separation logic, weak memory and crash
 recovery, which need more than first-order arithmetic.
 
+## The optimizer's rewrites of words
+
+[`rules.zig`](/compiler/src/ir/opt/rules.zig) is the only place where a rewrite is written. Lean reads its lines
+and proves each one for all values at 8, 16, 32 and 64 bits. The compiler applies them at 64.
+
+```sh
+(cd packages/proofs && lake build BlazeIr)
+(cd compiler && zig run samples.zig) | (cd packages/proofs && lake env lean --run BlazeIr/Compare.lean)
+```
+
+From the root of the repository. The first takes 10 s and names a line that is wrong, with values that refute it, or that it cannot prove. Most new
+lines need nothing else. For the others add a fact to [Lemmas.lean](BlazeIr/Lemmas.lean).
+
+A rewrite is a refinement: where the left side is allowed and gives a value, the right side is allowed and gives
+the same. `udiv`, `sdiv` and `urem` are partial (a zero divisor, and the least number by -1), and so is a number
+in a field of half a word. All else is total, and there the refinement is equality.
+
+- **Proved**: every line under its guard, the guard as the compiler tests it. The constants that the compiler
+  computes without a wrap do not wrap. The operations whose operands the matcher swaps are commutative, and those
+  whose results count as 0 or 1 give nothing else. The wrong rules that the test in `rules.zig` plants are refuted.
+- **Tested**: that [Meaning.lean](BlazeIr/Meaning.lean) means what `meaning.zig` and `rules.zig` compute. Both run on
+  4.6 million values: every pair of bytes for each operation, and chosen words at 32 and 64 bits. The run also
+  compares the rules as each side read them, and has to find 50 planted mistakes.
+- **Trusted**: Lean's kernel with `propext`, `Classical.choice` and `Quot.sound`. The matcher and the builder in
+  `rules.zig`, with the facts about constants and flags that the pass gives them. That a pass uses a rule only on
+  words, and that the generated machine code does what the operations mean.
+
+`bv_decide` proves 93 of the 101 lines at 64 bits without help. We do not use it: it adds an axiom that trusts
+compiled code, and its proofs hold at one width.
+
 ## Connect each instance
 
 1. Translate borrow-checked control flow before optimization. Start with

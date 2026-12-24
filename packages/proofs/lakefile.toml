@@ -1,6 +1,6 @@
 # Core Lean only. The analysis package has its own Mathlib dependency.
 name = "blaze"
-defaultTargets = ["Blaze", "BlazeModel", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64", "BlazeSemantics", "BlazeCrypto"]
+defaultTargets = ["Blaze", "BlazeModel", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64", "BlazeSemantics", "BlazeCrypto", "BlazeIr"]
 
 # Shared definitions, MIR semantics, optimization proofs and tests.
 [[lean_lib]]
@@ -52,3 +52,14 @@ globs = ["BlazeSemantics.*"]
 [[lean_lib]]
 name = "BlazeCrypto"
 globs = ["BlazeCrypto.*"]
+
+# Every line of the compiler's table of rewrites, for all values. The table is read from the compiler's source.
+[[input_file]]
+name = "rules"
+path = "../../compiler/src/ir/opt/rules.zig"
+text = true
+
+[[lean_lib]]
+name = "BlazeIr"
+globs = ["BlazeIr.+"]
+needs = ["rules"]
