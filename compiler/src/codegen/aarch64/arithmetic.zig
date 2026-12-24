@@ -621,7 +621,7 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
 /// two operations now serve only the back edge, do them there. Keep IDs
 /// stable for the selection table by appending the new block.
 fn delayUpdates(a: Allocator, f: *Function, kinds: []emit.Scalar) ![]emit.Scalar {
-    const cfg = @import("../../ir/opt/cfg.zig");
+    const opt = @import("../../ir/opt.zig");
     const blocks = f.blocks.items.len;
     var live: ?[]u32 = null;
     for (0..blocks) |i| {
@@ -638,15 +638,13 @@ fn delayUpdates(a: Allocator, f: *Function, kinds: []emit.Scalar) ![]emit.Scalar
                 const step = f.insts.get(other);
                 if (!movableWord(step)) continue;
                 if (step.lhs != phi or f.insts.items(.op)[step.rhs] != .const_u64) continue;
-                const edge = cfg.Edge{ .from = arg.block, .to = head };
-                if (!cfg.splits(f, edge)) continue;
                 if (live == null) {
                     const counts = try @import("../vector_homes.zig").useCounts(a, f);
                     Pattern.markDead(f, kinds, counts);
                     live = counts;
                 }
                 if (live.?[arg.value] != 1 or live.?[other] != 1) continue;
-                const b = try cfg.split(a, f, edge);
+                const b = try opt.splitEdge(a, f, arg.block, head) orelse continue;
                 const at = f.blocks.items[b].inst_start + 1;
                 const jump = f.insts.get(at);
                 var next = update;
