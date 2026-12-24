@@ -1,0 +1,264 @@
+//! The program `sort`.
+
+use sort_lines::{Order, Ordering, Sorter};
+use std::fs::File;
+use std::io::{Result, Write};
+use std::os::unix::fs::MetadataExt;
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "sort",
+    about: "Write the lines of all files in order. Without a file, or for `-`, read the standard input.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "ignore-leading-blanks", short: Some('b'), help: "blanks before a key do not count", .. },
+        cli::FlagSpec { long: "dictionary-order", short: Some('d'), help: "only blanks, letters and digits count", .. },
+        cli::FlagSpec { long: "ignore-case", short: Some('f'), help: "lower case counts as upper case", .. },
+        cli::FlagSpec { long: "general-numeric-sort", short: Some('g'), help: "by floating point number", .. },
+        cli::FlagSpec { long: "human-numeric-sort", short: Some('h'), help: "by number with a unit, such as 2K and 1G", .. },
+        cli::FlagSpec { long: "ignore-nonprinting", short: Some('i'), help: "only what can be printed counts", .. },
+        cli::FlagSpec { long: "month-sort", short: Some('M'), help: "by the name of a month", .. },
+        cli::FlagSpec { long: "numeric-sort", short: Some('n'), help: "by decimal number, of any length", .. },
+        cli::FlagSpec { long: "random-sort", short: Some('R'), help: "in no order, but equal keys together", .. },
+        cli::FlagSpec { long: "version-sort", short: Some('V'), help: "by the version numbers in the text", .. },
+        cli::FlagSpec { long: "reverse", short: Some('r'), help: "the other way round", .. },
+        cli::FlagSpec { long: "check-order", short: Some('c'), help: "do not sort: name the first line out of order", .. },
+        cli::FlagSpec { long: "check-silent", short: Some('C'), help: "the same, with nothing but the exit status", .. },
+        cli::FlagSpec { long: "merge", short: Some('m'), help: "merge files that are in order already", .. },
+        cli::FlagSpec { long: "stable", short: Some('s'), help: "keep lines with equal keys as they came", .. },
+        cli::FlagSpec { long: "unique", short: Some('u'), help: "only the first of equal lines", .. },
+        cli::FlagSpec { long: "zero-terminated", short: Some('z'), help: "a zero byte ends a line", .. },
+    ],
+    opts: &[
+        cli::OptSpec { long: "key", short: Some('k'), value_name: "KEY", multiple: true, help: "sort by a part of the line", .. },
+        cli::OptSpec { long: "field-separator", short: Some('t'), value_name: "BYTE", help: "what stands between fields", .. },
+        cli::OptSpec { long: "output", short: Some('o'), value_name: "FILE", help: "write to this file, which may be an input", .. },
+        cli::OptSpec { long: "sort", value_name: "WORD", help: "the order by name: numeric, version, and so on", .. },
+        cli::OptSpec {
+            long: "check", value_name: "WORD", default_missing_value: Some("diagnose-first"),
+            help: "-c for diagnose-first, -C for quiet or silent", ..
+        },
+        cli::OptSpec { long: "buffer-size", short: Some('S'), value_name: "SIZE", help: "memory for lines, in KiB or with a unit", .. },
+        cli::OptSpec {
+            long: "temporary-directory", short: Some('T'), value_name: "DIR", multiple: true, help: "for files that do not fit in memory", ..
+        },
+        cli::OptSpec { long: "parallel", value_name: "N", help: "threads", .. },
+        cli::OptSpec { long: "batch-size", value_name: "N", help: "files merged at once", .. },
+    ],
+    positionals: &[cli::PositionalSpec { name: "FILE", multiple: true, help: "a file; `-` is the standard input", .. }],
+    after_help: "KEY is F[.C][LETTERS][,F[.C][LETTERS]]: from character C of field F to the end of another, both \
+        counted from 1. The letters bdfghiMnRrV mean what the options mean, for this key alone.\n\
+        Bytes are compared by their numbers, as with LC_ALL=C.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
+    let sorter = match sorter(matches) {
+        Ok(sorter) => sorter,
+        Err(wrong) => return Ok(refuse(tool, &wrong)),
+    };
+    let names = matches.positionals();
+    let names = if names.is_empty() { &["-"] } else { names };
+    let quiet = matches.flag("check-silent") || matches!(matches.opt("check"), Some("quiet" | "silent"));
+    if quiet || matches.flag("check-order") || matches.opt_present("check") {
+        return check(tool, matches, &sorter, names, quiet);
+    }
+
+    let mut files = Vec::new();
+    for name in names {
+        match open(name) {
+            Ok(file) => files.push(move file),
+            Err(why) => return Ok(refuse(tool, &why)),
+        }
+    }
+    // The file exists from now on, and keeps what is in it until everything is read.
+    let output = match matches.opt("output").map(|name| (name, File::options().write(true).create(true).truncate(false).open(name))) {
+        None => None,
+        Some((_, Ok(file))) => Some(file),
+        Some((name, Err(error))) => return Ok(refuse(tool, &format!("open failed: {name}: {}", tool::why(&error)))),
+    };
+    let merging = matches.flag("merge");
+    if merging && let Some(output) = &output {
+        let target = output.metadata()?;
+        for file in &mut files {
+            let facts = file.metadata()?;
+            if (facts.dev(), facts.ino()) == (target.dev(), target.ino()) {
+                *file = sorter.aside(file.try_clone()?)?;
+            }
+        }
+    }
+    let mut out = pieces::Gather::new(Out { file: output, begun: false });
+    let mut writing = false;
+    let mut give = |line: &[u8]| {
+        writing = true;
+        out.put(line)?;
+        out.put(&[sorter.last])?;
+        writing = false;
+        Ok(())
+    };
+    let done = if merging { sorter.merge(move files, mut give) } else { sorter.sort(move files, mut give) };
+    match move done {
+        Ok(()) => {
+            out.finish()?;
+            Ok(0)
+        }
+        Err(error) if writing => Err(error),
+        Err(error) => Ok(refuse(tool, &format!("read failed: {}", tool::why(&error)))),
+    }
+}
+
+/// The standard output, or a file whose old content goes when the first bytes come.
+type Out(file: Option<File>, begun: bool)
+
+impl Write for Out {
+    fn write(mut self, bytes: &[u8]) -> Result<usize> {
+        match &mut self.file {
+            None => std::io::stdout().write(bytes),
+            Some(file) => {
+                if !self.begun {
+                    self.begun = true;
+                    // A pipe or a device has no length.
+                    if file.metadata()?.is_file() {
+                        file.set_len(0)?;
+                    }
+                }
+                file.write(bytes)
+            }
+        }
+    }
+
+    fn flush(mut self) -> Result<()> {
+        if self.begun || self.file.is_none() {
+            return std::io::stdout().flush();
+        }
+        // No line came, and the old ones go all the same.
+        self.write(&[]).map(|_| ())
+    }
+}
+
+fn check(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>, sorter: &Sorter, names: &[&str], quiet: bool) -> Result<u8> {
+    if quiet && matches.flag("check-order") {
+        return Ok(refuse(tool, &sort_lines::incompatible('c', 'C')));
+    }
+    let letter = if quiet { 'C' } else { 'c' };
+    if matches.opt_present("output") {
+        return Ok(refuse(tool, &sort_lines::incompatible(letter, 'o')));
+    }
+    if let [_, second, ..] = names {
+        return Ok(refuse(tool, &format!("extra operand '{second}' not allowed with -{letter}")));
+    }
+    let name = names.first().copied().unwrap_or("-");
+    let file = match open(name) {
+        Ok(file) => file,
+        Err(why) => return Ok(refuse(tool, &why)),
+    };
+    match sorter.check(move file) {
+        Ok(None) => Ok(0),
+        Ok(Some(found)) => {
+            if !quiet {
+                // The line may hold any bytes, so it does not go through text.
+                let mut told = format!("sort: {name}:{}: disorder: ", found.number).into_bytes();
+                told.extend_from_slice(&found.line);
+                told.push(b'\n');
+                let _ = std::io::stderr().write_all(&told);
+            }
+            Ok(1)
+        }
+        Err(error) => Ok(refuse(tool, &format!("read failed: {name}: {}", tool::why(&error)))),
+    }
+}
+
+fn refuse(tool: &tool::Tool<'_>, why: &str) -> u8 {
+    tool.complain(why);
+    tool.failure
+}
+
+fn open(name: &str) -> core::result::Result<File, String> {
+    let file = tool::open(Some(name)).map_err(|error| format!("cannot read: {name}: {}", tool::why(&error)))?;
+    // Reading would fail later, and nobody would know the name then.
+    let facts = file.metadata();
+    match facts {
+        Ok(facts) if facts.is_dir() => Err(format!("read failed: {name}: Is a directory")),
+        Ok(_) | Err(_) => Ok(file),
+    }
+}
+
+fn sorter(matches: &tool::Matches<'_>) -> core::result::Result<Sorter, String> {
+    let mut general = Ordering::default();
+    let letters = [
+        ("ignore-leading-blanks", 'b'), ("dictionary-order", 'd'), ("ignore-case", 'f'), ("general-numeric-sort", 'g'),
+        ("human-numeric-sort", 'h'), ("ignore-nonprinting", 'i'), ("month-sort", 'M'), ("numeric-sort", 'n'),
+        ("random-sort", 'R'), ("version-sort", 'V'), ("reverse", 'r'),
+    ];
+    for (long, letter) in letters {
+        if matches.flag(long) {
+            general.add(*letter)?;
+        }
+    }
+    if let Some(word) = matches.opt("sort") {
+        let letter = letters[..10].iter().find(|(long, _)| long.strip_suffix("-sort") == Some(word) && !word.is_empty());
+        general.add(letter.ok_or_else(|| format!("invalid argument {} for '--sort'", tool::quoted(word)))?.1)?;
+    }
+    if let Some(word) = matches.opt("check") && !["quiet", "silent", "diagnose-first"].contains(&word) {
+        return Err(format!("invalid argument {} for '--check'", tool::quoted(word)));
+    }
+    let separator = match matches.opt("field-separator") {
+        None => None,
+        Some("\\0") => Some(0),
+        Some(text) => match text.as_bytes() {
+            [] => return Err("empty tab".to_owned()),
+            [byte] => Some(*byte),
+            _ => return Err(format!("multi-character tab {}", tool::quoted(text))),
+        },
+    };
+    let mut keys = Vec::new();
+    let texts = matches.opt_all("key", own::Alloc::global()).map_err(|error| error.to_string())?;
+    for text in texts.iter() {
+        keys.push(sort_lines::key(text, &general)?);
+    }
+    let unique = matches.flag("unique");
+    let order: Order = general.order(move keys, separator, !unique && !matches.flag("stable"));
+    let mut sorter = Sorter { order, unique, .. };
+    if matches.flag("zero-terminated") {
+        sorter.last = 0;
+    }
+    if let Some(text) = matches.opt("buffer-size") {
+        sorter.memory = size(text).ok_or_else(|| format!("invalid -S argument {}", tool::quoted(text)))?;
+    }
+    let places = matches.opt_all("temporary-directory", own::Alloc::global()).map_err(|error| error.to_string())?;
+    for place in places.iter() {
+        sorter.places.push(place.into());
+    }
+    let number = |long: &str, least: usize| match matches.opt(long).map(|text| (text, text.parse::<usize>())) {
+        None => Ok(None),
+        Some((_, Ok(number))) if number >= least => Ok(Some(number)),
+        Some((text, _)) => Err(format!("invalid --{long} argument {}: a number from {least} is needed", tool::quoted(text))),
+    };
+    // More threads than this wait for each other.
+    let cores = || std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(8);
+    sorter.threads = number("parallel", 1)?.unwrap_or_else(cores);
+    if let Some(batch) = number("batch-size", 2)? {
+        sorter.batch = batch;
+    }
+    Ok(sorter)
+}
+
+/// `10M`, `512b`, and `64` for 64 KiB.
+fn size(text: &str) -> Option<usize> {
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let unit = match unit {
+        "b" => 0,
+        "" | "k" | "K" => 1,
+        "M" => 2,
+        "G" => 3,
+        "T" => 4,
+        _ => return None,
+    };
+    number.parse::<usize>().ok()?.checked_mul(1 << (10 * unit))
+}

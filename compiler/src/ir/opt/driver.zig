@@ -9,8 +9,10 @@ const cfg = @import("cfg.zig");
 const pipeline = @import("pipeline.zig");
 const runs = @import("passes.zig").runs;
 const sroa = @import("sroa.zig");
+const Before = @import("honest.zig").Before;
 const inlineActive = @import("inliner.zig").inlineActive;
 const max_clones = @import("specialize.zig").max_clones;
+const choices = @import("choices.zig");
 const OptStats = pipeline.OptStats;
 
 /// Whoever keeps optimized functions from one build to the next. What it gives for a function has to be what the
@@ -80,6 +82,7 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
         if (modified) |mask| if (!mask[i]) continue;
         // A constant or a call of nothing cannot get smaller.
         if (goal == .compact and f.insts.len < 5) continue;
+        if (choices.sleeps(i)) continue;
         order[n] = i;
         n += 1;
     }
@@ -173,7 +176,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             work = try Work.init(scratch, changes.len);
         }
         const before = funcs.len;
-        const inlined = if (runs(.inlining)) try inlineActive(allocator, module, 155, modified, round == 0, team, &work.?) else 0;
+        const inlined = if (runs(.inlining)) try inlineActive(allocator, module, choices.limits.leaf, modified, round == 0, team, &work.?) else 0;
         if (peval_hits != 0) {
             for (modified[0..peval_mod.len], peval_mod) |*m, p| m.* = m.* or p;
         }
@@ -186,7 +189,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     if (runs(.tail_cycles)) try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
     if (runs(.dispatch)) for (module.functions.items, 0..) |*f, i| {
-        if (try cfg.distributeDispatch(allocator, f)) changes[i] = true;
+        const before: Before = .of(f);
+        const changed = try cfg.distributeDispatch(allocator, f);
+        try before.check(f, "dispatch", changed);
+        if (changed) changes[i] = true;
     };
     try Trace.capture(module, "dispatch");
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
@@ -197,11 +203,17 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         _ = pipeline.forget(f);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
-        if (runs(.proofs) and try cfg.trust(allocator, f)) {
+        const claimed: Before = .of(f);
+        const trusted = runs(.proofs) and try cfg.trust(allocator, f);
+        try claimed.check(f, "proofs", trusted);
+        if (trusted) {
             changes[i] = true;
             again = true;
         }
-        if (runs(.heap_layout) and try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
+        const on_heap: Before = .of(f);
+        const laid = runs(.heap_layout) and try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items);
+        try on_heap.check(f, "heap_layout", laid);
+        if (laid) changes[i] = true;
         for (f.insts.items(.op)) |op| switch (op) {
             .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
                 changes[i] = true;

@@ -628,6 +628,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .unsized_move => return w.print("a value of type `{s}` cannot be moved: its size is not known", .{l}),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
+                .yield_outside_walk => return w.writeAll("this needs a function that says what it yields: write `yields T` after its parameters, and keep the yield out of closures"),
                 .return_outside_function => return w.writeAll("this needs a function or a closure to leave, and a constant, a static, a length and a discriminant are neither"),
                 .unordered_range => return w.writeAll("only numbers and characters have a range pattern"),
                 .moved_capture => return w.writeAll("this closure can be called more than once, so it cannot move out what it captured"),
@@ -635,6 +636,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .fixed_assignment => return w.writeAll("this cannot be assigned: what it is reached through gives only shared access"),
                 .invalid_place, .invalid_changed_place => return w.writeAll("this cannot be assigned to"),
                 .named_destructor => return w.writeAll("a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`"),
+                .fallible_static => return w.print("ending this static can return `{s}`. Keep the value in a function that handles the error or use a type with `End<Error = !>`", .{l}),
                 .end_error => {
                     try w.print("ending this value can return `{s}`. Include it in the return type or use `Result<T, _>`, or ", .{l});
                     if (r.len == 0) return w.writeAll("name the value and handle `value.end()` here");
@@ -687,6 +689,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .readonly => "this cannot be assigned through a shared reference",
             .borrow_mut => "this cannot be borrowed as `&mut`: it is not mutable",
             .dangling => "this does not live as long as the reference to it",
+            .suspended_borrow => "this borrows what the function itself owns, and the borrow is still in use after a `yield`: take the value as a reference, `&T`, so that the caller keeps it, or go through the value itself",
             .temporary => "this temporary value ends while it is still borrowed; bind it with `let` to keep it",
             .head_temporary => if (f.left.len != 0) return w.print("this keeps `{s}` for every arm: name it with `let`. Write `let guard = {s};` and use `guard` here", .{ f.left, f.left }) else "this keeps a temporary for every arm: name it with `let`",
             .sizes_differ => "these two types do not always have the same size, so one cannot be read as the other",
@@ -702,6 +705,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 return w.print("this `{s}` may overflow, which is a panic, and this function must not panic{s}: write {s}{s}, or check the operands first", .{ o.sign(), f.limit, o.explicit(), wider });
             },
             .divisor_may_be_zero => return w.print("this divisor may be zero{s}", .{f.limit}),
+            .length_mismatch => {
+                if (f.right.len == 0) return w.writeAll("the result must have the promised input length");
+                return w.print("cannot prove `{s}`. Test `if {s} {{ … }}` before the call", .{ f.right, f.right });
+            },
             .index_may_be_outside => {
                 const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
                 return w.print("cannot prove `{s}`{s}. Guard the access with `if {s} {{ … }}`", .{ guard, f.limit, guard });
@@ -711,7 +718,13 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .linear_lost => "this value must be used up and is lost on one path",
             .linear_suspend => "this value must be used up before the function suspends",
             .unhandled => "this result must be handled",
-            .linear_context => "more than one binding could end this value",
+            .linear_context => {
+                if (f.field.len != 0) return w.print("several providers could end this value ({s}). Tie it to one provider with a lifetime in the signature", .{f.field});
+                if (f.right.len != 0) return w.print("this value can come from {s} or {s}. End it on each path before they join", .{ f.left, f.right });
+                return w.writeAll("several contexts could end this value. Choose one explicitly");
+            },
+            .wrong_provider => if (f.right.len != 0) return w.print("this value was made with {s} but gets {s} here", .{ f.left, f.right }) else "this provider differs from the one that made the value",
+            .provider_gone => if (f.left.len != 0) return w.print("the provider {s} ends before this value", .{f.left}) else "the provider that made this value is no longer available at its end",
             .code_once => "call each code parameter exactly once on every path, in parameter order",
             .code_effect => "call the code parameter before any other effect or loop",
         }),
@@ -1068,6 +1081,7 @@ const examples = [_]Example{
     typed(.missing_else, "let n: u8 = if ready { 1 };"),
     typed(.missing_return_value, "fn f() -> u8 { return; }"),
     typed(.return_outside_function, "const N: u8 = return 1;"),
+    typed(.yield_outside_walk, "fn f() { yield 1; }"),
     typed(.unordered_range, "match b { false..=true => 1 }"),
     typed(.object_return, "fn f() -> dyn std::fmt::Debug { 1 }"),
     typed(.cast_to_bool, "1u8 as bool"),
@@ -1103,6 +1117,7 @@ const examples = [_]Example{
     typed(.needs_unsafe, "fn read(p: *const u8) -> u8 { *p }"),
     typed(.named_destructor, "fn f<T: Drop>(mut x: T) { x.drop(); }"),
     .{ .code = 60019, .cause = .{ .typed = .end_error }, .left = "CloseError", .source = "fn save() { let f = open(); }" },
+    .{ .code = 60020, .cause = .{ .typed = .fallible_static }, .left = "CloseError", .source = "static FILE: Handle = Handle;" },
     typed(.thread_local_in_constant, "Reading a thread-local static in a const initializer."),
     flow(.uninitialized, "let x: u8; let y = x;"),
     flow(.moved, "let s = String::new(); drop(s); drop(s);"),
@@ -1128,6 +1143,7 @@ const examples = [_]Example{
     flow(.readonly, "fn f(x: &u8) { *x = 1; }"),
     flow(.borrow_mut, "let x = 0; let r = &mut x;"),
     flow(.dangling, "let r; { let x = 1; r = &x; } use_ref(r);"),
+    flow(.suspended_borrow, "let _walk = gen { let x = 1; let r = &x; yield 1; use_ref(r); };"),
     flow(.temporary, "let s = String::new().as_str(); use_ref(s);"),
     flow(.destroyed, "Returning a borrow of a field that the owner's destructor still needs."),
     flow(.thread_borrow, "Returning a static reference to a thread-local variable."),

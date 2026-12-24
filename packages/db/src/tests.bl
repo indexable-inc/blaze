@@ -5,7 +5,7 @@ use core::fmt;
 
 use blaze_own::planted::NoPlant;
 use blaze_own::testing::{TestHeap, heap};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap, swap_linear};
+use blaze_own::{Alloc, LinearGuard, cap, swap_linear};
 use blaze_sim::{Broken, Config, Tape, check, controls, plants};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sql::schema::{Column, Schema, Table};
@@ -905,16 +905,8 @@ struct RefUser {
 }
 
 /// Independent pure in-memory reference table evaluator (zero shared pager/B+Tree/planner code).
-#[blaze::linear]
 struct RefUsers {
     rows: cap::Vec<RefUser>,
-}
-
-impl<'a> DropWith<Alloc<'a>> for RefUsers {
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.rows.drop_with(alloc);
-    }
 }
 
 impl RefUsers {

@@ -4,6 +4,7 @@
 use core::{
     borrow::Borrow,
     fmt,
+    iter::Walk,
     ops::{Bound, RangeBounds},
     slice,
 };
@@ -79,6 +80,14 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 }
 
+impl<'a, K, V> Walk for Iter<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a V) {
+        for (k, v) in self.entries {
+            yield (k, v);
+        }
+    }
+}
+
 impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.entries.next_back().map(|(k, v)| (k, v))
@@ -109,6 +118,14 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.entries.size_hint()
+    }
+}
+
+impl<'a, K, V> Walk for IterMut<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a mut V) {
+        for (k, v) in self.entries {
+            yield (&*k, v);
+        }
     }
 }
 

@@ -33,7 +33,8 @@ fn baseOf(layer: comptime_int) usize {
     return 0x2000_0000_0000 + layer * 0x100_0000_0000;
 }
 const magic: u64 = 0x31676d49_7a616c42;
-const page = std.heap.page_size_max;
+/// The largest of the Mac's processors, so that a program for one of them reads what a program for the other wrote.
+const page = @max(std.heap.page_size_max, 16 << 10);
 
 const Header = extern struct {
     /// Of all that follows.

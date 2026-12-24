@@ -205,7 +205,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u16) {
+pub const Attributes = packed struct(u32) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -214,6 +214,9 @@ pub const Attributes = packed struct(u16) {
     nounwind: bool = false,
     removable: bool = false,
     writes_only_arg0: bool = false,
+    /// With `writes_only_arg0`, all of it is in these bytes behind that pointer. An end of zero: not known where.
+    written_first: u8 = 0,
+    written_end: u8 = 0,
     _: u7 = 0,
 
     pub const CallOrder = enum { barrier, repeat_only, free };
@@ -251,9 +254,17 @@ pub const Borrow = packed struct(u32) {
     frozen: bool = false,
     alignment: u8 = 0,
     bytes: u8 = 0,
-    tag: u9 = marker,
+    /// A slice: `bytes` is the size of one element, and the next input is how many there are.
+    counted: bool = false,
+    tag: u8 = marker,
 
-    const marker = 0x10b;
+    /// Not the upper bits of the marker of `Known`.
+    const marker = 0x85;
+
+    /// So many bytes behind the pointer are there, whatever the length of a slice.
+    pub fn whole(b: Borrow) u64 {
+        return if (b.counted) 0 else b.bytes;
+    }
 
     pub fn decode(inst: Inst) ?Borrow {
         if (inst.op != .param and inst.op != .copy) return null;
@@ -280,6 +291,7 @@ pub const Known = packed struct(u32) {
 
 /// What a copy says holds from where it stands: `if (p != 0) use(know(p))` says nothing of `p` before the test. A pass that
 /// moves one to where its branch is not yet taken must take that away first, and is left with the word.
+/// It speaks of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
 pub fn unsay(f: *Function, id: ValueId) void {
     if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
 }

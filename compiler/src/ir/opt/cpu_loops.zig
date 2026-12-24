@@ -50,7 +50,7 @@ pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module) !void {
         defer _ = arena.reset(.retain_capacity);
         const scratch = arena.allocator();
         var candidate = try f.clone(scratch);
-        if (!counted) _ = try pipeline.optimizeFunc(scratch, &candidate);
+        _ = try pipeline.optimizeFunc(scratch, &candidate);
         // With the checks of the index gone, the optimizer has already made the map, and none is left to find.
         const mapped = vectors(&candidate) > vectors(f);
         if (!try autovec.elementMap(scratch, &candidate) and !mapped) continue;

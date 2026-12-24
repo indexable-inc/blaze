@@ -4,6 +4,10 @@
 //! caller and to one of its own, and calls. Its constants and conditions repeat, so that many branches are decided
 //! by earlier ones and many checks can be proved. State machines jump into and between the arms of their loop, and
 //! an address is read again after a write that may or may not reach it.
+//!
+//! Every function also gets a shared borrow of the first words of an object, and a pointer to what lies behind them.
+//! No function writes to the borrowed words, and each reads and writes behind them, also by way of the borrow. The
+//! array is an exclusive input of some functions. No caller passes it, or a part of it, twice.
 const std = @import("std");
 const ssa = @import("mod.zig");
 const Op = ssa.Op;
@@ -14,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const Outcome = struct {
     end: union(enum) { returned: u64, trapped },
     array: [array_bytes]u8,
+    object: [array_bytes]u8,
 };
 const array_bytes = 64;
 const words = 3;
@@ -21,7 +26,8 @@ const table = std.mem.alignForward(u32, ssa.Module.runtime_globals_size, 8);
 const table_bytes = 32;
 const functions = 3;
 const steps = 1 << 18;
-const params = [_]ssa.IrType{.ptr} ++ @as([words]ssa.IrType, @splat(.u64));
+const params = [_]ssa.IrType{.ptr} ++ @as([words]ssa.IrType, @splat(.u64)) ++ [_]ssa.IrType{ .ptr, .ptr };
+const borrowed_bytes = 16;
 
 pub fn program(a: Allocator, seed: u64) !ssa.Module {
     var m: ssa.Module = .{};
@@ -39,20 +45,26 @@ pub fn program(a: Allocator, seed: u64) !ssa.Module {
         try g.function();
         var f = try b.finish();
         errdefer f.deinit(a);
+        if (g.alone) f.param_noalias_mask = 1;
         _ = try m.addFunction(a, f);
     }
     return m;
 }
 
 /// Null when the program does what the interpreter cannot follow, such as a loop for longer than its fuel.
-pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u64) Allocator.Error!?Outcome {
+/// `lie` is the claim of error.FalseClaim.
+pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u64, lie: *?ssa.Interp.Lie) error{ FalseClaim, OutOfMemory }!?Outcome {
     var i = ssa.Interp.init(a, m, .{ .fuel = steps });
     const array = i.allocate(array_bytes, 8) catch unreachable;
+    const object = i.allocate(array_bytes, 8) catch unreachable;
     i.give() catch unreachable;
     for (0..array_bytes) |k| i.store(.{ .slot = array }, @intCast(k), 1, .{ .word = k *% 37 +% input[0] }) catch unreachable;
-    var args: [1 + words]ssa.Interp.Value = undefined;
+    for (0..array_bytes) |k| i.store(.{ .slot = object }, @intCast(k), 1, .{ .word = k *% 53 +% input[1] }) catch unreachable;
+    var args: [params.len]ssa.Interp.Value = undefined;
     args[0] = .{ .slot = array };
-    for (args[1..], input) |*arg, word| arg.* = .{ .word = word };
+    for (args[1..][0..words], input) |*arg, word| arg.* = .{ .word = word };
+    args[1 + words] = .{ .slot = object };
+    args[2 + words] = i.offset(.{ .slot = object }, .{ .word = borrowed_bytes }, 1) catch unreachable;
     var out: Outcome = undefined;
     if (i.call(id, &args)) |v| {
         if (v != .word) return null;
@@ -63,9 +75,14 @@ pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u
             std.log.debug("stopped at {?}", .{i.stopped});
             return null;
         },
+        error.FalseClaim => {
+            lie.* = i.lie;
+            return error.FalseClaim;
+        },
         error.OutOfMemory => return error.OutOfMemory,
     }
     @memcpy(&out.array, i.mem[array.base..][0..array_bytes]);
+    @memcpy(&out.object, i.mem[object.base..][0..array_bytes]);
     return out;
 }
 
@@ -84,34 +101,93 @@ fn inputs(seed: u64) [8][words]u64 {
     return all;
 }
 
-/// error.Different when a program returns, stores or stops differently after `change`, and error.NotFollowed when
-/// the interpreter cannot say, though it could before.
+/// Programs that once came out wrong, each with what was wrong then.
+const again = [_]u64{
+    604, // Threading cut both entries of a loop, and whoever asked for a value in it never came to an end.
+    1358, // A copy that says something of its value got another one that agrees only in the bits that are read.
+};
+
+/// error.Different when a program returns, stores or stops differently after `change`, error.FalseClaim when a copy says
+/// of its value what is not so, and error.NotFollowed when the interpreter cannot say, though it could before.
 /// `change` keeps the number of the last function, and leaves a valid module.
-/// BLAZE_RANDOM_SEEDS asks for more programs than `least`.
+///
+/// Runs the programs from 0 to `least`, and those of `again`. The environment asks for others:
+/// BLAZE_RANDOM_SEEDS for more than `least`, BLAZE_SEED for a stretch of programs of its own instead of those from 0,
+/// and BLAZE_RANDOM_PROGRAM for one alone, which is printed before and after `change`.
 pub fn check(a: Allocator, least: usize, change: anytype) !void {
-    const asked = if (@import("builtin").os.tag == .windows) null else std.testing.environ.getPosix("BLAZE_RANDOM_SEEDS");
-    const seeds = if (asked) |count| @max(least, try std.fmt.parseInt(usize, count, 10)) else least;
+    if (try number("BLAZE_RANDOM_PROGRAM")) |seed| {
+        _ = try single(a, seed, change, true);
+        return;
+    }
+    const count = @max(least, try number("BLAZE_RANDOM_SEEDS") orelse 0);
+    const start = (try number("BLAZE_SEED") orelse 0) *% stretch;
     var compared: usize = 0;
-    for (0..seeds) |seed| {
-        errdefer std.debug.print("random program {d}\n", .{seed});
-        var m = try program(a, seed);
-        defer m.deinit(a);
-        try ssa.validateModule(a, &m);
-        const id: ssa.FnId = functions - 1;
-        const all = inputs(seed);
-        var before: [all.len]?Outcome = undefined;
-        for (all, &before) |input, *o| o.* = try outcome(a, &m, id, input);
-        try change(a, &m);
-        try ssa.validateModule(a, &m);
-        for (all, before) |input, o| {
-            const want = o orelse continue;
-            const got = try outcome(a, &m, id, input) orelse return error.NotFollowed;
-            if (!std.meta.eql(want, got)) return error.Different;
-            compared += 1;
+    for (0..count) |k| compared += try single(a, start +% k, change, false);
+    // Most of the programs must say something.
+    try std.testing.expect(compared >= count * 4);
+    for (again) |seed| _ = try single(a, seed, change, false);
+}
+/// Two values of BLAZE_SEED have no program in common, up to this many programs each.
+const stretch = 100_000;
+
+/// For how many inputs program `seed` could be compared.
+fn single(a: Allocator, seed: u64, change: anytype, loud: bool) !usize {
+    // A crash says no more than what the runner knows.
+    const runner = @import("root");
+    if (@hasDecl(runner, "program")) runner.program.store(seed, .monotonic);
+    defer if (@hasDecl(runner, "program")) runner.program.store(runner.no_program, .monotonic);
+    errdefer std.debug.print("random program {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
+    var m = try program(a, seed);
+    defer m.deinit(a);
+    try ssa.validateModule(a, &m);
+    const id: ssa.FnId = functions - 1;
+    const all = inputs(seed);
+    var before: [all.len]?Outcome = undefined;
+    var lie: ?ssa.Interp.Lie = null;
+    errdefer if (lie) |x| {
+        std.debug.print("false claim: %{d} of {s} says", .{ x.copy, x.in });
+        if (x.known.nonzero) std.debug.print(" not zero", .{});
+        if (x.known.below != 0) std.debug.print(" below {d}", .{x.known.below});
+        std.debug.print(" of %{d}, which is {d}\n", .{ x.of, x.word });
+    };
+    for (all, &before) |input, *o| o.* = try outcome(a, &m, id, input, &lie);
+    if (loud) show(&m, "before");
+    try change(a, &m);
+    if (loud) show(&m, "after");
+    try ssa.validateModule(a, &m);
+    var compared: usize = 0;
+    for (all, before) |input, o| {
+        const want = o orelse continue;
+        errdefer std.debug.print("with {any}\n", .{input});
+        const got = try outcome(a, &m, id, input, &lie) orelse return error.NotFollowed;
+        if (!std.meta.eql(want, got)) return error.Different;
+        compared += 1;
+    }
+    return compared;
+}
+
+fn number(name: [:0]const u8) !?u64 {
+    if (@import("builtin").os.tag == .windows) return null;
+    return try std.fmt.parseInt(u64, std.testing.environ.getPosix(name) orelse return null, 10);
+}
+
+/// One line for each instruction, with its fields as they are.
+fn show(m: *const ssa.Module, when: []const u8) void {
+    for (m.functions.items, 0..) |*f, n| {
+        std.debug.print("{s}: function {d}\n", .{ when, n });
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            if (x.op == .nop) continue;
+            std.debug.print("  %{d} {t} {t}", .{ i, x.op, x.ty });
+            if (x.op == .const_u64) std.debug.print(" {d}", .{x.constVal()}) else for ([_]Id{ x.lhs, x.rhs, x.aux }) |field| {
+                if (field == ssa.NONE) std.debug.print(" -", .{}) else std.debug.print(" {d}", .{field});
+            }
+            if (ssa.Known.decode(x)) |k| std.debug.print(" (below {d}, nonzero {})", .{ k.below, k.nonzero });
+            if (x.op == .phi) for (f.phiArgsOf(i)) |arg| std.debug.print(" [{d}: %{d}]", .{ arg.block, arg.value });
+            if (x.op == .call) for (f.callArgsOf(i)) |arg| std.debug.print(" %{d}", .{arg});
+            std.debug.print("\n", .{});
         }
     }
-    // Most of the programs must say something.
-    try std.testing.expect(compared >= seeds * 4);
 }
 
 const Generator = struct {
@@ -120,6 +196,9 @@ const Generator = struct {
     callees: u32,
     array: Id = undefined,
     own: Id = undefined,
+    borrowed: Id = undefined,
+    behind: Id = undefined,
+    alone: bool = false,
     block: ssa.BlockId = 0,
     open: [5]Open = undefined,
     depth: u8 = 0,
@@ -152,6 +231,10 @@ const Generator = struct {
         for (0..state + 1) |v| try b.declareVar(@intCast(v), .u64);
         g.array = try b.param(0);
         for (0..words) |k| try b.writeVar(@intCast(k), g.block, try b.param(@intCast(k + 1)));
+        g.borrowed = try b.param(1 + words);
+        b.insts.items(.rhs)[g.borrowed] = @bitCast(ssa.Borrow{ .input = 1 + words, .frozen = true, .alignment = 8, .bytes = borrowed_bytes });
+        g.behind = try b.param(2 + words);
+        g.alone = g.below(2) == 0;
         for (words..state + 1) |v| try b.writeVar(@intCast(v), g.block, try b.constU64(v));
         g.own = try b.stackAlloc(array_bytes, 8);
         for (0..array_bytes / 8) |k| try b.store64(g.own, try b.constU64(k * 11), @intCast(8 * k));
@@ -192,7 +275,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(36)) {
+        switch (g.below(40)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -202,8 +285,7 @@ const Generator = struct {
             16 => try g.write(try g.condition()),
             17 => try g.write(try g.b.select(.u64, try g.condition(), try g.read(g.operand()), try g.read(g.operand()))),
             18 => if (g.callees != 0) {
-                const args = [_]Id{ if (g.below(2) == 0) g.array else g.own, try g.read(g.operand()), try g.read(g.operand()), try g.read(g.operand()) };
-                try g.write(try g.b.call(@intCast(g.below(g.callees)), .u64, &args));
+                try g.write(try g.call(if (g.below(2) == 0) g.array else g.own, .{ try g.read(g.operand()), try g.read(g.operand()), try g.read(g.operand()) }));
             },
             19 => try g.access(try g.b.bitAnd(try g.read(g.operand()), try g.b.constU64(7))),
             20, 21 => try g.signed(),
@@ -216,6 +298,8 @@ const Generator = struct {
             31, 32 => try g.wide(),
             33 => if (g.loops == 0) try g.machine(),
             34, 35 => try g.guarded(),
+            36, 37, 38 => try g.shared(),
+            39 => try g.choice(),
             else => unreachable,
         }
     }
@@ -325,6 +409,28 @@ const Generator = struct {
         }
     }
 
+    fn call(g: *Generator, array: Id, input: [words]Id) !Id {
+        return g.b.call(@intCast(g.below(g.callees)), .u64, &([_]Id{array} ++ input ++ [_]Id{ g.borrowed, g.behind }));
+    }
+
+    /// A word of an object twice, by way of a borrow that covers only its first words. In between there is a write
+    /// to a word behind those, or one to the array, or a call.
+    fn shared(g: *Generator) !void {
+        const b = g.b;
+        const seven = try b.constU64(7);
+        const known: ?u32 = if (g.below(3) != 0) @intCast(8 * g.below(array_bytes / 8)) else null;
+        const at = if (known) |n| (if (g.below(2) == 0) g.borrowed else try b.add(g.borrowed, try b.constU64(n))) else try b.gep(g.borrowed, try b.bitAnd(try g.read(g.operand()), seven), 8);
+        const by = if (at == g.borrowed) known.? else 0;
+        const first = try b.load64(at, by);
+        const index = try b.bitAnd(try g.read(g.operand()), try b.constU64(3));
+        switch (g.below(3)) {
+            0 => try b.store64(try b.gep(g.behind, index, 8), try g.read(g.operand()), 0),
+            1 => try b.store32(g.behind, try g.read(g.operand()), @intCast(4 * g.below((array_bytes - borrowed_bytes) / 4))),
+            else => try g.disturb(try b.gep(g.array, index, 8)),
+        }
+        try g.write(try b.add(try b.mul(first, try b.constU64(3)), try b.load64(at, by)));
+    }
+
     /// Reads an address twice, with something in between that may write there.
     fn again(g: *Generator) !void {
         const b = g.b;
@@ -358,7 +464,7 @@ const Generator = struct {
             4 => _ = try b.atomicRmwAdd(.u64, ptr, v),
             5 => try b.atomicFence(),
             else => if (g.callees != 0) {
-                _ = try b.call(@intCast(g.below(g.callees)), .u64, &.{ g.array, v, v, v });
+                _ = try g.call(g.array, .{ v, v, v });
             },
         }
     }
@@ -412,6 +518,15 @@ const Generator = struct {
         try b.jump(both);
         g.enter(both);
         if (g.below(2) == 0) try g.write(tag);
+    }
+
+    /// One of two constants, and the question which one it was. The condition is a comparison or any word.
+    fn choice(g: *Generator) !void {
+        const b = g.b;
+        const c = if (g.below(2) == 0) try g.condition() else try b.bitAnd(try g.read(g.operand()), try b.constU64(3));
+        const arms = [_]u64{ g.below(4), g.below(4) };
+        const one = try b.select(.u64, c, try b.constU64(arms[0]), try b.constU64(arms[1]));
+        try g.write(try b.cmp(compares[g.below(compares.len)], one, try b.constU64(arms[g.below(2)])));
     }
 
     /// A word of which something is known only behind its test, as of a reference made from a tested pointer.
@@ -567,8 +682,9 @@ test "a random program does the same each time, and a wrong change of one is fou
         defer m.deinit(a);
         const all = inputs(seed);
         var before: [all.len]?Outcome = undefined;
+        var lie: ?ssa.Interp.Lie = null;
         for (all, &before) |input, *o| {
-            o.* = try outcome(a, &m, functions - 1, input);
+            o.* = try outcome(a, &m, functions - 1, input, &lie);
         }
         // Every comparison with a bound lets one more through.
         for (m.functions.items) |*f| for (f.insts.items(.op)) |*op| {
@@ -576,8 +692,11 @@ test "a random program does the same each time, and a wrong change of one is fou
         };
         for (all, before) |input, o| {
             const want = o orelse continue;
-            const got = try outcome(a, &m, functions - 1, input) orelse continue;
-            if (std.meta.eql(want, got)) continue;
+            // Some of those bounds are what a copy then says of the word.
+            if (outcome(a, &m, functions - 1, input, &lie)) |after| {
+                const got = after orelse continue;
+                if (std.meta.eql(want, got)) continue;
+            } else |err| if (err != error.FalseClaim) return err;
             found += 1;
             break;
         }

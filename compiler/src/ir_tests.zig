@@ -4,11 +4,15 @@ comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/cfg.zig");
+    _ = @import("ir/opt/checked.zig");
     _ = @import("ir/opt/divide.zig");
     _ = @import("ir/opt/dse.zig");
+    _ = @import("ir/opt/effects.zig");
     _ = @import("ir/opt/facts.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/gather.zig");
     _ = @import("ir/opt/halves.zig");
+    _ = @import("ir/opt/honest.zig");
     _ = @import("ir/opt/inliner.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loads.zig");
@@ -22,6 +26,7 @@ comptime {
     _ = @import("ir/opt/reductions.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rotate.zig");
+    _ = @import("ir/opt/choices.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
@@ -36,7 +41,9 @@ comptime {
     _ = @import("ir/opt/tests/random.zig");
     _ = @import("ir/opt/thread.zig");
     _ = @import("ir/opt/transfers.zig");
+    _ = @import("ir/opt/vector_rules.zig");
     _ = @import("ir/opt/wanted.zig");
+    _ = @import("ir/ssa/interp.zig");
     _ = @import("ir/ssa/jobs.zig");
     _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");

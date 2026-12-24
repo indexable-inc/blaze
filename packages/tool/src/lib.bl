@@ -54,6 +54,12 @@ impl Tool<'_> {
         let _ = std::io::stderr().write_all(format!("{}: {text}\n", self.spec.name).as_bytes());
     }
 
+    /// Says what is wrong with the command line, for options that do not go together, and gives the status for it.
+    pub fn misused(self, text: &str) -> u8 {
+        self.complain(&format!("{text}\nTry '{} --help' for more information.", self.spec.name));
+        self.failure
+    }
+
     /// Says what is wrong and gives the status for it.
     fn refuse(self, text: &str) -> ExitCode {
         self.complain(text);
@@ -80,21 +86,61 @@ pub fn why(error: &Error) -> String {
     text.split(" (os error").next().unwrap_or(&text).to_owned()
 }
 
-/// A name on one line: a name with a newline is written as the shell reads it back.
+/// A name as a message shows it: a name that a shell would not read back as it is stands in quotes, and what
+/// cannot be printed is written as `$'\\n'`.
 pub fn quoted(name: &str) -> std::borrow::Cow<'_, str> {
-    if !name.contains('\n') {
+    let special = |(at, c): (usize, char)| {
+        c.is_control() || " !\"$&'()*:;<=>?[\\^`|".contains(c) || at == 0 && "#~".contains(c)
+    };
+    if !name.is_empty() && !name.char_indices().any(special) && !["{", "}"].contains(&name) {
         return name.into();
     }
-    let parts: Vec<String> = name.split('\n').map(|part| format!("'{}'", part.replace('\'', "'\\''"))).collect();
-    let whole = parts.join("$'\\n'");
-    whole.strip_suffix("''").unwrap_or(&whole).to_owned().into()
+    // Double quotes are easier to read around a `'`, if nothing else in the name needs quotes of its own.
+    let sharp = |(at, c): (usize, char)| {
+        c.is_control() || "!\"$&()*;<=>?[\\^`{|}".contains(c) || at > 0 && "#~".contains(c)
+    };
+    if name.contains('\'') && !name.char_indices().any(sharp) {
+        return format!("\"{name}\"").into();
+    }
+    let mut out = String::from("'");
+    let mut bare = false;
+    for c in name.chars() {
+        if c.is_control() != bare {
+            bare = !bare;
+            out += if bare { "'$'" } else { "''" };
+        }
+        match c {
+            '\'' => out += "'\\''",
+            '\n' => out += "\\n",
+            '\r' => out += "\\r",
+            '\t' => out += "\\t",
+            '\x07' => out += "\\a",
+            '\x08' => out += "\\b",
+            '\x0b' => out += "\\v",
+            '\x0c' => out += "\\f",
+            c if bare => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out += &format!("\\{byte:03o}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out.into()
 }
 
 #[test]
-fn a_name_stays_on_one_line() {
-    assert_eq!(quoted("a b"), "a b");
-    assert_eq!(quoted("a\nb'c"), "'a'$'\\n''b'\\''c'");
-    assert_eq!(quoted("a\n"), "'a'$'\\n'");
+fn a_name_is_shown_as_a_shell_reads_it() {
+    let names = [
+        ("plain.txt", "plain.txt"), ("a#~{}", "a#~{}"), ("", "''"), ("a b", "'a b'"), ("#a", "'#a'"), ("{", "'{'"),
+        (":c", "':c'"), ("q\\w", "'q\\w'"), ("it's", "\"it's\""), ("it's $1", "'it'\\''s $1'"), ("it's@", "\"it's@\""), ("it's#", "'it'\\''s#'"),
+        ("a\nb'c", "'a'$'\\n''b'\\''c'"), ("a\n", "'a'$'\\n'"), ("\n\ta", "''$'\\n\\t''a'"), ("a\x01", "'a'$'\\001'"),
+        ("日本", "日本"),
+    ];
+    for (name, shown) in names {
+        assert_eq!(quoted(name), *shown);
+    }
 }
 
 #[test]

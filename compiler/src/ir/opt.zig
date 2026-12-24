@@ -13,6 +13,9 @@ pub const optimizeScalar = pipeline.optimizeScalar;
 /// By name, so that a build can go without some.
 pub const passes = @import("opt/passes.zig");
 
+/// Limits and single decisions, for a search that tries others.
+pub const choices = @import("opt/choices.zig");
+
 // A module.
 const driver = @import("opt/driver.zig");
 pub const Kept = driver.Kept;
@@ -28,6 +31,9 @@ pub const inlineSingle = @import("opt/inliner.zig").inlineSingle;
 pub const reach = @import("opt/reach.zig").run;
 pub const settle = @import("opt/settled.zig").run;
 pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
+
+/// For measurements.
+pub const dropPads = @import("opt/cfg.zig").dropPads;
 
 // For the code generators.
 const cpu_loops = @import("opt/cpu_loops.zig");

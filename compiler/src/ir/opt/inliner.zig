@@ -309,8 +309,8 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (f.attrs.inlining == .never) continue;
         const limit = switch (f.attrs.inlining) {
             .always => std.math.maxInt(usize),
-            .hint => @max(max_graph_insts, max_insts *| 2),
-            .auto, .never => @max(max_insts, max_graph_insts),
+            .hint => @max(choices.limits.graph, max_insts *| 2),
+            .auto, .never => @max(max_insts, choices.limits.graph),
         };
         var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= limit and f.insts.len >= 2;
         if (f.ret_type.isPair()) {
@@ -414,7 +414,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
     }
     const order = try CallOrder.init(scratch, module.functions.items, measured);
-    var budget = @max(call_graph.growth_limit * 4, order.size * 2);
+    var budget = @max(4 * 4096, order.size * choices.limits.program / 100);
     if (work) |w| budget = w.program_remaining orelse budget;
     if (last_use.len != 0) {
         for (order.ids, 0..) |i, rank| {
@@ -440,7 +440,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (insts.len > 8192) continue;
         var stable = true;
         var added: usize = 0;
-        var available: usize = call_graph.growth_limit;
+        var available: usize = choices.limits.caller;
         if (work) |w| available = @min(available, w.remaining[id]);
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
@@ -448,6 +448,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
             if (refusal(id, module.functions.items, i, eligible, graphs)) |why| {
+                if (choices.left) |left| if (target < n_fns) try left.append(std.heap.smp_allocator, .{ .caller = @intCast(id), .callee = target, .why = why, .cost = @intCast(module.functions.items[target].insts.len), .limit = 0 });
                 if (Trace.get(module, id)) |t| if (target < n_fns) {
                     const f = &module.functions.items[target];
                     try t.refuse(target, @tagName(why), f.insts.len, bodyLimit(f.attrs.inlining));
@@ -456,7 +457,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                     const f = &module.functions.items[target];
                     var plain: Graph = .{};
                     const other = scan(f, target, module.functions.items, &plain, .auto);
-                    const c: Call = .{ .caller = &module.functions.items[id], .callee = f, .site = i, .uses = order.uses[target], .limit = max_graph_insts, .available = available, .program = budget, .raw = f.insts.len, .room = 8192 - insts.len -| added };
+                    const c: Call = .{ .caller = &module.functions.items[id], .callee = f, .site = i, .uses = order.uses[target], .limit = choices.limits.graph, .available = available, .program = budget, .raw = f.insts.len, .room = 8192 - insts.len -| added };
                     countOrder(t, c, other, false);
                 };
                 if (specialize and id != target and target < n_fns) {
@@ -480,15 +481,17 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 .callee = &module.functions.items[target],
                 .site = i,
                 .uses = order.uses[target],
-                .limit = if (eligible.get(target)) max_insts else max_graph_insts,
+                .limit = if (eligible.get(target)) max_insts else choices.limits.graph,
                 .available = available,
                 .program = budget,
                 .raw = raw,
                 .room = 8192 - insts.len - added,
             };
-            const decision = why_inlined(call);
+            var decision = why_inlined(call);
+            if (choices.call(id, target)) |yes| decision.refused = if (!yes) .never else if (decision.refused == .budget) .budget else null;
             if (call.callee.attrs.inlining == .always) if (Trace.get(module, target)) |t| countOrder(t, call, null, decision.refused == null);
             if (decision.refused) |why| {
+                if (choices.left) |left| try left.append(std.heap.smp_allocator, .{ .caller = @intCast(id), .callee = target, .why = why, .cost = @intCast(decision.cost), .limit = @intCast(@min(decision.limit, std.math.maxInt(u32))) });
                 if (Trace.get(module, id)) |t| try t.refuse(target, @tagName(why), decision.cost, decision.limit);
                 continue;
             }
@@ -558,8 +561,13 @@ const Scope = struct {
     last: *u32,
 
     fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
-        const proof = f.borrow(@intCast(ci)) orelse return arg;
+        var proof = f.borrow(@intCast(ci)) orelse return arg;
         if (s.id == NONE) return arg;
+        // The next input of the caller is not the length.
+        if (proof.counted) {
+            proof.counted = false;
+            proof.bytes = 0;
+        }
         return plan.emit(.{ .op = .copy, .ty = f.insts.items(.ty)[ci], .lhs = arg, .rhs = @bitCast(proof), .aux = s.id });
     }
 
@@ -776,9 +784,9 @@ fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
 }
 
 const operands = ssa.remap.operands;
+const choices = @import("choices.zig");
 const Graph = call_graph.Graph;
 
-const max_graph_insts = 768;
 const Inlining = @FieldType(ssa.Attributes, "inlining");
 
 pub const Call = struct {
@@ -823,9 +831,9 @@ pub const Decision = struct {
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > max_graph_insts or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
+    if (f.insts.len > choices.limits.graph or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
     const args = c.caller.callArgsOf(c.site);
-    var known: [max_graph_insts]?u64 = undefined;
+    var known: [choices.most]?u64 = undefined;
     @memset(known[0..f.insts.len], null);
     var pending: u64 = 1;
     var seen: u64 = 0;
@@ -907,7 +915,7 @@ fn decide(c: Call, asked: Inlining) Decision {
         d.refused = .cost;
     } else if (asked != .always and (c.caller.attrs.cold or f.attrs.cold)) {
         d.refused = .cold;
-    } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
+    } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, choices.limits.graph) * d.callee_samples) {
         d.refused = .rare;
     }
     return d;
@@ -916,7 +924,7 @@ fn decide(c: Call, asked: Inlining) Decision {
 /// Counts a decision about a body that says `always` or `never`, and whether it would be another one without that.
 /// `plain` is what a scan without the attribute says of the body.
 fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) void {
-    const without = plain == null and c.callee.insts.len <= max_graph_insts and decide(c, .auto).refused == null;
+    const without = plain == null and c.callee.insts.len <= choices.limits.graph and decide(c, .auto).refused == null;
     trace.asked.decisions += 1;
     if (without != copied) trace.asked.changed += 1;
 }
@@ -1013,7 +1021,7 @@ fn bodyLimit(asked: Inlining) usize {
     return switch (asked) {
         .always => 1024,
         .hint => 896,
-        .auto, .never => max_graph_insts,
+        .auto, .never => choices.limits.graph,
     };
 }
 
@@ -1228,7 +1236,8 @@ test "inliner separates exclusive inputs only within the same call" {
     const dest = try leaf.param(0);
     const src = try leaf.param(1);
     const old = try leaf.load64(src, 0);
-    try leaf.store64(dest, old, 0);
+    // Beside what the second call reads, which would otherwise be known.
+    try leaf.store64(dest, old, 8);
     try leaf.ret(old);
     const id = try m.addFunction(a, try leaf.finish());
     m.functions.items[id].param_noalias_mask = 3;

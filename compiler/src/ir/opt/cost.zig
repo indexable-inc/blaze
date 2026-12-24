@@ -35,6 +35,12 @@ pub fn threadGrowth(insts: usize) usize {
     return @max(64, insts / 8);
 }
 
+/// How many turns of a loop with checks run before one branch asks about all of them, how much one turn may compute,
+/// and how many loops of a function get this.
+pub const checked_turns = 4;
+pub const checked_insts = 32;
+pub const checked_loops = 16;
+
 /// How long a question at the top of a loop is when each turn ends with a copy of it, and how many loops a round takes.
 pub const rotated_insts = 8;
 pub const rotated_loops = 64;
