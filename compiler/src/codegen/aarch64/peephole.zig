@@ -128,28 +128,120 @@ fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Round
     }
     return null;
 }
+/// Of a word, a half word or a whole vector at a fixed distance from a register.
 const Access = struct {
     load: bool,
     offset: i32,
+    width: u8,
     fn decode(w: u32) ?Access {
-        const offset: i32 = if (w & 0xff800000 == 0xf9000000)
-            @intCast((w >> 10 & 4095) * 8)
-        else if (w & 0xffa00c00 == 0xf8000000)
+        if (w & 0xff800000 == 0x3d800000) return .{ .load = w & 0x400000 != 0, .offset = @intCast((w >> 10 & 4095) * 16), .width = 16 };
+        const width: u8 = if (w >> 30 & 1 == 1) 8 else 4;
+        const offset: i32 = if (w & 0xbf800000 == 0xb9000000)
+            @intCast((w >> 10 & 4095) * width)
+        else if (w & 0xbfa00c00 == 0xb8000000)
             @as(i9, @bitCast(@as(u9, @truncate(w >> 12))))
         else
             return null;
-        return .{ .load = w & 0x400000 != 0, .offset = offset };
+        return .{ .load = w & 0x400000 != 0, .offset = offset, .width = width };
     }
 };
+/// Two neighbours in memory at once, whichever comes first in the code: the processor promises no order for the two of a
+/// pair, and nothing that needs one is a plain access.
 fn pair(a: u32, b: u32) ?u32 {
     if (rn(a) != rn(b)) return null;
     const x = Access.decode(a) orelse return null;
     const y = Access.decode(b) orelse return null;
-    if (x.load != y.load or x.offset + 8 != y.offset or x.offset & 7 != 0) return null;
-    const off = std.math.cast(i7, x.offset >> 3) orelse return null;
-    if (!x.load) return enc.stp64(rd(a), rd(b), rn(a), off);
-    if (rd(a) == rd(b) or (rn(a) != 31 and rd(a) == rn(a))) return null;
-    return enc.ldp64(rd(a), rd(b), rn(a), off);
+    if (x.load != y.load or x.width != y.width) return null;
+    // The first load must leave the address to the second one.
+    if (x.load and (rd(a) == rd(b) or (x.width != 16 and rn(a) != 31 and rd(a) == rn(a)))) return null;
+    const low, const high, const start = if (x.offset + x.width == y.offset)
+        .{ rd(a), rd(b), x.offset }
+    else if (y.offset + y.width == x.offset)
+        .{ rd(b), rd(a), y.offset }
+    else
+        return null;
+    if (@mod(start, x.width) != 0) return null;
+    const off = std.math.cast(i7, @divExact(start, x.width)) orelse return null;
+    return switch (x.width) {
+        4 => if (x.load) enc.ldp32(low, high, rn(a), off) else enc.stp32(low, high, rn(a), off),
+        8 => if (x.load) enc.ldp64(low, high, rn(a), off) else enc.stp64(low, high, rn(a), off),
+        else => if (x.load) enc.ldpQ(low, high, rn(a), off) else enc.stpQ(low, high, rn(a), off),
+    };
+}
+/// What an instruction reads and writes, a bit for each integer register and above them one for each vector. 31 stands
+/// for zero and for the stack pointer, and a field that is no register may be counted as one: too much is safe.
+const Registers = struct {
+    reads: u64,
+    writes: u64,
+    fn integer(r: u5) u64 {
+        return @as(u64, 1) << r;
+    }
+    /// The one that an access moves.
+    fn moved(w: u32, x: Access) u64 {
+        return integer(rd(w)) << if (x.width == 16) 32 else 0;
+    }
+    /// For arithmetic. Null for everything else, also for the place of a word that is still to come.
+    fn of(w: u32) ?Registers {
+        const d = integer(rd(w));
+        const n = integer(rn(w));
+        const m = integer(rm(w));
+        if (w & 0x0e000000 == 0x0e000000) {
+            // A table of several vectors names the first one only, and a lane of another vector takes a bit of its name.
+            if (w & 0xbfe08c00 == 0x0e000000 and w & 0x6000 != 0 or w & 0x9f000400 == 0x0f000000) return null;
+            const third = if (w & 0x1f000000 == 0x1f000000 or w >> 24 == 0xce) integer(@truncate(w >> 10)) else 0;
+            // Some take a number from an integer register or leave one there.
+            const both = 1 << 32 | 1;
+            return .{ .reads = (n | m | third) * both, .writes = d * both };
+        }
+        if (w & 0x0e000000 == 0x0a000000) {
+            const third = if (w & 0x1f000000 == 0x1b000000) integer(@truncate(w >> 10)) else 0;
+            return .{ .reads = n | m | third, .writes = d };
+        }
+        return switch (w >> 23 & 63) {
+            0b100010, 0b100011, 0b100100 => .{ .reads = n, .writes = d },
+            // Some of these keep a part of what the register held.
+            0b100101 => .{ .reads = d, .writes = d },
+            0b100110 => .{ .reads = n | d, .writes = d },
+            0b100111 => .{ .reads = n | m, .writes = d },
+            else => null,
+        };
+    }
+    /// For a plain load of one register, integer or vector, at a fixed distance from another.
+    fn loaded(w: u32) ?Registers {
+        const vector = w & 0x04000000 != 0;
+        const at = w & 0x3b000000 == 0x39000000 or w & 0x3b200c00 == 0x38000000;
+        const opc = w >> 22 & 3;
+        if (!at or opc != 1 and !(vector and opc == 3)) return null;
+        return .{ .reads = integer(rn(w)), .writes = integer(rd(w)) << if (vector) 32 else 0 };
+    }
+};
+/// How many words may stand between two accesses that become one. A turn of a hash is a product, a sum, a rotation, a
+/// product and a mask.
+const reach = 6;
+/// The place of a neighbour in memory that can come next to the access `w[0]`: a load goes up to the first one, over
+/// arithmetic and other loads, and for a store the first one goes down to it, over arithmetic. Null too if it is next to
+/// it already.
+fn neighbour(w: []const u32, entries: anytype) ?usize {
+    const a = w[0];
+    const x = Access.decode(a) orelse return null;
+    var between: Registers = .{ .reads = 0, .writes = 0 };
+    for (1..@min(w.len, reach + 2)) |k| {
+        if (entries[k].incoming != 0) return null;
+        if (pair(a, w[k]) == null) {
+            const r = Registers.of(w[k]) orelse (if (x.load) Registers.loaded(w[k]) else null) orelse return null;
+            between.reads |= r.reads;
+            between.writes |= r.writes;
+            continue;
+        }
+        if (k == 1) return null;
+        const base = Registers.integer(rn(a));
+        const lost = if (x.load)
+            (between.writes & base) | ((between.reads | between.writes) & Registers.moved(w[k], x))
+        else
+            between.writes & (base | Registers.moved(a, x));
+        return if (lost == 0) k else null;
+    }
+    return null;
 }
 // Hoist the second access over one scratch-register copy. Stores can
 // consume the original source directly. Loads cannot change the copy.
@@ -157,6 +249,7 @@ fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
     const dst = rd(copy);
     if (dst >= 18 or dst == rn(b) or dst == rm(copy)) return null;
     const access = Access.decode(b) orelse return null;
+    if (access.width == 16) return null;
     if (access.load and (rd(b) == dst or rd(b) == rm(copy))) return null;
     const forwarded = if (rd(b) == dst) (b & ~@as(u32, 31)) | rm(copy) else b;
     return pair(a, forwarded);
@@ -375,6 +468,17 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     var i: usize = 0;
     while (i < words.len) {
         const w = words[i..];
+        if (neighbour(w, entries[i..])) |k| {
+            const moved, const by: usize = if (w[0] & 0x400000 != 0) .{ .{ i + 1, i + k + 1 }, k - 1 } else .{ .{ i, i + k }, 1 };
+            std.mem.rotate(u32, words[moved[0]..moved[1]], by);
+            // Who comes in at the first of them still finds all of them.
+            var ends: [reach + 1]bool = undefined;
+            const last_use = ends[0 .. moved[1] - moved[0]];
+            for (last_use, entries[moved[0]..moved[1]]) |*to, e| to.* = e.last_use;
+            std.mem.rotate(bool, last_use, by);
+            for (last_use, entries[moved[0]..moved[1]]) |from, *e| e.last_use = from;
+            for (entries[i + 1 .. i + k + 1]) |*e| e.inside = true;
+        }
         const a = w[0];
         map[i] = out;
         if (Constant.init(w, entries[i..])) |c| {
@@ -502,7 +606,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
             }
             if (rn(a) == 31 and rn(b) == 31) {
                 if (Access.decode(a)) |store| if (Access.decode(b)) |load| {
-                    if (!store.load and load.load and store.offset == load.offset) {
+                    if (store.width == 8 and load.width == 8 and !store.load and load.load and store.offset == load.offset) {
                         words[out] = a;
                         out += 1;
                         map[i + 1] = out;

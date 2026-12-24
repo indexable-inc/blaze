@@ -14,6 +14,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const scev = @import("scev.zig");
+const Address = @import("address.zig");
 const Plan = @import("rewrite.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;
@@ -187,14 +188,11 @@ fn plain(f: *const F, v: Id) Id {
 
 /// `n` where `end` is `start + (n << shift)`.
 fn distance(f: *const F, start: Id, end: Id, shift: u6) ?Id {
-    const x = f.insts.get(plain(f, end));
-    const base = plain(f, start);
-    if (x.op == .gep and plain(f, x.lhs) == base and x.aux == @as(u32, 1) << @intCast(shift)) return x.rhs;
-    if (x.op != .add) return null;
-    const by = if (plain(f, x.lhs) == base) x.rhs else if (plain(f, x.rhs) == base) x.lhs else return null;
-    if (shift == 0) return by;
-    const y = f.insts.get(plain(f, by));
-    return if (y.op == .shl and constant(f, y.rhs) == shift) y.lhs else null;
+    const by = Address.between(f, start, end) orelse return null;
+    if (by.scale == @as(u32, 1) << @intCast(shift)) return by.index;
+    if (by.scale != 1) return null;
+    const x = f.insts.get(plain(f, by.index));
+    return if (x.op == .shl and constant(f, x.rhs) == shift) x.lhs else null;
 }
 
 fn count(a: A, f: *F, scratch: A, w: *const Walk) !void {
@@ -270,7 +268,7 @@ fn tests(f: *const F, w: *const Walk, at: usize) ?Id {
 test "a walk to an end counts from 0, and one of which that is not known stays" {
     const t = std.testing;
     const a = t.allocator;
-    const Case = enum { bytes, words, asked_last, bytes_asked_last, threes, words_to_somewhere, end_moves, kept_in_the_loop };
+    const Case = enum { bytes, words, asked_last, bytes_asked_last, threes, words_to_somewhere, words_from_a_field, words_past_the_field, end_moves, kept_in_the_loop };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("{t}\n", .{case});
         var b = try ssa.SsaBuilder.init(a, "walk", &.{ .u64, .u64, .u64 }, .u64);
@@ -280,14 +278,22 @@ test "a walk to an end counts from 0, and one of which that is not known stays" 
         const body = try b.createBlock();
         const done = try b.createBlock();
         b.switchToBlock(entry);
-        const p = try b.param(0);
+        const field = case == .words_from_a_field or case == .words_past_the_field;
+        const base = try b.param(0);
+        const p = if (field) try b.add(base, try b.constU64(8)) else base;
         const n = try b.param(1);
         const step: u64 = switch (case) {
             .bytes, .bytes_asked_last, .end_moves, .kept_in_the_loop => 1,
             .threes => 3,
             else => 4,
         };
-        const end = if (case == .words_to_somewhere) try b.param(2) else try b.add(p, if (step == 4) try b.shl(n, try b.constU64(2)) else n);
+        const bytes = if (step == 4) try b.shl(n, try b.constU64(2)) else n;
+        const end = switch (case) {
+            .words_to_somewhere => try b.param(2),
+            // The distance to the field comes last, not where the walk starts.
+            .words_from_a_field, .words_past_the_field => try b.add(try b.add(base, bytes), try b.constU64(if (case == .words_from_a_field) 8 else 12)),
+            else => try b.add(p, bytes),
+        };
         const last = case == .asked_last or case == .bytes_asked_last;
         try b.writeVar(0, entry, p);
         try b.writeVar(1, entry, try b.constU64(0));
@@ -312,7 +318,7 @@ test "a walk to an end counts from 0, and one of which that is not known stays" 
         var f = try b.finish();
         defer f.deinit(a);
         const taken = switch (case) {
-            .bytes, .words, .bytes_asked_last => true,
+            .bytes, .words, .words_from_a_field, .bytes_asked_last => true,
             else => false,
         };
         try t.expectEqual(taken, try run(a, &f, a));

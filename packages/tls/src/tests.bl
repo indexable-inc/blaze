@@ -1852,7 +1852,7 @@ mod client_hello {
         EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, HT_CLIENT_HELLO,
     };
     use crate::server::{ParsedClientHello, parse_client_hello};
-    use crate::{AlpnList, ServerEntropy, TlsServerConnection, must_err, must_ok};
+    use crate::{AlpnList, CipherSuite, ServerEntropy, TlsServerConnection, must_err, must_ok};
 
     const X25519: u16 = NamedGroup::X25519.wire_code();
 
@@ -1891,6 +1891,40 @@ mod client_hello {
 
     fn rejects(raw: &[u8], expected: HandshakeError) {
         assert_eq!(parse(raw).err(), Some(TlsError::Handshake(expected)));
+    }
+
+    /// The server prefers ChaCha20 but takes what the client offers: a client with only AES
+    /// connects, whatever its order, and ChaCha20 wins only when it is offered.
+    #[test]
+    fn server_takes_aes_from_a_client_that_offers_only_aes() {
+        const AES_128: u16 = 0x1301;
+        const AES_256: u16 = 0x1302;
+        const CHACHA20: u16 = 0x1303;
+        let base = hello(&[X25519], &[]);
+        for (offered, expected) in [
+            (&[AES_128][..], Some(CipherSuite::TlsAes128GcmSha256)),
+            (&[AES_256], Some(CipherSuite::TlsAes256GcmSha384)),
+            (&[AES_128, AES_256], Some(CipherSuite::TlsAes256GcmSha384)),
+            (&[AES_128, AES_256, CHACHA20], Some(CipherSuite::TlsChacha20Poly1305Sha256)),
+            (&[0x0a0a], None),
+        ] {
+            // The one suite of `base` follows 4 bytes of header, the version, the random and the
+            // empty session ID. Put the offered list in its place.
+            let at = 4 + 2 + 32 + 1;
+            let mut body = base[4..at].to_vec();
+            let codes: Vec<u8> = offered.iter().flat_map(|code| code.to_be_bytes()).collect();
+            push_vector(&mut body, &codes);
+            body.extend_from_slice(&base[at + 4..]);
+            let raw = wrap_hs(HT_CLIENT_HELLO, &body);
+            let chosen = parse(&raw);
+            match expected {
+                Some(suite) => assert_eq!(must_ok(chosen, "parse ClientHello").suite, suite),
+                None => assert_eq!(
+                    chosen.err(),
+                    Some(TlsError::Handshake(HandshakeError::UnsupportedCipherSuite(0)))
+                ),
+            }
+        }
     }
 
     #[test]

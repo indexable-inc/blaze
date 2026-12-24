@@ -978,6 +978,8 @@ test "rust.names a procedural macro is imported by name, and a call waits for it
     for ([_]struct { Str, ?Str }{
         .{ "pub use m::{Show, build, wrap}; pub use m::*;", null },
         .{ "#[macro_use] extern crate m;", null },
+        .{ "mod f { pub fn wrap() {} } pub use f::wrap; pub use m::wrap;", null },
+        .{ "use m::derive_show;", "derive_show" },
         .{ "use m::Shown;", "Shown" },
         .{ "use m::Show; #[derive(Show)] struct A;", "Show" },
         .{ "m::build!();", "build: MissingMacroOutput" },
