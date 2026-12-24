@@ -220,7 +220,8 @@ pub fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, opti
     try compiled;
     try ssa.validateModule(a, &product.module);
     if (optimized) {
-        _ = try opt.optimizeModule(a, &product.module);
+        // This machine has no vectors.
+        _ = try opt.optimizeModuleWithOptions(a, &product.module, .{ .vectors = false });
         try ssa.validateModule(a, &product.module);
     }
     var machine: Machine = .{ .a = a, .m = &product.module };

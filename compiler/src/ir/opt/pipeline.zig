@@ -31,6 +31,14 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
     return alone(.release, allocator, func);
 }
 
+/// For a code generator that may not take vectors as values.
+pub fn optimizeFuncFor(allocator: Allocator, func: *Function, vectors: bool) !OptStats {
+    var scratch: ssa.jobs.Scratch = undefined;
+    scratch.init(allocator);
+    defer scratch.deinit();
+    return optimize(.release, allocator, func, &scratch, &.{}, .{ .vectors = vectors }, null);
+}
+
 /// One pass and no loops.
 pub fn optimizeFuncDev(allocator: Allocator, func: *Function) !OptStats {
     return alone(.dev, allocator, func);
@@ -65,6 +73,10 @@ pub const To = struct {
     layout: bool = true,
     /// Nothing looks at a division after this, so it may become what is cheaper.
     last: bool = true,
+    /// The code generator takes vectors as values.
+    vectors: bool = true,
+    /// An earlier round left the function as it is, and only its loops have to be looked at.
+    settled: bool = false,
     /// Where the read-only data is that the function points at.
     module: ?*const ssa.Module = null,
 };
@@ -72,14 +84,19 @@ pub const To = struct {
 pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: *ssa.jobs.Scratch, callees: ssa.CalleeFacts, to: To, trace: ?*Trace) !OptStats {
     if (level == .dev) return optimizePass(.dev, allocator, func, scratch.allocator(), callees, to.layout, trace);
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
-    var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .trace = trace };
-    try passes.straighten();
-    _ = try passes.short();
-    try passes.walks();
-    try passes.narrow(6);
-    if (try passes.short()) try passes.narrow(5);
-    if (try passes.select()) try passes.narrow(5);
-    const loops = try passes.loops();
+    var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .vectors = to.vectors, .trace = trace };
+    if (!to.settled) {
+        try passes.straighten();
+        _ = try passes.short();
+        try passes.narrow(6);
+        if (try passes.short()) try passes.narrow(5);
+        if (try passes.select()) try passes.narrow(5);
+    }
+    // All is as the earlier round left it, but for the loops.
+    if (to.settled) {
+        try passes.wide();
+        return passes.stats;
+    }
     // Nothing makes more of these after this, and nobody has to look at the copies again.
     if (to.last and try passes.once()) try passes.narrow(2);
     const cheaper = to.last and try passes.divisions();
@@ -95,9 +112,10 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     passes.begin();
     const told = to.last and forget(func, .everything);
     try passes.before.check(func, "forget", told);
-    if (moved or loops or cheaper or told) try passes.scalar();
+    if (moved or cheaper or told) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
     if (told) try passes.narrow(3);
+    if (to.last) try passes.wide();
     return passes.stats;
 }
 
@@ -151,6 +169,7 @@ const Passes = struct {
     callees: ssa.CalleeFacts,
     module: ?*const ssa.Module,
     layout: bool,
+    vectors: bool,
     trace: ?*Trace,
     stats: OptStats = .{},
     before: Before = undefined,
@@ -203,15 +222,11 @@ const Passes = struct {
         return std.mem.findScalar(ssa.Op, p.func.insts.items(.op), .stack_alloc) != null;
     }
 
-    /// Known kernels, then values, blocks and stack slots for the first time.
+    /// Values, blocks and stack slots for the first time.
     fn straighten(p: *Passes) !void {
         p.begin();
-        const kernels = if (runs(.loop_kernels)) try @import("loop_egraph.zig").run(p.scratch.allocator(), p.func, p.callees) else 0;
-        try p.done("loop_egraph", kernels != 0);
-        p.stats.strength_reduced += kernels;
-        p.begin();
-        const mapped = runs(.vector_maps) and @import("autovec.zig").run(p.func);
-        try p.done("autovec", mapped);
+        const searched = !p.vectors and runs(.whole_search) and @import("whole_search.zig").run(p.func);
+        try p.done("whole_search", searched);
         if (p.func.insts.len > 32768) {
             p.stats.merge(try optimizePass(.dev, p.allocator, p.func, p.scratch.allocator(), p.callees, false, p.trace));
             p.scratch.reset();
@@ -258,14 +273,6 @@ const Passes = struct {
         try p.scalar();
         if (try p.blocks()) try p.scalar();
         return true;
-    }
-
-    /// Before anything is asked of a loop.
-    fn walks(p: *Passes) !void {
-        p.begin();
-        const changed = runs(.pointer_walks) and try @import("pointer_walks.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("pointer_walks", changed);
-        if (changed) try p.scalar();
     }
 
     /// What holds at each place decides comparisons and branches, which makes more hold.
@@ -318,27 +325,19 @@ const Passes = struct {
         return true;
     }
 
-    fn loops(p: *Passes) !bool {
+    /// A loop is changed once, when nothing moves into it or out of it any more. All other passes see it as it is written,
+    /// and none of them has to look at the blocks that come before it here.
+    fn wide(p: *Passes) !void {
+        if (!p.vectors) return;
         p.begin();
-        if (p.func.blocks.items.len < 4) return false;
+        const any = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("loop_lanes", any);
+        if (!any) return;
+        // The new blocks have their constants inside.
         p.begin();
-        const repeated = runs(.periodic) and try @import("periodic.zig").runWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
-        try p.done("periodic", repeated);
-        if (repeated) {
-            try p.scalar();
-            _ = try p.select();
-        }
-        p.begin();
-        const unrolled = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator());
-        try p.done("autovec", unrolled);
-        p.begin();
-        const joined = runs(.joined_checks) and try @import("checked.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("checked", joined);
-        if (joined) try p.scalar();
-        p.begin();
-        const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("scev", evolved);
-        return repeated or unrolled or joined or evolved;
+        const moved = runs(.hoisting) and try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
+        try p.done("licm", moved);
+        try p.scalar();
     }
 
     fn divisions(p: *Passes) !bool {

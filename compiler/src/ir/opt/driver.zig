@@ -35,6 +35,8 @@ pub const OptimizeOptions = struct {
     level: pipeline.OptLevel = .release,
     jobs: u32 = 0,
     hot_cold_layout: bool = true,
+    /// The code generator takes vectors as values.
+    vectors: bool = true,
 };
 
 const Round = struct {
@@ -44,6 +46,9 @@ const Round = struct {
     borrowed: bool = false,
     /// Nothing looks at a division after this round.
     last: bool = true,
+    vectors: bool = true,
+    /// An earlier round left these functions as they are, and only their loops have to be looked at.
+    settled: ?[]const bool = null,
 };
 
 const Goal = enum { dev, release, compact };
@@ -71,7 +76,7 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
             if (self.round.borrowed) f.* = try f.clone(output);
             const level = if (goal == .dev) .dev else .release;
-            self.stats[lane].merge(try pipeline.optimize(level, output, f, scratch, self.callees, .{ .layout = self.round.layout, .last = self.round.last, .module = self.module }, trace));
+            self.stats[lane].merge(try pipeline.optimize(level, output, f, scratch, self.callees, .{ .layout = self.round.layout, .last = self.round.last, .vectors = self.round.vectors, .settled = if (self.round.settled) |s| s[i] else false, .module = self.module }, trace));
         }
     };
     const order = try allocator.alloc(usize, module.functions.items.len);
@@ -162,7 +167,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
             } else break;
         }
-        total.merge(try each(.release, allocator, module, modified, team, .{ .kept = opts.kept, .round = round, .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed, .last = false }));
+        total.merge(try each(.release, allocator, module, modified, team, .{ .kept = opts.kept, .round = round, .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed, .last = false, .vectors = opts.vectors }));
         const peval_mod = try scratch.alloc(bool, funcs.len);
         @memcpy(peval_mod, modified);
         const peval_hits = if (runs(.evaluation)) try @import("peval.zig").runModule(allocator, module, peval_mod) else 0;
@@ -189,6 +194,8 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     try Trace.capture(module, "tail-cycle");
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
     // now. What stands for a division comes last, when no pass wants to read the division any more.
+    const settled = try scratch.alloc(bool, module.functions.items.len);
+    @memset(settled, false);
     var copies: @import("short_copies.zig") = .{};
     for (module.functions.items, 0..) |*f, i| {
         _ = pipeline.forget(f, .words);
@@ -206,8 +213,12 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         try called.check(f, "short_copies", written);
         const divides = std.mem.findAny(ssa.Op, f.insts.items(.op), &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul }) != null;
         if (trusted or gathered or written or divides) changes[i] = true;
+        if (opts.vectors and !changes[i] and @import("loop_lanes.zig").candidate(f)) {
+            changes[i] = true;
+            settled[i] = true;
+        }
     }
     const again = std.mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
-    if (pending == null and again) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .layout = opts.hot_cold_layout }));
+    if (pending == null and again) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .settled = settled, .layout = opts.hot_cold_layout, .vectors = opts.vectors }));
     return total;
 }

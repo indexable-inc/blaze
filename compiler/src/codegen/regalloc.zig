@@ -473,8 +473,10 @@ pub fn For(comptime Config: type) type {
                 .arguments => held: {
                     // An instruction on vectors names itself by the constant before its result.
                     const args = func.callArgsOf(i);
-                    const own = x.op == .vector and if (ssa.VectorOp.decode(x.aux)) |v| v.sources() != null else false;
-                    break :held own and for (args, 0..) |arg, k| {
+                    if (x.op != .vector) break :held false;
+                    const op = ssa.VectorOp.decode(x.aux) orelse break :held false;
+                    if (op.scalarInput(0) and args[0] == c) break :held args.len == 2 and Config.canRepeat(op, func.constValueAt(c));
+                    break :held op.sources() != null and for (args, 0..) |arg, k| {
                         if (arg == c and k + 2 != args.len) break false;
                     } else true;
                 },

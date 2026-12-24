@@ -1,4 +1,6 @@
 //! Import-free WebAssembly. Number functions as exports, data and calls reach them. ABI wrappers follow them.
+/// The body writer lowers vector values and their loads and stores to SIMD128.
+pub const VECTOR_VALUES = true;
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;

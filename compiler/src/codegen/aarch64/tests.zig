@@ -305,9 +305,10 @@ test "native byte fill preserves bounds, stride and final induction value" {
         try b.ret(i);
         _ = try module.addFunction(a, try b.finish());
         _ = try @import("../../ir/opt.zig").optimizeFunc(a, &module.functions.items[0]);
+        // Bytes next to each other are written sixteen at a time, others not.
+        try std.testing.expectEqual(stride == 1, std.mem.findScalar(ssa.Op, module.functions.items[0].insts.items(.op), .store128) != null);
         var image = try compileModule(a, &module, .native, .native());
         defer image.deinit(a);
-        try std.testing.expectEqual(stride == 1, std.mem.findScalar(u32, image.words.items, enc.cmpImm(@import("types.zig").SCR1, 8)) != null);
         if (!native_jit.Lazy.supported_host) continue;
         var arena = try native_jit.JitArena.load(a, &image);
         defer arena.deinit();

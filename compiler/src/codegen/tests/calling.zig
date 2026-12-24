@@ -8,6 +8,11 @@ const A = std.mem.Allocator;
 
 pub const host_abi: Target = ssa.convention.host orelse .sysv;
 
+/// As the code generator that `publish` asks can take it.
+pub fn optimize(a: A, module: *ssa.Module) !void {
+    _ = try @import("../../ir/opt.zig").optimizeModuleWithOptions(a, module, .{ .vectors = @import("../executable.zig").host_vectors });
+}
+
 pub fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
     return publishAbi(a, module, host_abi);
 }

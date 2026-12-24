@@ -47,6 +47,11 @@ const Arm = @import("../regalloc.zig").For(struct {
         };
     }
 
+    /// Whether the constant is in the instruction that fills a vector with it.
+    pub fn canRepeat(op: ssa.VectorOp, val: u64) bool {
+        return op.repeated(val) != null;
+    }
+
     /// Instruction count of `emitImm64(rd, val, .native)` so register allocation
     /// keeps expensive 3-4 word constants (e.g. 64-bit magic divisors) hoisted
     /// ahead of 1-word small constants.

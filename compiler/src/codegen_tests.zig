@@ -40,7 +40,7 @@ comptime {
     _ = @import("codegen/tests/instructions.zig");
     _ = @import("codegen/tests/jit_runtime.zig");
     _ = @import("codegen/tests/linux.zig");
-    _ = @import("codegen/tests/loops.zig");
+    _ = @import("codegen/tests/loop_lanes.zig");
     _ = @import("codegen/tests/native_parity.zig");
     _ = @import("codegen/tests/optimizer.zig");
     _ = @import("codegen/tests/parallel.zig");

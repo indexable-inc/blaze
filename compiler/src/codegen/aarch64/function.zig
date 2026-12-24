@@ -84,7 +84,6 @@ const Emitter = struct {
     scalars: []const emit.Scalar,
     vectors: vector_homes.Given,
     cold: []const bool,
-    page_safe: bool,
     dom: ?DomInfo,
     code: *std.ArrayListUnmanaged(u32),
     calls: Calls,
@@ -334,7 +333,7 @@ const Emitter = struct {
             .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
             .encoded => try e.calls.encoded(i),
             .syscall => try e.calls.syscall(i, e.syscall_target),
-            .memchr => try e.calls.memchr(i, e.page_safe),
+            .memchr => try e.calls.memchr(i),
             // The unwinder put it in x0, which nothing before this has written.
             .caught => if (dst.tag != .none) try emitStoreToLoc(e.allocator, e.code, dst, 0),
             .jump, .unwind, .branch, .trap, .ret => try e.emitControl(b_idx, i, asked),
@@ -715,12 +714,15 @@ pub fn compileFunction(
     const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
-    var loops: @import("../../ir/opt.zig").LoweredLoops = .{};
-    defer if (loops.function) |*f| f.deinit(scratch);
-    if (mode == .native) loops = try @import("../../ir/opt.zig").lowerLoops(scratch, source);
-    const looped = if (loops.function) |*f| f else source;
+    var loops = if (mode == .native) try @import("../../ir/opt.zig").lowerLoops(scratch, source) else null;
+    defer if (loops) |*f| f.deinit(scratch);
+    const looped = if (loops) |*f| f else source;
     var homes = try vector_homes.lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
+    if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.late_constants)) if (try vector_homes.constants(scratch, scratch, h, callee_clobbers orelse &.{})) |moved| {
+        h.deinit(scratch);
+        h.* = moved;
+    };
     if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.vector_splits)) if (try vector_homes.split(scratch, scratch, h, callee_clobbers orelse &.{})) |parted| {
         h.deinit(scratch);
         h.* = parted;
@@ -776,7 +778,6 @@ pub fn compileFunction(
         .scalars = scalars,
         .vectors = vectors,
         .cold = cold,
-        .page_safe = loops.page_safe,
         .dom = if (mode.isSfi()) try ssa.computeDominators(scratch, func) else null,
         .code = code,
         .calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = allocation.locs, .landings = &unwind.landings, .landing_allocator = patch_allocator },
