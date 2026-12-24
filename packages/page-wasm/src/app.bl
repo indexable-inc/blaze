@@ -12,6 +12,14 @@ pub extern "C" fn scale() -> f64 { SCALE }
 pub extern "C" fn animated(view: u32, reduced: u32) -> u32 {
     (reduced == 0 || view == 8 || view == 47) as u32
 }
+
+/// Prepare part of a preview when the browser has time to spare.
+/// A first paint can finish the work at any point.
+#[unsafe(no_mangle)]
+pub extern "C" fn prepare(view: u32, w: f64, h: f64) -> u32 {
+    if !(40..47).contains(&view) || h <= 0.0 || w <= 0.0 { return 1; }
+    browser(|s| page_games::prepare(mut s.games, view - 40, w / h) as u32)
+}
 type Frame(len: usize, bytes: [u8; CAP])
 impl core::fmt::Write for Frame {
     fn write_str(mut self, s: &str) -> core::fmt::Result {
@@ -33,7 +41,7 @@ type Browser(
     voyage: page_ocean::Voyage, actors: [u8; 65536],
     frame: Frame, wind: u32, crew: u32, flash: f64, mask: u32,
     query: u32, mobile: page_relations::Mobile, width: f64, height: f64,
-    from: u32, to: u32, closed: [bool; 128], pin: u32, next: bool,
+    city: page_city::Scene,
     sheet: usize, pins: usize, breeze: f64, held: bool, x: f64, y: f64, seconds: f64,
     blades: u32, twist: u32, rotor: page_cad::Motion, diagrams: page_diagrams::State,
     lessons: page_lessons::Lessons, games: page_games::Arcade, play: page::play::Play, mixer: page_mixer::Mixer,
@@ -53,8 +61,7 @@ fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
         s.wind = 18;
         s.crew = 24;
         s.flash = -5.0;
-        s.from = 10;
-        s.to = 48;
+        s.city = page_city::Scene::new();
         s.pins = 4;
         s.breeze = 3.0;
         s.blades = 7;
@@ -84,6 +91,7 @@ pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {
             180..=183 => page_directory::update(mut *out, id, query),
             200..=399 => s.mixer.update(mut *out, id, value, t),
             400..=409 => s.play.control(mut *out, mut s.games, id, n != 0, t),
+            6..=8 => { s.city.control(id, n, t); Ok(()) },
             _ => action(mut *s, id, n),
         };
         s.frame.finish(result)
@@ -104,12 +112,6 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
                 write!(out,r##"<template data-target="[data-ask][data-value='{i}']" data-attr="aria-checked">{}</template>"##, i == s.query)?;
             }
         },
-        6 => if n != 0 && n < 128 { s.closed[n as usize] ^= true; },
-        7 => if n < 50 && n != s.from && n != s.to {
-            if s.next { s.to = n; } else { s.from = n; }
-            s.next = !s.next;
-        },
-        8 => s.closed = [false; 128],
         10 => if s.sheet != 0 { super::again(s.sheet, s.pins); },
         11 => s.breeze = n.min(10) as f64,
         12 => {
@@ -161,15 +163,7 @@ pub extern "C" fn pointer(view: u32, event: u32, u: f64, v: f64, aspect: f64, t:
             }
         }
         if view == 2 { s.mobile.pointer(event, u * s.width, v * s.height); }
-        if view == 4 {
-            if event == 1 { s.pin = pin; }
-            if event == 2 { s.pin = 0; }
-            if event == 0 && s.pin != 0 {
-                let node = page_city::near(u * 960.0, v * 500.0);
-                if s.pin == 1 && node != s.to { s.from = node; }
-                if s.pin == 2 && node != s.from { s.to = node; }
-            }
-        }
+        if view == 4 { s.city.pointer(event, u * 960.0, v * 500.0, pin, t); }
         if view == 8 { s.rotor.pointer(event, u, v, aspect); }
         if view == 47 { page_games::pointer(mut s.games, s.play.game, event, u, v); }
         if (30..=35).contains(&view) {
@@ -227,10 +221,11 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
                     out.write_str("</template>")
                 })
             },
-            4 => page_city::map(mut *out, t, s.from, s.to, &s.closed).and_then(|_| {
-                let count = page_city::trip(s.from, s.to, &s.closed);
+            4 => s.city.map(mut *out, t).and_then(|_| {
+                let count = s.city.trip();
                 out.write_str(r##"<template data-target="#route output">"##)?;
-                if count == u32::MAX { out.write_str("No open route.")?; }
+                if count == u32::MAX { out.write_str("No route connects the pins. Reopen a street or move a pin.")?; }
+                else if count == 1 { out.write_str("1 street.")?; }
                 else { write!(out,"{count} streets.")?; }
                 out.write_str("</template>")
             }),

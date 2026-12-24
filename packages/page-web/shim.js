@@ -22,7 +22,15 @@ const templates = document.createElement('template');
 function patch(source, surface) {
   if (!source) return;
   const offset = source.indexOf('<template ');
-  if (surface && offset !== 0) surface.innerHTML = offset < 0 ? source : source.slice(0,offset);
+  if (surface && offset !== 0) {
+    const active = document.activeElement;
+    const restore = surface.contains(active) && active.matches('[data-control][data-value]');
+    surface.innerHTML = offset < 0 ? source : source.slice(0,offset);
+    if (restore) {
+      const {control,value} = active.dataset;
+      surface.querySelector(`[data-control="${CSS.escape(control)}"][data-value="${CSS.escape(value)}"]`)?.focus({preventScroll:true});
+    }
+  }
   if (offset < 0) return;
   templates.innerHTML = source.slice(offset);
   for (const fragment of templates.content.children) {
@@ -116,6 +124,22 @@ async function start() {
   send(100);
   send(181,0,'');
   requestAnimationFrame(tick);
+
+  // Offer small pieces of idle time to the module. Rendering never waits for this queue.
+  const pending = [...views].filter(([el]) => el.closest('.card'));
+  function prepare(deadline) {
+    const end = clock() + .005;
+    while (pending.length && clock() < end && (!deadline || deadline.timeRemaining() > 2)) {
+      const [el,view] = pending[0];
+      if (w.prepare(view.id,el.clientWidth,el.clientHeight)) pending.shift();
+    }
+    if (pending.length) idle();
+  }
+  function idle() {
+    if ('requestIdleCallback' in window) requestIdleCallback(prepare);
+    else setTimeout(prepare,16);
+  }
+  idle();
 
   // Map DOM sliders, keyboard activation and text fields to the same control events.
   const slider = '[data-min][data-max]';
@@ -242,7 +266,9 @@ async function start() {
       const step = +node.dataset.step * (['ArrowRight','ArrowUp'].includes(e.key)?1:-1);
       adjust(node,+node.getAttribute('aria-valuenow') + step);
     } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
-      e.preventDefault(); node.click();
+      e.preventDefault();
+      if (node instanceof SVGElement) node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+      else node.click();
     }
   });
 }

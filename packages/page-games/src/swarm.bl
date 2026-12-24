@@ -7,7 +7,7 @@ const GAIN: [&str;6] = ["One more barrel","Faster","Moons","Through and through"
 type Foe(x: f64, y: f64, r: f64, hp: i32, speed: f64, flash: f64)
 
 #[derive(Default, Clone, Copy)]
-type Shot(x: f64, y: f64, vx: f64, vy: f64, left: i32, time: f64, last: usize)
+type Shot(x: f64, y: f64, vx: f64, vy: f64, left: i32, time: f64, hits: [u64;9])
 
 #[derive(Default, Clone, Copy)]
 type Gem(x: f64, y: f64, value: u32)
@@ -17,8 +17,8 @@ type Crowd(
     x: f64, y: f64, vx: f64, vy: f64, aim: f64, hp: u32, safe: f64,
     fire: f64, next: f64, xp: u32, level: u32, note: usize, noted: f64,
     barrels: usize, rate: f64, hit: i32, orbit: usize, pierce: i32, pull: f64,
-    foes: [[Foe;32];8], shots: [[Shot;32];2], gems: [[Gem;32];8],
-    shot: usize, gem: usize,
+    foes: [[Foe;26];20], end: usize, shots: [[Shot;32];2], gems: [[Gem;32];8],
+    shot: usize, gem: usize, sparks: Sparks, shake: f64,
 )
 
 impl Crowd {
@@ -28,14 +28,16 @@ impl Crowd {
         if f.demo {
             x = -self.x*0.02;
             y = -self.y*0.02;
-            for i in 0..256 {
-                let foe = self.foes[i/32%8][i%32];
+            for i in 0..self.end {
+                let foe = self.foes[i/26%20][i%26];
                 if foe.hp > 0 {
                     let dx = self.x-foe.x;
                     let dy = self.y-foe.y;
                     let d = (dx*dx+dy*dy).max(0.01);
                     if d < 49.0 { x += dx/d*1.6; y += dy/d*1.6; }
                 }
+            }
+            for i in 0..256 {
                 let g = self.gems[i/32][i%32];
                 if g.value > 0 {
                     let dx = g.x-self.x;
@@ -61,8 +63,8 @@ impl Crowd {
         if self.next >= 0.0 { return; }
         self.next = (0.7-s.t*0.009).max(0.05);
         let mut count = 1+(s.t/14.0) as usize;
-        for i in 0..256 {
-            if self.foes[i/32%8][i%32].hp > 0 { continue; }
+        for i in 0..520 {
+            if self.foes[i/26%20][i%26].hp > 0 { continue; }
             let a = s.random()*TAU;
             let d = norm(f.w,f.h)*0.5+1.0+s.random()*3.0;
             let big = s.t > 20.0 && s.random() < 0.06;
@@ -70,18 +72,25 @@ impl Crowd {
             let hp = (if big { 12 } else { 1 })+(s.t/40.0) as i32;
             let r = if big { 1.05 } else if quick { 0.34 } else { 0.48 };
             let speed = if big { 2.0 } else if quick { 5.2 } else { 3.0+s.random()*0.6 };
-            self.foes[i/32%8][i%32] = Foe(x:self.x+math::cos(a)*d,y:self.y+math::sin(a)*d,r:r,hp:hp,speed:speed,flash:0.0);
+            self.foes[i/26%20][i%26] = Foe(x:self.x+math::cos(a)*d,y:self.y+math::sin(a)*d,r:r,hp:hp,speed:speed,flash:0.0);
+            self.end = self.end.max(i+1);
+            // A new enemy can reuse a slot while an old shot is still in flight.
+            for row in &mut self.shots {
+                for shot in row { shot.hits[i/64] &= !(1_u64 << (i%64)); }
+            }
             count -= 1;
             if count == 0 { break; }
         }
     }
 
     fn hurt(mut self, mut s: Turn, i: usize, hit: i32) {
-        let p = &mut self.foes[i/32%8][i%32];
+        let p = &mut self.foes[i/26%20][i%26];
         p.hp -= hit;
         p.flash = 0.08;
         if p.hp > 0 { return; }
         s.points += 1;
+        let color = if p.r > 0.7 { 7 } else if p.r < 0.4 { 5 } else { 8 };
+        self.sparks.burst(mut s,p.x,p.y,color,if p.r > 0.7 { 14 } else { 5 },false);
         self.gems[self.gem/32%8][self.gem%32] = Gem(x:p.x,y:p.y,value:if p.r > 0.7 { 5 } else { 1 });
         self.gem = (self.gem+1)%256;
     }
@@ -94,8 +103,8 @@ impl Crowd {
         self.noted -= f.dt;
         let mut closest = 13.0;
         let mut hurt = false;
-        for i in 0..256 {
-            let mut p = self.foes[i/32%8][i%32];
+        for i in 0..self.end {
+            let mut p = self.foes[i/26%20][i%26];
             if p.hp <= 0 { continue; }
             let dx = self.x-p.x;
             let dy = self.y-p.y;
@@ -103,8 +112,8 @@ impl Crowd {
             p.x += dx/d*p.speed*f.dt;
             p.y += dy/d*p.speed*f.dt;
             p.flash -= f.dt;
-            for j in 0..256 {
-                let q = self.foes[j/32][j%32];
+            for j in 0..self.end {
+                let q = self.foes[j/26%20][j%26];
                 if i == j || q.hp <= 0 { continue; }
                 let x = p.x-q.x;
                 let y = p.y-q.y;
@@ -118,14 +127,16 @@ impl Crowd {
             if d < p.r+0.5 && self.safe <= 0.0 { hurt = true; }
             if d < closest { closest = d; self.aim = math::atan2(-dy,-dx); }
             if d > 60.0 { p.hp = 0; }
-            self.foes[i/32%8][i%32] = p;
+            self.foes[i/26%20][i%26] = p;
         }
         if hurt {
             self.hp -= 1;
+            self.shake = 1.0;
+            self.sparks.burst(mut s,self.x,self.y,3,16,false);
             self.safe = 1.1;
-            if self.hp == 0 { s.over = 0.001; }
-            for i in 0..256 {
-                let p = &mut self.foes[i/32%8][i%32];
+            if self.hp == 0 { s.over = 0.001; self.sparks.burst(mut s,self.x,self.y,3,60,false); }
+            for i in 0..self.end {
+                let p = &mut self.foes[i/26%20][i%26];
                 let dx = p.x-self.x;
                 let dy = p.y-self.y;
                 let d = norm(dx,dy).max(0.01);
@@ -138,7 +149,7 @@ impl Crowd {
                 let a = self.aim+(k as f64-(self.barrels-1) as f64*0.5)*0.17;
                 let x = math::cos(a);
                 let y = math::sin(a);
-                self.shots[self.shot/32%2][self.shot%32] = Shot(x:self.x+x*0.7,y:self.y+y*0.7,vx:x*24.0,vy:y*24.0,left:self.pierce,time:0.7,last:256);
+                self.shots[self.shot/32%2][self.shot%32] = Shot(x:self.x+x*0.7,y:self.y+y*0.7,vx:x*24.0,vy:y*24.0,left:self.pierce,time:0.7,hits:[0;9]);
                 self.shot = (self.shot+1)%64;
             }
         }
@@ -149,11 +160,13 @@ impl Crowd {
             b.x += b.vx*f.dt;
             b.y += b.vy*f.dt;
             b.time -= f.dt;
-            for i in 0..256 {
-                let p = self.foes[i/32%8][i%32];
-                if p.hp <= 0 || b.last == i || norm(p.x-b.x,p.y-b.y) >= p.r+0.28 { continue; }
+            for i in 0..self.end {
+                let p = self.foes[i/26%20][i%26];
+                if p.hp <= 0 || b.hits[i/64%9] & (1_u64 << (i%64)) != 0 || norm(p.x-b.x,p.y-b.y) >= p.r+0.28 { continue; }
                 self.hurt(mut s,i,hit);
-                b.last = i;
+                self.foes[i/26%20][i%26].x += b.vx*0.012;
+                self.foes[i/26%20][i%26].y += b.vy*0.012;
+                b.hits[i/64%9] |= 1_u64 << (i%64);
                 b.left -= 1;
                 if b.left < 0 { b.time = 0.0; break; }
             }
@@ -163,8 +176,8 @@ impl Crowd {
             let a = s.t*3.2+k as f64/self.orbit as f64*TAU;
             let x = self.x+math::cos(a)*2.7;
             let y = self.y+math::sin(a)*2.7;
-            for i in 0..256 {
-                let p = self.foes[i/32%8][i%32];
+            for i in 0..self.end {
+                let p = self.foes[i/26%20][i%26];
                 if p.hp > 0 && p.flash <= 0.0 && norm(p.x-x,p.y-y) < p.r+0.4 { self.hurt(mut s,i,hit); }
             }
         }
@@ -191,8 +204,8 @@ impl Crowd {
                 4 => self.hit += 1,
                 _ => self.pull += 2.0,
             }
-            for i in 0..256 {
-                let p = self.foes[i/32%8][i%32];
+            for i in 0..self.end {
+                let p = self.foes[i/26%20][i%26];
                 if p.hp > 0 && norm(p.x-self.x,p.y-self.y) < 5.0 { self.hurt(mut s,i,2); }
             }
         }
@@ -208,21 +221,13 @@ impl Crowd {
             self.hit = 1;
             self.rate = 0.34;
             self.pull = 3.0;
-            if f.demo {
-                // Start the preview in the middle of a wave without simulating thirty seconds.
-                s.t = 28.0;
-                for i in 0..26 {
-                    let a = s.random()*TAU;
-                    let d = 5.0+s.random()*11.0;
-                    let quick = i%5 == 0;
-                    self.foes[0][i] = Foe(x:d*math::cos(a), y:d*math::sin(a),
-                        r:if quick { 0.34 } else { 0.48 }, hp:1, speed:if quick { 5.2 } else { 3.3 }, flash:0.0);
-                    self.gems[0][i] = Gem(x:s.random()*22.0-11.0, y:s.random()*16.0-8.0, value:1);
-                }
-                self.gem = 26;
-            }
         }
+        self.sparks.tick(f.dt,false);
+        self.shake *= math::exp(-f.dt*9.0);
         if s.over == 0.0 { self.update(mut s,f); }
+        if f.skip { return Ok(()); }
+        let shake = self.shake*0.4;
+        write!(out,r#"<g transform="translate({:.2} {:.2})">"#,shake*math::sin(s.t*94.0),shake*math::cos(s.t*123.0))?;
         let id = if f.demo { "preview-grid" } else { "grid" };
         write!(out,r##"<defs><pattern id="{id}" x="{:.2}" y="{:.2}" width="3" height="3" patternUnits="userSpaceOnUse"><path d="M1.32 1.5h.36M1.5 1.32v.36" stroke="#d9d3c6" stroke-width=".06"/></pattern></defs><rect x="-80" y="-90" width="160" height="180" fill="url(#{id})"/>"##,-self.x,-self.y)?;
         for i in 0..256 {
@@ -231,7 +236,9 @@ impl Crowd {
                 let r = if g.value > 1 { 0.3 } else { 0.17 };
                 write!(out,r#"<path transform="translate({:.2} {:.2}) scale({r})" fill="{PETROL}" d="M0 -1L1 0 0 1 -1 0Z"/>"#,g.x-self.x,g.y-self.y)?;
             }
-            let p = self.foes[i/32%8][i%32];
+        }
+        for i in 0..self.end {
+            let p = self.foes[i/26%20][i%26];
             if p.hp <= 0 { continue; }
             let x = p.x-self.x;
             let y = p.y-self.y;
@@ -256,13 +263,15 @@ impl Crowd {
         if s.over == 0.0 && (self.safe < 0.0 || math::sin(s.t*40.0) > 0.0) {
             write!(out,r#"<g transform="rotate({:.2})" fill="{ORANGE}"><circle r=".58"/><rect x=".2" y="-.17" width=".68" height=".34"/><circle r=".2" fill="{BONE}"/></g>"#,self.aim*360.0/TAU)?;
         }
+        self.sparks.paint(mut out,self.x,self.y,0.42)?;
+        out.write_str("</g>")?;
         let y = f.h*0.5-1.0;
         let width = 10.0*self.xp as f64/(4+self.level*5) as f64;
         write!(out,r##"<rect x="-5" y="{y:.2}" width="10" height=".22" fill="#15151518"/><rect x="-5" y="{y:.2}" width="{width:.2}" height=".22" fill="{PETROL}"/>"##)?;
         for k in 0..5 {
             dot(mut out,-1.4+k as f64*0.7,y-0.7,0.22,if k < self.hp { ORANGE } else { "#15151518" })?;
         }
-        if self.noted > 0.0 { write!(out,r#"<text y="-5.4" text-anchor="middle" font-size="1.3">{}</text>"#,GAIN[self.note%6])?; }
+        if self.noted > 0.0 { write!(out,r#"<text y="{:.2}" opacity="{:.2}" text-anchor="middle" font-size="1.3">{}</text>"#,-f.h*0.24-(1.8-self.noted)*0.4,(self.noted*2.0).min(1.0),GAIN[self.note%6])?; }
         Ok(())
     }
 }
