@@ -5,18 +5,20 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const T = ty.Term;
 const Alias = @FieldType(ty.Kind, "alias");
+const Def = @import("../../ids.zig").Def;
+const Kind = @import("../../types/query.zig").Coroutine.Kind;
 
-/// `written` still has its regions.
-pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
+/// `written` still has its regions. `hides`: the function makes a value of this kind, and its body runs in there.
+pub fn output(c: anytype, written: T, hides: ?Kind) anyerror!T {
     if (c.ts.flags(written).has_alias) {
         var names: Names(@TypeOf(c)) = .{ .c = c };
         _ = try names.visit(written);
     }
     const result = try fold.erase(c.ts, written);
-    if (!is_async and !c.ts.flags(result).has_alias) return result;
+    if (hides == null and !c.ts.flags(result).has_alias) return result;
     var walk: Reveal(@TypeOf(c)) = .{ .c = c };
     defer walk.cache.deinit(c.a);
-    if (!is_async) return walk.visit(result);
+    const kind = hides orelse return walk.visit(result);
 
     const value = c.ts.get(result);
     if (value != .alias or value.alias.kind != .opaque_) return error.AsyncOutputAlias;
@@ -24,18 +26,24 @@ pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
     if (comptime @hasField(@TypeOf(c.*), "leaving")) if (c.leaving != null) {
         // The bounds of the future have the errors that are asked for.
         const inner = try walk.visit(try fold.erase(c.ts, try @import("../../items/signature.zig").outlined(c.q, c.b.owner)));
-        try @import("coroutine.zig").function(c, a.def, inner);
-        return inner;
+        return @import("coroutine.zig").function(c, a.def, inner, kind);
     };
-    const inner = try walk.visit(try futureOutput(c, result));
-    try @import("coroutine.zig").function(c, a.def, inner);
-    return inner;
+    const inner = try walk.visit(switch (kind) {
+        .future => try futureOutput(c, result),
+        .gen => try bounded(c, result, try @import("../../items/bounds.zig").walkItem(c.q, a.def)),
+        .async_gen, .plain => return error.GapCoroutineKind,
+    });
+    return @import("coroutine.zig").function(c, a.def, inner, kind);
 }
 
 /// Read the public output bound without revealing the concrete future.
 pub fn futureOutput(c: anytype, result: T) anyerror!T {
+    return bounded(c, result, c.q.lang(.future_output) orelse return error.MissingFutureOutput);
+}
+
+/// What the bounds of the opaque type `result` say that its associated type `item` is.
+fn bounded(c: anytype, result: T, item: Def) anyerror!T {
     const a = c.ts.get(result).alias;
-    const item = c.q.lang(.future_output) orelse return error.MissingFutureOutput;
     for (try c.q.itemBounds(a.def)) |bound| {
         const pred = c.ts.get(try fold.substErase(c.ts, bound, a.args));
         if (pred != .is_projection or pred.is_projection.def != item) continue;

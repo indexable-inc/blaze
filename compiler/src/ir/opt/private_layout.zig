@@ -4,6 +4,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const remap = ssa.remap;
 const Tree = @import("loop_tree.zig");
+const Address = @import("address.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const none = ssa.NONE;
@@ -91,15 +92,25 @@ const Storage = struct {
     stride: u32 = 0,
     rank: [32]u32 = undefined,
 
-    fn displacement(s: *const Storage, x: ssa.Inst) ?u32 {
+    /// Where `id` is `slot + row + at`. Whoever writes the address anew leaves `at` to the accesses.
+    const Displacement = struct { row: u32, at: u32 };
+
+    fn displacement(s: *const Storage, f: *const F, id: usize) ?Displacement {
+        const x = f.insts.get(id);
         if (x.op != .add or x.ty != .u64) return null;
-        if (x.lhs == s.slot) return x.rhs;
-        if (x.rhs == s.slot) return x.lhs;
-        return null;
+        const sum = Address.of(f, @intCast(id)) orelse return null;
+        if (sum.scale != 1 or sum.at >= s.size) return null;
+        const row = if (sum.parts[0] == s.slot) sum.parts[1] else if (sum.parts[1] == s.slot) sum.parts[0] else return null;
+        return .{ .row = row, .at = @intCast(sum.at) };
+    }
+
+    /// How far behind the slot or its row an access is.
+    fn within(s: *const Storage, f: *const F, x: *ssa.Inst) u64 {
+        return offset(x).* + @as(u64, if (s.displacement(f, x.lhs)) |d| d.at else 0);
     }
 
     fn address(s: *const Storage, f: *const F, v: u32) bool {
-        return v == s.slot or (v < f.insts.len and s.displacement(f.insts.get(v)) != null);
+        return v == s.slot or (v < f.insts.len and s.displacement(f, v) != null);
     }
 
     fn rowStride(f: *const F, id: u32) ?u32 {
@@ -140,21 +151,19 @@ const Storage = struct {
             for (remap.inputs(&x)) |input| {
                 const id = input orelse continue;
                 if (!s.address(f, id.*)) continue;
-                if (id.* == s.slot) {
-                    if (s.displacement(x)) |delta| {
-                        const stride = rowStride(f, delta) orelse return .{ .instruction = @intCast(i), .reason = .stride };
-                        if (s.stride != 0 and s.stride != stride) return .{ .instruction = @intCast(i), .reason = .stride };
-                        s.stride = stride;
-                        continue;
-                    }
+                if (s.displacement(f, i)) |d| {
+                    const stride = rowStride(f, d.row) orelse return .{ .instruction = @intCast(i), .reason = .stride };
+                    if (s.stride != 0 and s.stride != stride) return .{ .instruction = @intCast(i), .reason = .stride };
+                    s.stride = stride;
+                    continue;
                 }
                 const w = x.op.accessWidth();
                 if (id != &x.lhs or w == 0) return .{ .instruction = @intCast(i), .reason = .address };
                 if (s.width != 0 and s.width != w) return .{ .instruction = @intCast(i), .reason = .access };
                 s.width = w;
-                const off = offset(&x).*;
+                const off = s.within(f, &x);
                 if (off % w != 0 or off > s.size - w) return .{ .instruction = @intCast(i), .reason = .access };
-                if (id.* != s.slot) end = @max(end, off + w);
+                if (id.* != s.slot) end = @max(end, @as(u32, @intCast(off)) + w);
             }
         }
         if (s.stride == 0) s.stride = s.size;
@@ -186,7 +195,8 @@ const Storage = struct {
             for (block.inst_start..block.inst_end) |i| {
                 const x = f.insts.get(i);
                 if (x.op.accessWidth() == 0 or x.op.isStore() or !s.address(f, x.lhs)) continue;
-                const cell = (x.rhs % s.stride) / s.width;
+                var access = x;
+                const cell = (s.within(f, &access) % s.stride) / s.width;
                 if (hot.before(heat[cell])) heat[cell] = hot;
                 if (s.size == s.stride or x.lhs == s.slot or x.lhs < block.inst_start or x.lhs >= block.inst_end) continue;
                 const bit = @as(u32, 1) << @intCast(cell);
@@ -201,8 +211,7 @@ const Storage = struct {
                 }
             }
             for (groups[0..count]) |g| {
-                const delta = s.displacement(f.insts.get(g.row)).?;
-                const index = f.insts.get(delta).lhs;
+                const index = f.insts.get(s.displacement(f, g.row).?.row).lhs;
                 reads.count(g.mask, unitStride(f, hot.header, index));
             }
         }
@@ -252,16 +261,17 @@ const Storage = struct {
         const rows = s.size / s.stride;
         for (0..f.insts.len) |i| {
             var x = f.insts.get(i);
-            if (s.displacement(x)) |delta| {
-                if (rows == 1) continue;
+            if (s.displacement(f, i)) |d| {
+                if (rows == 1 and d.at == 0) continue;
                 // Divide the original byte displacement, preserving wrap in
                 // the index multiply. Its low stride bits are known zero.
-                _ = try plan.binary(.add, s.slot, try plan.immediate(.lsr, delta, @ctz(s.stride / cell_bytes)));
+                _ = try plan.binary(.add, s.slot, if (rows == 1) d.row else try plan.immediate(.lsr, d.row, @ctz(s.stride / cell_bytes)));
             } else {
                 if (x.op.accessWidth() == 0 or !s.address(f, x.lhs)) continue;
                 const off = offset(&x);
-                const field = (off.* % s.stride) / s.width;
-                const at = (s.rank[field] * rows + off.* / s.stride) * cell_bytes;
+                const from: u32 = @intCast(s.within(f, &x));
+                const field = (from % s.stride) / s.width;
+                const at = (s.rank[field] * rows + from / s.stride) * cell_bytes;
                 if (cell_bytes != s.width) {
                     x.op = if (x.op.isStore()) .store8 else .load8;
                 } else if (at == off.*) continue;

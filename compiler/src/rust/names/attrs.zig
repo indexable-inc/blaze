@@ -245,10 +245,35 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                     continue;
                 }
             }
+            if (word == known("link")) {
+                var needs: cfg.Needs = .{};
+                const holds = links(v, @backingInt(attr.args.start), @backingInt(attr.args.end), c.unkeyed.cfg, &needs) catch |err| {
+                    try c.fault(at, cfg.code(err), v.word(start));
+                    return null;
+                };
+                try c.gate(at, &needs);
+                if (!holds) continue;
+            }
         }
         try places.append(temp, at);
     }
     return places.items;
+}
+
+/// Whether the condition in a `#[link(..)]` holds, such as `cfg(not(target_feature = "crt-static"))` in std. Where it does
+/// not, the attribute says nothing.
+fn links(v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Needs) cfg.Error!bool {
+    if (end - start < 2 or v.tokens.tags[start] != .l_paren) return true;
+    var i = start + 1;
+    while (i + 1 < end) : (i += 1) {
+        const condition = v.tokens.tags[i + 1] == .l_paren and std.mem.eql(u8, v.word(i), "cfg");
+        if (condition and !try cfg.eval(v, i + 2, v.mate(i + 1), set, needs)) return false;
+        switch (v.tokens.tags[i + 1]) {
+            .l_paren, .l_bracket, .l_brace, .open_none => i = v.mate(i + 1),
+            else => {},
+        }
+    }
+    return true;
 }
 
 pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict: ?*builtin_attrs.Verdict, last: bool) !?Attrs {
@@ -953,6 +978,8 @@ test "rust.names a procedural macro is imported by name, and a call waits for it
     for ([_]struct { Str, ?Str }{
         .{ "pub use m::{Show, build, wrap}; pub use m::*;", null },
         .{ "#[macro_use] extern crate m;", null },
+        .{ "mod f { pub fn wrap() {} } pub use f::wrap; pub use m::wrap;", null },
+        .{ "use m::derive_show;", "derive_show" },
         .{ "use m::Shown;", "Shown" },
         .{ "use m::Show; #[derive(Show)] struct A;", "Show" },
         .{ "m::build!();", "build: MissingMacroOutput" },

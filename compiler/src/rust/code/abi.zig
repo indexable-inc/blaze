@@ -149,6 +149,9 @@ pub const Options = struct {
     returns: []const Returns = &.{},
     /// Indexed by source argument, before splitting into ABI words.
     frozen_inputs: u32 = 0,
+    /// `&mut T` where T is `Unpin`, or a struct that is nothing but one: nobody else uses these bytes while the function
+    /// runs.
+    exclusive_inputs: u32 = 0,
     /// For a cell, the host slot of each graph local. Argument zero points to the table of addresses.
     slots: []const ?u32 = &.{},
     checks: ?Checks = null,
@@ -170,6 +173,11 @@ pub const Options = struct {
     export_c: ?Target = null,
     /// The system's convention.
     target: ?Target = null,
+
+    /// Whether argument `i`, counted from 1, is in `exclusive_inputs`.
+    pub fn alone(o: *const Options, i: usize) bool {
+        return i <= ssa.MAX_PARAMS and o.exclusive_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
+    }
 
     /// What `sig` follows, null for Rust's own convention.
     pub fn follows(o: *const Options, abi: @import("../ids.zig").Symbol) !?Target {
@@ -438,7 +446,7 @@ pub const Plan = struct {
     } = null,
     output: ssa.IrType,
     convention: convention.Choice = .system,
-    /// Where a C result travels.
+    /// Where a C result travels, and one of Rust code that lies in memory on both sides.
     registers: Registers = .{ .len = 0 },
     params: [limit]ssa.IrType = @splat(.u64),
 
@@ -453,6 +461,20 @@ pub const Plan = struct {
         } };
         const memory = result != 0 and (try values.inMemory(ts, opts.records, output) or foreign != null and try spread(ts, opts.records, output));
         const target = foreign orelse {
+            if (memory) {
+                const info = try values.layoutOf(ts, opts.records, output);
+                // Its bytes in order, whatever its fields are: no two functions name one type and disagree on them.
+                if (info.size != 0 and info.size <= 16 and info.class != .vector) {
+                    plan.registers = .{ .len = @intCast((info.size + 7) / 8) };
+                    plan.result = @intCast(plan.registers.len);
+                    if (plan.result == 2) {
+                        plan.output = .pair64;
+                        plan.params[0] = .ptr;
+                        plan.count = 1;
+                    }
+                    return plan;
+                }
+            }
             plan.indirect = memory;
             if (memory) plan.output = .void;
             if (memory or result == 2) {

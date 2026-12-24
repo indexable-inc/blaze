@@ -52,9 +52,33 @@ const TERRAIN: CodeDigest = code_digest(terrain::generate);
 ```
 
 It covers the function and all that it calls, by meaning: a comment, a new name of a local or a moved file change nothing.
-A call that is not known at compile time is refused with its place, since the digest would leave something out.
 `memo` takes this as the key of a kept answer, so most code never writes it. With it the last use of a script that
 hashes sources is gone, which `blaze-2027` needs because it has no scripts.
+
+[`mono/code_digest.zig`](/compiler/src/rust/mono/code_digest.zig) makes it, over the graphs of the checked bodies with
+the arguments of the instance. The functions are numbered as they are reached, so functions that call each other need no
+rule of their own. A constant counts by its value, a type by what it holds. A function that asks for its own digest gets
+one too.
+
+**A pointer or an object is no gap by itself.** Every function whose address is taken and every table that is made is in
+the digest, so what a pointer calls is in it as well, whichever it is. Only when one can come from elsewhere is the call
+refused with its place: from an argument, a mutable static, a number, a foreign function. Refusing every such call would
+refuse all that formats a number.
+
+**It is one number on every target.** The graph is read before anything of the target is put into it. Another number
+means other code: a `cfg` chose another body, or a constant such as `usize::MAX / size_of::<T>()` has another value.
+
+What it does not cover:
+
+- What happens after a panic, and what a panic prints.
+- The allocator, and the system behind the functions that the standard library calls. Their names count. A foreign
+  function that another package calls is refused, since its code is in no graph.
+- What a mutable static holds when the function runs, and which of the functions a pointer was set to.
+- A function in memory that a union or a cast of the memory around it made. `transmute` of a number is seen.
+- The version of the compiler. It is left out on purpose: a new compiler that reads the same source as the same code
+  gives the same digest, so a cache lives through an update. One that has another graph for it gives another digest,
+  which costs a calculation and no wrong answer. A compiler that generated wrong code before has the same digest, so
+  who keeps answers over a fix of such a fault clears them.
 
 ## Libraries of the system
 
@@ -92,9 +116,24 @@ In the end `packages/audio` speaks to the kernel and to PipeWire itself, and nee
 
 ## What a test may write
 
-A test gets folders of its own for everything that is not source: `TMPDIR`, `HOME`, the cache folders and Cargo's
-`CARGO_TARGET_TMPDIR`. They are empty at the start and gone after it, so a cache works in a test and no test sees what
-another one left. The source is read only during a test, or the second run would be about other code than the first.
+A test gets folders of its own for everything that is not source: `TMPDIR`, `HOME` and the four XDG folders for a cache,
+data, settings and state. They are empty at the start and gone after it, so a cache works in a test, no test sees what
+another run left, and none can touch the real ones. On macOS `NSHomeDirectory` and `~` lead to the same home. What macOS
+answers for `NSTemporaryDirectory` goes by no variable: it stays the machine's, and a test may not write there.
 
-A refused write names the path, the test and the grant that would allow it. A package whose tests must write elsewhere says so once in its
-manifest, not on each command line.
+`CARGO_TARGET_TMPDIR` is one more, for a test in a file of its own. Cargo gives it to `env!`, which is answered as the test
+is compiled. So this folder cannot have a new place in each run: it is `target/blaze/tmp/NAME` in the package. It is
+emptied before the run and removed after it.
+
+The tests of a Rust package may write in their package, as with Cargo. The tests of a `blaze-2027` package only read it:
+otherwise the second run is about other code than the first.
+
+A refused write names the path, the test and what would allow it. A package whose tests must write elsewhere in the workspace says
+so once in its manifest, not on each command line:
+
+    [package.metadata.blaze]
+    test-writes = ["target/fixtures"]
+
+In `package.bl` it is `test_writes: ["target/fixtures"]`. The names are checked like those of `build-reads`, and what they
+name is there already. None may be, hold or lie in what a later build goes by: a manifest, a build script, a package's
+source, or what a build made. Otherwise one run of the tests decides what the next build does.

@@ -145,6 +145,7 @@ comptime {
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
+    _ = @import("project/test_folders.zig");
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("project/weak.zig");
@@ -169,6 +170,7 @@ comptime {
     _ = @import("rust/code/float_calls.zig");
     _ = @import("rust/code/floats.zig");
     _ = @import("rust/code/frame.zig");
+    _ = @import("rust/code/handover_test.zig");
     _ = @import("rust/code/intrinsics_test.zig");
     _ = @import("rust/code/large_oracle.zig");
     _ = @import("rust/code/location_test.zig");
@@ -189,6 +191,7 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
+    _ = @import("rust/flow/check/promises.zig");
     _ = @import("rust/flow/contracts.zig");
     _ = @import("rust/flow/drops/failure.zig");
     _ = @import("rust/flow/order.zig");
@@ -244,6 +247,7 @@ comptime {
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/live_source.zig");
     _ = @import("rust/map.zig");
+    _ = @import("rust/mono/effects/chosen.zig");
     _ = @import("rust/mono/effects/symbols.zig");
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
@@ -305,6 +309,7 @@ comptime {
     _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
+    _ = @import("rust/package/test_writes.zig");
     _ = @import("rust/package/toml.zig");
     _ = @import("rust/package/units.zig");
     _ = @import("rust/package/vendor.zig");
@@ -345,6 +350,7 @@ comptime {
     _ = @import("rust/tests/body/pattern.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
+    _ = @import("rust/tests/code_digest.zig");
     _ = @import("rust/tests/code_facts.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
@@ -363,6 +369,7 @@ comptime {
     _ = @import("rust/tests/flow/unions.zig");
     _ = @import("rust/tests/fusion.zig");
     _ = @import("rust/tests/given.zig");
+    _ = @import("rust/tests/handover.zig");
     _ = @import("rust/tests/host/package.zig");
     _ = @import("rust/tests/host/source.zig");
     _ = @import("rust/tests/host/without.zig");
@@ -373,6 +380,7 @@ comptime {
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/linear_library.zig");
     _ = @import("rust/tests/linux.zig");
+    _ = @import("rust/tests/loops.zig");
     _ = @import("rust/tests/module.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/assembly.zig");
@@ -383,9 +391,9 @@ comptime {
     _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
-    _ = @import("rust/tests/mono/slice_iteration.zig");
     _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/mono/walk.zig");
     _ = @import("rust/tests/native_edits.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/ownership.zig");

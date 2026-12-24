@@ -3,12 +3,7 @@
 //!
 //! ```
 //! use blaze_memo::{AskError, Handle, Question, Store};
-//! use blaze_reflect::{CodeDigest, FnInfo, ReflectFn};
 //! #[derive(Clone, Copy, Debug, Eq, PartialEq)] struct Read;
-//! impl ReflectFn for Read {
-//!     const INFO: FnInfo = FnInfo { name: "read", params: &[], return_ty: "Answer",
-//!         is_pure: true, code_digest: CodeDigest::from_bytes([1; 32]) };
-//! }
 //! impl Question<u32, u32> for Read {
 //!     fn compute(self, h: &mut Handle<'_, u32, u32, Self>, k: u32) -> Result<u32, AskError<u32, Self>>
 //!     { Ok(h.input(k)?.unwrap_or(0)) }
@@ -19,7 +14,8 @@
 //! s.set_input(1, 7).unwrap(); assert_eq!(s.ask(Read, 1), Ok(7)); s.free();
 //! ```
 //!
-//! The sample digest stands for the code identity supplied by ReflectFn.
+//! An answer is kept with the digest of the code that made it, so other code never
+//! gets it. The digest comes from the compiler: see `blaze_reflect::code_digest`.
 //! Use MemoGraph when dependencies are runtime definitions, traversal must be
 //! iterative, or answers must be borrowed.
 //!
@@ -40,7 +36,7 @@ use blaze_hash::cap::{Entry, Map};
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec, replace_linear};
 
 use blaze_digest::{BLAKE3_LEN, Blake3};
-use blaze_reflect::{CodeDigest, ReflectFn};
+use blaze_reflect::{CodeDigest, code_digest};
 
 /// The empty effect row excludes computations with observable side effects.
 pub type PureCompute<In, Out> = pure fn(&In) -> Out;
@@ -83,7 +79,17 @@ pub const QUERY_KEY_DOMAIN: &str = "blaze_memo::query_key::v1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QueryKey([u8; BLAKE3_LEN]);
 
+// All that a query does, so that one digest has it.
+fn answer<F: PureQuery<In, Out>, In, Out>(input: &In) -> (Out, &[QueryKey]) {
+    (F::compute(input), F::reads(input))
+}
+
 impl QueryKey {
+    /// Has the digest of the code of `F` in it, so other code never finds this answer.
+    pub fn of<F: PureQuery<In, Out>, In: Hash, Out>(input: &In) -> Self {
+        Self::derive(code_digest(answer::<F, In, Out>), fingerprint(input))
+    }
+
     pub fn derive(code: CodeDigest, input: Fingerprint) -> Self {
         let mut hash = Blake3::new_derive_key(QUERY_KEY_DOMAIN);
         hash.update(code.as_bytes()).update(input.as_bytes());
@@ -233,9 +239,10 @@ impl<'a, V> DropWith<Alloc<'a>> for ArenaQueryStore<V> {
     }
 }
 
-/// Bind the descriptor and pure function together once per query type.
-pub trait PureQuery<In, Out>: ReflectFn {
-    const COMPUTE: PureCompute<In, Out>;
+/// One computation whose answers are kept.
+pub trait PureQuery<In, Out> {
+    /// Refused where it is used if it, or what it calls, has an effect.
+    fn compute(input: &In) -> Out;
 
     /// Composite queries expose the child keys collected while assembling
     /// their input. Leaf queries have no dependencies.
@@ -260,14 +267,14 @@ where
     Out: Clone,
     S: QueryStore<QueryRecord<In, Out>> + ?Sized,
 {
-    let () = const { assert!(F::INFO.is_pure, "query requires a pure function") };
-    let key = QueryKey::derive(F::INFO.code_digest, fingerprint(input));
+    let compute: PureCompute<In, Out> = F::compute;
+    let key = QueryKey::of::<F, In, Out>(input);
     // A completed put must always have room for its edge in the caller.
     caller.keys.try_reserve(1)?;
     let value = match store.get(key).filter(|record| record.input == *input) {
         Some(record) => record.output.clone(),
         None => {
-            let value = (F::COMPUTE)(input);
+            let value = compute(input);
             caller.recomputations = caller.recomputations.saturating_add(1);
             let record = QueryRecord { input: input.clone(), output: value.clone() };
             store.put(key, record, F::reads(input))?;
@@ -795,10 +802,9 @@ impl<K: Eq + Hash, V> MemoGraph<K, V> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArenaQueryStore, EvalState, Memo, MemoCell, MemoError, MemoGraph, PureCompute, PureQuery,
+        ArenaQueryStore, EvalState, Memo, MemoCell, MemoError, MemoGraph, PureQuery,
         QueryKey, QueryRecord, QueryStore, ReadRecorder, Revision, eval_pure_query, fingerprint,
     };
-    use blaze_reflect::{CodeDigest, FnInfo, FnParamInfo, ReflectFn};
     use blaze_own::DropWith;
     use core::hash::{Hash, Hasher};
 
@@ -809,25 +815,10 @@ mod tests {
     struct Original;
     struct Revised;
 
-    impl ReflectFn for Original {
-        const INFO: FnInfo = FnInfo {
-            name: "parity",
-            params: &[FnParamInfo { name: "value", ty_name: "&i64" }],
-            return_ty: "i64",
-            is_pure: true,
-            code_digest: CodeDigest::from_bytes([1; 32]),
-        };
-    }
-
     impl PureQuery<i64, i64> for Original {
-        const COMPUTE: PureCompute<i64, i64> = parity;
-    }
-
-    impl ReflectFn for Revised {
-        const INFO: FnInfo = FnInfo {
-            code_digest: CodeDigest::from_bytes([2; 32]),
-            ..Original::INFO
-        };
+        fn compute(input: &i64) -> i64 {
+            parity(input)
+        }
     }
 
     pure fn revised_parity(value: &i64) -> i64 {
@@ -835,7 +826,9 @@ mod tests {
     }
 
     impl PureQuery<i64, i64> for Revised {
-        const COMPUTE: PureCompute<i64, i64> = revised_parity;
+        fn compute(input: &i64) -> i64 {
+            revised_parity(input)
+        }
     }
 
     #[test]
@@ -846,11 +839,11 @@ mod tests {
             let mut store = ArenaQueryStore::<QueryRecord<i64, i64>>::new();
             let mut reads = ReadRecorder::new();
             let input = -3_i64;
-            let old = QueryKey::derive(Original::INFO.code_digest, fingerprint(&input));
-            let new = QueryKey::derive(Revised::INFO.code_digest, fingerprint(&input));
+            let old = QueryKey::of::<Original, _, _>(&input);
+            let new = QueryKey::of::<Revised, _, _>(&input);
             assert_ne!(old, new);
             assert_eq!(old, QueryKey::from_bytes(*old.as_bytes()));
-            assert_ne!(old, QueryKey::derive(Original::INFO.code_digest, fingerprint(&3_i64)));
+            assert_ne!(old, QueryKey::of::<Original, _, _>(&3_i64));
             assert_eq!(eval_pure_query::<Original, _, _, _>(&mut store, &mut reads, &input), Ok(-1));
             assert_eq!(eval_pure_query::<Original, _, _, _>(&mut store, &mut reads, &input), Ok(-1));
             assert_eq!(reads.recomputations(), 1);
@@ -877,21 +870,14 @@ mod tests {
 
     struct Parent;
 
-    impl ReflectFn for Parent {
-        const INFO: FnInfo = FnInfo {
-            name: "double",
-            params: &[FnParamInfo { name: "input", ty_name: "&ParentInput" }],
-            code_digest: CodeDigest::from_bytes([3; 32]),
-            ..Original::INFO
-        };
-    }
-
     pure fn double(input: &ParentInput) -> i64 {
         input.child.wrapping_mul(2)
     }
 
     impl PureQuery<ParentInput, i64> for Parent {
-        const COMPUTE: PureCompute<ParentInput, i64> = double;
+        fn compute(input: &ParentInput) -> i64 {
+            double(input)
+        }
 
         fn reads<'input>(input: &'input ParentInput) -> &'input [QueryKey] {
             &input.keys
@@ -910,10 +896,10 @@ mod tests {
             let child = eval_pure_query::<Original, _, _, _>(
                 &mut child_store, &mut children, &3_i64,
             ).expect("child query");
-            let child_key = QueryKey::derive(Original::INFO.code_digest, fingerprint(&3_i64));
+            let child_key = QueryKey::of::<Original, _, _>(&3_i64);
             let keys = children.as_slice().try_into().expect("one child");
             let input = ParentInput { child, keys };
-            let parent = QueryKey::derive(Parent::INFO.code_digest, fingerprint(&input));
+            let parent = QueryKey::of::<Parent, _, _>(&input);
             assert_eq!(eval_pure_query::<Parent, _, _, _>(&mut store, &mut caller, &input), Ok(2));
             assert_eq!(children.len(), 1);
             children.clear();
@@ -1006,17 +992,10 @@ mod tests {
 
     struct KeyParity;
 
-    impl ReflectFn for KeyParity {
-        const INFO: FnInfo = FnInfo {
-            name: "key_parity",
-            params: &[FnParamInfo { name: "key", ty_name: "&Key" }],
-            code_digest: CodeDigest::from_bytes([4; 32]),
-            ..Original::INFO
-        };
-    }
-
     impl PureQuery<Key, i64> for KeyParity {
-        const COMPUTE: PureCompute<Key, i64> = key_parity;
+        fn compute(input: &Key) -> i64 {
+            key_parity(input)
+        }
     }
 
     #[test]
@@ -1027,7 +1006,7 @@ mod tests {
             let mut store = ArenaQueryStore::<QueryRecord<Key, i64>>::new();
             let mut reads = ReadRecorder::new();
             assert_eq!(fingerprint(&Key(1)), fingerprint(&Key(2)));
-            let key = QueryKey::derive(KeyParity::INFO.code_digest, fingerprint(&Key(1)));
+            let key = QueryKey::of::<KeyParity, _, _>(&Key(1));
             for (input, expected) in [(1, 1), (2, 0), (1, 1), (1, 1)] {
                 let result =
                     eval_pure_query::<KeyParity, _, _, _>(&mut store, &mut reads, &Key(input));

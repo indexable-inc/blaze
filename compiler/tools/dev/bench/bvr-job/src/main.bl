@@ -1,0 +1,78 @@
+//! One workload of the suite bench/bvr of Blood: `NAME TURNS [FILE]` makes its data, runs it TURNS times and prints the sum
+//! of the checksums, which are the ones of Blood's sums.tsv. Where the suite writes an algorithm out, so do we. Where it
+//! calls its library, we call ours.
+type Failure = Box<dyn std::error::Error>;
+
+mod codec;
+mod collections;
+mod compute;
+mod data;
+mod language;
+mod lines;
+mod syntax;
+mod values;
+
+use std::hint::black_box;
+
+fn main() -> Result<(), Failure> {
+    let usage = "usage: bvr NAME TURNS [FILE]";
+    let mut args = std::env::args().skip(1);
+    let name = args.next().ok_or(usage)?;
+    let turns: u64 = args.next().ok_or(usage)?.parse()?;
+    let sum = match name.as_str() {
+        "vec_sum_i64" => times(turns, data::words(4_000_000), &|words| values::sum(words)),
+        "bytes_eq" => times(turns, (data::bytes(8 << 20), data::bytes(8 << 20)), &|(a, b)| values::equal(a, b)),
+        "str_split_lines" => times(turns, data::text(4 << 20), &|text| values::line_lengths(text)),
+        "u64_to_str" => times(turns, data::words(4_000_000), &|words| values::write_all(words)),
+        "str_to_u64" => times(turns, data::decimals(200_000), &|texts| values::parse_all(texts)),
+        "hex_encode" => times(turns, data::bytes(2 << 20), &|bytes| values::to_hex(bytes)),
+        "hex_decode" => times(turns, values::hex_text(&data::bytes(2 << 20)), &|text| values::from_hex(text)),
+        "json_parse" => times(turns, data::json(20_000), &|text| values::json(text)),
+        "blake3_16mb" => times(turns, data::bytes(16 << 20), &|bytes| values::blake3(bytes)),
+        "sha256_16mb" => times(turns, data::bytes(16 << 20), &|bytes| values::sha256(bytes)),
+        "bitset_and" => times(turns, (data::bits(10_000_000, 0), data::bits(10_000_000, 999)), &|(a, b)| values::common_bits(a, b)),
+        "arena_alloc_20k" => times(turns, 20_000, &|n| collections::nodes(*n)),
+        "interner_100k" => times(turns, data::keys(100_000), &|keys| collections::intern(keys)),
+        "map_u64_lookup" => times(turns, collections::squares(200_000), &|map| collections::look_up(map, 200_000)),
+        "map_str_insert" => times(turns, data::keys(100_000), &|keys| collections::insert_texts(keys)),
+        "str_push" => times(turns, 1_000_000, &|n| collections::push_text(*n)),
+        "map_count_words" => times(turns, 2_000_000, &|n| collections::count_words(*n)),
+        "vec_sort_str" => times(turns, 51_200, &|n| collections::sort_texts(*n)),
+        "str_join" => times(turns, 200_000, &|n| collections::join(*n)),
+        "vec_sort_u64" => times(turns, 262_144, &|n| collections::sort_numbers(*n)),
+        "bytes_push" => times(turns, 4_000_000, &|n| collections::push_bytes(*n)),
+        "map_insert_u64" => times(turns, 4_194_304, &|n| collections::insert_numbers(*n)),
+        "vec_index_write" => times(turns, 4_000_000, &|n| collections::write_by_index(*n)),
+        "vec_push_pop" => times(turns, 4_000_000, &|n| collections::push_pop(*n)),
+        "vec_push" => times(turns, 4_000_000, &|n| collections::push(*n)),
+        "diff_10k" => times(turns, data::two_texts(10_000), &|(old, new)| lines::diff(old, new)),
+        "heapsort" => times(turns, 1 << 20, &|n| compute::heapsort(*n, 2)),
+        "nbody" => times(turns, 2_000_000, &|steps| compute::nbody(*steps)),
+        "particles" => times(turns, 4096, &|n| compute::particles(*n, 20_000, 1)),
+        "hashmap" => times(turns, 262_144, &|n| compute::hashmap(*n, 3)),
+        "ast_enum_fold" => times(turns, syntax::Forest::grow(1000, 100), &|forest| forest.fold(4)),
+        "closure_hof_chain" => times(turns, data::chain(500_000), &|words| language::chain(words)),
+        "fails_propagate" => times(turns, 200_000, &|n| language::failures(*n, 8)),
+        "service_dispatch" => times(turns, 2_000_000, &|n| language::scores(*n)),
+        "alloc_churn_mixed" => times(turns, 200_000, &|n| language::churn(*n)),
+        "nested_map_vec_mut" => times(turns, data::symbols(2000), &|keys| language::group(keys, 200_000)),
+        "bytes_find_any" => times(turns, data::source(8 << 20), &|text| codec::find_words(text)),
+        "utf8_validate_16mb" => times(turns, data::utf8(16 << 20), &|text| codec::check_utf8(text)),
+        "f64_parse_and_fmt" => times(turns, data::floats(100_000), &|numbers| codec::floats_there_and_back(numbers)),
+        "wire_varint_codec" => times(turns, data::Batch::make(250_000), &|batch| codec::wire(batch)),
+        "zstd_decompress" => times(turns, std::fs::read(args.next().ok_or(usage)?)?, &|frame| codec::unpack(frame, (4 << 20) + 1024)),
+        _ => return Err(format!("no workload is called {name}").into()),
+    };
+    println!("{sum}");
+    Ok(())
+}
+
+/// Through a pointer to the function: a row that is known here is computed once for all turns.
+fn times<T>(turns: u64, move data: T, row: &dyn Fn(&T) -> u64) -> u64 {
+    let mut sum = 0u64;
+    for _ in 0..turns {
+        let data = black_box(&data);
+        sum = sum.wrapping_add(row(data));
+    }
+    sum
+}

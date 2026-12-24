@@ -426,7 +426,8 @@ pub(crate) struct RawSoa<C: Columns> {
 impl<C: Columns> RawSoa<C> {
     #[inline]
     pub(crate) const fn new() -> Self {
-        Self { slab: SoaSlab::new(C::FIELDS), _owns: PhantomData }
+        // The columns are known when the program is built, so nothing is computed here, and nothing can panic.
+        Self { slab: const { SoaSlab::new(C::FIELDS) }, _owns: PhantomData }
     }
 
     #[inline(always)]

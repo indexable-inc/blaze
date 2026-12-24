@@ -11,9 +11,14 @@ const Interp = @This();
 pub const Limits = struct { fuel: u32 = 16_384, depth: u32 = 8 };
 const memory_bytes = 4096;
 const object_bytes = 1024;
+/// The smallest page of any target.
+const smallest_page = ssa.smallest_page;
 
 /// Unknown: the program does what this does not model, or ran out of fuel. Trap: the program stops there.
-pub const Error = error{ Unknown, Trap, OutOfMemory };
+/// FalseClaim: a copy says of its value what is not so, and `lie` says which. Whoever relied on it made wrong code.
+pub const Error = error{ Unknown, Trap, FalseClaim, OutOfMemory };
+/// `copy` of the function `in` says `known` of a value that is `word`.
+pub const Lie = struct { in: []const u8, copy: ssa.ValueId, of: ssa.ValueId, known: ssa.Known, word: u64 };
 
 /// A pointer keeps its object, so an access outside of it is found. The pointer itself may leave it and come back.
 pub const Value = union(enum) {
@@ -37,6 +42,7 @@ depth: u32,
 sp: u16 = 0,
 /// The operation that ended the run early.
 stopped: ?ssa.Op = null,
+lie: ?Lie = null,
 mem: [memory_bytes]u8 = @splat(0),
 /// The bytes of `Module.globals` from the first that a program may name. Unknown without them.
 globals: ?Value.Slot = null,
@@ -44,6 +50,17 @@ globals: ?Value.Slot = null,
 written: std.StaticBitSet(memory_bytes) = .empty,
 /// Pointers stored at aligned offsets of `mem`.
 pointers: [memory_bytes / 8]Value = @splat(.unknown),
+/// Where `mem` lies in its page, a multiple of 64. Without it a program learns nothing of the bits of an address.
+place: ?u64 = null,
+watch: ?*Watch = null,
+
+/// Is told what a run does, for a test that compares it with what was claimed of the function.
+pub const Watch = struct {
+    /// Control came to `block`, and its phis have their values.
+    came: *const fn (w: *Watch, f: *const Function, values: []const Value, block: ssa.BlockId, from: ssa.BlockId) void,
+    /// The instruction has run. A store has no value.
+    did: *const fn (w: *Watch, f: *const Function, values: []const Value, inst: ssa.ValueId) void,
+};
 
 pub fn init(a: std.mem.Allocator, module: *const ssa.Module, limits: Limits) Interp {
     return .{ .module = module, .a = a, .fuel = limits.fuel, .depth = limits.depth };
@@ -162,22 +179,38 @@ pub fn offset(m: *const Interp, base: Value, index: Value, scale: u32) Error!Val
     }
 }
 
-/// The operations on vectors that random programs have.
-fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
+/// A vector operation on what the interpreter follows. What it does is in meaning.zig.
+fn packet(aux: u32, l: Value, r: Value) Error!Value {
+    const op = ssa.VectorOp.decode(aux) orelse return error.Unknown;
     switch (op) {
         .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
-        .vsplat64 => return .{ .packet = @splat(try l.bits()) },
+        .vsplat64, .splat => return .{ .packet = meaning.packet(aux, @splat(try l.bits()), .{ 0, 0 }).? },
+        .shrn => return .{ .word = (meaning.packet(aux, if (l == .packet) l.packet else return error.Unknown, .{ try r.bits(), 0 }) orelse return error.Unknown)[0] },
         else => if (l != .packet or r != .packet) return error.Unknown,
     }
-    const a = l.packet;
-    const b = r.packet;
-    return switch (op) {
-        .vword0 => .{ .word = a[0] },
-        .vword1 => .{ .word = a[1] },
-        .vxor128 => .{ .packet = .{ a[0] ^ b[0], a[1] ^ b[1] } },
-        .vadd_u8x16 => .{ .packet = @bitCast(@as(@Vector(16, u8), @bitCast(a)) +% @as(@Vector(16, u8), @bitCast(b))) },
-        else => error.Unknown,
-    };
+    const both = meaning.packet(aux, l.packet, r.packet) orelse return error.Unknown;
+    return if (op.vectorResult()) .{ .packet = both } else .{ .word = both[0] };
+}
+
+/// The bytes that the program may not read are other ones each time.
+fn peek(m: *const Interp, ptr: Value, off: u32) Error!Value {
+    // Constants may be read, so there it is a load.
+    if (ptr == .rodata) return m.load(ptr, off, 16);
+    if (ptr != .slot) return error.Unknown;
+    const object = ptr.slot;
+    const place = m.place orelse return error.Unknown;
+    const low = (place +% object.base +% object.off) % smallest_page;
+    // The offset may lie before the object, as far as the page goes.
+    const ahead = 0 -% object.off;
+    const shares = if (object.off < object.size) true else ahead <= smallest_page and object.size != 0 and low + ahead < smallest_page;
+    if (!shares or low + off + 16 > smallest_page) return error.FalseClaim;
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, @as(u128, m.fuel + 1) *% 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835, .little);
+    for (&bytes, 0..) |*byte, k| {
+        const at = object.off +% off +% k;
+        if (at < object.size and m.written.isSet(@intCast(object.base + at))) byte.* = m.mem[@intCast(object.base + at)];
+    }
+    return .{ .packet = @bitCast(bytes) };
 }
 
 fn find(m: *const Interp, ptr: Value, needle: Value, len: Value) Error!Value {
@@ -197,6 +230,10 @@ pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) 
         words = .{ l.word, r.word };
     } else if (op == .add) {
         return if (r == .word) m.offset(l, r, 1) else m.offset(r, l, 1);
+    } else if (op == .bit_and and l == .slot and r == .word and m.place != null and (r.word < smallest_page or ~r.word < smallest_page)) {
+        const low = (m.place.? +% l.slot.base +% l.slot.off) % smallest_page;
+        if (r.word < smallest_page) return .{ .word = low & r.word };
+        return .{ .slot = .{ .base = l.slot.base, .size = l.slot.size, .off = l.slot.off -% (low & ~r.word) } };
     } else {
         // Two pointers into one object differ by their offsets, wherever it is.
         if (op != .sub and op != .cmp_eq and op != .cmp_ne and op != .cmp_ult and op != .cmp_ule) return error.Unknown;
@@ -272,6 +309,7 @@ const Frame = struct {
     fn body(c: *const Frame, block: ssa.BlockId, from: ssa.BlockId) Error!Inst {
         const b = c.f.blocks.items[block];
         var i = try c.phis(b.inst_start + 1, from);
+        if (c.m.watch) |w| w.came(w, c.f, c.vals, block, from);
         while (i < b.inst_end - 1) : (i += 1) {
             if (c.m.fuel == 0) return error.Unknown;
             c.m.fuel -= 1;
@@ -279,6 +317,7 @@ const Frame = struct {
                 c.m.stopped = c.f.insts.items(.op)[i];
             };
             c.vals[i] = try c.inst(i);
+            if (c.m.watch) |w| w.did(w, c.f, c.vals, i);
         }
         if (c.m.fuel == 0) return error.Unknown;
         c.m.fuel -= 1;
@@ -310,13 +349,18 @@ const Frame = struct {
             .const_u64 => return .{ .word = x.constVal() },
             .str_ptr => return .{ .rodata = x.lhs },
             .copy => {
-                // One that says what is not so was moved to where it does not hold.
+                // It was moved to where that does not hold, or got a value that it was not said of.
                 if (ssa.Known.decode(x)) |k| if (v[x.lhs] == .word) {
                     const w = v[x.lhs].word;
-                    if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) return error.Unknown;
+                    if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) {
+                        m.lie = .{ .in = c.f.name, .copy = i, .of = x.lhs, .known = k, .word = w };
+                        return error.FalseClaim;
+                    }
                 };
                 return v[x.lhs];
             },
+            // Nothing here has an address outside of the program, but a program may name one and not use it.
+            .extern_addr => return .unknown,
             .param => return if (x.aux < c.params.len) c.params[x.aux] else error.Unknown,
             .stack_alloc => {
                 if (x.aux != NONE) return error.Unknown;
@@ -326,13 +370,14 @@ const Frame = struct {
                 return v[i];
             },
             .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
-            .v128 => return packet(ssa.VectorOp.decode(x.aux) orelse return error.Unknown, v[x.lhs], v[x.rhs]),
+            .v128 => return packet(x.aux, v[x.lhs], v[x.rhs]),
             .load8, .load16, .load32, .load64, .load128 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
             .store8, .store16, .store32, .store64, .store128 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
             .global_addr => return m.global(x.lhs),
             .atomic_fence => {},
             .atomic_load => return m.ordered(x, v[x.lhs], .unknown),
             .atomic_store, .atomic_rmw_add, .atomic_rmw_xchg => return m.ordered(x, v[x.lhs], v[x.rhs]),
+            .peek128 => return m.peek(v[x.lhs], x.rhs),
             .memchr => return m.find(v[x.lhs], v[x.rhs], v[x.aux]),
             .select => return if (try v[x.lhs].bits() != 0) v[x.rhs] else v[x.aux],
             .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return unary(x.op, tys[x.lhs], x.ty, v[x.lhs]),
@@ -348,3 +393,24 @@ const Frame = struct {
         return .unknown;
     }
 };
+
+test "a copy that says what is not so stops the run and is named" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const module: ssa.Module = .{};
+    for ([_]ssa.Known{ .{ .nonzero = true }, .{ .below = 8 } }, [_]u64{ 0, 8 }) |known, word| {
+        var b = try ssa.SsaBuilder.init(a, "claim", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.know(try b.param(0), known));
+        const f = try b.finish();
+        var good = init(a, &module, .{});
+        try t.expectEqual(3, try (try good.run(&f, &.{.{ .word = 3 }})).bits());
+        var m = init(a, &module, .{});
+        try t.expectError(error.FalseClaim, m.run(&f, &.{.{ .word = word }}));
+        try t.expectEqual(known, m.lie.?.known);
+        try t.expectEqual(word, m.lie.?.word);
+        try t.expectEqualStrings("claim", m.lie.?.in);
+    }
+}

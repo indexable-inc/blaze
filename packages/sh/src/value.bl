@@ -1368,7 +1368,7 @@ impl<'a> Value<'a> {
 
     fn encode_data(&self, alloc: Alloc<'a>) -> Result<blaze_data::Value<Alloc<'a>>, fmt::Error> {
         // The data format owns map keys and payloads in its allocator-parameterized containers.
-        use blaze_data::{ArrayBuilder, ToValue};
+        use blaze_data::ArrayBuilder;
         use blaze_own::{String as DataString, Vec as DataVec};
 
         Ok(match self {
@@ -1376,8 +1376,8 @@ impl<'a> Value<'a> {
             Value::Bool(b) => blaze_data::Value::Bool(*b),
             Value::Int(n) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Float(f) => blaze_data::Value::Float(*f),
-            Value::String(s) => s.as_ref().to_value(alloc),
-            Value::Path { path, .. } => path.as_ref().to_value(alloc),
+            Value::String(s) => blaze_data::Value::from_in(s.as_ref(), alloc),
+            Value::Path { path, .. } => blaze_data::Value::from_in(path.as_ref(), alloc),
             Value::Size(Bytes(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Duration(Nanos(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Date(_) | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => {
@@ -1388,8 +1388,8 @@ impl<'a> Value<'a> {
             Value::Binary(b) => blaze_data::Value::Bytes(DataVec::from_slice_in(b.as_ref(), alloc)),
             Value::Output(o) => {
                 let mut map = blaze_data::Map::new_in(alloc);
-                map.insert(DataString::from_str_in("exit_code", alloc), o.exit_code.to_value(alloc));
-                map.insert(DataString::from_str_in("duration_ns", alloc), o.duration.0.to_value(alloc));
+                map.insert(DataString::from_str_in("exit_code", alloc), blaze_data::Value::from_in(&o.exit_code, alloc));
+                map.insert(DataString::from_str_in("duration_ns", alloc), blaze_data::Value::from_in(&o.duration.0, alloc));
                 for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
                     let mut text = DataString::new_in(alloc);
                     o.write_stream(stream, &mut text, alloc)?;

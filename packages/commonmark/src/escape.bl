@@ -182,6 +182,37 @@ pub fn escape_html_body_text<W: StrWrite>(w: W, s: &str) -> Result<(), W::Error>
     }
 }
 
+/// Which characters of the text become escapes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Quotes {
+    /// `"` and `'` in attributes, where they matter, and none in the text.
+    Needed,
+    /// `"` everywhere and `'` nowhere, as the examples of the CommonMark specification have it.
+    AsSpecified,
+}
+
+static HTML_SPECIFIED_ESCAPE_TABLE: [u8; 256] = {
+    let mut table = create_html_escape_table(true);
+    table[b'"' as usize] = 4;
+    table
+};
+
+impl Quotes {
+    pub(crate) fn text<W: StrWrite>(self, w: W, s: &str) -> Result<(), W::Error> {
+        match self {
+            Quotes::Needed => escape_html_body_text(w, s),
+            Quotes::AsSpecified => escape_html_scalar(w, s, &HTML_SPECIFIED_ESCAPE_TABLE),
+        }
+    }
+
+    pub(crate) fn attribute<W: StrWrite>(self, w: W, s: &str) -> Result<(), W::Error> {
+        match self {
+            Quotes::Needed => escape_html(w, s),
+            Quotes::AsSpecified => escape_html_scalar(w, s, &HTML_SPECIFIED_ESCAPE_TABLE),
+        }
+    }
+}
+
 fn escape_html_scalar<W: StrWrite>(
     mut w: W,
     s: &str,

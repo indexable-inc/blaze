@@ -10,7 +10,7 @@ const Plan = @import("rewrite.zig");
 const divide = @import("divide.zig");
 const sink = @import("sink.zig");
 const thread = @import("thread.zig");
-const runs = @import("passes.zig").runs;
+const runs = @import("../passes.zig").runs;
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const Id = ssa.ValueId;
@@ -43,11 +43,11 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     }
     try w.publish(a);
     // Copies are only made in a graph without dead edges.
-    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, scratch);
+    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, last, scratch);
     if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
     if (sunk or w.changed or w.edges or threaded) return true;
     // Nothing moved, so what the walk settled is about the function as it is.
-    return runs(.wanted_bits) and try @import("wanted.zig").run(a, f, &w.s, order, scratch);
+    return runs(.wanted_bits) and try @import("wanted.zig").run(a, f, w.s.settled, order, scratch);
 }
 
 /// A build that shows which checks cost what leaves them all in.
@@ -114,7 +114,7 @@ const Walk = struct {
         const first = f.blocks.items[to].inst_start + 1;
         // A block with one way in learns the same when the walk gets there. One where several meet may lack a phi and
         // still branch on what each way knows, as the second arm of a match does after the first has tested the length.
-        const threads = f.predsOf(to).len > 1 and thread.fits(f, w.s.tree, to);
+        const threads = f.predsOf(to).len > 1 and thread.fits(f, w.s.tree, to, w.last);
         if (!threads and f.insts.items(.op)[first] != .phi) return;
         const case = w.s.suppose();
         defer w.s.forget(case);
@@ -137,17 +137,57 @@ const Walk = struct {
         const s = &w.s;
         const start = f.terminator(from);
         if (start.op != .jump and (start.op != .branch or start.rhs == start.aux)) return;
-        const info = f.blocks.items[to];
-        for (info.inst_start + 1..info.inst_end - 1) |i| {
-            const id: Id = @intCast(i);
-            if (f.insts.items(.op)[i] == .phi) {
-                for (f.phiArgsOf(i)) |arg| if (arg.block == from) try s.equal(id, arg.value, .operation);
-            } else try s.learn(id, s.transfer(id), .operation);
-        }
+        const left = try w.through(from, to);
+        if (left > @import("choices.zig").limits.thread) return;
         const end_ = f.terminator(to);
         const r = s.of(end_.lhs);
-        if (r.has(0) and r.umax != 0) return;
-        try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
+        if (!r.has(0) or r.umax == 0) {
+            try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
+            return;
+        }
+        // The answer may be asked for one block later, with a check in between. This way gets a copy of the check, so
+        // that the block behind it has two ways in, each of which decides its branch.
+        for ([_]Block{ end_.rhs, end_.aux }) |next| {
+            if (next == from or f.predsOf(next).len != 1 or !thread.fits(f, s.tree, next, w.last)) continue;
+            const case = s.suppose();
+            defer s.forget(case);
+            try w.passed(to, next);
+            if (left + try w.through(to, next) > @import("choices.zig").limits.thread) continue;
+            const answer = s.of(f.terminator(next).lhs);
+            if (answer.has(0) and answer.umax != 0) continue;
+            try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = ssa.NONE });
+            return;
+        }
+    }
+
+    /// Learns what the values of `to` are for whoever comes from `from`, and says how many are still to be computed.
+    fn through(w: *Walk, from: Block, to: Block) !usize {
+        const f = w.f;
+        const s = &w.s;
+        const info = f.blocks.items[to];
+        // What this way knows is no work in its copy: a match that packs the value again has the tag in every step.
+        var left: usize = 0;
+        for (info.inst_start + 1..info.inst_end - 1) |i| {
+            const id: Id = @intCast(i);
+            const x = f.insts.get(i);
+            if (x.op == .phi) {
+                for (f.phiArgsOf(i)) |arg| if (arg.block == from) try s.equal(id, arg.value, .operation);
+                continue;
+            }
+            // What is left of the room was asked before the ways met, and here again of the phis.
+            if (x.op == .sub) if (s.difference(on(f, to, from, x.lhs), on(f, to, from, x.rhs))) |same| try s.equal(id, same, .operation);
+            try s.learn(id, s.transfer(id), .operation);
+            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
+        }
+        return left;
+    }
+
+    /// What `v` is for whoever comes to `to` from `from`.
+    fn on(f: *const F, to: Block, from: Block, v: Id) Id {
+        const info = f.blocks.items[to];
+        if (v <= info.inst_start or v >= info.inst_end or f.insts.items(.op)[v] != .phi) return v;
+        for (f.phiArgsOf(v)) |arg| if (arg.block == from) return arg.value;
+        unreachable;
     }
 
     fn operands(w: *Walk, id: Id) !void {
@@ -166,7 +206,7 @@ const Walk = struct {
         if (v >= f.insts.len or f.insts.items(.op)[v] == .const_u64) return;
         const ty = f.insts.items(.ty)[v];
         if (ty != .u64 and ty != .i1) return;
-        const c = w.known(v) orelse return;
+        const c = w.s.known(v) orelse return;
         if (!cost.immediate(c)) return;
         const slot = try w.constants.getOrPut(w.plan.a, c);
         if (!slot.found_existing) {
@@ -185,24 +225,17 @@ const Walk = struct {
         _ = ready.apply();
     }
 
-    /// The one word that `id` is here. What was learned since a comparison ran may decide it now.
-    fn known(w: *const Walk, id: Id) ?u64 {
-        if (w.s.of(id).single()) |c| return c;
-        if (id >= w.f.insts.len or w.s.home[id] == w.s.block) return null;
-        const x = w.f.insts.get(id);
-        if (!x.op.isCompare()) return null;
-        return @intFromBool(w.s.decide(x.op, x.lhs, x.rhs) orelse return null);
-    }
-
-    /// The arm that a `select` has taken, wherever its condition is decided.
+    /// What `id` copies, and the arm that a `select` has taken, wherever its condition is decided.
     fn arm(w: *const Walk, id: Id) Id {
         var v = id;
         for (0..4) |_| {
             if (v >= w.f.insts.len) break;
             const x = w.f.insts.get(v);
-            if (x.op != .select) break;
-            const c = w.known(x.lhs) orelse break;
-            const to = if (c != 0) x.rhs else x.aux;
+            // A copy with a second word is a proof about this name of the value.
+            const to = if (x.op == .copy and x.rhs == NONE and x.aux == NONE) x.lhs else if (x.op == .select)
+                if ((w.s.known(x.lhs) orelse break) != 0) x.rhs else x.aux
+            else
+                break;
             if (to >= w.f.insts.len or w.f.insts.items(.ty)[to] != x.ty) break;
             v = to;
         }
@@ -223,11 +256,15 @@ const Walk = struct {
     fn result(w: *Walk, id: Id) !void {
         const f = w.f;
         const x = f.insts.get(id);
-        if (x.op == .select) if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
+        if (x.op == .select) {
+            if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
+            if (try w.nested(id, x)) return;
+        }
         if (x.op == .const_u64 or x.op == .phi or !x.op.isPureValue() or x.ty != .u64 and x.ty != .i1) return;
         const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
             .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
             .udiv => return w.divided(id),
+            .urem => if (w.s.of(x.lhs).umax < w.s.of(x.rhs).umin) .{ .op = .copy, .ty = x.ty, .lhs = x.lhs } else return w.divided(id),
             .bit_and => for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
                 if (pair[0] >= f.insts.len or f.insts.items(.ty)[pair[0]] != x.ty) continue;
                 // Every bit that the mask can clear is clear.
@@ -244,7 +281,7 @@ const Walk = struct {
                 };
                 break :signless plain;
             },
-            .asr => .{ .op = .copy, .ty = x.ty, .lhs = w.extended(x) orelse return },
+            .asr, .lsr => .{ .op = .copy, .ty = x.ty, .lhs = w.returned(x) orelse return },
             else => return,
         };
         w.set(id, new);
@@ -259,9 +296,50 @@ const Walk = struct {
             const case = w.s.suppose();
             defer w.s.forget(case);
             try w.s.assume(x.lhs, truth, .operation);
-            if (w.s.of(v).single() == c) return v;
+            if (w.s.estimate(v, 3).single() == c) return v;
         }
         return null;
+    }
+
+    /// An arm counts only where its condition says so, and that may decide a `select` inside it: in `c ? 0 : f(c ? 9 : p)`
+    /// the second arm is `f(p)`. `f` is up to three operations with constants, which are written again without it.
+    fn nested(w: *Walk, id: Id, x: ssa.Inst) !bool {
+        const f = w.f;
+        const ops = f.insts.items(.op);
+        for ([_]bool{ true, false }) |truth| {
+            var steps: [3]ssa.Inst = undefined;
+            var count: usize = 0;
+            var v = if (truth) x.rhs else x.aux;
+            while (v < ops.len and ops[v] != .select and count < steps.len) : (count += 1) {
+                const step = f.insts.get(v);
+                if (step.op.operands() != .pair or !step.op.isPureValue() or step.op == .v128 or step.rhs >= ops.len or ops[step.rhs] != .const_u64) break;
+                steps[count] = step;
+                v = step.lhs;
+            }
+            if (v >= ops.len or ops[v] != .select) continue;
+            const inner = f.insts.get(v);
+            const decided = decided: {
+                const case = w.s.suppose();
+                defer w.s.forget(case);
+                try w.s.assume(x.lhs, truth, .operation);
+                break :decided w.s.estimate(inner.lhs, 2).single() orelse continue;
+            };
+            var arm_ = if (decided != 0) inner.rhs else inner.aux;
+            if (arm_ >= ops.len or f.insts.items(.ty)[arm_] != inner.ty) continue;
+            while (count > 0) {
+                count -= 1;
+                var step = steps[count];
+                step.lhs = arm_;
+                arm_ = try w.plan.emit(step);
+            }
+            var outer = x;
+            if (truth) outer.rhs = arm_ else outer.aux = arm_;
+            _ = try w.plan.emit(outer);
+            try w.plan.stage(id, .replace);
+            w.changed = true;
+            return true;
+        }
+        return false;
     }
 
     /// A test for which arm a `select` took is its condition: `(c ? p : 0) == 0` for a `p` that is not zero.
@@ -271,12 +349,12 @@ const Walk = struct {
             const c = w.s.of(pair[1]).single() orelse continue;
             if (pair[0] >= f.insts.len or f.insts.items(.op)[pair[0]] != .select) continue;
             const v = f.insts.get(pair[0]);
-            if (w.s.of(v.lhs).umax > 1 or f.insts.items(.ty)[v.lhs] != x.ty) continue;
             const taken = w.s.arm(pair[0], .exact(c)) orelse continue;
             if (w.s.armOf(pair[0], taken).single() != c) continue;
-            if (taken == (x.op == .cmp_eq)) return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
+            const same = taken == (x.op == .cmp_eq);
+            if (same and w.s.of(v.lhs).umax <= 1 and f.insts.items(.ty)[v.lhs] == x.ty) return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
             const zero = try w.plan.emit(ssa.Inst.makeConst(.u64, 0));
-            _ = try w.plan.emit(.{ .op = .cmp_eq, .ty = x.ty, .lhs = v.lhs, .rhs = zero });
+            _ = try w.plan.emit(.{ .op = if (same) .cmp_ne else .cmp_eq, .ty = x.ty, .lhs = v.lhs, .rhs = zero });
             try w.plan.stage(id, .replace);
             w.changed = true;
             return;
@@ -287,8 +365,9 @@ const Walk = struct {
         if (try divide.rewrite(&w.plan, w.f, &w.s, id, w.last)) w.changed = true;
     }
 
-    /// What `x` copies the sign bit of a narrower word into, if all bits there are that sign already.
-    fn extended(w: *const Walk, x: ssa.Inst) ?Id {
+    /// What `x` shifts back down after a shift up by as much, if the bits that fell out were all what comes in again: the
+    /// sign for `asr`, and zero for `lsr`.
+    fn returned(w: *const Walk, x: ssa.Inst) ?Id {
         const f = w.f;
         const by = w.s.of(x.rhs).single() orelse return null;
         if (by > 63 or x.lhs >= f.insts.len) return null;
@@ -296,6 +375,7 @@ const Walk = struct {
         if (up.op != .shl or up.ty != .u64 or w.s.of(up.rhs).single() != by) return null;
         if (up.lhs >= f.insts.len or f.insts.items(.ty)[up.lhs] != x.ty) return null;
         const r = w.s.of(up.lhs);
+        if (x.op == .lsr) return if (r.zeros | @as(u64, full) >> @intCast(by) == full) up.lhs else null;
         const most = @as(i64, std.math.maxInt(i64)) >> @intCast(by);
         return if (r.smin >= -most - 1 and r.smax <= most) up.lhs else null;
     }
@@ -322,7 +402,7 @@ const Walk = struct {
             if (!truth) std.mem.swap(Block, &x.rhs, &x.aux);
             w.set(id, x);
         }
-        const r: facts.Range = if (w.known(x.lhs)) |c| .exact(c) else w.s.of(x.lhs);
+        const r: facts.Range = if (w.s.known(x.lhs)) |c| .exact(c) else w.s.of(x.lhs);
         if (r.has(0) and r.umax != 0) return;
         const to = if (r.umax == 0) x.aux else x.rhs;
         w.set(id, .{ .op = .branch, .ty = .void, .lhs = x.lhs, .rhs = to, .aux = to });

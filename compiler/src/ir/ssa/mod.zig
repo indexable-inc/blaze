@@ -14,6 +14,7 @@ pub const byte_map = @import("byte_map.zig");
 pub const jobs = @import("jobs.zig");
 pub const remap = @import("remap.zig");
 pub const meaning = @import("meaning.zig");
+pub const frequency = @import("frequency.zig");
 pub const Interp = @import("interp.zig");
 
 const dom = @import("dom.zig");
@@ -45,6 +46,7 @@ const opcodes = @import("ops.zig");
 pub const IrType = opcodes.IrType;
 pub const Op = opcodes.Op;
 pub const Neon = opcodes.Neon;
+pub const Encoded = opcodes.Encoded;
 pub const VectorOp = opcodes.VectorOp;
 pub const SMULH = opcodes.SMULH;
 pub const Barrier = @import("barrier.zig").Barrier;
@@ -123,6 +125,9 @@ pub const Inst = struct {
         const first = (other orelse return .{ last, NONE }).*;
         return .{ last, if (first == last) NONE else first };
     }
+
+    /// `lhs` of a `.block` that is seldom entered (`Function.isRare`).
+    pub const rarely: ValueId = NONE - 1;
 
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
         return .{
@@ -205,7 +210,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u16) {
+pub const Attributes = packed struct(u64) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -214,7 +219,37 @@ pub const Attributes = packed struct(u16) {
     nounwind: bool = false,
     removable: bool = false,
     writes_only_arg0: bool = false,
-    _: u7 = 0,
+    /// With `writes_only_arg0`, all of it is in these bytes behind that pointer. An end of zero: not known where.
+    written_first: u8 = 0,
+    written_end: u8 = 0,
+    /// So many bytes behind the first argument are `Borrow.made`.
+    made: u7 = 0,
+    /// Parameters of which no address is left when the function ends: it stores none, returns none, and gives none to a
+    /// callee that might. The first is bit 0, and what has no bit is not among them.
+    lent: u16 = 0,
+    /// Those of `lent` behind which the function writes nothing by way of the parameter.
+    unwritten: u16 = 0,
+
+    /// Whether argument `k` of call `i` goes to one of the parameters in a field.
+    pub fn takes(facts: []const Attributes, comptime field: enum { lent, unwritten }, f: *const Function, i: usize, k: usize) bool {
+        const x = f.insts.get(i);
+        std.debug.assert(x.op == .call);
+        // The first operand of a call with two results is where they go.
+        const pair = x.ty.isPair();
+        if (pair and k == 0) return field == .lent;
+        const parameter = k - @intFromBool(pair);
+        if (x.aux >= facts.len or parameter >= 16) return false;
+        const mask = switch (field) {
+            .lent => facts[x.aux].lent,
+            .unwritten => facts[x.aux].unwritten,
+        };
+        return mask >> @intCast(parameter) & 1 != 0;
+    }
+
+    /// Whoever calls it expects not to.
+    pub fn rare(a: Attributes) bool {
+        return a.cold or a.noreturn_;
+    }
 
     pub const CallOrder = enum { barrier, repeat_only, free };
 
@@ -249,11 +284,21 @@ pub const Borrow = packed struct(u32) {
     input: u5,
     exclusive: bool = false,
     frozen: bool = false,
-    alignment: u8 = 0,
+    alignment: u7 = 0,
+    /// The caller's place for the result: what is there when the function starts, nobody put there and nobody reads.
+    made: bool = false,
     bytes: u8 = 0,
-    tag: u9 = marker,
+    /// A slice: `bytes` is the size of one element, and the next input is how many there are.
+    counted: bool = false,
+    tag: u8 = marker,
 
-    const marker = 0x10b;
+    /// Not the upper bits of the marker of `Known`.
+    const marker = 0x85;
+
+    /// So many bytes behind the pointer are there, whatever the length of a slice.
+    pub fn whole(b: Borrow) u64 {
+        return if (b.counted) 0 else b.bytes;
+    }
 
     pub fn decode(inst: Inst) ?Borrow {
         if (inst.op != .param and inst.op != .copy) return null;
@@ -261,6 +306,10 @@ pub const Borrow = packed struct(u32) {
         return if (proof.tag == marker) proof else null;
     }
 };
+
+/// The smallest page of any target. Memory is mapped by pages of at least this size, and a larger page consists of
+/// whole ones of this size, so what lies in one of these lies in one page everywhere.
+pub const smallest_page = 4096;
 
 /// What the front end knows of a word because of its type, in the rhs of a copy like a borrow.
 pub const Known = packed struct(u32) {
@@ -285,6 +334,13 @@ pub fn unsay(f: *Function, id: ValueId) void {
     if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
 }
 
+/// Whether a copied block may hold a second one of `inst`, where control gets to one or the other. A copy that says what a
+/// word is holds there too, and is no instruction. One that names a borrow does not: two of one scope are apart in one
+/// activation, and the copy at the end of a loop belongs to the next, though it stands behind the stores of this one.
+pub fn repeats(inst: Inst) bool {
+    return inst.op == .phi or inst.op == .const_u64 or (inst.op == .copy and Borrow.decode(inst) == null);
+}
+
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
@@ -302,6 +358,19 @@ pub const Machine = struct {
     vendor: bool = false,
     /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
     register_only: bool = false,
+    /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
+    one: ?One = null,
+
+    /// Operands from the memory of the first parameter, and the result to that of the second one.
+    pub const One = struct {
+        code: Encoded,
+        /// The operands are integers in general registers, not vectors.
+        words: bool,
+        in: [Encoded.most]Part,
+        count: u8,
+        out: Part,
+        pub const Part = struct { offset: u32, size: u8 };
+    };
 
     pub const Field = struct {
         at: u32,
@@ -334,7 +403,7 @@ pub const Machine = struct {
         at: u32,
         kind: union(enum) {
             call: FnId,
-            /// The rest put an address into a register: on aarch64 `register`, in a site of four instructions.
+            /// The rest put an address into a register: on aarch64 `register`, in a site of two instructions.
             function: FnId,
             rodata: u32,
             global: u32,
@@ -476,8 +545,31 @@ pub const Function = struct {
         return self.insts.len == 0 and self.machine == null;
     }
 
+    /// Whether a pass knows that control seldom comes here. Only cost may depend on it: a pass that builds the block
+    /// again may forget it.
+    pub fn isRare(self: *const Function, blk: BlockId) bool {
+        return self.insts.items(.lhs)[self.blocks.items[blk].inst_start] == Inst.rarely;
+    }
+
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
+    }
+
+    /// The first instruction of a block that is no part of its entry: behind the phis and what a landing pad takes.
+    pub fn bodyOf(self: *const Function, blk: BlockId) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.blocks.items[blk].inst_start + 1;
+        while (ops[at] == .phi or ops[at] == .caught) at += 1;
+        return at;
+    }
+
+    /// Where a slot for the whole function goes: behind the parameters. A variable that is read before it has a value is
+    /// a constant in front of them.
+    pub fn top(self: *const Function) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.bodyOf(0);
+        while (ops[at] == .param or ops[at] == .const_u64) at += 1;
+        return at;
     }
 
     /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
@@ -488,6 +580,7 @@ pub const Function = struct {
     }
 
     pub fn isColdBlock(self: *const Function, blk_id: BlockId, callees: CalleeFacts) bool {
+        if (self.isRare(blk_id)) return true;
         const blk = self.blocks.items[blk_id];
         const ops = self.insts.items(.op);
         const auxs = self.insts.items(.aux);

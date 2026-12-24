@@ -1,0 +1,84 @@
+use crate::Sum;
+use crate::lines::{Entry, Reader, Style, write};
+
+/// The standard's own example, and the one of the BLAKE3 reference implementation for no bytes.
+#[test]
+fn sums_of_known_texts() {
+    assert_eq!(
+        sum(.Sha256, b"abc".as_slice()).unwrap().to_string(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    assert_eq!(
+        sum(.Blake3, b"".as_slice()).unwrap().to_string(),
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    );
+}
+
+/// A stream that gives a few bytes at a time, of a length that does not fit in one read.
+type Slow<'a>(rest: &'a [u8], step: usize)
+
+impl std::io::Read for Slow<'_> {
+    fn read(mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.step = self.step * 7 % 65_521 + 1;
+        let count = self.step.min(out.len()).min(self.rest.len());
+        let (now, later) = self.rest.split_at(count);
+        out[..count].copy_from_slice(now);
+        self.rest = later;
+        Ok(count)
+    }
+}
+
+#[test]
+fn a_stream_has_the_sum_of_its_bytes_however_it_comes() {
+    let bytes: Vec<u8> = (0..700_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    assert_eq!(sum(.Sha256, Slow { rest: &bytes, step: 1 }).unwrap(), Sum(sha256::digest(&bytes)));
+    assert_eq!(sum(.Blake3, Slow { rest: &bytes, step: 3 }).unwrap(), Sum(blaze_blake3::hash(&bytes)));
+}
+
+const SUM: Sum = Sum([0xab; 32]);
+
+#[test]
+fn a_line_that_was_written_is_read_back() {
+    for name in ["a", " a", "*a", "a b", "a\nb", "a\\nb", "\r", "a) = b", "-", "SHA256 (x)", "日本"] {
+        for algorithm in Algorithm::ALL {
+            for tagged in [false, true] {
+                for binary in [false, true] {
+                    let line = write(algorithm, SUM, name, Style { tagged, binary, zero: false });
+                    let body = line.strip_suffix('\n').unwrap();
+                    assert!(!body.contains(['\n', '\r']));
+                    let entry = Entry { algorithm, sum: SUM, name: name.as_bytes().to_vec() };
+                    assert_eq!(Reader::new(algorithm).read(body.as_bytes()), Some(entry), "{body}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_list_has_one_form_with_one_space_or_with_two() {
+    let digits = SUM.to_string();
+    let name = |reader: &mut Reader, space: &str| {
+        reader.read(format!("{digits}{space}a").as_bytes()).map(|entry| entry.name)
+    };
+    let mut two = Reader::new(.Sha256);
+    assert_eq!(name(&mut two, "  "), Some(b"a".to_vec()));
+    assert_eq!(name(&mut two, " "), None);
+    let mut one = Reader::new(.Sha256);
+    assert_eq!(name(&mut one, " "), Some(b"a".to_vec()));
+    assert_eq!(name(&mut one, "  "), Some(b" a".to_vec()));
+}
+
+#[test]
+fn what_is_no_line_is_refused() {
+    let digits = SUM.to_string();
+    let wrong = [
+        String::new(), "a".to_owned(), digits.clone(), format!("{digits} "), format!("{digits}a  a"),
+        format!("{}g  a", &digits[1..]), format!("\\{digits}  a\\x"), format!("\\{digits}  a\\"),
+        format!("SHA256 (a) = {}", &digits[1..]), format!("SHA256 (a) {digits}"), format!("MD5 (a) = {digits}"),
+    ];
+    for line in &wrong {
+        assert_eq!(Reader::new(.Sha256).read(line.as_bytes()), None, "{line}");
+    }
+    // Blanks before it, capitals, and the end of a line from another system.
+    assert!(Reader::new(.Sha256).read(format!(" \t{}  a\r", digits.to_uppercase()).as_bytes()).is_some());
+}

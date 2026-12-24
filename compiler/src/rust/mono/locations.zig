@@ -22,7 +22,7 @@ pub const Locations = struct {
     pub fn body(self: *Locations, queue: anytype, b: *const g.Body, opts: code.calls.Options) !void {
         for (b.blocks, 0..) |block, i| {
             if (!try code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
-            try self.at(queue, .{ .crate = b.owner.crate, .origin = block.origin }, block.terminator == .call);
+            try self.at(queue, .{ .crate = b.crateOf(block), .origin = block.origin }, block.terminator == .call);
         }
     }
 
@@ -32,9 +32,23 @@ pub const Locations = struct {
         if (queue.pool.locations.contains(site)) return;
         // The site is a separate request above. Replay locates it again in the current source.
         const home = queue.q.db.crates.unkept[site.crate];
-        const found = try input.position(home, site.origin.place.buffer, try reported(home, site.origin, called));
+        const found = try position(queue, site, called);
         const where = found.text.place(found.byte);
         try queue.pool.locate(site, try self.record(queue, home.options.printed, found.text.file, where.line, where.column));
+    }
+
+    fn position(queue: anytype, site: constants.Site, called: bool) !input.Position {
+        const home = queue.q.db.crates.unkept[site.crate];
+        return input.position(home, site.origin.place.buffer, try reported(home, site.origin, called));
+    }
+
+    /// For a sentence. What asks for it depends on lines, which no record compares.
+    pub fn shown(queue: anytype, site: constants.Site) !S {
+        const found = try position(queue, site, true);
+        const where = found.text.place(found.byte);
+        const printed = queue.q.db.crates.unkept[site.crate].options.printed;
+        const file = if (printed) |p| try p.file(queue.scratch, found.text.file) else found.text.file;
+        return std.fmt.allocPrint(queue.scratch, "{s}:{d}:{d}", .{ file, where.line, where.column });
     }
 
     /// The token that stands for an expression.

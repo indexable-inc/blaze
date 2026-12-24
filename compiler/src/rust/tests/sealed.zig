@@ -6,7 +6,7 @@ const S = []const u8;
 const spelled = @import("../syntax/spelled.zig").spelled;
 const Edition = rust.ids.Edition;
 
-const lang = @import("programs.zig").items ++
+const lang = "#![rustc_coherence_is_core] " ++ @import("programs.zig").items ++
     \\#[lang="copy"] pub trait Copy {}
     \\impl Copy for usize {}
     \\#[lang="drop"] pub trait Drop {}
@@ -23,6 +23,9 @@ const Pair = struct {
     dep: S,
     from: Edition = .blaze2027,
     to: Edition = .blaze2027,
+    depth: rust.check.Depth = .types,
+    /// What the flow graph of `src` breaks, where its types are right.
+    flow: ?@import("../flow/fault.zig").Code = null,
 
     fn check(pair: Pair, src: S, want: ?rust.typed.Code, method: ?S) !void {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -38,8 +41,12 @@ const Pair = struct {
         errdefer std.debug.print("{t} -> {t} {s} {?s}\n", .{ pair.from, pair.to, src, product.fault });
         const root = try rust.compile.add(&session, src, &product, pair.to, &.{.{ .name = "dep", .crate = dep }});
         var db = try session.queries(1);
-        const report = try rust.check.program(a, t.allocator, &db, &.{ .{ .crate = dep }, .{ .crate = root } }, .{}, null, .types, null);
+        const report = try rust.check.program(a, t.allocator, &db, &.{ .{ .crate = dep }, .{ .crate = root } }, .{}, null, pair.depth, null);
         errdefer for (report.faults) |f| std.debug.print("{s} {s}\n", .{ f.reason, f.left });
+        if (pair.flow) |code| {
+            for (report.faults) |f| if (f.cause == .flow and f.cause.flow == code) return;
+            return error.MissingDiagnostic;
+        }
         const code = want orelse return t.expectEqual(0, report.status());
         for (report.faults) |f| {
             if (f.cause != .typed or f.cause.typed != code) continue;
@@ -66,6 +73,19 @@ test "rust.ext_named field errors identify the expected struct across crates" {
     pair.from = .rust2021;
     pair.dep = "pub struct Window { width: usize, pub height: usize }";
     try pair.check("fn f() -> dep::Window { (width: 1, height: 2) }", .private_member, null);
+}
+
+test "rust.ext_named an older caller of a function with named lengths leaves the test to it" {
+    var pair: Pair = .{
+        .dep = "impl<T> [T] { #[lang=\"slice_len_fn\"] pub fn len(self) -> usize { 0 } } #[lang=\"panic\"] fn failed(_: *const u8) -> ! { loop {} } pub fn pair(xs: [usize; n], ys: [usize; n]) -> usize { n }",
+        .depth = .flow,
+        .flow = .length_mismatch,
+    };
+    try pair.check("fn f(xs: [usize; 4], ys: [usize; 3]) -> usize { dep::pair(xs, ys) }", null, null);
+    pair.flow = null;
+    // Its own subscript is what the proof is for.
+    pair.to = .rust2024;
+    try pair.check("pub fn f(i: usize) -> usize { let _n = dep::pair(&[1, 2, 3, 4], &[1, 2, 3]); [5, 6][i] }", null, null);
 }
 
 const open =

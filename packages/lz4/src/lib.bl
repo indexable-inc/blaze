@@ -530,9 +530,31 @@ fn check_output_bounds(
     Ok(())
 }
 
+/// `total` and what the bytes at `pos` add to it, of a length that its four bits had no room for. Mostly that is one
+/// byte. The caller sees whether so much fits the output.
+#[inline]
+fn read_extra_len(
+    input: &[u8],
+    pos: &mut usize,
+    total: usize,
+    dst: usize,
+    block_start: usize,
+    block_max_size: Option<usize>,
+    total_limit: usize,
+) -> Result<usize, Lz4Error> {
+    let extra = *input.get(*pos).ok_or(Lz4Error::Truncated)?;
+    *pos += 1;
+    let total = total + usize::from(extra);
+    if extra < 255 {
+        return Ok(total);
+    }
+    read_long_len(input, pos, total, dst, block_start, block_max_size, total_limit)
+}
+
+/// The same where every byte so far was 255. It stops at the first that is too much for the output.
 #[cold]
 #[inline(never)]
-fn read_extra_len(
+fn read_long_len(
     input: &[u8],
     pos: &mut usize,
     mut total: usize,
@@ -557,7 +579,7 @@ fn read_extra_len(
 
 fn decompress_block_into<A: Allocator>(
     input: &[u8],
-    cur: &mut ByteCursor<'_, A>,
+    mut cur: ByteCursor<'_, A>,
     history_base: usize,
     block_max_size: Option<usize>,
     hint_bytes: Option<usize>,
@@ -614,15 +636,14 @@ fn decompress_block_into<A: Allocator>(
             return Err(output_limit_err(new_dst, block_start, block_max_size, total_limit));
         }
 
-        if lit_len > 0 {
-            if cur.spare() < lit_len.saturating_add(32) {
-                reserve_for_decode(cur, block_start, new_dst, block_limit)?;
-            }
-            if !cur.write_lits_wild(input, pos, lit_len) {
-                return Err(Lz4Error::Truncated);
-            }
-            pos = lit_end;
+        // Every other sequence has no literals, and nothing says beforehand which one. So this asks nothing about it.
+        if cur.spare() < lit_len.saturating_add(32) {
+            reserve_for_decode(cur.reborrow(), block_start, new_dst, block_limit)?;
         }
+        if !cur.write_lits_wild(input, pos, lit_len) {
+            return Err(Lz4Error::Truncated);
+        }
+        pos = lit_end;
 
         // Per LZ4 block spec, the final sequence ends immediately after its literals.
         if pos == input.len() {
@@ -659,7 +680,7 @@ fn decompress_block_into<A: Allocator>(
         }
 
         if cur.spare() < match_len.saturating_add(16) {
-            reserve_for_decode(cur, block_start, match_end, block_limit)?;
+            reserve_for_decode(cur.reborrow(), block_start, match_end, block_limit)?;
         }
         if !cur.copy_match_within_cap(offset, match_len) {
             return Err(Lz4Error::InvalidOffset { offset, available });
@@ -678,7 +699,7 @@ pub fn decompress_block_in<A: Allocator + Copy>(
     let mut out = Vec::new_in(alloc);
     {
         let mut cur = out.byte_cursor();
-        decompress_block_into(input, &mut cur, 0, None, None, max_output_bytes)?;
+        decompress_block_into(input, cur.reborrow(), 0, None, None, max_output_bytes)?;
         cur.finish();
     }
     Ok(out)
@@ -988,7 +1009,7 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
                         declared_frame_end.map(|end| end.saturating_sub(block_out_start));
                     decompress_block_into(
                         block_data,
-                        &mut cur,
+                        cur.reborrow(),
                         history_base,
                         Some(block_max_size),
                         hint_bytes,

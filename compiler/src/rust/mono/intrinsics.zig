@@ -49,6 +49,7 @@ pub const Rule = union(enum) {
     reflection: machine_ops.Reflection,
     type_name,
     code_of: @import("quote.zig").Form,
+    code_digest,
     /// How a program and a module that it loads describe the type of its entry.
     module_type,
     code_run,
@@ -71,6 +72,7 @@ pub const Rule = union(enum) {
     /// Another operation of one processor.
     vendor,
     distance,
+    pointer_equal,
     raw_equal,
     /// An enum of one signed byte: -1, 0 or 1.
     three_way,
@@ -168,6 +170,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "blaze_code_of", Rule{ .code_of = .typed } },
     .{ "blaze_source_of", Rule{ .code_of = .source } },
     .{ "blaze_function_digest", Rule{ .code_of = .function_digest } },
+    .{ "blaze_code_digest", .code_digest },
     .{ "blaze_text_template", Rule{ .code_of = .template } },
     .{ "blaze_module_type", .module_type },
     .{ "blaze_code_run", .code_run },
@@ -210,12 +213,14 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "fmuladd", Rule{ .float = .fmuladd } },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
+    .{ "ptr_guaranteed_cmp", .pointer_equal },
     .{ "raw_eq", .raw_equal },
     .{ "volatile_load", .volatile_load },
     .{ "volatile_store", .volatile_store },
     .{ "unaligned_volatile_load", .unaligned_volatile_load },
     .{ "unaligned_volatile_store", .unaligned_volatile_store },
     .{ "copy", Rule{ .transfer = .{ .kind = .move, .source_first = true } } },
+    .{ "copy_into_room", Rule{ .transfer = .{ .kind = .copy, .source_first = true, .room = true } } },
     .{ "write_bytes", Rule{ .transfer = .{ .kind = .fill } } },
     .{ "volatile_set_memory", Rule{ .transfer = .{ .kind = .fill, .@"volatile" = true } } },
     .{ "volatile_copy_memory", Rule{ .transfer = .{ .kind = .move, .@"volatile" = true } } },
@@ -347,6 +352,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_o
         } else return null,
         .barrier => |kind| return .{ .barrier = kind },
         .distance => .pointer_distance,
+        .pointer_equal => .pointer_equal,
         .raw_equal => .raw_equal,
         .table_fact => |fact| if (fact == .size) .vtable_size else .vtable_alignment,
         .volatile_load => .volatile_load,
@@ -522,7 +528,8 @@ pub const Rewrite = struct {
         defer r.a.free(args);
         const generics = r.ts.items(r.ts.get(c.callee.constant.ty).fn_def.args);
         if (rule == .unreachable_) {
-            block.terminator = .unreachable_;
+            // The source claims it. In a program that ends like a proof, a match would leave out the test before it.
+            block.terminator = if (queue.program == null) .unwind_terminate else .unreachable_;
             return;
         }
         if (rule == .abort) {
@@ -532,9 +539,9 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .reflection, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .pointer_equal, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .reflection, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
-            .fact, .check, .valid, .type_id, .type_name, .code_of, .module_type => 0,
+            .fact, .check, .valid, .type_id, .type_name, .code_of, .code_digest, .module_type => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int, .int_to_int => 1,
             .code_run, .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way, .field_offset, .box_write, .mask => 2,
@@ -542,7 +549,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .reflection, .atomic, .barrier, .vendor => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .pointer_equal, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .reflection, .atomic, .barrier, .vendor => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -596,6 +603,13 @@ pub const Rewrite = struct {
             },
             .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
             .code_of => |form| if (generics.len == 1 and generics[0].sort == .ty) .{ .use = try queue.string(try @import("quote.zig").of(queue, generics[0].term(), form), dest) } else return error.InvalidIntrinsic,
+            .code_digest => blk: {
+                if (generics.len != 1 or generics[0].sort != .ty or r.ts.tag(dest) != .array) return error.InvalidIntrinsic;
+                const digest = try @import("code_digest.zig").of(queue, generics[0].term());
+                const fields: g.Range = .{ .start = @intCast(r.operands.items.len), .len = digest.len };
+                for (digest) |byte| try r.operands.append(r.a, .{ .constant = .{ .ty = .prim(.u8), .value = .{ .term = try g.integerTerm(r.ts, .prim(.u8), byte) } } });
+                break :blk .{ .aggregate = .{ .kind = .{ .array = .prim(.u8) }, .fields = fields } };
+            },
             .module_type => if (generics.len == 1 and generics[0].sort == .ty) .{ .use = try queue.string(try @import("module.zig").describe(queue, generics[0].term(), "the entry"), dest) } else return error.InvalidIntrinsic,
             .code_run => return @import("splice.zig").run(queue, r.owner, block.origin, &block.terminator.call.callee.constant.ty, r.depth),
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },

@@ -3,8 +3,7 @@
 //! `examples/cost.bl` measures against:
 //!
 //! - [`match_len`]: how far two positions of the deflater's input agree, 16 bytes a compare;
-//! - [`adler_run`]: Adler-32's two sums over a run, 32 bytes a step (the weighted sum
-//!   `b += 32 a + sum((32 - i) x_i)` as one widening multiply and two reductions).
+//! - [`adler_run`]: Adler-32's two sums over a run, 16 bytes a step in lanes of 16 bits, summed up once every 128 bytes.
 //!
 //! Both are public only so the cost example can time each against its twin.
 //!
@@ -13,7 +12,7 @@
 
 #![blaze::limit(io)]
 
-use core::simd::{Simd, cmp::SimdPartialEq, num::SimdUint};
+use core::simd::{Simd, ToBytes, cmp::SimdPartialEq, num::SimdUint};
 
 const LANES: usize = 16;
 
@@ -45,29 +44,44 @@ pub fn match_len_scalar(data: &[u8], a: usize, b: usize, from: usize, most: usiz
     start + pairs.take_while(|(x, y)| x == y).count()
 }
 
-const STEP: usize = 32;
+/// The bytes between two reductions: as many steps of 16 as keep each lane below 2^16.
+const BLOCK: usize = 128;
 
-/// The weights of one step's bytes in `b`: 32 for the first, down to 1 for the last.
-const WEIGHTS: Simd<u16, STEP> = Simd::from_array([
-    32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
-    16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
-]);
+type Lanes = Simd<u16, 8>;
+
+/// The weights of a step's bytes in `b`: 16 for the first, down to 1 for the last.
+const FIRST: Lanes = Simd::from_array([16, 15, 14, 13, 12, 11, 10, 9]);
+const LAST: Lanes = Simd::from_array([8, 7, 6, 5, 4, 3, 2, 1]);
 
 /// Adler-32's sums `(a, b)` after `run`, unreduced: the caller keeps `run` at most zlib's NMAX
 /// (5552) bytes so neither overflows, and reduces after. Outside those bounds sums wrap mod 2^32.
 #[inline]
 pub fn adler_run(mut a: u32, mut b: u32, run: &[u8]) -> (u32, u32) {
-    let mut steps = run.chunks_exact(STEP);
-    for step in &mut steps {
-        let x: Simd<u16, STEP> = Simd::<u8, STEP>::from_slice(step).cast();
-        // Each sum fits: 32 bytes of at most 255 (8160), and weights at most 32 (8160 * 32 / 2
-        // < 2^18): reduced in u32.
-        let sum = x.cast::<u32>().reduce_sum();
-        let weighted = (x.cast::<u32>() * WEIGHTS.cast::<u32>()).reduce_sum();
-        b = b.wrapping_add(a.wrapping_mul(32)).wrapping_add(weighted);
-        a = a.wrapping_add(sum);
+    let (blocks, rest) = run.as_chunks::<BLOCK>();
+    for block in blocks {
+        // After the last step a lane of `sums` is at most 8 * 510, of `before` 28 * 510 and of `weighted` 8 * 24 * 255.
+        let (mut sums, mut before, mut weighted) = (Lanes::splat(0), Lanes::splat(0), Lanes::splat(0));
+        for step in block.as_chunks::<LANES>().0 {
+            let (first, last) = step.split_at(LANES / 2);
+            let first: Lanes = Simd::<u8, 8>::from_slice(first).cast();
+            let last: Lanes = Simd::<u8, 8>::from_slice(last).cast();
+            before += sums;
+            sums += first + last;
+            weighted += first * FIRST + last * LAST;
+        }
+        b = b
+            .wrapping_add(a.wrapping_mul(128))
+            .wrapping_add(total(before).wrapping_mul(16))
+            .wrapping_add(total(weighted));
+        a = a.wrapping_add(total(sums));
     }
-    adler_run_scalar(a, b, steps.remainder())
+    adler_run_scalar(a, b, rest)
+}
+
+/// The sum of all lanes, which 16 bits may not hold.
+fn total(lanes: Lanes) -> u32 {
+    let pairs = Simd::<u32, 4>::from_ne_bytes(lanes.to_ne_bytes());
+    ((pairs & Simd::splat(0xffff)) + (pairs >> Simd::splat(16))).reduce_sum()
 }
 
 /// [`adler_run`]'s scalar twin.

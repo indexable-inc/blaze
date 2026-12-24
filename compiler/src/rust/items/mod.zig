@@ -510,6 +510,14 @@ pub fn Database(comptime Names: type) type {
                 if (d.crate < q.db.offsets.len and q.kind(d) == .anon_const and q.column(d, .const_context) == .argument) if (q.expected(d)) |t| return t;
                 return (try cache.ask(q, d, .typeOf, @import("lower.zig").typeOf)).*;
             }
+            /// Asks for the type of a constant argument before anything else about it. The body around the argument can
+            /// be what gives the type, and that body needs the value too. So whoever asks for the value first, as a
+            /// file of an earlier run does, would find a cycle where who asks for the body first finds none.
+            pub fn typeFirst(q: *Q, d: Def) Error!void {
+                if (d.isMade() or q.kind(d) != .anon_const or q.column(d, .const_context) != .argument or q.expected(d) != null) return;
+                // What else is refused is in the answer, and is met there again.
+                _ = q.typeOf(d) catch |err| if (err != error.Reported) return err;
+            }
             pub fn explain(q: *Q, d: Def) void {
                 cache.explain(q, d);
             }

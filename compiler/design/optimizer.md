@@ -19,12 +19,12 @@ All three, measured in turns on one machine, and shown again for every release:
 | | |
 |---|---|
 | One fact store, with a reason for each fact | there: `facts.zig`, `flow.zig` |
-| Scalar rules are data, one line each | there: `rules.zig`. Tested on values, not yet proved for all |
-| Control flow is data flow: `Option`, `match` and drop flags dissolve | begun: `thread.zig` |
-| The front end hands over a loop with its body in it | designed: [loops](/compiler/design/loops.md) |
-| **One loop form** | **no.** `autovec`, `periodic`, `reductions`, `scev`, `loop_egraph` and `fusion` each match loops of their own shape, about 5,000 lines |
+| Scalar rules are data, each proved for all values | there: `rules.zig`, `vector_rules.zig`, proofs in `packages/proofs` |
+| Control flow is data flow: `Option`, `match` and drop flags dissolve | there: `thread.zig`, `joins.zig` |
+| The front end hands over a loop with its body in it | there for `yields`: [loops](/compiler/design/loops.md) |
+| **One loop form** | **no.** `autovec`, `periodic`, `reductions`, `scev`, `byte_search`, `checked`, `loop_egraph` and `fusion` each match loops of their own shape, more than 6,000 lines |
 | **One plan for registers, order and calls** | **no.** A value has one place for its whole life, instructions stay in the order they were written |
-| **What was learned is kept** | **no** |
+| **What was learned is kept** | **no.** The search finds rules, people carry them over |
 
 ## How it is built
 
@@ -70,9 +70,12 @@ one cost table for the machine picks it. Unrolling, vectors, a byte search, `mem
 have left the loop. If surely none did, the group writes. If one might have, its results are thrown away and the old loop runs these turns
 again, one by one. So the old loop stays in the program and finds the first failure in the order that was written. A wrong "might" costs
 time and nothing else, so the question may be a simple one: the sum so far and the sum of the sizes of what is added fit, and not that the
-last sum fits, which says nothing of the middle. This is one argument to prove, not one for each pattern.
+last sum fits, which says nothing of the middle. This is one argument to prove, not one for each pattern. `checked.zig` is its first case.
 
 After a failed group the old loop gives control back. When groups keep failing, it keeps more and more turns before the next try.
+
+Only a read that a question depends on has to come before the branch. Any other one waits until behind it, where every turn is known to
+happen, so most loops read nothing ahead.
 
 A group may read ahead for one of two reasons, named for each access: a type says that the bytes are there, or they lie in the same aligned
 16 bytes as one that is proved readable. A sum of floats keeps its order unless the program frees it.
@@ -125,7 +128,7 @@ field, and a flag goes into spare bits. This comes after 1 and 2, since they say
 
 1. The form alone, as text for every loop of every program, with the reason where it is refused. Four numbers, as shares of the executed
    instructions: in innermost loops, in those that the form reads completely, in those where a schedule is possible, and where it also pays.
-2. The emitter for maps and sums with checks. Delete `reductions`, `autovec`.
-3. Ways out: searches. Delete `loop_egraph`, `fusion`. Then conditions as masks, then `periodic` and `scev`.
+2. The emitter for maps and sums with checks. Delete `checked`, `reductions`, `autovec`.
+3. Ways out: searches. Delete `byte_search`, `loop_egraph`, `fusion`. Then conditions as masks, then `periodic` and `scev`.
 4. Lives that split, own conventions, order. At the same time as 1 to 3, since it touches only `codegen`.
 5. The kept results. At the same time as well.

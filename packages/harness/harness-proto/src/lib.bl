@@ -18,7 +18,7 @@
 //!   channel's for the app.
 //!
 //! Every module is sans-IO and on the runtime: each type holds its text in the allocator it was built or read in, and
-//! implements `blaze_data::ToValue` and `blaze_data::FromValue` in the wire shape serde's derive gave it before
+//! implements `blaze_data::Tell` and `blaze_data::FromValue` in the wire shape serde's derive gave it before
 //! (`wire`); a driver (the daemon, a client, the app) does the reading and writing of sockets and files.
 //!
 //! The kernel mirrors these types once, in `mcp/src/wire.ts`, and `mcp/src/wire.test.ts` round-trips this crate's
@@ -49,7 +49,7 @@ pub const SCHEMA: u32 = 1;
 
 use core::alloc::Allocator;
 use core::slice::{Iter, IterMut, SliceIndex};
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell, Value};
 use blaze_own::{AllocFailure, CloneIn, DefaultIn, DropWith, Erased, Refused, cap, replace_linear};
 
 /// A protocol list that can outlive the decoding scope or cross a thread boundary.
@@ -271,9 +271,9 @@ impl<T, A: Allocator> DefaultIn<A> for OwnedVec<T, A> {
     }
 }
 
-impl<A: Allocator + Clone, B: Allocator, T: ToValue<A>> ToValue<A> for OwnedVec<T, B> {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.as_slice().to_value(alloc)
+impl<B: Allocator, T: Tell> Tell for OwnedVec<T, B> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.as_slice().tell(to)
     }
 }
 

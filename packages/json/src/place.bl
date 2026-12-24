@@ -1,0 +1,153 @@
+//! [`Place`]: where in a value an event is, for the path of an error. A writer only counts its events,
+//! so a write that goes well keeps no path.
+
+use core::{alloc::Allocator, fmt};
+
+use blaze_data::{Sink, Step, write_step};
+use blaze_own::{String, Vec};
+use blaze_text::Show;
+
+/// The [`Sink`] that a value is told to a second time, up to the event that was refused.
+pub(crate) struct Place<S: Allocator> {
+    /// How many events come before it.
+    left: usize,
+    sorted: bool,
+    open: Vec<Open, S>,
+    /// The keys that lead here, one behind the other.
+    keys: String<S>,
+}
+
+#[derive(Clone, Copy)]
+enum Open {
+    /// How many elements are whole.
+    List(usize),
+    /// Where its key begins in `keys`, and whether there is one.
+    Map(usize, bool),
+}
+
+/// The event is reached.
+pub(crate) struct Here;
+
+impl<S: Allocator + Clone> Place<S> {
+    pub(crate) fn new_in(event: usize, sorted: bool, scratch: S) -> Place<S> {
+        Place { left: event, sorted, open: Vec::new_in(scratch.clone()), keys: String::new_in(scratch) }
+    }
+
+    pub(crate) fn path_into<W: fmt::Write + ?Sized>(&self, out: &mut W) -> fmt::Result {
+        let mut before = false;
+        let mut end = self.keys.len();
+        // Each key ends where the one of the next open map begins.
+        let mut ends = Vec::with_capacity_in(self.open.len(), self.keys.allocator().clone());
+        for open in self.open.iter().rev() {
+            ends.push(end);
+            if let Open::Map(start, _) = *open {
+                end = start;
+            }
+        }
+        for (open, end) in self.open.iter().zip(ends.iter().rev()) {
+            let step = match *open {
+                Open::List(index) => Step::Index(index),
+                Open::Map(start, true) => Step::Key(self.keys.as_str().get(start..*end).ok_or(fmt::Error)?),
+                Open::Map(_, false) => Step::Root,
+            };
+            before = write_step(out, step, before)?;
+        }
+        Ok(())
+    }
+
+    fn event(&mut self) -> Result<(), Here> {
+        self.left = self.left.checked_sub(1).ok_or(Here)?;
+        Ok(())
+    }
+
+    fn whole(&mut self) {
+        if let Some(Open::List(index)) = self.open.last_mut() {
+            *index += 1;
+        }
+    }
+
+    fn scalar(&mut self) -> Result<(), Here> {
+        self.event()?;
+        self.whole();
+        Ok(())
+    }
+
+    fn key_as(&mut self, text: impl FnOnce(&mut String<S>)) -> Result<(), Here> {
+        self.event()?;
+        if let Some(Open::Map(start, named)) = self.open.last_mut() {
+            *named = true;
+            self.keys.truncate(*start);
+        }
+        text(&mut self.keys);
+        Ok(())
+    }
+}
+
+impl<S: Allocator + Clone> Sink for Place<S> {
+    type Error = Here;
+
+    fn null(&mut self) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn bool(&mut self, _value: bool) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn int(&mut self, _value: i64) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn uint(&mut self, _value: u64) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn float(&mut self, _value: f64) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn text(&mut self, _value: &str) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn bytes(&mut self, _value: &[u8]) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn shown<T: Show + ?Sized>(&mut self, _value: &T) -> Result<(), Here> {
+        self.scalar()
+    }
+
+    fn start_list(&mut self, _len: usize) -> Result<(), Here> {
+        self.event()?;
+        self.open.push(Open::List(0));
+        Ok(())
+    }
+
+    fn start_map(&mut self, _len: usize) -> Result<(), Here> {
+        self.event()?;
+        self.open.push(Open::Map(self.keys.len(), false));
+        Ok(())
+    }
+
+    fn key(&mut self, key: &str) -> Result<(), Here> {
+        self.key_as(|keys| keys.push_str(key))
+    }
+
+    fn key_shown<T: Show + ?Sized>(&mut self, key: &T) -> Result<(), Here> {
+        self.key_as(|keys| key.show(keys))
+    }
+
+    fn end(&mut self) -> Result<(), Here> {
+        self.event()?;
+        if let Some(Open::Map(start, _)) = self.open.pop() {
+            self.keys.truncate(start);
+        }
+        self.whole();
+        Ok(())
+    }
+
+    fn sorted(&self) -> bool {
+        self.sorted
+    }
+}

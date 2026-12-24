@@ -16,9 +16,9 @@ pub enum Emotion {
     Relieved,
 }
 
-impl<A: core::alloc::Allocator + Clone> blaze_data::ToValue<A> for Emotion {
-    fn to_value(&self, alloc: A) -> blaze_data::Value<A> {
-        blaze_data::Value::Text(blaze_own::String::from_str_in(self.name(), alloc))
+impl blaze_data::Tell for Emotion {
+    fn tell<S: blaze_data::Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.text(self.name())
     }
 }
 

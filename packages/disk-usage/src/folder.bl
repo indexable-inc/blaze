@@ -1,0 +1,228 @@
+//! One directory: what is in it, with the facts about each entry from the same calls that give the names.
+//!
+//! macOS packs names and attributes together (`getattrlistbulk`), so a directory costs two calls and not one
+//! for each entry. Linux gives the names (`getdents64`), and each entry is asked for its facts.
+
+use std::io::{Error, Result};
+use sys::posix::{io as fd, proc};
+
+/// What an entry is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Kind { File | Directory | Link | Other }
+
+/// A moment after the start of 1970.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub type Moment(pub seconds: i64, pub nanos: u32)
+
+/// Which moment of a file counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub type Clock {
+    /// Its bytes were written.
+    #[default]
+    Written |
+    /// Its bytes or the facts about it changed.
+    Changed |
+    /// Its bytes were read.
+    Read
+}
+
+/// What the file system knows of an entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Facts(
+    pub kind: Kind,
+    pub device: u64,
+    pub inode: u64,
+    /// How many names it has.
+    pub links: u64,
+    /// Its length in bytes.
+    pub len: u64,
+    /// The bytes it holds on disk.
+    pub held: u64,
+    pub time: Moment,
+)
+
+impl Facts {
+    /// Whether both are about one file or directory.
+    pub fn is(self, other: &Facts) -> bool {
+        (self.device, self.inode) == (other.device, other.inode)
+    }
+}
+
+/// An open directory.
+pub type Folder(file: fd::OwnedFd)
+
+/// A name as the system takes it, with a zero byte at its end.
+fn terminated(name: &[u8]) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(name).map_err(|_| Error::from(std::io::ErrorKind::InvalidInput))
+}
+
+fn failed(errno: sys::Errno) -> Error {
+    Error::from_raw_os_error(i32::from(errno.raw()))
+}
+
+fn number(parent: Option<&Folder>) -> sys::Fd {
+    parent.map_or(fd::CWD, |folder| folder.file.fd())
+}
+
+/// The facts about `name` in `parent`, or in the current directory: about the link itself, or about what it
+/// leads to.
+pub fn facts(parent: Option<&Folder>, name: &[u8], follow: bool, clock: Clock) -> Result<Facts> {
+    let name = terminated(name)?;
+    let flags = if follow { 0 } else { proc::AT_SYMLINK_NOFOLLOW };
+    let found = proc::stat_at(number(parent), sys::Path::new(&name), flags).map_err(|errno| failed(errno))?;
+    Ok(from_stat(&found, clock))
+}
+
+fn from_stat(found: &proc::stat, clock: Clock) -> Facts {
+    let mode = found.st_mode as u32 & proc::S_IFMT as u32;
+    let kind = if mode == proc::S_IFREG as u32 {
+        Kind::File
+    } else if mode == proc::S_IFDIR as u32 {
+        Kind::Directory
+    } else if mode == proc::S_IFLNK as u32 {
+        Kind::Link
+    } else {
+        Kind::Other
+    };
+    let (seconds, nanos) = match clock {
+        .Written => (found.st_mtime, found.st_mtime_nsec),
+        .Changed => (found.st_ctime, found.st_ctime_nsec),
+        .Read => (found.st_atime, found.st_atime_nsec),
+    };
+    Facts {
+        kind,
+        device: found.st_dev as u64,
+        inode: found.st_ino,
+        links: found.st_nlink as u64,
+        len: found.st_size.max(0) as u64,
+        held: found.st_blocks.max(0) as u64 * 512,
+        time: Moment { seconds, nanos: nanos as u32 },
+    }
+}
+
+/// Room for what one call gives.
+pub const ROOM: usize = 64 << 10;
+
+impl Folder {
+    /// Opens the directory `name` in `parent`, or in the current directory. A link is refused unless `follow`.
+    pub fn open(parent: Option<&Folder>, name: &[u8], follow: bool) -> Result<Folder> {
+        let name = terminated(name)?;
+        let flags = fd::OpenFlags::READ.with(fd::OpenFlags::DIRECTORY).with(fd::OpenFlags::NONBLOCK);
+        let how = if follow { fd::PrivateOpen::Follow(flags) } else { fd::PrivateOpen::NoFollow(flags) };
+        let file = how.open_at(number(parent), sys::Path::new(&name), 0).map_err(|errno| failed(errno))?;
+        Ok(Folder { file })
+    }
+
+    /// The facts about the directory itself.
+    pub fn facts(self, clock: Clock) -> Result<Facts> {
+        Ok(from_stat(&proc::stat_fd(self.file.fd()).map_err(|errno| failed(errno))?, clock))
+    }
+
+    /// Gives `each` every entry with the facts about it, and `.` and `..` never. Each entry comes once.
+    #[cfg(target_os = "macos")]
+    pub fn each(self, clock: Clock, room: &mut [u8], mut each: impl FnMut(&[u8], Result<Facts>) -> Result<()>) -> Result<()> {
+        let time = match clock {
+            .Written => proc::ATTR_CMN_MODTIME,
+            .Changed => proc::ATTR_CMN_CHGTIME,
+            .Read => proc::ATTR_CMN_ACCTIME,
+        };
+        let wanted = proc::Attributes {
+            common: proc::ATTR_CMN_DEVID | proc::ATTR_CMN_OBJTYPE | time | proc::ATTR_CMN_FILEID,
+            directory: proc::ATTR_DIR_MOUNTSTATUS | proc::ATTR_DIR_ALLOCSIZE | proc::ATTR_DIR_DATALENGTH,
+            file: proc::ATTR_FILE_LINKCOUNT | proc::ATTR_FILE_ALLOCSIZE | proc::ATTR_FILE_DATALENGTH,
+        };
+        loop {
+            let count = proc::attribute_batch(self.file.fd(), wanted, mut room).map_err(|errno| failed(errno))?;
+            if count == 0 {
+                return Ok(());
+            }
+            let mut rest: &[u8] = room;
+            for _ in 0..count {
+                let len = rest.first_chunk().map_or(0, |len| u32::from_ne_bytes(*len) as usize);
+                let entry = rest.split_at_checked(len);
+                let Some((name, known, after)) = entry.and_then(|(entry, after)| {
+                    packed(entry, wanted).map(|(name, known)| (name, known, after))
+                }) else {
+                    return Err(Error::other("the system gave an entry that cannot be read"));
+                };
+                rest = after;
+                // Where a volume is mounted, and where the file system knows less, ask about the entry alone.
+                let known = match known {
+                    Some(known) => Ok(known),
+                    None => facts(Some(&self), name, false, clock),
+                };
+                each(name, move known)?;
+            }
+        }
+    }
+
+    /// Gives `each` every entry with the facts about it, and `.` and `..` never. Each entry comes once.
+    #[cfg(target_os = "linux")]
+    pub fn each(self, clock: Clock, room: &mut [u8], mut each: impl FnMut(&[u8], Result<Facts>) -> Result<()>) -> Result<()> {
+        loop {
+            let mut any = false;
+            for entry in sys::linux::getdents64(self.file.fd(), mut room).map_err(|errno| failed(errno))? {
+                any = true;
+                if entry.name != b"." && entry.name != b".." {
+                    each(entry.name, facts(Some(&self), entry.name, false, clock))?;
+                }
+            }
+            if !any {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Reads the name of an entry and the facts about it, if all that was asked for is there.
+#[cfg(target_os = "macos")]
+fn packed<'a>(entry: &'a [u8], wanted: proc::Attributes) -> Option<(&'a [u8], Option<Facts>)> {
+    let mut fields = Fields(entry.get(4..)?);
+    let [common, _, directory, file, _] = [fields.u32()?, fields.u32()?, fields.u32()?, fields.u32()?, fields.u32()?];
+    // The place of the name counts from here.
+    let from = fields.0;
+    let (start, len) = (fields.u32()? as usize, fields.u32()? as usize);
+    let name = from.get(start..start.checked_add(len)?)?.strip_suffix(b"\0")?;
+    let always = proc::ATTR_CMN_RETURNED_ATTRS | proc::ATTR_CMN_NAME;
+    if common != always | wanted.common {
+        return Some((name, None));
+    }
+    // A device is a signed number, as in `stat`.
+    let device = fields.u32()? as i32 as u64;
+    let kind = match fields.u32()? {
+        1 => Kind::File,
+        2 => Kind::Directory,
+        5 => Kind::Link,
+        _ => Kind::Other,
+    };
+    let time = Moment { seconds: fields.u64()? as i64, nanos: fields.u64()? as u32 };
+    let inode = fields.u64()?;
+    let known = if kind == .Directory { directory == wanted.directory } else { file == wanted.file };
+    // The links of a file, or whether a volume is mounted on the directory.
+    let first = if known { fields.u32()? } else { 0 };
+    if !known || kind == .Directory && first & 1 != 0 {
+        return Some((name, None));
+    }
+    let (held, len) = (fields.u64()?, fields.u64()?);
+    let links = if kind == .Directory { 1 } else { u64::from(first) };
+    Some((name, Some(Facts { kind, device, inode, links, len, held, time })))
+}
+
+/// Numbers one after another, at no particular alignment.
+#[cfg(target_os = "macos")]
+type Fields<'a>(&'a [u8])
+
+#[cfg(target_os = "macos")]
+impl Fields<'_> {
+    fn u32(mut self) -> Option<u32> {
+        let (first, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(u32::from_ne_bytes(*first))
+    }
+
+    fn u64(mut self) -> Option<u64> {
+        let (first, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(u64::from_ne_bytes(*first))
+    }
+}

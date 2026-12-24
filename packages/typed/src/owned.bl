@@ -1,0 +1,64 @@
+//! What `blaze_own` holds says itself as the same thing of std does.
+
+use core::alloc::Allocator;
+
+use blaze_own::{BTreeMap, LenIdx, String, Vec, cap};
+
+use crate::{Sink, Tell};
+
+impl<A: Allocator> Tell for String<A> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.text(self.as_str())
+    }
+}
+
+impl<T: Tell, A: Allocator> Tell for Vec<T, A> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        self.as_slice().tell(mut to)
+    }
+}
+
+impl<I: LenIdx> Tell for cap::StringIdx<I> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.text(self.as_str())
+    }
+}
+
+impl<T: Tell, I: LenIdx> Tell for cap::VecIdx<T, I> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        self.as_slice().tell(mut to)
+    }
+}
+
+impl<T: Tell> Tell for cap::Box<T> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        (*self).tell(mut to)
+    }
+}
+
+impl<T: Tell> Tell for cap::FlatSet<T> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        self.as_slice().tell(mut to)
+    }
+}
+
+impl<K: AsRef<str>, V: Tell, A: Allocator> Tell for BTreeMap<K, V, A> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.start_map(self.len())?;
+        for (key, value) in self.iter() {
+            to.field(key.as_ref(), value)?;
+        }
+        to.end()
+    }
+}
+
+/// Two keys that spell the same text are both said.
+impl<K: AsRef<str>, V: Tell> Tell for cap::FlatMap<K, V> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.start_map(self.as_slice().len())?;
+        for (key, value) in self.as_slice() {
+            to.field(key.as_ref(), value)?;
+        }
+        to.end()
+    }
+}

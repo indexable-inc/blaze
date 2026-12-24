@@ -1,11 +1,11 @@
 //! A [`Document`] said to any [`Sink`]: tables as maps in the order the text names their keys,
 //! arrays as lists, strings as text, integers and floats as they are, booleans, and a datetime
 //! as its RFC 3339 text ([`Item::as_datetime`] keeps the typed form for a caller that needs it).
-//! Said to a JSON writer it is JSON, and to a [`Build`] it is a [`Value`].
+//! Said to a JSON writer it is JSON, and by [`Value::from_in`] it is a [`Value`].
 
 use core::alloc::Allocator;
 
-use blaze_data::{Build, Map, Sink, Tell, Value};
+use blaze_data::{Map, Sink, Tell, Value};
 
 use crate::doc::{Document, Item, Kind, NONE};
 
@@ -65,9 +65,7 @@ impl Tell for Item<'_, '_, '_> {
 impl Item<'_, '_, '_> {
     /// This node and all under it as a value in `alloc`.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut build = Build::new_in(alloc.clone(), alloc);
-        let Ok(()) = self.tell(&mut build);
-        build.finish().unwrap_or(Value::Null)
+        Value::from_in(self, alloc)
     }
 }
 

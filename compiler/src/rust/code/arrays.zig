@@ -167,11 +167,13 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
 
 /// Copy a whole value. The source is the destination itself or disjoint from it.
 pub fn copyBytes(c: *C, dest: V, src: V, size: u64) !void {
+    // Two locals with one place: see `frame.zig`.
+    if (dest == src) return;
     const b = c.b;
     var at: u64 = 0;
     if (size > 128) {
         at = size & ~@as(u64, 7);
-        try transferBytes(c, dest, 8, try b.constU64(at), .{ .copy = src }, .{});
+        try transferBytes(c, dest, 8, try b.constU64(at), .{ .copy = src }, .{ .ascending = true });
     }
     while (at < size) {
         const unit: u8 = if (size - at >= 8) 8 else if (size - at >= 4) 4 else if (size - at >= 2) 2 else 1;
@@ -235,18 +237,36 @@ fn moveBytes(c: *C, dest: V, src: V, size: u64) !void {
 
 fn loopBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
     const b = c.b;
-    const step = try b.constU64(unit);
-    const z = try b.constU64(0);
-    const head = try b.createBlock();
     const exit = try b.createBlock();
-    const reverse = if (!how.ascending and source == .copy) try b.cmp(.cmp_ult, source.copy, dest) else ssa.NONE;
+    if (how.empty) {
+        const some = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, bytes, try b.constU64(0)), exit, some);
+        b.switchToBlock(some);
+    }
+    if (!how.ascending and source == .copy) {
+        // Each way is a loop of its own, so neither asks in its turns which one it is.
+        const down = try b.createBlock();
+        const up = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ult, source.copy, dest), down, up);
+        b.switchToBlock(down);
+        try runBytes(c, dest, unit, bytes, source, how, true, exit);
+        b.switchToBlock(up);
+    }
+    try runBytes(c, dest, unit, bytes, source, how, false, exit);
+    b.switchToBlock(exit);
+}
+
+fn runBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner, down: bool, exit: ssa.BlockId) !void {
+    const b = c.b;
+    const step = try b.constU64(unit);
+    const head = try b.createBlock();
     const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
-    try b.writeVar(var_id, b.current_block, z);
-    if (how.empty) try b.branch(try b.cmp(.cmp_eq, bytes, z), exit, head) else try b.jump(head);
+    try b.writeVar(var_id, b.current_block, try b.constU64(0));
+    try b.jump(head);
     b.switchToBlock(head);
     const i = try b.readVar(var_id, head);
     const next = try b.add(i, step);
-    const offset = if (reverse == ssa.NONE) i else try b.select(.u64, reverse, try b.sub(bytes, next), i);
+    const offset = if (down) try b.sub(bytes, next) else i;
     const v = switch (source) {
         .fill => |value| value,
         .copy => |base| if (how.each) try b.atomicLoad(try values.unitType(unit), try b.add(base, offset)) else try (places.Home{ .base = try b.add(base, offset), .size = unit }).load(b),
@@ -255,7 +275,6 @@ fn loopBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !v
     if (how.each) try b.atomicStore(try values.unitType(unit), to, v) else try (places.Home{ .base = to, .size = unit }).store(b, v);
     try b.writeVar(var_id, head, next);
     try b.branch(try b.cmp(.cmp_ult, next, bytes), head, exit);
-    b.switchToBlock(exit);
 }
 
 /// Whether `size` bytes at `x` and at `y` are the same.

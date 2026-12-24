@@ -72,14 +72,21 @@ The third needs no pass to know it. A pass that does not know the mark sees a ch
 the same goes away as the second of two equal checks. When inlining has ended, `cfg.trust` takes the branch out, so the
 statement costs nothing. A build that looks for undefined behavior tests it instead.
 
-Only what is proved goes this way. A condition that was tried on samples keeps its check, and so does `assert_unchecked`,
-which is a claim of its author.
+Only what is proved goes this way. A condition that was tried on samples keeps its check. `assert_unchecked` is a claim of
+its author: the optimizer learns nothing from it, so nothing tests it either, except in a build that looks for undefined
+behavior.
 
 The front end proves without a word from the author:
 
 - An index, a sum or a division after the test that makes it safe.
 - `s.len() * 2 + 1` for `s: &[u8]`: a reference leads to at most `isize::MAX` bytes. Not so for `&[()]` or `&[T]`.
 - `table[kind as usize]` for an enum whose variants count from zero and a table with one entry for each.
+
+A package in an older edition gets the first of these in an optimized build, and the conditions that it states. The proof
+refuses nothing there: a check that may fail stays. Where such an edition lets a sum wrap or takes a shift by its
+distance modulo the width, the proof says nothing of the result unless it fits.
+What it takes from the source, and why each holds without the newer rules, stands at `spares` in
+[the range proof](/compiler/src/rust/flow/range/mod.zig).
 
 A computation whose arguments are all constants belongs in `const { .. }`. It then runs while compiling, and no function
 around it can panic because of it.

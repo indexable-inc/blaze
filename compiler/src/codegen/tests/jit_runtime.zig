@@ -443,8 +443,8 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !void {
 fn globalAddressImage(a: std.mem.Allocator, offset: u32) !aarch64.CompiledModule {
     var code: aarch64.CompiledModule = .{};
     errdefer code.deinit(a);
-    // Four relocation slots, then RET.
-    try code.words.appendSlice(a, &.{ 0, 0, 0, 0, aarch64.enc.RET });
+    // The two words of the address, then RET.
+    try code.words.appendSlice(a, &.{ 0, 0, aarch64.enc.RET });
     code.code_words = @intCast(code.words.items.len);
     try code.fn_byte_offsets.append(a, 0);
     try code.global_patches.append(a, .{ .word_idx = 0, .target = .{ .global = offset }, .rd = 0 });

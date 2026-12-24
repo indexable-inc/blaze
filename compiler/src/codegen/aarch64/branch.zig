@@ -30,11 +30,15 @@ const Test = struct {
     }
 };
 
-fn condition(allocator: Allocator, code: *Code, func: *const ssa.Function, locs: []const types.Loc, i: u32, fused: ?u32) types.CodegenError!Test {
+fn condition(allocator: Allocator, code: *Code, func: *const ssa.Function, locs: []const types.Loc, i: u32, asked: types.Asked) types.CodegenError!Test {
     const lhs = func.insts.items(.lhs);
-    const c = fused orelse return .{
-        .cond = .ne,
-        .reg = try emit.emitLoadFromLoc(allocator, code, func, .native, locs[lhs[i]], types.SCR2),
+    const c = switch (asked) {
+        .value => return .{
+            .cond = .ne,
+            .reg = try emit.emitLoadFromLoc(allocator, code, func, .native, locs[lhs[i]], types.SCR2),
+        },
+        .comparison => |c| c,
+        .flags => |cond| return .{ .cond = cond },
     };
     const op = func.insts.items(.op)[c];
     if (op == .cmp_eq or op == .cmp_ne) {
@@ -54,7 +58,7 @@ fn jump(allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches
     try code.append(allocator, enc.NOP);
 }
 
-pub fn native(cold: []const bool, allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches, func: *const ssa.Function, locs: []const types.Loc, i: u32, next: u32, tm: []types.Move, fm: []types.Move, fused: ?u32) types.CodegenError!void {
+pub fn native(cold: []const bool, allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches, func: *const ssa.Function, locs: []const types.Loc, i: u32, next: u32, tm: []types.Move, fm: []types.Move, asked: types.Asked) types.CodegenError!void {
     const t = func.insts.items(.rhs)[i];
     const f = func.insts.items(.aux)[i];
     const short = func.insts.len <= 16384;
@@ -63,7 +67,7 @@ pub fn native(cold: []const bool, allocator: Allocator, code: *Code, scratch: Al
         return;
     }
 
-    var pred = try condition(allocator, code, func, locs, i, fused);
+    var pred = try condition(allocator, code, func, locs, i, asked);
     if (short and (tm.len == 0 or fm.len == 0)) {
         // Branch directly to a move-free edge. Prefer the other edge
         // for fallthrough when it is physically next.

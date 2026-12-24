@@ -147,6 +147,13 @@ pub fn compare(c: anytype, x: ssa.Inst) !?enc.Cond {
     return cc;
 }
 
+/// xmm0 times xmm1 in lanes of 32 bits. SSE2 multiplies only every second one.
+const product_u32x4 = "\x66\x0f\x70\xd0\xb1" ++
+    "\x66\x0f\xf4\xc1" ++
+    "\x66\x0f\x70\xc9\xb1\x66\x0f\xf4\xd1" ++
+    "\x66\x0f\x70\xc0\x88\x66\x0f\x70\xd2\x88" ++
+    "\x66\x0f\x62\xc2";
+
 /// `op xmm0, xmm1`, without ModRM.
 fn lanewise(op: ssa.VectorOp) []const u8 {
     return switch (op) {
@@ -218,7 +225,7 @@ fn horizontal(c: anytype, op: ssa.VectorOp) !void {
 
 /// Unaligned 128-bit slots. Load all inputs before storing so the result
 /// may alias either source. XMM0..3 are volatile on SysV and Win64.
-pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
+pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
     const a = c.a;
     const b = c.b;
     const count = op.arity();
@@ -273,11 +280,11 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
             return enc.addReg64(b, a, .rax, .r10);
         },
         .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
-        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmla_u32x4, .vmla_f64x2 => {
+        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmul_u32x4, .vmul_u8x16, .vmla_u32x4, .vmla_f64x2, .vpick128 => {
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");
             try c.read(args[1], .rax);
             try b.appendSlice(a, "\xf3\x0f\x6f\x08");
-            if (op == .vmla_u32x4 or op == .vmla_f64x2) {
+            if (op.updates()) {
                 try c.read(args[2], .rax);
                 try b.appendSlice(a, "\xf3\x0f\x6f\x18"); // movdqu xmm3,[rax]
             }
@@ -287,6 +294,7 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                 .vadd_f64x2 => "\x66\x0f\x58\xc1",
                 .vand128 => "\x66\x0f\xdb\xc1",
                 .vxor128 => "\x66\x0f\xef\xc1",
+                .vpick128 => "\x66\x0f\xdb\xc3\x66\x0f\xdf\xd9\x66\x0f\xeb\xc3", // pand xmm0,xmm3; pandn xmm3,xmm1; por xmm0,xmm3
                 // VFMADD213PD xmm0,xmm1,xmm3. Explicit fused ops require
                 // FMA3; splitting the multiply would round twice.
                 .vmla_f64x2 => "\xc4\xe2\xf1\xa8\xc3",
@@ -298,15 +306,24 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                     "\x66\x0f\xf4\xd8" ++ // yhi*xlo
                     "\x66\x0f\xd4\xd3\x66\x0f\x73\xf2\x20" ++
                     "\x66\x0f\xf4\xc1\x66\x0f\xd4\xc2",
+                // Products of the even and of the odd bytes as words. Only the low half of each counts.
+                .vmul_u8x16 => "\x66\x0f\x6f\xd0\x66\x0f\xd5\xd1" ++ // xmm2 = x * y, right in the even bytes
+                    "\x66\x0f\x71\xd0\x08\x66\x0f\x71\xd1\x08\x66\x0f\xd5\xc1" ++ // the odd bytes, moved down
+                    "\x66\x0f\x71\xf0\x08" ++ // and back up
+                    "\x66\x0f\x71\xf2\x08\x66\x0f\x71\xd2\x08\x66\x0f\xeb\xc2",
                 // Compute odd lanes separately. Discard high products
                 // with PSHUFD, then interleave low dwords and add.
-                .vmla_u32x4 => "\x66\x0f\x70\xd0\xb1" ++
-                    "\x66\x0f\xf4\xc1" ++
-                    "\x66\x0f\x70\xc9\xb1\x66\x0f\xf4\xd1" ++
-                    "\x66\x0f\x70\xc0\x88\x66\x0f\x70\xd2\x88" ++
-                    "\x66\x0f\x62\xc2\x66\x0f\xfe\xc3",
+                .vmul_u32x4 => product_u32x4,
+                .vmla_u32x4 => product_u32x4 ++ "\x66\x0f\xfe\xc3",
                 else => unreachable,
             });
+        },
+        .vwindow => {
+            const by = ssa.VectorOp.turn(aux).?.by;
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
+            try c.read(args[1], .rax);
+            // The end of the first moves down, the start of the second up: psrldq xmm0; pslldq xmm1; por.
+            try b.appendSlice(a, "\xf3\x0f\x6f\x08\x66\x0f\x73\xd8" ++ [_]u8{by} ++ "\x66\x0f\x73\xf9" ++ [_]u8{16 - by} ++ "\x66\x0f\xeb\xc1");
         },
         else => {
             if (!op.lanewise()) return error.UnsupportedOp;

@@ -1040,8 +1040,8 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
     let mut body = Scratch::new_in(alloc);
     let mut loose = Scratch::new_in(alloc);
     for &oid in &oids {
-        let hex = oid.hex();
-        let hex_str = core::str::from_utf8(&hex).map_err(io::Error::other)?;
+        let mut hex = [0; 40];
+        let hex_str = blaze_hex::encode_array_str(&oid.0, &mut hex);
         // Oid::hex always produces 40 ASCII digits.
         let (Some(fanout), Some(name)) = (hex_str.get(..2), hex_str.get(2..)) else {
             return Err(io::Error::other("invalid loose object hex path"));
@@ -1961,8 +1961,7 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
             head_bytes.push('\n');
         }
         Some(RefTarget::Direct(oid)) => {
-            let hex = oid.hex();
-            head_bytes.push_str(core::str::from_utf8(&hex).map_err(io::Error::other)?);
+            head_bytes.push_str(blaze_hex::encode_array_str(&oid.0, &mut [0; 40]));
             head_bytes.push('\n');
         }
         None => head_bytes.push_str("ref: refs/heads/main\n"),
@@ -1978,15 +1977,13 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
             RefTarget::Symbolic(_) => store.resolve_ref(r.name.as_str()).map_err(|e| io::Error::other(format!("{e}")))?,
         };
         if let Some(oid) = oid {
-            let hex = oid.hex();
-            packed_refs_bytes.push_str(core::str::from_utf8(&hex).map_err(io::Error::other)?);
+            packed_refs_bytes.push_str(blaze_hex::encode_array_str(&oid.0, &mut [0; 40]));
             packed_refs_bytes.push(' ');
             packed_refs_bytes.push_str(r.name.as_str());
             packed_refs_bytes.push('\n');
             if let Some(peeled) = r.peeled {
-                let phex = peeled.hex();
                 packed_refs_bytes.push('^');
-                packed_refs_bytes.push_str(core::str::from_utf8(&phex).map_err(io::Error::other)?);
+                packed_refs_bytes.push_str(blaze_hex::encode_array_str(&peeled.0, &mut [0; 40]));
                 packed_refs_bytes.push('\n');
             }
         }
@@ -2001,8 +1998,8 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
         .and_then(|start| pack_bytes.as_slice().get(start..))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing pack checksum"))?;
     let pack_sha = Oid(trailer.try_into().map_err(io::Error::other)?);
-    let pack_hex = pack_sha.hex();
-    let hex_str = core::str::from_utf8(&pack_hex).map_err(io::Error::other)?;
+    let mut pack_hex = [0; 40];
+    let hex_str = blaze_hex::encode_array_str(&pack_sha.0, &mut pack_hex);
 
     write_file_atomic(
         &out_git_dir.join("objects").join("pack").join(format!("pack-{hex_str}.pack")),

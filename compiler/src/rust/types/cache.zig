@@ -286,6 +286,10 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 return if (owner == cycle) error.Cycle else error.Reported;
             },
             vacant => {
+                switch (topic) {
+                    .scalar, .checked, .graph, .graphInConst, .contracts => try q.typeFirst(d),
+                    else => {},
+                }
                 if (state.cmpxchgStrong(vacant, first_owner + q.lane, .acquire, .monotonic) != null) continue;
                 var result: u32 = vacant;
                 errdefer publish(state, result);

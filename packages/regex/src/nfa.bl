@@ -9,15 +9,16 @@ use core::cmp::Ordering;
 use blaze_own::{Alloc, Erased, LinearGuard, cap::Vec, replace_linear};
 
 use super::parse::{AnchorKind, Ast, CharRange, Node, NodeId};
+use super::table::Sorts;
 use super::{Match, RegexError, RegexErrorKind, RegexLimits, RegexPlant};
 
 /// Dense index into [`Nfa::states`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct StateId(u32);
+pub(super) struct StateId(pub(super) u32);
 
 /// One Thompson NFA instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Inst {
+pub(super) enum Inst {
     Char {
         ch: char,
         case_insensitive: bool,
@@ -49,13 +50,32 @@ enum Inst {
     Match,
 }
 
+impl Inst {
+    /// The states that this one leads to.
+    pub(super) fn nexts(self) -> [Option<StateId>; 2] {
+        match self {
+            Inst::Char { next, .. }
+            | Inst::AnyChar { next, .. }
+            | Inst::Class { next, .. }
+            | Inst::Anchor { next, .. }
+            | Inst::Save { next, .. } => [Some(next), None],
+            Inst::Split { primary, secondary } => [Some(primary), Some(secondary)],
+            Inst::Match => [None, None],
+        }
+    }
+}
+
 /// Compiled Thompson NFA.
 pub(crate) struct Nfa<A: Allocator> {
     pub(super) storage: A,
     states: Vec<Inst>,
     ranges: Vec<CharRange>,
-    start: StateId,
+    pub(super) start: StateId,
+    /// The one [`Inst::Match`].
+    pub(super) last: StateId,
     num_groups: usize,
+    /// What the tables of a long scan need to know of the characters.
+    pub(super) sorts: Sorts,
 }
 
 impl<A: Allocator> core::fmt::Debug for Nfa<A> {
@@ -74,6 +94,7 @@ impl<A: Allocator> Drop for Nfa<A> {
     fn drop(&mut self) {
         replace_linear(&mut self.states, Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.ranges, Vec::new()).drop_with_fn(&self.storage, drop);
+        self.sorts.drop_in(&self.storage);
     }
 }
 
@@ -81,6 +102,11 @@ impl<A: Allocator> Nfa<A> {
     #[inline]
     pub(crate) fn state_count(&self) -> usize {
         self.states.len()
+    }
+
+    #[inline]
+    pub(super) fn states(&self) -> &[Inst] {
+        self.states.as_slice()
     }
 
     #[inline]
@@ -95,11 +121,13 @@ impl<A: Allocator> Nfa<A> {
 
     /// Search `text` starting from byte offset `start_pos` (which must be a UTF-8 char boundary).
     ///
-    /// Anchors observe the full `text`, not a sliced suffix.
+    /// Anchors observe the full `text`, not a sliced suffix. No match may end after `stop`:
+    /// `usize::MAX`, or where the match from `start_pos` is known to end.
     pub(crate) fn search_from<S: Allocator>(
         &self,
         text: &str,
         start_pos: usize,
+        stop: usize,
         vm: &mut PikeVmScratch<S>,
         remaining_steps: &mut usize,
         max_steps: usize,
@@ -262,7 +290,7 @@ impl<A: Allocator> Nfa<A> {
                 break;
             }
 
-            if next_char_info.is_none() {
+            if next_char_info.is_none() || pos >= stop {
                 break;
             }
             pos = next_pos;
@@ -417,22 +445,20 @@ impl<A: Allocator> Nfa<A> {
     }
 
     #[inline]
-    fn state(&self, id: StateId) -> Option<Inst> {
+    pub(super) fn state(&self, id: StateId) -> Option<Inst> {
         let Ok(idx) = usize::try_from(id.0) else { return None };
         self.states.get(idx).copied()
     }
 
-    fn class_matches(&self, range_start: u32, range_len: u32, negated: bool, ch: char) -> bool {
-        let Ok(start) = usize::try_from(range_start) else {
-            return negated;
-        };
-        let Ok(len) = usize::try_from(range_len) else {
-            return negated;
-        };
-        let Some(end) = start.checked_add(len) else {
-            return negated;
-        };
-        let slice = self.ranges.get(start..end).unwrap_or(&[]);
+    /// The sorted ranges of one class.
+    pub(super) fn class_ranges(&self, range_start: u32, range_len: u32) -> &[CharRange] {
+        let Ok(start) = usize::try_from(range_start) else { return &[] };
+        let Ok(len) = usize::try_from(range_len) else { return &[] };
+        self.ranges.as_slice().get(start..start.saturating_add(len)).unwrap_or(&[])
+    }
+
+    pub(super) fn class_matches(&self, range_start: u32, range_len: u32, negated: bool, ch: char) -> bool {
+        let slice = self.class_ranges(range_start, range_len);
         let found = if slice.len() <= 8 {
             let mut hit = false;
             for r in slice {
@@ -705,6 +731,13 @@ impl<S: Allocator> PikeVmScratch<S> {
         self.next.clear_for_step();
         for slot in self.best_slots.as_mut_slice() {
             *slot = None;
+        }
+    }
+
+    /// Sets the span of the whole match, for a search that wants no other group.
+    pub(crate) fn set_match(&mut self, found: Match) {
+        for (slot, at) in self.best_slots.as_mut_slice().iter_mut().zip([found.start, found.end]) {
+            *slot = Some(at);
         }
     }
 
@@ -1140,13 +1173,17 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
     drop(plan);
     drop(results);
     drop(frames);
-    Ok(Nfa {
+    let mut nfa = Nfa {
         storage,
         ranges: Vec::try_from_slice(ast.ranges.as_slice()).map_err(RegexError::alloc)?,
         states: LinearGuard::dismiss(states),
         start,
+        last: match_state,
         num_groups: ast.num_groups,
-    })
+        sorts: Sorts::NONE,
+    };
+    nfa.sort_characters(ast.nodes.as_slice())?;
+    Ok(nfa)
 }
 
 #[derive(Clone, Copy)]
@@ -1299,7 +1336,7 @@ fn charge_step(
 }
 
 #[inline]
-fn char_matches(expected: char, actual: char, case_insensitive: bool) -> bool {
+pub(super) fn char_matches(expected: char, actual: char, case_insensitive: bool) -> bool {
     if case_insensitive {
         expected.eq_ignore_ascii_case(&actual)
     } else {
@@ -1308,7 +1345,7 @@ fn char_matches(expected: char, actual: char, case_insensitive: bool) -> bool {
 }
 
 #[inline]
-fn is_word_byte(b: u8) -> bool {
+pub(super) fn is_word_byte(b: u8) -> bool {
     let letter = (b | 0x20).wrapping_sub(b'a') < 26;
     let digit = b.wrapping_sub(b'0') < 10;
     letter | digit | (b == b'_')
@@ -1368,7 +1405,7 @@ fn copy_thread_slots(
     }
 }
 
-fn try_fill_vec<T: Copy, A: Allocator>(
+pub(super) fn try_fill_vec<T: Copy, A: Allocator>(
     out: &mut Vec<T>,
     len: usize,
     value: T,

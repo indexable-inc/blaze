@@ -1,0 +1,71 @@
+//! The program `brc`.
+
+use std::{
+    io::{self, Write},
+    num::NonZeroUsize,
+    path::Path,
+    process::ExitCode,
+};
+
+use blaze_brc::summarize;
+use blaze_file_lines::Input;
+
+const HELP: &str = "Usage:\tbrc [OPTIONS] [FILE]
+
+Writes the least, mean and greatest number of each name in FILE, whose rows are NAME;NUMBER.
+FILE is ./measurements.txt if none is given, and - is the standard input.
+
+  -j, --threads N   use N threads, not one for each core
+  -h, --help        say this
+";
+
+fn main() -> ExitCode {
+    let mut file = None;
+    let mut threads = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                print!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            Some("-j" | "--threads") => {
+                let count = args.next().and_then(|count| count.to_str()?.parse().ok());
+                let Some(count) = count else { return usage("--threads needs a number from 1") };
+                threads = count;
+            }
+            Some(option) if option.len() > 1 && option.starts_with('-') => return usage(&format!("unknown option {option}")),
+            Some(_) | None if file.is_some() => return usage("more than one file"),
+            Some(_) | None => file = Some(move arg),
+        }
+    }
+    let file = file.unwrap_or_else(|| "./measurements.txt".into());
+    let input = if file == "-" { Ok(Input::stream(io::stdin())) } else { Input::open(Path::new(&file)) };
+    let done = input.map_err(|error| error.to_string()).and_then(|input| {
+        let stations = summarize(&input, threads).map_err(|error| error.to_string())?;
+        let mut line = Vec::new();
+        stations.write(mut line).map_err(|error| error.to_string())?;
+        line.push(b'\n');
+        Ok(line)
+    });
+    let line = match move done {
+        Ok(line) => line,
+        Err(error) => return failed(&format!("{}: {error}", file.display())),
+    };
+    let written = io::stdout().lock().write_all(&line);
+    match move written {
+        Ok(()) => ExitCode::SUCCESS,
+        // Nobody reads on: `brc | head -c 100`.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => failed(&format!("cannot write: {error}")),
+    }
+}
+
+fn failed(why: &str) -> ExitCode {
+    eprintln!("brc: {why}");
+    ExitCode::from(2)
+}
+
+fn usage(why: &str) -> ExitCode {
+    failed(&format!("{why}\n{HELP}"))
+}

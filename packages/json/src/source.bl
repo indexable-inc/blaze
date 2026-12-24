@@ -26,9 +26,10 @@ pub struct Text<'t> {
     word: String,
 }
 
-/// `bytes` as a `T`. Keys that the type does not have are an error.
-pub fn take<T: Take>(bytes: &[u8], limits: Limits) -> Result<T, Error> {
-    Text::new(bytes, limits)?.all()
+/// `bytes` as a `T`, under [`Limits::SHIPPED`]. Keys that the type does not have are an error.
+/// [`Text`] takes other limits and goes over such keys.
+pub fn from_slice<T: Take>(bytes: &[u8]) -> Result<T, Error> {
+    Text::new(bytes, Limits::SHIPPED)?.all()
 }
 
 impl<'t> Text<'t> {

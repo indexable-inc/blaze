@@ -1,16 +1,16 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..9efeba8f93f851967fe2ef2eb3593638fa0064e2
+index 0000000000000000000000000000000000000000..fb549653d5dc78b58256c95bbe9766ab18dda390
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+b39c3ce7972fabca9edacbd72776b8130e3346f685ebe1ab49a92a13a1e8ce5f
++263332dc4835e4da8263ff467b746a784ce8266eafcca6b5581fe3a506cf1b4d
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
-index 0000000000000000000000000000000000000000..13a1cb4b9444d356735c98a827212b3a77b4df80
+index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,59 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -54,6 +54,9 @@ index 0000000000000000000000000000000000000000..13a1cb4b9444d356735c98a827212b3a
 +# - std/src/sys/world.rs supplies the clock, random stream and environment of tests
 +#   named in fixed by the compiler. test/src/unchanged.rs snapshots their inputs
 +#   and test/src/lib.rs brackets the test body. Thread spawn inherits the world.
++#   Such a test has its own TMPDIR, HOME and XDG folders, made when it asks for one.
++# - std/src/sys/world.rs `refused`, called by the functions of std/src/sys/fs that write: when the
++#   system refuses a write, test/src/unchanged.rs names the path, the test and what allows it.
 +# - std/src/sys/world/schedule.rs orders threads and advances timed waits in fixed tests.
 +# - core/src/error_union.rs supplies the storage and conversions for Blaze error sets.
 +# - backtrace/src/symbolize/names.rs (new), chosen by backtrace/src/symbolize/mod.rs on macOS and
@@ -64,6 +67,9 @@ index 0000000000000000000000000000000000000000..13a1cb4b9444d356735c98a827212b3a
 +#   test can start the program, the entry that blaze makes calls the lang item `blaze_test_start`
 +#   (std/src/rt.rs) in place of `start`. In any other program the flag is a constant and the compiler leaves the test world out.
 +# - std/src/sys/pal/unix/stack_overflow/thread_info.rs keeps its rows in a sorted Vec.
++# - core/src/iter/traits/walk.rs (new) is the lang trait `Walk`, unstable under `blaze_walk`: how an iterator runs a
++#   `for` loop by itself. The adapters in core/src/iter/adapters, core/src/slice/iter.rs and core/src/str/iter.rs
++#   implement it at the end of each file. Nothing in library/ calls it; the compiler puts it in place of `next`.
 diff --git a/alloc/src/rcs/arc.rs b/alloc/src/rcs/arc.rs
 index 227a8d935f7171fa91c9233518ff869aebfb17f4..a58b652e3feb4b8e790dfcf6a0b22676583704fd 100644
 --- a/alloc/src/rcs/arc.rs
@@ -92,6 +98,18 @@ index 227a8d935f7171fa91c9233518ff869aebfb17f4..a58b652e3feb4b8e790dfcf6a0b22676
  static STATIC_INNER_SLICE: SliceArcInnerForStatic = SliceArcInnerForStatic {
      inner: ArcInner {
          strong: atomic::AtomicUsize::new(1),
+diff --git a/alloc/src/slice.rs b/alloc/src/slice.rs
+index 5583fce0b944d91f60174d9d6cee356ca392b0b6..21bcb5bf04d62522fe22c0d0281fd8cd67598822 100644
+--- a/alloc/src/slice.rs
++++ b/alloc/src/slice.rs
+@@ -369,6 +369,7 @@ impl<T> [T] {
+     #[rustc_conversion_suggestion]
+     #[stable(feature = "rust1", since = "1.0.0")]
+     #[inline]
++    #[lang = "blaze_preserves_count"]
+     pub fn to_vec(&self) -> Vec<T>
+     where
+         T: Clone,
 diff --git a/alloc/src/string.rs b/alloc/src/string.rs
 index 56d260c871d33fd2fb5ee864d0ccf35fd79496e9..e33e23f6784b5021c755c72a12959896c52ac56b 100644
 --- a/alloc/src/string.rs
@@ -111,7 +129,7 @@ index 56d260c871d33fd2fb5ee864d0ccf35fd79496e9..e33e23f6784b5021c755c72a12959896
      ///
      /// Given that the `String` is empty, this will not allocate any initial
 diff --git a/alloc/src/vec/mod.rs b/alloc/src/vec/mod.rs
-index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c98fb23a6 100644
+index 03702b19f92c76eb222d1d4056941ffbfcc9958b..5dd38992d4917fc1ff09ee8392a569fdbe401ddb 100644
 --- a/alloc/src/vec/mod.rs
 +++ b/alloc/src/vec/mod.rs
 @@ -449,6 +449,13 @@ pub struct Vec<T, #[stable(feature = "allocator_api", since = "1.100.0")] A: All
@@ -128,6 +146,14 @@ index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c
      /// Constructs a new, empty `Vec<T>`.
      ///
      /// The vector will not allocate until elements are pushed onto it.
+@@ -3881,6 +3888,7 @@ fn find_first_duplicate<T: PartialEq>(v: &[T], chunk_size: usize) -> Option<usiz
+ #[cfg(not(no_global_oom_handling))]
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[rustc_diagnostic_item = "vec_from_elem"]
++#[lang = "blaze_counted"]
+ pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
+     <T as SpecFromElem>::from_elem(elem, n, Global)
+ }
 diff --git a/backtrace/src/symbolize/demangle.rs b/backtrace/src/symbolize/demangle.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e563d5ce206a1f3a7e8d4e390a4a11ec1a998a7c
@@ -819,15 +845,386 @@ index dfaf59ae742de6269b462155a8dee140db227f33..9cef4554c55e747e0ddc549e1a59f019
  static OS_FUNCTIONS: atomic::AtomicPtr<OsFunctions> =
      atomic::AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
  
+diff --git a/core/src/iter/adapters/chain.rs b/core/src/iter/adapters/chain.rs
+index 5ece905f4aabfd8376482ed239b3e64b79bbeff9..4422c25d01c891a27cea24db10b4b16b58835352 100644
+--- a/core/src/iter/adapters/chain.rs
++++ b/core/src/iter/adapters/chain.rs
+@@ -339,3 +339,19 @@ fn and_then_or_clear<T, U>(opt: &mut Option<T>, f: impl FnOnce(&mut T) -> Option
+     }
+     x
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<A: Iterator, B: Iterator<Item = A::Item>> crate::iter::Walk for Chain<A, B> {
++    gen fn run(self) -> A::Item {
++        if let Some(a) = self.a {
++            for x in a {
++                yield x;
++            }
++        }
++        if let Some(b) = self.b {
++            for x in b {
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/cloned.rs b/core/src/iter/adapters/cloned.rs
+index 4de3af3f78510d8c8cc7397d3ebad7d74897763c..b2012adb2efe9bd0ffa4e37095c4767c957dd366 100644
+--- a/core/src/iter/adapters/cloned.rs
++++ b/core/src/iter/adapters/cloned.rs
+@@ -180,3 +180,12 @@ unsafe impl<I: InPlaceIterable> InPlaceIterable for Cloned<I> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, I: Iterator<Item = &'a T>, T: Clone + 'a> crate::iter::Walk for Cloned<I> {
++    gen fn run(self) -> T {
++        for x in self.it {
++            yield x.clone();
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/copied.rs b/core/src/iter/adapters/copied.rs
+index be4685f877a88198cfea75b2feec58623eb97419..fdc6ee22a6c847cc4c9e3bcc0fb63c3a0b3219b3 100644
+--- a/core/src/iter/adapters/copied.rs
++++ b/core/src/iter/adapters/copied.rs
+@@ -283,3 +283,12 @@ unsafe impl<I: InPlaceIterable> InPlaceIterable for Copied<I> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, I: Iterator<Item = &'a T>, T: Copy + 'a> crate::iter::Walk for Copied<I> {
++    gen fn run(self) -> T {
++        for x in self.it {
++            yield *x;
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/enumerate.rs b/core/src/iter/adapters/enumerate.rs
+index 916ba88e6160a86ec3f6cb58f6a9b6b0e660490b..d24336c3385b28401d986526e5f33a322e3b9873 100644
+--- a/core/src/iter/adapters/enumerate.rs
++++ b/core/src/iter/adapters/enumerate.rs
+@@ -315,3 +315,15 @@ impl<I: Default> Default for Enumerate<I> {
+         Enumerate::new(Default::default())
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator> crate::iter::Walk for Enumerate<I> {
++    gen fn run(mut self) -> (usize, I::Item) {
++        for x in self.iter {
++            let i = self.count;
++            // The impl of `Add` checks for overflow where the caller's crate asks for it.
++            self.count = crate::ops::Add::add(i, 1);
++            yield (i, x);
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/filter.rs b/core/src/iter/adapters/filter.rs
+index cf21536784a286219165a2ad7e580b15adf3de5c..c809388eb0c56a165cc8752c37bb24be4bcbfa1a 100644
+--- a/core/src/iter/adapters/filter.rs
++++ b/core/src/iter/adapters/filter.rs
+@@ -251,3 +251,14 @@ impl<I: TrustedLen> SpecAssumeCount for I {
+         unsafe { crate::hint::assert_unchecked(count <= upper) }
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, P: FnMut(&I::Item) -> bool> crate::iter::Walk for Filter<I, P> {
++    gen fn run(mut self) -> I::Item {
++        for x in self.iter {
++            if (self.predicate)(&x) {
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/filter_map.rs b/core/src/iter/adapters/filter_map.rs
+index 3fd7e16d1c1484ff21232a8f12c035613c649ccb..d47ad516c21cc21752056824e87d9de436fbaff4 100644
+--- a/core/src/iter/adapters/filter_map.rs
++++ b/core/src/iter/adapters/filter_map.rs
+@@ -211,3 +211,14 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for FilterMap<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> crate::iter::Walk for FilterMap<I, F> {
++    gen fn run(mut self) -> B {
++        for x in self.iter {
++            if let Some(y) = (self.f)(x) {
++                yield y;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/flatten.rs b/core/src/iter/adapters/flatten.rs
+index 7e3c69e29e96fc6275c8c7e8c5bcc45eca129fbe..2e1273fa303be8a7a4a93664013aa3bee392f8c4 100644
+--- a/core/src/iter/adapters/flatten.rs
++++ b/core/src/iter/adapters/flatten.rs
+@@ -954,3 +954,60 @@ where
+         }
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> crate::iter::Walk for FlatMap<I, U, F> {
++    gen fn run(self) -> U::Item {
++        for x in self.inner {
++            yield x;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I, U> crate::iter::Walk for Flatten<I>
++where
++    I: Iterator<Item: IntoIterator<IntoIter = U, Item = U::Item>>,
++    U: Iterator,
++{
++    gen fn run(self) -> U::Item {
++        for x in self.inner {
++            yield x;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I, U> crate::iter::Walk for FlattenCompat<I, U>
++where
++    I: Iterator<Item: IntoIterator<IntoIter = U, Item = U::Item>>,
++    U: Iterator,
++{
++    gen fn run(mut self) -> U::Item {
++        // A loop that is left ends the outer iterator before the inner one. Below it is the other way round, which only
++        // two destructors could tell.
++        if const { crate::mem::needs_drop::<I>() && crate::mem::needs_drop::<U>() } {
++            while let Some(x) = Iterator::next(&mut self) {
++                yield x;
++            }
++        } else {
++            if let Some(front) = self.frontiter {
++                for x in front {
++                    yield x;
++                }
++            }
++            if let Some(outer) = self.iter.into_inner() {
++                for inner in outer {
++                    for x in inner {
++                        yield x;
++                    }
++                }
++            }
++            if let Some(back) = self.backiter {
++                for x in back {
++                    yield x;
++                }
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/inspect.rs b/core/src/iter/adapters/inspect.rs
+index de94951bc80ff283da26ec3079c4b31fda81813a..2d14a5b0390b80e6ac0315447d9870ed032a59de 100644
+--- a/core/src/iter/adapters/inspect.rs
++++ b/core/src/iter/adapters/inspect.rs
+@@ -172,3 +172,13 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for Inspect<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, F: FnMut(&I::Item)> crate::iter::Walk for Inspect<I, F> {
++    gen fn run(mut self) -> I::Item {
++        for x in self.iter {
++            (self.f)(&x);
++            yield x;
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/map.rs b/core/src/iter/adapters/map.rs
+index e80a156f1ed11c9e6f6560bcd3ae5d804501edb6..a87505390a959bc61938a5f1007273e6de92a6ad 100644
+--- a/core/src/iter/adapters/map.rs
++++ b/core/src/iter/adapters/map.rs
+@@ -230,3 +230,12 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for Map<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<B, I: Iterator, F: FnMut(I::Item) -> B> crate::iter::Walk for Map<I, F> {
++    gen fn run(mut self) -> B {
++        for x in self.iter {
++            yield (self.f)(x);
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/map_while.rs b/core/src/iter/adapters/map_while.rs
+index 3e34427da6142ff9d683412ad0410678fdda8376..9f60a6082debc39b45887a26ba25806629af0225 100644
+--- a/core/src/iter/adapters/map_while.rs
++++ b/core/src/iter/adapters/map_while.rs
+@@ -88,3 +88,13 @@ unsafe impl<I: InPlaceIterable, P> InPlaceIterable for MapWhile<I, P> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> crate::iter::Walk for MapWhile<I, P> {
++    gen fn run(mut self) -> B {
++        for x in self.iter {
++            let Some(y) = (self.predicate)(x) else { break };
++            yield y;
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/skip.rs b/core/src/iter/adapters/skip.rs
+index 600e897b13bbdaadbc04e185ea249d1b779a3a74..025bcdd254b1b68dedf061edcaaba5e0e2248f5d 100644
+--- a/core/src/iter/adapters/skip.rs
++++ b/core/src/iter/adapters/skip.rs
+@@ -295,3 +295,14 @@ where
+ // I: TrustedLen would not.
+ #[unstable(feature = "trusted_len", issue = "37572")]
+ unsafe impl<I> TrustedLen for Skip<I> where I: Iterator + TrustedRandomAccess {}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator> crate::iter::Walk for Skip<I> {
++    gen fn run(mut self) -> I::Item {
++        if self.n == 0 || self.iter.nth(self.n - 1).is_some() {
++            for x in self.iter {
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/skip_while.rs b/core/src/iter/adapters/skip_while.rs
+index ced4fd8f2abc455e38b2f185321b50214d4045ff..de8de2ccab81319599ec167212672d85e40bc955 100644
+--- a/core/src/iter/adapters/skip_while.rs
++++ b/core/src/iter/adapters/skip_while.rs
+@@ -128,3 +128,15 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for SkipWhile<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, P: FnMut(&I::Item) -> bool> crate::iter::Walk for SkipWhile<I, P> {
++    gen fn run(mut self) -> I::Item {
++        for x in self.iter {
++            if self.flag || !(self.predicate)(&x) {
++                self.flag = true;
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/take.rs b/core/src/iter/adapters/take.rs
+index 3df2c708016444575ca8cf688cbf7f6f41f76b83..fa1e2afaf7b78d58933af5013059b2b4a2f297be 100644
+--- a/core/src/iter/adapters/take.rs
++++ b/core/src/iter/adapters/take.rs
+@@ -387,3 +387,19 @@ impl<F: FnMut() -> A, A> ExactSizeIterator for Take<crate::iter::RepeatWith<F>>
+         self.n
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator> crate::iter::Walk for Take<I> {
++    gen fn run(mut self) -> I::Item {
++        // One more would be asked for after the last, and somebody could see that.
++        if self.n != 0 {
++            for x in self.iter {
++                self.n -= 1;
++                yield x;
++                if self.n == 0 {
++                    break;
++                }
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/take_while.rs b/core/src/iter/adapters/take_while.rs
+index 6e40629567a83b666f6deffeaeece4bdc90b2f16..b3eedd8824869ff423d9c3ea583dd6d9b39c3930 100644
+--- a/core/src/iter/adapters/take_while.rs
++++ b/core/src/iter/adapters/take_while.rs
+@@ -129,3 +129,17 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for TakeWhile<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, P: FnMut(&I::Item) -> bool> crate::iter::Walk for TakeWhile<I, P> {
++    gen fn run(mut self) -> I::Item {
++        if !self.flag {
++            for x in self.iter {
++                if !(self.predicate)(&x) {
++                    break;
++                }
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/mod.rs b/core/src/iter/mod.rs
+index 9ddafd47807f2a3c297cfd85d8b2297bb11c3320..1004a0fd7ffd632530af20f25f75575053dad891 100644
+--- a/core/src/iter/mod.rs
++++ b/core/src/iter/mod.rs
+@@ -458,6 +458,8 @@ pub use self::traits::TrustedFused;
+ pub use self::traits::TrustedLen;
+ #[unstable(feature = "trusted_step", issue = "85731")]
+ pub use self::traits::TrustedStep;
++#[unstable(feature = "blaze_walk", issue = "none")]
++pub use self::traits::Walk;
+ #[stable(feature = "rust1", since = "1.0.0")]
+ pub use self::traits::{
+     DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Product, Sum,
+diff --git a/core/src/iter/traits/mod.rs b/core/src/iter/traits/mod.rs
+index 7639704d5799cdd7b8744a0071c25b3ffd9ce8f9..69d62e969fb1035b225f967b0564aff213099c6b 100644
+--- a/core/src/iter/traits/mod.rs
++++ b/core/src/iter/traits/mod.rs
+@@ -4,6 +4,7 @@ mod double_ended;
+ mod exact_size;
+ mod iterator;
+ mod marker;
++mod walk;
+ 
+ #[unstable(issue = "none", feature = "inplace_iteration")]
+ pub use self::marker::InPlaceIterable;
+@@ -11,6 +12,8 @@ pub use self::marker::InPlaceIterable;
+ pub use self::marker::TrustedFused;
+ #[unstable(feature = "trusted_step", issue = "85731")]
+ pub use self::marker::TrustedStep;
++#[unstable(feature = "blaze_walk", issue = "none")]
++pub use self::walk::Walk;
+ #[stable(feature = "rust1", since = "1.0.0")]
+ pub use self::{
+     accum::{Product, Sum},
+diff --git a/core/src/iter/traits/walk.rs b/core/src/iter/traits/walk.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0a1d8fd7b2ca36afbc07eab7e93fb19daf00f74
+--- /dev/null
++++ b/core/src/iter/traits/walk.rs
+@@ -0,0 +1,12 @@
++/// blaze: how an iterator runs a loop by itself, where that costs less than being asked for each value.
++///
++/// `for` over a type with this puts `run` in the place of the loop, and the body where `run` yields. An implementation
++/// promises that `run` yields what `next` would return until its first `None`, calls what belongs to others as often
++/// and in the same order, and ends what the iterator holds in the same order. Whatever has no implementation is asked.
++#[lang = "walk"]
++#[unstable(feature = "blaze_walk", issue = "none")]
++pub trait Walk: Iterator + Sized {
++    /// Yields everything that is left.
++    #[lang = "walk_run"]
++    gen fn run(self) -> Self::Item;
++}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 4974f62f15bcd89e391716f51b1b256afb86cbeb..cc0da5ac3671a6299d87370ee8b1828885975bd7 100644
+index 4974f62f15bcd89e391716f51b1b256afb86cbeb..945cc2d1825877cf6989310d6f712424fdf99887 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -63,6 +63,9 @@
  ))]
  #![no_core]
  #![rustc_coherence_is_core]
-+#![feature(associated_type_defaults, never_type)]
++#![feature(associated_type_defaults, gen_blocks, never_type)]
 +// blaze: `u3` and `i24` name integers of those widths here (`num::arbitrary`).
 +#![blaze::arbitrary_ints]
  #![rustc_preserve_ub_checks]
@@ -2380,6 +2777,31 @@ index 43fbda2adf4760f2a5b2f881187359f759087539..cf08c812f3d023d0746a99aad4618dca
      fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
          write!(formatter, "{}:{}:{}", self.file(), self.line, self.col)
      }
+diff --git a/core/src/ptr/const_ptr.rs b/core/src/ptr/const_ptr.rs
+index b5c4636cbb3843048d8f8c275ad360b4656a0013..7eaed46cceda813601535ca7e7e4d6c28c2d18ec 100644
+--- a/core/src/ptr/const_ptr.rs
++++ b/core/src/ptr/const_ptr.rs
+@@ -616,8 +616,8 @@ impl<T: PointeeSized> *const T {
+     where
+         T: Sized,
+     {
+-        let pointee_size = size_of::<T>();
+-        assert!(0 < pointee_size && pointee_size <= isize::MAX as usize);
++        // blaze: a constant, so that a function that must not panic may call this.
++        assert!(const { 0 < size_of::<T>() && size_of::<T>() <= isize::MAX as usize });
+         // SAFETY: the caller must uphold the safety contract for `ptr_offset_from`.
+         unsafe { intrinsics::ptr_offset_from(self, origin) }
+     }
+@@ -726,8 +726,7 @@ impl<T: PointeeSized> *const T {
+             ) => runtime_ptr_ge(this, origin)
+         );
+ 
+-        let pointee_size = size_of::<T>();
+-        assert!(0 < pointee_size && pointee_size <= isize::MAX as usize);
++        assert!(const { 0 < size_of::<T>() && size_of::<T>() <= isize::MAX as usize });
+         // SAFETY: the caller must uphold the safety contract for `ptr_offset_from_unsigned`.
+         unsafe { intrinsics::ptr_offset_from_unsigned(self, origin) }
+     }
 diff --git a/core/src/reflect.rs b/core/src/reflect.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4ba4148946
@@ -2848,6 +3270,217 @@ index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4b
 +    #[rustc_comptime]
 +    pub(super) fn blaze_fn_info<F>() -> super::FnInfo;
 +}
+diff --git a/core/src/slice/iter.rs b/core/src/slice/iter.rs
+index 1c721f2925eb5e1d897ec8a55fb46f274664cbd1..5d508ccdbafc4621c58a9d2f02eea89ec370a33d 100644
+--- a/core/src/slice/iter.rs
++++ b/core/src/slice/iter.rs
+@@ -3197,3 +3197,95 @@ impl<'a, T: 'a + fmt::Debug, P> fmt::Debug for ChunkByMut<'a, T, P> {
+         f.debug_struct("ChunkByMut").field("slice", &self.slice).finish()
+     }
+ }
++
++// blaze: each of these is one counter and one length.
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for Iter<'a, T> {
++    gen fn run(self) -> &'a T {
++        let all = self.as_slice();
++        let mut at = 0;
++        while at < all.len() {
++            // SAFETY: `at` is below the length.
++            yield unsafe { all.get_unchecked(at) };
++            // SAFETY: it was below the length.
++            at = unsafe { at.unchecked_add(1) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for crate::iter::Rev<Iter<'a, T>> {
++    gen fn run(self) -> &'a T {
++        let all = self.into_inner().as_slice();
++        let mut left = all.len();
++        while left != 0 {
++            // SAFETY: it is not 0.
++            left = unsafe { left.unchecked_sub(1) };
++            // SAFETY: it was at most the length and is one less.
++            yield unsafe { all.get_unchecked(left) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for IterMut<'a, T> {
++    gen fn run(self) -> &'a mut T {
++        let all = self.into_slice();
++        let len = all.len();
++        let first = all.as_mut_ptr();
++        let mut at = 0;
++        while at < len {
++            // SAFETY: `at` is below the length of a slice that is borrowed for `'a` and that nothing else here touches.
++            // Each element is lent once.
++            yield unsafe { &mut *first.add(at) };
++            // SAFETY: it was below the length.
++            at = unsafe { at.unchecked_add(1) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for Windows<'a, T> {
++    gen fn run(self) -> &'a [T] {
++        let (all, size) = (self.v, self.size.get());
++        let mut at = 0;
++        // `at` is at most the length: it grows by one while a window, which is not empty, still fits behind it.
++        while all.len() - at >= size {
++            // SAFETY: `at + size` is at most the length.
++            yield unsafe { all.get_unchecked(at..at.unchecked_add(size)) };
++            // SAFETY: `at` was below the length.
++            at = unsafe { at.unchecked_add(1) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for Chunks<'a, T> {
++    gen fn run(self) -> &'a [T] {
++        let all = self.v;
++        let mut at = 0;
++        while at < all.len() {
++            // SAFETY: `at` is at most the length, and what is added to it is at most what is left.
++            let end = unsafe { at.unchecked_add(cmp::min(all.len() - at, self.chunk_size)) };
++            // SAFETY: as above.
++            yield unsafe { all.get_unchecked(at..end) };
++            at = end;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for ChunksExact<'a, T> {
++    gen fn run(self) -> &'a [T] {
++        let (all, size) = (self.v, self.chunk_size);
++        let mut at = 0;
++        while all.len() - at >= size {
++            // SAFETY: `at + size` is at most the length.
++            let end = unsafe { at.unchecked_add(size) };
++            // SAFETY: as above.
++            yield unsafe { all.get_unchecked(at..end) };
++            at = end;
++        }
++    }
++}
+diff --git a/core/src/slice/memchr.rs b/core/src/slice/memchr.rs
+index fb99e86139d7ecd08e35cc4dc373e855b3622f2b..5176ac323fdb20dd46479c09521cfd2790b82a97 100644
+--- a/core/src/slice/memchr.rs
++++ b/core/src/slice/memchr.rs
+@@ -23,9 +23,12 @@ const fn contains_zero_byte(x: usize) -> bool {
+ #[inline]
+ #[must_use]
+ pub const fn memchr(x: u8, text: &[u8]) -> Option<usize> {
+-    // Fast path for small slices.
+-    let result =
+-        if text.len() < 2 * USIZE_BYTES { memchr_naive(x, text) } else { memchr_aligned(x, text) };
++    // Fast path for small slices. For arm64 the compiler makes the plain loop look at 16 bytes at a time.
++    let result = if text.len() < 2 * USIZE_BYTES || cfg!(target_arch = "aarch64") {
++        memchr_naive(x, text)
++    } else {
++        memchr_aligned(x, text)
++    };
+     if let Some(index) = result {
+         // SAFETY: Both implementations only return an index from within `text`.
+         unsafe { crate::hint::assert_unchecked(index < text.len()) };
+diff --git a/core/src/str/iter.rs b/core/src/str/iter.rs
+index 657d894d388788d20d25f25c017be1139566e89a..b97edaee5a04aa4a518ab8915ce3f45d1d1a8c73 100644
+--- a/core/src/str/iter.rs
++++ b/core/src/str/iter.rs
+@@ -1648,3 +1648,86 @@ macro_rules! escape_types_impls {
+ }
+ 
+ escape_types_impls!(EscapeDebug, EscapeDefault, EscapeUnicode);
++
++/// blaze: the character that starts at `at`, and where the next one does.
++///
++/// # Safety
++///
++/// `all` is UTF-8, and `at` is where a character of it starts.
++#[inline]
++unsafe fn char_at(all: &[u8], at: usize) -> (char, usize) {
++    // SAFETY: a character starts there, so it is below the length.
++    let x = unsafe { *all.get_unchecked(at) };
++    if x < 128 {
++        // SAFETY: it was below the length.
++        return (x as char, unsafe { at.unchecked_add(1) });
++    }
++    // SAFETY: as above.
++    let mut rest = unsafe { all.get_unchecked(at..) }.iter();
++    // SAFETY: `rest` is UTF-8 and not empty.
++    let ch = unsafe { char::from_u32_unchecked(next_code_point(&mut rest).unwrap_unchecked()) };
++    (ch, all.len() - rest.len())
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for Chars<'a> {
++    gen fn run(self) -> char {
++        let all = self.iter.as_slice();
++        let mut at = 0;
++        while at < all.len() {
++            // SAFETY: `all` is what is left of a `str`, and `at` is 0 or the end of a character.
++            let (ch, next) = unsafe { char_at(all, at) };
++            at = next;
++            yield ch;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for CharIndices<'a> {
++    gen fn run(self) -> (usize, char) {
++        let all = self.iter.iter.as_slice();
++        let mut at = 0;
++        while at < all.len() {
++            let index = self.front_offset + at;
++            // SAFETY: `all` is what is left of a `str`, and `at` is 0 or the end of a character.
++            let (ch, next) = unsafe { char_at(all, at) };
++            at = next;
++            yield (index, ch);
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for Bytes<'a> {
++    gen fn run(self) -> u8 {
++        for x in self.0 {
++            yield x;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for Lines<'a> {
++    gen fn run(self) -> &'a str {
++        let from = self.0.iter.0;
++        let Some(rest) = from.remainder() else { return };
++        let mut at = 0;
++        loop {
++            // SAFETY: `at` is 0 or behind a line feed.
++            let line = unsafe { rest.get_unchecked(at..) };
++            let Some(end) = crate::slice::memchr::memchr(b'\n', line.as_bytes()) else {
++                // What comes last keeps a carriage return, and is no line if it is empty. That is so too after `next_back`,
++                // which allows an empty last line but leaves none: it takes all that follows a line feed.
++                if !line.is_empty() {
++                    yield line;
++                }
++                return;
++            };
++            at += end + 1;
++            // SAFETY: a line feed is there.
++            let line = unsafe { line.get_unchecked(..end) };
++            yield line.strip_suffix('\r').unwrap_or(line);
++        }
++    }
++}
 diff --git a/core/src/str/pattern.rs b/core/src/str/pattern.rs
 index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b5954598e9a7a7 100644
 --- a/core/src/str/pattern.rs
@@ -2881,6 +3514,182 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      fn is_suffix_of<'a>(self, haystack: &'a str) -> bool
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
+diff --git a/core/src/str/validations.rs b/core/src/str/validations.rs
+index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa29691542 100644
+--- a/core/src/str/validations.rs
++++ b/core/src/str/validations.rs
+@@ -119,28 +119,104 @@ const fn contains_nonascii(x: usize) -> bool {
+     (x & NONASCII_MASK) != 0
+ }
+ 
++/// How many bytes at the start of `v` are whole and valid characters, as far as blocks of 64 bytes tell. The rest,
++/// and which byte is wrong in it, is for the caller to find.
++///
++/// "Validating UTF-8 In Less Than One Instruction Per Byte", Keiser and Lemire, 2020: two bytes next to each other
++/// say what can be wrong with them by three tables of 16 entries, and only the third and fourth byte of a character
++/// need a look further back.
++fn valid_blocks(v: &[u8]) -> usize {
++    use crate::simd::num::SimdUint;
++    use crate::simd::{Simd, simd_swizzle, u8x16 as Block};
++
++    const SHORT: u8 = 1 << 0;
++    const LONG: u8 = 1 << 1;
++    const OVERLONG_3: u8 = 1 << 2;
++    const LARGE: u8 = 1 << 3;
++    const SURROGATE: u8 = 1 << 4;
++    const OVERLONG_2: u8 = 1 << 5;
++    /// Also a character of four bytes above F4 8F, whose second byte is 80 to 8F.
++    const OVERLONG_4: u8 = 1 << 6;
++    const TWO_TAILS: u8 = 1 << 7;
++    const ANY: u8 = SHORT | LONG | TWO_TAILS;
++    const LEAD: Block = Simd::from_array([
++        LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG,
++        TWO_TAILS, TWO_TAILS, TWO_TAILS, TWO_TAILS,
++        SHORT | OVERLONG_2, SHORT, SHORT | OVERLONG_3 | SURROGATE, SHORT | LARGE | OVERLONG_4,
++    ]);
++    const LEAD_LOW: Block = Simd::from_array([
++        ANY | OVERLONG_2 | OVERLONG_3 | OVERLONG_4, ANY | OVERLONG_2, ANY, ANY,
++        ANY | LARGE, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4,
++        ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4,
++        ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4 | SURROGATE, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4,
++    ]);
++    const NEXT: Block = Simd::from_array([
++        SHORT, SHORT, SHORT, SHORT, SHORT, SHORT, SHORT, SHORT,
++        LONG | OVERLONG_2 | TWO_TAILS | OVERLONG_3 | OVERLONG_4, LONG | OVERLONG_2 | TWO_TAILS | OVERLONG_3 | LARGE,
++        LONG | OVERLONG_2 | TWO_TAILS | SURROGATE | LARGE, LONG | OVERLONG_2 | TWO_TAILS | SURROGATE | LARGE,
++        SHORT, SHORT, SHORT, SHORT,
++    ]);
++
++    /// Bits set where a byte of `block`, which follows `before`, breaks a rule.
++    #[inline(always)]
++    fn wrong(before: Block, block: Block) -> Block {
++        let one: Block = simd_swizzle!(before, block, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]);
++        let two: Block = simd_swizzle!(before, block, [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
++        let three: Block = simd_swizzle!(before, block, [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
++        let pair = LEAD.swizzle_dyn(one >> Simd::splat(4))
++            & LEAD_LOW.swizzle_dyn(one & Simd::splat(15))
++            & NEXT.swizzle_dyn(block >> Simd::splat(4));
++        let tail = two.saturating_sub(Simd::splat(0xE0 - 0x80)) | three.saturating_sub(Simd::splat(0xF0 - 0x80));
++        pair ^ (tail & Simd::splat(0x80))
++    }
++
++    let (blocks, _) = v.as_chunks::<64>();
++    let mut before = Block::splat(0);
++    let mut at = 0;
++    for block in blocks {
++        let (parts, _) = block.as_chunks::<16>();
++        let [a, b, c, d] = [parts[0], parts[1], parts[2], parts[3]].map(Block::from_array);
++        let bad = if (a | b | c | d).reduce_max() < 0x80 {
++            // Only a character that the block before began and did not end is wrong here.
++            const ENDED: Block = Simd::from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF]);
++            before.saturating_sub(ENDED)
++        } else {
++            wrong(before, a) | wrong(a, b) | wrong(b, c) | wrong(c, d)
++        };
++        if bad.reduce_max() != 0 {
++            break;
++        }
++        before = d;
++        at += 64;
++    }
++    // The last character may go on behind the last block that was looked at.
++    let tail = v[..at].iter().rev().take(3).take_while(|&&b| (b as i8) < -64).count();
++    match v[..at - tail].last() {
++        // Its width is 0 if no character starts so, and what follows was not looked at.
++        Some(&lead) if lead >= 0xC0 && utf8_char_width(lead) != tail + 1 => at - tail - 1,
++        _ => at,
++    }
++}
++
+ /// Walks through `v` checking that it's a valid UTF-8 sequence,
+ /// returning `Ok(())` in that case, or, if it is invalid, `Err(err)`.
+ #[inline(always)]
+ #[rustc_allow_const_fn_unstable(const_eval_select)] // fallback impl has same behavior
+ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+-    let mut index = 0;
++    let mut index = const_eval_select!(
++        @capture { v: &[u8] } -> usize:
++        if const {
++            0
++        } else {
++            valid_blocks(v)
++        }
++    );
+     let len = v.len();
+ 
+     const USIZE_BYTES: usize = size_of::<usize>();
+ 
+-    let ascii_block_size = 2 * USIZE_BYTES;
+-    let blocks_end = if len >= ascii_block_size { len - ascii_block_size + 1 } else { 0 };
+-    // Below, we safely fall back to a slower codepath if the offset is `usize::MAX`,
+-    // so the end-to-end behavior is the same at compiletime and runtime.
+-    let align = const_eval_select!(
+-        @capture { v: &[u8] } -> usize:
+-        if const {
+-            usize::MAX
+-        } else {
+-            v.as_ptr().align_offset(USIZE_BYTES)
+-        }
+-    );
++    const ASCII_BLOCK_WORDS: usize = 4;
++    let ptr = v.as_ptr();
+ 
+     while index < len {
+         let old_offset = index;
+@@ -216,32 +292,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+             }
+             index += 1;
+         } else {
+-            // Ascii case, try to skip forward quickly.
+-            // When the pointer is aligned, read 2 words of data per iteration
+-            // until we find a word containing a non-ascii byte.
+-            if align != usize::MAX && align.wrapping_sub(index).is_multiple_of(USIZE_BYTES) {
+-                let ptr = v.as_ptr();
+-                while index < blocks_end {
+-                    // SAFETY: since `align - index` and `ascii_block_size` are
+-                    // multiples of `USIZE_BYTES`, `block = ptr.add(index)` is
+-                    // always aligned with a `usize` so it's safe to dereference
+-                    // both `block` and `block.add(1)`.
+-                    unsafe {
+-                        let block = ptr.add(index) as *const usize;
+-                        // break if there is a nonascii byte
+-                        let zu = contains_nonascii(*block);
+-                        let zv = contains_nonascii(*block.add(1));
+-                        if zu || zv {
+-                            break;
+-                        }
+-                    }
+-                    index += ascii_block_size;
++            // Ascii case, try to skip forward quickly: blocks of words while no
++            // byte in them has its high bit, then words up to the first byte
++            // that has. The reads need no alignment.
++            while len - index >= ASCII_BLOCK_WORDS * USIZE_BYTES {
++                // SAFETY: the block ends at or before the end of `v`.
++                let [a, b, c, d] =
++                    unsafe { ptr.add(index).cast::<[usize; ASCII_BLOCK_WORDS]>().read_unaligned() };
++                if contains_nonascii(a | b | c | d) {
++                    break;
+                 }
+-                // step from the point where the wordwise loop stopped
+-                while index < len && v[index] < 128 {
+-                    index += 1;
++                index += ASCII_BLOCK_WORDS * USIZE_BYTES;
++            }
++            while len - index >= USIZE_BYTES {
++                // SAFETY: the word ends at or before the end of `v`.
++                let word = unsafe { ptr.add(index).cast::<usize>().read_unaligned() };
++                let high_bits = usize::from_le(word) & NONASCII_MASK;
++                if high_bits != 0 {
++                    index += high_bits.trailing_zeros() as usize / 8;
++                    break;
+                 }
+-            } else {
++                index += USIZE_BYTES;
++            }
++            while index < len && v[index] < 128 {
+                 index += 1;
+             }
+         }
 diff --git a/core/src/ub_checks.rs b/core/src/ub_checks.rs
 index f25781ea8ce5aef2c332b19246c1b5c7e041b2c6..459e193a9aad2601f00d86a47acc8314ff85e090 100644
 --- a/core/src/ub_checks.rs
@@ -3100,7 +3909,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..83886b68fc6606ccc8a6e5516d107f47
      print_to(args, stderr, "stderr");
  }
 diff --git a/std/src/lib.rs b/std/src/lib.rs
-index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..144303fb476de103abb3b66b12dd279a36236199 100644
+index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..f379ad664039cdc31682c2c8c3e5dd96fa2a8b48 100644
 --- a/std/src/lib.rs
 +++ b/std/src/lib.rs
 @@ -528,9 +528,28 @@ pub use core::convert;
@@ -3112,7 +3921,7 @@ index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..144303fb476de103abb3b66b12dd279a
 +pub use core::reflect;
 +#[doc(hidden)]
 +#[unstable(feature = "blaze_test_world", issue = "none")]
-+pub use sys::world::blaze_test_world;
++pub use sys::world::{blaze_test_world, blaze_test_refused};
  #[stable(feature = "futures_api", since = "1.36.0")]
  pub use core::future;
  #[stable(feature = "core_hint", since = "1.27.0")]
@@ -3604,7 +4413,7 @@ index edd7d8dfb092d708fed63feced9c5beb89800053..4f7eca9d79b70ceb5c79b7b1ceb15e2f
      where
          F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 diff --git a/std/src/panicking.rs b/std/src/panicking.rs
-index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54acf333c5a4 100644
+index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..7e2c7bf0a5efd8de0755900a389c125a38f1436d 100644
 --- a/std/src/panicking.rs
 +++ b/std/src/panicking.rs
 @@ -137,6 +137,7 @@ static HOOK: RwLock<Hook> = RwLock::new(Hook::Default);
@@ -3718,15 +4527,18 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54ac
      match *HOOK.read() {
          // Some platforms (like wasm) know that printing to stderr won't ever actually
          // print anything, and if that's the case we can skip the default
-@@ -839,6 +854,7 @@ fn panic_with_hook(
+@@ -839,6 +854,10 @@ fn panic_with_hook(
  /// This is the entry point for `resume_unwind`.
  /// It just forwards the payload to the panic runtime.
  #[cfg_attr(panic = "immediate-abort", inline)]
++// To count a panic and to unwind print nothing. A panic inside the panic hook or inside `always_abort`,
++// and an unwinder that cannot start, print one line and abort.
++#[blaze::limit(io, trusted = "it prints only where the process ends at once, so no caller can see it")]
 +#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
  pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
      if let Some(must_abort) = panic_count::increase(false) {
          match must_abort {
-@@ -879,6 +895,7 @@ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+@@ -879,6 +898,7 @@ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
  #[inline(never)]
  #[cfg_attr(not(test), rustc_std_internal_symbol)]
  #[cfg(not(panic = "immediate-abort"))]
@@ -3734,7 +4546,7 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54ac
  fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
      let code = __rust_start_panic(msg);
      rtabort!("failed to initiate panic, error {code}")
-@@ -886,6 +903,7 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
+@@ -886,6 +906,7 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
  
  #[cfg_attr(not(test), rustc_std_internal_symbol)]
  #[cfg(panic = "immediate-abort")]
@@ -4177,10 +4989,10 @@ index f9ecec0c7304f362606e1accbc73b4c1278bcedf..e7f8849629e351ef47d1e413c66d5fb6
          let _guard = ENV_LOCK.write();
          cvt(unsafe { libc::unsetenv(nbuf.as_ptr()) }).map(drop)
 diff --git a/std/src/sys/fs/mod.rs b/std/src/sys/fs/mod.rs
-index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb7bfa833d 100644
+index e15841b363d18c04f47852151142797d6ce9f3d7..8597c1ca4ec8a452ff66c35befe531f4e5f94b42 100644
 --- a/std/src/sys/fs/mod.rs
 +++ b/std/src/sys/fs/mod.rs
-@@ -65,28 +65,73 @@ pub use imp::{
+@@ -65,84 +65,206 @@ pub use imp::{
      FileTimes, FileType, OpenOptions, ReadDir,
  };
  
@@ -4192,6 +5004,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn remove_file(path: &Path) -> io::Result<()> {
+-    with_native_path(path, &imp::unlink)
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(path) {
 +        with_native_path(path, &imp::unlink)?;
@@ -4199,11 +5012,12 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +        return Ok(());
 +    }
 +    crate::sys::world::write(path);
-     with_native_path(path, &imp::unlink)
++    crate::sys::world::refused(path, with_native_path(path, &imp::unlink))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+-    with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(old) && crate::sys::world::private(new) {
 +        with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))?;
@@ -4213,11 +5027,12 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    }
 +    crate::sys::world::write(old);
 +    crate::sys::world::write(new);
-     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))
++    crate::sys::world::refused(new, crate::sys::world::refused(old, with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
+-    with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(old) && crate::sys::world::private(new) {
 +        with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))?;
@@ -4227,11 +5042,12 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    }
 +    crate::sys::world::write(old);
 +    crate::sys::world::write(new);
-     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))
++    crate::sys::world::refused(new, crate::sys::world::refused(old, with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn remove_dir(path: &Path) -> io::Result<()> {
+-    with_native_path(path, &imp::rmdir)
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(path) {
 +        with_native_path(path, &imp::rmdir)?;
@@ -4239,7 +5055,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +        return Ok(());
 +    }
 +    crate::sys::world::write(path);
-     with_native_path(path, &imp::rmdir)
++    crate::sys::world::refused(path, with_native_path(path, &imp::rmdir))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
@@ -4253,8 +5069,9 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    crate::sys::world::write(path);
      // FIXME: use with_native_path on all platforms
      #[cfg(not(windows))]
-     return imp::remove_dir_all(path);
-@@ -94,11 +139,27 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+-    return imp::remove_dir_all(path);
++    return crate::sys::world::refused(path, imp::remove_dir_all(path));
+     #[cfg(windows)]
      with_native_path(path, &imp::remove_dir_all)
  }
  
@@ -4282,12 +5099,17 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
      // FIXME: use with_native_path on all platforms
      #[cfg(windows)]
      return imp::symlink(original, link);
-@@ -108,33 +169,81 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
-     })
+     #[cfg(not(windows))]
+-    with_native_path(original, &|original| {
++    crate::sys::world::refused(link, with_native_path(original, &|original| {
+         with_native_path(link, &|link| imp::symlink(original, link))
+-    })
++    }))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn hard_link(original: &Path, link: &Path) -> io::Result<()> {
+-    with_native_path(original, &|original| {
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(link) && crate::sys::world::private(original) {
 +        with_native_path(original, &|a| with_native_path(link, &|b| imp::link(a, b)))?;
@@ -4295,9 +5117,10 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +        return Ok(());
 +    }
 +    crate::sys::world::unsupported();
-     with_native_path(original, &|original| {
++    crate::sys::world::refused(link, with_native_path(original, &|original| {
          with_native_path(link, &|link| imp::link(original, link))
-     })
+-    })
++    }))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
@@ -4328,8 +5151,9 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn set_permissions(path: &Path, perm: FilePermissions) -> io::Result<()> {
+-    with_native_path(path, &|path| imp::set_perm(path, perm.clone()))
 +    crate::sys::world::write(path);
-     with_native_path(path, &|path| imp::set_perm(path, perm.clone()))
++    crate::sys::world::refused(path, with_native_path(path, &|path| imp::set_perm(path, perm.clone())))
  }
  
  pub fn set_permissions_nofollow(path: &Path, perm: FilePermissions) -> io::Result<()> {
@@ -4363,8 +5187,9 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    }
      // FIXME: use with_native_path on all platforms
      #[cfg(not(windows))]
-     return imp::copy(from, to);
-@@ -142,7 +251,20 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+-    return imp::copy(from, to);
++    return crate::sys::world::refused(to, imp::copy(from, to));
+     #[cfg(windows)]
      with_native_path(from, &|from| with_native_path(to, &|to| imp::copy(from, to)))
  }
  
@@ -4398,7 +5223,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
      with_native_path(path, &|path| imp::set_times_nofollow(path, times.clone()))
  }
 diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
-index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb13047c182 100644
+index 76560a8e2eeaef6750d0992cecdfc2929950e979..00c5f9dec863c8cc5917cc0111225389e8f61a3e 100644
 --- a/std/src/sys/fs/unix.rs
 +++ b/std/src/sys/fs/unix.rs
 @@ -54,6 +54,7 @@ use crate::os::unix::prelude::*;
@@ -4680,7 +5505,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn custom_flags(&mut self, flags: i32) {
          self.custom_flags = flags;
      }
-@@ -1228,7 +1284,61 @@ impl fmt::Debug for OpenOptions {
+@@ -1228,8 +1284,63 @@ impl fmt::Debug for OpenOptions {
  }
  
  impl File {
@@ -4711,6 +5536,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
 +
 +    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+-        run_path_with_cstr(path, &|path| File::open_c(path, opts))
 +        if world::current().is_some() {
 +            if opts.custom_flags != 0 {
 +                world::unsupported();
@@ -4739,10 +5565,12 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
 +            } else { world::unsupported(); }
 +            return Ok(file);
 +        }
-         run_path_with_cstr(path, &|path| File::open_c(path, opts))
++        let file = run_path_with_cstr(path, &|path| File::open_c(path, opts));
++        if opts.write || opts.append { world::refused(path, file) } else { file }
      }
  
-@@ -1245,7 +1355,15 @@ impl File {
+     pub fn open_c(path: &CStr, opts: &OpenOptions) -> io::Result<File> {
+@@ -1245,7 +1356,15 @@ impl File {
          Ok(File(unsafe { FileDesc::from_raw_fd(fd) }))
      }
  
@@ -4758,7 +5586,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
          let fd = self.as_raw_fd();
  
          cfg_has_statx! {
-@@ -1465,16 +1583,25 @@ impl File {
+@@ -1465,16 +1584,25 @@ impl File {
          }
      }
  
@@ -4784,7 +5612,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
          self.0.read_vectored(bufs)
      }
-@@ -1484,27 +1611,45 @@ impl File {
+@@ -1484,27 +1612,45 @@ impl File {
          self.0.is_read_vectored()
      }
  
@@ -4830,7 +5658,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
          self.0.write_vectored(bufs)
      }
  
-@@ -1513,19 +1658,35 @@ impl File {
+@@ -1513,19 +1659,35 @@ impl File {
          self.0.is_write_vectored()
      }
  
@@ -4866,7 +5694,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
          let (whence, pos) = match pos {
              // Casting to `i64` is fine, too large values will end up as
-@@ -1538,6 +1699,7 @@ impl File {
+@@ -1538,6 +1700,7 @@ impl File {
          Ok(n as u64)
      }
  
@@ -4874,7 +5702,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn size(&self) -> Option<io::Result<u64>> {
          match self.file_attr().map(|attr| attr.size()) {
              // Fall back to default implementation if the returned size is 0,
-@@ -1547,10 +1709,12 @@ impl File {
+@@ -1547,10 +1710,12 @@ impl File {
          }
      }
  
@@ -4887,7 +5715,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn duplicate(&self) -> io::Result<File> {
          self.0.duplicate().map(File)
      }
-@@ -1560,7 +1724,14 @@ impl File {
+@@ -1560,7 +1725,14 @@ impl File {
          Ok(())
      }
  
@@ -4902,12 +5730,13 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
          cfg_select! {
              any(
                  target_os = "redox",
-@@ -1728,7 +1899,16 @@ impl DirBuilder {
+@@ -1728,8 +1900,17 @@ impl DirBuilder {
          DirBuilder { mode: 0o777 }
      }
  
 +    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn mkdir(&self, p: &Path) -> io::Result<()> {
+-        run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
 +        world::write(p);
 +        #[cfg(any(target_os = "macos", target_os = "linux"))]
 +        if world::private(p) {
@@ -4916,10 +5745,11 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
 +            entry_changed(p);
 +            return Ok(());
 +        }
-         run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
++        world::refused(p, run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ())))
      }
  
-@@ -1780,6 +1960,7 @@ impl AsFd for File {
+     #[cfg(not(target_os = "wasi"))]
+@@ -1780,6 +1961,7 @@ impl AsFd for File {
  
  impl AsRawFd for File {
      #[inline]
@@ -4927,7 +5757,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      fn as_raw_fd(&self) -> RawFd {
          self.0.as_raw_fd()
      }
-@@ -1873,6 +2054,34 @@ impl fmt::Debug for Mode {
+@@ -1873,6 +2055,34 @@ impl fmt::Debug for Mode {
  }
  
  pub fn readdir(path: &Path) -> io::Result<ReadDir> {
@@ -4962,7 +5792,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      let ptr = run_path_with_cstr(path, &|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?;
      if ptr.is_null() {
          Err(Error::last_os_error())
-@@ -2098,6 +2307,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
+@@ -2098,6 +2308,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
      Ok(())
  }
  
@@ -4978,7 +5808,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
  pub fn stat(p: &CStr) -> io::Result<FileAttr> {
      cfg_has_statx! {
          if let Some(ret) = unsafe { try_statx(
-@@ -2666,3 +2884,76 @@ mod remove_dir_impl {
+@@ -2666,3 +2885,76 @@ mod remove_dir_impl {
          run_path_with_cstr(p, &remove_dir_all_modern)
      }
  }
@@ -6384,10 +7214,10 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b
      }
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8604e6d56
+index 0000000000000000000000000000000000000000..5206ed2a5da5fd432dc23fc0a485ad9ae83eaa0f
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,302 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -6449,23 +7279,28 @@ index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8
 +    enter(test.map(|(name, env, folder)| {
 +        let mut hash = DefaultHasher::new();
 +        name.hash(&mut hash);
++        let own = folder.join(format!("own-{:016x}", hash.finish()));
++        let mut env = env.to_vec();
++        for &(variable, dir) in FOLDERS {
++            env.retain(|(k, _)| k != variable);
++            env.push((variable.into(), own.join(dir).into()));
++        }
 +        Arc::new(World {
-+            children: child::Starts::test(name, env, folder.clone(), hash.finish()),
-+            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
++            children: child::Starts::test(name, &env, folder.clone(), hash.finish()),
++            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), own: own.clone(), made: Vec::new(), log: Some(Vec::new()) }),
 +            seed: Mutex::new(hash.finish()),
 +            schedule: schedule::Schedule::new(name, hash.finish(), folder),
-+            env: Mutex::new(env.to_vec()),
++            env: Mutex::new(env),
 +        })
 +    }));
 +    schedule::root(test_is_fixed);
 +    let world = previous?;
 +    if !world.schedule.finish() { return None; }
 +    let mut files = world.files.lock().ok()?;
-+    if files.made {
-+        match crate::fs::remove_dir_all(&files.temp) {
-+            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
-+            _ => {}
-+        }
++    // A program that the test started can have made them too.
++    match crate::fs::remove_dir_all(&files.own) {
++        Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
++        _ => {}
 +    }
 +    world.children.collect(files.log.take()?)
 +}
@@ -6505,13 +7340,16 @@ index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8
 +}
 +
 +pub(crate) fn env() -> Option<Environment> {
-+    Some(current()?.env.lock().unwrap().clone())
++    let vars = current()?.env.lock().unwrap().clone();
++    for (key, value) in &vars { own_folder(key, value); }
++    Some(vars)
 +}
 +
 +pub(crate) fn getenv(key: &OsStr) -> Option<Option<OsString>> {
 +    let world = current()?;
-+    let vars = world.env.lock().unwrap();
-+    Some(vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
++    let value = world.env.lock().unwrap().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
++    if let Some(value) = &value { own_folder(key, value); }
++    Some(value)
 +}
 +
 +pub(crate) fn change(key: &OsStr, value: Option<&OsStr>) -> Option<io::Result<()>> {
@@ -6535,27 +7373,72 @@ index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8
 +struct Files {
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    identities: Vec<((u64, u64), PathBuf)>,
-+    temp: PathBuf,
-+    made: bool,
++    /// The parent of the test's own folders, in which it leaves nothing to be compared.
++    own: PathBuf,
++    /// Those that somebody asked for.
++    made: Vec<&'static str>,
 +    log: Option<Vec<u8>>,
 +}
 +
-+pub(crate) fn temp_dir() -> Option<PathBuf> {
++/// The variables that name a folder, and the folder that each test has for it (compiler/src/project/confined.zig).
++const FOLDERS: &[(&str, &str)] = &[
++    ("TMPDIR", "tmp"),
++    ("HOME", "home"),
++    #[cfg(target_os = "macos")]
++    ("CFFIXED_USER_HOME", "home"),
++    ("XDG_CACHE_HOME", "cache"),
++    ("XDG_CONFIG_HOME", "config"),
++    ("XDG_DATA_HOME", "data"),
++    ("XDG_STATE_HOME", "state"),
++];
++
++pub(crate) fn temp_dir() -> Option<PathBuf> { folder("tmp") }
++
++/// Makes the folder when it is asked for: most tests need none.
++fn folder(name: &'static str) -> Option<PathBuf> {
 +    let world = current()?;
 +    // No other slot may try to create the same directory while the
 +    // reentrant filesystem hook needs the files lock released.
 +    let _native = schedule::native();
 +    let mut files = world.files.lock().unwrap();
-+    if !files.made {
-+        let dir = files.temp.clone();
++    let dir = files.own.join(name);
++    if !files.made.contains(&name) {
++        files.made.push(name);
 +        drop(files);
 +        // Do not hold the hook lock across a call back into sys::fs.
-+        let ok = crate::fs::create_dir(&dir).is_ok();
-+        files = world.files.lock().unwrap();
-+        files.made = ok;
-+        if !ok { files.log = None; }
++        // A program that the test started finds what the test left there.
++        if crate::fs::create_dir_all(&dir).is_err() { unsupported(); }
 +    }
-+    Some(files.temp.clone())
++    Some(dir)
++}
++
++/// A test can have changed the variable.
++fn own_folder(key: &OsStr, value: &OsStr) {
++    let Some(world) = current() else { return };
++    for &(variable, dir) in FOLDERS {
++        if key == variable && *value == *world.files.lock().unwrap().own.join(dir).as_os_str() { folder(dir); }
++    }
++}
++
++/// What the harness says of a refused write. Programs that are no tests have nothing to say, and no code for it.
++static REFUSED: crate::sync::OnceLock<fn(&Path)> = crate::sync::OnceLock::new();
++
++#[doc(hidden)]
++#[unstable(feature = "blaze_test_world", issue = "none")]
++pub fn blaze_test_refused(say: fn(&Path)) {
++    let _ = REFUSED.set(say);
++}
++
++/// The error does not have the path, so whoever runs the tests is told it here.
++#[blaze::footprint(world_files, trusted = "a refused write outside the test's folders discards the test log")]
++pub(crate) fn refused<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
++    let Err(error) = &result else { return result };
++    if !matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::EROFS)) { return result; }
++    if let Some(say) = REFUSED.get() {
++        let _native = schedule::native();
++        say(path);
++    }
++    result
 +}
 +
 +// Linking and renaming from outside invalidate the whole observation.
@@ -6565,7 +7448,7 @@ index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8
 +    }
 +    let Some(world) = current() else { return false };
 +    let files = world.files.lock().unwrap();
-+    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
++    path.starts_with(&files.own) && !path.components().any(|c| c == Component::ParentDir)
 +}
 +
 +pub(crate) fn unsupported() {
@@ -6627,7 +7510,7 @@ index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8
 +    let mut files = world.files.lock().unwrap();
 +    if let Some(i) = files.identities.iter().position(|x| x.0 == key) {
 +        if let Some(p) = path {
-+            if p != files.identities[i].1 && !p.starts_with(&files.temp) {
++            if p != files.identities[i].1 && !p.starts_with(&files.own) {
 +                files.log = None;
 +            }
 +        }
@@ -6639,7 +7522,7 @@ index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8
 +}
 diff --git a/std/src/sys/world/child.rs b/std/src/sys/world/child.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..dcfd7c971aa7aa1e645aa9ae9f6b843f5a0622c0
+index 0000000000000000000000000000000000000000..c70af66835f5eb053a624284d37df4275643b322
 --- /dev/null
 +++ b/std/src/sys/world/child.rs
 @@ -0,0 +1,135 @@
@@ -6678,7 +7561,7 @@ index 0000000000000000000000000000000000000000..dcfd7c971aa7aa1e645aa9ae9f6b843f
 +    let world = current()?;
 +    let starts = &world.children;
 +    let time = now()?;
-+    let temp = temp_dir()?;
++    let own = world.files.lock().unwrap().own.clone();
 +    let _native = schedule::native();
 +    enter(None);
 +    let path = Path::new(program);
@@ -6697,7 +7580,7 @@ index 0000000000000000000000000000000000000000..dcfd7c971aa7aa1e645aa9ae9f6b843f
 +    state.1.push(request.with_extension("done"));
 +    drop(state);
 +    let mut data = format!("{seed} {} {}", time.as_secs(), time.subsec_nanos()).into_bytes();
-+    for value in [OsStr::new(&starts.name), temp.as_os_str()].into_iter()
++    for value in [OsStr::new(&starts.name), own.as_os_str()].into_iter()
 +        .chain(starts.programs.iter().map(|p| p.as_os_str()))
 +    {
 +        data.push(0);
@@ -6725,7 +7608,7 @@ index 0000000000000000000000000000000000000000..dcfd7c971aa7aa1e645aa9ae9f6b843f
 +        let Some(secs) = numbers.next().and_then(|v| v.parse::<u64>().ok()) else { return };
 +        let Some(ns) = numbers.next().and_then(|v| v.parse::<u32>().ok()) else { return };
 +        let Some(name) = fields.next().and_then(|v| crate::str::from_utf8(v).ok()) else { return };
-+        let Some(temp) = fields.next() else { return };
++        let Some(own) = fields.next() else { return };
 +        let programs: Vec<_> = fields.map(|p| PathBuf::from(OsStr::from_bytes(p))).collect();
 +        if !env::current_exe().and_then(fs::canonicalize).is_ok_and(|p| programs.contains(&p)) { return; }
 +        INSTALLED.store(true, Ordering::Relaxed);
@@ -6737,7 +7620,7 @@ index 0000000000000000000000000000000000000000..dcfd7c971aa7aa1e645aa9ae9f6b843f
 +        enter(Some(Arc::new(World {
 +            children: Starts { name: name.into(), folder, programs, report: Some(request.with_extension("done")),
 +                sequence: Mutex::new((seed, Vec::new())) },
-+            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), temp: PathBuf::from(OsStr::from_bytes(temp)), made: true, log: Some(Vec::new()) }),
++            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), own: PathBuf::from(OsStr::from_bytes(own)), made: Vec::new(), log: Some(Vec::new()) }),
 +            seed: Mutex::new(seed), schedule, env: Mutex::new(env::vars_os().collect()),
 +        })));
 +        schedule::root(true);
@@ -7828,10 +8711,10 @@ index eea136c450121d8a95f595ba52496129a796e6ba..a90ff51428fd41ab0320b5d38a2691fd
          TestExecTime(duration)
 diff --git a/test/src/unchanged.rs b/test/src/unchanged.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3410d1419
+index 0000000000000000000000000000000000000000..e16da18fa7bd8dcc6c84ea8f1b83655e57f7fe70
 --- /dev/null
 +++ b/test/src/unchanged.rs
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,140 @@
 +//! `blaze test` runs only the tests that can do something else than when they last passed. It names a folder in
 +//! `BLAZE_TESTS`: `leave` has a line for each test that needs no run, and `log` gets a line for each that ran.
 +
@@ -7868,6 +8751,8 @@ index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3
 +        shared.push((name.to_owned(), group.parse::<u32>().unwrap()));
 +    }
 +    GROUPS.set(shared).expect("called once");
++    #[cfg(unix)]
++    refusals::start(&folder);
 +    let mut vars: Vec<_> = env::vars_os()
 +        .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_"))
 +        .collect();
@@ -7891,6 +8776,8 @@ index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3
 +static INPUTS: OnceLock<(Vec<String>, Vec<(OsString, OsString)>)> = OnceLock::new();
 +
 +pub(crate) fn enter(name: &str) -> bool {
++    #[cfg(unix)]
++    refusals::NAME.with(|x| name.clone_into(&mut x.borrow_mut()));
 +    if let Some((fixed, vars)) = INPUTS.get() {
 +        if fixed.binary_search_by(|s| s.as_str().cmp(name)).is_ok() {
 +            let _ = std::blaze_test_world(Some((name, vars, FOLDER.get().unwrap().clone())));
@@ -7906,5 +8793,65 @@ index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3
 +        let index = fixed.binary_search_by(|s| s.as_str().cmp(name)).unwrap();
 +        log.push(0); // Detect short writes.
 +        let _ = fs::write(FOLDER.get().unwrap().join(format!("inputs-{index}")), log);
++    }
++}
++
++/// Says which write was refused, whose, and what would allow it. The system's error says none of this.
++#[cfg(unix)]
++mod refusals {
++    use std::cell::RefCell;
++    use std::ffi::OsString;
++    use std::os::unix::ffi::OsStringExt;
++    use std::path::{Path, PathBuf};
++    use std::sync::OnceLock;
++    use std::{env, fs};
++
++    thread_local! {
++        /// Of the test in this thread. A thread that a test starts has none, and its words stand below the test's name.
++        pub(super) static NAME: RefCell<String> = const { RefCell::new(String::new()) };
++    }
++
++    /// The workspace, three texts, and then where the program may write: compiler/src/project/confined.zig.
++    static TOLD: OnceLock<Vec<PathBuf>> = OnceLock::new();
++
++    pub(super) fn start(folder: &Path) {
++        let Ok(told) = fs::read(folder.join("writes")) else { return };
++        let told = told.split(|&b| b == 0).map(|x| OsString::from_vec(x.to_vec()).into()).collect();
++        if TOLD.set(told).is_ok() {
++            std::blaze_test_refused(say);
++        }
++    }
++
++    fn say(path: &Path) {
++        let Some([root, may, before, after, dirs @ ..]) = TOLD.get().map(Vec::as_slice) else { return };
++        let Ok(cwd) = env::current_dir() else { return };
++        let Some(place) = place(&cwd.join(path)) else { return };
++        // There the file itself refuses it, such as one without the right to write.
++        if dirs.iter().any(|dir| place.starts_with(dir)) {
++            return;
++        }
++        let test = NAME.with(|x| x.borrow().clone());
++        let test = if test.is_empty() { "a thread of the test".to_owned() } else { format!("the test `{test}`") };
++        eprintln!("error: {test} may not write {}", place.display());
++        eprintln!("note: it may write {}", may.display());
++        let inside = if root.as_os_str().is_empty() { None } else { place.strip_prefix(root).ok() };
++        let Some(name) = inside else {
++            return eprintln!("note: this lies outside the workspace, and nothing in a manifest can allow it");
++        };
++        if name.iter().any(|part| part.as_encoded_bytes().starts_with(b".")) {
++            return eprintln!("note: it is hidden, and nothing in a manifest can allow it");
++        }
++        // The folder, because the file may not be there yet.
++        let named = name.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(name);
++        eprintln!("note: if the tests of this package have to write there, say {}{}{}", before.display(), named.display(), after.display());
++    }
++
++    /// Where `path` lies in truth. Its last names can be missing.
++    fn place(path: &Path) -> Option<PathBuf> {
++        path.ancestors().find_map(|at| {
++            let real = fs::canonicalize(at).ok()?;
++            let rest = path.strip_prefix(at).ok()?;
++            Some(if rest.as_os_str().is_empty() { real } else { real.join(rest) })
++        })
 +    }
 +}

@@ -3,13 +3,20 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const inliner = @import("inliner.zig");
+const Address = @import("address.zig");
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 
 const Domain = struct {
+    module: *const ssa.Module,
     fuel: u8 = 48,
     target: ?u32 = null,
     exact: bool = true,
+
+    fn found(d: *Domain, target: u32) void {
+        if (d.target == null) d.target = target;
+        if (d.target.? != target) d.exact = false;
+    }
 
     fn visit(d: *Domain, f: *const ssa.Function, id: Id) void {
         if (d.fuel == 0 or id >= f.insts.len) {
@@ -18,15 +25,15 @@ const Domain = struct {
         }
         d.fuel -= 1;
         const v = f.insts.get(id);
-        if (v.ty != .ptr) {
+        if (v.ty != .ptr and v.ty != .u64) {
             d.exact = false;
             return;
         }
         switch (v.op) {
-            .copy => d.visit(f, v.lhs),
-            .fn_ptr => {
-                if (d.target == null) d.target = v.aux;
-                if (d.target.? != v.aux) d.exact = false;
+            .copy, .reinterpret => d.visit(f, v.lhs),
+            .fn_ptr => d.found(v.aux),
+            .add => if (method(d.module, f, id)) |id_| d.found(id_) else {
+                d.exact = false;
             },
             .select => {
                 d.visit(f, v.rhs);
@@ -44,6 +51,43 @@ const Domain = struct {
     }
 };
 
+/// The function that an entry of a vtable leads to, if `sum` adds the distance that is stored there to where it is stored.
+/// So a call through `&dyn Trait` whose type is known after all is a call of one function.
+fn method(m: *const ssa.Module, f: *const ssa.Function, sum: Id) ?u32 {
+    const address = Address.of(f, sum) orelse return null;
+    if (address.scale != 1) return null;
+    for (address.parts, [_]Id{ address.parts[1], address.parts[0] }) |distance, table| {
+        const signed = f.insts.get(distance);
+        if (signed.op != .asr or !by32(f, signed)) continue;
+        const wide = f.insts.get(signed.lhs);
+        if (wide.op != .shl or !by32(f, wide)) continue;
+        const load = f.insts.get(wide.lhs);
+        if (load.op != .load32) continue;
+        const at = (constantPlace(f, load.lhs) orelse continue) + load.rhs;
+        const start = f.insts.get(table);
+        if (start.op != .str_ptr or start.lhs +% address.at != at) continue;
+        const entries = m.vtable_entries.items;
+        const i = std.sort.partitionPoint(ssa.VtableEntry, entries, at, struct {
+            fn before(place: u64, e: ssa.VtableEntry) bool {
+                return e.rodata_offset < place;
+            }
+        }.before);
+        if (i != entries.len and entries[i].rodata_offset == at) return entries[i].callee;
+    }
+    return null;
+}
+
+fn by32(f: *const ssa.Function, shift: ssa.Inst) bool {
+    return f.insts.items(.op)[shift.rhs] == .const_u64 and f.constValueAt(shift.rhs) == 32;
+}
+
+/// How far into the constants of the module an address is.
+fn constantPlace(f: *const ssa.Function, address: Id) ?u64 {
+    const place = Address.known(f, address);
+    const x = f.insts.get(place.from);
+    return if (x.op == .str_ptr and place.at <= x.rhs) x.lhs + place.at else null;
+}
+
 pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
     return promote(a, m, id, true);
 }
@@ -55,7 +99,7 @@ pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
     var candidate: ?struct { site: usize, target: u32 } = null;
     for (f.insts.items(.op), 0..) |*op, i| {
         if (op.* != .call_indirect) continue;
-        var domain: Domain = .{};
+        var domain: Domain = .{ .module = m };
         domain.visit(f, f.insts.items(.aux)[i]);
         const target = domain.target orelse continue;
         if (target >= m.functions.items.len) continue;
@@ -69,7 +113,7 @@ pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
                 op.* = .call;
                 f.insts.items(.aux)[i] = target;
                 count += 1;
-            } else if (speculate and candidate == null and !f.unwinds(i) and id != target and f.insts.len <= 4096 and callee.insts.len <= 155 and callee.blocks.items.len != 0) {
+            } else if (speculate and candidate == null and f.insts.items(.ty)[f.insts.items(.aux)[i]] == .ptr and !f.unwinds(i) and id != target and f.insts.len <= 4096 and callee.insts.len <= 155 and callee.blocks.items.len != 0) {
                 candidate = .{ .site = i, .target = target };
             }
         }
@@ -157,4 +201,39 @@ fn guard(a: Allocator, f: *ssa.Function, site: usize, target: u32) !void {
     try @import("cfg.zig").rebuildPreds(a, &out);
     f.deinit(a);
     f.* = out;
+}
+
+test "a method that comes from a constant vtable is called by name" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Which entry the distance is read from, and to which the program adds it.
+    // The number of that place is added to the start of the constants, or at last.
+    for ([_][2]u32{ .{ 0, 0 }, .{ 1, 1 }, .{ 0, 1 }, .{ 2, 2 } }) |entry| for ([_]bool{ false, true }) |last| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        for ([_][]const u8{ "drop", "write" }) |name| {
+            var g = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
+            defer g.deinit();
+            g.switchToBlock(try g.createBlock());
+            try g.ret(try g.param(0));
+            _ = try m.addFunction(a, try g.finish());
+        }
+        const table = try m.addVtable(a, &@as([16]u8, @splat(0)), &.{ 0, 1 });
+        var b = try ssa.SsaBuilder.init(a, "calls", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const base = try b.reinterpret(try b.strPtr(table, 24), .u64);
+        const by = try b.constU64(32);
+        const far = try b.asr(try b.shl(try b.load32(base, 16 + 4 * entry[0]), by), by);
+        const place = try b.constU64(16 + 4 * entry[1]);
+        const to = if (last) try b.add(try b.add(base, far), place) else try b.add(try b.add(base, place), far);
+        try b.ret(try b.callIndirect(to, .u64, &.{try b.param(0)}));
+        const id = try m.addFunction(a, try b.finish());
+        const known = entry[0] == entry[1] and entry[0] < 2;
+        try t.expectEqual(@intFromBool(known), try run(a, &m, id));
+        const f = &m.functions.items[id];
+        const call = std.mem.findScalar(ssa.Op, f.insts.items(.op), .call);
+        try t.expectEqual(known, call != null);
+        if (call) |i| try t.expectEqual(entry[0], f.insts.items(.aux)[i]);
+    };
 }

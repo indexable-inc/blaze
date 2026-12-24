@@ -100,6 +100,27 @@ const instances = [_]Case{
     .{ null, "", "drop(1); 0" },
     // Only substitution reveals the exclusive borrow at the end of f.
     .{ "conflict", contexts ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { &h.0 }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
+    // Both bounds are about `Hd` here, with a lifetime each.
+    .{ null, contexts ++ alike ++ "fn f<B: Al, V: Al>(b: &B, v: &V) -> i32 { let e = Er::new(b); let h = e.lend(); let _t = Txt(1); may(); 1 }", "let x = 1; f(&Hd(&x), &Hd(&x))" },
+    .{ "conflict", contexts ++ alike ++ "fn f<'r, T, B: Al, V: Al>(h: &'r mut Heap, value: T, b: &B, v: &V) -> &'r i32 { let _e = Er::new(b); &h.0 }", "let x = 1; let mut h = Heap(0); *f(&mut h, Buf(1), &Hd(&x), &Hd(&x))" },
+    // What ends the value is a local `Hd`, and the bound of `B` is about one that the caller has.
+    .{ null, contexts ++ alike ++ "impl<'a> Long for Hd<'a> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
+    .{ "dangling", contexts ++ alike ++ "impl Long for Hd<'static> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
+    // The impl makes the local lifetime the caller's.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a> Long for Two<'a, 'a> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    .{ null, contexts ++ alike ++ pairs ++ "impl<'a, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    // Here the local one would have to outlive the caller's.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a: 'b, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    // A loss: this one is right. The impl has a condition, so only the bound of `B` is asked, and it is about the caller's lifetimes.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a: 'b, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(r, tie(&n)); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    // The instance knows the value of `impl Walk`, and the signature of `walk` does not say which lifetimes are in it.
+    .{ null, contexts ++ walks ++ "fn keys<A>(t: &Table<A>, h: &mut Heap) -> i32 { let mut w = t.walk(); let mut e = Bag(0, w.step()); e.1 = w.step(); e.end(h); 1 }", "let mut h = Heap(0); keys(&Table(2, 3), &mut h)" },
+    // The loan behind that value is still there when the argument ends.
+    .{ null, contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, 1)" },
+    // The function around the closure proved `&'a &'b i32` well formed for it, and the impl of `Show` asks that.
+    .{ null, contexts ++ calls ++ "fn go<T: Show>(x: T) -> i32 { text(|| { let _y = x; }) }", "let n = 1; go(&&n)" },
+    .{ null, contexts ++ calls ++ "fn item<T: Show>() {} fn go<T: Show>(_x: T) -> i32 { text(item::<T>) }", "let n = 1; go(&&n)" },
+    .{ "unproved_loan", contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
@@ -113,6 +134,50 @@ const instances = [_]Case{
 const race = "trait Branch { type Out; fn poll(self)->Self::Out; } struct One; fn either<A: Branch, B: Branch>(a: A, b: B)->i32 { lose(a.poll()); lose(b.poll()); 0 } ";
 const plain = "fn lose<T>(value: T) { let _ = value; } ";
 
+const calls =
+    \\#[lang="tuple_trait"] trait Tuple {}
+    \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A: Tuple> { #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self, a: A) -> Self::Output; }
+    \\trait Show {} impl Show for i32 {} impl<X: Show> Show for &X {}
+    \\fn text<F: FnOnce()>(write: F) -> i32 { let mut h = Heap(0); let b = Buf(1); write(); b.end(&mut h); h.0 }
+    \\
+;
+const alike =
+    \\trait Al { fn give(&self) -> i32; }
+    \\struct Hd<'a>(&'a i32);
+    \\impl<'a> Al for Hd<'a> { fn give(&self) -> i32 { *self.0 } }
+    \\impl<'a, X: Al> Al for &'a X { fn give(&self) -> i32 { 1 } }
+    \\struct Lent<'a>(&'a i32);
+    \\struct Er<A>(A, i32);
+    \\impl<A: Al> Er<A> { fn new(a: A) -> Er<A> { Er(a, 1) } fn lend(&self) -> Lent<'_> { Lent(&self.1) } }
+    \\#[blaze::linear] struct Txt(i32);
+    \\impl<'a, 'b> With<&'a Lent<'b>> for Txt { fn end(self, _h: &'a Lent<'b>) { let Txt(_) = self; } }
+    \\fn may() {}
+    \\trait Long {}
+    \\struct Both<B>(B, i32);
+    \\#[blaze::linear] struct Slow(i32);
+    \\impl<'a, C: Long> With<&'a C> for Slow { fn end(self, _h: &'a C) { let Slow(_) = self; } }
+    \\
+;
+const ends = " fn f<T, B: Long>(b: Both<B>, value: T) -> i32 { let n = 1; let k = Hd(&n); let _v = value; 2 }";
+/// `Tie` keeps its lifetime exact, so none of the two in `Two` can become shorter.
+const pairs =
+    \\struct Tie<'a>(*mut &'a i32);
+    \\fn tie<'a>(_x: &'a i32) -> Tie<'a> { Tie(0 as *mut &'a i32) }
+    \\struct Two<'a, 'b>(Tie<'a>, Tie<'b>);
+    \\
+;
+const mixed = " fn f<'r, T, B: Long>(b: Both<B>, r: Tie<'r>, value: T) -> i32 { let n = 1; ";
+const walks =
+    \\trait Walk { type Item; fn step(&mut self) -> Self::Item; }
+    \\struct By<'a, A>(&'a A);
+    \\impl<'a, A> Walk for By<'a, A> { type Item = &'a A; fn step(&mut self) -> &'a A { self.0 } }
+    \\struct Table<A>(A, i32);
+    \\impl<A> Table<A> { fn walk(&self) -> impl Walk<Item = &A> + '_ { By(&self.0) } }
+    \\impl Heap { fn walk(&self) -> impl Walk<Item = &i32> + '_ { By(&self.0) } }
+    \\#[blaze::linear] struct Bag<T>(i32, T);
+    \\impl<T> With<&mut Heap> for Bag<T> { fn end(self, h: &mut Heap) { let Bag(n, _t) = self; h.0 = n; } }
+    \\
+;
 /// Teardown by the one binding in scope that provides the context.
 const contexts =
     \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
@@ -140,6 +205,10 @@ const teardowns = [_]Case{
     .{ "linear_drop", "", "let _b = Buf(1); let mut h = Heap(0); 0" },
     .{ "linear_drop", "", "let h = Heap(0); let _b = Buf(1); 0" },
     .{ "linear_drop", "fn f(h: &Heap) { let _b = Buf(1); }", "0" },
+    // A panic alone loses it. Its caller ends it otherwise.
+    .{ null, "fn other() {} fn f() -> Buf { let b = Buf(1); other(); b }", "let mut h = Heap(0); let b = f(); free(b, &mut h); 0" },
+    .{ null, "fn other() -> i32 { 1 } struct Two { a: Buf, n: i32 } fn f() -> Two { Two { a: Buf(1), n: other() } }", "let mut h = Heap(0); let t = f(); free(t.a, &mut h); 0" },
+    .{ "linear_drop", "fn other() {} fn f() { let b = Buf(1); other(); }", "f(); 0" },
     // Two could, and none is preferred.
     .{ "linear_context", "", "let mut g = Heap(0); let mut h = Heap(0); let _b = Buf(1); 0" },
     .{ "linear_context", "fn f(g: &Heap, h: &Heap) { let _s = Slot(1); }", "0" },
@@ -147,6 +216,7 @@ const teardowns = [_]Case{
     .{ null, "fn f(h: &Heap) { let h = h; let _s = Slot(1); }", "f(&Heap(0)); 0" },
     .{ null, "", "let mut g = Heap(0); let mut g = Heap(0); let _b = Buf(1); 0" },
     .{ "linear_context", "fn f(g: &Heap, h: &Heap, k: &Heap) { let g = h; let _s = Slot(1); }", "0" },
+    .{ null, "fn f(g: &Heap, h: &Heap) { let g = h; let _s = Slot(1); }", "0" },
     .{ null, "fn f(g: &mut Heap, h: &mut Heap) { let b = Buf(1); free(b, g); }", "0" },
     // The context is used where the value ends, and only if it is still owed.
     .{ "moved", "fn eat(_h: Heap) {}", "let mut h = Heap(0); let _b = Buf(1); eat(h); 0" },
@@ -190,8 +260,18 @@ const teardowns = [_]Case{
 };
 const view = "#[blaze::linear] struct View<'a>(&'a i32); impl<'a> With<&Heap> for View<'a> { fn end(self, _h: &Heap) { let View(_) = self; } } fn see(v: View<'_>, h: &Heap) { v.end(h) } ";
 
+const grows = "fn push(b: &mut Buf) using h: &mut Heap { b.0 += 1; } fn tick() {} ";
+
 /// The digits are the order in which values ended.
 const orders = [_]struct { i32, []const u8, []const u8 }{
+    // The nearer provider has the same type, but never received the request.
+    .{ 7, "fn make(h: &mut Heap) -> Buf { Buf(7) }", "let mut outer = Heap(0); let mut inner = Heap(0); with alloc = &mut inner { let x = make(&mut outer); } outer.0 + inner.0 * 10" },
+    .{ 5, "fn make() -> Buf using h: &mut Heap { Buf(5) }", "let mut outer = Heap(0); let mut inner = Heap(0); with alloc = &mut outer { let x = make(); } outer.0 + inner.0 * 10" },
+    // Nothing says who made it: the end takes what a call here would take.
+    .{ 70, "", "let mut other = Heap(0); let mut inner = Heap(0); with alloc = &mut inner { let x = Buf(7); } other.0 + inner.0 * 10" },
+    // What came with `&mut m` made it, wherever `m` ends.
+    .{ 7, grows, "let mut a = Heap(0); let mut b = Heap(0); { let mut m = Buf(6); with alloc = &mut a { push(&mut m); } with alloc = &mut b { tick(); } } a.0 + b.0 * 10" },
+    .{ 7, grows, "let mut a = Heap(0); let mut c = Heap(0); with alloc = &mut c { let mut m = Buf(6); with alloc = &mut a { push(&mut m); } } a.0 + c.0 * 10" },
     // Fields in declaration order, each at most once.
     .{ 123, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let _c = Buf(3); let _t = Two { a: Buf(1), b: Buf(2) }; } h.0" },
     .{ 21, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let t = Two { a: Buf(1), b: Buf(2) }; free(t.b, &mut h); } h.0" },
@@ -280,7 +360,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 23 });
+    try audit.expect(.{ .drop_with = 24 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
@@ -295,10 +375,11 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());
     }
-    try audit.expect(.{ .drop_with = 11 });
+    try audit.expect(.{ .drop_with = 16 });
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
+    try audit.expect(.{ .drop_with = 10 });
 }
 
 test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {
@@ -320,6 +401,7 @@ test "rust.ext_effects drop_with transfers glue on return, residual and unwind" 
     for ([_]struct { []const u8, i32 }{
         .{ fixture ++ start ++ "}", 123 },
         .{ fixture ++ start ++ "raise()}", 1000123 },
+        .{ fixture ++ "} } fn make(h:&mut H,p:*mut i32)->Value{Value(Field(p))} fn run(p:*mut i32){let mut other=0; let mut first=H(p); let mut second=H(&raw mut other); let v=make(&mut first,p); raise()}", 1000123 },
         .{ fixture ++ "raise()" ++ start ++ "}", 1000123 },
         .{ fixture ++ "} } fn work(p:*mut i32,x:i32)->i32{let mut h=H(p); let v=Value(Field(p)); let y=x?; log(p,4); y} fn run(p:*mut i32){work(p,0);}", 123 },
     }) |case| {
@@ -409,6 +491,7 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
         \\fn call() {}
     ;
     try run(&.{
+        .{ null, setup, "let h = Heap(0); with alloc = h { let t = open(); call(); } 0" },
         .{ null, setup, "let rollback = &Heap(0); let alloc = *rollback; let t = open(); call(); t.end(alloc); 0" },
         // Two names for one value leave nothing to choose, unless one of them can change.
         .{ null, setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
@@ -416,5 +499,168 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
         .{ "linear_context", setup, "let mut rollback = Heap(0); let alloc = rollback; rollback = Heap(1); let t = open(); call(); t.end(alloc); 0" },
         .{ "linear_context", setup, "let first = Heap(0); let scratch = Heap(1); let alloc = scratch; let t = open(); call(); t.end(alloc); 0" },
     }, false);
-    try audit.expect(.{ .drop_with = 3 });
+    try audit.expect(.{ .drop_with = 4 });
+}
+
+test "rust.ext_effects the maker selects the end provider across moves and joins" {
+    const make = contexts ++ "fn make(h: &mut Heap) -> Buf { Buf(h.0) } fn relay(h: &mut Heap) -> Buf { make(h) } fn tick() {} ";
+    try run(&.{
+        .{ null, make ++ "fn f(a: &Heap) { let b = &*a; let c = b; let v = Slot(1); }", "0" },
+        .{ "wrong_provider", make ++ "fn wrapped(a: &mut Heap) -> Option<Buf> { Some(make(a)) }", "let mut a = Heap(1); let mut b = Heap(2); if let Some(v) = wrapped(&mut a) { v.end(&mut b); } 0" },
+        // Which of two it was matters only where both could end the value.
+        .{ null, make ++ "fn choose(a: &mut Heap, b: &mut Heap) -> Buf { make(a) }", "let mut a = Heap(1); let mut b = Heap(2); let x = choose(&mut a, &mut b); x.end(&mut a); 0" },
+        .{ "linear_context", make ++ "fn choose(a: &mut Heap, b: &mut Heap) -> Buf { make(a) }", "let mut a = Heap(1); let mut b = Heap(2); let x = choose(&mut a, &mut b); 0" },
+        // The provider goes with the value.
+        .{ null, make ++ "struct Both(Heap, Buf); fn both() -> Both { let mut a = Heap(1); let x = make(&mut a); Both(a, x) }", "let Both(mut a, x) = both(); x.end(&mut a); 0" },
+        .{ null, make, "let mut h = Heap(1); let mut a = h; let v = Buf(2); 0" },
+        .{ null, make ++ "struct Boxed(Buf);", "let mut a = Heap(1); let mut b = Heap(2); let x = relay(&mut a); let y = Boxed(x); tick(); 0" },
+        .{ null, make, "let mut a = Heap(1); let mut b = Heap(2); loop { let x = make(&mut a); tick(); if b.0 == 2 { break; } } 0" },
+        .{ "wrong_provider", make ++ "struct PairOfHeaps(Heap, Heap);", "let mut p = PairOfHeaps(Heap(1), Heap(2)); let a = &mut p.0; let b = &mut p.1; let x = make(a); x.end(b); 0" },
+        .{ "wrong_provider", make, "let mut a = Heap(1); let mut b = Heap(2); let x = make(&mut a); x.end(&mut b); 0" },
+        .{ "provider_gone", make, "let mut b = Heap(2); let x = { let mut a = Heap(1); make(&mut a) }; 0" },
+        .{ "linear_context", make ++ "fn f(a: &mut Heap, b: &mut Heap, c: bool) { let x = if c { make(a) } else { make(b) }; }", "0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 4 });
+}
+
+test "rust.ext_effects a written lifetime chooses a provider before erasure" {
+    const setup = contexts ++
+        \\#[blaze::linear] struct Lease<'a>(&'a i32);
+        \\impl<'a> With<&Heap> for Lease<'a> { fn end(self, h: &Heap) { let Lease(_) = self; } }
+        \\fn lease<'a>(a: &'a Heap, b: &Heap) -> Lease<'a> { Lease(&a.0) }
+        \\
+    ;
+    try run(&.{
+        .{ null, setup ++ "fn f<'a>(v: Lease<'a>, a: &'a Heap, b: &Heap) {}", "0" },
+        // Two shared borrows can be two handles to one provider.
+        .{ null, setup, "let a = Heap(0); let b = Heap(0); let v = lease(&a, &b); v.end(&b); 0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 1 });
+}
+
+test "rust.ext_effects handles that calls and copies give may name one provider" {
+    const setup = contexts ++
+        \\struct Handle<'a>(&'a i32); impl<'a> Duplicable for Handle<'a> {}
+        \\#[blaze::linear] struct List(i32);
+        \\impl<'a> With<Handle<'a>> for List { fn end(self, _h: Handle<'a>) { let List(_) = self; } }
+        \\struct Arena(i32); #[blaze::nopanic] fn handle(a: &Arena) -> Handle<'_> { Handle(&a.0) }
+        \\fn list(h: Handle<'_>) -> List { List(1) } fn empty() -> List using h: Handle<'_> { List(1) }
+        \\struct Erased<'a>(&'a Arena); impl<'a> Erased<'a> { fn handle(&self) -> Handle<'a> { handle(self.0) } }
+        \\
+    ;
+    try run(&.{
+        .{ null, setup ++ "fn f(a: &Arena) -> List { let h = handle(a); list(h) }", "let a = Arena(0); let x = f(&a); x.end(handle(&a)); 0" },
+        .{ null, setup, "let a = Arena(0); let x = list(handle(&a)); x.end(handle(&a)); 0" },
+        .{ null, setup ++ "fn f(h: Handle<'_>, scratch: Handle<'_>) -> List { list(h) }", "let a = Arena(0); let x = f(handle(&a), handle(&a)); x.end(handle(&a)); 0" },
+        .{ null, setup, "let a = Arena(0); let x = list(handle(&a)); let h = handle(&a); x.end(h); 0" },
+        // The provider is made here and goes, and what it stands on belongs to the caller.
+        .{ null, setup ++ "fn f(a: &Arena) -> List { let own = Erased(a); with alloc = own.handle() { empty() } }", "let a = Arena(0); let x = f(&a); x.end(handle(&a)); 0" },
+        // One of two that come in. The caller cannot see which.
+        .{ null, setup ++ "fn f(scratch: Handle<'_>) -> List using alloc: Handle<'_> { empty() }", "let a = Arena(0); let x = with alloc = handle(&a) { f(handle(&a)) }; x.end(handle(&a)); 0" },
+        .{ null, setup ++ "fn f(scratch: Handle<'_>) -> List using alloc: Handle<'_> { list(scratch) }", "let a = Arena(0); let x = with alloc = handle(&a) { f(handle(&a)) }; x.end(handle(&a)); 0" },
+        // Both could end it, and one of them made it.
+        .{ null, setup, "let a = Arena(0); let mine = handle(&a); with alloc = handle(&a) { let x = empty(); } 0" },
+        .{ "linear_context", setup, "let a = Arena(0); let mine = handle(&a); let other = handle(&a); let x = list(handle(&a)); 0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 1 });
+}
+
+test "rust.ext_effects a value that nobody made ends with what a call would take" {
+    const setup = contexts ++
+        \\struct Handle<'a>(&'a i32); impl<'a> Duplicable for Handle<'a> {}
+        \\struct Bump<'a>(&'a i32); impl<'a> Duplicable for Bump<'a> {}
+        \\#[blaze::linear] struct List(i32);
+        \\impl<'a> With<Handle<'a>> for List { fn end(self, _h: Handle<'a>) { let List(_) = self; } }
+        \\impl<'a> With<Bump<'a>> for List { fn end(self, _h: Bump<'a>) { let List(_) = self; } }
+        \\fn new() -> List { List(0) } fn push(_l: &mut List) using _h: Handle<'_> {} fn tick() {}
+        \\
+    ;
+    try run(&.{
+        // A call can panic here, and then the list ends with the handle of the `with`.
+        .{ null, setup, "let n = 0; let bump = Bump(&n); with alloc = Handle(&n) { let mut x = new(); tick(); push(&mut x); x.end(bump); } 0" },
+        .{ null, setup, "let n = 0; let bump = Bump(&n); with alloc = Handle(&n) { let x = new(); } 0" },
+        .{ null, setup ++ "fn f(n: &i32) using alloc: Handle<'_> { let bump = Bump(n); let x = new(); }", "0" },
+        // The inner scope decides, as for a call.
+        .{ null, setup, "let n = 0; with bump = Bump(&n) { with alloc = Handle(&n) { let x = new(); } } 0" },
+        .{ "linear_context", setup, "let n = 0; with bump = Bump(&n), alloc = Handle(&n) { let x = new(); } 0" },
+        .{ "linear_context", setup, "let n = 0; let bump = Bump(&n); let alloc = Handle(&n); let x = new(); 0" },
+        // From `push` on it has a maker, and these are two.
+        .{ null, setup, "let n = 0; let a = Handle(&n); let b = Handle(&n); let mut m = new(); with alloc = a { push(&mut m); } with alloc = b { tick(); } 0" },
+        .{ "linear_context", setup, "let n = 0; let a = Handle(&n); let b = Handle(&n); let mut m = new(); with alloc = a { push(&mut m); } with alloc = b { push(&mut m); } 0" },
+        // What `take` leaves behind is new, and what it gives is not.
+        .{ null, setup ++ "fn take(l: &mut List) -> List { let x = List(l.0); l.0 = 0; x }", "let n = 0; let a = Handle(&n); let b = Handle(&n); let mut m = new(); with alloc = a { push(&mut m); } let x = take(&mut m); 0" },
+        // The caller of `f` knows who made it, and `f` does not.
+        .{ "linear_context", setup ++ "fn f(m: List, other: Handle<'_>) using alloc: Handle<'_> {}", "0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 6 });
+}
+
+test "rust.ext_effects two unique borrows are two providers" {
+    const setup = contexts ++ "fn make() -> Buf using h: &mut Heap { Buf(h.0) } ";
+    try run(&.{
+        .{ "wrong_provider", setup ++ "fn f(a: &mut Heap, b: &mut Heap) { let x = with h = &mut *a { make() }; x.end(b); }", "0" },
+        .{ "provider_gone", setup ++ "fn f(b: &mut Heap) -> Buf { let mut a = Heap(1); with h = &mut a { make() } }", "0" },
+        .{ null, setup ++ "fn f(a: &mut Heap, b: &mut Heap) { let x = with h = &mut *a { make() }; x.end(a); }", "0" },
+        // To grow a value with another provider mixes the two as well.
+        .{ "wrong_provider", contexts ++ grows, "let mut a = Heap(0); let mut b = Heap(0); let mut m = Buf(6); with alloc = &mut a { push(&mut m); } with alloc = &mut b { push(&mut m); } m.end(&mut a); 0" },
+    }, false);
+    try audit.expect(.{});
+}
+
+test "rust.ext_effects nested slots return once to their own heaps on every exit" {
+    const unwind = @import("unwinding.zig");
+    // Each heap has one slot. Log its number on allocation and again on free.
+    // A wrong heap or a duplicate release writes 9 instead.
+    const fixture =
+        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx:C); }
+        \\struct Heap(*mut i32,i32,bool);
+        \\#[blaze::linear] struct Slot(i32,bool);
+        \\struct Inner(Slot);
+        \\struct Outer(Inner,Slot);
+        \\fn alloc(h:&mut Heap,bomb:bool)->Slot {
+        \\    log(h.0,if h.2 {9} else {h.1}); h.2=true; Slot(h.1,bomb)
+        \\}
+        \\impl With<&mut Heap> for Slot {
+        \\    fn end(self,h:&mut Heap) {
+        \\        let Slot(id,bomb)=self;
+        \\        log(h.0,if h.2 && h.1==id {id} else {9}); h.2=false;
+        \\        if bomb {raise()}
+        \\    }
+        \\}
+        \\enum Route { #[lang="Continue"] Value(i32), #[lang="Break"] Stop(i32) }
+        \\#[lang="branch"] fn split(x:i32)->Route { if x==0 { Route::Stop(x) } else { Route::Value(x) } }
+        \\#[lang="from_residual"] fn failure(x:i32)->i32 { x }
+        \\fn step(at:i32,n:i32){if at==n {raise()}}
+        \\fn work(p:*mut i32,take:bool,at:i32,x:i32)->i32 {
+        \\    let mut a=Heap(p,1,false); let mut b=Heap(p,2,false);
+        \\    loop {
+        \\        step(at,1);
+        \\        let first=Inner(alloc(&mut a,at==6));
+        \\        step(at,2);
+        \\        let pair=Outer(first,alloc(&mut b,at==7));
+        \\        step(at,3);
+        \\        let y=x?;
+        \\        step(at,4);
+        \\        if take { let moved=pair.0; }
+        \\        step(at,5);
+        \\        break;
+        \\    }
+        \\    1
+        \\}
+    ;
+    for ([_]bool{ false, true }) |take| {
+        for (0..8) |at| {
+            for (0..2) |x| {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const program = try std.fmt.allocPrint(a, "{s}fn run(p:*mut i32){{work(p,{},{d},{d});}}", .{ fixture, take, at, x });
+                const digits: i32 = if (at == 1) 0 else if (at == 2) 11 else 1212;
+                const caught = at != 0 and (at <= 3 or x != 0 or at >= 6);
+                errdefer std.debug.print("take={} at={d} x={d}\n", .{ take, at, x });
+                try unwind.run(a, program, digits + @as(i32, if (caught) 1000000 else 0), false);
+                if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
+            }
+        }
+    }
 }

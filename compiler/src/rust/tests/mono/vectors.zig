@@ -39,7 +39,7 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
         .{ .ops = "trunc floor ceil round round_ties_even", .types = "f16 f32 f64", .form = .one },
         .{ .ops = "fma", .types = "f16 f32", .form = .three },
         .{ .ops = "relaxed_fma", .types = "f16 f32 f64", .form = .three },
-        .{ .ops = "bitmask", .types = "i8 u8", .form = .count, .sizes = &.{ 8, 16 } },
+        .{ .ops = "bitmask", .types = "i8 u8", .form = .count, .sizes = &.{ 8, 16, 32 } },
     }) |case| {
         var types = std.mem.tokenizeScalar(u8, case.types, ' ');
         while (types.next()) |t| for (case.sizes) |size| {
@@ -88,6 +88,70 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code masks, choices, folds, shifts and wider lanes agree with the evaluator" {
+    const dispatch = @import("../programs.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
+        \\#[rustc_intrinsic] const unsafe fn simd_lt<T,U>(x:T,y:T)->U; #[rustc_intrinsic] const unsafe fn simd_ge<T,U>(x:T,y:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_eq<T,U>(x:T,y:T)->U; #[rustc_intrinsic] const unsafe fn simd_or<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_xor<T>(x:T,y:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_select<M,T>(m:M,x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_cast<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_any<T>(x:T)->bool; #[rustc_intrinsic] const unsafe fn simd_reduce_all<T>(x:T)->bool;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_add_unordered<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_mul_unordered<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_and<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_or<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_xor<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_and<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_shl<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_shr<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_splat<T,U>(x:U)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_min<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_max<T,U>(x:T)->U;
+        \\
+    ;
+    // Some lanes are equal, some are zero, and only the first and the last lanes of `y` are above those of `x`.
+    const inputs = [2][]const u8{
+        "0x80ff7f0001fe8081u64,0x7fffffff80000000u64,0x0102030405060708u64,0x05fffffffffffffeu64",
+        "0x80017f00ff028183u64,0x7fffffff7fffffffu64,0x0107030a05000708u64,0x7000000100000002u64",
+    };
+    var failed: usize = 0;
+    for ([_][]const u8{ "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64" }) |t| for ([_]u32{ 4, 8, 16, 32 }) |size| {
+        const bits = try std.fmt.parseInt(u32, t[1..], 10);
+        const n = size * 8 / bits;
+        if (n < 2 or size == 4 and bits == 64) continue;
+        var text: std.Io.Writer.Allocating = .init(a);
+        const w = &text.writer;
+        const words = @max(1, size / 8);
+        try w.print("{s} type V=S<{s},{d}>; type M=S<i{d},{d}>; const fn run()->u64{{unsafe{{let mut h=0u64; let mut i;", .{ prelude, t, n, bits, n });
+        for ("xy", inputs) |name, all| {
+            var it = std.mem.splitScalar(u8, all, ',');
+            try w.print("let {c}:V=transmute([", .{name});
+            for (0..words) |_| try w.print("({s}) as u{d},", .{ it.next().?, @min(64, size * 8) });
+            try w.writeAll("]);");
+        }
+        try w.writeAll("let m:M=simd_lt(x,y); let ge:M=simd_ge(x,y); let none:M=simd_xor(m,m); let every:M=simd_or(m,ge); let raw:M=transmute(x);");
+        for ([_][]const u8{ "m", "ge", "none", "every", "raw" }) |mask| {
+            try w.print("h=(h<<2)^(h>>62)^(simd_reduce_any({0s}) as u64)^((simd_reduce_all({0s}) as u64)<<1);", .{mask});
+            try w.print("let c:V=simd_select({s},x,y); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ mask, n });
+        }
+        for ([_][]const u8{ "add_unordered", "mul_unordered", "and", "or", "xor", "min", "max" }) |op|
+            try w.print("let r:{0s}=simd_reduce_{1s}(x); h=(h<<7)^(h>>57)^(r as u64); let r:{0s}=simd_reduce_{1s}(y); h=(h<<7)^(h>>57)^(r as u64);", .{ t, op });
+        for ([_]u32{ 8, 16, 32, 64 }) |to| for ("ui") |sign| {
+            try w.print("let c:S<{0c}{1d},{2d}>=simd_cast(x); i=0; while i<{2d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ sign, to, n });
+        };
+        // By lanes that differ, by one number for all, and round in a circle by the two that make the width.
+        try w.print("let by:V=simd_and(y,simd_splat({d}{s})); let c:V=simd_xor(simd_shl(x,by),simd_shr(y,by)); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ bits - 1, t, n });
+        for ([_]u32{ 1, 3, bits / 2, bits - 1 }) |by| {
+            try w.print("let c:V=simd_shr(x,simd_splat({d}{s})); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ by, t, n });
+            try w.print("let c:V=simd_or(simd_shl(x,simd_splat({d}{s})),simd_shr(x,simd_splat({d}{s}))); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ by, t, bits - by, t, n });
+        }
+        try w.writeAll("h}} const K:u64=run(); fn f()->i32{if run()==K {37} else {0}} ");
+        dispatch.expectSource(text.written(), 37) catch |err| {
+            std.debug.print("vector masks {t}: {s} in {d} bytes\n", .{ err, t, size });
+            failed += 1;
+        };
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code vector shuffles, casts and lane access" {
     const dispatch = @import("../programs.zig");
     const prelude =
@@ -126,7 +190,17 @@ test "rust.code vector shuffles, casts and lane access" {
         // Halves, joins, windows across both inputs, and a reversal.
         "let v:S<u8,8> =simd_shuffle(A,A,const{I([8,9,10,11,12,13,14,15])}); (v.0[0]+v.0[7]) as i32+14",
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20])}); (v.0[10]+v.0[11]) as i32+v.0[0] as i32+1",
+        // The other input first, one input that goes on at its own start, lanes of four bytes, and one lane out of the row.
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([29,30,31,0,1,2,3,4,5,6,7,8,9,10,11,12])}); v.0[0] as i32+v.0[3] as i32+v.0[15] as i32-4",
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([9,10,11,12,13,14,15,0,1,2,3,4,5,6,7,8])}); v.0[0] as i32+v.0[6] as i32+v.0[7] as i32+v.0[15] as i32+5",
+        "let v:S<i32,4> =simd_shuffle(F,F,const{I([3,4,5,6])}); let w:S<i32,4> =simd_shuffle(F,v,const{I([5,6,7,0])}); v.0[0]+v.0[1]+v.0[2]+w.0[0]+w.0[1]+w.0[2]+w.0[3]-361",
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,21])}); v.0[15] as i32+v.0[14] as i32-3",
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0])}); (v.0[0]+v.0[1]) as i32+v.0[15] as i32+8",
+        // Every second lane of both, bytes that a table finds in one input and in both, and with wider lanes.
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30])}); let w:S<u8,16> =simd_shuffle(A,B,const{I([1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31])}); v.0[1] as i32+v.0[15] as i32+w.0[0] as i32+w.0[15] as i32-27",
+        "let v:S<u8,16> =simd_shuffle(B,A,const{I([1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31])}); let w:S<u8,16> =simd_shuffle(v,v,const{I([0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30])}); v.0[0] as i32+v.0[15] as i32+w.0[7] as i32+w.0[8] as i32-25",
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([31,0,30,1,29,2,28,3,27,4,26,5,25,6,24,7])}); v.0[0] as i32+v.0[1] as i32+v.0[14] as i32+v.0[15] as i32-25",
+        "let v:S<i32,4> =simd_shuffle(F,F,const{I([3,2,1,0])}); let w:S<i32,4> =simd_shuffle(F,v,const{I([0,2,4,6])}); let u:S<i32,4> =simd_shuffle(F,v,const{I([7,1,4,2])}); v.0[0]+w.0[0]+w.0[1]+w.0[2]+w.0[3]+u.0[0]+u.0[1]+u.0[2]+u.0[3]-1159",
         "let v:S<u8,32> =simd_shuffle(A,B,const{I([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31])}); v.0[31] as i32+v.0[6] as i32",
         // A constant with a name holds the lane numbers, also one that an impl's own argument gives.
         "const N:I<4> =I([4,1,7,2]); let v:S<i32,4> =simd_shuffle(F,F,N); v.0[0]+v.0[1]+v.0[3]+39",

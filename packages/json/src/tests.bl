@@ -6,24 +6,24 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::iter::repeat_n;
 
-use blaze_data::{Build, Cursor, FromValue, Int, Map, ShapeError, Sink, Tell, ToValue, Value};
+use blaze_data::{Build, Cursor, FromValue, Int, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{Alloc, DropWith, String, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
-    BytesAs, Duplicates, Error, Event, Expected, JsonPlant, KeyOrder, Limits, Reader, StreamError, StreamWhat, Style,
+    BytesAs, Duplicates, Error, Event, Expected, JsonPlant, KeyOrder, Limits, Reader, StreamError, Style,
     Unwritable, What, WriteOptions, Writer, line_col, read_in, to_string_in, to_string_planted,
 };
 
-type TestString = String<Alloc<'static>>;
+pub(crate) type TestString = String<Alloc<'static>>;
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
-fn heap() -> Alloc<'static> {
+pub(crate) fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
 /// A value in the test's allocator.
-type V = Value<Alloc<'static>>;
+pub(crate) type V = Value<Alloc<'static>>;
 
 /// A plain struct for the typed shortcuts.
 struct Run<'a> {
@@ -43,18 +43,18 @@ impl<'a> FromValue<Alloc<'a>> for Run<'a> {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Run<'_> {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        Value::record(alloc)
-            .field("suite", &self.suite)
-            .field("timeout", &self.timeout)
-            .opt_field("ids", &self.ids)
-            .build()
+impl Tell for Run<'_> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("suite", &self.suite)?;
+        to.field("timeout", &self.timeout)?;
+        to.opt_field("ids", &self.ids)?;
+        to.end()
     }
 }
 
 #[track_caller]
-fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+pub(crate) fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
     match result {
         Ok(value) => value,
         Err(error) => panic!("unexpected error: {error:?}"),
@@ -62,7 +62,7 @@ fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
 }
 
 #[track_caller]
-fn err<T: fmt::Debug, E>(result: Result<T, E>) -> E {
+pub(crate) fn err<T: fmt::Debug, E>(result: Result<T, E>) -> E {
     match result {
         Err(error) => error,
         Ok(value) => panic!("unexpected success: {value:?}"),
@@ -78,7 +78,7 @@ fn some<T>(value: Option<T>) -> T {
 /// Compare the capability writers with the explicit allocator entry point.
 #[test]
 fn typed_shortcuts_read_strictly_and_write() {
-    use crate::{FromJsonError, from_slice_in, to_string_of_in};
+    use crate::{FromJsonError, from_slice_in};
 
     let read = |bytes: &[u8]| from_slice_in::<Run<'static>, Alloc<'static>>(bytes, Limits::SHIPPED, heap());
     let run = ok(read(br#"{"suite": "unit", "timeout": 30}"#));
@@ -86,17 +86,17 @@ fn typed_shortcuts_read_strictly_and_write() {
     with alloc = a {
         let compact = ok(crate::to_string(&run));
         let pretty = ok(crate::to_string_pretty(&run));
-        assert_eq!(compact.as_str(), ok(to_string_of_in(&run, WriteOptions::COMPACT, a)).as_str());
-        assert_eq!(pretty.as_str(), ok(to_string_of_in(&run, WriteOptions::PRETTY, a)).as_str());
+        assert_eq!(compact.as_str(), ok(to_string_in(&run, WriteOptions::COMPACT, a)).as_str());
+        assert_eq!(pretty.as_str(), ok(to_string_in(&run, WriteOptions::PRETTY, a)).as_str());
     };
     let populated = ok(read(br#"{"suite":"unit","timeout":30,"ids":[1,2]}"#));
     assert_eq!(populated.ids.as_deref(), Some([1, 2].as_slice()));
     let halfway = read(br#"{"suite":"unit","timeout":30,"ids":[1,false]}"#);
     assert!(matches!(halfway, Err(FromJsonError::Shape(_))));
     assert_eq!((run.suite.as_str(), run.timeout, run.ids.is_none()), ("unit", 30, true));
-    assert_eq!(ok(to_string_of_in(&run, WriteOptions::COMPACT, heap())).as_str(), r#"{"suite":"unit","timeout":30}"#);
+    assert_eq!(ok(to_string_in(&run, WriteOptions::COMPACT, heap())).as_str(), r#"{"suite":"unit","timeout":30}"#);
     assert_eq!(
-        ok(to_string_of_in(&run, WriteOptions::PRETTY, heap())).as_str(),
+        ok(to_string_in(&run, WriteOptions::PRETTY, heap())).as_str(),
         "{\n  \"suite\": \"unit\",\n  \"timeout\": 30\n}"
     );
 
@@ -486,21 +486,21 @@ fn the_event_writer_checks_its_order() {
     let mut out = String::new_in(heap());
     let mut writer = Writer::new_in(&mut out, heap());
     let a = crate::Str::plain("a");
-    assert_eq!(err(writer.event(&Event::Key(a))).what, StreamWhat::KeyHere);
+    assert_eq!(err(writer.event(&Event::Key(a))).what, Unwritable::KeyHere);
     ok(writer.event(&Event::StartMap));
-    assert_eq!(err(writer.event(&Event::Null)).what, StreamWhat::ValueWithoutKey);
+    assert_eq!(err(writer.event(&Event::Null)).what, Unwritable::ValueWithoutKey);
     ok(writer.event(&Event::Key(a)));
-    assert_eq!(err(writer.event(&Event::EndMap)).what, StreamWhat::Unbalanced);
+    assert_eq!(err(writer.event(&Event::EndMap)).what, Unwritable::Unbalanced);
     err(writer.event(&Event::Float(f64::INFINITY)));
     ok(writer.event(&Event::Bool(true)));
     ok(writer.event(&Event::EndMap));
-    assert_eq!(err(writer.event(&Event::Null)).what, StreamWhat::AfterEnd);
+    assert_eq!(err(writer.event(&Event::Null)).what, Unwritable::AfterEnd);
     ok(writer.finish());
     assert_eq!(out.as_str(), r#"{"a":true}"#);
 }
 
 /// A value from the tape, `depth` levels at most.
-fn draw_value(tape: &Tape, depth: u32) -> V {
+pub(crate) fn draw_value(tape: &Tape, depth: u32) -> V {
     let kinds: u8 = if depth == 0 { 4 } else { 6 };
     match tape.int_in(0u8..=kinds, "kind") {
         0 => Value::Null,

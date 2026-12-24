@@ -231,7 +231,7 @@ test "mem2reg merges independent fields and invalidates both sides of a straddli
         try b.ret(try b.sub(first, second));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("../sroa.zig").runSroa(a, &f);
+        _ = try @import("../mem2reg.zig").alone(a, &f);
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(promoted, std.mem.countScalar(Op, ops, .phi));
@@ -557,7 +557,8 @@ test "MemorySSA follows a common unaligned definition through a diamond and keep
         try b.ret(try b.load32(slot, 6));
         var f = try b.finish();
         defer f.deinit(a);
-        try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
+        // Not `slot_words.zig`, which takes the word that stays here.
+        try std.testing.expect(try @import("../sroa.zig").forwardSlots(a, &f, a, null));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         for ([_]Op{ .store32, .store8, .load32 }) |op| {
@@ -841,12 +842,14 @@ test "private record groups loop reads and preserves an observed address" {
 test "sparse private rows become columns on the stack and heap" {
     const a = std.testing.allocator;
     const funcs = [_]ssa.Function{ .{ .name = "get", .heap = .allocate }, .{ .name = "put", .heap = .release }, .{ .name = "observe" } };
-    const Case = enum { sparse, escape, dense, overlap, observer, wrong_size, derived_free, narrow, wide };
+    // `outside` and `inside` have a part of the distance in the address, around the sum with the row and in the row.
+    const Case = enum { sparse, outside, inside, past, escape, dense, overlap, observer, wrong_size, derived_free, narrow, wide };
     for ([_]bool{ false, true }) |heap| {
-        for ([_]Case{ .sparse, .escape, .dense, .overlap, .observer, .wrong_size, .derived_free, .narrow, .wide }) |case| {
+        for (std.enums.values(Case)) |case| {
             const large = case == .narrow or case == .wide;
             if (!heap and (case == .wrong_size or case == .derived_free or large)) continue;
-            const transpose = case == .sparse or large;
+            const transpose = case == .sparse or case == .outside or case == .inside or large;
+            const moved: u32 = if (case == .outside or case == .inside or case == .past) 16 else 0;
             var b = try ssa.SsaBuilder.init(a, "table", &.{.u64}, .u64);
             defer b.deinit();
             b.switchToBlock(try b.createBlock());
@@ -862,10 +865,16 @@ test "sparse private rows become columns on the stack and heap" {
             try b.jump(body);
             b.switchToBlock(body);
             const index = try b.readVar(0, body);
-            const row = try b.add(slot, try b.mul(index, try b.constU64(32)));
-            try b.store64(row, value, 24);
+            const distance = try b.mul(index, try b.constU64(32));
+            const row = switch (case) {
+                .outside, .past => try b.add(try b.add(slot, distance), try b.constU64(16)),
+                .inside => try b.add(slot, try b.add(distance, try b.constU64(16))),
+                else => try b.add(slot, distance),
+            };
+            try b.store64(row, value, 24 - moved);
+            if (case == .past) try b.store64(row, value, 16);
             if (case == .overlap) try b.store64(row, input, 20);
-            var sum = try b.load64(row, 24);
+            var sum = try b.load64(row, 24 - moved);
             if (case == .dense) {
                 sum = try b.add(sum, try b.load64(row, 0));
                 sum = try b.add(sum, try b.load64(row, 8));

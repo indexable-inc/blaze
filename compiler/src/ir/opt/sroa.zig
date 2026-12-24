@@ -85,7 +85,7 @@ pub fn byteFacts(a: Allocator, f: *Function) !Bits {
 
 const Plan = @import("rewrite.zig");
 const halves = @import("halves.zig");
-const runs = @import("passes.zig").runs;
+const runs = @import("../passes.zig").runs;
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     return runTracked(a, f, scratch, null);
@@ -95,9 +95,21 @@ const Trace = @import("../explain.zig").Trace;
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     const settled = runs(.aligned_slots) and try @import("aligned_slots.zig").run(f, scratch);
     var forwarded = try forwardSlots(a, f, scratch, trace) or settled;
+    if (runs(.slot_words) and try wordsOf(a, f, scratch)) {
+        // A word that was a load is a phi now, and what stood in the way of another slot is gone.
+        _ = try forwardSlots(a, f, scratch, null);
+        forwarded = true;
+    }
     forwarded = runs(.halves) and try halves.join(a, f, scratch) or forwarded;
     if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
+}
+
+fn wordsOf(a: Allocator, f: *Function, scratch: Allocator) !bool {
+    if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var tracked = try directSlots(scratch, f);
+    defer tracked.deinit(scratch);
+    return @import("slot_words.zig").run(a, f, tracked, scratch);
 }
 
 /// Narrows loads from tracked local stack slots whose sole use is a low-bit mask
@@ -155,7 +167,7 @@ fn narrowMaskedLoads(f: *Function, tracked: Bits, scratch: Allocator) !bool {
     return changed;
 }
 
-fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
+pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
@@ -442,24 +454,78 @@ fn tryPackByteEq64(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan)
     return true;
 }
 
+/// One bit of a value. A bit of no value is zero.
+const Bit = struct {
+    of: Id,
+    at: u32,
+
+    const zero: Bit = .{ .of = NONE, .at = 0 };
+    /// How many `or` may be inside each other. Each asks about both of its sides.
+    const nested = 4;
+
+    /// A bit that is always the same as this one and comes from further back.
+    fn earlier(b: Bit, f: *Function, src: []const ByteSource, depth: u32) ?Bit {
+        const v = uncopy(f, b.of);
+        if (v != b.of) return .{ .of = v, .at = b.at };
+        if (src.len != 0 and src[v].word != NONE) return if (b.at < 8) .{ .of = src[v].word, .at = 8 * @as(u32, src[v].lane) + b.at } else zero;
+        const x = f.insts.get(v);
+        if (x.op == .const_u64) return if (x.constVal() >> @intCast(b.at) & 1 == 0) zero else null;
+        if (x.ty != .u64) return null;
+        switch (x.op) {
+            .lsr, .shl => {
+                const by = constant(f, x.rhs) orelse return null;
+                if (by > 63) return null;
+                const n: u32 = @intCast(by);
+                if (x.op == .lsr) return if (b.at + n < 64) .{ .of = x.lhs, .at = b.at + n } else zero;
+                return if (b.at >= n) .{ .of = x.lhs, .at = b.at - n } else zero;
+            },
+            .bit_and => for ([_]Id{ x.lhs, x.rhs }, [_]Id{ x.rhs, x.lhs }) |mask, other| {
+                const m = constant(f, mask) orelse continue;
+                return if (m >> @intCast(b.at) & 1 == 0) zero else .{ .of = other, .at = b.at };
+            },
+            .bit_or => for ([_]Id{ x.lhs, x.rhs }, [_]Id{ x.rhs, x.lhs }) |side, other| {
+                if (depth != 0 and (Bit{ .of = side, .at = b.at }).is(zero, f, src, depth - 1)) return .{ .of = other, .at = b.at };
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    fn is(b: Bit, source: Bit, f: *Function, src: []const ByteSource, depth: u32) bool {
+        var at = b;
+        while (true) {
+            if (at.of == source.of and at.at == source.at) return true;
+            if (at.of == NONE) return false;
+            at = at.earlier(f, src, depth) orelse return false;
+        }
+    }
+
+    fn constant(f: *Function, v: Id) ?u64 {
+        const x = f.insts.get(uncopy(f, v));
+        return if (x.op == .const_u64) x.constVal() else null;
+    }
+};
+
+/// Whether the byte `vals[k]` is bits 4 to 11 of halfword `k` of `word`.
+fn middles(f: *Function, src: []const ByteSource, vals: []const Id, word: Id) bool {
+    for (vals, 0..) |val, k| for (0..8) |i| {
+        const at: u32 = @intCast(i);
+        if (!(Bit{ .of = val, .at = at }).is(.{ .of = word, .at = @intCast(16 * k + 4 + i) }, f, src, Bit.nested)) return false;
+    };
+    return true;
+}
+
 fn tryPackShrn4(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan) !bool {
-    var words: [2]Id = @splat(NONE);
-    for (vals, 0..) |val, k| {
-        // Without store8, bits 8..11 would spill into the next lane.
-        const inner = unmaskByte(f, val) orelse if (src.len != 0 or k == 7) uncopy(f, val) else return false;
-        const shift = f.insts.get(inner);
-        if (shift.op != .lsr or !isConst(f, shift.rhs, 4)) return false;
-        const pair = f.insts.get(uncopy(f, shift.lhs));
-        if (pair.op != .bit_or) return false;
-        const lane: u8 = @intCast(2 * (k % 4));
-        for ([_]Id{ pair.lhs, pair.rhs }, [_]Id{ pair.rhs, pair.lhs }) |low, high| {
-            const shl = f.insts.get(uncopy(f, high));
-            if (shl.op != .shl or !isConst(f, shl.rhs, 8)) continue;
-            const word = matchByteExtract(f, src, low, lane) orelse continue;
-            if ((matchByteExtract(f, src, shl.lhs, lane + 1) orelse continue) != word) continue;
-            if (k % 4 != 0 and words[k / 4] != word) continue;
-            words[k / 4] = word;
-            break;
+    // Without store8, higher bits would spill into the next lanes.
+    if (src.len == 0) for (vals, 0..) |val, k| for (8..@max(8, 64 - 8 * k)) |at| {
+        if (!(Bit{ .of = val, .at = @intCast(at) }).is(.zero, f, src, Bit.nested)) return false;
+    };
+    var words: [2]Id = undefined;
+    for (&words, [_][]const Id{ vals[0..4], vals[4..8] }) |*word, half| {
+        var b: Bit = .{ .of = half[0], .at = 0 };
+        word.* = while (b.earlier(f, src, Bit.nested)) |next| : (b = next) {
+            if (next.of == NONE) return false;
+            if (next.at == 4 and f.insts.items(.ty)[next.of] == .u64 and middles(f, src, half, next.of)) break next.of;
         } else return false;
     }
     // Compact bytes, then halfwords. The final shift discards the

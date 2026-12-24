@@ -21,7 +21,7 @@ use crate::json::{self, J};
 use crate::proto::{self, H, Map, RunReq, Value};
 use crate::sync::Mutex;
 use crate::{archive, db, paths};
-use blaze_data::{ToValue, value};
+use blaze_data::value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -487,7 +487,7 @@ fn start(
         for t in st {
             stages.push(value!(in a; { "text": t, "pipeline": pi }));
         }
-        let op_val = if pi == 0 { Value::Null } else { op.text().to_value(a) };
+        let op_val = if pi == 0 { Value::Null } else { Value::from_in(&op.text(), a) };
         let stage_ids: Vec<usize> = (first..stages.len()).collect();
         pipelines.push(value!(in a; { "op": op_val, "stages": stage_ids }));
     }
