@@ -24,10 +24,10 @@ use crate::graph::HandleSlot;
 use crate::planted::{NoPlant, Planted, Plants};
 use crate::{CancelReason, GraceBudget, Race, Stopped};
 
-/// Consumes a non-linear associated output, error, or receipt value from a linear branch.
-#[blaze::consumes]
+/// Drops an output, an error or a receipt that no verdict carries. `T` is not marked linear, so a
+/// value that still owes something does not build.
 #[inline]
-fn discard_branch_value<#[blaze::linear] T>(value: T) {
+fn discard_branch_value<T>(value: T) {
     let _ = value;
 }
 
@@ -144,6 +144,9 @@ pub enum BranchFailure<Err> {
 /// Implementations hold all state inline (no heap allocation, no `Pin`) and consume any owned
 /// `#[blaze::linear]` [`TransferHandle`] inside [`RaceBranch::poll_step`] or
 /// [`RaceBranch::cancel_linear`] when the peer branch wins verification.
+///
+/// A race drops what loses: an output that the predicate rejects, an error, and the receipts of a
+/// race that ends without a verdict. So these three types are plain: a race over a linear one does not build.
 pub trait RaceBranch: Sized {
     /// Candidate output evaluated by the race's verification predicate.
     type Output;
