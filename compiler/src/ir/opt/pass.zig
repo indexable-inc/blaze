@@ -13,7 +13,8 @@ const GvnKey = @import("gvn.zig").GvnKey;
 const GvnSlot = @import("gvn.zig").GvnSlot;
 const StoreTable = @import("store_forward.zig").StoreTable;
 const EscapeScan = @import("store_forward.zig").EscapeScan;
-const max_hoisted = @import("scalar.zig").max_hoisted;
+const max_added = @import("scalar.zig").max_added;
+const Added = @import("scalar.zig").Added;
 const compactAndDce = @import("dce_layout.zig").compactAndDce;
 const OptStats = @import("pipeline.zig").OptStats;
 const OptLevel = @import("pipeline.zig").OptLevel;
@@ -52,13 +53,14 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         for (dom.rpo_order) |block| order[dom.tin[block]] = block;
     }
 
-    // Flat per-value metadata (indexed by ValueId; hoisted constants get ids >= orig_n).
-    const cap_vals = orig_n + max_hoisted;
+    // Flat per-value metadata (indexed by ValueId; added instructions get ids >= orig_n).
+    const cap_vals = orig_n + max_added;
     const is_const = try Bitset.init(scratch, cap_vals);
     const is_bool = if (release) try Bitset.init(scratch, cap_vals) else {};
     const const_val = try scratch.alloc(u64, cap_vals);
 
-    var hoisted_consts: std.ArrayListUnmanaged(Inst) = .empty;
+    var added: std.ArrayListUnmanaged(Added) = .empty;
+    var uses: []u32 = &.{};
 
     const ops = func.insts.items(.op);
     const tys = func.insts.items(.ty);
@@ -109,7 +111,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         .canonical = try Scalar(release, tracing).identity(scratch, cap_vals),
         .is_const = is_const,
         .const_val = const_val,
-        .hoisted = &hoisted_consts,
+        .added = &added,
+        .uses = &uses,
         .stats = &stats,
         .gvn = if (release) .{ .slots = gvn_slots, .undo = &undo_slots, .is_bool = is_bool, .small = &small_const_ids } else {},
     };
@@ -289,9 +292,9 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
 
     try scalar.flatten();
 
-    if (tracing) try log.finish(trace, func, hoisted_consts.items, canonical);
+    if (tracing) try log.finish(trace, func, added.items, canonical);
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
-    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, callees, if (release) dom else null, hot_cold_layout, &stats, if (tracing) trace else null);
+    const removed = try compactAndDce(allocator, scratch, func, local, added.items, canonical[0 .. orig_n + added.items.len], has_stack_alloc, callees, if (release) dom else null, hot_cold_layout, &stats, if (tracing) trace else null);
 
     stats.dce_removed = removed;
     return stats;

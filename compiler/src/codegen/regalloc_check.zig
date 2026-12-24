@@ -772,7 +772,8 @@ pub fn For(comptime Isa: type) type {
                 },
                 // x86 compares the other way round so that NaN fails.
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
-                .select => try c.pair(.choose, r, x),
+                // The instruction changes its second register, so a value that it computes itself comes last.
+                .select => if (c.deferred[c.rhs[i]]) try c.pair(.choose, x, r) else try c.pair(.choose, r, x),
                 .gep => if (c.aux[i] != 1) try c.pair(.arith, l, r),
                 .add, .bit_and, .bit_or, .bit_xor => {
                     const ls = c.shiftOperand(c.lhs[i]);

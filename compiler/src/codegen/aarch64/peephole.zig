@@ -16,6 +16,8 @@ pub const Patches = struct {
     /// Filled when as long as the words: where each old word went, NONE inside
     /// a rewrite whose middle has no counterpart. `peephole_check` reads it.
     cuts: []u32 = &.{},
+    /// How many of the returned words are literals behind the code.
+    literals: ?*u32 = null,
 };
 fn rd(w: u32) u5 {
     return @truncate(w);
@@ -54,6 +56,27 @@ const Branch = enum {
             .bit => 0x0007ffe0,
         };
         return (w & ~mask) | ((bits << @as(u5, if (self == .direct) 0 else 5)) & mask);
+    }
+};
+/// A constant that `emitImm64` builds from halfwords: how many words, and what it is.
+const Constant = struct {
+    words: u32,
+    value: u64,
+
+    /// Two words are as fast as a load, and their literal would take the room of two.
+    const least = 3;
+
+    fn init(w: []const u32, entries: anytype) ?Constant {
+        if (w[0] & 0xff800000 != 0xd2800000) return null;
+        var c: Constant = .{ .words = 1, .value = part(w[0]) };
+        while (c.words < w.len and w[c.words] & 0xff80001f == 0xf2800000 | @as(u32, rd(w[0])) and entries[c.words].incoming == 0) : (c.words += 1) {
+            const shift: u6 = @intCast((w[c.words] >> 21 & 3) * 16);
+            c.value = c.value & ~(@as(u64, 0xffff) << shift) | part(w[c.words]);
+        }
+        return if (c.words < least) null else c;
+    }
+    fn part(w: u32) u64 {
+        return @as(u64, w >> 5 & 0xffff) << @intCast((w >> 21 & 3) * 16);
     }
 };
 fn move(w: u32) bool {
@@ -197,7 +220,7 @@ fn flagsDead(words: []const u32) bool {
     for (words[0..@min(words.len, 32)]) |w| {
         if (w == enc.RET or w & 0xFFE0_001F == 0xD420_0000 or
             w & 0xBF80_0000 == 0xB100_0000 or w & 0xBF20_0000 == 0xAB00_0000) return true;
-        if (move(w) or w & 0xff800000 == 0xf2800000 or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
+        if (move(w) or w >> 24 == 0x58 or w & 0xff800000 == 0xf2800000 or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
             w & 0xBF80_0000 == 0x9100_0000 or w & 0xBF00_0000 == 0x8B00_0000 or w & 0xFF00_0000 == 0x9B00_0000 or
             w & 0xFF00_0000 == 0xAA00_0000 or w & 0xFF80_0000 == 0xB200_0000 or w & 0xFF80_0000 == 0x9200_0000 or
             w & 0xFFC0_0000 == 0xD340_0000 or w & 0xFFC0_0000 == 0x9340_0000) continue;
@@ -343,12 +366,28 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     }
     const map = try allocator.alloc(u32, words.len + 1);
     defer allocator.free(map);
+    // Each literal once, behind the code. `ldr` counts to its place there only at the end.
+    var literals: std.ArrayListUnmanaged(u64) = .empty;
+    defer literals.deinit(allocator);
+    var loads: std.ArrayListUnmanaged(struct { at: u32, literal: u32 }) = .empty;
+    defer loads.deinit(allocator);
     var out: u32 = 0;
     var i: usize = 0;
     while (i < words.len) {
         const w = words[i..];
         const a = w[0];
         map[i] = out;
+        if (Constant.init(w, entries[i..])) |c| {
+            const known = std.mem.findScalar(u64, literals.items, c.value) orelse literals.items.len;
+            if (known == literals.items.len) try literals.append(allocator, c.value);
+            try loads.append(allocator, .{ .at = out, .literal = @intCast(known) });
+            @memset(map[i..][0..c.words], out);
+            for (entries[i + 1 ..][0 .. c.words - 1]) |*e| e.inside = true;
+            words[out] = 0x58000000 | @as(u32, rd(a));
+            out += 1;
+            i += c.words;
+            continue;
+        }
         if (a & 0xff800000 == 0x92000000 and w.len >= 8) {
             if (shiftedDiamond(w)) |seq| fuse: {
                 for (1..8) |j| if (entries[i + j].incoming != @as(u2, @intFromBool(j == 6))) break :fuse;
@@ -511,5 +550,15 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         for (list) |*p| p.word_idx = map[p.word_idx];
     }
     for (patches.landings) |*l| l.* = .{ .returns = map[l.returns - 1] + 1, .pad = map[l.pad], .catches = l.catches };
+    for (loads.items) |l| {
+        const distance = std.math.cast(i19, out + 2 * l.literal - l.at) orelse return error.BranchOutOfRange;
+        words[l.at] |= @as(u32, @intCast(distance)) << 5;
+    }
+    // Each took the place of three words or more, so there is room for all.
+    for (literals.items) |value| {
+        words[out..][0..2].* = .{ @truncate(value), @truncate(value >> 32) };
+        out += 2;
+    }
+    if (patches.literals) |n| n.* = @intCast(2 * literals.items.len);
     return out;
 }

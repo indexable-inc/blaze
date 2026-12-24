@@ -350,6 +350,32 @@ fn share(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []c
     return true;
 }
 
+/// A value of one more than another, or its negative or its inverse, that only one select reads: the select computes it.
+fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, first: u32, end: u32) void {
+    const x = f.insts.slice();
+    var v = first;
+    while (v < end) : (v += 1) {
+        const row = m.get(v);
+        switch (row.op) {
+            .extr, .adds_adc, .subs_sbc => {
+                v = row.result.id();
+                continue;
+            },
+            .expand => {},
+            .add, .sub, .eor => if (row.shift.amount != 0) continue,
+            else => continue,
+        }
+        if (a.use_count[v] != 1) continue;
+        const u = a.single_user[v];
+        if (u <= v or u >= end or x.items(.op)[u] != .select or x.items(.lhs)[u] == v) continue;
+        if (scalars.len != 0 and (scalars[v] != .ordinary or scalars[u] != .ordinary)) continue;
+        const other = if (x.items(.rhs)[u] == v) x.items(.aux)[u] else x.items(.rhs)[u];
+        if (m.op(other) == .folded) continue;
+        const of = (@import("arithmetic.zig").Changed.init(f, v) orelse continue).of;
+        if (survive(m, f, a, .{ of, of }, v, u, &.{})) m.set(v, .{ .op = .folded });
+    }
+}
+
 /// Whether only selects and one branch of this block read `carry`, and all of them still find the flags of the sum before
 /// it. They ask these then. A branch alone is not in question here.
 fn shareCarry(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, carry: u32, end: u32) bool {
@@ -615,6 +641,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
         if (m.op(i) != .expand and (a.locs[lhs[i]].tag != .reg or a.locs[rhs[i]].tag != .reg))
             m.rows.items(.op)[i] = .expand;
     }
+    change(m, f, a, scalars, first, end);
     if (has_fp) {
         forward(m, a, scalars, first, end);
         @import("../regalloc.zig").floatSlots(m, f, a, vectors.len == 0 and !a.has_calls, first, end);

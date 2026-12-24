@@ -311,9 +311,33 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     }
 }
 
-/// `extrema`: the least and the greatest are one instruction. Returns the condition under which the flags say afterwards
+/// What a conditional select can compute of its second register on the way.
+pub const Changed = struct {
+    of: u32,
+    how: enum { more, negated, inverse },
+
+    pub fn init(f: *const Function, v: u32) ?Changed {
+        const x = f.insts.get(v);
+        const l = constant(f, x.op, x.lhs);
+        const r = constant(f, x.op, x.rhs);
+        const ones = std.math.maxInt(u64);
+        return switch (x.op) {
+            .add => if (r == 1) .{ .of = x.lhs, .how = .more } else if (l == 1) .{ .of = x.rhs, .how = .more } else null,
+            .sub => if (l == 0) .{ .of = x.rhs, .how = .negated } else if (l == ones) .{ .of = x.rhs, .how = .inverse } else if (r == ones) .{ .of = x.lhs, .how = .more } else null,
+            .bit_xor => if (r == ones) .{ .of = x.lhs, .how = .inverse } else if (l == ones) .{ .of = x.rhs, .how = .inverse } else null,
+            else => null,
+        };
+    }
+
+    fn constant(f: *const Function, op: ssa.Op, v: u32) ?u64 {
+        if (op != .add and op != .sub and op != .bit_xor) return null;
+        return if (f.insts.items(.op)[v] == .const_u64) f.constValueAt(v) else null;
+    }
+};
+
+/// `folded`: the one of the two values that is computed here, by the select itself. `extrema`: the least and the greatest are one instruction. Returns the condition under which the flags say afterwards
 /// what this asked. Null: they do not.
-pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, extrema: bool, locs: []const Loc, i: u32, asked: types.Asked, byte_only: bool) CodegenError!?Cond {
+pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, extrema: bool, locs: []const Loc, i: u32, asked: types.Asked, folded: ?u32, byte_only: bool) CodegenError!?Cond {
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
@@ -327,6 +351,26 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
         .comparison => |cmp| try flags(allocator, code, func, mode, locs, cmp),
         .flags => |cond| cond,
     };
+    if (folded) |v| {
+        const x = Changed.init(func, v).?;
+        const first = rhss[i] == v;
+        const plain = try emit.emitLoadFromLocZero(allocator, code, func, mode, if (first) f else t, SCR0);
+        const changed = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[x.of], SCR1);
+        const cond = held orelse asks: {
+            const rc = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
+            try code.append(allocator, enc.cmpImm(rc, 0));
+            break :asks .ne;
+        };
+        // The register that changes is taken where the condition does not hold.
+        const cc = if (first) cond.invert() else cond;
+        try code.append(allocator, switch (x.how) {
+            .more => enc.csinc(rd, plain, changed, cc),
+            .negated => enc.csneg(rd, plain, changed, cc),
+            .inverse => enc.csinv(rd, plain, changed, cc),
+        });
+        if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+        return cond;
+    }
     if (held) |cond| {
         std.debug.assert(mode == .native);
         if (t.tag == .remat and f.tag == .remat) {
