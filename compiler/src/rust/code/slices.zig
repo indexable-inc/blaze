@@ -49,9 +49,13 @@ pub fn fat(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool {
 /// The two words of a value of type `t` in memory. A reference to a slice says of its length that the elements take no
 /// more than half of memory. A raw pointer says nothing. Of a parameter `Borrow` says this.
 pub fn load(c: *C, t: ty.Ty, base: V) !lower.Pair {
-    const lo = try c.b.load64(base, 0);
-    const known = longest(c, t) orelse return .{ .lo = lo, .hi = try c.b.load64(base, 8) };
-    return .{ .lo = lo, .hi = try c.b.loadKnown(base, 8, .upTo(known)) };
+    const lo = if (c.ts.tag(t) == .ref) try c.b.loadKnown(base, 0, .{ .nonzero = true }) else try c.b.load64(base, 0);
+    return .{ .lo = lo, .hi = try loadLength(c, t, base) };
+}
+
+/// The second word alone.
+pub fn loadLength(c: *C, t: ty.Ty, base: V) !V {
+    return if (longest(c, t)) |most| c.b.loadKnown(base, 8, .upTo(most)) else c.b.load64(base, 8);
 }
 
 /// The most elements that a reference of type `t` can have behind it.

@@ -263,6 +263,8 @@ const Storage = struct {
                 const field = (off.* % s.stride) / s.width;
                 const at = (s.rank[field] * rows + off.* / s.stride) * cell_bytes;
                 if (cell_bytes != s.width) {
+                    // Only a load of eight bytes has a place for what its type says.
+                    if (!x.op.isStore()) x.aux = ssa.NONE;
                     x.op = if (x.op.isStore()) .store8 else .load8;
                 } else if (at == off.*) continue;
                 off.* = at;

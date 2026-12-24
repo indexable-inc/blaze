@@ -56,9 +56,11 @@ pub const Home = struct {
     offset: u32 = 0,
     size: u8 = 0,
     float: ?ssa.IrType = null,
+    /// What every value of the type is, where the program reads a word of eight bytes.
+    known: ?ssa.Known = null,
 
     pub fn init(c: *C, t: ty.Ty, base: V, offset: u32) !Home {
-        return .{ .base = base, .offset = offset, .size = try width(c.ts, t, c.records), .float = floats.kind(t) };
+        return .{ .base = base, .offset = offset, .size = try width(c.ts, t, c.records), .float = floats.kind(t), .known = if (c.ts.tag(t) == .ref) .{ .nonzero = true } else null };
     }
     pub fn displaced(c: *C, t: ty.Ty, base: V, offset: u64) !Home {
         // Keep larger offsets in pointer arithmetic outside the signed disp32 range.
@@ -74,7 +76,7 @@ pub const Home = struct {
             1 => try b.load8(h.base, h.offset),
             2 => try b.load16(h.base, h.offset),
             4 => try b.load32(h.base, h.offset),
-            8 => try b.load64(h.base, h.offset),
+            8 => if (h.known) |known| try b.loadKnown(h.base, h.offset, known) else try b.load64(h.base, h.offset),
             else => return error.InvalidScalarWidth,
         };
         return if (h.float) |f| floats.bits(b, v, f) else v;
@@ -107,6 +109,8 @@ pub const Slot = struct {
     part: bool = false,
     /// Path of a slice pointer that itself lives in memory: its length is beside it.
     fat: ?g.Range = null,
+    /// The type of that pointer.
+    fat_type: ty.Ty = .unit,
     variant: ?u32 = null,
     offset: ?u32 = null,
     index: ?arrays.Index = null,
@@ -124,6 +128,7 @@ pub const Slot = struct {
                         if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
                         const start = s.indirect.?.path.start;
                         s.fat = .{ .start = start, .len = at - start };
+                        s.fat_type = s.t;
                     }
                 } else try thinWith(c.ts, s.t, c.records);
                 if (s.indirect) |*chain| {
@@ -226,19 +231,20 @@ pub const Slot = struct {
     }
     const Length = struct {
         word: u32 = 0,
-        /// The address of the wide pointer in memory.
+        /// The address of the wide pointer in memory, and its type.
         beside: ?V = null,
+        t: ty.Ty = .unit,
         trim: ?@FieldType(g.Projection, "subslice") = null,
 
         pub fn length(l: Length, c: *C) !V {
             if (l.trim) |sub| if (!sub.from_end) return c.b.constU64(sub.to - sub.from);
-            const len = if (l.beside) |ptr| try c.b.load64(ptr, 8) else try c.read(l.word);
+            const len = if (l.beside) |ptr| try slices.loadLength(c, l.t, ptr) else try c.read(l.word);
             return if (l.trim) |sub| c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to)) else len;
         }
     };
     pub fn length(s: Slot, c: *C) !V {
         const constant = s.trim != null and !s.trim.?.from_end;
-        return (Length{ .word = s.id + 1, .beside = if (s.fat != null and !constant) try s.walk(c, s.fat.?) else null, .trim = s.trim }).length(c);
+        return (Length{ .word = s.id + 1, .beside = if (s.fat != null and !constant) try s.walk(c, s.fat.?) else null, .t = s.fat_type, .trim = s.trim }).length(c);
     }
     pub fn address(s: Slot, c: *C) !V {
         var base = try s.baseAddress(c);
@@ -272,7 +278,7 @@ pub const Slot = struct {
                 t = field.ty;
             },
             .deref => {
-                len = .{ .beside = ptr };
+                len = .{ .beside = ptr, .t = t };
                 ptr = try c.b.load64(ptr, 0);
                 t = try pointee(c.ts, t);
             },

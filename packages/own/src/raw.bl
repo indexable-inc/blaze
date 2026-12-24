@@ -7,6 +7,7 @@ use core::{
     any::type_name,
     marker::PhantomData,
     mem::{ManuallyDrop, size_of},
+    num::niche_types::UsizeNoHighBit as Cap,
     ptr::{self, NonNull},
 };
 
@@ -33,8 +34,8 @@ pub(crate) const fn checked_align_up(value: usize, align: usize) -> Option<usize
 ///
 /// # Invariants
 ///
-/// - `T` sized 0: `cap` is `usize::MAX` and nothing is ever allocated; `ptr` is dangling,
-///   aligned.
+/// - `T` sized 0: `cap` is 0, there is room for `usize::MAX` values and nothing is ever
+///   allocated; `ptr` is dangling, aligned.
 /// - `cap` 0: `ptr` is dangling, aligned, and nothing is allocated.
 /// - Otherwise `ptr` is a block `alloc` returned for `Layout::array::<T>(cap)` (at least that
 ///   size; the excess is not used), which this value frees when dropped.
@@ -42,7 +43,9 @@ pub(crate) const fn checked_align_up(value: usize, align: usize) -> Option<usize
 /// Dropping it frees the block and drops no `T`: which slots hold values is the owner's to know.
 pub struct RawBuf<T, A: Allocator> {
     ptr: NonNull<T>,
-    cap: usize,
+    /// No block has more than `isize::MAX` bytes. The type says so, and with that the compiler
+    /// knows that a length and what still fits behind it have a sum.
+    cap: Cap,
     alloc: A,
     /// Owns `T`s, for drop check (the owner's `#[may_dangle]` relies on it).
     _owns: PhantomData<T>,
@@ -81,7 +84,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
     pub const fn new_in(alloc: A) -> RawBuf<T, A> {
         RawBuf {
             ptr: NonNull::dangling(),
-            cap: if is_zst::<T>() { usize::MAX } else { 0 },
+            cap: Cap::new(0).unwrap(),
             alloc,
             _owns: PhantomData,
         }
@@ -113,7 +116,8 @@ impl<T, A: Allocator> RawBuf<T, A> {
     /// For a `T` sized 0 any `cap` is taken as `usize::MAX`.
     #[inline]
     pub unsafe fn from_raw_parts_in(ptr: NonNull<T>, cap: usize, alloc: A) -> RawBuf<T, A> {
-        let cap = if is_zst::<T>() { usize::MAX } else { cap };
+        // SAFETY: a block of `cap` values that take room has at most `isize::MAX` bytes.
+        let cap = unsafe { Cap::new_unchecked(if is_zst::<T>() { 0 } else { cap }) };
         RawBuf { ptr, cap, alloc, _owns: PhantomData }
     }
 
@@ -123,7 +127,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
         let me = ManuallyDrop::new(self);
         // SAFETY: `me` is never used or dropped again, so the allocator is moved out once.
         let alloc = unsafe { ptr::read(&me.alloc) };
-        (me.ptr, me.cap, alloc)
+        (me.ptr, me.capacity(), alloc)
     }
 
     /// The first slot; dangling when nothing is allocated.
@@ -140,7 +144,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
     /// The slots it has; `usize::MAX` for a `T` sized 0.
     #[inline]
     pub const fn capacity(&self) -> usize {
-        self.cap
+        if is_zst::<T>() { usize::MAX } else { self.cap.as_inner() }
     }
 
     #[inline]
@@ -150,18 +154,18 @@ impl<T, A: Allocator> RawBuf<T, A> {
 
     /// The layout of the block it holds, when it holds one.
     fn current(&self) -> Option<Layout> {
-        if is_zst::<T>() || self.cap == 0 {
+        if is_zst::<T>() || self.capacity() == 0 {
             return None;
         }
         // SAFETY: `cap` values of `T` were allocated (the invariant), so their array layout
         // was computed without overflow when the block was made.
-        Some(unsafe { Layout::array::<T>(self.cap).unwrap_unchecked() })
+        Some(unsafe { Layout::array::<T>(self.capacity()).unwrap_unchecked() })
     }
 
     /// Whether fitting `additional` more values after `len` requires growth.
     #[inline]
     pub fn needs_to_grow(&self, len: usize, additional: usize) -> bool {
-        len > self.cap || additional > self.cap - len
+        len > self.capacity() || additional > self.capacity() - len
     }
 
     /// Room for `additional` more values after `len`, doubling up to the layout limit,
@@ -188,7 +192,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
         let cap = if exact {
             required
         } else {
-            growth_capacity::<T>(self.cap, required)
+            growth_capacity::<T>(self.capacity(), required)
         };
         self.grow_to(cap, overflow)
     }
@@ -224,8 +228,9 @@ impl<T, A: Allocator> RawBuf<T, A> {
     #[cold]
     #[inline(never)]
     fn grow_to(&mut self, cap: usize, overflow: AllocFailure) -> Result<(), AllocFailure> {
-        debug_assert!(!is_zst::<T>() && cap > self.cap);
+        debug_assert!(!is_zst::<T>() && cap > self.capacity());
         let Ok(layout) = Layout::array::<T>(cap) else { return Err(overflow) };
+        let Some(kept) = Cap::new(cap) else { return Err(overflow) };
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout };
         let block = match self.current() {
             None => self.alloc.allocate(layout),
@@ -235,34 +240,36 @@ impl<T, A: Allocator> RawBuf<T, A> {
         };
         let block = block.map_err(|_| refused)?;
         self.ptr = block.cast();
-        self.cap = cap;
+        self.cap = kept;
         Ok(())
     }
 
     /// Shrinks the buffer to `cap` values (no change when it is not smaller); 0 frees it.
     pub fn try_shrink_to(&mut self, cap: usize) -> Result<(), AllocFailure> {
         let Some(old) = self.current() else { return Ok(()) };
-        if cap >= self.cap {
+        if cap >= self.capacity() {
             return Ok(());
         }
         if cap == 0 {
             let old_ptr = self.ptr;
             self.ptr = NonNull::dangling();
-            self.cap = 0;
+            self.cap = Cap::new(0).unwrap();
             // SAFETY: the buffer owned this block for `old` and has detached it before release.
             unsafe { self.alloc.deallocate(old_ptr.cast(), old) };
             #[cfg(test)]
             crate::plant::after_free();
             return Ok(());
         }
-        // SAFETY: `cap < self.cap`, whose array layout fit.
-        let layout = unsafe { Layout::array::<T>(cap).unwrap_unchecked() };
+        // SAFETY: less than the capacity, whose array layout fit.
+        let (kept, layout) = unsafe {
+            (Cap::new_unchecked(cap), Layout::array::<T>(cap).unwrap_unchecked())
+        };
         // SAFETY: `ptr` is a block of `old` from this allocator, and `layout` is smaller with the
         // same alignment.
         let block = unsafe { self.alloc.shrink(self.ptr.cast(), old, layout) }
             .map_err(|_| AllocFailure::Refused { what: type_name::<T>(), layout })?;
         self.ptr = block.cast();
-        self.cap = cap;
+        self.cap = kept;
         Ok(())
     }
 

@@ -212,12 +212,46 @@ test "rust.code facts the length of a slice in memory is at most what half of me
         const f = try probe(a, try std.mem.concat(a, u8, &.{ "#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M; fn len<T>(x:*const [T])->usize{ptr_metadata(x)} ", row[0] }));
         const said: ?u64 = for (0..f.insts.len) |i| {
             if (f.insts.items(.op)[i] != .load64) continue;
-            break (ssa.Known.decode(f.insts.get(i)) orelse continue).greatest();
+            const known = ssa.Known.decode(f.insts.get(i)) orelse continue;
+            if (known.below != 0) break known.greatest();
         } else null;
         errdefer std.debug.print("{s}\n", .{row[0]});
         if (row[1]) |most| {
             // A bound that has no place of its own is the next one above it.
             try t.expect(said != null and said.? >= most and said.? - most <= most / 16384);
         } else try t.expectEqual(null, said);
+    }
+}
+
+test "rust.code facts a load says which values its type leaves free" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before =
+        \\#[rustc_builtin_macro(pattern_type)] macro_rules! ranged {($($t:tt)*)=>{}} #[rustc_intrinsic] const unsafe fn transmute<A,B>(x:A)->B;
+        \\struct Room(ranged!(usize is 0..=0x7fff_ffff_ffff_ffff)); impl Copy for Room{}
+        \\struct Some_(ranged!(usize is 1..)); impl Copy for Some_{} struct Any(usize); impl Copy for Any{} union Either{a:Room,b:usize}
+        \\struct Holds<T>{at:usize,held:T} impl<'a> Copy for Maybe<&'a i32>{}
+        \\
+    ;
+    const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{";
+    for ([_]struct { []const u8, ?ssa.Known }{
+        .{ "fn probe(x:&Holds<Room>)->usize{unsafe{transmute(x.held)}}" ++ main ++ "probe(&Holds{at:1,held:unsafe{transmute(2usize)}}) as i32}", .upTo(std.math.maxInt(i64)) },
+        .{ "fn probe(x:&Holds<Some_>)->usize{unsafe{transmute(x.held)}}" ++ main ++ "probe(&Holds{at:1,held:unsafe{transmute(2usize)}}) as i32}", .{ .nonzero = true } },
+        .{ "fn probe<'a>(x:&Holds<&'a i32>)->&'a i32{x.held}" ++ main ++ "*probe(&Holds{at:1,held:&2})}", .{ .nonzero = true } },
+        // Every word is a value of these.
+        .{ "fn probe(x:&Holds<Any>)->usize{unsafe{transmute(x.held)}}" ++ main ++ "probe(&Holds{at:1,held:Any(2)}) as i32}", null },
+        .{ "fn probe(x:&Holds<*const i32>)->*const i32{x.held}" ++ main ++ "unsafe{*probe(&Holds{at:1,held:&2})}}", null },
+        // The gap holds `No`, or the other field was written.
+        .{ "fn probe<'a>(x:&Holds<Maybe<&'a i32>>)->usize{unsafe{transmute(x.held)}}" ++ main ++ "probe(&Holds{at:1,held:Maybe::No}) as i32}", null },
+        .{ "fn probe(x:&Holds<Either>)->usize{unsafe{x.held.b}}" ++ main ++ "probe(&Holds{at:1,held:Either{b:2}}) as i32}", null },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        const f = try probe(a, try std.mem.concat(a, u8, &.{ before, row[0] }));
+        const found: ?ssa.Known = for (0..f.insts.len) |i| {
+            if (f.insts.items(.op)[i] == .load64) if (ssa.Known.decode(f.insts.get(i))) |known| break known;
+        } else null;
+        try t.expectEqual(row[1], found);
+        try t.expect(count(f, .load64) != 0);
     }
 }

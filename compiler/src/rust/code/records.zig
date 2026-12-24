@@ -266,7 +266,18 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty) !*const Record {
 }
 
 pub fn fieldHome(c: *C, rec: *const Record, base: V, index: usize) !@import("places.zig").Home {
-    return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index], c.records) else 8 };
+    return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .known = said(rec, rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index], c.records) else 8 };
+}
+
+/// What the values that no field may have say of the word at `at`.
+fn said(rec: *const Record, at: u64) ?ssa.Known {
+    const n = rec.info.niche;
+    // A range that goes on from the greatest value to zero has a gap in the middle, and says nothing of either end.
+    if (rec.enumeration != null or rec.overlay or n.width != 8 or n.offset != at or n.start > n.end) return null;
+    if (n.start == 0 and n.end >= std.math.maxInt(u64)) return null;
+    var known: ssa.Known = if (n.end >= std.math.maxInt(u64)) .{} else .upTo(@intCast(n.end));
+    known.nonzero = n.start != 0;
+    return known;
 }
 
 /// What makes a coroutine writes: the state in which nothing ran, and each capture in the tuple of them.
