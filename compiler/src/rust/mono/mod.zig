@@ -422,7 +422,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "nested", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -485,6 +485,9 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
+    /// How many constants and statics are being evaluated, each for the one before it. How many calls lead to the first
+    /// one says nothing about that.
+    nested: u32 = 0,
     /// Of the question that `constant` answers now.
     bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
@@ -834,7 +837,8 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
-        if (self.evaluating.count() >= constants_deep) return error.ConstantDepth;
+        try self.enter();
+        defer self.nested -= 1;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
         const parent = self.q.parent(key.def);
@@ -886,6 +890,12 @@ pub const Queue = struct {
         try self.pool.item(key, try self.represent(inner.head.locals[0].ty, key.args), image);
     }
 
+    /// Each level takes room on the stack.
+    fn enter(self: *Queue) error{ConstantDepth}!void {
+        if (self.nested >= constants_deep) return error.ConstantDepth;
+        self.nested += 1;
+    }
+
     pub fn mute(self: *Queue) ?*record.Asks {
         const asks = self.asks;
         self.asks = null;
@@ -930,7 +940,8 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
-        if (depth >= constants_deep) return error.ConstantDepth;
+        try self.enter();
+        defer self.nested -= 1;
         const source = self.q.fact(d, .shell);
         if (source.metadata.items[d.index].link_section) |s| {
             if (thread) return error.GapLinkSection;
