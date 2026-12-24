@@ -126,8 +126,9 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         .{ .hits = 0 },
         .{ .hits = 2, .first = false, .name = "other" },
         .{ .hits = 1, .value = 8 },
-        .{ .hits = 1, .cold = true },
-        .{ .hits = 1 },
+        // A caller keeps its values elsewhere around a call that is rare, so it is made again as well.
+        .{ .hits = 0, .cold = true },
+        .{ .hits = 0 },
         // Once the caller itself is a leaf, changing just its callee
         // must invalidate both entries.
         .{ .hint = true, .value = 9, .hits = 0 },
