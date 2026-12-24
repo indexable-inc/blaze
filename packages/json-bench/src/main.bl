@@ -9,14 +9,14 @@
 //! ```
 //!
 //! MODE is `struct` or `dom`, with `-rt` for writing too. In `dom` the text becomes a
-//! [`Value`](blaze_data::Value), in `struct` the type of that file.
+//! [`Document`](blaze_json::Document) retaining number spellings, in `struct` the type of that file.
 
 mod types;
 
 use std::{alloc::Global, hint::black_box, io::Write, process::ExitCode, time::Instant};
 
-use blaze_data::{Tell, Value};
-use blaze_json::{BytesAs, KeyOrder, Limits, Style, StreamError, WriteOptions, Writer, from_slice, read_in, to_string_in};
+use blaze_data::Tell;
+use blaze_json::{BytesAs, Document, KeyOrder, Limits, Style, StreamError, WriteOptions, Writer, from_slice};
 use blaze_typed::Take;
 
 use crate::types::{Canada, CitmCatalog, Twitter};
@@ -27,8 +27,8 @@ const AS_READ: WriteOptions = WriteOptions { style: Style::Compact, keys: KeyOrd
 
 type Text = blaze_own::String<Global>;
 
-fn dom(bytes: [u8]) -> Result<Value<Global>, String> {
-    read_in(bytes, LIMITS, Global).map_err(|error| error.to_string())
+fn dom(bytes: &[u8]) -> Result<Document<'_, Global>, String> {
+    Document::read_in(bytes, LIMITS, Global).map_err(|error| error.to_string())
 }
 
 fn typed<T: Take>(bytes: [u8]) -> Result<T, String> {
@@ -45,8 +45,8 @@ fn write_typed<T: Tell>(value: T, mut out: Text) -> Result<(), String> {
     writer.finish().map_err(|error| fail(error))
 }
 
-fn write_dom(value: Value<Global>) -> Result<Text, String> {
-    to_string_in(value, AS_READ, Global).map_err(|error| error.to_string())
+fn write_dom(value: Document<'_, Global>) -> Result<Text, String> {
+    value.to_string_in(AS_READ, Global).map_err(|error| error.to_string())
 }
 
 /// Reads `bytes` as a `T`, and writes it if `write`. The length of the text, or 1.
@@ -172,4 +172,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn timing_and_emit_preserve_the_same_number_text() {
+    let text = r#"{"z":-0.0,"a":[1e+400,1.2300,9999999999999999999999999]}"#;
+    let bytes = text.as_bytes();
+    assert_eq!(once("dom", "", bytes), Ok(1));
+    assert_eq!(once("dom-rt", "", bytes), Ok(bytes.len()));
+    assert_eq!(emit("dom", bytes).unwrap().as_str(), text);
+    for mode in ["dom", "dom-rt"] {
+        assert!(once(mode, "", b"[1e+]").is_err());
+    }
+    assert!(emit("dom", b"[1e+]").is_err());
 }

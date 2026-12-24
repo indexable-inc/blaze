@@ -52,3 +52,16 @@ fn a_map_counts_as_the_one_of_std() {
     }
     assert_eq!(ours.get(short("no")), None);
 }
+
+#[test]
+fn every_delimiter_splits_binary_keys_exactly() {
+    for end in 0..=255u8 {
+        let mut ahead = [end ^ 0x80; 16];
+        assert_eq!(Short::until(&ahead, end), None);
+        for at in 0..16 {
+            ahead.fill(end ^ 0x80);
+            ahead[at..].fill(end);
+            assert_eq!(Short::until(&ahead, end), Short::new(&ahead[..at]));
+        }
+    }
+}

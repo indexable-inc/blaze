@@ -71,7 +71,7 @@ async function start() {
       if (source !== last) patch(last = source,el);
     }};
     if (adapters[id]) view.paint = t => {
-      view.paint = adapters[id](el,w,text);
+      view.paint = adapters[id](el,w,text,patch);
       view.paint(t);
     };
     if (id === 22) view.paint = () => {
@@ -87,11 +87,12 @@ async function start() {
     const box = id === 6 ? el.parentElement : el;
     for (const [name,kind] of [['pointermove',0],['pointerdown',1],['pointerup',2],['pointercancel',2],['pointerleave',3]]) {
       box.addEventListener(name,e => {
-        if (!e.isPrimary || kind === 3 && id !== 2) return;
+        if (!e.isPrimary || kind === 3 && id !== 2 && id !== 1) return;
         const pin = e.target.closest('[data-pin]');
         if (kind === 1 && (id !== 4 || pin)) box.setPointerCapture(e.pointerId);
         const r = box.getBoundingClientRect();
-        w.pointer(id,kind,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height,r.width/r.height,clock(),pin ? +pin.dataset.pin+1 : 0);
+        w.pointer(id,kind,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height,r.width/r.height,clock(),
+          pin ? +pin.dataset.pin+1 : 0,+(e.pointerType==='touch'),+(name==='pointercancel'));
         if (id !== 4 || box.hasPointerCapture(e.pointerId)) view.dirty = true;
       });
     }
@@ -187,6 +188,7 @@ async function start() {
       return;
     }
     if (event !== 'keydown' || !node.matches) return;
+    if (e.key === 'Escape') return send(22);
     if (node.matches(slider) && e.key.startsWith('Arrow')) {
       e.preventDefault();
       const step = +node.dataset.step * (['ArrowRight','ArrowUp'].includes(e.key)?1:-1);
