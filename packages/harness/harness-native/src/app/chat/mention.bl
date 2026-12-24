@@ -282,11 +282,11 @@ pub(in crate::app) struct Mention {
 type PreviewCache = (HashMap<String, Preview>, Alloc<'static>);
 
 fn drop_previews((previews, alloc): PreviewCache) {
-    for preview in previews.into_values() {
+    previews.into_values().for_each(|preview| {
         if let Preview::Peeked(value) = preview {
             value.drop_with(alloc);
         }
-    }
+    });
 }
 
 /// What the preview shows of a place: a picture and its size in pixels, or what chat/peek.rs reads of it.
