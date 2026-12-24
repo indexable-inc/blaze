@@ -969,7 +969,7 @@ pub const Walk = struct {
                 try w.lifetime(p.lifetime.unwrap());
                 try w.visit(p.ty);
             },
-            inline .ty_ptr, .ty_paren => |p| try w.visit(p.ty),
+            inline .ty_ptr, .ty_paren, .ty_maybe => |p| try w.visit(p.ty),
             .ty_slice => |p| try w.visit(p.elem),
             .ty_const => |p| try w.constant(p.value, .argument),
             .ty_array => |p| {

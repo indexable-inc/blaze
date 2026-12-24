@@ -208,6 +208,8 @@ pub const Node = union(enum(u8)) {
     ty_union: struct { elems: List },
     /// `T ! E`. `ok` is none where nothing stands before the `!`: the unit type.
     ty_fails: struct { ok: Index, err: Index },
+    /// `T?`, a value that may be missing.
+    ty_maybe: struct { ty: Index },
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},

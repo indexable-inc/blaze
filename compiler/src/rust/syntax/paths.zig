@@ -121,7 +121,7 @@ fn parens(p: *P) E!t.Index {
     }
     _ = try p.expect(.r_paren);
     const inputs = try p.finish(mark);
-    const output = if (p.eat(.arrow)) try types.noPlus(p) else t.Index.none;
+    const output = if (p.eat(.arrow)) try types.answer(p) else t.Index.none;
     return p.add(at, .{ .paren_args = .{ .inputs = inputs, .output = output } });
 }
 

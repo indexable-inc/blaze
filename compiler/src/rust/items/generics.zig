@@ -522,7 +522,7 @@ fn Uses(comptime Q: type) type {
                     }
                     self.walk(x.ty, pos);
                 },
-                inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
+                inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren, .ty_maybe => |x| self.walk(x.ty, pos),
                 .ty_infer => if (pos == .anonymous) self.addHole(n, null),
                 .ty_slice => |x| self.walk(x.elem, pos),
                 .ty_array => |x| {

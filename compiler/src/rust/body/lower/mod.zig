@@ -422,7 +422,7 @@ fn Builder(comptime Names: type) type {
                         }
                         break :blk .{ .ty = try b.tyNode(n) };
                     },
-                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_fails, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
+                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_fails, .ty_maybe, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
                     else => return error.GenericArguments,
                 };
             }

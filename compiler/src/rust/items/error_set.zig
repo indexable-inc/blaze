@@ -58,7 +58,16 @@ pub fn hole(q: anytype, d: Def) Error!?tree.Index {
 
 /// The enum whose variants are `Ok` and `Err`.
 pub fn result(q: anytype) ?Def {
-    const variant = q.lang(.Err) orelse return null;
+    return holder(q, .Err);
+}
+
+/// The enum whose variants are `Some` and `None`.
+pub fn option(q: anytype) ?Def {
+    return holder(q, .Some);
+}
+
+fn holder(q: anytype, comptime item: @import("../types/query.zig").LangItem) ?Def {
+    const variant = q.lang(item) orelse return null;
     return if (q.kind(variant) == .variant) q.parent(variant) else if (q.parent(variant)) |v| q.parent(v) else null;
 }
 

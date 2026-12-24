@@ -261,6 +261,11 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             const def = @import("error_set.zig").result(q) orelse return q.failAt(d, n, "`T ! E` needs a library whose enum has the language items `Ok` and `Err`");
             return q.types.make(.{ .adt = .{ .def = def, .args = try q.types.list(&.{ .of(.ty, ok), .of(.ty, err) }) } });
         },
+        .ty_maybe => |x| {
+            const inner = try lower(q, d, c, x.ty);
+            const def = @import("error_set.zig").option(q) orelse return q.failAt(d, n, "`T?` needs a library whose enum has the language items `Some` and `None`");
+            return q.types.make(.{ .adt = .{ .def = def, .args = try q.types.list(&.{.of(.ty, inner)}) } });
+        },
         .ty_record => |x| {
             const fields = try q.a.alloc(Column, x.elems.len);
             defer q.a.free(fields);
@@ -545,7 +550,7 @@ const Captures = struct {
                 try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text.at(@backingInt(lt)) else try q.symbol("'_"));
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_fails, .ty_record, .field, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_fails, .ty_maybe, .ty_record, .field, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
                 if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));

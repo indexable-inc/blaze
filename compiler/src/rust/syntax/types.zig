@@ -21,7 +21,7 @@ pub fn failing(p: *P, at: t.Token, ok: t.Index) E!t.Index {
     if (p.tag() != .bang or !signature(p)) return ok;
     _ = p.bump();
     if (!opens(p, 0)) return p.fail("the type of the error follows `!`, as in `-> T ! Missing`");
-    const err = if (p.bar) try parse(p, true) else try set(p);
+    const err = if (p.bar) try maybe(p, true) else try set(p);
     if (p.tag() == .bang) return p.fail("a type has one `!`: put the inner one in parentheses, as in `(T ! A) ! B`");
     return p.add(at, .{ .ty_fails = .{ .ok = ok, .err = err } });
 }
@@ -45,13 +45,30 @@ fn opens(p: *const P, offset: u32) bool {
     };
 }
 
+/// One type and the `?` after it. Behind a reference both readings make sense, so neither is taken.
+fn maybe(p: *P, plus: bool) E!t.Index {
+    const at = p.at();
+    var inner = try parse(p, plus);
+    while (p.tag() == .question and signature(p)) {
+        switch (p.tree.tag(inner)) {
+            .ty_ref, .ty_ptr => return p.fail("write `(&T)?` for a reference that may be missing, or `&(T?)` for a reference to a value that may be"),
+            .ty_pattern => return p.fail("a range cannot stand before `?` yet: write the integer type, and check the value where there is one"),
+            .ty_impl, .ty_dyn => return p.fail("put the type before `?` in parentheses, as in `(impl Read)?`"),
+            else => {},
+        }
+        _ = p.bump();
+        inner = try p.add(at, .{ .ty_maybe = .{ .ty = inner } });
+    }
+    return inner;
+}
+
 fn set(p: *P) E!t.Index {
     const at = p.at();
-    const first = try parse(p, true);
+    const first = try maybe(p, true);
     if (p.tag() != .pipe or !p.tokens.extensions) return first;
     const mark = p.mark();
     try p.push(first);
-    while (p.eat(.pipe)) try p.push(try parse(p, true));
+    while (p.eat(.pipe)) try p.push(try maybe(p, true));
     return p.add(at, .{ .ty_union = .{ .elems = try p.finish(mark) } });
 }
 
@@ -60,11 +77,17 @@ pub fn closureParam(p: *P) E!t.Index {
     const at = p.at();
     p.bar = true;
     defer p.bar = false;
-    return failing(p, at, try parse(p, true));
+    return failing(p, at, try maybe(p, true));
 }
 
 pub fn noPlus(p: *P) E!t.Index {
     return parse(p, false);
+}
+
+/// What a function type or a bound such as `Fn(A) -> T ! E` gives. The `!` and the `?` belong to it and not to what is around it.
+pub fn answer(p: *P) E!t.Index {
+    const at = p.at();
+    return failing(p, at, try maybe(p, false));
 }
 
 pub fn cast(p: *P) E!t.Index {
@@ -276,7 +299,7 @@ fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
     const start = p.at();
     const arrow = p.eat(.arrow);
     if (arrow) try returned(p);
-    const ret = try failing(p, if (arrow) p.at() else start, if (arrow) try noPlus(p) else .none);
+    const ret = if (arrow) try answer(p) else try failing(p, start, .none);
     return p.add(at, .{ .ty_fn = .{ .binder = binder, .flags = flags, .abi = abi, .params = params, .ret = ret } });
 }
 

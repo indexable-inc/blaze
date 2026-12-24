@@ -92,6 +92,27 @@ test "rust.signature a value and its errors are one type wherever a type stands"
     });
 }
 
+test "rust.signature a type with `?` may have no value" {
+    try table(&.{
+        .{ "fn f(x: Choice<i32>) -> &(i32?) { &x }", null },
+        .{ "fn f(x: i32) -> i32? { Choice::Has(x) }", null },
+        .{ "fn f(xs: &[i32]) -> (&i32)? { Choice::Missing } fn g(x: &i32) -> Choice<&i32> { Choice::Missing }", null },
+        .{ "struct Kept { last: i32? } fn f(move k: Kept) -> Choice<i32> { k.last }", null },
+        .{ "fn f() { let x: i32?? = Choice::Has(Choice::Missing); }", null },
+        // The `?` is part of the value, and the errors come after it.
+        .{ "fn f(x: i32) -> i32? ! Zero { if x == 0 { fail Zero() } Choice::Has(x) } fn g() -> Outcome<Choice<i32>, Zero> { f(1) }", null },
+        .{ "fn f(run: fn(i32) -> i32?) -> Choice<i32> { run(1) }", null },
+        .{ "fn f<F: Fn(i32) -> i32? ! Zero>(run: F) -> Outcome<Choice<i32>, Zero> { run(1) }", null },
+        .{ "fn f(run: impl Fn(i32) -> i32 ! Zero) -> Outcome<i32, Zero> { run(1) }", null },
+        .{ "struct Option<T>(T); fn f() -> i32? { Choice::Has(1) } fn g() -> Choice<i32> { f() }", null },
+        .{ "struct Option<T>(T); fn f() -> i32? { Choice::Has(1) } fn g() -> Option<i32> { f() }", "" },
+        .{ "fn f() -> i32? { 1 }", "" },
+        .{ "fn f(x: &i32?) {}", "write `(&T)?` for a reference that may be missing" },
+        .{ "fn f(x: impl Copy?) {}", "in parentheses" },
+        // The `?` after a cast is not part of its type.
+        .{ "fn f<T: ?Sized>(x: &T) {}", null },
+    });
+}
 test "rust.signature an exit gives the value and `fail` an error" {
     try table(&.{
         .{ "fn f(x: i32) -> i32 ! Zero { if x == 0 { fail Zero() } x }", null },

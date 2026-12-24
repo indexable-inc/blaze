@@ -36,6 +36,9 @@ and one `may`, and one condition after each `requires` and `ensures`.
 - After `!` stands the whole set: `T ! A | B` is `T ! (A | B)`. A second `!` needs parentheses.
 - `fn save(d: Doc) ! Full` gives nothing or fails. `-> ! E` is refused, since it could mean two things: write `-> Never ! E` for a function
   that only fails.
+- `T?` is a value that may be missing, `Option<T>`, found by the language items of its variants too. It comes before the errors:
+  `T? ! E` is a value that may be missing, or an error. `&T?` is refused, since both readings make sense: write `(&T)?` or `&(T?)`.
+- After `fn(A) ->` and `Fn(A) ->` the `?` and the `!` belong to the answer of that function.
 - `Never` is the type without values. `!` alone still parses. A type of your own may take the name `Never`.
 
 ## Exits
@@ -88,6 +91,5 @@ and the message says that the condition is checked while the program runs.
 - `ensures Missing => e`, a condition on one error.
 - A caller learns nothing from a proved `ensures` of a function that can fail. It has the value only on one side of a `match`.
 - `requires` and `ensures` on a method that a trait only declares.
-- `T?` for a value that may be missing.
 - A new line that ends a statement, `test name { }` and the rest of [the review](/compiler/design/syntax-without-habits.md#decided).
 - A rewrite of the attributes, of `Ok(x)` and of `return Err(e)` into these forms.
