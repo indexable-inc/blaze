@@ -12,8 +12,9 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 const triple = @tagName(builtin.cpu.arch) ++ "-linux-gnu";
-/// pkg-config's own default `pc_path` on Debian and its children.
-pub const places = [_]S{ "/usr/local/lib/" ++ triple ++ "/pkgconfig", "/usr/local/lib/pkgconfig", "/usr/local/share/pkgconfig", "/usr/lib/" ++ triple ++ "/pkgconfig", "/usr/lib/pkgconfig", "/usr/share/pkgconfig" };
+/// pkg-config's own default `pc_path` on Debian and its children, and on Fedora, Enterprise Linux and openSUSE, whose
+/// 64-bit libraries are in `lib64` while `lib` has the 32-bit ones.
+pub const places = [_]S{ "/usr/local/lib/" ++ triple ++ "/pkgconfig", "/usr/local/lib/pkgconfig", "/usr/local/share/pkgconfig", "/usr/lib/" ++ triple ++ "/pkgconfig", "/usr/lib64/pkgconfig", "/usr/lib/pkgconfig", "/usr/share/pkgconfig" };
 /// What pkg-config leaves out of `--cflags` and `--libs`, and what a compile that read a library here may read after
 /// Zig's own headers.
 pub const include = [_]S{ "/usr/include/" ++ triple, "/usr/include" };
