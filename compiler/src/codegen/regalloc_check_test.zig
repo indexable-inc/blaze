@@ -581,12 +581,12 @@ test "one of two ways gives the address of a place in the frame" {
     out.deinit(a);
 }
 
-test "a word whose halves change places is its rotation, not the shift that shares its home" {
+test "a word whose halves change places is accepted with and without the pass for rotations" {
     const a = testing.allocator;
     const passes = @import("../ir/passes.zig");
     const before = passes.left_out;
     defer passes.left_out = before;
-    // Without the pass the back end sees two shifts and what joins them. It makes one instruction of the three.
+    // Without the pass the back end sees two shifts and what joins them.
     for ([_]bool{ false, true }) |turned| for ([_]u64{ 32, 8 }) |up| for ([_]bool{ false, true }) |left_first| for ([_]bool{ false, true }) |stored| {
         passes.left_out = before;
         if (!turned) passes.left_out.insert(.rotations);
@@ -623,4 +623,83 @@ test "a word whose halves change places is its rotation, not the shift that shar
         try testing.expectEqual(if (stored) 0 else want ^ (1 << 63), got);
         try testing.expectEqual(if (stored) want else 0, place);
     };
+}
+
+/// Hands the check one `extr` of two words, and then a function that turns one word, for which the machine wrote only the
+/// shift. The shift and the whole share a home there and depend on the same word.
+const Forgotten = struct {
+    const machine = @import("aarch64/regalloc_decode.zig");
+    const Shifted = struct {
+        isa: machine.Decoder,
+        at: u32,
+
+        pub fn decode(self: @This(), pos: u32) ?Step {
+            var s = self.isa.decode(pos) orelse return null;
+            if (pos == self.at) s.b = check.NO;
+            return s;
+        }
+    };
+    witness: machine.Witness = .{ .see = see },
+    a: std.mem.Allocator,
+    seen: bool = false,
+
+    fn see(w: *machine.Witness, in: check.Input, isa: machine.Decoder) void {
+        const self: *Forgotten = @fieldParentPtr("witness", w);
+        self.plant(in, isa) catch |err| std.debug.panic("planting failed: {t}", .{err});
+    }
+
+    fn plant(self: *Forgotten, in: check.Input, isa: machine.Decoder) !void {
+        const ops = in.f.insts.items(.op);
+        const row = struct {
+            fn of(all: []const ssa.Op, op: ssa.Op) !u32 {
+                return @intCast(std.mem.findScalar(ssa.Op, all, op) orelse return error.NoSuchRow);
+            }
+        }.of;
+        const shift = try row(ops, .shl);
+        const other = try row(ops, .lsr);
+        const whole = try row(ops, .bit_or);
+        // The three are one group, and its one instruction reads two registers.
+        for (in.marks) |m| try testing.expect(m.inst != other and m.inst != whole);
+        const at = for (in.marks) |m| {
+            if (m.inst == shift) break m.pos;
+        } else return error.NoSuchRow;
+        const s = isa.decode(at) orelse return error.NoSuchRow;
+        try testing.expect(s.a != check.NO and s.b != check.NO and s.a != s.b);
+
+        var fault: check.Fault = .{};
+        try check.For(Shifted).run(self.a, in, .{ .isa = isa, .at = ssa.NONE }, &fault);
+
+        var f = try in.f.clone(self.a);
+        f.insts.items(.lhs)[other] = f.insts.items(.lhs)[shift];
+        const locs = try self.a.dupe(@TypeOf(in.locs[0]), in.locs);
+        locs[shift] = locs[whole];
+        var bad = in;
+        bad.f = &f;
+        bad.locs = locs;
+        try testing.expectError(error.WrongAllocation, check.For(Shifted).run(self.a, bad, .{ .isa = isa, .at = at }, &fault));
+        try testing.expect(fault.have.tag == .id);
+        try testing.expectEqual(shift, fault.have.val);
+        self.seen = true;
+    }
+};
+
+test "a shift that stands where the whole word should be is refused, though both depend on one word" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = ssa.Module{};
+    var b = try ssa.SsaBuilder.init(a, "two words", &.{ .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const words = [2]u32{ try b.param(0), try b.param(1) };
+    const half = try b.constU64(32);
+    const high = try b.shl(words[0], half);
+    const low = try b.lsr(words[1], half);
+    try b.ret(try b.bitOr(high, low));
+    _ = try m.addFunction(a, try b.finish());
+    var forgotten = Forgotten{ .a = a };
+    Forgotten.machine.witness = &forgotten.witness;
+    defer Forgotten.machine.witness = null;
+    _ = try arm.compileModule(a, &m, .native, .native());
+    try testing.expect(forgotten.seen);
 }

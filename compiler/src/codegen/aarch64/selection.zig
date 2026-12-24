@@ -99,6 +99,9 @@ fn extract(func: *const Function, a: regalloc.Allocation, i: u32, end: u32) ?Ext
     const left = if (op == .shl) i else second;
     const right = if (op == .lsr) i else second;
     if (ops[left] != .shl or ops[right] != .lsr) return null;
+    // One word on both sides is a rotation, which `rotations` makes before this. Here the register check could not tell
+    // the shift from the whole: both depend on that word alone.
+    if (lhss[left] == lhss[right]) return null;
     var join = second + 1;
     while (join < end and locs[join].tag == .remat) join += 1;
     if (join >= end or ops[join] != .bit_or) return null;
