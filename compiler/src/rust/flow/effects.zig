@@ -26,7 +26,7 @@ fn anyChanging(sink: anytype, b: *const g.Body, r: g.Range) error{OutOfMemory}!b
 
 /// Whether a cast of pointers hides nothing: it does not make a pointer that writes from one that only reads, and it
 /// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
-/// `MaybeUninit<T>` and `ManuallyDrop<T>` show what a `T` does.
+/// A transparent or packed struct holding one field shows what that field does, even for an unaligned read.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
 /// New bits for a value that holds no address lead nowhere: `AtomicBool::new` makes its cell from a `bool`.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
@@ -40,7 +40,9 @@ pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) error{OutOfMemory}!bool {
     if (to.writes and !from.writes) return false;
     const a = unwrapped(sink, from.ty);
     const b = unwrapped(sink, to.ty);
-    return element(ts, a) == element(ts, b) or (plain(ts, a) and plain(ts, b));
+    if (element(ts, a) == element(ts, b)) return true;
+    const reading = !from.writes and !to.writes;
+    return try plain(sink, a, reading) and try plain(sink, b, reading);
 }
 /// What a pointer shows. `NonNull<T>` has the bytes and the rights of `*mut T`; no other wrapper says what it holds.
 fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
@@ -54,10 +56,10 @@ fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
 fn addressless(sink: anytype, whole: ty.Ty) error{OutOfMemory}!bool {
     return all(sink, whole, .addressless);
 }
+const types_max = 512;
 /// Whether no value of the type holds a pointer, a reference or a function (`addressless`), or whether nothing can be
 /// written through a shared reference to one, however deep (`still`). False where nobody can say.
 fn all(sink: anytype, whole: ty.Ty, comptime what: enum { addressless, still }) error{OutOfMemory}!bool {
-    const types_max = 512;
     const ts = sink.ts();
     const a = sink.scratch();
     var seen: @import("../map.zig").Map(ty.Ty, void) = .empty;
@@ -90,9 +92,24 @@ fn element(ts: ty.Types, t: ty.Ty) ty.Ty {
         else => t,
     };
 }
-fn plain(ts: ty.Types, t: ty.Ty) bool {
-    const e = element(ts, t);
-    return ts.tag(e) == .prim or (e != t and plain(ts, e));
+/// A borrowed view must lead only to plain data. A cell can have the
+/// same layout as its field and still permit writes through a shared view.
+fn plain(sink: anytype, t: ty.Ty, reading: bool) error{OutOfMemory}!bool {
+    const ts = sink.ts();
+    var x = t;
+    var inside: std.ArrayList(ty.Ty) = .empty;
+    for (0..types_max) |_| switch (ts.get(x)) {
+        .prim => return true,
+        inline .slice, .array => |s| x = s.elem,
+        .adt => |adt| {
+            if (!reading or sink.isCell(adt.def) or !try sink.showsField(adt.def)) return false;
+            inside.clearRetainingCapacity();
+            if (!try sink.fields(x, &inside) or inside.items.len != 1) return false;
+            x = inside.items[0];
+        },
+        else => return false,
+    };
+    return false;
 }
 
 pub fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {

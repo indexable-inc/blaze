@@ -108,6 +108,9 @@ const Sink = struct {
     pub fn isWrapper(self: *const Sink, d: Def) bool {
         return self.wrappers[0] == d or self.wrappers[1] == d;
     }
+    pub fn showsField(self: *const Sink, d: Def) error{OutOfMemory}!bool {
+        return singleView(self.q, d);
+    }
     pub fn isCell(self: *const Sink, d: Def) bool {
         return self.q.langOf(d) == .unsafe_cell;
     }
@@ -291,6 +294,13 @@ const Sink = struct {
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
 };
+
+/// Keep the wrapper when markers make the field carrying the bytes ambiguous.
+pub fn singleView(q: anytype, d: Def) error{OutOfMemory}!bool {
+    const info = q.adt(d) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    return info.kind == .struct_ and (info.repr.transparent or info.repr.pack != null) and
+        info.variants.len == 1 and info.variants[0].fields.len == 1;
+}
 
 /// The type of a static whose value is known here and that is not `mut`. What is in it may still have a cell.
 pub fn unwrittenStatic(q: anytype, d: Def) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {

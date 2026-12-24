@@ -223,6 +223,16 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         .{ turn ++ "struct Held { at: *const u8 } fn f(b:&u8)->i32{ let c: Held = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
         .{ turn ++ "union U { a: usize, b: *const u8 } fn f(b:usize)->i32{ let c: U = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(1) }", state },
         .{ turn ++ "union U { a: usize, b: u8 } fn f(b:usize)->i32{ let c: U = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(1) }", null },
+        // An unaligned read of a word and a borrowed view over bytes.
+        .{ "#[repr(packed)] struct Word<T>(T); fn f(s:&u32)->i32{ let p = s as *const u32 as *const Word<u32>; 3 } " ++ entry ++ "/ {} { f(&1) }", null },
+        .{ "#[repr(packed)] struct Words(u32, *const u8); fn f(s:&u32)->i32{ let p = s as *const u32 as *const Words; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "#[repr(packed)] struct Word<T>(T); fn f(s:&usize)->i32{ let p = s as *const usize as *const Word<*const u8>; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "#[repr(transparent)] struct Name { b: [u8] } #[repr(transparent)] struct Path(Name); fn f(s:&[u8])->i32{ let p = s as *const [u8] as *const Name as *const Path; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", null },
+        .{ "#[repr(transparent)] struct Name { b: [u8] } fn f(s:&[u8])->i32{ let p = s as *const [u8] as *mut Name; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", state },
+        .{ "#[repr(transparent)] struct Word(u8); fn f(s:&mut u8)->i32{ let p = s as *mut u8 as *mut Word; 3 } " ++ entry ++ "/ {} { let mut x=1; f(&mut x) }", state },
+        .{ "#[repr(transparent)] struct Inner(*const u8); fn f(s:&*const u8)->i32{ let p = s as *const *const u8 as *const Inner; 3 } " ++ entry ++ "/ {} { let x = &1u8 as *const u8; f(&x) }", state },
+        .{ "struct Cell(u8); #[repr(transparent)] struct Name(Cell); fn f(s:&u8)->i32{ let p = s as *const u8 as *const Name; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "#[lang=\"unsafe_cell\"] #[repr(transparent)] struct UnsafeCell<T>{value:T} #[repr(transparent)] struct Name(UnsafeCell<u8>); fn f(s:&u8)->i32{ let p = s as *const u8 as *const Name; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
         // A static is state only where a program may write to it.
         .{ "static T:[u8;4]=[1,2,3,4]; fn f(n:usize)->i32{ T[n & 3] as i32 } " ++ entry ++ "/ {panic} { f(1) }", null },
         .{ "struct Row { name: &'static str, next: Option<&'static Row> } enum Option<T>{None,Some(T)} static R:Row=Row{name:\"a\",next:Option::None}; static S:Row=Row{name:\"b\",next:Option::Some(&R)}; fn f()->i32{ let s = &S; let n = s.name; 3 } " ++ entry ++ "/ {} { f() }", null },
