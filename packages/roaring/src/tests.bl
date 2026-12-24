@@ -115,6 +115,19 @@ fn writes_the_portable_format() {
 }
 
 #[test]
+fn shrinking_bitmaps_pairs_run_edges_across_words() {
+    for last in [65534, 65535] {
+        let values: Vec<u32> = [0..=0, 63..=64, 66..=127, 192..=8192, 8194..=last].into_iter().flatten().collect();
+        let mut set: Bitmap = values.iter().copied().collect();
+        set.shrink();
+        assert!(numbers(&set) == values);
+        let bytes = written(&set);
+        assert_eq!(bytes.len(), 9 + 2 + 5 * 4);
+        assert_eq!(Bitmap::read(&bytes).unwrap(), set);
+    }
+}
+
+#[test]
 fn appends_portable_list_and_bits_after_an_odd_number_of_bytes() {
     let few = [0x1234, 0xabcd];
     let lows = (0..=65535u32).filter(|n| n % 8 == 0 || n % 8 == 7);
