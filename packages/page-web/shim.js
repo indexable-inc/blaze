@@ -155,7 +155,7 @@ async function start() {
     const box = id === 6 ? el.parentElement : el;
     for (const [name,kind] of [['pointermove',0],['pointerdown',1],['pointerup',2],['pointercancel',2],['pointerleave',3]]) {
       box.addEventListener(name,e => {
-        if (!e.isPrimary || kind === 3 && id !== 2 && id !== 1) return;
+        if (!e.isPrimary || kind === 3 && id !== 2 && id !== 1 && id !== 6) return;
         const pin = e.target.closest('[data-pin]');
         if (kind === 1 && (id !== 4 || pin)) box.setPointerCapture(e.pointerId);
         const r = box.getBoundingClientRect();
@@ -183,12 +183,14 @@ async function start() {
   requestAnimationFrame(tick);
 
   // Offer small pieces of idle time to the module. Rendering never waits for this queue.
-  const pending = [...views].filter(([el]) => el.closest('.card'));
+  const pending = [...views].filter(([el,v]) => v.id === 6 || el.closest('.card'));
   function prepare(deadline) {
     const end = clock() + .005;
     while (pending.length && clock() < end && (!deadline || deadline.timeRemaining() > 2)) {
-      const [el,view] = pending[0];
-      if (w.prepare(view.id,el.clientWidth,el.clientHeight)) pending.shift();
+      const job = pending.shift(), [el,view] = job;
+      const small = Math.min(innerWidth, screen.width) < 700;
+      if (!w.prepare(view.id,el.clientWidth,el.clientHeight,+still.matches,+small)) pending.push(job);
+      else if (view.id === 6) view.dirty = true;
     }
     if (pending.length) idle();
   }

@@ -4,8 +4,38 @@ use math::Vec2;
 /// A piece that came to rest without wind.
 fn hung<'a>(alloc: own::Alloc<'a>, pins: usize) -> Sheet<'a> {
     let mut sheet = hang(COARSE, pins, alloc).unwrap();
-    for _ in 0..110 { sheet.step(14); }
+    let mut motion = Motion::default();
+    for _ in 0..110 { motion.settle(mut sheet); }
     sheet
+}
+
+#[test]
+fn idle_and_visible_frames_share_one_settling_pass() {
+    let heap = own::HeapArena::new();
+    let mut sheet = hang(Linen(wide: 8, tall: 7), 2, heap.alloc()).unwrap();
+    let mut motion = Motion::default();
+    for _ in 0..55 {
+        assert!(!motion.settle(mut sheet));
+        motion.frame(mut sheet, 0.016, false);
+    }
+    assert!(motion.settle(mut sheet));
+    assert!(!motion.active());
+    let rest = sheet.time;
+    assert!((rest - 110.0 * 14.0 * STEP).abs() < 1e-9);
+    motion.frame(mut sheet, 1.0, false);
+    assert_eq!(sheet.time, rest);
+    motion.wake();
+    motion.frame(mut sheet, STEP * 0.5, false);
+    assert_eq!(sheet.time, rest);
+    motion.frame(mut sheet, STEP * 0.5, false);
+    assert_eq!(sheet.time, rest + STEP);
+    for _ in 0..240 { motion.frame(mut sheet, 12.0 * STEP, false); }
+    assert!(!motion.active());
+    let still = sheet.time;
+    motion.frame(mut sheet, 1.0, false);
+    assert_eq!(sheet.time, still);
+    motion.frame(mut sheet, 1.0, true);
+    assert_eq!(sheet.time, still + 14.0 * STEP);
 }
 
 /// The points that hang together with the pins.
