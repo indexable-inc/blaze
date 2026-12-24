@@ -44,22 +44,22 @@ pub fn settle(a: A, io: Io, root: S, published: S, checkouts: []const S, nodes: 
     }
 }
 
-/// What is wrong with the name alone.
-fn check(name: S) ?S {
-    if (name.len == 0 or std.mem.eql(u8, name, ".")) return "is the whole workspace: name the files and directories that the script reads";
+/// What is wrong with the name alone. `test_writes.zig` asks the same.
+pub fn check(name: S) ?S {
+    if (name.len == 0 or std.mem.eql(u8, name, ".")) return "is the whole workspace: name the files and directories in it that are needed";
     if (std.fs.path.isAbsolute(name) or std.mem.findAny(u8, name, "\\:\x00") != null) return "is no name in the workspace's directory, such as `docs`";
     var parts = std.mem.splitScalar(u8, name, '/');
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, "..")) return "leads upwards: write the name from the workspace's directory, such as `docs`";
         if (part.len == 0 or std.mem.eql(u8, part, ".")) return "is no plain name: write it such as `docs/pages`";
         // Keys, tokens and the whole history of the repository.
-        if (part[0] == '.') return "is hidden, and no script gets a hidden file by its name";
+        if (part[0] == '.') return "is hidden, and nothing hidden is given by its name";
     }
     return null;
 }
 
 /// No link on the way, because it could lead out, and what it leads to can change after the check.
-fn look(a: A, io: Io, real: S, name: S, whole: S) !?S {
+pub fn look(a: A, io: Io, real: S, name: S, whole: S) !?S {
     var end: usize = 0;
     while (end < name.len) {
         end = std.mem.findScalarPos(u8, name, end + 1, '/') orelse name.len;

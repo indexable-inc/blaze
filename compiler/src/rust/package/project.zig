@@ -345,6 +345,7 @@ pub const Provider = struct {
             .resolver = 3,
             .edition = package_edition,
             .limit = known.limit,
+            .wanted_test_writes = known.test_writes,
             .targets = targets,
             .deps = deps.items,
             .features = features.items,
@@ -461,6 +462,7 @@ fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Opt
         return err;
     };
     c.clash = "";
+    if (opts.testing) try @import("test_writes.zig").settle(a, c.io, l.root, .project, nodes, &c.clash);
     // Semver precedence ignores build metadata. An explicit pin includes it.
     for (nodes) |node| {
         if (!provider.by_dir.contains(node.pkg.dir)) continue;

@@ -125,6 +125,12 @@ pub fn program(a: A, dir: S, name: S, triple: S) !S {
     const file = if (std.mem.find(u8, triple, "-windows-") == null) name else try std.mem.concat(a, u8, &.{ name, ".exe" });
     return std.fs.path.join(a, &.{ dir, "target", "blaze", file });
 }
+/// A test in a file of its own reads this as it is compiled, so the folder has one place, unlike the others that a test
+/// gets. It is there and empty when such a program starts, and gone when it has ended: `project/test_folders.zig`.
+pub const target_temp = "CARGO_TARGET_TMPDIR";
+/// Below the package's folder.
+pub const target_temp_in = [_]S{ "target", "blaze", "tmp" };
+
 /// With a program's name after it: what tells a test where that program is, as it is compiled and as it runs.
 pub const program_env = "CARGO_BIN_EXE_";
 
@@ -192,6 +198,7 @@ const Plan = struct {
         if (t.kind == .@"test") for (n.pkg.targets) |p| if (p.kind == .bin and try enabled(n, p)) {
             try env.append(a, .{ .name = try std.mem.concat(a, u8, &.{ program_env, p.name }), .value = try program(a, n.pkg.dir, p.name, triple) });
         };
+        if (t.kind == .@"test") try env.append(a, .{ .name = target_temp, .value = try std.fs.path.join(a, &(.{n.pkg.dir} ++ target_temp_in ++ .{t.name})) });
         if (n.root) try env.append(a, .{ .name = "CARGO_PRIMARY_PACKAGE", .value = "1" });
         var flags: std.ArrayList(S) = .empty;
         for (try cfg.flags(triple, if (host) .host else .target)) |flag| if (host or (self.opts.profile.has(flag) and n.checks.has(flag))) try flags.append(a, flag);

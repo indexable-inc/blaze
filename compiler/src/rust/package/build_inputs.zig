@@ -183,6 +183,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
         if (t.is("replace")) return error.DependencyReplace;
         if (t.path.len == 3 and eq(t.path[0], "package") and eq(t.path[1], "metadata") and eq(t.path[2], "blaze")) {
             if (t.field("build-reads")) |f| p.wanted_reads = f.array orelse return error.InvalidBuildReads;
+            if (t.field("test-writes")) |f| p.wanted_test_writes = f.array orelse return error.InvalidTestWrites;
             continue;
         }
         if (t.path.len == 0) continue;

@@ -55,10 +55,15 @@ pub const May = struct {
     test_of: ?[]const S = null,
     /// The folder in which `passed.zig` talks with a harness.
     told: ?S = null,
+    /// What a test hears of a write that is refused.
+    refusal: ?Refusal = null,
     /// What it prints goes nowhere.
     quiet: bool = false,
     deadline: ?*Deadline = null,
 };
+
+/// `root` is the workspace, and `before` and `after` stand around a name in it in what the manifest would say.
+pub const Refusal = struct { root: S, before: S, after: S };
 
 /// Ends a program that may never end by itself, such as one whose code was changed on purpose. By `accel/platform.zig`'s
 /// clock, so `passed` says that this machine was too slow or the program too long, and never that the program is wrong.
@@ -296,6 +301,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     // An isolated program has none unless it was given some.
     const variables = may.env orelse if (may.isolated) @as([]const S, &.{}) else null;
     try prepareEnvironment(&env, variables, temp);
+    if (may.test_of != null) try @import("test_folders.zig").prepare(a, io, &env, temp);
     if (may.told) |f| try env.put(@import("passed.zig").variable, try cwd.realPathFileAlloc(io, f, a));
     var reads: std.ArrayList(S) = .empty;
     var writes: std.ArrayList(S) = .empty;
@@ -310,6 +316,11 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     try writes.append(a, temp);
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
+    if (may.refusal) |r| if (may.told) |f| {
+        const own = "in its own temporary, home, cache, data, config and state folders, which its variables name";
+        const list = try std.mem.concat(a, S, &.{ &.{ r.root, if (may.package == null or may.keep) own else own ++ ", and in its package", r.before, r.after }, writes.items });
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ f, "writes" }), .data = try std.mem.join(a, "\x00", list) });
+    };
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
     const whole: May = .{ .sample_report = may.sample_report, .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .audio = may.audio, .env = variables, .test_of = starts, .quiet = may.quiet, .deadline = may.deadline };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;

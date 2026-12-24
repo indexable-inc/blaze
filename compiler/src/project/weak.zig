@@ -187,15 +187,28 @@ fn mirror(a: A, io: Io, root: S, scratch: S) !S {
     const workspace = try graph.workspaceDir(a, &cache, root);
     var folders: std.ArrayList(S) = .empty;
     try folders.append(a, root);
-    // The files elsewhere in the workspace that the packages name.
+    // Files elsewhere in the workspace: what the packages name, and where their tests write.
     var named: std.StringArrayHashMapUnmanaged(void) = .empty;
+    // Such folders must be there, with what they hold. A `target`, where this copy lies too, starts empty.
+    var writes: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true })) |u| {
         if (u.package.checksum == null) try folders.append(a, u.package.dir);
         for (try @import("../rust/host/foreseen.zig").files(a, io, u)) |file| try named.put(a, file, {});
+        for (u.package.test_writes.paths) |given| {
+            const to = if ((try cwd().statFile(io, given, .{})).kind == .file) &named else &writes;
+            try to.put(a, given, {});
+        }
     }
     // A project resolves names among all of its packages, so it is whole or none.
     if (try @import("../rust/package/project.zig").packagesIn(a, &cache, workspace)) |members| {
         for (members) |m| try folders.append(a, m.dir);
+    }
+    for (writes.keys()) |given| {
+        try cwd().createDirPath(io, try std.fs.path.join(a, &.{ scratch, given }));
+        var parts = std.mem.splitScalar(u8, given, '/');
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "target")) break;
+        } else try folders.append(a, given);
     }
     std.mem.sort(S, folders.items, {}, struct {
         fn less(_: void, x: S, y: S) bool {
