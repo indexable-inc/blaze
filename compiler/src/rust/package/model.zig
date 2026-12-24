@@ -25,6 +25,13 @@ pub const Feature = struct { name: S, values: []const S };
 pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: enum { lib, bin, proc_macro, build, @"test" }, required: []const S = &.{}, tests: Tests = .harness };
 /// Who runs the tests of a target: the library's harness, no one, or the target's own `main`.
 pub const Tests = enum { harness, none, own };
+pub const overflowing_lint = "overflowing_literals";
+
+/// A Rust error level that a successful check cannot currently promise to enforce.
+pub fn uncheckedLint(name: S, level: S) bool {
+    return (std.mem.eql(u8, level, "deny") or std.mem.eql(u8, level, "forbid")) and !std.mem.eql(u8, name, overflowing_lint);
+}
+
 /// What is said of a number that its type cannot hold, before the attributes in the code: rustc's lint `overflowing_literals`.
 pub const Overflowing = enum {
     wrong,
@@ -36,6 +43,7 @@ pub const Overflowing = enum {
 pub const Package = struct {
     /// Of a package that is not of git or a registry.
     overflowing: Overflowing = .wrong,
+    unchecked_lints: bool = false,
     limit: @import("../effect.zig").PackageLimit = .{},
     name: S,
     version: S,
