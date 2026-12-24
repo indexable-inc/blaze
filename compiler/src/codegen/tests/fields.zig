@@ -27,7 +27,7 @@ const vector_ops = [_]ssa.VectorOp{
 } ++ if (@import("builtin").cpu.arch == .aarch64) [_]ssa.VectorOp{ .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 } else [_]ssa.VectorOp{};
 /// What makes a mask of a vector, and asks one whether it is.
 const mask_ops = [_]ssa.VectorOp{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vxor128, .vand128, .vor128 };
-const word_ops = [_]ssa.VectorOp{ .vword0, .vword1, .vmask_u8x16, .vsum_u64x2, .vsum_u8x16, .vsum_u32x4 } ++
+const word_ops = [_]ssa.VectorOp{ .vword0, .vword1, .vmask_u8x16, .vsum_u64x2, .vsum_f64x2, .vsum_u8x16, .vsum_u32x4 } ++
     if (@import("builtin").cpu.arch == .aarch64) [_]ssa.VectorOp{ .max, .min } else [_]ssa.VectorOp{};
 const lane_shifts = [_]ssa.VectorOp{ .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 };
 /// By lanes that differ, by one number for all, and round in a circle.
@@ -152,7 +152,9 @@ const Generator = struct {
                 try g.setVector(try b.v128(.vxor128, y, try b.v128(.vand128, try g.vector(), try b.v128(.vxor128, x, y))));
             } else try g.setVector(if (g.r.boolean()) try b.v128(.vsplat64, try g.word(), ssa.NONE) else try b.v128(.vwords, try g.word(), try g.word())),
             12 => {
-                try g.setWord(try b.v128(word_ops[g.r.uintLessThan(usize, word_ops.len)], try g.vector(), ssa.NONE));
+                const pick = word_ops[g.r.uintLessThan(usize, word_ops.len)];
+                const result = try b.v128(pick, try g.vector(), ssa.NONE);
+                try g.setWord(if (pick.valueType().isFloat()) try b.reinterpret(result, .u64) else result);
             },
             13 => {
                 const size: u32 = if (g.r.boolean()) 16 else 8;

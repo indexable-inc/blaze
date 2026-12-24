@@ -157,7 +157,7 @@ fn halfOf(f: *const Function, id: Id, op: ssa.VectorOp) ?Id {
     return if (x.op == .v128 and x.aux == op.encode()) x.lhs else null;
 }
 
-/// Two loads that only make a vector are one, and so are two stores of a vector's words.
+/// Keep the two words together across a load, store or ordered sum.
 pub fn join(a: Allocator, f: *Function, scratch: Allocator) !bool {
     const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
@@ -169,7 +169,15 @@ pub fn join(a: Allocator, f: *Function, scratch: Allocator) !bool {
     var joined: Id = NONE;
     for (f.blocks.items) |block| for (block.inst_start + 1..block.inst_end) |at| {
         const i: Id = @intCast(at);
-        if (ops[i] == .v128 and aux[i] == ssa.VectorOp.vwords.encode()) {
+        if (ops[i] == .fadd and f.insts.items(.ty)[i] == .f64) {
+            const x = lhs[i];
+            const y = rhs[i];
+            if (ops[x] != .reinterpret or ops[y] != .reinterpret) continue;
+            const pair = halfOf(f, lhs[x], .vword0) orelse continue;
+            if (halfOf(f, lhs[y], .vword1) != pair) continue;
+            _ = try unary(&plan, .vsum_f64x2, pair);
+            try plan.stage(i, .replace);
+        } else if (ops[i] == .v128 and aux[i] == ssa.VectorOp.vwords.encode()) {
             const low = lhs[i];
             const high = rhs[i];
             if (ops[low] != .load64 or ops[high] != .load64 or lhs[low] != lhs[high]) continue;
@@ -300,6 +308,25 @@ test "two words from memory are one vector load, except across a store" {
         const store = std.mem.findScalar(ssa.Op, ops, .store128).?;
         try t.expectEqual(32, f.insts.items(.aux)[store]);
         try t.expectEqual(ssa.VectorOp.vadd_u8x16.encode(), f.insts.items(.aux)[f.insts.items(.rhs)[store]]);
+    }
+}
+
+test "add the two double lanes in their original order" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |reverse| {
+        var b = try ssa.SsaBuilder.init(a, "sum", &.{.ptr}, .f64);
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.f64x2, try b.param(0), 0);
+        const low = try b.reinterpret(try b.v128(.vword0, v, NONE), .f64);
+        const high = try b.reinterpret(try b.v128(.vword1, v, NONE), .f64);
+        try b.ret(if (reverse) try b.fadd(high, low) else try b.fadd(low, high));
+        var f = try b.finish();
+        try t.expectEqual(!reverse, try join(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@intFromBool(reverse), std.mem.countScalar(ssa.Op, f.insts.items(.op), .fadd));
     }
 }
 

@@ -241,6 +241,7 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vmask_u8x16 => .{ @as(u16, @bitCast(split(i8, x) < @as(@Vector(16, i8), @splat(0)))), 0 },
         .vcnt128 => @bitCast(@as(@Vector(16, u8), @popCount(split(u8, x)))),
         .vsum_u64x2 => .{ x[0] +% x[1], 0 },
+        .vsum_f64x2 => .{ binary(.fadd, x[0], x[1]).?, 0 },
         .vsum_u8x16 => .{ @reduce(.Add, @as(@Vector(16, u64), split(u8, x))), 0 },
         .vsum_u32x4 => .{ @reduce(.Add, @as(@Vector(4, u64), split(u32, x))), 0 },
         else => null,

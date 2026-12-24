@@ -32,7 +32,7 @@ fn isFpProducer(m: *const mir.MFunc, f: *const Function, id: ValueId) bool {
     if (ty != .f32 and ty != .f64) return false;
     if (m.op(id) == .fp) return !m.rows.items(.fp)[id].forward;
     return switch (f.insts.items(.op)[id]) {
-        .u64_to_f64, .i64_to_f64, .float_resize, .reinterpret => true,
+        .u64_to_f64, .i64_to_f64, .float_resize, .reinterpret, .vector => true,
         else => false,
     };
 }
@@ -55,9 +55,10 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
         i -= 1;
         const op = ops[i];
         const mop = m.op(i);
-        if (op == .vector and homes.words != 0) continue;
-        if (mop == .neon or op == .call or op == .call_indirect or op == .syscall or
-            op == .memchr or op == .thread_addr or op == .vector or
+        const mapped = op == .vector and homes.words != 0;
+        if (mapped and !types[i].isFloat()) continue;
+        if ((!mapped and (mop == .neon or op == .vector)) or
+            op == .call or op == .call_indirect or op == .syscall or op == .memchr or op == .thread_addr or
             (op == .ret and f.ret_type.isPair()))
         {
             active = @splat(.{});

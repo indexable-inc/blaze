@@ -274,6 +274,10 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
         .vpaddl_u8x16 => try b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\x6f\xc8" ++
             "\x66\x0f\x71\xf0\x08\x66\x0f\x71\xd0\x08" ++
             "\x66\x0f\x71\xd1\x08\x66\x0f\xfd\xc1"),
+        .vsum_f64x2 => {
+            // movsd xmm0,[rax] / addsd xmm0,[rax+8] / movq rax,xmm0
+            return b.appendSlice(a, "\xf2\x0f\x10\x00\xf2\x0f\x58\x40\x08\x66\x48\x0f\x7e\xc0");
+        },
         .vsum_u64x2 => {
             try enc.loadBase64(b, a, .r10, .rax, 8);
             try enc.loadBase64(b, a, .rax, .rax, 0);
