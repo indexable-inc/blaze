@@ -178,6 +178,29 @@ pub fn escape_token_into<W: fmt::Write>(token: &str, out: &mut W) -> fmt::Result
     Ok(())
 }
 
+/// A validated RFC 6901 reference token, interpreted by its parent container.
+#[derive(Clone, Copy)]
+pub struct Token<'a>(&'a str);
+
+impl Token<'_> {
+    /// Compare a decoded key without allocating an unescaped token.
+    pub fn matches(self, key: &str) -> bool {
+        cmp_unescaped(key, self.0, false).is_eq()
+    }
+
+    /// A list index in range for this machine. Leading zeroes are forbidden.
+    pub fn index(self) -> Option<usize> {
+        parse_array_index(self.0)
+    }
+}
+
+/// Check the entire pointer before traversal so a missing member cannot hide a bad escape.
+/// The root pointer yields no tokens, and `"/"` yields one empty token.
+pub fn tokens(pointer: &str) -> Result<impl Iterator<Item = Token<'_>>, PointerError> {
+    validate_pointer_syntax(pointer)?;
+    Ok(pointer.split('/').skip(1).map(Token))
+}
+
 /// Resolve an RFC 6901 JSON Pointer against `root`.
 ///
 /// - `""` returns `Ok(Some(root))`.
@@ -196,16 +219,8 @@ fn get_planted<'a, A: Allocator>(
     pointer: &str,
     plant_wrong_unescape_order: bool,
 ) -> Result<Option<&'a Value<A>>, PointerError> {
-    validate_pointer_syntax(pointer)?;
-    if pointer.is_empty() {
-        return Ok(Some(root));
-    }
-    let Some(rest) = pointer.strip_prefix('/') else {
-        return Err(PointerError::MissingLeadingSlash);
-    };
-
     let mut cur = root;
-    for token in rest.split('/') {
+    for Token(token) in tokens(pointer)? {
         cur = match cur {
             Value::Map(map) => {
                 if !token.contains('~') {
@@ -251,16 +266,8 @@ fn get_mut_planted<'a, A: Allocator>(
     pointer: &str,
     plant_wrong_unescape_order: bool,
 ) -> Result<Option<&'a mut Value<A>>, PointerError> {
-    validate_pointer_syntax(pointer)?;
-    if pointer.is_empty() {
-        return Ok(Some(root));
-    }
-    let Some(rest) = pointer.strip_prefix('/') else {
-        return Err(PointerError::MissingLeadingSlash);
-    };
-
     let mut cur = root;
-    for token in rest.split('/') {
+    for Token(token) in tokens(pointer)? {
         cur = match cur {
             Value::Map(map) => {
                 if !token.contains('~') {
@@ -1419,6 +1426,18 @@ mod tests {
 
     fn put<A: Allocator + Copy>(m: &mut Map<A>, k: &str, v: Value<A>, alloc: A) {
         drop(m.insert(OwnString::from_str_in(k, alloc), v));
+    }
+
+    #[test]
+    fn tokens_share_the_key_and_index_grammar() {
+        assert!(ok(super::tokens("")).next().is_none());
+        assert!(super::tokens("/missing/~2").is_err());
+        let mut tokens = ok(super::tokens("//a~1b~01/01/1"));
+        assert!(some(tokens.next()).matches(""));
+        assert!(some(tokens.next()).matches("a/b~1"));
+        assert_eq!(some(tokens.next()).index(), None);
+        assert_eq!(some(tokens.next()).index(), Some(1));
+        assert!(tokens.next().is_none());
     }
 
     #[test]

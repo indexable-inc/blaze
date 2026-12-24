@@ -71,7 +71,7 @@ async function start() {
       if (source !== last) patch(last = source,el);
     }};
     if (adapters[id]) view.paint = t => {
-      view.paint = adapters[id](el,w,text,patch);
+      view.paint = adapters[id](el,w,text,patch,() => { view.dirty = true; });
       view.paint(t);
     };
     if (id === 22) view.paint = () => {

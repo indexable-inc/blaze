@@ -159,6 +159,12 @@ pub struct Item<'t> {
     pub event: Event<'t>,
 }
 
+/// The same events before choosing a machine type for a numeric token.
+pub(crate) enum Raw<'t> {
+    Item(Item<'t>),
+    Number(Number<'t>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     /// A value: at the top, after `:`, or after `,` in a list.
@@ -244,6 +250,9 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     fn spaces(&mut self) {
+        // Compact JSON has no spaces between tokens. Avoid starting a vector
+        // scan at every delimiter when the first byte cannot be whitespace.
+        if !self.peek().is_some_and(|byte| byte <= b' ') { return; }
         if let Some(rest) = self.text.as_bytes().get(self.at..) {
             self.at += skip_json_whitespace(rest);
         }
@@ -252,11 +261,15 @@ impl<'t, S: Allocator> Reader<'t, S> {
     /// The next event, or `None` once the top value is whole and only blanks follow.
     /// An error is terminal. Later calls return it without rescanning or accepting a suffix.
     pub fn next(&mut self) -> Result<Option<Item<'t>>, Error> {
-        self.next_with(&mut numeric)
-    }
-
-    pub(crate) fn next_with(&mut self, number: &mut impl FnMut(Number<'t>) -> Result<Event<'t>, Error>) -> Result<Option<Item<'t>>, Error> {
-        let result = self.advance(number);
+        let result = match self.advance() {
+            Ok(Some(Raw::Number(token))) => {
+                let at = token.at;
+                numeric(token).map(|event| Some(Item { at, event }))
+            }
+            Ok(Some(Raw::Item(item))) => Ok(Some(item)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
         if let Err(error) = result {
             self.at = error.at;
             self.state = State::Failed(error.what);
@@ -264,7 +277,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         result
     }
 
-    fn advance(&mut self, number: &mut impl FnMut(Number<'t>) -> Result<Event<'t>, Error>) -> Result<Option<Item<'t>>, Error> {
+    pub(crate) fn advance(&mut self) -> Result<Option<Raw<'t>>, Error> {
         loop {
             if !matches!(self.state, State::Failed(_)) {
                 self.spaces();
@@ -306,23 +319,23 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     }
                     self.at += 1;
                     self.state = State::Value;
-                    return Ok(Some(Item { at, event: Event::Key(key) }));
+                    return Ok(Some(Raw::Item(Item { at, event: Event::Key(key) })));
                 }
                 State::Value | State::FirstInList => {
                     let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
-                    return self.value(expected, number).map(Some);
+                    return self.value(expected).map(Some);
                 }
             }
         }
     }
 
     /// The `]` or `}` at the cursor.
-    fn close(&mut self, event: Event<'t>) -> Item<'t> {
+    fn close(&mut self, event: Event<'t>) -> Raw<'t> {
         let at = self.at;
         self.at += 1;
         self.stack.pop();
         self.state = State::AfterValue;
-        Item { at, event }
+        Raw::Item(Item { at, event })
     }
 
     fn open(&mut self, map: bool) -> Result<(), Error> {
@@ -341,16 +354,16 @@ impl<'t, S: Allocator> Reader<'t, S> {
         Ok(())
     }
 
-    fn value(&mut self, expected: Expected, number: &mut impl FnMut(Number<'t>) -> Result<Event<'t>, Error>) -> Result<Item<'t>, Error> {
+    fn value(&mut self, expected: Expected) -> Result<Raw<'t>, Error> {
         let at = self.at;
         let event = match self.peek() {
             Some(b'{') => {
                 self.open(true)?;
-                return Ok(Item { at, event: Event::StartMap });
+                return Ok(Raw::Item(Item { at, event: Event::StartMap }));
             }
             Some(b'[') => {
                 self.open(false)?;
-                return Ok(Item { at, event: Event::StartList });
+                return Ok(Raw::Item(Item { at, event: Event::StartList }));
             }
             Some(b'"') => Event::Text(self.string()?),
             Some(b't') => self.literal("true", Event::Bool(true))?,
@@ -359,12 +372,13 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Some(b'-' | b'0'..=b'9') => {
                 let token = Number::read(self.text, self.at, self.most_number_len)?;
                 self.at = token.end();
-                number(token)?
+                self.state = State::AfterValue;
+                return Ok(Raw::Number(token));
             }
             None | Some(_) => return Err(self.unexpected(at, expected)),
         };
         self.state = State::AfterValue;
-        Ok(Item { at, event })
+        Ok(Raw::Item(Item { at, event }))
     }
 
     fn literal(&mut self, word: &'static str, event: Event<'t>) -> Result<Event<'t>, Error> {
@@ -407,7 +421,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
 
 }
 
-pub(crate) fn numeric(number: Number<'_>) -> Result<Event<'_>, Error> {
+fn numeric(number: Number<'_>) -> Result<Event<'_>, Error> {
     if number.whole {
         return number.int().map(Event::Int).ok_or(Error { at: number.at, what: What::IntegerOutOfRange });
     }

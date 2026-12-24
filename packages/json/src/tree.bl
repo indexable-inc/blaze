@@ -12,17 +12,10 @@ use crate::{Duplicates, Error, Expected, Limits, Reader, What, read::Event};
 /// [`Duplicates::LastWins`]; anything but blanks after the value is refused. The reader's and
 /// the build's stacks are in `alloc` too.
 pub fn read_in<A: Allocator + Clone>(bytes: &[u8], limits: Limits, alloc: A) -> Result<Value<A>, Error> {
-    build(bytes, limits, alloc, crate::read::numeric).map(|(value, _)| value)
-}
-
-pub(crate) fn build<'t, A: Allocator + Clone>(
-    bytes: &'t [u8], limits: Limits, alloc: A,
-    mut number: impl FnMut(crate::number::Number<'t>) -> Result<Event<'t>, Error>,
-) -> Result<(Value<A>, &'t str), Error> {
     let mut reader = Reader::new_in(bytes, limits, alloc.clone())?;
     let mut build = Build::new_in(alloc.clone(), alloc.clone());
     // The reader ends only after a whole value and the blanks after it, so `None` is the end.
-    while let Some(item) = reader.next_with(&mut number)? {
+    while let Some(item) = reader.next()? {
         match item.event {
             Event::Null => build.value(Value::Null),
             Event::Bool(b) => build.value(Value::Bool(b)),
@@ -45,6 +38,5 @@ pub(crate) fn build<'t, A: Allocator + Clone>(
             }
         }
     }
-    let root = build.finish().ok_or(Error { at: bytes.len(), what: What::End { expected: Expected::Value } })?;
-    Ok((root, reader.text()))
+    build.finish().ok_or(Error { at: bytes.len(), what: What::End { expected: Expected::Value } })
 }
