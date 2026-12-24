@@ -76,7 +76,8 @@ zig build test
 - **There is no shared store.** The blaze of today pulls from and pushes to no remote cache,
   and holds no cloud credentials.
 - **What blaze fetches is checked.** Registry packages are checked against the checksums of
-  the lock file, and the toolchain and the pinned LLVM against the sha256 blaze pins.
+  the lock file, and the toolchain against the sha256 blaze pins. Blaze has its own optimizer and
+  machine code, so there is no LLVM to fetch.
 - **blaze refuses what its checks find, and they are not all of rustc's.** Its borrow checker
   refuses the errors it finds, which is not yet every error rustc gives, so a program rustc
   rejects may build. See [borrow checking](/compiler/src/rust/flow/mod.zig).
