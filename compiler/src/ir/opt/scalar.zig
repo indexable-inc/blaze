@@ -1005,3 +1005,28 @@ fn otherAddend(f: *const rules.Facts, sum: ValueId, old: ValueId) ?ValueId {
     if (other >= f.ops.len or f.ops[other] == .phi or f.tys[other] != .u64 or f.is_const.get(other)) return null;
     return other;
 }
+
+test "a masked threshold drops only bits below a power of two" {
+    const a = std.testing.allocator;
+    for ([_]Op{ .cmp_ult, .cmp_ule }) |op| for ([_]u64{ 32, 33 }) |bound| {
+        var b = try ssa.SsaBuilder.init(a, "threshold", &.{.u64}, .i1);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const value = try b.bitAnd(try b.param(0), try b.constU64(0x1b7));
+        const limit = try b.constU64(bound);
+        try b.ret(if (op == .cmp_ult) try b.cmp(op, value, limit) else try b.cmp(op, limit, value));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
+        if (bound == 33) {
+            try std.testing.expectEqual(op, result.op);
+            continue;
+        }
+        try std.testing.expectEqual(if (op == .cmp_ult) Op.cmp_eq else Op.cmp_ne, result.op);
+        const mask = f.insts.get(result.lhs);
+        try std.testing.expectEqual(Op.bit_and, mask.op);
+        try std.testing.expectEqual(@as(u64, 0x1a0), f.insts.get(mask.rhs).constVal());
+    };
+}

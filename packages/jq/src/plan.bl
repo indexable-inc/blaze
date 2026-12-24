@@ -210,6 +210,14 @@ fn nothing() -> Ast {
     Ast::Call { name: Rc::from("empty"), args: Vec::new(), at: 0 }
 }
 
+/// In a plan, the builtin cannot be shadowed (see `is_plain`).
+fn is_nothing(ast: Ast) -> bool {
+    if let Ast::Call { name, args, .. } = ast {
+        return *name == *"empty" && args.is_empty();
+    }
+    false
+}
+
 /// The condition of a `select`.
 fn selects(ast: Ast) -> Option<Rc<Ast>> {
     let Ast::Call { name, args, .. } = ast else { return None };
@@ -308,7 +316,7 @@ impl Planner {
             }
             Ast::Label { name, body } => Ast::Label { name: name.clone(), body: self.boxed(body, path) },
             Ast::Def { def, body } => Ast::Def { def: def.clone(), body: self.boxed(body, path) },
-            Ast::Call { name, args, .. } if *name == *"empty" && args.is_empty() => ast.clone(),
+            Ast::Call { .. } if is_nothing(ast) => ast.clone(),
             // Everything else is given the value at the path.
             Ast::Dot | Ast::Format(_) | Ast::Update { .. } | Ast::Call { .. } => Ast::Pipe(Box::new(self.slot(path)), Box::new(ast.clone())),
         }

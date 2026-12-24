@@ -41,6 +41,25 @@ impl Output {
         Ok(())
     }
 
+    /// Copy a picked scalar if the output needs no quoting, coloring or number conversion.
+    fn picked(mut self, found: Option<(&str, bool)>) -> bool {
+        if self.raw && !self.style.ascii && self.end != End::Nul {
+            if let Some(inner) = inner(found) {
+                self.text.push_str(inner);
+                self.finish(true);
+                return true;
+            }
+        }
+        // Strings that were not copied raw need the usual writer.
+        let text = found.map_or("null", |(text, _)| text);
+        if self.style.colors.is_some() || !is_as_written(text, false) {
+            return false;
+        }
+        self.text.push_str(text);
+        self.finish(!matches!(text, "null" | "false"));
+        true
+    }
+
     fn finish(mut self, truthy: bool) {
         self.last = Some(truthy);
         match self.end {
@@ -60,6 +79,9 @@ type Piece = Box<dyn Fn(Cx<'_>, Style, usize, &mut String) -> Done>;
 type Test = Box<dyn Fn(Cx<'_>) -> Result<bool, Stop>>;
 
 fn emit(mut compiler: Compiler, ast: Ast, at: At) -> Compiled<Emit> {
+    if crate::plan::is_nothing(ast) {
+        return Ok(Box::new(|_, _| Ok(())));
+    }
     if let Ast::If { cond, then, other: Some(other) } = ast {
         if let Some(test) = test(mut compiler, cond, at)? {
             let (then, other) = (emit(mut compiler, then, at)?, emit(mut compiler, other, at)?);
@@ -76,12 +98,8 @@ fn emit(mut compiler: Compiler, ast: Ast, at: At) -> Compiled<Emit> {
     if let Ast::Slot(slot) = ast {
         let slot = slot.clone();
         return Ok(Box::new(move |cx, out| {
-            if out.raw && !out.style.ascii && !out.seq && out.end != End::Nul {
-                if let Some(inner) = inner(cx.run.record.text(slot)?) {
-                    out.text.push_str(inner);
-                    out.finish(true);
-                    return Ok(());
-                }
+            if !out.seq && out.picked(cx.run.record.text(slot)?) {
+                return Ok(());
             }
             out.put(&cx.run.record.slot(slot)?)
         }));

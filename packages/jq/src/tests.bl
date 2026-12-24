@@ -41,6 +41,30 @@ fn paths(text: &str) -> Option<Vec<String>> {
 }
 
 #[test]
+fn copying_a_picked_scalar_agrees_with_printing_it() {
+    use crate::output::{End, Output};
+    use crate::write::COMPACT;
+    for end in [End::Line, End::Nul, End::Nothing] {
+        let output = || Output { text: String::new(), style: COMPACT, raw: true, end, seq: false, last: None };
+        for text in ["null", "true", "false", "0", "-0", "-42", "42.00", "9007199254740993"] {
+            let (mut actual, mut expected) = (output(), output());
+            assert!(actual.picked(Some((text, true))));
+            expected.put(&crate::read::value(text, 0).unwrap().0).unwrap();
+            assert_eq!(actual.text, expected.text, "{text}");
+            assert_eq!(actual.last, expected.last, "{text}");
+        }
+        let mut missing = output();
+        assert!(missing.picked(None));
+        assert_eq!(missing.last, Some(false));
+        for text in ["1e3", "0.00000001", r#""\u0000""#, "{}", "[]"] {
+            let mut out = output();
+            assert!(!out.picked(Some((text, false))));
+            assert!(out.text.is_empty() && out.last.is_none());
+        }
+    }
+}
+
+#[test]
 fn comparing_a_picked_integer_agrees_with_reading_it() {
     use crate::output::picked_order;
     let read = |text: &str| crate::read::value(text, 0).unwrap().0;

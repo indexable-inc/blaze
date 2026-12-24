@@ -216,6 +216,17 @@ theorem sub_and (x A : BitVec w) : x - (x &&& A) = x &&& ~~~A := by
   have := congrArg (· - (x &&& A)) whole
   simpa [BitVec.add_sub_cancel] using this
 
+/-- The bits at or above a power of two vanish exactly when the word is its own remainder. -/
+theorem high_zero (x A : BitVec w) {b : BitVec w} (h : IsPow2 b) :
+    x &&& (A &&& -b) = 0#w ↔ x &&& A < b := by
+  rw [← BitVec.and_assoc, ← BitVec.not_not (b := -b), BitVec.not_neg, ← sub_and, ← mod_pow2 _ h,
+    BitVec.sub_eq_iff_eq_add, BitVec.zero_add]
+  constructor
+  · intro eq
+    rw [eq]
+    exact BitVec.umod_lt _ ((BitVec.pos_iff_ne_zero b).2 h.1)
+  · exact fun lt => (BitVec.umod_eq_of_lt lt).symm
+
 /-- A field that is taken out and put back where it was. -/
 theorem put_back (x B : BitVec w) (n : Nat) : (x >>> n &&& B) <<< n = x &&& B <<< n := by
   ext i hi
@@ -634,7 +645,7 @@ macro "rule" : tactic => `(tactic| (
     div_zero, umulh_eq_zero, le_ones_div, ones_div_lt, lsr_lt, lsr_zero _ W, asr_lt,
     lsr_and_shl, asr_shl_and, shl_asr_shl, shl_asr, neg_one, zero_sub_one, and_and_not, lsr_keeps, shl_keeps, shl_clears,
     or_and_apart, xor_and_apart, and_or_whole,
-    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_lt_word, and_le, not_lt_and,
+    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, high_zero, and_lt, and_lt_word, and_le, not_lt_and,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]
   all_goals try grind))
