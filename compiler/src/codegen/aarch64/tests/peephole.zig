@@ -75,9 +75,18 @@ const rewrites = [_]Rewrite{
         enc.lsrImm(9, 0, 1), enc.movReg(11, 9), enc.movReg(0, 11),          enc.movz(9, 1, 0),           enc.cmpImm(0, 7),  enc.cset(0, .eq),
         enc.RET,
     } },
+    // Two uses of one literal, another, and two words, which stay.
+    .{ .name = "literals", .live = returned | 7 << 9, .old = &.{
+        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2),      enc.movk(9, 0x2d30, 3), enc.cbz(0, 6), enc.movz(10, 1, 0),
+        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),          enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0),
+        enc.movk(0, 0x3a30, 1), enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3),      enc.RET,
+    } },
+    .{ .name = "entry into a constant", .live = returned | 1 << 9, .old = &.{
+        enc.movz(9, 1, 0), enc.movk(9, 2, 1), enc.movk(9, 3, 2), enc.movk(9, 4, 3), enc.subsImm(0, 0, 1), enc.bCond(.ne, -2), enc.movReg(1, 1), enc.RET,
+    } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
-        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpEq(7, 3),    enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0),   enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
         enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
     } },
 };
@@ -191,6 +200,28 @@ test "peephole check sees a wrong last use and a relocation left behind" {
         bad.new.patches = patches;
         try std.testing.expect(try refused(bad));
     }
+}
+
+test "a carry that only a branch reads is the condition of the branch" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |sum| for ([_]bool{ false, true }) |once| for ([_]bool{ false, true }) |nonzero| {
+        const skip = if (nonzero) enc.cbnz(9, 3) else enc.cbz(9, 3);
+        const old = [_]u32{ if (sum) enc.addsReg(1, 1, 2) else enc.addsImm(1, 1, 7, false), enc.adcReg(9, 31, 31), skip, enc.addImm(1, 1, 1, false), if (once) enc.NOP else enc.addReg(1, 1, 9), enc.movReg(0, 1), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{1}, .cuts = &cuts });
+        try std.testing.expectEqual(old.len - 1, n);
+        try std.testing.expectEqual(enc.bCond(if (nonzero) .cs else .cc, 3), words[1]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        // Another reader makes the claim about the last use false, and the check sees it.
+        if (!once) {
+            try std.testing.expect(try refused(in));
+            continue;
+        }
+        try proof.prove(a, in);
+        words[1] ^= 1;
+        try std.testing.expect(try refused(in));
+    };
 }
 
 test "peephole integer, shift and explicitly contracted FP words" {
@@ -391,11 +422,11 @@ test "peephole preserves every module relocation and reserved word" {
     var functions = [_]t.FnAddrPatch{.{ .word_idx = 3, .target_fn = 9, .rd = 0 }};
     var rodata = [_]t.RodataPatch{.{ .word_idx = 5, .rodata_offset = 24, .rd = 1 }};
     var globals = [_]t.GlobalPatch{.{ .word_idx = 7, .target = .{ .global = 16 }, .rd = 2 }};
-    var externs = [_]t.ExternPatch{.{ .word_idx = 11, .sym_id = 7, .rd = 3 }};
-    var words: [16]u32 = @splat(enc.NOP);
+    var externs = [_]t.ExternPatch{.{ .word_idx = 9, .sym_id = 7, .rd = 3 }};
+    var words: [12]u32 = @splat(enc.NOP);
     words[0] = enc.movReg(0, 0);
     words[2] = enc.movReg(1, 1);
-    words[15] = enc.RET;
+    words[11] = enc.RET;
     const n = try ph.optimize(std.testing.allocator, &words, .strict, .{
         .calls = &calls,
         .functions = &functions,
@@ -403,10 +434,10 @@ test "peephole preserves every module relocation and reserved word" {
         .globals = &globals,
         .externs = &externs,
     });
-    try std.testing.expectEqual(14, n);
-    for (words[0..13]) |w| try std.testing.expectEqual(enc.NOP, w);
-    try std.testing.expectEqual(enc.RET, words[13]);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 5, 9 }, &.{ calls[0].word_idx, functions[0].word_idx, rodata[0].word_idx, globals[0].word_idx, externs[0].word_idx });
+    try std.testing.expectEqual(10, n);
+    for (words[0..9]) |w| try std.testing.expectEqual(enc.NOP, w);
+    try std.testing.expectEqual(enc.RET, words[9]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 5, 7 }, &.{ calls[0].word_idx, functions[0].word_idx, rodata[0].word_idx, globals[0].word_idx, externs[0].word_idx });
 }
 
 test "peephole selects shifted arms only with dead flags and a single entry" {
@@ -518,4 +549,37 @@ test "native SSA compiles unsigned add overflow to ADDS+B.CS and 32-bit arithmet
         try t.expectEqual(@as(usize, 0), csets);
         try t.expectEqual(@as(usize, 2), csels);
     }
+}
+
+test "a sum and a difference that saturate take the flags of their own instruction" {
+    const t = std.testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    inline for (.{ .add, .sub }) |op| {
+        var b = try ssa.SsaBuilder.init(a, "saturate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const v = if (op == .add) try b.add(x, y) else try b.sub(x, y);
+        const wrapped = if (op == .add) try b.cmp(.cmp_ult, v, x) else try b.cmp(.cmp_ult, x, y);
+        // As the front end writes them.
+        try b.ret(if (op == .add) try b.bitOr(v, try b.sub(try b.constU64(0), wrapped)) else try b.bitAnd(v, try b.sub(wrapped, try b.constU64(1))));
+        _ = try module.addFunction(a, try b.finish());
+    }
+    _ = try @import("../../../ir/opt.zig").optimizeModule(a, &module);
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var csets: usize = 0;
+    var inverses: usize = 0;
+    var selects: usize = 0;
+    var sums: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xffff_0fe0 == 0x9a9f_07e0) csets += 1;
+        if (w & 0xffff_0c00 == 0xda9f_0000) inverses += 1;
+        if (w & 0xffe0_0c00 == 0x9a80_0000) selects += 1;
+        if (w & 0xffe0_fc00 == enc.addsReg(0, 0, 0)) sums += 1;
+    }
+    try t.expectEqual([4]usize{ 0, 1, 1, 1 }, .{ csets, inverses, selects, sums });
 }

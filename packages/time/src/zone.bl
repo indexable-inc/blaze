@@ -1,0 +1,133 @@
+//! Local time: which file has the user's time zone, and what it says of a moment. The caller reads the file.
+
+use crate::UtcOffset;
+
+/// The path of the file for the environment's `TZ`, in two parts. Without `TZ` it is the system's zone, and an
+/// empty `TZ` is UTC.
+pub fn place(tz: Option<&str>) -> [&str; 2] {
+    const ZONES: &str = "/usr/share/zoneinfo/";
+    match tz.map(|name| name.trim_start_matches(':')) {
+        None => ["/etc/localtime", ""],
+        Some("") => [ZONES, "UTC"],
+        Some(name) if name.starts_with('/') => [name, ""],
+        Some(name) => [ZONES, name],
+    }
+}
+
+/// How far a zone is ahead of UTC at a moment, in seconds since 1970, and what it is called then. The file has the
+/// TZif format of RFC 8536, and the part with 64-bit times counts. After the last change that the file lists, that
+/// change holds.
+pub fn offset_at(file: &[u8], at: i64) -> Option<(UtcOffset, &str)> {
+    if file.get(..4)? != b"TZif" || *file.get(4)? < b'2' {
+        return None;
+    }
+    let old = Header::read(file)?;
+    let file = file.get(HEADER.checked_add(old.len(4)?)?..)?;
+    let new = Header::read(file)?;
+    let data = file.get(HEADER..)?;
+    let (times, data) = data.split_at_checked(new.times.checked_mul(8)?)?;
+    let (changes, data) = data.split_at_checked(new.times)?;
+    let (kinds, data) = data.split_at_checked(new.kinds.checked_mul(6)?)?;
+    let names = data.get(..new.names)?;
+
+    let mut kind = 0;
+    for (time, change) in times.chunks_exact(8).zip(changes) {
+        if i64::from_be_bytes(time.try_into().ok()?) > at {
+            break;
+        }
+        kind = usize::from(*change);
+    }
+    let kind = kinds.chunks_exact(6).nth(kind)?;
+    let offset = i32::from_be_bytes(*kind.first_chunk()?);
+    let name = names.get(usize::from(*kind.get(5)?)..)?.split(|byte| *byte == 0).next()?;
+    Some((UtcOffset::from_secs(offset).ok()?, core::str::from_utf8(name).ok()?))
+}
+
+const HEADER: usize = 44;
+
+/// How many of each there are in one part of the file.
+struct Header {
+    utc: usize,
+    walls: usize,
+    leaps: usize,
+    times: usize,
+    kinds: usize,
+    names: usize,
+}
+
+impl Header {
+    fn read(file: &[u8]) -> Option<Header> {
+        let mut counts = file.get(20..HEADER)?.chunks_exact(4).map_while(|count| {
+            usize::try_from(u32::from_be_bytes(count.try_into().ok()?)).ok()
+        });
+        Some(Header {
+            utc: counts.next()?,
+            walls: counts.next()?,
+            leaps: counts.next()?,
+            times: counts.next()?,
+            kinds: counts.next()?,
+            names: counts.next()?,
+        })
+    }
+
+    /// The bytes after the header, with times of `time` bytes.
+    fn len(&self, time: usize) -> Option<usize> {
+        let times = self.times.checked_mul(time.checked_add(1)?)?;
+        let leaps = self.leaps.checked_mul(time.checked_add(4)?)?;
+        let fixed = self.kinds.checked_mul(6)?.checked_add(self.names)?.checked_add(self.walls)?.checked_add(self.utc)?;
+        times.checked_add(leaps)?.checked_add(fixed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{offset_at, place};
+
+    #[test]
+    fn the_file_follows_the_environment() {
+        assert_eq!(place(None).concat(), "/etc/localtime");
+        assert_eq!(place(Some("")).concat(), "/usr/share/zoneinfo/UTC");
+        assert_eq!(place(Some(":Asia/Tokyo")).concat(), "/usr/share/zoneinfo/Asia/Tokyo");
+        assert_eq!(place(Some("/my/zone")).concat(), "/my/zone");
+    }
+
+    /// A zone with one summer: an old part that is there for old readers, then the part that counts.
+    fn file() -> Vec<u8> {
+        let part = |times: &[&[u8]], changes: &[u8]| {
+            let mut out = b"TZif2".to_vec();
+            out.extend([0; 15]);
+            for count in [0, 0, 0, times.len() as u32, 2, 8] {
+                out.extend(count.to_be_bytes());
+            }
+            out.extend(times.concat());
+            out.extend(changes);
+            for (offset, name) in [(3600_i32, 0), (7200, 4)] {
+                out.extend(offset.to_be_bytes());
+                out.extend([0, name]);
+            }
+            out.extend(b"CET\0EST\0");
+            out
+        };
+        let old = part(&[&5_i32.to_be_bytes()], &[1]);
+        let new = part(&[&1000_i64.to_be_bytes(), &2000_i64.to_be_bytes()], &[1, 0]);
+        [old, new].concat()
+    }
+
+    #[test]
+    fn each_moment_has_its_offset() {
+        let file = file();
+        for (at, seconds, name) in [(-5, 3600, "CET"), (999, 3600, "CET"), (1000, 7200, "EST"), (1999, 7200, "EST"), (2000, 3600, "CET"), (i64::MAX, 3600, "CET")] {
+            let (offset, found) = offset_at(&file, at).unwrap();
+            assert_eq!((offset.whole_seconds(), found), (seconds, name), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_cut_or_wrong_is_refused() {
+        let file = file();
+        for end in 0..file.len() {
+            assert_eq!(offset_at(&file[..end], 1500), None, "{end}");
+        }
+        assert_eq!(offset_at(b"nothing of the kind, and long enough for a header all the same", 0), None);
+    }
+}

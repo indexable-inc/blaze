@@ -41,7 +41,7 @@ fn accepts(s: anytype, tr: Def, op: Given) !bool {
         if (found or op == .marker) return false;
         found = true;
         const sig = try s.q.signature(item);
-        if (!sig.has_self or sig.is_async) return false;
+        if (!sig.has_self or sig.suspends()) return false;
         const ts = s.ts;
         const shape = ts.get(sig.sig).sig;
         if (shape.abi != .empty or shape.flags.variadic or shape.flags.is_unsafe) return false;

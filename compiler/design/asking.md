@@ -1,6 +1,6 @@
 # Asking the caller
 
-Not built. `for` is the first use, see [loops](/compiler/design/loops.md). State on 23 December 2026.
+Only the first use is written, `for` over a function that yields: see [loops](/compiler/design/loops.md#what-there-is). State on 23 December 2026.
 
 A function often needs something that only its caller can decide: what to do with the next value, where memory comes from, what time it is, whether an error
 is the end. Blaze has a separate mechanism for each. They are one:

@@ -151,6 +151,30 @@ impl ByteChunk {
         u32::from(mask)
     }
 
+    /// The bytes of the block that match, bit `i` for `block[i]`. Four masks are added up at once.
+    #[inline]
+    pub fn positions(block: &[u8; 64], matches: impl Fn(Self) -> Self) -> u64 {
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let weighted = |at: usize| {
+            // SAFETY: `at` is at most 48, so 16 bytes of `block` are readable there, as those of
+            // `WEIGHTS` are, and `vld1q_u8` accepts unaligned addresses. NEON availability is
+            // guaranteed by this module's `cfg(target_feature = "neon")`.
+            unsafe {
+                let found = matches(Self(vld1q_u8(block.as_ptr().add(at))));
+                let signs = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(found.0)));
+                vandq_u8(signs, vld1q_u8(WEIGHTS.as_ptr()))
+            }
+        };
+        // SAFETY: NEON availability is guaranteed by this module's `cfg(target_feature = "neon")`.
+        unsafe {
+            neon_proven();
+            let low = vpaddq_u8(weighted(0), weighted(16));
+            let high = vpaddq_u8(weighted(32), weighted(48));
+            let quads = vpaddq_u8(low, high);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(quads, quads)))
+        }
+    }
+
     /// Check whether any lane has its top bit set.
     #[inline]
     pub fn any_non_ascii(self) -> bool {

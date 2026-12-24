@@ -134,11 +134,11 @@ pub(crate) fn ratio(magnitude: u64, divisor: u64) -> f64 {
     let q = n / d;
     let twice = (n % d) * 2;
     let rounded = q + u128::from(twice > d || (twice == d && q & 1 != 0));
-    // The rounded significand is in [2^52, 2^53]. Add it to the biased
-    // exponent minus one so the implicit bit and any carry adjust the exponent.
+    // The rounded significand is a whole number in [2^52, 2^53], so the exponent has 52 more
+    // than its bias of 1023. One less, since the implicit bit adds one; a carry adds one too.
     let [a, b, c, d, e, f, g, h, ..] = rounded.to_le_bytes();
     let significand = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
-    let exponent = 1022 + down - up;
+    let exponent = 1074 + down - up;
     f64::from_bits((u64::from(exponent) << 52) + significand)
 }
 

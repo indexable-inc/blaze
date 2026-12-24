@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_data::{ArrayBuilder, Int, Map as DataMap, ToValue, Value};
+use blaze_data::{Sink, Tell, Value};
 use blaze_hash::cap::{Map, OrderMap, OrderSet};
 use blaze_own::cap::{self, BrandedVec};
 use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, Erased, LinearGuard, String, replace_linear};
@@ -308,14 +308,13 @@ impl SearchResponse {
         &self,
         alloc: Alloc<'a>,
     ) -> Result<String<Alloc<'a>>, blaze_tab::WriteError<Alloc<'a>>> {
-        let value = self.to_value(alloc);
+        let value = Value::from_in(self, alloc);
         blaze_tab::write_pretty(&value, alloc)
     }
 
     /// Formats the search response as deterministic RFC 8259 JSON text.
     pub fn format_json<A: Allocator + Clone>(&self, alloc: A) -> Result<String<A>, blaze_json::WriteError<A>> {
-        let value = self.to_value(alloc.clone());
-        blaze_json::to_string_in(&value, blaze_json::WriteOptions::COMPACT, alloc)
+        blaze_json::to_string_in(self, blaze_json::WriteOptions::COMPACT, alloc)
     }
 
     /// Formats a human- and LLM-readable `--explain` report detailing every signal contribution.
@@ -357,131 +356,59 @@ impl SearchResponse {
         }
         Ok(())
     }
+}
 
-    /// Converts hits and facets into structured values in the wire allocator.
-    pub fn to_value<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut root = DataMap::new_in(alloc.clone());
-        root.insert(
-            String::from_str_in("total_matched", alloc.clone()),
-            Value::Int(Int::from_u64(u64::try_from(self.total_matched).unwrap_or(u64::MAX))),
-        );
-        root.insert(
-            String::from_str_in("elapsed_us", alloc.clone()),
-            Value::Int(Int::from_u64(self.elapsed_us)),
-        );
-
-        let mut hits_list = ArrayBuilder::with_capacity(self.hits.len().min(MAX_INITIAL_ROWS), alloc.clone());
+impl Tell for SearchResponse {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(4)?;
+        to.field("total_matched", &self.total_matched)?;
+        to.field("elapsed_us", &self.elapsed_us)?;
+        to.key("hits")?;
+        to.start_list(self.hits.len())?;
         for hit in self.hits.iter() {
-            let mut row = DataMap::new_in(alloc.clone());
-            row.insert(
-                String::from_str_in("doc_id", alloc.clone()),
-                Value::Int(Int::from_u64(u64::from(hit.doc_id.0))),
-            );
-            row.insert(
-                String::from_str_in("uri", alloc.clone()),
-                Value::Text(String::from_str_in(hit.uri.as_str(), alloc.clone())),
-            );
-            row.insert(
-                String::from_str_in("namespace", alloc.clone()),
-                Value::Text(String::from_str_in(hit.namespace.as_str(), alloc.clone())),
-            );
-            row.insert(
-                String::from_str_in("kind", alloc.clone()),
-                Value::Text(String::from_str_in(hit.kind.as_str(), alloc.clone())),
-            );
-            row.insert(
-                String::from_str_in("script", alloc.clone()),
-                Value::Text(String::from_str_in(hit.script.as_str(), alloc.clone())),
-            );
-            row.insert(
-                String::from_str_in("score", alloc.clone()),
-                Value::Float(round4(hit.score)),
-            );
-            row.insert(
-                String::from_str_in("lexical", alloc.clone()),
-                Value::Float(round4(hit.breakdown.lexical)),
-            );
-            row.insert(
-                String::from_str_in("rrf", alloc.clone()),
-                Value::Float(round4(hit.breakdown.rrf)),
-            );
-            row.insert(
-                String::from_str_in("authority", alloc.clone()),
-                Value::Float(round4(hit.breakdown.graph_authority)),
-            );
-            row.insert(
-                String::from_str_in("frecency", alloc.clone()),
-                Value::Float(round4(hit.breakdown.frecency)),
-            );
-            row.insert(
-                String::from_str_in("navboost", alloc.clone()),
-                Value::Float(round4(hit.breakdown.navboost_vote)),
-            );
-            row.insert(
-                String::from_str_in("recency", alloc.clone()),
-                Value::Float(round4(hit.breakdown.recency)),
-            );
-            row.insert(
-                String::from_str_in("external", alloc.clone()),
-                Value::Float(round4(hit.breakdown.external)),
-            );
-
-            let mut terms =
-                ArrayBuilder::with_capacity(hit.matched_terms.len().min(MAX_INITIAL_ROWS), alloc.clone());
-            for t in hit.matched_terms.iter() {
-                terms.push_value(Value::Text(String::from_str_in(t.as_str(), alloc.clone())));
+            to.start_map(14)?;
+            to.field("doc_id", &hit.doc_id.0)?;
+            to.field("uri", hit.uri.as_str())?;
+            to.field("namespace", hit.namespace.as_str())?;
+            to.field("kind", hit.kind.as_str())?;
+            to.field("script", hit.script.as_str())?;
+            to.field("score", &round4(hit.score))?;
+            to.field("lexical", &round4(hit.breakdown.lexical))?;
+            to.field("rrf", &round4(hit.breakdown.rrf))?;
+            to.field("authority", &round4(hit.breakdown.graph_authority))?;
+            to.field("frecency", &round4(hit.breakdown.frecency))?;
+            to.field("navboost", &round4(hit.breakdown.navboost_vote))?;
+            to.field("recency", &round4(hit.breakdown.recency))?;
+            to.field("external", &round4(hit.breakdown.external))?;
+            to.key("matched_terms")?;
+            to.start_list(hit.matched_terms.len())?;
+            for term in hit.matched_terms.iter() {
+                to.text(term.as_str())?;
             }
-            row.insert(
-                String::from_str_in("matched_terms", alloc.clone()),
-                terms.build(),
-            );
-            hits_list.push_value(Value::Map(row));
+            to.end()?;
+            to.end()?;
         }
-        root.insert(String::from_str_in("hits", alloc.clone()), hits_list.build());
-
-        let mut facets_map = DataMap::new_in(alloc.clone());
-        facets_map.insert(
-            String::from_str_in("top_kinds", alloc.clone()),
-            facets_to_value_in(&self.facets.top_kinds, alloc.clone()),
-        );
-        facets_map.insert(
-            String::from_str_in("top_namespaces", alloc.clone()),
-            facets_to_value_in(&self.facets.top_namespaces, alloc.clone()),
-        );
-        facets_map.insert(
-            String::from_str_in("top_scripts", alloc.clone()),
-            facets_to_value_in(&self.facets.top_scripts, alloc.clone()),
-        );
-        root.insert(String::from_str_in("facets", alloc), Value::Map(facets_map));
-
-        Value::Map(root)
+        to.end()?;
+        to.key("facets")?;
+        to.start_map(3)?;
+        for (name, facets) in [
+            ("top_kinds", &self.facets.top_kinds),
+            ("top_namespaces", &self.facets.top_namespaces),
+            ("top_scripts", &self.facets.top_scripts),
+        ] {
+            to.key(name)?;
+            to.start_list(facets.len())?;
+            for facet in facets.iter() {
+                to.start_map(2)?;
+                to.field("label", facet.label.as_str())?;
+                to.field("count", &facet.count)?;
+                to.end()?;
+            }
+            to.end()?;
+        }
+        to.end()?;
+        to.end()
     }
-}
-
-impl<A: Allocator + Clone> ToValue<A> for SearchResponse {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        SearchResponse::to_value(self, alloc)
-    }
-}
-
-fn facets_to_value_in<B: Allocator + Clone>(
-    facets: &[FacetCount],
-    alloc: B,
-) -> Value<B> {
-    let mut list = ArrayBuilder::with_capacity(facets.len().min(MAX_INITIAL_ROWS), alloc.clone());
-    for fc in facets {
-        let mut m = DataMap::new_in(alloc.clone());
-        m.insert(
-            String::from_str_in("label", alloc.clone()),
-            Value::Text(String::from_str_in(fc.label.as_str(), alloc.clone())),
-        );
-        m.insert(
-            String::from_str_in("count", alloc.clone()),
-            Value::Int(Int::from_u64(u64::try_from(fc.count).unwrap_or(u64::MAX))),
-        );
-        list.push_value(Value::Map(m));
-    }
-    list.build()
 }
 
 #[inline]
@@ -1011,18 +938,14 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
             // Collect unique term IDs for this branch.
             branch_terms.clear();
-            {
-                // Only here, so that one binding can end the maps of this loop.
-                let scratch = alloc;
-                for_each_token(branch.terms, |tok, _, _, _| with alloc = scratch {
-                    if let Some(&tid) = self.index.terms.get(tok) {
-                        let previous = last_branch.insert(tid, branch_idx);
-                        if previous != Some(branch_idx) {
-                            branch_terms.push(cx, (tid, previous.is_none()));
-                        }
+            for_each_token(branch.terms, |tok, _, _, _| with alloc = alloc {
+                if let Some(&tid) = self.index.terms.get(tok) {
+                    let previous = last_branch.insert(tid, branch_idx);
+                    if previous != Some(branch_idx) {
+                        branch_terms.push(cx, (tid, previous.is_none()));
                     }
-                });
-            }
+                }
+            });
             if branch_terms.is_empty() {
                 continue;
             }

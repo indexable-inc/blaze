@@ -10,6 +10,11 @@
 //! so the effective budget is `min(max_steps, 32 * (text.len() + 1) * state_count)`.
 //! Exhaustion returns [`RegexErrorKind::StepLimitExceeded`] with that effective limit.
 //!
+//! A text of 96 bytes or more is searched by tables first, made while the text is read, and by
+//! the threads of the PikeVM only for groups or where a table costs more than it saves. The tables
+//! have the same number of steps again, one for each byte read and each state visited. They never
+//! fail for want of them: the threads then search from the same place, with all of their own steps.
+//!
 //! # Supported syntax
 //!
 //! - Literals, `.` (any char except `\n`, or any char under `(?s)` / [`ParseOptions::DOT_ALL`]),
@@ -47,10 +52,12 @@ use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap, replace
 
 mod nfa;
 pub mod parse;
+mod table;
 #[cfg(test)]
 mod tests;
 
 use nfa::{Nfa, PikeVmScratch};
+use table::{Found, Tables};
 pub use parse::{NamedCapture, ParseOptions};
 
 // Bound speculative reservations only. Fallible pushes grow larger buffers as needed.
@@ -465,9 +472,8 @@ impl<A: Allocator> Regex<A> {
         scratch: S,
     ) -> Result<bool, RegexError> {
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), 0, scratch)?;
-        let mut remaining = max_steps;
-        let matched = self.nfa.search_from(text, 0, &mut vm, &mut remaining, max_steps)?;
-        Ok(matched)
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, scratch)? } else { None };
+        Search::new(&self.nfa, &mut vm, tables.as_mut(), 0, max_steps).next(text, 0)
     }
 
     /// Return `true` if `self` matches the entire string `text` (`0..text.len()`).
@@ -491,11 +497,9 @@ impl<A: Allocator> Regex<A> {
         scratch: S,
     ) -> Result<Option<Match>, RegexError> {
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), 2, scratch)?;
-        let mut remaining = max_steps;
-        if !self.nfa.search_from(text, 0, &mut vm, &mut remaining, max_steps)? {
-            return Ok(None);
-        }
-        Ok(vm.match_zero())
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, scratch)? } else { None };
+        let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), 2, max_steps);
+        Ok(if search.next(text, 0)? { search.vm.match_zero() } else { None })
     }
 
     // At each boundary one pass charges a position and a seed, at most one
@@ -515,15 +519,16 @@ impl<A: Allocator> Regex<A> {
     ) -> Result<cap::Vec<Match>, RegexError> using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
+        let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), 2, max_steps);
         let mut out = LinearGuard::new(cap::Vec::<Match>::new(), move |v| v.drop_with(alloc));
-        let mut remaining = max_steps;
         let mut search_pos = 0usize;
 
         while search_pos <= text.len() {
-            if !self.nfa.search_from(text, search_pos, &mut vm, &mut remaining, max_steps)? {
+            if !search.next(text, search_pos)? {
                 break;
             }
-            let Some(m) = vm.match_zero() else {
+            let Some(m) = search.vm.match_zero() else {
                 break;
             };
             out.try_push(m).map_err(|r| RegexError::alloc(r.why))?;
@@ -559,11 +564,12 @@ impl<A: Allocator> Regex<A> {
     ) -> Result<Option<Captures<S>>, RegexError> {
         let slots = self.nfa.num_slots();
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), slots, alloc)?;
-        let mut remaining = max_steps;
-        if !self.nfa.search_from(text, start, &mut vm, &mut remaining, max_steps)? {
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
+        let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), slots, max_steps);
+        if !search.next(text, start)? {
             return Ok(None);
         }
-        vm.extract_groups(self.nfa.num_groups(), alloc).map(Some)
+        search.vm.extract_groups(self.nfa.num_groups(), alloc).map(Some)
     }
 
     /// Match the entire string `text` (`0..text.len()`) and return all capturing group spans.
@@ -597,19 +603,20 @@ impl<A: Allocator> Regex<A> {
         let slots = if uses_captures { self.nfa.num_slots() } else { 2 };
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), slots, alloc)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
+        let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), slots, max_steps);
         let mut out = LinearGuard::new(
             cap::String::try_with_capacity(text.len().min(INITIAL_ITEMS)).map_err(RegexError::alloc)?,
             move |v| v.drop_with(alloc),
         );
-        let mut remaining = max_steps;
         let mut search_pos = 0usize;
         let mut last_copied = 0usize;
 
         while search_pos <= text.len() {
-            if !self.nfa.search_from(text, search_pos, &mut vm, &mut remaining, max_steps)? {
+            if !search.next(text, search_pos)? {
                 break;
             }
-            let Some(m) = vm.match_zero() else {
+            let Some(m) = search.vm.match_zero() else {
                 break;
             };
             if let Some(prefix) = text.get(last_copied..m.start) {
@@ -619,7 +626,7 @@ impl<A: Allocator> Regex<A> {
                 expand_replacement(
                     text,
                     replacement,
-                    vm.best_slots(),
+                    search.vm.best_slots(),
                     self.nfa.num_groups(),
                     &mut out,
                 )?;
@@ -650,16 +657,17 @@ impl<A: Allocator> Regex<A> {
     ) -> Result<cap::Vec<&'t str>, RegexError> using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
+        let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), 2, max_steps);
         let mut out = LinearGuard::new(cap::Vec::<&'t str>::new(), move |v| v.drop_with(alloc));
-        let mut remaining = max_steps;
         let mut search_pos = 0usize;
         let mut last_end = 0usize;
 
         while search_pos <= text.len() {
-            if !self.nfa.search_from(text, search_pos, &mut vm, &mut remaining, max_steps)? {
+            if !search.next(text, search_pos)? {
                 break;
             }
-            let Some(m) = vm.match_zero() else {
+            let Some(m) = search.vm.match_zero() else {
                 break;
             };
             let piece = text.get(last_end..m.start).unwrap_or("");
@@ -676,6 +684,52 @@ impl<A: Allocator> Regex<A> {
         let tail = text.get(last_end..).unwrap_or("");
         out.try_push(tail).map_err(|r| RegexError::alloc(r.why))?;
         Ok(LinearGuard::dismiss(out))
+    }
+}
+
+/// The searches of one operation, one after the other, which share their storage and their steps.
+struct Search<'r, A: Allocator, S: Allocator> {
+    nfa: &'r Nfa<A>,
+    vm: &'r mut PikeVmScratch<S>,
+    /// `None` when the threads do the work alone.
+    tables: Option<&'r mut Tables<S>>,
+    slots: usize,
+    remaining: usize,
+    max_steps: usize,
+}
+
+impl<'r, A: Allocator, S: Allocator + Copy> Search<'r, A, S> {
+    /// `slots` is 0 to learn only whether there is a match, 2 for its span, or all of them.
+    fn new(
+        nfa: &'r Nfa<A>,
+        vm: &'r mut PikeVmScratch<S>,
+        tables: Option<&'r mut Tables<S>>,
+        slots: usize,
+        max_steps: usize,
+    ) -> Self {
+        Self { nfa, vm, tables, slots, remaining: max_steps, max_steps }
+    }
+
+    /// The first match at or after `from`, left in the slots of `vm`.
+    fn next(&mut self, text: &str, from: usize) -> Result<bool, RegexError> {
+        let mut start = from;
+        let mut stop = usize::MAX;
+        if let Some(tables) = &mut self.tables {
+            match tables.find(self.nfa, text, from, self.slots == 0)? {
+                Found::Nothing => return Ok(false),
+                Found::Match(found) => {
+                    if self.slots <= 2 {
+                        self.vm.set_match(found);
+                        return Ok(true);
+                    }
+                    // Only the threads know the groups, and now they have only the match to read.
+                    start = found.start;
+                    stop = found.end;
+                }
+                Found::GaveUp => self.tables = None,
+            }
+        }
+        self.nfa.search_from(text, start, stop, self.vm, &mut self.remaining, self.max_steps)
     }
 }
 

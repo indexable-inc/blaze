@@ -39,7 +39,7 @@ use core::cmp::Ordering;
 #[cfg(feature = "edge-first")]
 use core::ops::{Range, RangeInclusive};
 #[cfg(feature = "edge-first")]
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, replace_linear};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 #[cfg(feature = "edge-first")]
 use crate::board::u64_of;
 #[cfg(feature = "edge-first")]
@@ -109,7 +109,7 @@ fn forced(tape: &Tape, earlier: usize) -> Option<(usize, Last)> {
         return None;
     }
     let n = u64_of(earlier);
-    decoded(tape.draw_shaped(REPLAY, FORMS * n, |raw| replay_part(raw, n)))
+    decoded(tape.draw_shaped(REPLAY, FORMS * n, |rng| replay_part(rng.next_u64(), n)))
 }
 
 /// Whether a list past its least size goes on, and how: today's `more` widened. `None`: it stops
@@ -123,7 +123,8 @@ fn going_on(
     earlier: usize,
 ) -> Option<Option<(usize, Last)>> {
     let n = u64_of(earlier);
-    let value = tape.draw_shaped(label, 1 + FORMS * n, |raw| {
+    let value = tape.draw_shaped(label, 1 + FORMS * n, |rng| {
+        let raw = rng.next_u64();
         if stop > 1 && raw % stop != 0 { 1 + replay_part(raw, n) } else { 0 }
     });
     value.checked_sub(1).map(decoded)
@@ -178,9 +179,8 @@ pub(crate) struct Shaping {
 impl Drop for Shaping {
     #[blaze::consumes]
     fn drop(&mut self) {
-        let alloc = crate::root_alloc();
-        replace_linear(&mut self.taken, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.replay, CapVec::new()).drop_with(alloc);
+        crate::release(&mut self.taken);
+        crate::release(&mut self.replay);
     }
 }
 

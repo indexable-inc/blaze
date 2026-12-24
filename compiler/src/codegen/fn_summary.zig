@@ -136,10 +136,11 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
                     constant = value;
                 }
             },
+            .encoded => flags.is_pure = false,
             .extern_addr => put(&h, m.extern_syms.items[lhs]),
             .str_ptr => put(&h, m.rodata.items[lhs..][0..rhs]),
             .param, .block, .jump, .branch, .phi, .copy, .nop, .stack_alloc, .argument_area => {},
-            .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64, .memchr, .trap => flags.is_pure = false,
+            .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64, .memchr, .peek128, .trap => flags.is_pure = false,
             .vector, .store8, .store16, .store32, .store64, .store128, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_fence, .atomic_cas, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => {
                 flags.is_pure = false;
                 flags.readonly = false;

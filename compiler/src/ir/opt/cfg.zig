@@ -14,6 +14,28 @@ pub fn dropPad(f: *Function, call: usize) void {
     f.insts.items(.rhs)[call + 1] = NONE;
 }
 
+/// Whether a function of the C library returns whatever happens. It calls nothing of the program, so no panic starts below it.
+pub fn returns(symbol: []const u8) bool {
+    return library.has(symbol);
+}
+
+const library = std.StaticStringMap(void).initComptime(.{
+    .{"memcpy"}, .{"memmove"}, .{"memset"},  .{"memcmp"},   .{"bcmp"},           .{"memchr"},        .{"memrchr"}, .{"strlen"},
+    .{"malloc"}, .{"calloc"},  .{"realloc"}, .{"reallocf"}, .{"posix_memalign"}, .{"aligned_alloc"}, .{"free"},
+});
+
+/// No call has a landing pad any more: a panic ends the program and nothing is cleaned up on its way. The program then
+/// does something else when it panics, so this only measures what landing pads cost.
+pub fn dropPads(a: A, m: *ssa.Module) !void {
+    for (m.functions.items) |*f| {
+        const ops = f.insts.items(.op);
+        if (std.mem.findScalar(ssa.Op, ops, .unwind) == null) continue;
+        for (0..ops.len) |i| if (f.unwinds(i)) dropPad(f, i);
+        try rebuildPreds(a, f);
+        _ = try simplify(a, f, a, null);
+    }
+}
+
 pub fn rebuildPreds(a: A, f: *Function) !void {
     const blocks = f.blocks.items;
     for (blocks) |*b| b.preds_len = 0;
@@ -35,6 +57,53 @@ pub fn rebuildPreds(a: A, f: *Function) !void {
             const d = &blocks[dst];
             f.block_preds.items[d.preds_start + d.preds_len] = @intCast(i);
             d.preds_len += 1;
+        }
+    }
+}
+
+pub const Edge = struct { from: ssa.BlockId, to: ssa.BlockId };
+
+/// Whether `split` can give the edge a block. A landing pad takes what the unwinder left in registers, so nothing goes
+/// before that.
+pub fn splits(f: *const Function, edge: Edge) bool {
+    const x = f.terminator(edge.from);
+    return switch (x.op) {
+        .jump => true,
+        .branch, .unwind => x.rhs != x.aux and (x.op == .branch or x.aux == edge.to),
+        else => false,
+    };
+}
+
+/// A block at the end of the function for what happens only on this edge.
+pub fn split(a: A, f: *Function, edge: Edge) !ssa.BlockId {
+    std.debug.assert(splits(f, edge));
+    const new: ssa.BlockId = @intCast(f.blocks.items.len);
+    const start: u32 = @intCast(f.insts.len);
+    try f.insts.append(a, .{ .op = .block, .ty = .void, .aux = new });
+    try f.insts.append(a, .{ .op = .jump, .ty = .void, .aux = edge.to });
+    const preds: u32 = @intCast(f.block_preds.items.len);
+    try f.block_preds.append(a, edge.from);
+    try f.blocks.append(a, .{ .inst_start = start, .inst_end = start + 2, .preds_start = preds, .preds_len = 1 });
+    var end = f.terminator(edge.from);
+    for (end.targets()) |target| if (target) |t| {
+        if (t.* == edge.to) t.* = new;
+    };
+    f.insts.set(f.blocks.items[edge.from].inst_end - 1, end);
+    renamePred(f, edge.to, edge.from, new);
+    return new;
+}
+
+/// The edge that came to `b` from `old` comes from `new`, with the same values.
+pub fn renamePred(f: *Function, b: ssa.BlockId, old: ssa.BlockId, new: ssa.BlockId) void {
+    const to = f.blocks.items[b];
+    for (f.block_preds.items[to.preds_start..][0..to.preds_len]) |*p| {
+        if (p.* == old) p.* = new;
+    }
+    var phi = to.inst_start + 1;
+    while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
+        const x = f.insts.get(phi);
+        for (f.phi_incomings.items[x.lhs..][0..x.rhs]) |*inc| {
+            if (inc.block == old) inc.block = new;
         }
     }
 }
@@ -180,7 +249,7 @@ pub fn simplify(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
     defer move.copies.deinit(scratch);
     for (kept) |first| {
         const start: u32 = @intCast(out.insts.len);
-        out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .aux = ids[first] });
+        out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .lhs = f.insts.items(.lhs)[f.blocks.items[first].inst_start], .aux = ids[first] });
         values[f.blocks.items[first].inst_start] = start;
         var block = first;
         while (continuation(terms, entries, block)) |next| : (block = next) try move.body(scratch, block, false);
@@ -256,13 +325,13 @@ const Move = struct {
         for (x.targets()) |target| if (target) |block| {
             block.* = m.ids[block.*];
         };
-        switch (x.op) {
-            .call, .call_indirect, .syscall, .vector => {
+        switch (x.op.operands()) {
+            .arguments, .indirect => {
                 const args = m.from.call_args.items[x.lhs..][0..x.rhs];
                 x.lhs = @intCast(m.to.call_args.items.len);
                 try m.to.call_args.appendSlice(m.a, args);
             },
-            else => {},
+            .none, .lhs, .pair, .triple => {},
         }
         m.append(i, x);
     }
@@ -355,6 +424,37 @@ test "a check stays beside a proof with an equal block, and still stops the prog
             try t.expectEqual(6, try result(a, &m, @intCast(id), .{ 3, 4, 9 }));
             try t.expectEqual(null, try result(a, &m, @intCast(id), .{ 5, 4, 9 }));
         }
+    }
+}
+
+test "every operation with a list of operands keeps it when its block joins another" {
+    const a = std.testing.allocator;
+    for (std.enums.values(ssa.Op)) |op| {
+        switch (op.operands()) {
+            .arguments, .indirect => {},
+            .none, .lhs, .pair, .triple => continue,
+        }
+        var f: Function = .{ .name = "joined" };
+        defer f.deinit(a);
+        const insts = [_]Inst{
+            .{ .op = .block, .ty = .void },
+            Inst.makeConst(.u64, 7),
+            .{ .op = .jump, .ty = .void, .aux = 1 },
+            .{ .op = .block, .ty = .void, .aux = 1 },
+            Inst.makeConst(.u64, 9),
+            .{ .op = op, .ty = .u64, .lhs = 1, .rhs = 2, .aux = 1 },
+            .{ .op = .ret, .ty = .void, .lhs = 5 },
+        };
+        for (insts) |x| try f.insts.append(a, x);
+        try f.blocks.appendSlice(a, &.{ .{ .inst_start = 0, .inst_end = 3 }, .{ .inst_start = 3, .inst_end = 7 } });
+        // The first belongs to nobody, so a list left where it was is seen.
+        try f.call_args.appendSlice(a, &.{ 4, 1, 4 });
+        try std.testing.expect(try simplify(a, &f, a, null));
+        try std.testing.expectEqual(1, f.blocks.items.len);
+        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), op).?;
+        const args = f.callArgsOf(at);
+        try std.testing.expectEqual(2, args.len);
+        for (args, [_]u64{ 7, 9 }) |v, want| try std.testing.expectEqual(want, f.constValueAt(v));
     }
 }
 

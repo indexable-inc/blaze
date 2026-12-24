@@ -17,6 +17,7 @@
 //! its type can be left out, as an `Option` can.
 
 mod key;
+mod owned;
 mod take;
 mod tell;
 

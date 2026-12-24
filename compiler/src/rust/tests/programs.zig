@@ -224,6 +224,11 @@ test "rust.code aggregates of every layout" {
         "fn f()->i32{let x=30; let y=7; let i=0; let a=[&x,&y]; let r=&a; *a[i]+*r[1]}",
         "struct P{x:i32,y:u64,z:u8} impl Duplicable for P{} fn f()->i32{let n=2; let a=[P{x:9,y:2,z:3};4]; a[0].x+a[1].x+a[n].x+a[3].x+1}",
         "struct B{b:[u64;20],x:i32} impl Duplicable for B{} fn f()->i32{let n=2; let mut v=B{b:[3;20],x:9}; v.b[19]=1; let a=[v;4]; a[0].x+a[1].x+a[n].x+a[3].x+(a[3].b[19] as i32)}",
+        // A write to a constant changes a copy that nobody sees. Reading it needs no copy.
+        "const T:[i32;4]=[1,2,30,7]; fn f()->i32{let i=2; T[i]=5; T[i]+=1; T[i]+T[3]}",
+        "const T:[i32;4]=[1,2,30,7]; fn at(i:usize)->i32{let mut t=T; t[i]=5; let r=&mut T[i]; *r+=1; T[i]+t[i]+*r-T[i]} fn f()->i32{at(2)+at(0)-6}",
+        "struct C{t:[(u8,i32);3],n:i32} const K:C=C{t:[(1,2),(3,30),(5,6)],n:7}; fn at(i:usize)->i32{match K.t[i] {(3,x)=>x,(_,x)=>x-x}} fn f()->i32{let (a,_)=K.t[0]; at(1)+at(2)+K.n+(a as i32)-1}",
+        "fn at(i:usize)->i32{[4,30,7][i]} fn f()->i32{at(1)+at(2)}",
         "enum E{N,S(i32,u8)} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match &a[i] {E::S(x,_)=>*x,E::N=>0}}",
         "enum E{N,S(i32,u8)} impl Duplicable for E{} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match a[i] {E::S(x,_)=>x,E::N=>0}}",
         "struct P{x:i32,y:u64,z:u8} fn last(s:&[P])->i32{match s {[..,p]=>p.x,_=>0}} fn f()->i32{let a=[P{x:1,y:2,z:3},P{x:37,y:5,z:6}]; last(&a)}",

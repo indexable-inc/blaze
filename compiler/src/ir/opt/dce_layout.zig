@@ -222,6 +222,57 @@ pub fn orderBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFac
     return true;
 }
 
+/// The loads that another load of their block stands for if nobody reads them. A load whose result is dead may still
+/// fail, and that has to stay. It fails only where one of the same address that takes all of its bytes fails too, and
+/// between the two is nothing that anyone sees.
+fn coveredLoads(scratch: Allocator, func: *const Function, canonical: []const ValueId) !Bitset {
+    const ops = func.insts.items(.op);
+    const lhss = func.insts.items(.lhs);
+    const rhss = func.insts.items(.rhs);
+    const covered = try Bitset.init(scratch, ops.len);
+    const Near = struct { ptr: ValueId, from: u64, to: u64, id: ValueId };
+    for (func.blocks.items) |block| {
+        var near: [8]Near = undefined;
+        var len: usize = 0;
+        for (block.inst_start..block.inst_end) |i| {
+            const op = ops[i];
+            switch (op) {
+                .load8, .load16, .load32, .load64, .load128 => {},
+                .memchr, .peek128, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem => {
+                    len = 0;
+                    continue;
+                },
+                else => {
+                    if (op.isSideEffecting()) len = 0;
+                    continue;
+                },
+            }
+            const x: Near = .{ .ptr = canonical[lhss[i]], .from = rhss[i], .to = @as(u64, rhss[i]) + op.accessWidth(), .id = @intCast(i) };
+            // Of two that cover each other the first one stays. So one is left of any number of them.
+            const twice = for (near[0..len]) |y| {
+                if (y.ptr == x.ptr and y.from <= x.from and x.to <= y.to) break true;
+            } else false;
+            if (twice) {
+                covered.set(i);
+                continue;
+            }
+            var k: usize = 0;
+            while (k < len) {
+                const y = near[k];
+                if (y.ptr == x.ptr and x.from <= y.from and y.to <= x.to) {
+                    covered.set(y.id);
+                    len -= 1;
+                    near[k] = near[len];
+                } else k += 1;
+            }
+            if (len == near.len) len = 0;
+            near[len] = x;
+            len += 1;
+        }
+    }
+    return covered;
+}
+
 /// O(n) backward liveness DCE & dense compaction into a clean `std.MultiArrayList(Inst)`.
 pub fn compactAndDce(
     allocator: Allocator,
@@ -264,6 +315,7 @@ pub fn compactAndDce(
     // Slot ids and store ids are disjoint, so heads and links share one array.
     const links: []ValueId = if (has_stack_alloc) try scratch.alloc(ValueId, total_n) else &.{};
     @memset(links, NONE);
+    const covered = try coveredLoads(scratch, func, canonical);
     // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
@@ -279,8 +331,9 @@ pub fn compactAndDce(
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting() or switch (op) {
-            .sfi_load8, .sfi_load64, .memchr => true,
+            .sfi_load8, .sfi_load64, .memchr, .peek128 => true,
             .load8, .load16, .load32, .load64, .load128 => blk: {
+                if (covered.get(i)) break :blk false;
                 const ptr = canonical[lhss[i]];
                 const width: u32 = op.accessWidth();
                 if (ptr >= orig_n) break :blk true;
@@ -537,4 +590,60 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
 
     if (trace) |t| try t.compact(func, remap, layout.inverse);
     return removed;
+}
+
+test "a load that nobody reads goes where another one fails for it" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Between = enum { nothing, store, call, division };
+    for ([_]Between{ .nothing, .store, .call, .division }) |between| for ([_]bool{ false, true }) |wide_first| {
+        var b = try ssa.SsaBuilder.init(a, "covered", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const x = try b.param(2);
+        var wide: ValueId = NONE;
+        if (wide_first) wide = try b.load64(p, 8);
+        // The one at 12 is covered by `wide` alone. The one at 8 is also covered by the one at 4, which reaches past `wide`.
+        if (!wide_first) for ([_]u32{ 8, 12 }) |at| {
+            _ = try b.load32(p, at);
+        };
+        if (!wide_first) _ = try b.load64(p, 4);
+        switch (between) {
+            .nothing => {},
+            .store => try b.store64(q, x, 0),
+            .call => _ = try b.call(0, .u64, &.{p}),
+            .division => _ = try b.binop(.udiv, .u64, x, x),
+        }
+        if (!wide_first) wide = try b.load64(p, 8);
+        if (wide_first) for ([_]u32{ 8, 12 }) |at| {
+            _ = try b.load32(p, at);
+        };
+        if (wide_first) _ = try b.load64(p, 4);
+        _ = try b.load8(q, 8);
+        try b.ret(wide);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        const ops = f.insts.items(.op);
+        try t.expectEqual(@as(usize, if (between == .nothing) 0 else 1), std.mem.countScalar(ssa.Op, ops, .load32));
+        try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .load64));
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load8));
+    };
+}
+
+test "of loads that nobody reads and that take the same bytes one is left" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "same", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    for (0..3) |_| _ = try b.load32(p, 4);
+    try b.ret(try b.constU64(0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try t.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load32));
 }

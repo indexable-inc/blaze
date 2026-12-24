@@ -90,6 +90,17 @@ fn countOf(p: Pattern, i: u32, comptime Word: type) ?Count {
     }
     return .{ .kind = .ones, .wide = Word == u64, .src = p.with(x, .bit_and, ones) orelse x };
 }
+/// How many zeros are below the lowest one of a word, 64 if there is none, in the words that `count` knows. `e` has
+/// `binary` and `immediate` of `rewrite.zig`.
+pub fn trailing(e: anytype, x: u32) !u32 {
+    const below = try e.binary(.bit_and, try e.immediate(.bit_xor, x, std.math.maxInt(u64)), try e.immediate(.sub, x, 1));
+    const pairs = try e.binary(.sub, below, try e.immediate(.bit_and, try e.immediate(.lsr, below, 1), 0x5555_5555_5555_5555));
+    const fours = 0x3333_3333_3333_3333;
+    const nibbles = try e.binary(.add, try e.immediate(.bit_and, pairs, fours), try e.immediate(.bit_and, try e.immediate(.lsr, pairs, 2), fours));
+    const bytes = try e.immediate(.bit_and, try e.binary(.add, nibbles, try e.immediate(.lsr, nibbles, 4)), 0x0f0f_0f0f_0f0f_0f0f);
+    return e.immediate(.lsr, try e.immediate(.mul, bytes, 0x0101_0101_0101_0101), 56);
+}
+
 pub fn init(f: *const Function) Pattern {
     return .{ .f = f, .ops = f.insts.items(.op), .l = f.insts.items(.lhs), .r = f.insts.items(.rhs) };
 }
@@ -148,11 +159,20 @@ fn unswapStage(p: Pattern, comptime Word: type, v: u32, s: u6) ?u32 {
 
 /// Recognizes the full log2(width) bit-reversal swap network for u32 or u64.
 pub fn reverseBits(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    return p.reversed(i, Word, @bitSizeOf(Word) / 2, 1);
+}
+/// The same down to whole bytes: `swap_bytes`, and so `from_be_bytes`. The result has no bit above the word.
+pub fn reverseBytes(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    const from = p.reversed(i, Word, @bitSizeOf(Word) / 2, 8) orelse return null;
+    return if (@import("../passes.zig").runs(.byte_order)) from else null;
+}
+/// Groups of `half` bits change places, then the halves of each group, down to groups of `last` bits.
+pub fn reversed(p: Pattern, i: u32, comptime Word: type, half: u6, last: u6) ?u32 {
     var v = i;
-    var s: u6 = @bitSizeOf(Word) / 2;
+    var s = half;
     while (true) {
         v = unswapStage(p, Word, v, s) orelse return null;
-        if (s == 1) return v;
+        if (s == last) return v;
         s >>= 1;
     }
 }
@@ -167,7 +187,7 @@ pub fn prune(scratch: std.mem.Allocator, f: *const Function, kinds: anytype, use
         i -= 1;
         if (counts[i] != 0) continue;
         switch (f.insts.items(.op)[i]) {
-            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .cmp_lt, .cmp_le => {
+            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .ror, .ror32, .cmp_lt, .cmp_le => {
                 counts[f.insts.items(.lhs)[i]] -= 1;
                 counts[f.insts.items(.rhs)[i]] -= 1;
                 kinds[i] = .dead;

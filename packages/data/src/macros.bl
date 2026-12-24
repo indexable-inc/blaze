@@ -14,7 +14,7 @@
 ///
 /// What it accepts, from today's `json!` call sites:
 /// - `null`, `true`, `false`, `[...]` and `{...}` as themselves, nested to any depth;
-/// - any other expression through [`ToValue`](crate::ToValue), by reference, so a value used
+/// - any other expression through [`Tell`](crate::Tell), by reference, so a value used
 ///   is not moved: numbers, `&str`, `String`s, `Option`s (`None` is null), slices, arrays,
 ///   `Vec`s, `Value`s and `Map`s (copied into the allocator);
 /// - a key that is one token: a literal (`"a"`), a variable, or a parenthesised expression
@@ -125,6 +125,6 @@ macro_rules! value {
         $crate::Value::Map(map)
     }};
     ($a:ident; $other:expr) => {
-        $crate::ToValue::to_value(&$other, ::core::clone::Clone::clone(&$a))
+        $crate::Value::from_in(&$other, ::core::clone::Clone::clone(&$a))
     };
 }

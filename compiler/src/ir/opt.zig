@@ -11,7 +11,11 @@ pub const optimizeFuncDev = pipeline.optimizeFuncDev;
 pub const optimizeScalar = pipeline.optimizeScalar;
 
 /// By name, so that a build can go without some.
-pub const passes = @import("opt/passes.zig");
+pub const passes = @import("passes.zig");
+
+/// Limits and single decisions, for a search that tries others.
+pub const choices = @import("opt/choices.zig");
+pub const tried = @import("opt/tried.zig");
 
 // A module.
 const driver = @import("opt/driver.zig");
@@ -29,11 +33,18 @@ pub const reach = @import("opt/reach.zig").run;
 pub const settle = @import("opt/settled.zig").run;
 pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
 
+/// For measurements.
+pub const dropPads = @import("opt/cfg.zig").dropPads;
+
 // For the code generators.
 const cpu_loops = @import("opt/cpu_loops.zig");
+pub const joined_branches = @import("opt/joined_branches.zig");
 pub const lowerLoops = cpu_loops.lower;
+pub const LoweredLoops = cpu_loops.Lowered;
 pub const mapModule = cpu_loops.mapModule;
 pub const BitCount = @import("opt/bit_count.zig");
+/// Which bits of a word anything reads.
+pub const wanted = @import("opt/wanted.zig");
 
 // What was counted while a program ran.
 pub const profile = @import("opt/profile.zig");

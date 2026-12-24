@@ -1,0 +1,152 @@
+//! The lines that are in memory at once.
+
+use crate::Order;
+use crate::merge::{self, Source};
+use sort_records::{Keyed, NoRoom, Span, sort_keyed, sort_spans};
+use std::io::{Error, Read, Result};
+
+/// Bytes asked of a source before its lines are looked for, so that they still are in the cache.
+const PIECE: u64 = 256 << 10;
+
+/// Lines, in the order they came in until [`Run::sort`] is called.
+#[derive(Default)]
+pub(crate) type Run(
+    text: Vec<u8>,
+    lines: Vec<Keyed<Span>>,
+    /// Where the line begins whose end was not read yet.
+    open: usize,
+)
+
+impl Run {
+    /// Makes room for as much text.
+    pub(crate) fn expect(mut self, bytes: usize) {
+        // Only a wish: the text grows as it needs to.
+        let _ = self.text.try_reserve(bytes);
+    }
+
+    /// The memory of the text, the lines, and the spare room that sorting them takes.
+    fn size(self) -> usize {
+        self.text.len() + self.lines.len() * 2 * size_of::<Keyed<Span>>()
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Reads whole lines until there are `limit` bytes, or to the end of the source. True at the end. The last
+    /// line of a source need not have an end.
+    pub(crate) fn fill(mut self, mut source: impl Read, order: &Order, last: u8, limit: usize) -> Result<bool> {
+        loop {
+            if self.size() >= limit && !self.lines.is_empty() {
+                return Ok(false);
+            }
+            let from = self.text.len();
+            if source.by_ref().take(PIECE).read_to_end(&mut self.text)? == 0 {
+                if self.open < from {
+                    self.text.push(last);
+                    self.index(from, order, last)?;
+                }
+                return Ok(true);
+            }
+            self.index(from, order, last)?;
+        }
+    }
+
+    /// Finds the lines that end at `from` or later.
+    fn index(mut self, from: usize, order: &Order, last: u8) -> Result<()> {
+        let long = |_| Error::other("the lines are too long");
+        for at in memchr::memchr_iter(last, &self.text[from..]) {
+            let line = &self.text[self.open..from + at];
+            let start = u32::try_from(self.open).map_err(long)?;
+            let len = u32::try_from(line.len()).map_err(long)?;
+            // Sorting by bytes makes keys of its own.
+            let key = if order.is_plain() { 0 } else { order.image(line) };
+            self.lines.push(Keyed { key, value: Span { start, len } });
+            self.open = from + at + 1;
+        }
+        Ok(())
+    }
+
+    /// Forgets the lines, and keeps what was read of the next one.
+    pub(crate) fn clear(mut self) {
+        self.text.drain(..self.open);
+        self.lines.clear();
+        self.open = 0;
+    }
+
+    /// Sorts the lines on `threads` threads, and gives them as [`merge::merge`] does.
+    pub(crate) fn give(
+        mut self, order: &Order, threads: usize, unique: bool, mut sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let parts = self.sort(order, threads)?;
+        let [only] = &parts[..] else { return merge::merge(move parts, order, unique, mut sink) };
+        let mut last: Option<&[u8]> = None;
+        for line in only.lines.as_slice() {
+            let line = line.value.of(only.text);
+            if unique && last.replace(line).is_some_and(|last| order.same(last, line)) {
+                continue;
+            }
+            sink(line)?;
+        }
+        Ok(())
+    }
+
+    /// Sorts the lines on `threads` threads, each of which gives a list in order.
+    pub(crate) fn sort(mut self, order: &Order, threads: usize) -> Result<Vec<Listed<'_>>> {
+        let text = &self.text[..];
+        let mut spare = Vec::new();
+        spare.try_reserve_exact(self.lines.len()).map_err(Error::other)?;
+        spare.extend_from_slice(&self.lines);
+        // A thread for a few lines costs more than it gives.
+        let share = self.lines.len().div_ceil(threads.max(1)).max(4096);
+        let parts = self.lines.chunks_mut(share).zip(spare.chunks_mut(share));
+        let sorted = std::thread::scope(|scope| {
+            let mut parts = parts;
+            // This thread does the first part itself.
+            let first = parts.next();
+            let others: Vec<_> = parts.map(|(lines, spare)| scope.spawn(move || sort_lines(text, mut lines, mut spare, order))).collect();
+            let first = first.map_or(Ok(()), |(lines, spare)| sort_lines(text, mut lines, mut spare, order));
+            others.into_iter().fold(first, |so_far, other| {
+                let other = other.join().unwrap_or_else(|panic| std::panic::resume_unwind(move panic));
+                so_far.and(other)
+            })
+        });
+        sorted.map_err(Error::other)?;
+        Ok(self.lines.chunks(share).map(|lines| Listed { text, lines: lines.iter() }).collect())
+    }
+}
+
+fn sort_lines(text: &[u8], lines: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], order: &Order) -> core::result::Result<(), NoRoom> {
+    if order.is_plain() {
+        sort_spans(text, mut lines, mut spare)?;
+        if order.reverse {
+            // Equal lines are the same bytes, so nobody sees that these change places.
+            lines.reverse();
+        }
+        return Ok(());
+    }
+    sort_keyed(mut lines, mut spare)?;
+    for group in lines.chunk_by_mut(|a, b| a.key == b.key) {
+        if group.len() > 1 {
+            // A line that starts earlier came in earlier.
+            group.sort_unstable_by(|a, b| {
+                order.compare(a.value.of(text), b.value.of(text)).then(a.value.start.cmp(&b.value.start))
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Sorted lines in memory.
+pub(crate) type Listed<'a>(text: &'a [u8], lines: std::slice::Iter<'a, Keyed<Span>>)
+
+impl Source for Listed<'_> {
+    fn line(self) -> Option<&[u8]> {
+        self.lines.as_slice().first().map(|line| line.value.of(self.text))
+    }
+
+    fn advance(mut self) -> Result<()> {
+        self.lines.next();
+        Ok(())
+    }
+}

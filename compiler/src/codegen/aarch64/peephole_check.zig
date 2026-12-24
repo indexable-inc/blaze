@@ -264,6 +264,14 @@ const Check = struct {
         const is = code & 1 == 0;
         if (code >> 1 == 7) return .{ .term = try c.constant(1), .is = true };
         const f = c.terms.items[flags];
+        // The rewrite may ask for the carry of a sum where the old words compared the sum, and a sum of constants no
+        // longer says of what it is made.
+        if (f.tag == .flags_add or f.tag == .flags_sub) if (c.valueOf(f.a)) |x| if (c.valueOf(f.b)) |y| {
+            return .{ .term = try c.constant(1), .is = holds(f.tag == .flags_sub, x, y, code >> 1) == is };
+        };
+        // A word less itself is a difference of constants too, and nothing carries out of a sum with 0.
+        if (f.tag == .flags_sub and f.a == f.b) return .{ .term = try c.constant(1), .is = holds(true, 0, 0, code >> 1) == is };
+        if (f.tag == .flags_add and code >> 1 == 1 and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
         if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
             const z = try c.isZero(f.a, true);
             return .{ .term = z.term, .is = z.is == is };
@@ -289,6 +297,24 @@ const Check = struct {
             }
         }
         return .{ .term = try c.term(.{ .tag = .holds, .a = flags, .k = code >> 1 }), .is = is };
+    }
+    /// The even condition of pair `pair`, after ADDS or SUBS of two words.
+    fn holds(sub: bool, x: u64, y: u64, pair: u32) bool {
+        const v = if (sub) x -% y else x +% y;
+        const n = v >> 63 != 0;
+        const z = v == 0;
+        const carry = if (sub) x >= y else v < x;
+        const over = ((x ^ v) & (if (sub) x ^ y else y ^ v)) >> 63 != 0;
+        return switch (pair) {
+            0 => z,
+            1 => carry,
+            2 => n,
+            3 => over,
+            4 => carry and !z,
+            5 => n == over,
+            6 => n == over and !z,
+            else => unreachable,
+        };
     }
     fn decided(c: *const Check, p: *const Path, w: Condition) ?bool {
         const t = c.terms.items[w.term];
@@ -321,6 +347,20 @@ const Check = struct {
         return (decode.Decoder{ .words = prog.words }).decode(pos) orelse c.fail(.undecodable);
     }
 
+    /// What the new word at `pos` loads from among the new words, which nobody writes and no patch changes.
+    fn literal(c: *Check, pos: u32) Error!?u64 {
+        const words = c.in.new.words;
+        if (pos >= words.len or words[pos] >> 24 != 0x58) return null;
+        c.fault.new = pos;
+        const w = words[pos];
+        const distance: i19 = @bitCast(@as(u19, @truncate(w >> 5)));
+        const at = @as(i64, pos) + distance;
+        if (w & 31 == 31 or at < 0 or at + 2 > words.len) return c.fail(.undecodable);
+        const k: usize = @intCast(at);
+        if (c.notes[1][k] != null or c.notes[1][k + 1] != null) return c.fail(.undecodable);
+        return @as(u64, words[k + 1]) << 32 | words[k];
+    }
+
     fn get(c: *Check, s: *const Side, r: u8) Error!u32 {
         return switch (r) {
             check.ZERO => c.constant(0),
@@ -345,6 +385,11 @@ const Check = struct {
 
     fn step(c: *Check, comptime new: bool, p: *Path, s: *Side, used: *u32) Error!Outcome {
         const pos = s.pos;
+        if (new) if (try c.literal(pos)) |v| {
+            set(s, @intCast(c.in.new.words[pos] & 31), try c.constant(v));
+            s.pos = pos + 1;
+            return .next;
+        };
         const x = try c.fetch(new, pos);
         const w = (if (new) c.in.new else c.in.old).words[pos];
         s.pos = pos + 1;
@@ -373,7 +418,10 @@ const Check = struct {
         switch (x.kind) {
             .nop => {},
             .imm => set(s, x.rd, try c.constant(x.imm)),
-            .insert => set(s, x.rd, try c.term(.{ .tag = .word, .a = try c.get(s, x.rd), .k = w })),
+            .insert => {
+                const from = try c.get(s, x.rd);
+                set(s, x.rd, if (c.valueOf(from)) |v| try c.constant(v & x.keep | x.imm) else try c.term(.{ .tag = .word, .a = from, .k = w }));
+            },
             .move => set(s, x.rd, if (x.a < check.FP and x.rd < check.FP or x.a == check.ZERO)
                 try c.get(s, x.a)
             else
@@ -393,7 +441,7 @@ const Check = struct {
             .cond => {
                 const when = if (x.flags_in) try c.condition(s.r[FLAGS], w & 15) else blk: {
                     var z = try c.isZero(try c.get(s, x.a), wide);
-                    z.is = w >> 24 & 1 == 0;
+                    z.is = z.is == (w >> 24 & 1 == 0);
                     break :blk z;
                 };
                 return .{ .branch = .{ .when = when, .target = try c.target(new, x) } };
@@ -442,6 +490,12 @@ const Check = struct {
             s.r[FLAGS] = try c.term(.{ .tag = .flags_sub, .a = l, .b = try c.constant(k) });
             return set(s, x.rd, try c.plus(l, 0 -% k));
         }
+        // The carry as a number.
+        if (w & 0xFFFFFFE0 == 0x9A1F03E0) {
+            const when = try c.condition(s.r[FLAGS], 2);
+            const arms = [2]u32{ try c.constant(@intFromBool(when.is)), try c.constant(@intFromBool(!when.is)) };
+            return set(s, x.rd, try c.term(.{ .tag = .choose, .a = when.term, .b = arms[0], .c = arms[1] }));
+        }
         // Logical immediates: AND and ANDS.
         if (w & 0x9F800000 == 0x92000000 and (w >> 29 & 3 == 0 or w >> 29 & 3 == 3)) {
             const v = try c.term(.{ .tag = .band, .a = l, .k = w >> 10 & 0x1fff });
@@ -461,9 +515,11 @@ const Check = struct {
             const last = w >> 10 & 63;
             if (last != 63 and turn == last + 1) return set(s, x.rd, try c.shifted(l, @intCast(63 - last)));
         }
-        if (w & 0xFFE00C00 == 0x9A800000 or w & 0xFFE00C00 == 0x9A800400) {
+        // CSEL, CSINC, CSINV and CSNEG.
+        if (w & 0xBFE00800 == 0x9A800000) {
             const when = try c.condition(s.r[FLAGS], w >> 12 & 15);
-            const other = if (w >> 10 & 1 == 1) try c.plus(r, 1) else r;
+            const turned = if (w >> 30 & 1 == 1) try c.minus(try c.constant(std.math.maxInt(u64)), r) else r;
+            const other = if (w >> 10 & 1 == 1) try c.plus(turned, 1) else turned;
             if (c.decided(c.path, when)) |yes| return set(s, x.rd, if (yes) l else other);
             const arms = if (when.is) [2]u32{ l, other } else [2]u32{ other, l };
             return set(s, x.rd, try c.term(.{ .tag = .choose, .a = when.term, .b = arms[0], .c = arms[1] }));
@@ -747,4 +803,21 @@ const Check = struct {
 fn gpr(n: u32) u8 {
     const r: u8 = @intCast(n & 31);
     return if (r == 31) check.ZERO else r;
+}
+
+test "conditions after a sum and a difference are those of the numbers" {
+    const t = std.testing;
+    const less_of = 7;
+    const words = [_]u64{ 0, 1, 5, 13, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) };
+    for (words) |x| for (words) |y| {
+        const a: i64 = @bitCast(x);
+        const b: i64 = @bitCast(y);
+        // What is said without the words of a word less itself, and of the carry of a sum with 0.
+        for (0..less_of) |pair| try t.expectEqual(Check.holds(true, 0, 0, @intCast(pair)), Check.holds(true, x, x, @intCast(pair)));
+        try t.expect(!Check.holds(false, x, 0, 1) and !Check.holds(false, 0, x, 1));
+        const less = [less_of]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
+        for (less, 0..) |want, pair| try t.expectEqual(want, Check.holds(true, x, y, @intCast(pair)));
+        try t.expectEqual(@addWithOverflow(x, y)[1] != 0, Check.holds(false, x, y, 1));
+        try t.expectEqual(@addWithOverflow(a, b)[1] != 0, Check.holds(false, x, y, 3));
+    };
 }

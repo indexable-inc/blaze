@@ -341,7 +341,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     // Globals share a base across initialized data and trailing zero fill.
     // Relocate before signing so the page digests include the final addresses.
     for (compiled.global_patches.items) |gp| {
-        if (@as(u64, gp.word_idx) * 4 + @as(u64, if (gp.part == .site) 16 else 4) > payload.len) return error.ImageTooLarge;
+        if ((@as(u64, gp.word_idx) + gp.words()) * 4 > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
         const target_vm = switch (gp.target) {
             .global => |offset| globals_vmaddr + offset,
@@ -360,8 +360,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         }
         std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
         std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
-        const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
-        for (rest, 2..) |word, k| std.mem.writeInt(u32, img[file_off + k * 4 ..][0..4], word, .little);
+        if (gp.target == .thread) for (threads.call, 2..) |word, k| std.mem.writeInt(u32, img[file_off + k * 4 ..][0..4], word, .little);
     }
     if (unwind) |u| macho_unwind.write(&compiled.unwind, img[@intCast(u.index)..][0..@intCast(u.index_size)], @intCast(code_off), @intCast(code_off + code_len));
     if (plan) |p| try p.writeCode(img[@intCast(code_off + payload.len)..], wire.PAGEZERO_SIZE + code_off + payload.len, globals_vmaddr);
@@ -457,7 +456,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     }
 
     for (compiled.extern_patches.items) |ep| {
-        if (@as(u64, ep.word_idx) * 4 + @as(u64, if (ep.part == .site) 16 else 4) > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
+        if ((@as(u64, ep.word_idx) + ep.words()) * 4 > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
         w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
         const pc_vm: u64 = wire.PAGEZERO_SIZE + w.pos;
         const target_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
@@ -470,8 +469,6 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         w.u32Le(aarch64.enc.adrp(ep.rd, page_delta));
         w.u32Le(aarch64.enc.ldr64Imm(ep.rd, ep.rd, @intCast((target_vm & 0xFFF) >> 3)));
-        w.u32Le(aarch64.enc.NOP);
-        w.u32Le(aarch64.enc.NOP);
     }
 
     names.write(img, compiled.names, compiled.fn_byte_offsets.items, code_off, code_len);
@@ -670,8 +667,8 @@ test "rust.code Mach-O initialized writable globals after GOT preserve literals 
         code.globals_alignment = 4096;
         @memset(initial, 0);
         @memcpy(initial[16400..], "data");
-        try code.words.appendSlice(a, &.{ 0, 0, 0, 0, 0xd65f03c0, 0x12345678 });
-        code.code_words = 5;
+        try code.words.appendSlice(a, &.{ 0, 0, 0xd65f03c0, 0x12345678 });
+        code.code_words = 3;
         try code.fn_byte_offsets.append(a, 0);
         try code.global_patches.append(a, .{ .word_idx = 0, .target = .{ .global = 16400 }, .rd = 0 });
         if (got) try code.extern_syms.append(a, try a.dupe(u8, "exit"));
@@ -679,8 +676,8 @@ test "rust.code Mach-O initialized writable globals after GOT preserve literals 
         defer a.free(image);
         const layout = try debugLayout(image);
         const payload = image[layout.text_offset..];
-        try std.testing.expectEqual(20, layout.text_size);
-        try std.testing.expectEqual(0x12345678, std.mem.readInt(u32, payload[20..24], .little));
+        try std.testing.expectEqual(12, layout.text_size);
+        try std.testing.expectEqual(0x12345678, std.mem.readInt(u32, payload[12..16], .little));
         const header = std.mem.bytesToValue(m.mach_header_64, image[0..32]);
         var cmds = try m.LoadCommandIterator.init(&header, image[32..]);
         var found = false;

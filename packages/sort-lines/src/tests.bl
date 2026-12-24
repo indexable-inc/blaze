@@ -1,0 +1,127 @@
+use crate::{Filter, Key, Kind, Order, Ordering, Place, Sorter, key};
+use std::fs::File;
+use std::io::{Seek, Write};
+
+/// A file with this content and no name.
+fn file(text: &[u8]) -> File {
+    let mut file = Sorter { .. }.temporary(0).unwrap();
+    file.write_all(text).unwrap();
+    file.rewind().unwrap();
+    file
+}
+
+/// The order that these options name: letters, and then keys.
+fn order(options: &str) -> Order {
+    let mut words = options.split(' ');
+    let mut general = Ordering::default();
+    for letter in words.next().unwrap().chars() {
+        assert_eq!(general.add(letter), Ok(true));
+    }
+    let keys = words.map(|text| key(text, &general).unwrap()).collect();
+    general.order(move keys, None, true)
+}
+
+fn sorted(sorter: &Sorter, texts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    sorter.sort(texts.iter().map(|text| file(text)).collect(), mut |line: &[u8]| {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+        Ok(())
+    }).unwrap();
+    out
+}
+
+fn by(options: &str, text: &str) -> String {
+    String::from_utf8(sorted(&Sorter { order: order(options), .. }, &[text.as_bytes()])).unwrap()
+}
+
+#[test]
+fn orders_of_a_line() {
+    assert_eq!(by("", "b\nB\n\na b\na"), "\nB\na\na b\nb\n");
+    assert_eq!(by("n", "10\n9\n-1\nx\n1.5\n1.25\n"), "-1\nx\n1.25\n1.5\n9\n10\n");
+    assert_eq!(by("g", "1e3\n5\nx\nnan\n-inf\n0x10\n"), "x\nnan\n-inf\n5\n0x10\n1e3\n");
+    assert_eq!(by("h", "1M\n900K\n2\n-1G\n0M\n"), "-1G\n0M\n2\n900K\n1M\n");
+    assert_eq!(by("M", "feb\nJAN\n dec\nx\n"), "x\nJAN\nfeb\n dec\n");
+    assert_eq!(by("V", "a1.10\na1.9\na1.9.tar.gz\n.b\n"), ".b\na1.9\na1.9.tar.gz\na1.10\n");
+    assert_eq!(by("fr", "a\nB\nc\n"), "c\nB\na\n");
+    assert_eq!(by("d", "-b\na\n"), "a\n-b\n");
+}
+
+#[test]
+fn orders_of_a_part() {
+    assert_eq!(by(" 2,2n", "a 10\nb 9\n"), "b 9\na 10\n");
+    assert_eq!(by(" 1.2,1.2", "ab\nba\n"), "ba\nab\n");
+    assert_eq!(by("n 2 1,1", "b 1\na 1\nc 0\n"), "c 0\na 1\nb 1\n");
+    assert_eq!(by("r 1,1n", "1\n2\n"), "1\n2\n");
+}
+
+#[test]
+fn what_is_no_key_is_refused() {
+    for text in ["", "0", "1.0", "1,0", "x", "1x", "1,2x", "1,", "1.", "1nd", "1nM"] {
+        assert!(key(text, &Ordering::default()).is_err(), "{text}");
+    }
+    assert!(key("99999999999999999999.99999999999999999999", &Ordering::default()).is_ok());
+}
+
+/// Lines from few words, so that many are equal or have equal keys.
+fn lines(count: usize, seed: u64) -> Vec<Vec<u8>> {
+    let words = [&b"a"[..], b"B", b"b", b"-3", b"12", b"7.5", b" ", b"\t", b"x9", b"x10", b"2K", b"\0", b"\xff", b"mar"];
+    let mut rng = rng::SplitMix64::new(seed);
+    (0..count).map(|_| {
+        (0..rng.next_u64() % 5).flat_map(|_| words[(rng.next_u64() % words.len() as u64) as usize].to_vec()).collect()
+    }).collect()
+}
+
+#[test]
+fn every_way_through_gives_what_comparing_two_lines_gives() {
+    let orders = ["", "r", "n", "nr", "g", "h", "M", "V", "f", "di", "b", " 2", " 2,2n 1", "f 1.2,1", " 1,1r 2n"];
+    for (seed, options) in orders.into_iter().enumerate() {
+        let mut lines = lines(9000, seed as u64);
+        // An empty line at the end of a file is none, unless it has an end.
+        lines[3999] = b"a".to_vec();
+        lines[8999] = b"b".to_vec();
+        for (unique, last_resort) in [(false, true), (false, false), (true, false)] {
+            let order = Order { last_resort, ..order(options) };
+            let mut expected = lines.clone();
+            expected.sort_by(|a, b| order.compare(a, b));
+            if unique {
+                expected.dedup_by(|b, a| order.compare(a, b) == .Equal);
+            }
+            let expected: Vec<u8> = expected.into_iter().flat_map(|line| line.into_iter().chain([b'\n'])).collect();
+            let (front, back) = lines.split_at(4000);
+            let texts = [front.join(&b'\n'), back.join(&b'\n')];
+            let texts = [&texts[0][..], &texts[1][..]];
+            // One list, several, files with several lists at the end, and more files than are merged at once.
+            for (threads, memory) in [(1, 1 << 30), (2, 1 << 30), (2, 300_000), (1, 30_000)] {
+                let sorter = Sorter { order: order.clone(), unique, threads, memory, batch: 3, .. };
+                assert!(sorted(&sorter, &texts) == expected, "-{options} {unique} {last_resort} {threads} {memory}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_line_out_of_order_is_found() {
+    let sorter = Sorter { .. };
+    assert_eq!(sorter.check(&b"a\nb\nb\n"[..]).unwrap(), None);
+    let found = sorter.check(&b"a\nc\nb"[..]).unwrap().unwrap();
+    assert_eq!((found.number, &found.line[..]), (3, &b"b"[..]));
+    let strict = Sorter { unique: true, .. };
+    assert_eq!(strict.check(&b"a\nb\nb\n"[..]).unwrap().unwrap().number, 3);
+}
+
+#[test]
+fn a_key_is_the_part_of_the_line_between_its_places() {
+    let part = |from, to, separator| {
+        let line = &b"  ab cd:ef"[..];
+        String::from_utf8(Key { from, to, ..Key::line() }.part(line, separator).to_vec()).unwrap()
+    };
+    let at = |fields, chars, unblanked| Place { fields, chars, unblanked };
+    assert_eq!(part(at(0, 0, false), Some(at(1, 0, false)), None), "  ab");
+    assert_eq!(part(at(0, 0, true), Some(at(1, 0, false)), None), "ab");
+    assert_eq!(part(at(1, 0, false), None, None), " cd:ef");
+    assert_eq!(part(at(1, 1, true), Some(at(1, 2, true)), None), "d");
+    assert_eq!(part(at(1, 0, false), None, Some(b':')), "ef");
+    assert_eq!(part(at(5, 0, false), None, None), "");
+    assert!(Key { kind: Kind::Text, filter: Filter::default(), ..Key::line() }.to.is_none());
+}

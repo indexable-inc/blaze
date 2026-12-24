@@ -20,7 +20,7 @@ pub const What = enum {
 /// `m` owns the list of its functions. All else may belong to someone else, and is replaced instead of changed.
 /// `a` is an arena.
 pub fn run(a: A, m: *Module, what: What) !void {
-    if (!@import("passes.zig").runs(.reach)) return;
+    if (!@import("../passes.zig").runs(.reach)) return;
     const entries = m.entries orelse return;
     std.debug.assert(entries.len != 0);
     var temp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);

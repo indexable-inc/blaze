@@ -41,11 +41,11 @@ use core::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    iter::FusedIterator,
+    iter::{FusedIterator, Walk},
     marker::PhantomData,
     mem::{self, DropGuard, ManuallyDrop, MaybeUninit},
     ops::{Bound, Index, RangeBounds},
-    ptr::NonNull,
+    ptr::{self, NonNull},
     slice,
 };
 
@@ -331,11 +331,11 @@ impl<K, V> Leaf<K, V> {
         let count = n - from;
         let dst_n = dst.len();
         debug_assert!(dst_n + count <= CAPACITY);
-        if let (Some(sk), Some(dk)) = (self.keys.get_mut(from..n), dst.keys.get_mut(dst_n..dst_n + count)) {
-            sk.swap_with_slice(dk);
+        if let (Some(sk), Some(dk)) = (self.keys.get(from..n), dst.keys.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sk, dk);
         }
-        if let (Some(sv), Some(dv)) = (self.vals.get_mut(from..n), dst.vals.get_mut(dst_n..dst_n + count)) {
-            sv.swap_with_slice(dv);
+        if let (Some(sv), Some(dv)) = (self.vals.get(from..n), dst.vals.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sv, dv);
         }
         self.set_len(from);
         dst.set_len(dst_n + count);
@@ -348,11 +348,11 @@ impl<K, V> Leaf<K, V> {
         debug_assert!(count <= n);
         let dst_n = dst.len();
         debug_assert!(dst_n + count <= CAPACITY);
-        if let (Some(sk), Some(dk)) = (self.keys.get_mut(..count), dst.keys.get_mut(dst_n..dst_n + count)) {
-            sk.swap_with_slice(dk);
+        if let (Some(sk), Some(dk)) = (self.keys.get(..count), dst.keys.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sk, dk);
         }
-        if let (Some(sv), Some(dv)) = (self.vals.get_mut(..count), dst.vals.get_mut(dst_n..dst_n + count)) {
-            sv.swap_with_slice(dv);
+        if let (Some(sv), Some(dv)) = (self.vals.get(..count), dst.vals.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sv, dv);
         }
         self.set_len(0);
         dst.set_len(dst_n + count);
@@ -371,20 +371,38 @@ impl<K, V> Leaf<K, V> {
 /// held is forgotten: it is the free one.
 #[inline]
 fn push_front<T>(slots: &mut [MaybeUninit<T>], value: T) {
-    let mut carried = MaybeUninit::new(value);
-    for slot in slots {
-        carried = mem::replace(slot, carried);
-    }
+    assert!(!slots.is_empty());
+    let count = slots.len() - 1;
+    shift(slots, 0, 1, count);
+    OutRef::from_uninit(&mut slots[0]).write(value);
 }
 
 /// Takes the first of `slots` and moves each of the others one slot back. The last is free after it.
 #[inline]
 fn pop_front<T>(slots: &mut [MaybeUninit<T>]) -> MaybeUninit<T> {
-    let mut carried = MaybeUninit::uninit();
-    for slot in slots.iter_mut().rev() {
-        carried = mem::replace(slot, carried);
-    }
-    carried
+    let Some((first, others)) = slots.split_first_mut() else { return MaybeUninit::uninit() };
+    let value = mem::replace(first, MaybeUninit::uninit());
+    let count = others.len();
+    shift(slots, 1, 0, count);
+    value
+}
+
+/// Copies `count` slots, those at `from` and after it, to `to` and after it. The two runs may share slots.
+#[inline]
+fn shift<T>(slots: &mut [MaybeUninit<T>], from: usize, to: usize, count: usize) {
+    assert!(count <= slots.len() && from <= slots.len() - count && to <= slots.len() - count);
+    let base = slots.as_mut_ptr();
+    // SAFETY: both runs are in `slots`. A slot says nothing about what is in it, so a second copy of one is a
+    // slot like any other: who takes a value out promises that it is there, and once.
+    unsafe { ptr::copy(base.add(from), base.add(to), count) };
+}
+
+/// Copies the slots `from` to `to`, which has as many.
+#[inline]
+fn copy_slots<T>(from: &[MaybeUninit<T>], to: &mut [MaybeUninit<T>]) {
+    assert!(from.len() == to.len());
+    // SAFETY: as many slots at both ends, and `to` is borrowed alone, so they lie apart. For the copies, see `shift`.
+    unsafe { ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr(), from.len()) };
 }
 
 impl<K, V> Internal<K, V> {
@@ -2422,26 +2440,28 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
+}
 
-    /// A leaf at a time: what `for_each`, `sum` and the like go through.
-    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, mut each: F) -> B {
-        let (mut made, mut left) = (init, self.left);
-        let Some(mut span) = self.span else { return made };
+/// A leaf at a time.
+impl<'a, K, V> Walk for Iter<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a V) {
+        let Some(mut span) = self.span else { return };
+        let mut left = self.left;
         while left > 0 {
             let Gap { leaf, idx } = span.front;
             let leaf = span.leaf_ref(leaf).leaf();
             let end = leaf.len().min(idx + left);
             for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
-                made = each(made, here);
+                yield here;
             }
             left -= end - idx;
             span.front.idx = end;
-            if left > 0 && let Some(above) = span.climb() {
-                made = each(made, above);
+            if left > 0 {
+                let Some(above) = span.climb() else { return };
+                yield above;
                 left -= 1;
             }
         }
-        made
     }
 }
 
@@ -2480,6 +2500,31 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
 }
 
+/// A leaf at a time.
+impl<'a, K, V> Walk for IterMut<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a mut V) {
+        let Some(mut span) = self.span else { return };
+        let mut left = self.left;
+        while left > 0 {
+            let Gap { leaf, idx } = span.front;
+            // SAFETY: `leaf` is a live leaf of the tree mutably borrowed for `'a`; raw field reads
+            // never alias `vals`.
+            let end = unsafe { leaf.raw_len() }.min(idx + left);
+            for at in idx..end {
+                // SAFETY: `at < len`, and the walk passes each entry once, so it is lent uniquely.
+                yield unsafe { (leaf.raw_key_ref(at), leaf.raw_val_mut(at)) };
+            }
+            left -= end - idx;
+            span.front.idx = end;
+            if left > 0 {
+                let Some(above) = span.next() else { return };
+                yield above;
+                left -= 1;
+            }
+        }
+    }
+}
+
 impl<K, V> DoubleEndedIterator for IterMut<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
@@ -2510,6 +2555,14 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
     fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
 }
 
+impl<'a, K, V> Walk for Keys<'a, K, V> {
+    gen fn run(self) -> &'a K {
+        for (k, _) in self.inner {
+            yield k;
+        }
+    }
+}
+
 impl<K, V> DoubleEndedIterator for Keys<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(k, _)| k) }
 }
@@ -2537,6 +2590,14 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
     fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
 }
 
+impl<'a, K, V> Walk for Values<'a, K, V> {
+    gen fn run(self) -> &'a V {
+        for (_, v) in self.inner {
+            yield v;
+        }
+    }
+}
+
 impl<K, V> DoubleEndedIterator for Values<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(_, v)| v) }
 }
@@ -2556,6 +2617,14 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 
     fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(_, v)| v) }
     fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+}
+
+impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
+    gen fn run(self) -> &'a mut V {
+        for (_, v) in self.inner {
+            yield v;
+        }
+    }
 }
 
 impl<K, V> DoubleEndedIterator for ValuesMut<'_, K, V> {
@@ -2587,6 +2656,28 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next() }
+}
+
+/// A leaf at a time.
+impl<'a, K, V> Walk for Range<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a V) {
+        let Some(mut span) = self.span else { return };
+        loop {
+            let Gap { leaf, idx } = span.front;
+            let last = leaf == span.back.leaf;
+            let leaf = span.leaf_ref(leaf).leaf();
+            let end = if last { span.back.idx } else { leaf.len() };
+            for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
+                yield here;
+            }
+            if last {
+                return;
+            }
+            span.front.idx = end;
+            let Some(above) = span.climb() else { return };
+            yield above;
+        }
+    }
 }
 
 impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
@@ -2819,7 +2910,7 @@ impl<T, A: Allocator> BTreeSet<T, A> {
     }
 
     pub fn iter(&self) -> SetIter<'_, T> {
-        SetIter { inner: self.map.keys() }
+        self.map.keys()
     }
 
     pub fn first(&self) -> Option<&T> {
@@ -3011,40 +3102,7 @@ impl<T, A: Allocator> IntoIterator for BTreeSet<T, A> {
 }
 
 /// A set's values in order, borrowed; from either end.
-pub struct SetIter<'a, T> {
-    inner: Keys<'a, T, ()>,
-}
-
-impl<T> Clone for SetIter<'_, T> {
-    fn clone(&self) -> Self {
-        SetIter { inner: self.inner.clone() }
-    }
-}
-
-impl<'a, T: 'a> Iterator for SetIter<'a, T> {
-    type Item = &'a T;
-
-    fn next(&mut self) -> Option<&'a T> {
-        self.inner.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a, T: 'a> DoubleEndedIterator for SetIter<'a, T> {
-    fn next_back(&mut self) -> Option<&'a T> {
-        self.inner.next_back()
-    }
-}
-
-impl<'a, T: 'a> ExactSizeIterator for SetIter<'a, T> {}
-
-// SAFETY: it forwards `Keys`'s exact `size_hint`.
-unsafe impl<T> core::iter::TrustedLen for SetIter<'_, T> {}
-
-impl<'a, T: 'a> FusedIterator for SetIter<'a, T> {}
+pub type SetIter<'a, T> = Keys<'a, T, ()>;
 
 /// A set's values in a range, in order; from either end.
 pub struct SetRange<'a, T> {
@@ -3057,7 +3115,7 @@ impl<T> Clone for SetRange<'_, T> {
     }
 }
 
-impl<'a, T: 'a> Iterator for SetRange<'a, T> {
+impl<'a, T> Iterator for SetRange<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<&'a T> {
@@ -3065,13 +3123,21 @@ impl<'a, T: 'a> Iterator for SetRange<'a, T> {
     }
 }
 
-impl<'a, T: 'a> DoubleEndedIterator for SetRange<'a, T> {
+impl<'a, T> Walk for SetRange<'a, T> {
+    gen fn run(self) -> &'a T {
+        for (k, ()) in self.inner {
+            yield k;
+        }
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for SetRange<'a, T> {
     fn next_back(&mut self) -> Option<&'a T> {
         self.inner.next_back().map(|(k, ())| k)
     }
 }
 
-impl<'a, T: 'a> FusedIterator for SetRange<'a, T> {}
+impl<'a, T> FusedIterator for SetRange<'a, T> {}
 
 /// A set's values in order, owned; from either end.
 pub struct SetIntoIter<T, A: Allocator> {

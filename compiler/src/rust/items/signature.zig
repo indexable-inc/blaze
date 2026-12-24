@@ -21,7 +21,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (try error_set.hole(q, d) == null) return header(q, d, .none);
     var whole = try q.outline(d);
     // An async function gives a future, whose bounds have the errors: see `declared`.
-    if (whole.is_async) return whole;
+    if (whole.suspends()) return whole;
     var sig = q.types.get(whole.sig).sig;
     const tys = try q.a.dupe(ty.Arg, q.types.items(sig.tys));
     defer q.a.free(tys);
@@ -70,6 +70,9 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
             result.implicit = written.hidden(f, active);
             result.measured = f.body != .none and (written.measure(f.ret) != null or for (active) |param| {
                 if (written.tag(param) == .param and written.measure(written.as(.param, param).ty) != null) break true;
+            } else false);
+            result.named = f.body != .none and (written.resultLength(f.ret) != null or for (active) |param| {
+                if (written.tag(param) == .param and written.lengthPath(written.as(.param, param).ty) != null) break true;
             } else false);
             return result;
         },
@@ -162,7 +165,6 @@ fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_s
 }
 
 fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index, from: ?tree.List) Error!query.Signature {
-    if (flags.is_gen) return q.gap(d, "generator signature");
     if (flags.variadic and !variadic.has(q.text(abi))) return q.fail(d, "E0045");
     const params = try q.active(d, list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
@@ -190,15 +192,16 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     c.input = false;
     c.said = null;
     const receiver = if (has_self) try borrowed(q, d, args[0].term()) else null;
+    const named_view = if (q.source(d).tree.lengthPath(ret)) |path| if (q.path(d, path)) |r| r.res == .local else false else false;
     if (from) |sources| {
-        if (@import("generics.zig").leavesOut(q, d, ret)) {
+        if (named_view or @import("generics.zig").leavesOut(q, d, ret)) {
             const borrow = if (receiver) |r| r.output(.{}) else null;
             c.output = try @import("result_regions.zig").select(q, d, params[0..count], args[0..count], sources, first, &c.regions, borrow, said, carried);
             if (c.output == null) return q.fail(d, "E0106");
         } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
     } else c.output = if (receiver) |r| r.output(said) else said.output();
-    const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
-    args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
+    const result_ty = if (named_view) try lower.reference(q, d, c, ret, .none, .not) else if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
+    args[count] = .of(.ty, if (flags.suspends()) try hiddenOutput(q, d, c) else result_ty);
     if (abi != .empty) for (args) |arg| {
         const part = q.types.get(arg.term());
         if (part == .tuple and part.tuple.names != .empty)
@@ -211,14 +214,16 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
         .has_self = has_self,
         .elided = c.output,
         .is_async = flags.is_async,
+        .is_gen = flags.is_gen,
     };
 }
 
-fn asyncOutput(q: anytype, d: Def, c: *Context) Error!ty.Ty {
+/// The future or the walk that a call gives.
+fn hiddenOutput(q: anytype, d: Def, c: *Context) Error!ty.Ty {
     for (q.children(d)) |child| {
         if (q.kind(child) == .opaque_type and q.node(child) == .item_fn) return lower.opaqueType(q, d, c, child);
     }
-    return q.fail(d, "async opaque definition");
+    return q.fail(d, "opaque definition of a function that suspends");
 }
 
 fn constructor(q: anytype, d: Def) Error!query.Signature {
@@ -377,7 +382,7 @@ fn borrowed(q: anytype, d: Def, receiver: ty.Ty) Error!SelfBorrow {
     return borrow;
 }
 
-/// What a function says that it returns, which of an async one is what its future gives.
+/// What a function says that it returns, which of an async one is what its future gives, and of one that yields what each turn gets.
 pub fn declared(q: anytype, d: Def) Error!ty.Ty {
     const t = try outlined(q, d);
     return if (try error_set.hole(q, d) == null) t else error_set.filled(q.types, t, try q.errorSet(d));

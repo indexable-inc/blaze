@@ -22,6 +22,10 @@ pub const Op = enum(u8) {
     folded, // scheduled at its sole consumer
     cmp_branch,
     cmp_select,
+    cmp_value, // joined comparisons whose truth value is the result
+    cmp_flags, // no result but the flags, which every reader still finds
+    flag_branch, // asks the flags that an earlier row left
+    flag_select,
     ldr_index,
     str_index,
     add,
@@ -33,14 +37,17 @@ pub const Op = enum(u8) {
     extr,
     fp,
     neon,
+    adds_flags, // a sum or a difference, whose carry stays in the flags for every reader
+    subs_flags,
     adds_adc,
     subs_sbc,
 };
 
 pub const Shift = packed struct(u8) {
     amount: u6 = 0,
-    right: bool = false,
-    _: u1 = 0,
+    how: Kind = .lsl,
+
+    pub const Kind = enum(u2) { lsl, lsr, asr, ror };
 };
 
 pub const Float = packed struct(u8) {
@@ -52,12 +59,14 @@ pub const Float = packed struct(u8) {
 
 // v16..v31 are promoted stack slots. Zero asks the emitter for a
 // temporary, with a load or store if the operand is in memory.
-pub const Vector = packed struct(u48) {
+pub const Vector = packed struct(u56) {
     op: ssa.VectorOp,
     lhs: u5 = 0,
     rhs: u5 = 0,
     dst: u5 = 0,
-    _: u1 = 0,
+    /// Of an operation with three inputs.
+    third: u5 = 0,
+    _: u4 = 0,
     lhs_off: u12 = 0,
     rhs_off: u12 = 0,
 };

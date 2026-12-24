@@ -98,7 +98,10 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
         if (@hasField(T, "site")) p.site = ssa.NONE;
         p.word_idx = try get(r);
         if (p.word_idx > words or words - p.word_idx < width) return error.Corrupt;
-        if (comptime T == types.GlobalPatch) p.target = try readTarget(@TypeOf(p.target), r) else {
+        if (comptime T == types.GlobalPatch) {
+            p.target = try readTarget(@TypeOf(p.target), r);
+            if (words - p.word_idx < p.words()) return error.Corrupt;
+        } else {
             @field(p, field) = try get(r);
             if (@field(p, field) >= limit) return error.Corrupt;
         }
@@ -274,8 +277,8 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
     const names = try a.alloc([]u8, symbols);
     for (names) |*name| name.* = try readSlice(u8, a, r);
     const count = if (single) out.words.len else out.compiled.code_words;
-    const globals = try readPatches(types.GlobalPatch, a, r, count, unlimited, "target", 4);
-    const externs = try readPatches(types.ExternPatch, a, r, count, symbols, "sym_id", 4);
+    const globals = try readPatches(types.GlobalPatch, a, r, count, unlimited, "target", 2);
+    const externs = try readPatches(types.ExternPatch, a, r, count, symbols, "sym_id", 2);
     if (single) {
         out.extern_syms = names;
         out.global_patches = globals;

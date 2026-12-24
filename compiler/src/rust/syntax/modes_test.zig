@@ -450,3 +450,27 @@ test "rust.syntax old declarations offer token edits that parse as types" {
     try equal(4, items.len);
     try equal(5, converted.tree.as(.item_enum, items[3]).variants.len);
 }
+
+test "rust.syntax a function says what it yields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const f = try Fixture.init(arena.allocator());
+    for ([_]Edition{ .blaze, .blaze2027 }) |edition| {
+        const plain = try f.read(edition, .file, "fn live(self_: &[i32]) yields &i32 where i32: Sized { yield &self_[0]; }", null);
+        try expect(plain.item().flags.yields and plain.item().flags.is_gen and plain.item().ret != .none);
+        // A shared receiver is written `self` in Blaze 2027.
+        _ = try f.read(edition, .file, if (edition == .blaze2027)
+            "trait T { fn all(self) yields i32; } impl T for i32 { fn all(self) yields i32 { yield *self; } }"
+        else
+            "trait T { fn all(&self) yields i32; } impl T for i32 { fn all(&self) yields i32 { yield *self; } }", null);
+        // It is a word only after the parameters of a function, so a program can go on using the name.
+        const named = try f.read(edition, .file, "fn yields(yields: yields) -> yields { yields }", null);
+        try expect(!named.item().flags.yields);
+        // Each refusal says what to write.
+        _ = try f.read(edition, .file, "async fn f() yields i32 {}", "remove async before fn");
+        _ = try f.read(edition, .file, "const fn f() yields i32 {}", "remove const before fn");
+        _ = try f.read(edition, .file, "fn f() yields i32 -> i32 {}", "remove the result");
+    }
+    _ = try f.read(.rust2024, .file, "fn f() yields i32 {}", "write `gen fn f() -> T`, or move the package to Blaze 2027");
+    _ = try f.read(.rust2024, .file, "gen fn f() -> i32 {}", null);
+}

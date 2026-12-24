@@ -84,7 +84,7 @@ pub fn count_match(a: &[u8], b: &[u8]) -> usize {
 #[cold]
 #[inline(never)]
 pub fn reserve_for_decode<A: Allocator>(
-    cur: &mut ByteCursor<'_, A>,
+    mut cur: ByteCursor<'_, A>,
     block_start: usize,
     needed_end: usize,
     block_limit: usize,

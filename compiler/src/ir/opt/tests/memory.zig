@@ -231,7 +231,7 @@ test "mem2reg merges independent fields and invalidates both sides of a straddli
         try b.ret(try b.sub(first, second));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("../sroa.zig").runSroa(a, &f);
+        _ = try @import("../mem2reg.zig").alone(a, &f);
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(promoted, std.mem.countScalar(Op, ops, .phi));
@@ -557,7 +557,8 @@ test "MemorySSA follows a common unaligned definition through a diamond and keep
         try b.ret(try b.load32(slot, 6));
         var f = try b.finish();
         defer f.deinit(a);
-        try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
+        // Not `slot_words.zig`, which takes the word that stays here.
+        try std.testing.expect(try @import("../sroa.zig").forwardSlots(a, &f, a, null));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         for ([_]Op{ .store32, .store8, .load32 }) |op| {

@@ -18,10 +18,19 @@ pub fn flags(triple: S, side: Side) ![]const S {
 
 pub const Profile = enum {
     dev,
+    /// A program built for speed or size. It stops where arithmetic does not fit, for that is what the program means.
+    /// What its writer asserts beside it for a test is gone.
+    optimized,
+    /// The standard library.
     release,
 
     pub fn has(self: Profile, flag: S) bool {
-        return self == .dev or @import("profile.zig").Checks.none.has(flag);
+        const Checks = @import("profile.zig").Checks;
+        return switch (self) {
+            .dev => true,
+            .optimized => Checks.arithmetic.has(flag),
+            .release => Checks.none.has(flag),
+        };
     }
 };
 
@@ -353,5 +362,13 @@ test "rust.package every unit cfg round trips through target selection" {
             const expr = try std.fmt.bufPrint(&buf, "cfg({s})", .{flag});
             try std.testing.expect(try matches(expr, platform.triple, .target));
         }
+    }
+}
+
+test "rust.package a program built for speed stops at an overflow and drops what a test asserts" {
+    const t = std.testing;
+    for ([_]Profile{ .dev, .optimized, .release }, [_][3]bool{ .{ true, true, true }, .{ true, false, false }, .{ false, false, false } }) |p, want| {
+        for ([_]S{ "overflow_checks", "debug_assertions", "ub_checks" }, want) |flag, on| try t.expectEqual(on, p.has(flag));
+        try t.expect(p.has("unix"));
     }
 }

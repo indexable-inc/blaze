@@ -549,6 +549,84 @@ fn ten(alloc: &Counting) -> Vec<Token, &Counting> {
     v
 }
 
+/// Against a loop that copies one value at a time: every length up to one past a DEFLATE match, from near and far.
+#[test]
+fn copy_back_repeats_like_a_byte_loop() {
+    let far = [100, 257, 258, 259, 300];
+    for distance in (1..=66).chain(far) {
+        for length in (0..=70).chain(250..=259) {
+            for (at, room) in [(distance, length), (distance + 7, length + 9)] {
+                let mut ours: StdVec<u8> = (0..at + room).map(|i| (i * 37 % 251) as u8).collect();
+                let mut model = ours.clone();
+                for i in at..at + length {
+                    model[i] = model[i - distance];
+                }
+                assert!(crate::copy_back(&mut ours, at, distance, length));
+                assert!(ours == model, "distance {distance}, length {length}, at {at}");
+
+                let alloc = Counting::new();
+                let mut vec = Vec::with_capacity_in(at + length, &alloc);
+                vec.extend_from_slice(&model[..at]);
+                assert!(vec.extend_back(distance, length) && vec[..] == model[..at + length]);
+                // With room behind the copy more is written there, and none of it counts.
+                let mut vec = Vec::with_capacity_in(at + length + 40, &alloc);
+                vec.extend_from_slice(&model[..at]);
+                assert!(vec.extend_back(distance, length) && vec[..] == model[..at + length]);
+            }
+        }
+    }
+    let mut held = [1u8, 2, 3, 4];
+    for (at, distance, length) in [(2, 0, 1), (2, 3, 1), (5, 1, 0), (2, 1, 3), (0, 1, 1), (2, usize::MAX, 1), (2, 1, usize::MAX)] {
+        assert!(!crate::copy_back(&mut held, at, distance, length), "at {at}, distance {distance}, length {length}");
+    }
+    assert_eq!(held, [1, 2, 3, 4]);
+}
+
+/// A short append may write 32 bytes where it was asked for fewer.
+#[test]
+fn short_appends_keep_what_was_there_and_take_nothing_else() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    let mut bytes = [b'#'; 60];
+    for (byte, at) in bytes[10..50].iter_mut().zip(b'0'..) {
+        *byte = at;
+    }
+    for len in 0..=40 {
+        for room in [len, len + 1, 31, 32, 33, 64] {
+            let Ok(mut v) = Vec::try_with_capacity_in(3 + room.max(len), &alloc) else { panic!("room") };
+            v.extend_from_slice(b"abc");
+            v.extend_from_slice(&bytes[10..10 + len]);
+            assert_eq!(&v[..3], b"abc");
+            assert_eq!(&v[3..], &bytes[10..10 + len]);
+            v.extend_from_slice(b"d");
+            assert_eq!(v.len(), len + 4);
+            assert!(v[3..3 + len] == bytes[10..10 + len] && v[3 + len] == b'd');
+        }
+    }
+    let words: [u32; 12] = [7, 6, 5, 4, 3, 2, 1, 0, u32::MAX, 9, 8, 7];
+    for len in 0..=words.len() {
+        let mut v = Vec::new_in(&alloc);
+        for _ in 0..5 {
+            v.extend_from_slice(&words[..len]);
+        }
+        assert!(v.len() == 5 * len && (0..5).all(|k| v[k * len..][..len] == words[..len]));
+    }
+    alloc.check()
+}
+
+#[test]
+fn vec_zeroed_holds_zeros() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    for len in [0, 1, 4096, 100_000] {
+        let v = Vec::<u8, _>::try_zeroed_in(len, &alloc).expect("room");
+        assert!(v.len() == len && v.iter().all(|&byte| byte == 0));
+    }
+    let Err(crate::AllocFailure::CapacityOverflow { additional, .. }) = Vec::<u8, _>::try_zeroed_in(usize::MAX, &alloc) else {
+        panic!("more than the address space");
+    };
+    assert_eq!(additional, usize::MAX);
+    alloc.check()
+}
+
 #[test]
 fn vec_frees_everything_when_extend_panics() -> Result<(), Broke> {
     tokens::fresh();
@@ -1272,7 +1350,9 @@ fn arc_clone_case(tape: &Tape) -> Result<(), Broke> {
             if Arc::strong_count(&first) != expected {
                 // The planted clone counted nothing: forget the extra owners, so the run does
                 // not free the block under them.
-                owners.into_iter().for_each(core::mem::forget);
+                for owner in owners {
+                    core::mem::forget(owner);
+                }
                 core::mem::forget(first);
                 return Err(Broke::Oracle(format!("the strong count missed a clone: {expected} owners")));
             }
@@ -2854,10 +2934,14 @@ fn btree_owned_keys_case(tape: &Tape) -> Result<(), Broke> {
         for _ in 0..tape.index(40, "from each end") {
             let _ends = (some.next(), some.next_back(), others.next(), others.next_back());
         }
-        let (mut folded, mut want) = (StdVec::new(), StdVec::new());
-        some.for_each(|(k, v)| folded.push((**k, *v)));
-        others.for_each(|(k, v)| want.push((*k, *v)));
-        same("the middle, folded", folded.into_iter(), want.into_iter())?;
+        let (mut walked, mut want) = (StdVec::new(), StdVec::new());
+        for (k, v) in some {
+            walked.push((**k, *v));
+        }
+        for (k, v) in others {
+            want.push((*k, *v));
+        }
+        same("the middle, walked", walked.into_iter(), want.into_iter())?;
         // Half of what is left goes to the caller, from both ends, and the other half with the iterator.
         let half = ours.len() / 2;
         let mut rest = ours.into_iter();

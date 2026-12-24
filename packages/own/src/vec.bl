@@ -5,7 +5,7 @@
 //! allocator is left to write.
 
 use core::{
-    alloc::Allocator,
+    alloc::{Allocator, Layout},
     any::type_name,
     borrow::{Borrow, BorrowMut},
     cmp::Ordering,
@@ -28,6 +28,17 @@ use crate::{
     raw::RawBuf,
     spec::{CloneSlice, Find},
 };
+
+/// Copies `count` values to `dst`, where `room` have room. The room behind them holds no value
+/// afterwards, even if it did before, so a short copy may be one wide one: 32 bytes with zeros
+/// behind the values.
+///
+/// # Safety
+///
+/// As [`ptr::copy_nonoverlapping`], with all `room` slots at `dst` valid for writes and apart
+/// from the source, and `count <= room`.
+#[rustc_intrinsic]
+const unsafe fn copy_into_room<T>(src: *const T, dst: *mut T, count: usize, room: usize);
 
 /// A growable array of `T` in `A`: one block; index and push O(1), a push past capacity copies every value once into a block twice the size.
 ///
@@ -247,9 +258,88 @@ impl<T, A: Allocator> Vec<T, A> {
         // SAFETY: slots `len..capacity` are in the buffer; `MaybeUninit` needs no value there.
         unsafe { slice::from_raw_parts_mut(self.buf.ptr().add(self.len).cast(), spare) }
     }
+
+    /// Appends `length` values, those that start `distance` before the end, as [`crate::copy_back()`] does. False, with
+    /// the vector as it was, when `distance` is 0 or more than the length, or the values do not fit the capacity.
+    #[inline]
+    pub fn extend_back(&mut self, distance: usize, length: usize) -> bool
+    where
+        T: Copy,
+    {
+        let at = self.len;
+        // Most copies are short, and what lies behind the length is nobody's: one block does for every length up to its
+        // own. Longer values would cost more than that saves, so this is for bytes.
+        if const { size_of::<T>() == 1 } && (1..=at).contains(&distance) && length <= distance {
+            let room = self.buf.capacity() - at;
+            // SAFETY: the source is `distance <= at` before the end, and there is room for the block behind the end.
+            if length <= 16 && room >= 16 {
+                unsafe { self.copy_block::<16>(distance) };
+                self.len = at + length;
+                return true;
+            }
+            // SAFETY: as above.
+            if length <= 32 && room >= 32 {
+                unsafe { self.copy_block::<32>(distance) };
+                self.len = at + length;
+                return true;
+            }
+        }
+        // SAFETY: the slots are the buffer's, and `copy_back` writes only those from `at` on, with values from before.
+        let slots = unsafe { slice::from_raw_parts_mut(self.buf.ptr().cast::<MaybeUninit<T>>(), self.buf.capacity()) };
+        if !crate::copy_back(slots, at, distance, length) {
+            return false;
+        }
+        self.len = at + length;
+        true
+    }
+
+    /// Copies the `N` slots that start `distance` before the end to the end. They are read before they are written, so the
+    /// two may overlap, and they may have no value yet.
+    ///
+    /// # Safety
+    ///
+    /// `distance <= len()`, and `capacity() - len() >= N`.
+    #[inline]
+    unsafe fn copy_block<const N: usize>(&mut self, distance: usize) {
+        let end = self.buf.ptr().wrapping_add(self.len).cast::<[MaybeUninit<T>; N]>();
+        // SAFETY: both blocks are in the buffer, as the caller says, and `MaybeUninit` needs no value there.
+        unsafe { end.write(end.cast::<T>().sub(distance).cast::<[MaybeUninit<T>; N]>().read()) };
+    }
+
+    /// Appends the first `length` of `values`. False, with the vector as it was, when there are not as many, or no room
+    /// for all of `values`: they are copied together, whatever `length` is.
+    #[inline]
+    pub fn extend_from_block<const N: usize>(&mut self, values: &[T; N], length: usize) -> bool
+    where
+        T: Copy,
+    {
+        let Some(room) = self.spare_capacity_mut().first_chunk_mut::<N>() else {
+            return false;
+        };
+        if length > N {
+            return false;
+        }
+        room.write_copy_of_slice(values);
+        self.len += length;
+        true
+    }
 }
 
 impl<A: Allocator> Vec<u8, A> {
+    /// `len` zeros. The allocator makes them, and memory fresh from the system is zero already.
+    pub fn try_zeroed_in(len: usize, alloc: A) -> Result<Vec<u8, A>, AllocFailure> {
+        if len == 0 {
+            return Ok(Vec::new_in(alloc));
+        }
+        let what = type_name::<u8>();
+        let Ok(layout) = Layout::array::<u8>(len) else {
+            return Err(AllocFailure::CapacityOverflow { what, len: 0, additional: len });
+        };
+        let block = alloc.allocate_zeroed(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
+        // SAFETY: the block is `layout`'s, from this allocator, and holds `len` zeros.
+        Ok(unsafe { Vec::from_raw_parts_in(block.cast(), len, len, alloc) })
+    }
+
     /// Open a zero-pre-zeroing [`crate::ByteCursor`] appending into this vector's spare capacity.
     #[inline]
     pub fn byte_cursor(&mut self) -> crate::ByteCursor<'_, A> {
@@ -450,6 +540,17 @@ impl<T, A: Allocator> Vec<T, A> {
     {
         debug_assert!(self.buf.capacity() - self.len >= values.len());
         let base = self.buf.ptr();
+        if <T as CloneSlice>::trivial() {
+            let room = self.buf.capacity() - self.len;
+            // SAFETY: a clone is a copy of the bytes (`trivial`). All of the buffer past the length is
+            // room, for `values` too, which was reserved. No value is there, and `values` (a shared
+            // borrow) is not in the buffer. The new length is at most the capacity.
+            unsafe {
+                copy_into_room(values.as_ptr(), base.add(self.len), values.len(), room);
+                self.len = self.len.unchecked_add(values.len());
+            }
+            return;
+        }
         // SAFETY: room was reserved for every value past the length, in the vector's buffer,
         // which `values` (a shared borrow) is not.
         unsafe { <T as CloneSlice>::clone_to(values, base, &mut self.len) };
@@ -544,6 +645,14 @@ impl<T, A: Allocator> Vec<T, A> {
         }
         let more = new_len - self.len;
         self.reserve(more);
+        if !core::mem::needs_drop::<T>() {
+            // Nothing to end if a clone panics, so the length can wait.
+            for slot in self.spare_capacity_mut().iter_mut().take(more) {
+                slot.write(value.clone());
+            }
+            self.len = new_len;
+            return;
+        }
         for _ in 1..more {
             let clone = value.clone();
             // SAFETY: room was reserved for `more` values, and slot `len` holds none.
@@ -1051,12 +1160,12 @@ impl<T, I: Iterator<Item = T> + TrustedLen, A: Allocator> SpecExtend<T, I> for V
         // The length is set as the guard drops, a panic in the iterator among the ways, so every
         // value written is owned.
         let mut at = DropGuard::new((&mut self.len, start), |(len, written): (&mut usize, usize)| *len = written);
-        iter.for_each(|value| {
+        for value in iter {
             // SAFETY: `TrustedLen` gives exactly `additional` values, and room for that many was
             // reserved past `start`; slot `at.1` is one of them and empty.
             unsafe { base.add(at.1).write(value) };
             at.1 += 1;
-        });
+        }
     }
 }
 

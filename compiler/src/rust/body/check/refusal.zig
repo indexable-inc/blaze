@@ -142,8 +142,8 @@ const fold = @import("../../types/fold.zig");
 pub fn undecided(c: anytype) !?struct { h.Expr, Refusal } {
     var first: ?struct { h.Expr, Refusal } = null;
     for (c.waits.slots.items) |slot| {
-        if (slot.state == .done) continue;
         const g = slot.goal;
+        if (slot.state == .done or g.idle) continue;
         const code: Code = switch (c.ts.get(g.pred)) {
             .is_trait => |p| if (slot.settled) .endless_goal else if (p.trait == c.q.lang(.sized)) .type_annotations_needed else if (chosenBySelf(c, g.at, p)) .undecided_self else .undecided_bound,
             .each_field, .const_holds => .undecided_bound,
@@ -163,7 +163,7 @@ fn resultFirst(c: anytype, e: h.Expr) ?T {
         .method, .unary, .binary, .index => {},
         else => return null,
     }
-    for (c.waits.slots.items) |slot| if (slot.state != .done and slot.goal.at == e and c.ts.tag(slot.goal.pred) == .is_projection) return slot.goal.pred;
+    for (c.waits.slots.items) |slot| if (slot.state != .done and !slot.goal.idle and slot.goal.at == e and c.ts.tag(slot.goal.pred) == .is_projection) return slot.goal.pred;
     return null;
 }
 

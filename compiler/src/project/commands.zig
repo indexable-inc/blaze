@@ -174,7 +174,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+const How = struct { script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev };
 
 fn matchesTarget(bin: ?S, name: S) bool {
     return std.mem.eql(u8, bin orelse return true, name);
@@ -355,7 +355,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     if (how.until == null) cache.configure_registry = project.configureRegistry;
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features };
+    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features, .profile = how.profile };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -933,6 +933,7 @@ const Optimization = struct {
     inventory: ?*Inventory = null,
     goal: native.Goal,
     explanation: ?*native.Explanation = null,
+    freeze: ?S = null,
     counts: ?S = null,
     project_samples: bool = false,
     opportunistic: bool = false,
@@ -972,6 +973,8 @@ pub const BuildOptions = struct {
     script_inputs: ?*ScriptInputs = null,
     explain: ?S = null,
     explain_only: ?S = null,
+    /// Also writes what the optimizer gets, for `lab_main.zig`.
+    freeze: ?S = null,
     sample_run: bool = false,
     goal: native.Goal = .build,
     /// Passes of the optimizer that the build goes without.
@@ -1008,7 +1011,7 @@ pub const BuildOptions = struct {
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--without", @"--bin", @"--module", @"-o" };
+        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--freeze", @"--without", @"--bin", @"--module", @"-o" };
         while (words.next()) |arg| {
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
@@ -1036,6 +1039,7 @@ pub const BuildOptions = struct {
                     if (slot.* != null or word.len == 0 or word[0] == '-') return null;
                     slot.* = word;
                 },
+                .@"--freeze" => o.freeze = if (o.freeze == null) word else return null,
                 .@"--without" => {
                     if (o.without.count() != 0) return null;
                     o.without = passes.parse(word) orelse return null;
@@ -1047,6 +1051,7 @@ pub const BuildOptions = struct {
         }
         if (o.explain_only != null and o.explain == null) return null;
         if (o.explain != null and o.module != null) return null;
+        if (o.freeze != null and (o.goal != .speed or o.module != null)) return null;
         if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
     }
@@ -1611,7 +1616,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var map: ?ProfileMap = null;
     var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
     var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
-    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else o.inventory, .goal = o.goal };
+    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .freeze = o.freeze, .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else o.inventory, .goal = o.goal };
     if (o.profile) |profile| {
         if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
         switch (profile) {
@@ -1646,7 +1651,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until, .profile = if (o.goal == .build or o.tests) .dev else .optimized }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };
@@ -2007,6 +2012,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
         ex.spans = spans;
     }
+    if (optimization.freeze) |file| try @import("../codegen/frozen.zig").write(io, a, file, &.{ .target = target, .module = input, .entry = product.entry, .symbols = symbols, .libraries = linked.libraries.keys(), .name = if (dest) |d| d.file else root.options.name });
     var image = if (optimization.explanation) |ex|
         try native.buildExplained(a, io, null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, ex)
     else
@@ -3015,6 +3021,77 @@ test "project.world a crate that does no input or output can be tested" {
     const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); println!(\"doubled\"); }", &out.writer);
     try t.expectEqual(1, made.programs.len);
     try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+}
+
+test "project.world loops in a function that must not panic" {
+    // A loop kind, the function with it, its call, what that gives, and else where the panic comes from. The real library
+    // decides this: `for` over a slice goes through functions of it, and an assertion there that holds always must not count.
+    const Loop = struct { S, S, S, union(enum) { gives: S, panics: S } };
+    const loops = [_]Loop{
+        .{ "slice", "(l: &[u32]) -> u32 { let mut n = 0; for x in l { n ^= x; } n }", "(&[1, 6])", .{ .gives = "7" } },
+        .{ "empty", "(l: &[()]) -> u32 { let mut n = 0; for _ in l { n ^= 3; } n }", "(&[(), (), ()])", .{ .gives = "3" } },
+        .{ "given", "<T: Copy + PartialEq>(l: &[T], t: T) -> bool { for &x in l { if x == t { return true; } } false }", "(&[1, 2], 2)", .{ .gives = "true" } },
+        .{ "array", "(l: [u32; 3]) -> u32 { let mut n = 0; for x in l { n ^= x; } n }", "([1, 2, 4])", .{ .gives = "7" } },
+        .{ "vec", "(l: &Vec<u32>) -> u32 { let mut n = 0; for x in l { n ^= x; } n }", "(&vec![1, 6])", .{ .gives = "7" } },
+        .{ "iter", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter() { n ^= x; } n }", "(&[1, 6])", .{ .gives = "7" } },
+        .{ "iter_mut", "(l: &mut [u32]) -> u32 { for x in l.iter_mut() { *x ^= 1; } let mut n = 0; for x in l { n ^= *x; } n }", "(&mut [1, 6, 8])", .{ .gives = "14" } },
+        .{ "rev", "(l: &[u32]) -> u32 { let mut n = 0u32; for x in l.iter().rev() { n = n.wrapping_mul(3) ^ x; } n }", "(&[1, 2])", .{ .gives = "7" } },
+        .{ "copied", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().copied() { n ^= x; } n }", "(&[1, 6])", .{ .gives = "7" } },
+        .{ "map", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().map(|x| x ^ 8) { n ^= x; } n }", "(&[1, 2, 4])", .{ .gives = "15" } },
+        .{ "filter", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().filter(|x| **x > 1) { n ^= x; } n }", "(&[1, 6])", .{ .gives = "6" } },
+        .{ "take", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().take(1) { n ^= x; } n }", "(&[1, 6])", .{ .gives = "1" } },
+        .{ "skip", "(l: &[u32]) -> u32 { let mut n = 0; for x in l.iter().skip(1) { n ^= x; } n }", "(&[1, 6])", .{ .gives = "6" } },
+        .{ "chain", "(l: &[u32], r: &[u32]) -> u32 { let mut n = 0; for x in l.iter().chain(r) { n ^= x; } n }", "(&[1, 2], &[4])", .{ .gives = "7" } },
+        .{ "zip", "(l: &[u32], r: &[u32]) -> u32 { let mut n = 0; for (x, y) in l.iter().zip(r) { n ^= x & y; } n }", "(&[1, 6], &[3, 4])", .{ .gives = "5" } },
+        .{ "chars", "(l: &str) -> u32 { let mut n = 0; for x in l.chars() { n ^= x as u32; } n }", "(\"abc\")", .{ .gives = "96" } },
+        .{ "char_indices", "(l: &str) -> usize { let mut n = 0; for (i, x) in l.char_indices() { n ^= i ^ x as usize; } n }", "(\"abc\")", .{ .gives = "99" } },
+        .{ "bytes", "(l: &str) -> u32 { let mut n = 0; for x in l.bytes() { n ^= x as u32; } n }", "(\"abc\")", .{ .gives = "96" } },
+        .{ "split", "(l: &str) -> usize { let mut n = 0; for x in l.split(|c| c == ',') { n ^= x.len(); } n }", "(\"a,bc\")", .{ .gives = "3" } },
+        .{ "range", "(l: u32) -> u32 { let mut n = 0; for x in 0..l { n ^= x; } n }", "(3)", .{ .gives = "3" } },
+        .{ "range_to", "(l: u32) -> u32 { let mut n = 0; for x in 0..=l { n ^= x; } n }", "(4)", .{ .gives = "4" } },
+        .{ "range_rev", "(l: u32) -> u32 { let mut n = 0; for x in (0..l).rev() { n ^= x; } n }", "(3)", .{ .gives = "3" } },
+        // Without a `for`, by the same length.
+        .{ "any", "(l: &[u32]) -> bool { l.iter().any(|x| *x == 2) }", "(&[1, 2])", .{ .gives = "true" } },
+        .{ "position", "(l: &[u32]) -> Option<usize> { l.iter().position(|x| *x == 2) }", "(&[1, 2])", .{ .gives = "Some(1)" } },
+        .{ "len", "(l: &[u32]) -> usize { l.iter().len() }", "(&[1, 2])", .{ .gives = "2" } },
+        .{ "max", "(l: &[u32]) -> Option<&u32> { l.iter().max() }", "(&[1, 2])", .{ .gives = "Some(&2)" } },
+        // The count can go over, a size of 0 panics, and the search for a character expects its bytes to fit.
+        .{ "enumerate", "(l: &[u32]) -> usize { let mut n = 0; for (i, x) in l.iter().enumerate() { n ^= i ^ *x as usize; } n }", "(&[1, 2])", .{ .panics = "add" } },
+        .{ "chunks", "(l: &[u32]) -> usize { let mut n = 0; for x in l.chunks(2) { n ^= x.len(); } n }", "(&[1, 2])", .{ .panics = "chunks" } },
+        .{ "chunks_exact", "(l: &[u32]) -> usize { let mut n = 0; for x in l.chunks_exact(2) { n ^= x.len(); } n }", "(&[1, 2])", .{ .panics = "chunks_exact" } },
+        .{ "windows", "(l: &[u32]) -> usize { let mut n = 0; for x in l.windows(2) { n ^= x.len(); } n }", "(&[1, 2])", .{ .panics = "windows" } },
+        .{ "step_by", "(l: u32) -> u32 { let mut n = 0; for x in (0..l).step_by(2) { n ^= x; } n }", "(4)", .{ .panics = "step_by" } },
+        .{ "split_char", "(l: &str) -> usize { let mut n = 0; for x in l.split(',') { n ^= x.len(); } n }", "(\"a,bc\")", .{ .panics = "split" } },
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const head = "#![feature(register_tool)] #![register_tool(blaze)]\n";
+    var good: std.ArrayList(u8) = .empty;
+    try good.appendSlice(a, head);
+    for (loops) |loop| {
+        const function = try std.fmt.allocPrint(a, "#[blaze::limit(panic, alloc, block)] fn {s}{s}\n", .{ loop[0], loop[1] });
+        switch (loop[3]) {
+            .gives => |value| try good.print(a, "{s}#[test] fn t_{s}() {{ assert_eq!({s}{s}, {s}); }}\n", .{ function, loop[0], loop[0], loop[2], value }),
+            // One refusal hides the next, so each has a build.
+            .panics => |from| {
+                var said = Io.Writer.Allocating.init(a);
+                errdefer std.debug.print("{s}: {s}\n", .{ loop[0], said.written() });
+                try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.fmt.allocPrint(a, "{s}{s}#[test] fn t() {{ {s}{s}; }}\n", .{ head, function, loop[0], loop[2] }) });
+                const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &said.writer);
+                try t.expect(made.status != 0);
+                try t.expect(std.mem.find(u8, said.written(), try std.fmt.allocPrint(a, "Forbidden effect panic in {s} -> {s}", .{ loop[0], from })) != null);
+            },
+        }
+    }
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}\n", .{out.written()});
+    const made = try trial.build(good.items, &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 
 /// A package whose tests are built and run here, with the library open for all its builds.

@@ -196,8 +196,19 @@ pub fn join(a: Allocator, f: *Function, scratch: Allocator) !bool {
             const low = if (aux[i] > aux[j]) j else i;
             const high = i + j - low;
             if (@as(u64, aux[low]) + 8 != aux[high]) continue;
-            const v = halfOf(f, rhs[low], .vword0) orelse continue;
-            if (v != halfOf(f, rhs[high], .vword1) orelse continue) continue;
+            const v = whole: {
+                if (halfOf(f, rhs[low], .vword0)) |v| if (v == halfOf(f, rhs[high], .vword1)) break :whole v;
+                // Words that go from place to place. As a vector they are the one that another read of the place gives.
+                const from = [2]Id{ rhs[low], rhs[high] };
+                if (ops[from[0]] != .load64 or ops[from[1]] != .load64 or lhs[from[0]] != lhs[from[1]]) continue;
+                if (@as(u64, rhs[from[0]]) + 8 != rhs[from[1]] or !readWhole(f, lhs[from[0]], rhs[from[0]])) continue;
+                const last = @max(from[0], from[1]);
+                const first = @min(from[0], from[1]);
+                if (first <= block.inst_start or !quiet(ops[first + 1 .. last])) continue;
+                const v = try plan.emit(.{ .op = .load128, .ty = .u8x16, .lhs = lhs[from[0]], .rhs = rhs[from[0]] });
+                try plan.stage(last, .insert);
+                break :whole v;
+            };
             _ = try plan.emit(.{ .op = .store128, .ty = .void, .lhs = lhs[i], .rhs = v, .aux = aux[low] });
             try plan.stage(i, .replace);
             _ = try plan.emit(.{ .op = .nop, .ty = .void });
@@ -208,6 +219,13 @@ pub fn join(a: Allocator, f: *Function, scratch: Allocator) !bool {
     if (plan.edits.items.len == 0) return false;
     _ = try plan.commit(a, f);
     return true;
+}
+
+fn readWhole(f: *const Function, base: Id, offset: u32) bool {
+    for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |op, l, r| {
+        if (op == .load128 and l == base and r == offset) return true;
+    }
+    return false;
 }
 
 /// Nothing here writes memory or ends the program, so a load may move over all of it.
@@ -283,4 +301,30 @@ test "two words from memory are one vector load, except across a store" {
         try t.expectEqual(32, f.insts.items(.aux)[store]);
         try t.expectEqual(ssa.VectorOp.vadd_u8x16.encode(), f.insts.items(.aux)[f.insts.items(.rhs)[store]]);
     }
+}
+
+test "words that are copied go as the vector that is read from the same place" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ true, false }) |read| for ([_]bool{ false, true }) |between| {
+        var b = try ssa.SsaBuilder.init(a, "copied", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const low = try b.load64(p, 8);
+        if (between) try b.store64(p, low, 16);
+        const high = try b.load64(p, 16);
+        try b.store64(q, low, 0);
+        try b.store64(q, high, 8);
+        const v = try b.load128(.u8x16, if (read) p else q, 8);
+        try b.ret(try b.v128(.sum, v, NONE));
+        var f = try b.finish();
+        defer f.deinit(a);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        try t.expectEqual(read and !between, try join(a, &f, arena.allocator()));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@intFromBool(read and !between), std.mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
+    };
 }

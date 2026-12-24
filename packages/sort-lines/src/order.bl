@@ -1,0 +1,210 @@
+//! What to compare of two lines, and how.
+
+use crate::number::{self, Human, Number, blank, unblank};
+use sort_records::head;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::hash::{BuildHasher, RandomState};
+
+/// How the text of a key is read.
+#[derive(Clone)]
+pub type Kind {
+    /// Byte by byte.
+    Text |
+    /// A decimal number, of any length.
+    Numeric |
+    /// A floating point number.
+    General |
+    /// A number with a unit, such as `2K` and `1G`.
+    Human |
+    /// The name of a month.
+    Month |
+    /// Text with version numbers in it.
+    Version |
+    /// By a number that is drawn for each text, so that equal ones stay together.
+    Random(RandomState)
+}
+
+/// Which bytes of a text count, and as what.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub type Filter(
+    /// Lower case as upper case.
+    pub fold: bool,
+    /// Only blanks, letters and digits.
+    pub dictionary: bool,
+    /// Only what can be printed.
+    pub printable: bool,
+)
+
+impl Filter {
+    fn is_none(self) -> bool {
+        self == Filter::default()
+    }
+
+    fn each<'a>(self, bytes: &'a [u8]) -> impl Iterator<Item = u8> + use<'a> {
+        let filter = self;
+        let counts = move |byte: &u8| {
+            !(filter.dictionary && !byte.is_ascii_alphanumeric() && !blank(*byte)) && !(filter.printable && !(b' '..=b'~').contains(byte))
+        };
+        bytes.iter().copied().filter(counts).map(move |byte| if filter.fold { byte.to_ascii_uppercase() } else { byte })
+    }
+
+    fn text<'a>(self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.is_none() { bytes.into() } else { self.each(bytes).collect::<Vec<u8>>().into() }
+    }
+}
+
+/// A place in a line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type Place(
+    /// Fields before it.
+    pub fields: usize,
+    /// Characters of that field before it.
+    pub chars: usize,
+    /// Blanks at the start of the field do not count.
+    pub unblanked: bool,
+)
+
+/// A part of the line, and how to compare it.
+#[derive(Clone)]
+pub type Key(
+    pub from: Place,
+    /// Where it ends. None is the end of the line. No characters is the end of the field before.
+    pub to: Option<Place>,
+    pub kind: Kind,
+    pub filter: Filter,
+    pub reverse: bool,
+)
+
+impl Key {
+    /// The whole line as text.
+    pub fn line() -> Key {
+        let from = Place { fields: 0, chars: 0, unblanked: false };
+        Key { from, to: None, kind: .Text, filter: Filter::default(), reverse: false }
+    }
+
+    /// The bytes of a line that it is about.
+    pub fn part<'a>(self, line: &'a [u8], separator: Option<u8>) -> &'a [u8] {
+        let start = self.from.find(line, separator, true);
+        let end = match &self.to {
+            None => line.len(),
+            Some(to) => to.find(line, separator, to.chars > 0),
+        };
+        line.get(start..end).unwrap_or_default()
+    }
+
+    fn compare(self, a: &[u8], b: &[u8]) -> Ordering {
+        let order = match &self.kind {
+            .Text if self.filter.is_none() => a.cmp(b),
+            .Text => self.filter.each(a).cmp(self.filter.each(b)),
+            .Numeric => Number::read(a).0.compare(&Number::read(b).0),
+            .Human => Human::read(a).compare(&Human::read(b)),
+            .General => number::general_image(a).cmp(&number::general_image(b)),
+            .Month => number::month(a).cmp(&number::month(b)),
+            .Version => crate::version::compare(&self.filter.text(a), &self.filter.text(b)),
+            .Random(state) => {
+                let (a, b) = (self.filter.text(a), self.filter.text(b));
+                state.hash_one(&a).cmp(&state.hash_one(&b)).then_with(|| a.cmp(&b))
+            },
+        };
+        if self.reverse { order.reverse() } else { order }
+    }
+
+    /// A number whose order never contradicts that of [`Key::compare`].
+    fn image(self, part: &[u8]) -> u64 {
+        let image = match &self.kind {
+            .Text if self.filter.is_none() => head(part),
+            .Text => {
+                let mut first = [0; 8];
+                for (to, byte) in first.iter_mut().zip(self.filter.each(part)) {
+                    *to = byte;
+                }
+                u64::from_be_bytes(first)
+            },
+            .Numeric => number::numeric_image(part),
+            .Human => Human::read(part).image(),
+            .General => number::general_image(part),
+            .Month => number::month(part),
+            .Version => 0,
+            .Random(state) => state.hash_one(self.filter.text(part)),
+        };
+        if self.reverse { !image } else { image }
+    }
+}
+
+impl Place {
+    /// `inside`: the characters count, else the end of the field before is meant.
+    fn find(self, line: &[u8], separator: Option<u8>, inside: bool) -> usize {
+        let mut at = 0;
+        for field in 0..self.fields {
+            if at >= line.len() {
+                return line.len();
+            }
+            let rest = &line[at..];
+            at += match separator {
+                Some(byte) => {
+                    let len = memchr::memchr(byte, rest).unwrap_or(rest.len());
+                    // The separator belongs to neither field.
+                    len + usize::from(len < rest.len() && (inside || field + 1 < self.fields))
+                },
+                None => {
+                    let text = unblank(rest);
+                    let len = text.iter().take_while(|&&byte| !blank(byte)).count();
+                    rest.len() - text.len() + len
+                },
+            };
+        }
+        if inside {
+            let rest = &line[at.min(line.len())..];
+            let blanks = if self.unblanked { rest.len() - unblank(rest).len() } else { 0 };
+            at = at.saturating_add(blanks).saturating_add(self.chars);
+        }
+        at.min(line.len())
+    }
+}
+
+/// The order of whole lines.
+#[derive(Clone)]
+pub type Order(
+    /// The first one that differs decides. With none, the bytes of the lines do.
+    pub keys: Vec<Key>,
+    /// Between fields. Without it a field begins with the blanks before it.
+    pub separator: Option<u8>,
+    /// Of the bytes of the lines.
+    pub reverse: bool,
+    /// Lines with equal keys are compared by their bytes.
+    pub last_resort: bool,
+)
+
+impl Order {
+    pub fn compare(self, a: &[u8], b: &[u8]) -> Ordering {
+        for key in &self.keys {
+            let order = key.compare(key.part(a, self.separator), key.part(b, self.separator));
+            if order != .Equal {
+                return order;
+            }
+        }
+        if !self.last_resort && !self.keys.is_empty() {
+            return .Equal;
+        }
+        if self.reverse { b.cmp(a) } else { a.cmp(b) }
+    }
+
+    /// Whether [`Order::compare`] finds them equal.
+    pub fn same(self, a: &[u8], b: &[u8]) -> bool {
+        if self.is_plain() { a == b } else { self.compare(a, b) == .Equal }
+    }
+
+    /// Lines are compared by nothing but their bytes.
+    pub fn is_plain(self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// A number whose order never contradicts that of [`Order::compare`].
+    pub fn image(self, line: &[u8]) -> u64 {
+        match self.keys.first() {
+            Some(key) => key.image(key.part(line, self.separator)),
+            None => if self.reverse { !head(line) } else { head(line) },
+        }
+    }
+}

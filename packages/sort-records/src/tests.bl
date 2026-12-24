@@ -1,0 +1,101 @@
+//! The sorts of keyed records against the standard library's stable sort.
+
+extern crate std;
+
+use std::vec::Vec;
+
+use rng::SplitMix64 as Rng;
+
+use crate::{Keyed, NoRoom, Span, sort_keyed, sort_spans};
+
+/// The keys are cut down to the bits of `mask`, which decides how many differ and where.
+fn sorts(rng: &mut Rng, len: usize, mask: u64) {
+    let records: Vec<Keyed<u32>> =
+        (0..len).map(|at| Keyed { key: rng.next_u64() & mask | 0x3030_3030_3030_3030 & !mask, value: at as u32 }).collect();
+    let mut expected = records.clone();
+    expected.sort_by_key(|record| record.key);
+    let mut got = records.clone();
+    // More room than is needed is left alone.
+    let mut spare = records.clone();
+    spare.push(Keyed { key: 7, value: 7 });
+    assert_eq!(sort_keyed(mut got, mut spare), Ok(()));
+    assert!(got == expected, "{len} records with keys of {mask:#x}");
+    assert_eq!(spare.last(), Some(&Keyed { key: 7, value: 7 }));
+}
+
+#[test]
+fn keyed_records_are_sorted_by_key_and_then_by_place() {
+    let mut rng = Rng::new(9);
+    let masks = [
+        0, 1, 1 << 63, u64::MAX, 0xff, 0xff << 56, 0x0f0f_0f0f_0f0f_0f0f, 0x5555_5555_5555_5555, 0x8000_0000_0000_0001,
+        0xffff_0000_0000_0000, 0xf800_0000_001f_0000, 0xfff,
+    ];
+    for mask in masks {
+        for len in [0, 1, 2, 23, 24, 25, 26, 63, 200, 1000, 5000, 70_000] {
+            sorts(mut rng, len, *mask);
+        }
+    }
+}
+
+#[test]
+fn a_few_keys_far_from_the_others_are_sorted_too() {
+    // One key makes the highest bits differ, and all others are equal in them.
+    let mut records: Vec<Keyed<u32>> = (0..5000u32).map(|at| Keyed { key: u64::from(at * 7919 % 5003), value: at }).collect();
+    records[77].key = u64::MAX;
+    let mut expected = records.clone();
+    expected.sort_by_key(|record| record.key);
+    let mut spare = records.clone();
+    assert_eq!(sort_keyed(mut records, mut spare), Ok(()));
+    assert!(records == expected);
+}
+
+#[test]
+fn too_little_room_changes_nothing() {
+    let mut records = [Keyed { key: 2, value: () }, Keyed { key: 1, value: () }];
+    let before = records;
+    assert_eq!(sort_keyed(&mut records, &mut []), Err(NoRoom { need: 2, have: 0 }));
+    assert_eq!(records, before);
+}
+
+/// Joins the pieces, one byte apart, sorts them, and compares with the standard library's sort.
+fn sorts_text(pieces: &[Vec<u8>]) {
+    let mut text = Vec::new();
+    let mut records = Vec::new();
+    for piece in pieces {
+        records.push(Keyed { key: 0, value: Span { start: text.len() as u32, len: piece.len() as u32 } });
+        text.extend_from_slice(piece);
+        // What follows a piece does not belong to it.
+        text.push(b'~');
+    }
+    text.pop();
+    let mut expected: Vec<Span> = records.iter().map(|record| record.value).collect();
+    expected.sort_by(|a, b| a.of(&text).cmp(b.of(&text)));
+    let mut spare = records.clone();
+    assert_eq!(sort_spans(&text, mut records, mut spare), Ok(()));
+    let got: Vec<Span> = records.iter().map(|record| record.value).collect();
+    assert!(got == expected, "{} pieces", pieces.len());
+}
+
+#[test]
+fn pieces_of_a_text_are_sorted_by_their_bytes() {
+    let mut rng = Rng::new(4);
+    for few in [1u64, 2, 3, 256] {
+        for longest in [1u64, 7, 9, 40] {
+            for count in [0usize, 1, 2, 9, 30, 400, 3000] {
+                let piece = |rng: &mut Rng| {
+                    let len = rng.next_u64() % (longest + 1);
+                    // Zeros among the bytes, which stand behind the ends of short pieces as well.
+                    (0..len).map(|_| (rng.next_u64() % few) as u8).collect()
+                };
+                sorts_text(&(0..count).map(|_| piece(mut rng)).collect::<Vec<Vec<u8>>>());
+            }
+        }
+    }
+}
+
+#[test]
+fn long_common_beginnings_do_not_nest_calls() {
+    // Each piece begins with all shorter ones, and then many are the same.
+    sorts_text(&(0..3000usize).rev().map(|len| std::vec![b'a'; len]).collect::<Vec<_>>());
+    sorts_text(&(0..50).map(|_| std::vec![b'a'; 100_000]).collect::<Vec<_>>());
+}

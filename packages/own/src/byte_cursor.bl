@@ -55,6 +55,14 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         Self { vec }
     }
 
+    /// The same cursor for a callee to use up, which this one goes on from. By value it is one pointer that nobody
+    /// else uses, so what the vector holds can stay in registers there.
+    #[inline(always)]
+    #[must_use]
+    pub fn reborrow(&mut self) -> ByteCursor<'_, A> {
+        ByteCursor { vec: self.vec }
+    }
+
     /// Number of initialized bytes currently in the underlying vector.
     #[inline(always)]
     #[must_use]
@@ -166,6 +174,10 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         if lit_len > self.spare() {
             return false;
         }
+        // Most literals are short, and mostly more input stands behind them.
+        if lit_len <= 16 && let Some(block) = literals[lit_pos..].first_chunk::<16>() && self.vec.extend_from_block(block, lit_len) {
+            return true;
+        }
         self.vec.extend_from_slice(src);
         true
     }
@@ -176,14 +188,7 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// Returns `false` if `offset == 0`, `offset > self.len`, or `match_len > self.spare()`.
     #[inline(always)]
     pub fn copy_match_within_cap(&mut self, offset: usize, match_len: usize) -> bool {
-        if offset == 0 || offset > self.vec.len() {
-            return false;
-        }
-        if match_len > self.spare() {
-            return false;
-        }
-        copy_match_safe(self.vec, offset, match_len);
-        true
+        self.vec.extend_back(offset, match_len)
     }
 
     /// Write an 8-byte little-endian word into spare capacity and advance `self.len` by `adv`
@@ -232,8 +237,7 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         if !src_lits.is_empty() {
             self.vec.extend_from_slice(src_lits);
         }
-        copy_match_safe(self.vec, offset, match_len);
-        true
+        self.vec.extend_back(offset, match_len)
     }
 
     /// Call-free inline fast path for executing one decoded LZ77 sequence inside a fused decoder
@@ -279,8 +283,7 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         if !src_lits.is_empty() {
             self.vec.extend_from_slice(src_lits);
         }
-        copy_match_safe(self.vec, offset, match_len);
-        true
+        self.vec.extend_back(offset, match_len)
     }
 
     /// Call-free inline fast path with unified single-check validation for fused Zstandard
@@ -357,8 +360,7 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         if !src_lits.is_empty() {
             self.vec.extend_from_slice(src_lits);
         }
-        copy_match_safe(self.vec, offset, match_len);
-        SeqLeafResult::Done
+        if self.vec.extend_back(offset, match_len) { SeqLeafResult::Done } else { SeqLeafResult::BadOffset }
     }
 
     /// Execute a batch of decoded LZ77 sequences (`&[SeqOp]`) back-to-back.
@@ -408,7 +410,10 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
                 self.vec.extend_from_slice(src_lits);
             }
             lp = lit_end;
-            copy_match_safe(self.vec, offset, match_len);
+            if !self.vec.extend_back(offset, match_len) {
+                *lit_pos = lp;
+                return false;
+            }
         }
 
         *lit_pos = lp;
@@ -474,93 +479,6 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     #[inline(always)]
     pub fn finish(self) {
         let _ = self;
-    }
-}
-
-/// Safe, zero-`unsafe` LZ77 back-reference copy into `vec`'s already-reserved spare capacity.
-///
-/// Caller verifies `1 <= offset <= vec.len()` and `match_len <= vec.capacity() - vec.len()`.
-#[inline(always)]
-fn copy_match_safe<A: Allocator>(vec: &mut Vec<u8, A>, offset: usize, match_len: usize) {
-    if match_len == 0 {
-        return;
-    }
-    let len = vec.len();
-    if offset == 0 || offset > len {
-        return;
-    }
-
-    // Fast path 1: non-overlapping short match (`<= 32` bytes) stays in 1-2 NEON registers.
-    if offset >= match_len && match_len <= 32 {
-        let mut tmp = [0u8; 32];
-        let src_start = len - offset;
-        if let (Some(src), Some(dst)) =
-            (vec.as_slice().get(src_start..src_start + match_len), tmp.get_mut(..match_len))
-        {
-            dst.copy_from_slice(src);
-            vec.extend_from_slice(dst);
-        }
-        return;
-    }
-
-    // Fast path 2: RLE (`offset == 1`).
-    if offset == 1 {
-        if let Some(&byte) = vec.as_slice().last() {
-            let pat = [byte; 64];
-            let mut rem = match_len;
-            while rem > 0 {
-                let chunk = rem.min(pat.len());
-                if let Some(src) = pat.get(..chunk) {
-                    vec.extend_from_slice(src);
-                }
-                rem -= chunk;
-            }
-        }
-        return;
-    }
-
-    // Fast path 3: overlapping short repeat (`2 <= offset < 64` and `offset < match_len`).
-    // Double the period in a 64-byte stack buffer so `filled == offset * 2^k <= 64` is an exact
-    // multiple of `offset`, then emit in chunks of `filled`.
-    if offset < 64 && offset < match_len {
-        let mut pat = [0u8; 64];
-        if let (Some(seed), Some(dst)) =
-            (vec.as_slice().get(len - offset..len), pat.get_mut(..offset))
-        {
-            dst.copy_from_slice(seed);
-        }
-        let mut filled = offset;
-        while filled * 2 <= pat.len() && filled < match_len {
-            pat.copy_within(0..filled, filled);
-            filled *= 2;
-        }
-        let mut rem = match_len;
-        while rem > 0 {
-            let chunk = rem.min(filled);
-            if let Some(src) = pat.get(..chunk) {
-                vec.extend_from_slice(src);
-            }
-            rem -= chunk;
-        }
-        return;
-    }
-
-    // General path (`offset >= 64` or `offset >= match_len`): copy in 64-byte chunks.
-    // Because `vec.len() - src_pos == offset >= chunk` is invariant on every step, `src_pos..src_pos + chunk`
-    // is always strictly within the initialized prefix.
-    let mut buf = [0u8; 64];
-    let mut src_pos = len - offset;
-    let mut rem = match_len;
-    while rem > 0 {
-        let chunk = rem.min(buf.len()).min(offset);
-        if let (Some(src), Some(dst)) =
-            (vec.as_slice().get(src_pos..src_pos + chunk), buf.get_mut(..chunk))
-        {
-            dst.copy_from_slice(src);
-            vec.extend_from_slice(dst);
-        }
-        src_pos += chunk;
-        rem -= chunk;
     }
 }
 
@@ -660,8 +578,7 @@ impl<A: Allocator, const WINDOW_FULL: bool> SeqExecCtx<'_, '_, A, WINDOW_FULL> {
             self.cursor.vec.extend_from_slice(src_lits);
         }
         self.lit_pos = lit_end;
-        copy_match_safe(self.cursor.vec, off, ml);
-        true
+        self.cursor.vec.extend_back(off, ml)
     }
 }
 

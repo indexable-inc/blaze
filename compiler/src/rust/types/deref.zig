@@ -8,7 +8,7 @@ pub fn method(ts: ty.Types, q: anytype, mut: ty.Mutability) !ids.Def {
     for ((try q.trait(tr)).items) |id| {
         if (q.kind(id) != .assoc_fn) continue;
         const sig = try q.signature(id);
-        if (!sig.has_self or sig.is_async) continue;
+        if (!sig.has_self or sig.suspends()) continue;
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         if (terms.len != 2) continue;
         const receiver = ts.get(terms[0].term());

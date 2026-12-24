@@ -364,7 +364,7 @@ fn instruction(r: *Reader) ?Step {
         },
         0xc1, 0xd3 => {
             const kind = m.reg & 7;
-            if (!r.wide or (kind != 4 and kind != 5 and kind != 7)) return null;
+            if (kind != 1 and (!r.wide or kind != 4 and kind != 5 and kind != 7)) return null;
             if (op == 0xd3) return .{ .kind = .op, .rd = rm, .a = rm, .b = RCX, .order = .arith, .flags_out = true };
             _ = r.byte();
             return .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true };
@@ -430,6 +430,8 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             else => null,
         } else null,
         0x80...0x8f => return .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) },
+        // BSWAP of RAX, the only one that is written.
+        0xc8 => return if (prefix == .none and r.bit(0) == 0) .{ .kind = .op, .rd = RAX, .a = RAX } else null,
         else => {},
     }
     const m = modrm(r) orelse return null;
@@ -497,7 +499,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0xd7 => return .{ .kind = .op, .rd = gpr(m.reg), .a = n },
         0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0 } else two,
         0x74...0x76, 0xd4, 0xd5, 0xdb, 0xdc, 0xdd, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => return two,
-        0x60...0x62, 0x64...0x66, 0x68...0x6a, 0x6c, 0x6d, 0xd8, 0xd9, 0xe8, 0xe9, 0xf8...0xfb => {
+        0x60...0x62, 0x64...0x66, 0x68...0x6a, 0x6c, 0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => {
             var s = two;
             s.order = .arith;
             s.joins = op == 0x6c;

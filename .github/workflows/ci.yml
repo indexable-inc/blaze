@@ -130,6 +130,27 @@ jobs:
           fi
           zig build test --summary all
 
+  # Each pass of the optimizer on many more random programs than `test` has. main tries new ones every time.
+  random:
+    needs: what
+    if: contains(needs.what.outputs.systems, 'linux-x86_64')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+      - working-directory: compiler
+        env:
+          BLAZE_RANDOM_SEEDS: 20000
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            export BLAZE_SEED="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+            echo "BLAZE_SEED=$BLAZE_SEED BLAZE_RANDOM_SEEDS=$BLAZE_RANDOM_SEEDS"
+          fi
+          zig build test-ir -Doptimize=safe -Dfilter="random programs do" --summary all
+
   archive:
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive')
     uses: ./.github/workflows/archive.yml
@@ -138,7 +159,7 @@ jobs:
 
   ci:
     if: always()
-    needs: [what, quick, test, archive]
+    needs: [what, quick, test, random, archive]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -152,16 +173,18 @@ jobs:
           GREEN: ${{ needs.what.outputs.green }}
           QUICK: ${{ needs.quick.result }}
           TEST: ${{ needs.test.result }}
+          RANDOM_PROGRAMS: ${{ needs.random.result }}
           ARCHIVE: ${{ needs.archive.result }}
           REQUESTED: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive') }}
         run: |
           # A job may be skipped only where nothing asked for it.
-          quick=skipped test=success archive=skipped
+          quick=skipped test=success random=skipped archive=skipped
           if [[ $REQUESTED == true ]]; then archive=success; fi
           if [[ $EVENT == pull_request && $TEXT == false ]]; then quick=success; fi
           if [[ $SYSTEMS == '[]' ]]; then test=skipped; fi
-          if [[ $WHAT == success && $QUICK == "$quick" && $TEST == "$test" && $ARCHIVE == "$archive" ]]; then exit 0; fi
-          echo "what: $WHAT, quick: $QUICK (expected $quick), test: $TEST (expected $test), archive: $ARCHIVE (expected $archive)"
+          if [[ $SYSTEMS == *linux-x86_64* ]]; then random=success; fi
+          if [[ $WHAT == success && $QUICK == "$quick" && $TEST == "$test" && $RANDOM_PROGRAMS == "$random" && $ARCHIVE == "$archive" ]]; then exit 0; fi
+          echo "what: $WHAT, quick: $QUICK (expected $quick), test: $TEST (expected $test), random: $RANDOM_PROGRAMS (expected $random), archive: $ARCHIVE (expected $archive)"
           if [[ $EVENT == push && $GREEN ]]; then
             {
               echo "### Merged since the last commit that passed"

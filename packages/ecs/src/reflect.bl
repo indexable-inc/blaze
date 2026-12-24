@@ -3,7 +3,7 @@
 
 use core::fmt::{self, Write as _};
 
-use blaze_data::{Cursor, FromValue, Kind, Map, Shape, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, Kind, Map, Shape, ShapeError, Tell, Value};
 use blaze_own::{Alloc, AllocFailure, FixedString, String as OwnString};
 
 pub use blaze_data::reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
@@ -201,7 +201,7 @@ using alloc: Alloc<'a> {
 }
 
 // Only the primitives below participate. Other components supply their own schema.
-trait Primitive: Sized + 'static + for<'a> ToValue<Alloc<'a>> {
+trait Primitive: Sized + 'static + Tell {
     // Schema names are wire data and must stay stable across compiler versions.
     const TAG: TypeTag;
 
@@ -211,7 +211,7 @@ trait Primitive: Sized + 'static + for<'a> ToValue<Alloc<'a>> {
 impl<T: Primitive> ReflectComponent for T {
     #[inline]
     fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
+        Ok(Value::from_in(self, alloc))
     }
 
     #[inline]

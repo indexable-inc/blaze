@@ -161,7 +161,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     try stores.flush();
                     stores.clear();
                 },
-                .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
+                .call, .call_indirect, .syscall, .vector, .memchr, .peek128, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
                     if (op != .call or !ssa.Attributes.movable(callees, func, i)) stores.invalidate();
                 },
@@ -191,8 +191,15 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .v128 => {
                     lhss[i] = canonical[lhss[i]];
                     rhss[i] = canonical[rhss[i]];
-                    if (scalar.vector(i)) continue;
-                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
+                    if (try scalar.vector(i)) continue;
+                    // It can have the type of another operation now.
+                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(tys[i]), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
+                },
+                .encoded => {
+                    var inputs = func.operands(i);
+                    while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
+                    // The one that stands dominates this one, so the processor has the instruction.
+                    if (release) _ = try scalar.interned(i);
                 },
                 .copy => scalar.copy(i),
                 .phi => scalar.phi(i),
@@ -212,6 +219,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .shl,
                 .lsr,
                 .asr,
+                .ror,
+                .ror32,
                 .cmp_eq,
                 .cmp_ne,
                 .cmp_lt,
@@ -252,6 +261,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .sfi_store64,
                 .atomic_cas,
                 .memchr,
+                .peek128,
                 .call,
                 .call_indirect,
                 .syscall,
@@ -260,10 +270,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     var inputs = func.operands(i);
                     while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
                     if (release and op == .call and ty != .void and ssa.Attributes.callOrder(callees, func, i) != .barrier) {
-                        // The hash only selects a candidate. Compare every argument in intern.
-                        var hash: u32 = 0;
-                        for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
-                        _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = hash, .rhs = rhss[i], .aux = auxs[i] });
+                        _ = try scalar.interned(i);
                     }
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},

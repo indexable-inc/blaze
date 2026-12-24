@@ -11,6 +11,7 @@ const maker = @import("../../codegen/inline_asm.zig");
 const vendor = @import("../../codegen/vendor.zig");
 const Rewrite = @import("intrinsics.zig").Rewrite;
 const Lanes = @import("vectors.zig").Shape;
+const ssa = @import("../../ir/ssa/mod.zig");
 const T = ty.Ty;
 
 pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
@@ -71,7 +72,17 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
         .arm => |arm| arm.registerOnly(),
         .x86 => false,
     };
-    try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = frame, .vendor = true, .register_only = register_only }, inputs.items, in, out, depth);
+    var one = if (register_only) try vendor.single(a, target, made) else null;
+    if (one) |*x| {
+        for (x.in[0..x.count], 0..) |*part, i| part.* = try piece(assembly.slot(queue, in.?, @intCast(i)));
+        x.out = try piece(slots.items[0]);
+    }
+    try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = frame, .vendor = true, .register_only = register_only, .one = one }, inputs.items, in, out, depth);
+}
+
+fn piece(slot: anyerror!maker.Slot) !ssa.Machine.One.Part {
+    const s = try slot;
+    return .{ .offset = s.offset, .size = s.size };
 }
 
 fn refuse(queue: anytype, link: []const u8, why: []const u8) anyerror {
