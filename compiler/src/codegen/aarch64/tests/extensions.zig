@@ -168,6 +168,86 @@ test "native NEON horizontal double sum keeps scalar rounding and signed zero" {
     }
 }
 
+test "native NEON bit test joins integer comparisons in either order" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const widths = [_]ssa.VectorOp{ .veq_u8x16, .veq_u16x8, .veq_u32x4 };
+    for (widths, 0..) |cmp, size| for (0..8) |order| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "intersects", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.load128(.u8x16, p, 0);
+        const y = try b.load128(.u8x16, p, 16);
+        const z = try b.v128(.vsplat64, try b.constU64(0), ssa.NONE);
+        const ones = try b.v128(.vsplat64, try b.constU64(std.math.maxInt(u64)), ssa.NONE);
+        const both = if (order & 1 == 0) try b.v128(.vand128, x, y) else try b.v128(.vand128, y, x);
+        const eq = if (order & 2 == 0) try b.v128(cmp, both, z) else try b.v128(cmp, z, both);
+        const ne = if (order & 4 == 0) try b.v128(.vxor128, eq, ones) else try b.v128(.vxor128, ones, eq);
+        try b.ret(try b.v128(.vmask_u8x16, ne, ssa.NONE));
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        const expected = @as(u32, 0x4e208c00) | @as(u32, @intCast(size)) << 22;
+        var found: usize = 0;
+        for (image.words.items) |w| {
+            if (w & 0xffe0fc00 == expected) found += 1;
+        }
+        try std.testing.expectEqual(1, found);
+        // Low and high bits, disjoint nonzero bytes and zeros in distinct lanes.
+        const data = [16]u8{ 1, 0, 6, 0, 1, 2, 4, 8, 0, 0, 0, 0, 0, 0, 0, 128 } ++
+            [16]u8{ 1, 2, 4, 0, 2, 4, 8, 1, 0, 0, 0, 0, 0, 0, 0, 128 };
+        const masks = [_]u64{ 0x8005, 0xc00f, 0xf00f };
+        try std.testing.expectEqual(masks[size], try jit.runJitRaw(image.words.items, @intFromPtr(&data), 0, 0));
+    };
+}
+
+test "native NEON bit test needs exact constants, private intermediates and equality" {
+    const a = std.testing.allocator;
+    for (std.enums.values(enum { nonzero, partial, other, ordered, keep_and, keep_eq, keep_splats })) |how| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "compare", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.load128(.u8x16, p, 0);
+        const y = try b.load128(.u8x16, p, 16);
+        const zero = try b.constU64(if (how == .nonzero) 0x100 else 0);
+        const mask = try b.constU64(if (how == .partial) 0xff else std.math.maxInt(u64));
+        const z = try b.v128(.vsplat64, zero, ssa.NONE);
+        const ones = try b.v128(.vsplat64, mask, ssa.NONE);
+        const both = try b.v128(if (how == .other) .vor128 else .vand128, x, y);
+        const eq = try b.v128(if (how == .ordered) .vgt_i8x16 else .veq_u8x16, both, z);
+        const ne = try b.v128(.vxor128, eq, ones);
+        switch (how) {
+            .keep_and => try b.store128(p, both, 32),
+            .keep_eq => try b.store128(p, eq, 32),
+            .keep_splats => {
+                try b.store128(p, z, 32);
+                try b.store128(p, ones, 48);
+            },
+            else => {},
+        }
+        try b.ret(try b.v128(.vmask_u8x16, ne, ssa.NONE));
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        const found = for (image.words.items) |w| {
+            if (w & 0xffe0fc00 == 0x4e208c00) break true;
+        } else false;
+        try std.testing.expectEqual(how == .keep_splats, found);
+        if (how == .keep_splats and builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var data: [64]u8 = @splat(3);
+            try std.testing.expectEqual(0xffff, try jit.runJitRaw(image.words.items, @intFromPtr(&data), 0, 0));
+            try std.testing.expectEqual(@as([16]u8, @splat(0)), data[32..48].*);
+            try std.testing.expectEqual(@as([16]u8, @splat(255)), data[48..].*);
+        }
+    }
+}
+
 test "native NEON integer product high cross terms, iota, store and horizontal reduction" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const a = std.testing.allocator;

@@ -6,12 +6,13 @@ const Op = ssa.Op;
 const ValueId = ssa.ValueId;
 const regalloc = @import("regalloc.zig");
 const joined = @import("joined.zig");
+const opt = @import("../../ir/opt.zig");
+const vector_homes = @import("../vector_homes.zig");
 
 /// Two loads separated by the arithmetic on the first often get the same
 /// register. Put them together before allocation so the existing pair rule
 /// can see two distinct destinations. Preserve the order of memory and faults.
 pub fn gatherLoads(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
-    const opt = @import("../../ir/opt.zig");
     if (!opt.passes.runs(.paired_loads)) return;
     const f = if (lowered.*) |*x| x else original;
     var plan: opt.Rewrite = .{ .a = a, .base = f.insts.len };
@@ -49,6 +50,59 @@ pub fn gatherLoads(a: std.mem.Allocator, original: *const Function, lowered: *?F
         // Every replacement names a fresh instruction using the earlier base.
         error.InvalidRewrite => unreachable,
     };
+}
+
+/// Remove one uniform operand of a commutative operation.
+fn splitSplat(f: *const Function, x: ssa.Inst, word: u64) ?struct { value: ValueId, splat: ValueId } {
+    std.debug.assert(x.op == .v128);
+    for ([2]ValueId{ x.lhs, x.rhs }, [2]ValueId{ x.rhs, x.lhs }) |id, other| {
+        const v = f.insts.get(id);
+        if (v.op == .v128 and v.aux == ssa.VectorOp.vsplat64.encode() and constant(f, v.lhs) == word)
+            return .{ .value = other, .splat = id };
+    }
+    return null;
+}
+
+/// CMTST sets every bit of a lane iff its two operands share a set bit.
+/// Match before assigning vector homes so allocation sees the actual live ranges.
+pub fn testBits(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
+    if (!opt.passes.runs(.masks)) return;
+    const f = if (lowered.*) |*x| x else original;
+    var uses: []u32 = &.{};
+    defer if (uses.len != 0) a.free(uses);
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u32, f.insts.items(.aux), at, ssa.VectorOp.vxor128.encode())) |i| {
+        at = i + 1;
+        const invert = f.insts.get(i);
+        if (invert.op != .v128) continue;
+        const outer = splitSplat(f, invert, std.math.maxInt(u64)) orelse continue;
+        const eq = f.insts.get(outer.value);
+        if (eq.op != .v128) continue;
+        const word: u32 = switch (eq.aux) {
+            ssa.VectorOp.veq_u8x16.encode() => 0x4e208c00,
+            ssa.VectorOp.veq_u16x8.encode() => 0x4e608c00,
+            ssa.VectorOp.veq_u32x4.encode() => 0x4ea08c00,
+            else => continue,
+        };
+        const inner = splitSplat(f, eq, 0) orelse continue;
+        const both = f.insts.get(inner.value);
+        if (both.op != .v128 or both.aux != ssa.VectorOp.vand128.encode()) continue;
+        if (uses.len == 0) uses = try vector_homes.useCounts(a, f);
+        if (uses[outer.value] != 1 or uses[inner.value] != 1) continue;
+        if (lowered.* == null) lowered.* = try original.clone(a);
+        const out = &lowered.*.?;
+        const code: ssa.Encoded = @bitCast(word);
+        std.debug.assert(code.takes(2));
+        const start: u32 = @intCast(out.call_args.items.len);
+        try out.call_args.appendSlice(a, &.{ both.lhs, both.rhs });
+        out.insts.set(i, .{ .op = .encoded, .ty = invert.ty, .lhs = start, .rhs = 2, .aux = code.encode() });
+        // Each edge disappears once. Constants can still feed unrelated comparisons.
+        for ([4]ValueId{ outer.value, inner.value, outer.splat, inner.splat }) |v| {
+            std.debug.assert(uses[v] > 0);
+            uses[v] -= 1;
+            if (uses[v] == 0) out.insts.set(v, .{ .op = .nop, .ty = .void });
+        }
+    }
 }
 
 fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
@@ -734,9 +788,7 @@ fn forward(m: *mir.MFunc, a: regalloc.Allocation, scalars: []const Scalar, first
     }
 }
 
-const Homes = @import("../vector_homes.zig").Given;
-
-pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: *const Homes, first: u32, end: u32) void {
+pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: *const vector_homes.Given, first: u32, end: u32) void {
     if (m.rows.len == 0) prepare(m, f);
     const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
