@@ -1,6 +1,6 @@
 // Browser binding for the render graph returned by Blaze. Programs, targets, pass order,
 // geometry, uniforms and which textures to carry across frames all come from the module.
-export function ocean(canvas, wasm) {
+export function ocean(canvas, wasm, text, patch) {
   const gl = canvas.getContext('webgl2', {antialias:true, powerPreference:'high-performance'});
   if (!gl || !gl.getExtension('EXT_color_buffer_float')) throw Error('This view requires WebGL 2 and floating-point targets.');
   gl.getExtension('OES_texture_float_linear');
@@ -258,6 +258,7 @@ export function ocean(canvas, wasm) {
     if (first) { run(graph.once,{},0); first = false; }
     collect();
     const frame = packet(t);
+    if (frame.panel) patch(text(wasm.view(frame.panel,t,w,h)));
     const count = wasm.limb_count(frame.pose);
     gl.bindBuffer(gl.ARRAY_BUFFER,instances);
     gl.bufferData(gl.ARRAY_BUFFER,bytes(wasm.limbs(frame.pose),count*16),gl.DYNAMIC_DRAW);
