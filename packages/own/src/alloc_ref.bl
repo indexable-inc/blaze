@@ -445,9 +445,6 @@ mod global {
     use super::{Alloc, Erased, SharedAlloc};
     use crate::{Vec, host::Global};
 
-    /// The global allocator, erased once for the whole program.
-    static GLOBAL: Erased<Global> = Erased::new(Global);
-
     impl Erased<Global> {
         /// `vec`, made over this allocator's handle, as the same vector over `Global`, its
         /// buffer kept where it is (nothing copied or allocated): a value built through an API
@@ -474,7 +471,7 @@ mod global {
         /// heap's ([`Heap::alloc`], or any other handle of the one heap); else given back
         /// unchanged ([`Erased::adopt`] of the one heap).
         pub fn into_global(self) -> Result<Vec<T, Global>, Vec<T, Alloc<'a>>> {
-            GLOBAL.adopt(self)
+            HEAP.allocator.adopt(self)
         }
     }
 
@@ -484,7 +481,7 @@ mod global {
         /// value that crosses threads is made over [`SharedAlloc::global`] instead.
         #[inline]
         pub fn global() -> Alloc<'static> {
-            GLOBAL.handle()
+            HEAP.alloc()
         }
     }
 
@@ -492,7 +489,7 @@ mod global {
         /// The global allocator's handle that may cross threads.
         #[inline]
         pub fn global() -> SharedAlloc<'static> {
-            GLOBAL.shared()
+            HEAP.shared()
         }
     }
 
@@ -504,11 +501,12 @@ mod global {
     /// handles of the one global allocator, so a block made through one may be freed through
     /// any other (and through `Alloc::global()`'s, while that still exists).
     pub struct Heap {
-        _only_here: (),
+        // The entry that takes the heap answers for its table. Borrowing a handle reads no static.
+        allocator: Erased<Global>,
     }
 
     /// The one heap.
-    static HEAP: Heap = Heap { _only_here: () };
+    static HEAP: Heap = Heap { allocator: Erased::new(Global) };
 
     impl Heap {
         /// The process's heap, for the program's entry only: `rt::run`, `rt::launch` and
@@ -526,14 +524,16 @@ mod global {
 
         /// The heap's handle, borrowed from it: the kind every function takes.
         #[inline]
+        #[blaze::limit(alloc)]
         pub fn alloc(&self) -> Alloc<'_> {
-            GLOBAL.handle()
+            self.allocator.handle()
         }
 
         /// The heap's handle that may cross threads, borrowed from it.
         #[inline]
+        #[blaze::limit(alloc)]
         pub fn shared(&self) -> SharedAlloc<'_> {
-            GLOBAL.shared()
+            self.allocator.shared()
         }
     }
 
@@ -541,6 +541,15 @@ mod global {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.write_str("Heap")
         }
+    }
+
+    #[test]
+    fn borrowed_and_global_handles_share_one_allocator() {
+        let heap = crate::testing::heap();
+        let local = heap.alloc();
+        assert!(local.same(heap.shared().local()));
+        assert!(local.same(Alloc::global()));
+        assert!(local.same(SharedAlloc::global().local()));
     }
 
     impl<'a> super::Provide<'a, Alloc<'a>> for Heap {
