@@ -105,7 +105,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      - run: zig build quick-${{ matrix.part }} --summary all
+        with:
+          bootstrap: ${{ matrix.part == 'tools' && !contains(needs.what.outputs.systems, 'linux-x86_64') && 'seed' || 'restore' }}
+      - run: zig build quick-${{ matrix.part }} -j8 --summary all
         working-directory: compiler
 
   test:
@@ -126,6 +128,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
+        with:
+          bootstrap: ${{ matrix.part == 'tools' && 'seed' || 'restore' }}
       # For the tests that build and run a program with std.
       - uses: ./.github/actions/library
         with:
@@ -159,6 +163,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
+        with:
+          bootstrap: restore
       - working-directory: compiler
         env:
           BLAZE_RANDOM_SEEDS: 20000
