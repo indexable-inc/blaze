@@ -249,6 +249,16 @@ fn operation(b: *Body, o: Op, aux: u32, in: Inputs) !void {
             try in.vector(b, 0);
             try sum(b);
         },
+        .vsum_f64x2 => {
+            try in.vector(b, 0);
+            try keep(b);
+            for (0..2) |k| {
+                try kept(b);
+                try lane(b, op.lane64, @intCast(k));
+                try b.w.reinterpret(.u64, .f64);
+            }
+            try b.w.byte(0xa0); // f64.add
+        },
         .vsum_u64x2 => {
             try in.vector(b, 0);
             try halves(b);

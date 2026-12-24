@@ -7,6 +7,32 @@ const enc = aarch64.enc;
 const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
 
+test "native NEON horizontal double sum keeps scalar rounding and signed zero" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "fields", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const pair = try b.load128(.f64x2, try b.param(0), 0);
+    const sum = try b.v128(.vsum_f64x2, pair, ssa.NONE);
+    try b.ret(try b.reinterpret(try b.fneg(sum), .u64));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    // The following arithmetic reads the result in its floating register.
+    for (image.words.items) |w| {
+        if (w & 0xfffffc00 != 0x7e70d800) continue;
+        try std.testing.expect(w & 31 >= 2);
+        break;
+    } else return error.MissingDoubleSum;
+    for ([_][2]f64{ .{ -0.0, -0.0 }, .{ 0.125, -0.5 }, .{ 1, 0x1p-53 }, .{ 0x1p-1074, 0x1p-1074 } }) |v| {
+        const result = try jit.runJitRaw(image.words.items, @intFromPtr(&v), 0, 0);
+        try std.testing.expectEqual(@as(u64, @bitCast(-(v[0] + v[1]))), result);
+    }
+}
+
 test "native NEON integer product high cross terms, iota, store and horizontal reduction" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const a = std.testing.allocator;
