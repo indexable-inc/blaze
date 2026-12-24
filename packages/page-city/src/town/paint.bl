@@ -163,7 +163,7 @@ void main(){
   float hid=1.,z=texelFetch(more,ivec2(gl_FragCoord.xy),0).y;
   if(m.x<20.){
     if(z>w.z+.006)discard;
-    vec3 E=texture(light,.5+.5*w.xy/vec2(A,H)).rgb;
+    vec3 E=texture(light,.5+.5*(w.xy+N.xy*.003)/vec2(A,H)).rgb;
     vec3 c=k*E*(.6+.4*N.z)+E*.12*pow(1.-max(dot(N,V),0.),2.)+.03*E;
     c*=mix(1.1,.86,night);
     c+=m.y>1.5?vec3(.9,.92,.95):m.y>.5?vec3(.30,.02,.02):vec3(0);
@@ -230,7 +230,10 @@ uniform float turn;
 out vec4 o;
 void main(){
   vec2 p=(v*2.-1.)*vec2(A,H);
-  vec3 w=vec3(p,texture(tops,v).r+.0021);
+  // Traffic and foliage use the street's light, not the light on the
+  // canopy or the top of a parked car. A roof has its own receiving plane.
+  vec4 h=texture(tops,v);
+  vec3 w=vec3(p,(h.a>.5||h.r<.004?0.:h.r)+.0021);
   // Cosine-weighted sky rays against the same depth field used by the
   // reflections. Opposite azimuths keep the shadow stable when the map moves.
   vec3 E=vec3(0.);
@@ -304,9 +307,15 @@ void main(){
     if(pavement<.5||away(q)<.096)discard;
     if(k.w< -1.5){skin=vec4(k.rgb,1.);data=vec4(0.,0.,0.,1.);return;}
     vec2 p=q-vec2(A>.7?.03:.10,-.265);
-    float track=min(abs(length(p*vec2(1.,2.))-.125),min(abs(p.y-.03*sin((p.x+.17)*20.58)),abs(p.x-.04*sin((p.y+.13)*19.23))));
-    float pond=1.-smoothstep(.033,.035,length((p-vec2(.05,-.026))*vec2(1.,2.)));
-    skin=vec4(track<.003?vec3(.66,.63,.54):vec3(.349,.396,.227),1.);
+    float x=p.x/.125, y=p.y/(.062+.020*x);
+    float ring=abs(length(vec2(x,y))-1.)/max(.01,length(vec2(x/.125,y/(.062+.020*x))));
+    float track=min(ring,min(abs(p.y-.03*sin((p.x+.17)*20.58)),abs(p.x-.04*sin((p.y+.13)*19.23))));
+    vec2 d=(p-vec2(.05,-.026))/vec2(.034,.017);
+    float angle=asin(clamp(d.y,-1.,1.));
+    if(d.x<0.)angle=3.14159-angle;
+    d.x/=1.+.25*sin(2.*angle+1.);
+    float pond=1.-smoothstep(.98,1.02,length(d));
+    skin=vec4(abs(length(d)-1.)<.08?vec3(.498,.486,.412):track<.003?vec3(.66,.63,.54):vec3(.349,.396,.227),1.);
     data=vec4(pond,1.-pond,0.,1.);
     return;
   }
@@ -317,17 +326,31 @@ void main(){
     skin=k;data=vec4(0.,0.,0.,1.);return;
   }
   bool main_=r.x>.014;
-  float x=abs(q.x),y=abs(q.y);
-  float g=border>0.?mix(.657,.47,step(.0013,border)):(main_?.337:.357);
+  float y=abs(q.y);
+  vec3 paint=border>0.?mix(vec3(169,165,155),vec3(122,121,118),step(.0013,border)):
+    (main_?vec3(86,85,83):vec3(91,90,87));
   float start=q.x+l-k.r,end=l-q.x-k.g;
-  if(min(start,end)>.005&&border<-.002){
+  // Integrate subpixel lane paint over the pavement texel. Start the
+  // dash cycle at the intersection setback so it follows the traffic.
+  float f=max(fwidth(q.y),1e-6);
+  if(start+end>=.020&&min(start,end)>.005&&border<-.002){
     float lane=main_?abs(y-r.x*.52):y;
     if(r.x>.021)lane=min(abs(y-r.x*.33),abs(y-r.x*.66));
-    if(fract(x/.0128)<.48)g+=.16*(1.-smoothstep(.0001,.0009,lane));
-    if(main_)g+=.20*(1.-smoothstep(.0002,.001,y));
+    if(mod(start-.005,main_?.0128:.0108)<(main_?.0062:.005)){
+      float w=main_?.0004:.00035;
+      float coverage=clamp((w-lane)/f+.5,0.,min(1.,2.*w/f));
+      paint=mix(paint,vec3(184,186,184),(main_?.62:.50)*coverage);
+    }
+    if(main_){
+      float coverage=clamp((.0003-abs(y-.0008))/f+.5,0.,min(1.,.0006/f));
+      paint=mix(paint,vec3(168,166,156),coverage);
+    }
   }
-  if(((k.r>0.&&abs(start)<.003)||(k.g>0.&&abs(end)<.003))&&border<-.001&&fract((q.y+r.x)/.003)<.5)g+=.22;
-  skin=vec4(g,g-.004,g-.014,1.);
+  if(((k.r>0.&&abs(start)<.003)||(k.g>0.&&abs(end)<.003))&&border<-.0006){
+    float stripe=abs(mod(q.y+r.x-.0001,.003)-.0015);
+    paint=mix(paint,vec3(176,178,176),.62*clamp((.00075-stripe)/f+.5,0.,1.));
+  }
+  skin=vec4(paint/255.,1.);
   data=vec4(0.,0.,0.,1.);
 }
 "#;
@@ -353,13 +376,13 @@ void main(){
    vec3 p=w+N*.0021;
    E=vec3(0.);
    for(int i=0;i<3;i++){
-     vec2 r=fract(seat+(turn*6.+float(i))*vec2(.754877666,.569840291));
+     vec2 r=fract(seat+(turn*3.+float(i))*vec2(.754877666,.569840291));
      float z=1.-2.*r.x,t=6.2832*r.y;
      vec3 d=normalize(N*1.0001+vec3(sqrt(1.-z*z)*vec2(cos(t),sin(t)),z));
      E+=trace(p,d,.0022,fract(r.x*7.31+r.y),0.);
    }
    E=E/3.+lamps(p,N,seat.x);
- }else if(kind==8.)E=mix(E,dome(N),.55*(1.-max(n.z,0.)));
+ }else if(kind==8.)E=texture(light,on(w.xy+N.xy*.003)).rgb;
  if(kind<.5)a*=.86+.26*dirt;
  else if(kind<5.5||(kind>6.5&&kind<7.5)){
   float x0,x1,y0,y1,small=max(fwidth(u.x)*.55,fwidth(u.y)),seen=1.-smoothstep(.40,.85,small);vec2 c=floor(u),f=fract(u);float r=rnd(c+s*91.),r2=rnd(c*1.7+s*37.),r3=rnd(c*2.3+s*17.),r4=rnd(c*.7+s*63.),shop=step(u.y,1.12)*step(kind,5.5)*step(N.z,.5),of=office(kind);bool sheer=kind>3.5&&kind<4.5;

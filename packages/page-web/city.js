@@ -71,7 +71,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     for(let i=0;i<n;i++) {
       const t=gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D,t);
-      gl.texStorage2D(gl.TEXTURE_2D,1,format,width,height);
+      gl.texStorage2D(gl.TEXTURE_2D,1,Array.isArray(format)?format[i]:format,width,height);
       for(const a of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D,a,gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
       gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0+i,gl.TEXTURE_2D,t,0);
@@ -119,7 +119,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     const scale=Math.min(2,2/dpr,gl.getParameter(gl.MAX_TEXTURE_SIZE)/Math.max(width,height));
     ground=target(Math.round(width*scale),Math.round(height*scale),2,false,gl.RGBA8);
     way=target(width,height,1,false,gl.RGBA8);
-    heights=target(mapWidth,mapHeight,3,true);
+    heights=target(mapWidth,mapHeight,3,true,[gl.RGBA16F,gl.RGBA8,gl.RGBA8]);
     // A bilinear height sample turns a vertical wall into a ramp.
     gl.bindTexture(gl.TEXTURE_2D,heights.colors[0]);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
