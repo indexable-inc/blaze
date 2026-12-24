@@ -207,6 +207,9 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         const claimed: Before = .of(f);
         const trusted = runs(.proofs) and try cfg.trust(allocator, f);
         try claimed.check(f, "proofs", trusted);
+        const outside: Before = .of(f);
+        const moved = @import("outside.zig").run(f);
+        try outside.check(f, "outside", moved);
         // A caller that has the bytes as values wants to see them read one by one, so not before everything is inlined.
         const apart: Before = .of(f);
         const gathered = runs(.gather) and try @import("gather.zig").run(allocator, f, local.allocator());
@@ -215,7 +218,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         const written = runs(.short_copies) and try copies.run(allocator, module, i, local.allocator());
         try called.check(f, "short_copies", written);
         const divides = std.mem.findAny(ssa.Op, f.insts.items(.op), &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul }) != null;
-        if (trusted or gathered or written or divides) changes[i] = true;
+        if (trusted or moved or gathered or written or divides) changes[i] = true;
         if (opts.vectors and !changes[i] and @import("loop_lanes.zig").candidate(f)) {
             changes[i] = true;
             settled[i] = true;
