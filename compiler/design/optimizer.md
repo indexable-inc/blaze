@@ -6,6 +6,14 @@ LLVM is given code without its reasons: which references are apart, what a call 
 much of that back, for one file at a time, and throws the answer away. We own the language, the packages, the optimizer and the machine
 code, so we need not lose any of it. That is the only lasting lead. A better peephole is not one.
 
+## When it is true
+
+All three, measured in turns on one machine, and shown again for every release:
+
+1. **Blood**: fewer cycles in every row of its benchmark, in the best run and in the median.
+2. **LLVM**: from the same Blaze code, faster than `-O3` in every program, also in the half that was never used to find anything.
+3. **Build time**: at most a tenth of what LLVM takes for the same code.
+
 ## State on 23 December 2026
 
 | | |
