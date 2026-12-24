@@ -84,15 +84,14 @@ impl Stations {
         Stations { short: ShortMap::with_capacity(1 << 10), long: BTreeMap::new() }
     }
 
-    fn of(mut self, name: &[u8]) -> &mut Summary {
-        match Short::new(name) {
-            Some(name) => self.short.get_or_insert_with(name, || Summary::NONE),
-            None => {
-                if !self.long.contains_key(name) {
-                    self.long.insert(name.to_vec(), Summary::NONE);
-                }
-                self.long.get_mut(name).unwrap()
-            }
+    /// Borrow the key on a hit. Only a new station needs its own copy of the name.
+    fn update_long(mut self, name: &[u8], move update: impl FnOnce(&mut Summary)) {
+        if let Some(summary) = self.long.get_mut(name) {
+            update(mut summary);
+        } else {
+            let mut summary = Summary::NONE;
+            update(mut summary);
+            self.long.insert(name.to_vec(), summary);
         }
     }
 
@@ -128,7 +127,10 @@ impl Stations {
         let Some((name, Some(value))) = parts else {
             return Err(BadRow { text: String::from_utf8_lossy(row).into_owned() });
         };
-        self.of(name).add(value);
+        match Short::new(name) {
+            Some(key) => self.short.get_or_insert_with(key, || Summary::NONE).add(value),
+            None => self.update_long(name, |summary| summary.add(value)),
+        }
         Ok(())
     }
 
@@ -138,7 +140,7 @@ impl Stations {
             self.short.get_or_insert_with(name, || Summary::NONE).join(summary);
         }
         for (name, summary) in &other.long {
-            self.of(name).join(summary);
+            self.update_long(name, |total| total.join(summary));
         }
     }
 

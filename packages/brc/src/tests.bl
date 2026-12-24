@@ -25,6 +25,29 @@ fn rows_are_put_together() {
 }
 
 #[test]
+fn repeated_long_names_join_at_every_row_boundary() {
+    // The first 15 bytes also name a short station.
+    let rows = [
+        "Hilltop Station1;-1.2\n",
+        "Hilltop Station;4.0\n",
+        "Hilltop Station12;1.0\n",
+        "Hilltop Station1;3.0\n",
+        "Hilltop Station12;2.0\n",
+        "Hilltop Station1;0.3",
+    ];
+    for at in 0..=rows.len() {
+        let mut left = Stations::new();
+        let mut right = Stations::new();
+        left.add_rows(rows[..at].concat().as_bytes()).unwrap();
+        right.add_rows(rows[at..].concat().as_bytes()).unwrap();
+        left.join(&right);
+        let mut out = Vec::new();
+        left.write(mut out).unwrap();
+        assert_eq!(out.as_slice(), b"{Hilltop Station=4.0/4.0/4.0, Hilltop Station1=-1.2/0.7/3.0, Hilltop Station12=1.0/1.5/2.0}", "split at {at}");
+    }
+}
+
+#[test]
 fn a_bad_row_is_refused_wherever_it_is() {
     let good = "Abidjan;12.3\nA;1.0\n".repeat(5);
     for bad in ["x", "A;1", "A;100.0", "A;", "", ";1.0", "A;1.0\r", "A;-1.25", "A;1,5", "A;B;1.2", "A;--1.0", "A;1.:", "A;/.0", "A;+1.0", "A;1.0 "] {
