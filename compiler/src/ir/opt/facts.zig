@@ -136,6 +136,8 @@ last: []u32,
 /// The newest difference that takes each value away, and for each difference the one before it.
 taken: []Id,
 sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+/// Words that a value was compared with and is not, where its range has room for them, as for the tag of an enum.
+bars: std.ArrayList(struct { id: Id, not: u64 }) = .empty,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
 /// The arms of a `select` when its condition is false and when it is true, as its definition found them.
@@ -146,7 +148,7 @@ block: Block = 0,
 supposing: bool = false,
 
 const Undo = struct { id: Id, range: Range, because: Because };
-pub const Mark = struct { undo: usize, block: Block };
+pub const Mark = struct { undo: usize, bars: usize, block: Block };
 
 pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const n = f.insts.len;
@@ -174,6 +176,7 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
 pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
     s.arms.deinit(s.a);
+    s.bars.deinit(s.a);
     s.undo.deinit(s.a);
     s.a.free(s.home);
     s.a.free(s.ranges);
@@ -187,7 +190,7 @@ pub fn deinit(s: *Store) void {
 }
 
 pub fn mark(s: *const Store) Mark {
-    return .{ .undo = s.undo.items.len, .block = s.block };
+    return .{ .undo = s.undo.items.len, .bars = s.bars.items.len, .block = s.block };
 }
 
 pub fn leave(s: *Store, m: Mark) void {
@@ -196,6 +199,7 @@ pub fn leave(s: *Store, m: Mark) void {
         s.ranges[u.id] = u.range;
         s.why[u.id] = u.because;
     }
+    s.bars.shrinkRetainingCapacity(m.bars);
     s.block = m.block;
 }
 
@@ -442,6 +446,11 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
     if (s.word(x) and s.word(y)) {
         try s.learn(x, both, because);
         try s.learn(y, both, because);
+        const before = s.bars.items.len;
+        for (before -| barred_most..before) |i| {
+            const one = s.bars.items[i];
+            for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (one.id == s.plain(p[0])) try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
+        }
     }
     try s.precede(x, y, 0, because);
     try s.precede(y, x, 0, because);
@@ -457,6 +466,7 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         const c = s.of(pair[1]).single() orelse continue;
         var r = s.of(pair[0]);
         if (r.umin == r.umax) continue;
+        if (r.umin < c and c < r.umax and s.word(pair[0])) try s.bars.append(s.a, .{ .id = s.plain(pair[0]), .not = c });
         if (r.umin == c) r.umin += 1;
         if (r.umax == c) r.umax -= 1;
         r.tighten();
@@ -475,6 +485,16 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
     }
     // Different and in order is strictly in order.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.less(p[0], p[1], true, because);
+}
+
+/// How many of the newest are looked at.
+const barred_most = 64;
+
+fn barred(s: *const Store, x: Id, c: u64) bool {
+    if (!s.word(x)) return false;
+    const id = s.plain(x);
+    for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    return false;
 }
 
 fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {
@@ -600,6 +620,7 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
         .cmp_eq, .cmp_ne => {
             const same: ?bool = if (x == y) true else if (l.umin == l.umax and r.umin == r.umax) l.umin == r.umin else if (disjoint(s.of(x), r)) false else null;
             if (same) |v| return v == (op == .cmp_eq);
+            if (l.umin == l.umax and s.barred(y, l.umin) or r.umin == r.umax and s.barred(x, r.umin)) return op == .cmp_ne;
             if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return op == .cmp_ne;
             if (s.bounded(x, y, 0) and s.bounded(y, x, 0)) return op == .cmp_eq;
             return null;
@@ -737,12 +758,13 @@ const Walk = struct {
     /// a is what is left of p without a q that is at least b.
     fn room(w: *Walk, v: ssa.Inst, at: ?Block, left: u8) ?Id {
         const s = w.s;
-        if (at != null) return null;
         for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
             if (!s.word(pair[0])) continue;
             const rest = s.f.insts.get(pair[0]);
             if (rest.op == .sub and !s.wide(rest) and s.word(rest.lhs) and s.word(rest.rhs) and
                 w.show(rest.rhs, rest.lhs, 0, at, left - 1) and w.show(pair[1], rest.rhs, 0, at, left - 1)) return rest.lhs;
+            // Those are about where the pass stands.
+            if (at != null) continue;
             var next = s.taken[pair[0]];
             while (next != NONE) : (next = s.sooner.get(next).?) {
                 // An earlier walk may have met one that has not run yet here.

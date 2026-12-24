@@ -756,3 +756,59 @@ test "a loop that takes chunks while there are any knows how many bytes it has t
         try std.testing.expectEqual(5 - gone, std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
     }
 }
+
+test "a tag that was compared with a word is not compared with it again where two ways meet" {
+    const a = std.testing.allocator;
+    // The third asks for a word that only one of the ways has ruled out.
+    for ([_]u64{ 2, 2, 3 }, 0..) |last, form| {
+        var b = try ssa.SsaBuilder.init(a, "tags", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const first = try b.createBlock();
+        const second = try b.createBlock();
+        const join = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const two = try b.constU64(2);
+        try b.declareVar(0, .u64);
+        try b.branch(try b.param(2), first, second);
+        b.switchToBlock(first);
+        try b.writeVar(0, first, try b.know(x, .{}));
+        try b.branch(try b.cmp(.cmp_eq, x, two), done, join);
+        b.switchToBlock(second);
+        try b.writeVar(0, second, y);
+        // The way of a comparison that is false, and of its opposite that is true.
+        if (form == 0) try b.branch(try b.cmp(.cmp_eq, y, two), done, join) else try b.branch(try b.cmp(.cmp_ne, y, two), join, done);
+        b.switchToBlock(join);
+        const tag = try b.readVar(0, join);
+        try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(last)), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(100));
+        b.switchToBlock(no);
+        try b.ret(try b.add(tag, tag));
+        b.switchToBlock(done);
+        try b.ret(try b.constU64(200));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[0];
+        for (0..4) |_| if (!try flow.run(a, f, a, false)) break;
+        try ssa.validateFunc(a, f, null);
+        const branches = std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch);
+        if (last == 2) try std.testing.expectEqual(3, branches) else try std.testing.expect(branches > 3);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        for (0..50) |i| {
+            const args = [_]u64{ i % 5, i / 5 % 5, i / 25 };
+            const word = if (args[2] != 0) args[0] else args[1];
+            var run = ssa.Interp.init(arena.allocator(), &m, .{});
+            const got = try (try run.call(0, &.{ .{ .word = args[0] }, .{ .word = args[1] }, .{ .word = args[2] } })).bits();
+            try std.testing.expectEqual(if (word == 2) 200 else if (word == last) 100 else word * 2, got);
+        }
+    }
+}
