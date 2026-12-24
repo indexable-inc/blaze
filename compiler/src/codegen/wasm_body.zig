@@ -599,12 +599,11 @@ pub const Body = struct {
         const alignment: u8 = @ctz(x.op.accessWidth());
         if (x.op.isStore()) {
             if (x.ty != .void) return error.WasmTypeMismatch;
-            if (b.floatBehind(x.rhs)) |v| {
-                const t = try b.typeOf(v);
-                if (x.op == .store32 and t == .f32 or x.op == .store64 and t == .f64) {
-                    try b.get(v, t);
-                    return b.access(if (t == .f32) 0x38 else 0x39, alignment, x.aux);
-                }
+            // Read the store's own operand. A reinterpret may already have consumed the last use of its input.
+            const t = try b.typeOf(x.rhs);
+            if (x.op == .store32 and t == .f32 or x.op == .store64 and t == .f64) {
+                try b.get(x.rhs, t);
+                return b.access(if (t == .f32) 0x38 else 0x39, alignment, x.aux);
             }
             try b.get(x.rhs, .u64);
             return b.access(switch (x.op) {
@@ -624,16 +623,6 @@ pub const Body = struct {
             .load64 => 0x29,
             else => unreachable,
         }, alignment, x.rhs);
-    }
-
-    /// The float whose bits `v` is.
-    fn floatBehind(b: *const Body, v: V) ?V {
-        if (v >= b.f.insts.len) return null;
-        if (b.f.insts.items(.ty)[v].isFloat()) return v;
-        if (b.f.insts.items(.op)[v] != .reinterpret) return null;
-        const from = b.f.insts.items(.lhs)[v];
-        const t = b.typeOf(from) catch return null;
-        return if (t.isFloat() and !b.floats[from]) from else null;
     }
 
     /// The import that `v` is the address of.

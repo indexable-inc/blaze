@@ -598,6 +598,24 @@ test "wasm memory takes an address of 32 bits as it is and reserves the export o
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
 }
 
+test "wasm a store reads the bits of a float that already left the operand stack" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "write", &.{ .u64, .f64 }, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const address = try b.param(0);
+    const value = try b.fneg(try b.param(1));
+    try b.store64(address, try b.reinterpret(value, .u64), 0);
+    try b.ret(null);
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try b.finish());
+    const bytes = try emit(a, &m, &.{"write"});
+    defer a.free(bytes);
+    // The negation has no local.set. The store must read the local that held its bits.
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "\x9a\xbd\x21\x02\x20\x00\xa7\x20\x02\x37\x03\x00\x0b"));
+}
+
 test "wasm nested frames pass the next aligned base privately and check exhaustion" {
     const a = std.testing.allocator;
     var m: ssa.Module = .{};
