@@ -160,9 +160,9 @@ pub struct Item<'t> {
 }
 
 /// The same events before choosing a machine type for a numeric token.
-pub(crate) enum Raw<'t> {
+pub(crate) enum Raw<'t, N> {
     Item(Item<'t>),
-    Number(Number<'t>),
+    Number(N),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -261,7 +261,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
     /// The next event, or `None` once the top value is whole and only blanks follow.
     /// An error is terminal. Later calls return it without rescanning or accepting a suffix.
     pub fn next(&mut self) -> Result<Option<Item<'t>>, Error> {
-        let result = match self.advance() {
+        let result = match self.advance(core::convert::identity) {
             Ok(Some(Raw::Number(token))) => {
                 let at = token.at;
                 numeric(token).map(|event| Some(Item { at, event }))
@@ -277,7 +277,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         result
     }
 
-    pub(crate) fn advance(&mut self) -> Result<Option<Raw<'t>>, Error> {
+    pub(crate) fn advance<N>(&mut self, keep: impl FnOnce(Number<'t>) -> N) -> Result<Option<Raw<'t, N>>, Error> {
         loop {
             if !matches!(self.state, State::Failed(_)) {
                 self.spaces();
@@ -323,14 +323,14 @@ impl<'t, S: Allocator> Reader<'t, S> {
                 }
                 State::Value | State::FirstInList => {
                     let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
-                    return self.value(expected).map(Some);
+                    return self.value(expected, keep).map(Some);
                 }
             }
         }
     }
 
     /// The `]` or `}` at the cursor.
-    fn close(&mut self, event: Event<'t>) -> Raw<'t> {
+    fn close<N>(&mut self, event: Event<'t>) -> Raw<'t, N> {
         let at = self.at;
         self.at += 1;
         self.stack.pop();
@@ -354,7 +354,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         Ok(())
     }
 
-    fn value(&mut self, expected: Expected) -> Result<Raw<'t>, Error> {
+    fn value<N>(&mut self, expected: Expected, keep: impl FnOnce(Number<'t>) -> N) -> Result<Raw<'t, N>, Error> {
         let at = self.at;
         let event = match self.peek() {
             Some(b'{') => {
@@ -370,8 +370,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Some(b'f') => self.literal("false", Event::Bool(false))?,
             Some(b'n') => self.literal("null", Event::Null)?,
             Some(b'-' | b'0'..=b'9') => {
-                let token = Number::read(self.text, self.at, self.most_number_len)?;
-                self.at = token.end();
+                let token = Number::read(self.text, &mut self.at, self.most_number_len, keep)?;
                 self.state = State::AfterValue;
                 return Ok(Raw::Number(token));
             }

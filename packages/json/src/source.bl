@@ -91,9 +91,7 @@ impl<'t> Text<'t> {
             Some(b'-' | b'0'..=b'9') => {}
             None | Some(_) => return Err(self.unexpected(Expected::Number)),
         }
-        let number = Number::read(self.text, self.at, self.limits.most_number_len)?;
-        self.at = number.end();
-        Ok(number)
+        Number::read(self.text, &mut self.at, self.limits.most_number_len, core::convert::identity)
     }
 
     /// The text up to the end of the string or its first escape. The bytes from `at` on are of the string.
