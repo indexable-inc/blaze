@@ -1,5 +1,3 @@
-use page_relations::watch::{choices,TASKS};
-
 impl crate::Voyage {
     fn panel(mut self, out: &mut impl core::fmt::Write, t: f64) -> core::fmt::Result {
         self.deck.dirty = false;
@@ -10,26 +8,15 @@ impl crate::Voyage {
         if self.deck.selected > 0 {
             let index = self.deck.selected-1;
             let name = page_relations::NAMES.get(index).ok_or(core::fmt::Error)?;
-            let f = ((self.wind-6.0)/21.0).clamp(0.0,1.0);
-            let gale = f*f*(3.0-2.0*f);
-            let list = choices(index,self.pose,gale,self.rate,self.aim);
-            let Some(first) = list[0] else {
-                return write!(out,"<p><b>{}</b> looks around. There’s no urgent work.</p></template>",name);
-            };
-            let current = first.task;
-            let task = TASKS.get(current).ok_or(core::fmt::Error)?;
-            write!(out,"<p><b>{}</b> {}. ",name,task.doing)?;
-            match current {
-                0 if self.rate.abs() > 0.06 => out.write_str("You’ve changed course.")?,
-                7 if gale <= 0.5 => out.write_str("The ropes are due for a check.")?,
-                8 => write!(out,"{} has a story.",page_relations::NAMES.get(index^1).ok_or(core::fmt::Error)?)?,
-                11 if gale <= 0.6 => out.write_str("The ship is in order.")?,
-                _ => out.write_str(task.why)?,
-            }
+            let log = page_relations::watch::report(self.watch);
+            let list = self.watch.hands.get(index).ok_or(core::fmt::Error)?.choices;
+            write!(out,"<p><b>{}</b> ",name)?;
+            log.tell(mut *out,index)?;
             out.write_str("</p><dl>")?;
             for choice in list.into_iter().flatten() {
-                let call = TASKS.get(choice.task).ok_or(core::fmt::Error)?.call;
-                write!(out,"<dt>{}</dt><dd>{:.2}</dd>",call,choice.score)?;
+                out.write_str("<dt>")?;
+                log.say(mut *out,choice.task,false)?;
+                write!(out,"</dt><dd>{:.2}</dd>",choice.score)?;
             }
             out.write_str("</dl>")?;
         }
@@ -40,6 +27,7 @@ impl crate::Voyage {
 #[test]
 fn helmsman_considers_three_jobs() {
     let mut ship = crate::Voyage::default();
+    ship.watch.step(0.0,24,18.0,0.606414,0.0,0.0);
     ship.deck.choose(2);
     let mut out = crate::std::string::String::new();
     ship.panel(mut out,1.0).unwrap();

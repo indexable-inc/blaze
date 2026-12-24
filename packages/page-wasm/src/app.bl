@@ -226,7 +226,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
             2 => {
                 s.width = w;
                 s.height = h;
-                s.mobile.pose = s.voyage.pose as f32;
+                s.mobile.sync(s.voyage.watch);
                 s.mobile.draw(mut *out, t, s.crew, s.query, w, h).and_then(|_| {
                     out.write_str(r##"<template data-target="#relations .says">"##)?;
                     s.mobile.answer(mut *out, s.crew, s.query)?;
@@ -291,12 +291,12 @@ pub extern "C" fn capsule() -> usize { page_ship::capsule().as_ptr() as usize }
 #[unsafe(no_mangle)]
 pub extern "C" fn limbs(t: f32) -> usize {
     browser(|s| {
-        page_ship::animate(t, s.crew, s.voyage.wind as f32, mut s.actors);
+        s.voyage.deck.actors.animate(t, s.voyage.wind as f32, mut s.actors);
         s.actors.as_ptr() as usize
     })
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn limb_count(t: f32) -> usize { browser(|s| page_ship::limbs(t, s.crew)) }
+pub extern "C" fn limb_count(_t: f32) -> usize { browser(|s| s.voyage.deck.actors.count) }
 
 /// Heights from the most recent completed GPU sample across the hull.
 #[unsafe(no_mangle)]

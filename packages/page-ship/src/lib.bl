@@ -3,6 +3,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod deck;
+mod watch;
+pub use watch::Watch;
+mod formation;
+pub use formation::Formation;
+
 /// The first vertices form triangles. The remainder form pairs of rigging endpoints.
 pub const SOLID: u32 = 99006;
 pub const COUNT: u32 = 100444;
